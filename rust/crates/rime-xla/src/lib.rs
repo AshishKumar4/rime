@@ -1,0 +1,36 @@
+//! In-process XLA:GPU static library (`librime_xla.a`) for lowering `stablehlo.composite`
+//! regions to native `xla::gpu::CustomKernelThunk` payloads.
+//!
+//! Architecture:
+//! - [`wire`], [`plan`], and [`compile`] are `#![forbid(unsafe_code)]`.
+//! - [`c_api`] is the sole narrow `extern "C"` ABI boundary checked under Miri and wrapped in
+//!   `std::panic::catch_unwind`.
+//! - Zero Python or CUDA driver linkage: builds identically on Linux, macOS, and Windows.
+
+pub mod c_api;
+pub mod compile;
+pub mod plan;
+pub mod wire;
+
+use thiserror::Error;
+
+/// Canonical ABI and wire protocol version matching `RIME_XLA_ABI_VERSION` in `include/rime_xla.h`.
+pub const RIME_XLA_ABI_VERSION: u32 = 1;
+
+/// XLA `HloCustomCallInstruction` target lowered by Rime and folded into `CustomKernelThunk`.
+pub const RIME_XLA_CUSTOM_CALL_TARGET: &str = "__rime$kernel";
+
+/// Typed errors across wire decoding, HLO region planning, and kernel emission.
+#[derive(Debug, Error)]
+pub enum XlaError {
+    #[error("wire codec error: {0}")]
+    Wire(String),
+    #[error("invalid composite contract for {composite}: {detail}")]
+    InvalidContract { composite: String, detail: String },
+    #[error("unsupported finalized layout: {0}")]
+    UnsupportedLayout(String),
+    #[error("PTX/CUBIN emission failed: {0}")]
+    Ptx(#[from] rime_ptx::PtxError),
+    #[error("CUBIN verification failed: {0}")]
+    Verification(String),
+}

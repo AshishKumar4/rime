@@ -8,6 +8,8 @@
 #   sh tools/aeneas_lean.sh           # extract and compare, then build and audit
 #   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated, deleting what it no longer emits (and
 #                                     # pinning lake-manifest.json), then build
+#   sh tools/aeneas_lean.sh --setup   # install and fetch all it needs, checking nothing (CI's install)
+#   sh tools/aeneas_lean.sh --check   # extract, compare, build and audit, fetching nothing (CI's check)
 # Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
 # and its nightly from the Aeneas release of the revision Lake's dependency pins (tools/rust_toolchain.sh's
 # rustup); Aeneas built from that revision with rust/lean/aeneas-ieee754.patch (Rust floats as
@@ -18,8 +20,12 @@ opam_version=2.6.1
 ocaml_version=5.3.0
 elan_version=v4.5.0
 write=false
+setup=true
+check=true
 case "${1:-}" in
   --write) write=true ;;
+  --setup) check=false ;;
+  --check) setup=false ;;
   "") ;;
   *) echo "aeneas_lean.sh: unknown argument $1" >&2; exit 2 ;;
 esac
@@ -30,6 +36,9 @@ lean=$root/rust/lean
 # lake-manifest.json's `aeneas` package must resolve to, from the same repository and directory (--write
 # updates the manifest). The extractor is that revision's release, each archive's SHA-256 pinned here a
 # revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
+# What the commit's own pins get wrong (a lakefile or manifest that does not parse or does not name aeneas
+# once, a manifest resolving another Aeneas, a revision with no release pinned) is refused with exit 3, the
+# commit's red; any other failure (no Python, a file that cannot be read, a download) is the machine's.
 aeneas_rev=$(python3 - "$lean" "$write" <<'EOF'
 import json
 import sys
@@ -38,24 +47,46 @@ import tomllib
 lean, write = sys.argv[1], sys.argv[2] == "true"
 
 
+def refused(why):
+    print(f"aeneas_lean.sh: {why}", file=sys.stderr)
+    sys.exit(3)
+
+
+def table(value, where):
+    if not isinstance(value, dict):
+        refused(f"{where} is not a table")
+    return value
+
+
 def aeneas(entries, where):
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        refused(f"{where} is not a list of tables")
     named = [entry for entry in entries if entry.get("name") == "aeneas"]
     if len(named) != 1:
-        sys.exit(f"aeneas_lean.sh: {where} names aeneas {len(named)} times, not once")
+        refused(f"{where} names aeneas {len(named)} times, not once")
     return named[0]
 
 
-with open(f"{lean}/lakefile.toml", "rb") as f:
-    required = aeneas(tomllib.load(f).get("require", []), "lakefile.toml's [[require]]")
-source = required.get("git", {})
+def parsed(name, parse):
+    """`name`'s document, a table: its syntax and its shape the commit's to get right, its reading not."""
+    with open(f"{lean}/{name}") as f:
+        text = f.read()
+    try:
+        return table(parse(text), name)
+    except ValueError as error:  # tomllib's and json's decode errors
+        refused(f"{name} does not parse: {error}")
+
+
+required = aeneas(parsed("lakefile.toml", tomllib.loads).get("require", []), "lakefile.toml's [[require]]")
+source = table(required.get("git", {}), "lakefile.toml's aeneas git")
 pinned = {"url": source.get("url"), "subDir": source.get("subDir"), "rev": required.get("rev")}
 if not write:
-    with open(f"{lean}/lake-manifest.json") as f:
-        locked = aeneas(json.load(f).get("packages", []), "lake-manifest.json's packages")
+    manifest = parsed("lake-manifest.json", json.loads)
+    locked = aeneas(manifest.get("packages", []), "lake-manifest.json's packages")
     resolved = {key: locked.get(key) for key in pinned}
     if resolved != pinned:
-        sys.exit(f"aeneas_lean.sh: lake-manifest.json resolves aeneas to {resolved}, not lakefile.toml's "
-                 f"{pinned} (run --write)")
+        refused(f"lake-manifest.json resolves aeneas to {resolved}, not lakefile.toml's {pinned} "
+                "(run --write)")
 print(pinned["rev"])
 EOF
 )
@@ -64,11 +95,11 @@ case $aeneas_rev in
     aeneas_tag=nightly-2026.12.15-b89ab1e
     aeneas_sha_x86_64=a1362b9955f1cd5540984419cb855776828a4ff938abc87139e9030473c2bbc2
     aeneas_sha_aarch64=a326434eb3eae1569f3a213f6d2fc1280d50d020741f149b610f5bf471ddc1c3 ;;
-  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 2 ;;
+  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 3 ;;
 esac
 case $aeneas_tag in
   *-"$(echo "$aeneas_rev" | cut -c1-7)") ;;
-  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 2 ;;
+  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 3 ;;
 esac
 case $(uname -m) in
   x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
@@ -103,7 +134,8 @@ release=$home/aeneas-$aeneas_tag
 build=$home/aeneas-build-$({ echo "$aeneas_rev $opam_version $ocaml_version"; cat "$patch"; } | sha256sum | cut -c1-16)
 export OPAMROOT="$home/opam" OPAMYES=1 OPAMCOLOR=never OPAMCONFIRMLEVEL=unsafe-yes
 export ELAN_HOME="$home/elan"
-(
+# Installed only by the setup (--check reads what it left).
+if $setup; then (
   flock 9
   # Charon, its driver and the nightly it runs on, from the Aeneas release.
   if [ ! -x "$release/charon" ]; then
@@ -145,7 +177,8 @@ export ELAN_HOME="$home/elan"
     "$home/elan-init" -y --no-modify-path --default-toolchain none > /dev/null
     rm "$home/elan-init" "$home/elan-$elan_version.tar.gz"
   fi
-) 9>"$home/.lock"
+) 9>"$home/.lock"; fi
+
 
 # Extract every pinned chain, then compare it with (or write it over) the extraction checked in. A module's
 # directory holds its chain (charon-args), the handwritten models of what the chain calls but Aeneas does not
@@ -153,6 +186,20 @@ export ELAN_HOME="$home/elan"
 # (Types.lean, Funs.lean, the templates as <Name>.template), and nothing else: a file the extraction no longer
 # accounts for is stale, and --write deletes it, as it does a module directory with no chain.
 export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust_home/cargo/bin:$ELAN_HOME/bin:$PATH"
+# Every package Lake builds the proofs against and Mathlib's built files, kept for this machine (which one
+# build at a time writes): Lake installs the Lean that rust/lean/lean-toolchain names through elan, clones the
+# pinned packages and fetches Mathlib's build; and rust/'s locked dependencies, which Charon builds. The check
+# then reads them with nothing more to fetch, Cargo offline.
+mkdir -p "$home/lake-packages" "$lean/.lake"
+[ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
+# rust/'s locked dependencies are fetched whenever setup runs, a regeneration's (--write) too, whose Charon
+# builds them offline as the check's does; Mathlib's build alone waits for the check.
+if $setup; then
+  sh "$tools/rust_toolchain.sh" cargo fetch --manifest-path "$root/rust/Cargo.toml" --locked
+  $write || (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
+fi
+$check || exit 0
+export CARGO_NET_OFFLINE=true
 staged=$(mktemp -d "$home/extract.XXXXXX")
 trap 'rm -rf "$staged"' EXIT
 stale=false
@@ -224,15 +271,13 @@ if $stale; then
 fi
 
 # Build every proof, the audit of the guarantees among them, against the packages kept for this machine (which
-# one build at a time writes).
-mkdir -p "$home/lake-packages" "$lean/.lake"
-[ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
+# one build at a time writes); --write pins them again first, and fetches Mathlib's build for the new pin.
 cd "$lean"
 (
   flock 9
   if $write; then
     lake update -q
+    lake exe cache get > /dev/null
   fi
-  lake exe cache get > /dev/null
   lake build
 ) 9>"$home/.lake.lock"

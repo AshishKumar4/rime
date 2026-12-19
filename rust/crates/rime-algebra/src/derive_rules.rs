@@ -600,7 +600,7 @@ pub fn derived_shapes_ruleset() -> RulesetSpec {
                 ),
                 RuleSpec::rule(
                     vec![
-                        Fact::eq(w.clone(), x.clone().term_compare(name, y.clone(), p)),
+                        Fact::eq(w.clone(), x.clone().term_compare(name.clone(), y.clone(), p.clone())),
                         Fact::eq(extent.clone(), shape(x.clone())),
                         Fact::eq(shape(y.clone()), extent.clone()),
                     ],
@@ -611,15 +611,121 @@ pub fn derived_shapes_ruleset() -> RulesetSpec {
                     vec![Action::set("shape", vec![w.clone()], extent.clone())],
                 ),
                 RuleSpec::rule(
-                    vec![Fact::eq(extent.clone(), shape(y.clone())), Fact::eq(w.clone(), x.clone().term_clamp(y.clone(), z))],
-                    vec![Action::set("shape", vec![w], extent)],
+                    vec![Fact::eq(extent.clone(), shape(y.clone())), Fact::eq(w.clone(), x.clone().term_clamp(y.clone(), z.clone()))],
+                    vec![Action::set("shape", vec![w.clone()], extent)],
                 ),
                 RuleSpec::rule(
                     vec![Fact::eq(
                         y.clone(),
-                        x.term_shaped(Expr::str_lit("broadcast_in_dim"), Expr::call("lifts", vec![given, to.clone(), at])),
+                        x.clone().term_shaped(Expr::str_lit("broadcast_in_dim"), Expr::call("lifts", vec![given, to.clone(), at])),
                     )],
-                    vec![Action::set("shape", vec![y], to)],
+                    vec![Action::set("shape", vec![y.clone()], to)],
+                ),
+                // Exact strict-positivity and never-zero propagation for guarded divisors and
+                // final walk values. Never propagates through narrowing `convert(x, p)`.
+                RuleSpec::rule(vec![rel("positive_scale", vec![x.clone()])], vec![act_rel("positive", vec![x.clone()])]),
+                RuleSpec::rule(vec![rel("unit", vec![x.clone()])], vec![act_rel("positive", vec![x.clone()])]),
+                RuleSpec::rule(vec![rel("unit_array", vec![x.clone()])], vec![act_rel("positive", vec![x.clone()])]),
+                RuleSpec::rule(vec![rel("positive", vec![x.clone()])], vec![act_rel("nonzero", vec![x.clone()])]),
+                RuleSpec::rule(
+                    vec![rel("positive", vec![x.clone()]), Fact::eq(y.clone(), x.clone().term_shaped(name.clone(), p.clone()))],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![rel("positive", vec![x.clone()]), Fact::eq(y.clone(), x.clone().term_finished())],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![rel("nonzero", vec![x.clone()]), Fact::eq(y.clone(), x.clone().term_shaped(name, p.clone()))],
+                    vec![act_rel("nonzero", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![rel("nonzero", vec![x.clone()]), Fact::eq(y.clone(), x.clone().term_finished())],
+                    vec![act_rel("nonzero", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), x.clone().term_compare(Expr::str_lit("gt"), z.clone(), p.clone()).term_select(w.clone(), x.clone())),
+                        rel("zero", vec![z.clone()]),
+                        rel("positive", vec![w.clone()]),
+                    ],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), z.clone().term_compare(Expr::str_lit("lt"), x.clone(), p.clone()).term_select(w.clone(), x.clone())),
+                        rel("zero", vec![z.clone()]),
+                        rel("positive", vec![w.clone()]),
+                    ],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), x.clone().term_compare(Expr::str_lit("ne"), z.clone(), p.clone()).term_select(w.clone(), x.clone())),
+                        rel("zero", vec![z.clone()]),
+                        rel("nonzero", vec![w.clone()]),
+                    ],
+                    vec![act_rel("nonzero", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), z.clone().term_compare(Expr::str_lit("ne"), x.clone(), p.clone()).term_select(w.clone(), x.clone())),
+                        rel("zero", vec![z.clone()]),
+                        rel("nonzero", vec![w.clone()]),
+                    ],
+                    vec![act_rel("nonzero", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), x.clone().term_compare(Expr::str_lit("eq"), z.clone(), p.clone()).term_select(x.clone(), w.clone())),
+                        rel("zero", vec![z.clone()]),
+                        rel("nonzero", vec![w.clone()]),
+                    ],
+                    vec![act_rel("nonzero", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), z.clone().term_compare(Expr::str_lit("eq"), x.clone(), p.clone()).term_select(x.clone(), w.clone())),
+                        rel("zero", vec![z.clone()]),
+                        rel("nonzero", vec![w.clone()]),
+                    ],
+                    vec![act_rel("nonzero", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), x.clone().term_compare(Expr::str_lit("ne"), z.clone(), p.clone()).term_select(w.clone(), x.clone())),
+                        rel("nonnegative", vec![x.clone()]),
+                        rel("zero", vec![z.clone()]),
+                        rel("positive", vec![w.clone()]),
+                    ],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), z.clone().term_compare(Expr::str_lit("ne"), x.clone(), p.clone()).term_select(w.clone(), x.clone())),
+                        rel("nonnegative", vec![x.clone()]),
+                        rel("zero", vec![z.clone()]),
+                        rel("positive", vec![w.clone()]),
+                    ],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), x.clone().term_compare(Expr::str_lit("eq"), z.clone(), p.clone()).term_select(x.clone(), w.clone())),
+                        rel("nonnegative", vec![x.clone()]),
+                        rel("zero", vec![z.clone()]),
+                        rel("positive", vec![w.clone()]),
+                    ],
+                    vec![act_rel("positive", vec![y.clone()])],
+                ),
+                RuleSpec::rule(
+                    vec![
+                        Fact::eq(y.clone(), z.clone().term_compare(Expr::str_lit("eq"), x.clone(), p).term_select(x.clone(), w.clone())),
+                        rel("nonnegative", vec![x]),
+                        rel("zero", vec![z]),
+                        rel("positive", vec![w]),
+                    ],
+                    vec![act_rel("positive", vec![y])],
                 ),
             ],
         }],
@@ -671,7 +777,7 @@ pub fn plain_and_floored_rulesets() -> (RulesetSpec, RulesetSpec) {
     let floored = RulesetSpec {
         name: "floored",
         egglog_id: "rs_floored",
-        rounding: RoundingClass::Exact,
+        rounding: RoundingClass::Reorders,
         dev: false,
         aid: true,
         families: vec![RuleFamilySpec {

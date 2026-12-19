@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 pub mod bridge;
+pub mod cert_table;
 pub mod compile;
 pub mod driver;
 pub mod ematch;
@@ -134,7 +135,7 @@ impl UnionFind {
 }
 
 /// Immutable original concrete e-node created at ingress or rule action time (never mutated).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrigENode {
     pub ctor: CtorId,
     /// Concrete argument values: for EQ-sort args, stores the concrete child `ENodeId` (u32);
@@ -154,6 +155,7 @@ pub enum UnionReason {
     /// earlier fact/relation witness IDs for every guard premise.
     Rule {
         rule_id: u32,
+        action_idx: u16,
         forward: bool,
         experimental: bool,
         subst_start: u32,
@@ -173,6 +175,8 @@ pub enum FactWitness {
     /// Derived by a rule action from earlier premise witnesses + concrete substitution.
     RuleDerived {
         rule_id: u32,
+        action_idx: u16,
+        forward: bool,
         experimental: bool,
         subst_start: u32,
         subst_len: u16,
@@ -846,6 +850,16 @@ impl NativeEGraph {
         self.class_rep_enode[si][canon as usize]
     }
 
+    /// Returns the immutable original concrete `OrigENode` created when `class_id` was first
+    /// allocated (before any subsequent `union` merged it into another canonical representative).
+    #[inline]
+    pub fn class_orig_enode(&self, sort: Sort, class_id: u32) -> u32 {
+        let si = sort
+            .eq_sort_index()
+            .expect("class_orig_enode requires EQ-sort");
+        self.class_rep_enode[si][class_id as usize]
+    }
+
     pub fn intern_str(&mut self, s: &str) -> u32 {
         if let Some(&id) = self.str_index.get(s) {
             return id;
@@ -866,6 +880,46 @@ impl NativeEGraph {
         id
     }
 
+    /// Interns a `TermVec`, returning `(canon_tv_id, orig_tv_id)`. When `orig_enodes` differs
+    /// from the existing canonical representative's concrete elements, allocates a distinct
+    /// non-alive `orig_tv_id` united into `existing_canon` so caller-origin provenance is never
+    /// conflated with an earlier congruent vector.
+    pub fn intern_term_vec_preserving_origin(
+        &mut self,
+        raw_classes: Vec<u32>,
+        orig_enodes: Vec<u32>,
+    ) -> (u32, u32) {
+        let mut canon = Vec::with_capacity(raw_classes.len());
+        for cls in raw_classes {
+            canon.push(self.uf[0].find(cls));
+        }
+        if let Some(&existing) = self.term_vec_index.get(&canon) {
+            let existing_canon = self.term_vec_uf.find(existing);
+            if self.term_vecs[existing_canon as usize].orig_enodes == orig_enodes {
+                return (existing_canon, existing_canon);
+            }
+            let orig_id = self.term_vec_uf.make_class();
+            debug_assert_eq!(orig_id as usize, self.term_vecs.len());
+            self.term_vecs.push(TermVecEntry {
+                orig_enodes,
+                canon_classes: canon,
+                alive: false,
+            });
+            let merged = self.term_vec_uf.union(existing_canon, orig_id);
+            debug_assert_eq!(merged, Some((existing_canon, orig_id)));
+            return (existing_canon, orig_id);
+        }
+        let id = self.term_vec_uf.make_class();
+        debug_assert_eq!(id as usize, self.term_vecs.len());
+        self.term_vec_index.insert(canon.clone(), id);
+        self.term_vecs.push(TermVecEntry {
+            orig_enodes,
+            canon_classes: canon,
+            alive: true,
+        });
+        (id, id)
+    }
+
     pub fn intern_term_vec(&mut self, raw_classes: Vec<u32>, orig_enodes: Vec<u32>) -> u32 {
         let mut canon = Vec::with_capacity(raw_classes.len());
         for cls in raw_classes {
@@ -883,6 +937,50 @@ impl NativeEGraph {
             alive: true,
         });
         id
+    }
+
+    /// Inserts or looks up a constructor e-node for caller ingestion, preserving distinct
+    /// concrete `orig_args` when a canonical hit already exists under a different concrete origin
+    /// by allocating a fresh `OrigENode` linked to the canonical witness via `Congruence`.
+    pub fn add_ctor_preserving_origin(
+        &mut self,
+        ctor: CtorId,
+        raw_args: &[Val],
+        orig_args: &[Val],
+    ) -> (u32, u32, bool) {
+        let sig = ctor.sig();
+        debug_assert_eq!(raw_args.len(), sig.args.len());
+        debug_assert_eq!(orig_args.len(), sig.args.len());
+        let mut canon_vals = [0u64; MAX_ARITY];
+        for (i, &arg_sort) in sig.args.iter().enumerate() {
+            canon_vals[i] = self.canonicalize_val(arg_sort, raw_args[i]);
+        }
+        let key = TupleKey::from_slice(&canon_vals[..sig.args.len()]);
+        if let Some(&row_idx) = self.ctors[ctor as usize].key_to_row.get(&key) {
+            let row = &self.ctors[ctor as usize].rows[row_idx];
+            let ret_si = sig.ret.eq_sort_index().expect("ctor returns EQ-sort");
+            let cls = self.uf[ret_si].find(row.out as u32);
+            let existing_enode = row.witness_id;
+            let want_orig = TupleKey::from_slice(orig_args);
+            if self.orig_enodes[existing_enode as usize].orig_args == want_orig {
+                return (cls, existing_enode, false);
+            }
+            let enode_id = self.orig_enodes.len() as u32;
+            self.orig_enodes.push(OrigENode {
+                ctor,
+                orig_args: want_orig,
+                init_class: cls,
+            });
+            let edge_id = self.proof_edges.len() as u32;
+            self.proof_edges.push(ProofEdge {
+                u_enode: enode_id,
+                v_enode: existing_enode,
+                reason: UnionReason::Congruence,
+            });
+            self.proof_parent.push(Some((existing_enode, edge_id)));
+            return (cls, enode_id, false);
+        }
+        self.add_ctor(ctor, raw_args, orig_args)
     }
 
     /// Inserts or looks up a constructor e-node, returning `(canon_class, orig_enode, added)`.
@@ -1023,6 +1121,11 @@ impl NativeEGraph {
     }
 
     pub fn lookup_func(&self, func: FuncId, raw_args: &[Val]) -> Option<Val> {
+        self.lookup_func_with_witness(func, raw_args).map(|(v, _)| v)
+    }
+
+    /// Looks up a canonical function row, returning `(canonical_out, fact_witness_id)`.
+    pub fn lookup_func_with_witness(&self, func: FuncId, raw_args: &[Val]) -> Option<(Val, u32)> {
         let sig = func.sig();
         debug_assert_eq!(raw_args.len(), sig.args.len());
         let mut canon_vals = [0u64; MAX_ARITY];
@@ -1035,18 +1138,24 @@ impl NativeEGraph {
         if !row.alive {
             return None;
         }
-        Some(self.canonical_val_const(sig.ret, row.out))
+        Some((self.canonical_val_const(sig.ret, row.out), row.witness_id))
     }
 
     /// Looks up a function entry by canonical args first, falling back to un-canonicalized
-    /// pre-rebuild `raw_args` when `dirty_sorts` is non-empty mid-apply.
-    pub fn lookup_func_mid_apply(&self, func: FuncId, canon_args: &[Val], raw_args: &[Val]) -> Option<Val> {
+    /// pre-rebuild `raw_args` when `dirty_sorts` is non-empty mid-apply. Returns `(canonical_val,
+    /// fact_witness_id)` so apply-phase `FuncLookup` reads record exact proof provenance.
+    pub fn lookup_func_mid_apply(
+        &self,
+        func: FuncId,
+        canon_args: &[Val],
+        raw_args: &[Val],
+    ) -> Option<(Val, u32)> {
         let sig = func.sig();
         let key = TupleKey::from_slice(canon_args);
         if let Some(&row_idx) = self.funcs[func as usize].key_to_row.get(&key) {
             let row = &self.funcs[func as usize].rows[row_idx];
             if row.alive {
-                return Some(self.canonical_val_const(sig.ret, row.out));
+                return Some((self.canonical_val_const(sig.ret, row.out), row.witness_id));
             }
         }
         if self.dirty_sorts.iter().any(|&d| d) && raw_args != canon_args {
@@ -1054,7 +1163,7 @@ impl NativeEGraph {
             if let Some(&row_idx) = self.funcs[func as usize].key_to_row.get(&raw_key) {
                 let row = &self.funcs[func as usize].rows[row_idx];
                 if row.alive {
-                    return Some(self.canonical_val_const(sig.ret, row.out));
+                    return Some((self.canonical_val_const(sig.ret, row.out), row.witness_id));
                 }
             }
         }

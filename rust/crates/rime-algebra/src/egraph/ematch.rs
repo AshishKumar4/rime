@@ -843,11 +843,14 @@ pub fn eval_vec_of_inverse(
     }
 }
 
-/// Evaluates a `BuildExpr` during Apply, returning `(canonical_val, concrete_orig_arg, added_any)`.
+/// Evaluates a `BuildExpr` during Apply, returning `(canonical_val, concrete_orig_arg, added_any)`
+/// and appending any `FuncLookup` `FACT_WITNESS_TAG | witness_id` to `extra_witnesses` in
+/// deterministic evaluation order.
 fn eval_build_expr(
     egraph: &mut NativeEGraph,
     expr: &BuildExpr,
     env: &[Val],
+    extra_witnesses: &mut Vec<u32>,
 ) -> Option<(Val, Val, bool)> {
     match expr {
         BuildExpr::Var { var, sort } => {
@@ -869,7 +872,7 @@ fn eval_build_expr(
             let mut orig_vals = [0u64; MAX_ARITY];
             let mut changed = false;
             for (i, a) in args.iter().enumerate() {
-                let (cv, ov, c) = eval_build_expr(egraph, a, env)?;
+                let (cv, ov, c) = eval_build_expr(egraph, a, env, extra_witnesses)?;
                 canon_vals[i] = cv;
                 orig_vals[i] = ov;
                 changed |= c;
@@ -883,7 +886,7 @@ fn eval_build_expr(
             let mut raw_vals = [0u64; MAX_ARITY];
             let mut changed = false;
             for (i, a) in args.iter().enumerate() {
-                let (cv, _, c) = eval_build_expr(egraph, a, env)?;
+                let (cv, _, c) = eval_build_expr(egraph, a, env, extra_witnesses)?;
                 arg_vals[i] = cv;
                 raw_vals[i] = match a {
                     BuildExpr::Var { var, .. } => env[*var as usize],
@@ -891,11 +894,12 @@ fn eval_build_expr(
                 };
                 changed |= c;
             }
-            let found = egraph.lookup_func_mid_apply(
+            let (found, fw_id) = egraph.lookup_func_mid_apply(
                 *func,
                 &arg_vals[..args.len()],
                 &raw_vals[..args.len()],
             )?;
+            extra_witnesses.push(FACT_WITNESS_TAG | fw_id);
             let ret_sort = func.sig().ret;
             let orig = if ret_sort.is_eq_sort() {
                 egraph.rep_enode(ret_sort, found as u32) as Val
@@ -909,7 +913,7 @@ fn eval_build_expr(
             let mut origs = Vec::with_capacity(args.len());
             let mut changed = false;
             for a in args {
-                let (cv, ov, c) = eval_build_expr(egraph, a, env)?;
+                let (cv, ov, c) = eval_build_expr(egraph, a, env, extra_witnesses)?;
                 vals.push(cv);
                 origs.push(ov);
                 changed |= c;
@@ -1002,7 +1006,8 @@ fn eval_build_expr(
 }
 
 /// Applies all compiled actions for one matched substitution during the Apply phase,
-/// recording concrete proof edges and fact provenance witnesses.
+/// recording concrete proof edges and fact provenance witnesses (including apply-phase
+/// `FuncLookup` fact witnesses).
 fn apply_rule_actions(
     egraph: &mut NativeEGraph,
     rule: &CompiledRule,
@@ -1010,42 +1015,59 @@ fn apply_rule_actions(
     witnesses: &[u32],
 ) -> bool {
     let mut changed = false;
-    let mut pools_recorded: Option<(u32, u16, u32, u16)> = None;
-    let record_pools = |eg: &mut NativeEGraph,
-                        cached: &mut Option<(u32, u16, u32, u16)>|
-     -> (u32, u16, u32, u16) {
-        if let Some(p) = *cached {
-            return p;
-        }
-        let subst_start = eg.subst_pool.len() as u32;
-        for (&sort, &val) in rule.var_sorts.iter().zip(env.iter()) {
-            let concrete = if sort.is_eq_sort() {
-                let canon = eg.canonicalize_val(sort, val) as u32;
-                eg.rep_enode(sort, canon) as Val
-            } else {
-                val
-            };
-            eg.subst_pool.push((sort, concrete));
-        }
-        let premise_start = eg.premise_pool.len() as u32;
-        eg.premise_pool.extend_from_slice(witnesses);
-        let p = (
-            subst_start,
-            env.len() as u16,
-            premise_start,
-            witnesses.len() as u16,
-        );
-        *cached = Some(p);
-        p
+    let mut subst_recorded: Option<(u32, u16)> = None;
+    let mut base_premises_recorded: Option<(u32, u16)> = None;
+    let mut record_pools = |eg: &mut NativeEGraph, extra: &[u32]| -> (u32, u16, u32, u16) {
+        let (subst_start, subst_len) = match subst_recorded {
+            Some(s) => s,
+            None => {
+                let start = eg.subst_pool.len() as u32;
+                for (&sort, &val) in rule.var_sorts.iter().zip(env.iter()) {
+                    let concrete = if sort.is_eq_sort() {
+                        let canon = eg.canonicalize_val(sort, val) as u32;
+                        eg.rep_enode(sort, canon) as Val
+                    } else {
+                        val
+                    };
+                    eg.subst_pool.push((sort, concrete));
+                }
+                let s = (start, env.len() as u16);
+                subst_recorded = Some(s);
+                s
+            }
+        };
+        let (premise_start, premise_len) = if extra.is_empty() {
+            match base_premises_recorded {
+                Some(p) => p,
+                None => {
+                    let start = eg.premise_pool.len() as u32;
+                    eg.premise_pool.extend_from_slice(witnesses);
+                    let p = (start, witnesses.len() as u16);
+                    base_premises_recorded = Some(p);
+                    p
+                }
+            }
+        } else {
+            let start = eg.premise_pool.len() as u32;
+            eg.premise_pool.extend_from_slice(witnesses);
+            eg.premise_pool.extend_from_slice(extra);
+            (start, (witnesses.len() + extra.len()) as u16)
+        };
+        (subst_start, subst_len, premise_start, premise_len)
     };
 
-    for action in &rule.actions {
+    let mut extra_witnesses: Vec<u32> = Vec::new();
+    for (act_i, action) in rule.actions.iter().enumerate() {
+        let action_idx = act_i as u16;
+        extra_witnesses.clear();
         match action {
             CompiledAction::Union { sort, lhs, rhs } => {
-                let Some((lv, le, lc)) = eval_build_expr(egraph, lhs, env) else {
+                let Some((lv, le, lc)) = eval_build_expr(egraph, lhs, env, &mut extra_witnesses)
+                else {
                     continue;
                 };
-                let Some((rv, re, rc)) = eval_build_expr(egraph, rhs, env) else {
+                let Some((rv, re, rc)) = eval_build_expr(egraph, rhs, env, &mut extra_witnesses)
+                else {
                     continue;
                 };
                 changed |= lc || rc;
@@ -1053,9 +1075,10 @@ fn apply_rule_actions(
                     && egraph.uf[si].find(lv as u32) != egraph.uf[si].find(rv as u32)
                 {
                     let (subst_start, subst_len, premise_start, premise_len) =
-                        record_pools(egraph, &mut pools_recorded);
+                        record_pools(egraph, &extra_witnesses);
                     let reason = UnionReason::Rule {
                         rule_id: rule.rule_id,
+                        action_idx,
                         forward: rule.forward,
                         experimental: rule.experimental,
                         subst_start,
@@ -1080,7 +1103,7 @@ fn apply_rule_actions(
                 let mut orig_vals = [0u64; MAX_ARITY];
                 let mut ok = true;
                 for (i, a) in args.iter().enumerate() {
-                    match eval_build_expr(egraph, a, env) {
+                    match eval_build_expr(egraph, a, env, &mut extra_witnesses) {
                         Some((cv, oe, ac)) => {
                             arg_vals[i] = cv;
                             orig_vals[i] = oe;
@@ -1095,7 +1118,8 @@ fn apply_rule_actions(
                 if !ok {
                     continue;
                 }
-                let Some((rv, roe, rc)) = eval_build_expr(egraph, rhs, env) else {
+                let Some((rv, roe, rc)) = eval_build_expr(egraph, rhs, env, &mut extra_witnesses)
+                else {
                     continue;
                 };
                 changed |= rc;
@@ -1103,9 +1127,11 @@ fn apply_rule_actions(
                     continue;
                 }
                 let (subst_start, subst_len, premise_start, premise_len) =
-                    record_pools(egraph, &mut pools_recorded);
+                    record_pools(egraph, &extra_witnesses);
                 let witness = FactWitness::RuleDerived {
                     rule_id: rule.rule_id,
+                    action_idx,
+                    forward: rule.forward,
                     experimental: rule.experimental,
                     subst_start,
                     subst_len,
@@ -1128,7 +1154,7 @@ fn apply_rule_actions(
                 let mut orig_vals = [0u64; MAX_ARITY];
                 let mut ok = true;
                 for (i, a) in args.iter().enumerate() {
-                    match eval_build_expr(egraph, a, env) {
+                    match eval_build_expr(egraph, a, env, &mut extra_witnesses) {
                         Some((cv, oe, ac)) => {
                             arg_vals[i] = cv;
                             orig_vals[i] = oe;
@@ -1147,9 +1173,11 @@ fn apply_rule_actions(
                     continue;
                 }
                 let (subst_start, subst_len, premise_start, premise_len) =
-                    record_pools(egraph, &mut pools_recorded);
+                    record_pools(egraph, &extra_witnesses);
                 let witness = FactWitness::RuleDerived {
                     rule_id: rule.rule_id,
+                    action_idx,
+                    forward: rule.forward,
                     experimental: rule.experimental,
                     subst_start,
                     subst_len,
@@ -1166,7 +1194,7 @@ fn apply_rule_actions(
                 }
             }
             CompiledAction::BuildCtor { expr } => {
-                if let Some((_, _, ec)) = eval_build_expr(egraph, expr, env) {
+                if let Some((_, _, ec)) = eval_build_expr(egraph, expr, env, &mut extra_witnesses) {
                     changed |= ec;
                 }
             }

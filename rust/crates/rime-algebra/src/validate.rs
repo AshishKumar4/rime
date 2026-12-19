@@ -420,16 +420,24 @@ fn build_param_contract(p: &ParamPriceInfo, dtypes: &mut DtypeInterner) -> Param
 /// [`validate_checked_term_dag_with_spec`].
 pub type ExpectedRootSpec = (Option<Vec<usize>>, Option<String>);
 
-/// Builds a frozen [`kernel::TermContract`] directly from [`RegionPriceSpec`].
-pub fn build_term_contract(
-    spec: &RegionPriceSpec,
-    expected_root_override: Option<&[ExpectedRootSpec]>,
+/// Builds a frozen [`kernel::TermContract`] directly from leaf, parameter, and literal tables
+/// (shared by [`build_term_contract`] and target-independent equivalence checking).
+#[allow(clippy::too_many_arguments)]
+fn build_term_contract_parts(
+    raw_leaves: &std::collections::BTreeMap<i64, crate::pricing::LeafPriceInfo>,
+    raw_params: &[ParamPriceInfo],
+    raw_lits: &[(Vec<usize>, String)],
+    raw_states: &[(Vec<usize>, String)],
+    rescaled_ops: &[String],
+    expected_roots: Option<&[ExpectedRootSpec]>,
     trailing_roots: bool,
+    markers: bool,
+    allowed_state_sides: Option<&[u8]>,
 ) -> Result<TermContract, ValidationError> {
     let mut dtypes = DtypeInterner::new();
 
-    let mut leaves = Vec::with_capacity(spec.leaves.len());
-    for (expected_idx, (&leaf_idx, info)) in spec.leaves.iter().enumerate() {
+    let mut leaves = Vec::with_capacity(raw_leaves.len());
+    for (expected_idx, (&leaf_idx, info)) in raw_leaves.iter().enumerate() {
         if leaf_idx != expected_idx as i64 {
             return Err(ValidationError::InvalidContract(format!(
                 "non-dense leaf table: expected leaf index {expected_idx}, got {leaf_idx}"
@@ -442,7 +450,6 @@ pub fn build_term_contract(
         });
     }
 
-    let raw_lits = spec.literals.as_deref().unwrap_or(&[]);
     let mut literals = Vec::with_capacity(raw_lits.len());
     for (shape, dt) in raw_lits {
         let dtype = dtypes.intern(dt);
@@ -452,8 +459,8 @@ pub fn build_term_contract(
         });
     }
 
-    let mut states = Vec::with_capacity(spec.states.len());
-    for (shape, dt) in &spec.states {
+    let mut states = Vec::with_capacity(raw_states.len());
+    for (shape, dt) in raw_states {
         let dtype = dtypes.intern(dt);
         states.push(Aval {
             dims: shape.clone(),
@@ -461,13 +468,13 @@ pub fn build_term_contract(
         });
     }
 
-    let mut params = Vec::with_capacity(spec.params.len());
-    for p in &spec.params {
+    let mut params = Vec::with_capacity(raw_params.len());
+    for p in raw_params {
         params.push(build_param_contract(p, &mut dtypes));
     }
 
-    let mut rescaled = Vec::with_capacity(spec.rescaled_ops.len());
-    for sym in &spec.rescaled_ops {
+    let mut rescaled = Vec::with_capacity(rescaled_ops.len());
+    for sym in rescaled_ops {
         match sym.as_str() {
             "exp" => rescaled.push(UnaryPrim::Exp),
             "exp2" => rescaled.push(UnaryPrim::Exp2),
@@ -479,30 +486,29 @@ pub fn build_term_contract(
         }
     }
 
-    let (roots, allow_trailing) =
-        match expected_root_override.or(spec.expected_roots.as_deref()) {
-            Some(expected) => {
-                let mut out = Vec::with_capacity(expected.len());
-                for (idx, (sh_opt, dt_opt)) in expected.iter().enumerate() {
-                    let dims = sh_opt.clone().ok_or_else(|| {
-                        ValidationError::InvalidContract(format!(
-                            "missing shape on expected root {idx}"
-                        ))
-                    })?;
-                    let dt = dt_opt.as_deref().ok_or_else(|| {
-                        ValidationError::InvalidContract(format!(
-                            "missing dtype on expected root {idx}"
-                        ))
-                    })?;
-                    let dtype = dtypes.intern(dt);
-                    out.push(Aval { dims, dtype });
-                }
-                (out, trailing_roots)
+    let (roots, allow_trailing) = match expected_roots {
+        Some(expected) => {
+            let mut out = Vec::with_capacity(expected.len());
+            for (idx, (sh_opt, dt_opt)) in expected.iter().enumerate() {
+                let dims = sh_opt.clone().ok_or_else(|| {
+                    ValidationError::InvalidContract(format!(
+                        "missing shape on expected root {idx}"
+                    ))
+                })?;
+                let dt = dt_opt.as_deref().ok_or_else(|| {
+                    ValidationError::InvalidContract(format!(
+                        "missing dtype on expected root {idx}"
+                    ))
+                })?;
+                let dtype = dtypes.intern(dt);
+                out.push(Aval { dims, dtype });
             }
-            None => (Vec::new(), true),
-        };
+            (out, trailing_roots)
+        }
+        None => (Vec::new(), true),
+    };
 
-    let root_sides = match spec.allowed_state_sides.as_deref() {
+    let root_sides = match allowed_state_sides {
         Some(masks) => {
             let mut out = Vec::with_capacity(masks.len());
             for (idx, &mask) in masks.iter().enumerate() {
@@ -531,9 +537,38 @@ pub fn build_term_contract(
         roots,
         trailing_roots: allow_trailing,
         rescaled,
-        markers: spec.forbid_derivation_markers,
+        markers,
         root_sides,
     })
+}
+
+/// Builds a frozen [`kernel::TermContract`] directly from [`RegionPriceSpec`].
+pub fn build_term_contract(
+    spec: &RegionPriceSpec,
+    expected_root_override: Option<&[ExpectedRootSpec]>,
+    trailing_roots: bool,
+) -> Result<TermContract, ValidationError> {
+    build_term_contract_parts(
+        &spec.leaves,
+        &spec.params,
+        spec.literals.as_deref().unwrap_or(&[]),
+        &spec.states,
+        &spec.rescaled_ops,
+        expected_root_override.or(spec.expected_roots.as_deref()),
+        trailing_roots,
+        spec.forbid_derivation_markers,
+        spec.allowed_state_sides.as_deref(),
+    )
+}
+
+/// Builds a target-independent frozen [`kernel::TermContract`] for equational-certificate replay
+/// on recognition equivalence queries (`native_check_equivalences`).
+pub fn build_term_contract_for_equivalence(
+    leaves: &std::collections::BTreeMap<i64, crate::pricing::LeafPriceInfo>,
+    params: &[ParamPriceInfo],
+    literals: &[(Vec<usize>, String)],
+) -> Result<TermContract, ValidationError> {
+    build_term_contract_parts(leaves, params, literals, &[], &[], None, true, false, None)
 }
 
 /// Validates an extracted `Term` [`CheckedDag`] against `spec` using the Lean-proved

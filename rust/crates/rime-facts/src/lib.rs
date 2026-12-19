@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(charon, feature(register_tool), register_tool(charon))]
 
+pub mod bounds;
 pub mod catalog;
 pub mod exact;
 pub mod nvgpu_lean;
@@ -320,10 +321,14 @@ impl ProvenanceKind {
 pub enum UnitKind {
     Count,
     Bytes,
+    BytesPerCycle,
     Hertz,
+    Megahertz,
     Seconds,
+    Picoseconds,
     BytesPerSecond,
     OpsPerSecond,
+    FmaPerCyclePerSm,
     Cycles,
     Ratio,
 }
@@ -333,12 +338,37 @@ impl UnitKind {
         match self {
             Self::Count => "count",
             Self::Bytes => "bytes",
+            Self::BytesPerCycle => "bytes_per_cycle",
             Self::Hertz => "hz",
+            Self::Megahertz => "mhz",
             Self::Seconds => "seconds",
+            Self::Picoseconds => "picoseconds",
             Self::BytesPerSecond => "bytes_per_second",
             Self::OpsPerSecond => "ops_per_second",
+            Self::FmaPerCyclePerSm => "fma_per_cycle_per_sm",
             Self::Cycles => "cycles",
             Self::Ratio => "ratio",
+        }
+    }
+
+    /// Parses one of the exact physical unit tags; rejects unknown values loudly.
+    pub fn parse_exact(raw: &str) -> Result<Self, FactsError> {
+        match raw {
+            "count" => Ok(Self::Count),
+            "bytes" => Ok(Self::Bytes),
+            "bytes_per_cycle" => Ok(Self::BytesPerCycle),
+            "hz" => Ok(Self::Hertz),
+            "mhz" => Ok(Self::Megahertz),
+            "seconds" => Ok(Self::Seconds),
+            "picoseconds" => Ok(Self::Picoseconds),
+            "bytes_per_second" => Ok(Self::BytesPerSecond),
+            "ops_per_second" => Ok(Self::OpsPerSecond),
+            "fma_per_cycle_per_sm" => Ok(Self::FmaPerCyclePerSm),
+            "cycles" => Ok(Self::Cycles),
+            "ratio" => Ok(Self::Ratio),
+            other => Err(FactsError::InvalidJson(format!(
+                "unknown unit kind {other:?}"
+            ))),
         }
     }
 }
@@ -416,3 +446,5 @@ mod tests {
         assert!(TargetSm::parse_exact("sm_150").is_err());
     }
 }
+
+pub mod gbdt;

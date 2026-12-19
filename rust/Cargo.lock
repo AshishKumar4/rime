@@ -254,6 +254,8 @@ dependencies = [
  "cc",
  "cmake",
  "rime-algebra",
+ "rime-facts",
+ "rime-fs",
 ]
 
 [[package]]
@@ -278,6 +280,16 @@ dependencies = [
  "rime-ffi",
  "rime-highs",
  "rime-ptx",
+]
+
+[[package]]
+name = "rime-xla"
+version = "0.1.0"
+dependencies = [
+ "rime-canon",
+ "rime-facts",
+ "rime-ptx",
+ "thiserror",
 ]
 
 [[package]]

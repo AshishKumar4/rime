@@ -567,6 +567,7 @@ pub struct SoftmaxTrack {
     nonpos_max: Vec<Option<Vec<usize>>>,
     unit_exp: Vec<Option<Vec<usize>>>,
     neg_inf: Vec<bool>,
+    zero: Vec<bool>,
 }
 
 impl SoftmaxTrack {
@@ -594,6 +595,32 @@ impl SoftmaxTrack {
         self.neg_inf.get(var).copied().unwrap_or(false)
     }
 
+    pub fn mark_zero(&mut self, var: usize) -> Result<(), ProofError> {
+        let needed = var.checked_add(1).ok_or(ProofError::ArithmeticOverflow)?;
+        if needed > self.zero.len() {
+            self.zero
+                .try_reserve(needed - self.zero.len())
+                .map_err(|_| ProofError::ArithmeticOverflow)?;
+            self.zero.resize(needed, false);
+        }
+        self.zero[var] = true;
+        Ok(())
+    }
+
+    pub fn is_zero(&self, var: usize) -> bool {
+        self.zero.get(var).copied().unwrap_or(false)
+    }
+
+    /// Selecting between zero and a `nonpos_max` term (every element `<= 0` with at least one
+    /// zero along the reduced axes) preserves `nonpos_max` for any boolean mask.
+    pub fn record_select_zero(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
+        if let Some(Some(entry)) = self.nonpos_max.get(src).cloned() {
+            ensure_slot(&mut self.nonpos_max, out)?;
+            self.nonpos_max[out] = Some(entry);
+        }
+        Ok(())
+    }
+
     pub fn passthrough(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
         let root = self.canon(src);
         ensure_slot(&mut self.origin, out)?;
@@ -612,6 +639,9 @@ impl SoftmaxTrack {
         }
         if self.is_neg_inf(src) {
             self.mark_neg_inf(out)?;
+        }
+        if self.is_zero(src) {
+            self.mark_zero(out)?;
         }
         Ok(())
     }
@@ -805,6 +835,9 @@ impl SoftmaxTrack {
             }
             if self.is_neg_inf(outer) {
                 out.mark_neg_inf(inner)?;
+            }
+            if self.is_zero(outer) {
+                out.mark_zero(inner)?;
             }
         }
         Ok(out)

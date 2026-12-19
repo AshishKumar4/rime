@@ -289,6 +289,18 @@ impl PySoftmaxTrack {
         self.inner.is_neg_inf(var)
     }
 
+    fn mark_zero(&mut self, var: usize) -> PyResult<()> {
+        self.inner.mark_zero(var).map_err(val_err)
+    }
+
+    fn is_zero(&self, var: usize) -> bool {
+        self.inner.is_zero(var)
+    }
+
+    fn record_select_zero(&mut self, src: usize, out: usize) -> PyResult<()> {
+        self.inner.record_select_zero(src, out).map_err(val_err)
+    }
+
     fn passthrough(&mut self, src: usize, out: usize) -> PyResult<()> {
         self.inner.passthrough(src, out).map_err(val_err)
     }

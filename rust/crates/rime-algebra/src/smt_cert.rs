@@ -382,6 +382,10 @@ fn extract_discharged_facts(
                     proven_nonzero.insert(v.clone());
                     guards.push(format!("(> {v} 0.0)"));
                 }
+                "nonzero" => {
+                    proven_nonzero.insert(v.clone());
+                    guards.push(format!("(distinct {v} 0.0)"));
+                }
                 "nonnegative" => guards.push(format!("(>= {v} 0.0)")),
                 "unit" | "is_one" => {
                     proven_nonzero.insert(v.clone());

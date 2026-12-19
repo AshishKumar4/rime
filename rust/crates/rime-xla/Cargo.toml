@@ -1,0 +1,20 @@
+[package]
+name = "rime-xla"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "In-process XLA:GPU static library (librime_xla.a) for stablehlo.composite planning and CustomKernelThunk emission"
+
+[lib]
+name = "rime_xla"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rime-canon = { path = "../rime-canon" }
+rime-facts = { path = "../rime-facts" }
+rime-ptx = { path = "../rime-ptx" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

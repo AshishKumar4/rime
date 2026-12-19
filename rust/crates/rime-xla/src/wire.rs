@@ -1,0 +1,1235 @@
+//! Bounded canonical little-endian binary wire codec for `librime_xla.a`.
+//!
+//! Every length and count is validated against both an explicit protocol ceiling and the
+//! remaining slice byte count before any allocation occurs.
+
+#![forbid(unsafe_code)]
+
+use rime_facts::TargetSm;
+
+use crate::{RIME_XLA_ABI_VERSION, XlaError};
+
+pub const MAGIC_PLAN_REQ: &[u8; 4] = b"RXPL";
+pub const MAGIC_PLAN_RESP: &[u8; 4] = b"RXPR";
+pub const MAGIC_KERNEL_PLAN: &[u8; 4] = b"RXKP";
+pub const MAGIC_COMPILE_REQ: &[u8; 4] = b"RXCK";
+pub const MAGIC_COMPILE_RESP: &[u8; 4] = b"RXKR";
+
+pub const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TENSORS: usize = 256;
+pub const MAX_TENSOR_RANK: usize = 16;
+pub const MAX_ATTRS: usize = 256;
+pub const MAX_ATTR_LIST_LEN: usize = 256;
+pub const MAX_STRING_BYTES: usize = 65_536;
+pub const MAX_BACKEND_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Distinguishes architecture-accelerated CUDA targets (`sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`)
+/// from base targets (`sm_90`, `sm_100`, `sm_103`, `sm_120`) without silent promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ArchSuffix {
+    Base = 0,
+    Accelerated = 1,
+}
+
+impl ArchSuffix {
+    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+        match tag {
+            0 => Ok(Self::Base),
+            1 => Ok(Self::Accelerated),
+            other => Err(XlaError::Wire(format!("unknown ArchSuffix tag {other}"))),
+        }
+    }
+}
+
+/// Hardware target description forwarded from XLA's `se::DeviceDescription`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceTarget {
+    pub sm_major: u16,
+    pub sm_minor: u16,
+    pub arch_suffix: ArchSuffix,
+    pub sm_count: u32,
+    pub clock_mhz: u32,
+    pub smem_per_block_optin: u32,
+    pub l2_bytes: u64,
+    pub driver_ptx_major: u16,
+    pub driver_ptx_minor: u16,
+}
+
+impl DeviceTarget {
+    /// Strictly maps `(sm_major, sm_minor, arch_suffix)` to a known CUDA `TargetSm`.
+    ///
+    /// Never promotes `Base` to `Accelerated` and never maps an unrecognized SM to a fallback.
+    pub const fn to_target_sm(self) -> Option<TargetSm> {
+        match (self.sm_major, self.sm_minor, self.arch_suffix) {
+            (7, 5, ArchSuffix::Base) => Some(TargetSm::Sm75),
+            (8, 0, ArchSuffix::Base) => Some(TargetSm::Sm80),
+            (8, 6, ArchSuffix::Base) => Some(TargetSm::Sm86),
+            (8, 7, ArchSuffix::Base) => Some(TargetSm::Sm87),
+            (8, 9, ArchSuffix::Base) => Some(TargetSm::Sm89),
+            (9, 0, ArchSuffix::Base) => Some(TargetSm::Sm90),
+            (9, 0, ArchSuffix::Accelerated) => Some(TargetSm::Sm90a),
+            (10, 0, ArchSuffix::Base) => Some(TargetSm::Sm100),
+            (10, 0, ArchSuffix::Accelerated) => Some(TargetSm::Sm100a),
+            (10, 3, ArchSuffix::Base) => Some(TargetSm::Sm103),
+            (10, 3, ArchSuffix::Accelerated) => Some(TargetSm::Sm103a),
+            (11, 0, ArchSuffix::Base) => Some(TargetSm::Sm110),
+            (11, 0, ArchSuffix::Accelerated) => Some(TargetSm::Sm110a),
+            (12, 0, ArchSuffix::Base) => Some(TargetSm::Sm120),
+            (12, 0, ArchSuffix::Accelerated) => Some(TargetSm::Sm120a),
+            (12, 1, ArchSuffix::Base) => Some(TargetSm::Sm121),
+            (12, 1, ArchSuffix::Accelerated) => Some(TargetSm::Sm121a),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical HLO / StableHLO scalar element dtype tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Dtype {
+    Bf16 = 1,
+    F16 = 2,
+    F32 = 3,
+    F64 = 4,
+    F8E4M3Fn = 5,
+    F8E5M2 = 6,
+    S32 = 7,
+    U32 = 8,
+    S64 = 9,
+    U64 = 10,
+    Pred = 11,
+}
+
+impl Dtype {
+    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+        match tag {
+            1 => Ok(Self::Bf16),
+            2 => Ok(Self::F16),
+            3 => Ok(Self::F32),
+            4 => Ok(Self::F64),
+            5 => Ok(Self::F8E4M3Fn),
+            6 => Ok(Self::F8E5M2),
+            7 => Ok(Self::S32),
+            8 => Ok(Self::U32),
+            9 => Ok(Self::S64),
+            10 => Ok(Self::U64),
+            11 => Ok(Self::Pred),
+            other => Err(XlaError::Wire(format!("unknown Dtype tag {other}"))),
+        }
+    }
+
+    pub const fn byte_width(self) -> usize {
+        match self {
+            Self::F8E4M3Fn | Self::F8E5M2 | Self::Pred => 1,
+            Self::Bf16 | Self::F16 => 2,
+            Self::F32 | Self::S32 | Self::U32 => 4,
+            Self::F64 | Self::S64 | Self::U64 => 8,
+        }
+    }
+}
+
+/// Validates that `minor_to_major` is a permutation of `0..rank`.
+pub fn is_valid_minor_to_major(rank: usize, minor_to_major: &[u32]) -> bool {
+    if rank > MAX_TENSOR_RANK || minor_to_major.len() != rank {
+        return false;
+    }
+    let mut seen: u32 = 0;
+    for &axis in minor_to_major {
+        let idx = axis as usize;
+        if idx >= rank {
+            return false;
+        }
+        let bit = 1u32 << idx;
+        if (seen & bit) != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+    true
+}
+
+/// Tensor shape and optional XLA `minor_to_major` layout permutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorDesc {
+    pub dtype: Dtype,
+    pub dims: Vec<u64>,
+    /// Empty when unassigned (before `LayoutAssignment`); otherwise a permutation of `0..dims.len()`.
+    pub minor_to_major: Vec<u32>,
+}
+
+/// Typed `stablehlo.composite` attribute value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttrValue {
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(String),
+    I64List(Vec<i64>),
+}
+
+/// Request from XLA's HLO pass to plan lowering of one `stablehlo.composite`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionPlanRequest {
+    pub composite_name: String,
+    pub composite_version: u32,
+    pub target: DeviceTarget,
+    pub operands: Vec<TensorDesc>,
+    pub results: Vec<TensorDesc>,
+    pub attrs: Vec<(String, AttrValue)>,
+    pub has_inplace_accumulator: bool,
+}
+
+/// XLA `output_to_operand_aliasing` entry (`result_index` aliases `operand_index` in place).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OutputAlias {
+    pub result_index: u32,
+    pub operand_index: u32,
+}
+
+/// Response returned to XLA's HLO pass when a composite is accepted for lowering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionPlanResponse {
+    pub plan_digest: [u8; 32],
+    pub custom_call_target: String,
+    pub operand_layouts: Vec<Vec<u32>>,
+    pub result_layouts: Vec<Vec<u32>>,
+    pub output_aliases: Vec<OutputAlias>,
+    pub backend_config: Vec<u8>,
+}
+
+/// Accumulation semantics for a `GemmBf16Leaf` kernel plan.
+///
+/// Distinctly separates FP32-accumulated FFI in-place update (`bf16(f32(A @ B) + f32(C))`) from
+/// XLA's BF16-rounded residual fusion (`add(bf16(A @ B), C)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AccumulateMode {
+    None = 0,
+    InplaceFp32 = 1,
+    ResidualBf16 = 2,
+}
+
+impl AccumulateMode {
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::None),
+            1 => Some(Self::InplaceFp32),
+            2 => Some(Self::ResidualBf16),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical family-specific kernel plan stored inside `HloCustomCallInstruction::backend_config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelPlan {
+    GemmBf16Leaf {
+        m: u64,
+        n: u64,
+        k: u64,
+        transpose_a: bool,
+        transpose_b: bool,
+        accumulate: AccumulateMode,
+    },
+}
+
+/// Request from XLA's native `"__rime$kernel"` handler after `LayoutAssignment` and
+/// `BufferAssignment`, carrying finalized tensor descriptors and confirmed buffer aliases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileKernelRequest {
+    pub backend_config: Vec<u8>,
+    pub target: DeviceTarget,
+    pub operands: Vec<TensorDesc>,
+    pub results: Vec<TensorDesc>,
+    pub output_aliases: Vec<OutputAlias>,
+    pub ptxas_path: Option<String>,
+    pub scratch_dir: Option<String>,
+}
+
+/// Ordered buffer pointer binding passed to `xla::gpu::CustomKernelThunk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferBinding {
+    Operand(u32),
+    Result(u32),
+}
+
+/// Compiled device code payload emitted for `xla::gpu::CustomKernelThunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompiledKernelPayload {
+    Ptx(String),
+    Cubin(Vec<u8>),
+}
+
+/// Hardware resource metrics reported ONLY when assembled into a real CUBIN via `ptxas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelMetrics {
+    pub registers: u32,
+    pub frame_bytes: u32,
+}
+
+/// Response returned to XLA's native `"__rime$kernel"` thunk-folding handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileKernelResponse {
+    pub kernel_digest: [u8; 32],
+    pub entry_symbol: String,
+    pub payload: CompiledKernelPayload,
+    pub grid_dims: [u32; 3],
+    pub block_dims: [u32; 3],
+    pub cluster_dims: [u32; 3],
+    pub shared_memory_bytes: u32,
+    pub buffer_arg_bindings: Vec<BufferBinding>,
+    pub zeroed_output_indices: Vec<u32>,
+    pub use_pdl: bool,
+    /// `Some(metrics)` for assembled CUBIN payloads; `None` for PTX-only compilation.
+    pub metrics: Option<KernelMetrics>,
+}
+
+fn check_count(len: usize, max_len: usize, label: &'static str) -> Result<u32, XlaError> {
+    if len > max_len {
+        return Err(XlaError::Wire(format!(
+            "{label} count {len} exceeds cap {max_len}"
+        )));
+    }
+    u32::try_from(len).map_err(|_| XlaError::Wire(format!("{label} count exceeds u32")))
+}
+
+fn validate_layout_field(
+    layout: &[u32],
+    allow_empty: bool,
+    expected_rank: Option<usize>,
+    label: &'static str,
+) -> Result<(), XlaError> {
+    if layout.len() > MAX_TENSOR_RANK {
+        return Err(XlaError::Wire(format!(
+            "{label} rank {} exceeds cap {MAX_TENSOR_RANK}",
+            layout.len()
+        )));
+    }
+    if layout.is_empty() {
+        if allow_empty {
+            return Ok(());
+        }
+        return Err(XlaError::Wire(format!(
+            "{label} requires a non-empty finalized layout"
+        )));
+    }
+    if let Some(rank) = expected_rank
+        && layout.len() != rank
+    {
+        return Err(XlaError::Wire(format!(
+            "{label} len {} does not match tensor rank {rank}",
+            layout.len()
+        )));
+    }
+    if !is_valid_minor_to_major(layout.len(), layout) {
+        return Err(XlaError::Wire(format!(
+            "invalid {label} minor_to_major permutation: {layout:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tensor_desc(t: &TensorDesc, allow_empty_layout: bool) -> Result<(), XlaError> {
+    let _ = check_count(t.dims.len(), MAX_TENSOR_RANK, "tensor rank")?;
+    validate_layout_field(
+        &t.minor_to_major,
+        allow_empty_layout,
+        Some(t.dims.len()),
+        "tensor layout",
+    )
+}
+
+struct WireWriter {
+    buf: Vec<u8>,
+}
+
+impl WireWriter {
+    fn new(magic: &[u8; 4]) -> Self {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+        Self { buf }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.write_u8(u8::from(v));
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+
+    fn write_bytes_bounded(
+        &mut self,
+        bytes: &[u8],
+        max_len: usize,
+        label: &'static str,
+    ) -> Result<(), XlaError> {
+        let len = check_count(bytes.len(), max_len, label)?;
+        self.write_u32(len);
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<(), XlaError> {
+        self.write_bytes_bounded(s.as_bytes(), MAX_STRING_BYTES, "string")
+    }
+
+    fn write_opt_str(&mut self, s: Option<&str>) -> Result<(), XlaError> {
+        match s {
+            None => {
+                self.write_bool(false);
+                Ok(())
+            }
+            Some(text) => {
+                self.write_bool(true);
+                self.write_str(text)
+            }
+        }
+    }
+
+    fn write_device_target(&mut self, target: DeviceTarget) {
+        self.write_u16(target.sm_major);
+        self.write_u16(target.sm_minor);
+        self.write_u8(target.arch_suffix as u8);
+        self.write_u32(target.sm_count);
+        self.write_u32(target.clock_mhz);
+        self.write_u32(target.smem_per_block_optin);
+        self.write_u64(target.l2_bytes);
+        self.write_u16(target.driver_ptx_major);
+        self.write_u16(target.driver_ptx_minor);
+    }
+
+    fn write_layout(&mut self, layout: &[u32], allow_empty: bool) -> Result<(), XlaError> {
+        validate_layout_field(layout, allow_empty, None, "layout")?;
+        let len = check_count(layout.len(), MAX_TENSOR_RANK, "layout")?;
+        self.write_u32(len);
+        for &axis in layout {
+            self.write_u32(axis);
+        }
+        Ok(())
+    }
+
+    fn write_tensors(
+        &mut self,
+        tensors: &[TensorDesc],
+        allow_empty_layout: bool,
+        label: &'static str,
+    ) -> Result<(), XlaError> {
+        let count = check_count(tensors.len(), MAX_TENSORS, label)?;
+        self.write_u32(count);
+        for t in tensors {
+            validate_tensor_desc(t, allow_empty_layout)?;
+            self.write_u8(t.dtype as u8);
+            self.write_u32(t.dims.len() as u32);
+            for &d in &t.dims {
+                self.write_u64(d);
+            }
+            self.write_layout(&t.minor_to_major, allow_empty_layout)?;
+        }
+        Ok(())
+    }
+
+    fn write_aliases(&mut self, aliases: &[OutputAlias]) -> Result<(), XlaError> {
+        let count = check_count(aliases.len(), MAX_TENSORS, "output_aliases")?;
+        self.write_u32(count);
+        for alias in aliases {
+            self.write_u32(alias.result_index);
+            self.write_u32(alias.operand_index);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<u8>, XlaError> {
+        if self.buf.len() > MAX_WIRE_BYTES {
+            return Err(XlaError::Wire(format!(
+                "encoded message size {} exceeds cap {MAX_WIRE_BYTES}",
+                self.buf.len()
+            )));
+        }
+        Ok(self.buf)
+    }
+}
+
+struct WireReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(bytes: &'a [u8], expected_magic: &[u8; 4]) -> Result<Self, XlaError> {
+        if bytes.len() > MAX_WIRE_BYTES {
+            return Err(XlaError::Wire(format!(
+                "message size {} exceeds cap {MAX_WIRE_BYTES}",
+                bytes.len()
+            )));
+        }
+        let mut reader = Self { bytes, pos: 0 };
+        let magic = reader.read_exact::<4>()?;
+        if &magic != expected_magic {
+            return Err(XlaError::Wire(format!(
+                "magic mismatch: expected {expected_magic:?}, got {magic:?}"
+            )));
+        }
+        let version = reader.read_u32()?;
+        if version != RIME_XLA_ABI_VERSION {
+            return Err(XlaError::Wire(format!(
+                "ABI version mismatch: expected {RIME_XLA_ABI_VERSION}, got {version}"
+            )));
+        }
+        Ok(reader)
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn finish(self) -> Result<(), XlaError> {
+        if self.pos != self.bytes.len() {
+            return Err(XlaError::Wire(format!(
+                "{} trailing unparsed bytes",
+                self.bytes.len() - self.pos
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_slice(&mut self, n: usize) -> Result<&'a [u8], XlaError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| XlaError::Wire("cursor overflow".into()))?;
+        if end > self.bytes.len() {
+            return Err(XlaError::Wire(format!(
+                "unexpected EOF: needed {n} bytes, only {} remaining",
+                self.remaining()
+            )));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], XlaError> {
+        let slice = self.read_slice(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, XlaError> {
+        Ok(self.read_exact::<1>()?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, XlaError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(XlaError::Wire(format!("invalid boolean byte {other}"))),
+        }
+    }
+
+    fn read_u16(&mut self) -> Result<u16, XlaError> {
+        Ok(u16::from_le_bytes(self.read_exact::<2>()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, XlaError> {
+        Ok(u32::from_le_bytes(self.read_exact::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, XlaError> {
+        Ok(u64::from_le_bytes(self.read_exact::<8>()?))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, XlaError> {
+        Ok(i64::from_le_bytes(self.read_exact::<8>()?))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, XlaError> {
+        Ok(f64::from_bits(self.read_u64()?))
+    }
+
+    fn read_bounded_count(
+        &mut self,
+        max_count: usize,
+        min_item_bytes: usize,
+        label: &'static str,
+    ) -> Result<usize, XlaError> {
+        let count = self.read_u32()? as usize;
+        if count > max_count {
+            return Err(XlaError::Wire(format!(
+                "{label} count {count} exceeds cap {max_count}"
+            )));
+        }
+        let min_needed = count
+            .checked_mul(min_item_bytes)
+            .ok_or_else(|| XlaError::Wire(format!("{label} byte-size overflow")))?;
+        if min_needed > self.remaining() {
+            return Err(XlaError::Wire(format!(
+                "{label} count {count} needs at least {min_needed} bytes, only {} remaining",
+                self.remaining()
+            )));
+        }
+        Ok(count)
+    }
+
+    fn read_bytes(&mut self, max_len: usize, label: &'static str) -> Result<Vec<u8>, XlaError> {
+        let len = self.read_bounded_count(max_len, 1, label)?;
+        Ok(self.read_slice(len)?.to_vec())
+    }
+
+    fn read_str(&mut self, label: &'static str) -> Result<String, XlaError> {
+        let len = self.read_bounded_count(MAX_STRING_BYTES, 1, label)?;
+        let raw = self.read_slice(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| XlaError::Wire(format!("{label} is not valid UTF-8")))
+    }
+
+    fn read_opt_str(&mut self, label: &'static str) -> Result<Option<String>, XlaError> {
+        if self.read_bool()? {
+            Ok(Some(self.read_str(label)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_device_target(&mut self) -> Result<DeviceTarget, XlaError> {
+        Ok(DeviceTarget {
+            sm_major: self.read_u16()?,
+            sm_minor: self.read_u16()?,
+            arch_suffix: ArchSuffix::from_u8(self.read_u8()?)?,
+            sm_count: self.read_u32()?,
+            clock_mhz: self.read_u32()?,
+            smem_per_block_optin: self.read_u32()?,
+            l2_bytes: self.read_u64()?,
+            driver_ptx_major: self.read_u16()?,
+            driver_ptx_minor: self.read_u16()?,
+        })
+    }
+
+    fn read_layout(&mut self, allow_empty: bool) -> Result<Vec<u32>, XlaError> {
+        let len = self.read_bounded_count(MAX_TENSOR_RANK, 4, "layout")?;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_u32()?);
+        }
+        validate_layout_field(&out, allow_empty, None, "layout")?;
+        Ok(out)
+    }
+
+    fn read_tensor_desc(&mut self, allow_empty_layout: bool) -> Result<TensorDesc, XlaError> {
+        let dtype = Dtype::from_u8(self.read_u8()?)?;
+        let rank = self.read_bounded_count(MAX_TENSOR_RANK, 8, "tensor rank")?;
+        let mut dims = Vec::with_capacity(rank);
+        for _ in 0..rank {
+            dims.push(self.read_u64()?);
+        }
+        let minor_to_major = self.read_layout(allow_empty_layout)?;
+        let desc = TensorDesc {
+            dtype,
+            dims,
+            minor_to_major,
+        };
+        validate_tensor_desc(&desc, allow_empty_layout)?;
+        Ok(desc)
+    }
+
+    fn read_aliases(&mut self) -> Result<Vec<OutputAlias>, XlaError> {
+        let alias_count = self.read_bounded_count(MAX_TENSORS, 8, "output_aliases")?;
+        let mut output_aliases = Vec::with_capacity(alias_count);
+        for _ in 0..alias_count {
+            output_aliases.push(OutputAlias {
+                result_index: self.read_u32()?,
+                operand_index: self.read_u32()?,
+            });
+        }
+        Ok(output_aliases)
+    }
+}
+
+impl RegionPlanRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        let mut w = WireWriter::new(MAGIC_PLAN_REQ);
+        w.write_str(&self.composite_name)?;
+        w.write_u32(self.composite_version);
+        w.write_device_target(self.target);
+        w.write_bool(self.has_inplace_accumulator);
+
+        w.write_tensors(&self.operands, true, "operands")?;
+        w.write_tensors(&self.results, true, "results")?;
+
+        let attr_count = check_count(self.attrs.len(), MAX_ATTRS, "attrs")?;
+        w.write_u32(attr_count);
+        for (k, v) in &self.attrs {
+            w.write_str(k)?;
+            match v {
+                AttrValue::Bool(b) => {
+                    w.write_u8(0);
+                    w.write_bool(*b);
+                }
+                AttrValue::I64(i) => {
+                    w.write_u8(1);
+                    w.write_i64(*i);
+                }
+                AttrValue::F64(f) => {
+                    w.write_u8(2);
+                    w.write_f64(*f);
+                }
+                AttrValue::Str(s) => {
+                    w.write_u8(3);
+                    w.write_str(s)?;
+                }
+                AttrValue::I64List(xs) => {
+                    let len = check_count(xs.len(), MAX_ATTR_LIST_LEN, "attr i64 list")?;
+                    w.write_u8(4);
+                    w.write_u32(len);
+                    for &x in xs {
+                        w.write_i64(x);
+                    }
+                }
+            }
+        }
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut r = WireReader::new(bytes, MAGIC_PLAN_REQ)?;
+        let composite_name = r.read_str("composite_name")?;
+        let composite_version = r.read_u32()?;
+        let target = r.read_device_target()?;
+        let has_inplace_accumulator = r.read_bool()?;
+
+        let op_count = r.read_bounded_count(MAX_TENSORS, 9, "operands")?;
+        let mut operands = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            operands.push(r.read_tensor_desc(true)?);
+        }
+
+        let res_count = r.read_bounded_count(MAX_TENSORS, 9, "results")?;
+        let mut results = Vec::with_capacity(res_count);
+        for _ in 0..res_count {
+            results.push(r.read_tensor_desc(true)?);
+        }
+
+        let attr_count = r.read_bounded_count(MAX_ATTRS, 6, "attrs")?;
+        let mut attrs = Vec::with_capacity(attr_count);
+        for _ in 0..attr_count {
+            let key = r.read_str("attr key")?;
+            let val = match r.read_u8()? {
+                0 => AttrValue::Bool(r.read_bool()?),
+                1 => AttrValue::I64(r.read_i64()?),
+                2 => AttrValue::F64(r.read_f64()?),
+                3 => AttrValue::Str(r.read_str("attr string")?),
+                4 => {
+                    let len = r.read_bounded_count(MAX_ATTR_LIST_LEN, 8, "attr i64 list")?;
+                    let mut xs = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        xs.push(r.read_i64()?);
+                    }
+                    AttrValue::I64List(xs)
+                }
+                other => return Err(XlaError::Wire(format!("unknown AttrValue tag {other}"))),
+            };
+            attrs.push((key, val));
+        }
+
+        r.finish()?;
+        Ok(Self {
+            composite_name,
+            composite_version,
+            target,
+            operands,
+            results,
+            attrs,
+            has_inplace_accumulator,
+        })
+    }
+}
+
+impl RegionPlanResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        let mut w = WireWriter::new(MAGIC_PLAN_RESP);
+        w.buf.extend_from_slice(&self.plan_digest);
+        w.write_str(&self.custom_call_target)?;
+
+        let write_layouts = |w: &mut WireWriter, layouts: &[Vec<u32>]| -> Result<(), XlaError> {
+            let count = check_count(layouts.len(), MAX_TENSORS, "layout list")?;
+            w.write_u32(count);
+            for layout in layouts {
+                w.write_layout(layout, true)?;
+            }
+            Ok(())
+        };
+        write_layouts(&mut w, &self.operand_layouts)?;
+        write_layouts(&mut w, &self.result_layouts)?;
+        w.write_aliases(&self.output_aliases)?;
+        w.write_bytes_bounded(&self.backend_config, MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut r = WireReader::new(bytes, MAGIC_PLAN_RESP)?;
+        let plan_digest = r.read_exact::<32>()?;
+        let custom_call_target = r.read_str("custom_call_target")?;
+
+        let op_count = r.read_bounded_count(MAX_TENSORS, 4, "operand_layouts")?;
+        let mut operand_layouts = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            operand_layouts.push(r.read_layout(true)?);
+        }
+
+        let res_count = r.read_bounded_count(MAX_TENSORS, 4, "result_layouts")?;
+        let mut result_layouts = Vec::with_capacity(res_count);
+        for _ in 0..res_count {
+            result_layouts.push(r.read_layout(true)?);
+        }
+
+        let output_aliases = r.read_aliases()?;
+        let backend_config = r.read_bytes(MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        r.finish()?;
+        Ok(Self {
+            plan_digest,
+            custom_call_target,
+            operand_layouts,
+            result_layouts,
+            output_aliases,
+            backend_config,
+        })
+    }
+}
+
+/// Fixed wire byte length for [`KernelPlan::GemmBf16Leaf`] (`4 magic + 4 abi + 1 tag + 24 dims + 3 flags`).
+pub const KERNEL_PLAN_GEMM_LEAF_BYTES: usize = 36;
+
+/// Allocation-free decode fault for [`KernelPlan::decode_checked`] (Kani-verifiable without `core::fmt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelPlanDecodeError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion(u32),
+    UnknownTag(u8),
+    InvalidBool(u8),
+    TrailingBytes,
+}
+
+impl KernelPlan {
+    /// Zero-allocation canonical wire encoding of a [`KernelPlan`].
+    pub fn encode_fixed(&self) -> [u8; KERNEL_PLAN_GEMM_LEAF_BYTES] {
+        let mut out = [0u8; KERNEL_PLAN_GEMM_LEAF_BYTES];
+        out[0..4].copy_from_slice(MAGIC_KERNEL_PLAN);
+        out[4..8].copy_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+        match *self {
+            Self::GemmBf16Leaf {
+                m,
+                n,
+                k,
+                transpose_a,
+                transpose_b,
+                accumulate,
+            } => {
+                out[8] = 1;
+                out[9..17].copy_from_slice(&m.to_le_bytes());
+                out[17..25].copy_from_slice(&n.to_le_bytes());
+                out[25..33].copy_from_slice(&k.to_le_bytes());
+                out[33] = u8::from(transpose_a);
+                out[34] = u8::from(transpose_b);
+                out[35] = accumulate as u8;
+            }
+        }
+        out
+    }
+
+    /// Zero-allocation canonical wire decoder shared by production `decode` and Kani proofs.
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, KernelPlanDecodeError> {
+        if bytes.len() < 9 {
+            return Err(KernelPlanDecodeError::Truncated);
+        }
+        if &bytes[0..4] != MAGIC_KERNEL_PLAN {
+            return Err(KernelPlanDecodeError::BadMagic);
+        }
+        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if ver != RIME_XLA_ABI_VERSION {
+            return Err(KernelPlanDecodeError::UnsupportedVersion(ver));
+        }
+        let parse_bool = |b: u8| match b {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(KernelPlanDecodeError::InvalidBool(other)),
+        };
+        match bytes[8] {
+            1 => {
+                if bytes.len() < KERNEL_PLAN_GEMM_LEAF_BYTES {
+                    return Err(KernelPlanDecodeError::Truncated);
+                }
+                if bytes.len() > KERNEL_PLAN_GEMM_LEAF_BYTES {
+                    return Err(KernelPlanDecodeError::TrailingBytes);
+                }
+                let m = u64::from_le_bytes([
+                    bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+                    bytes[16],
+                ]);
+                let n = u64::from_le_bytes([
+                    bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+                    bytes[24],
+                ]);
+                let k = u64::from_le_bytes([
+                    bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+                    bytes[32],
+                ]);
+                let transpose_a = parse_bool(bytes[33])?;
+                let transpose_b = parse_bool(bytes[34])?;
+                let accumulate = AccumulateMode::from_u8(bytes[35])
+                    .ok_or(KernelPlanDecodeError::UnknownTag(bytes[35]))?;
+                Ok(Self::GemmBf16Leaf {
+                    m,
+                    n,
+                    k,
+                    transpose_a,
+                    transpose_b,
+                    accumulate,
+                })
+            }
+            other => Err(KernelPlanDecodeError::UnknownTag(other)),
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        Ok(self.encode_fixed().to_vec())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        Self::decode_checked(bytes).map_err(|err| match err {
+            KernelPlanDecodeError::Truncated => XlaError::Wire("truncated KernelPlan frame".into()),
+            KernelPlanDecodeError::BadMagic => XlaError::Wire("bad KernelPlan magic".into()),
+            KernelPlanDecodeError::UnsupportedVersion(v) => XlaError::Wire(format!(
+                "unsupported KernelPlan ABI version {v} (expected {RIME_XLA_ABI_VERSION})"
+            )),
+            KernelPlanDecodeError::UnknownTag(t) => {
+                XlaError::Wire(format!("unknown KernelPlan tag {t}"))
+            }
+            KernelPlanDecodeError::InvalidBool(b) => {
+                XlaError::Wire(format!("invalid boolean byte {b} in KernelPlan"))
+            }
+            KernelPlanDecodeError::TrailingBytes => {
+                XlaError::Wire("trailing bytes in KernelPlan frame".into())
+            }
+        })
+    }
+}
+
+impl CompileKernelRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        let mut w = WireWriter::new(MAGIC_COMPILE_REQ);
+        w.write_bytes_bounded(&self.backend_config, MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        w.write_device_target(self.target);
+        w.write_tensors(&self.operands, false, "operands")?;
+        w.write_tensors(&self.results, false, "results")?;
+        w.write_aliases(&self.output_aliases)?;
+        w.write_opt_str(self.ptxas_path.as_deref())?;
+        w.write_opt_str(self.scratch_dir.as_deref())?;
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut r = WireReader::new(bytes, MAGIC_COMPILE_REQ)?;
+        let backend_config = r.read_bytes(MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        let target = r.read_device_target()?;
+
+        let op_count = r.read_bounded_count(MAX_TENSORS, 13, "operands")?;
+        let mut operands = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            operands.push(r.read_tensor_desc(false)?);
+        }
+
+        let res_count = r.read_bounded_count(MAX_TENSORS, 13, "results")?;
+        let mut results = Vec::with_capacity(res_count);
+        for _ in 0..res_count {
+            results.push(r.read_tensor_desc(false)?);
+        }
+
+        let output_aliases = r.read_aliases()?;
+        let ptxas_path = r.read_opt_str("ptxas_path")?;
+        let scratch_dir = r.read_opt_str("scratch_dir")?;
+        r.finish()?;
+        Ok(Self {
+            backend_config,
+            target,
+            operands,
+            results,
+            output_aliases,
+            ptxas_path,
+            scratch_dir,
+        })
+    }
+}
+
+impl CompileKernelResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        let mut w = WireWriter::new(MAGIC_COMPILE_RESP);
+        w.buf.extend_from_slice(&self.kernel_digest);
+        w.write_str(&self.entry_symbol)?;
+        match &self.payload {
+            CompiledKernelPayload::Ptx(ptx) => {
+                w.write_u8(0);
+                w.write_bytes_bounded(ptx.as_bytes(), MAX_WIRE_BYTES, "ptx payload")?;
+            }
+            CompiledKernelPayload::Cubin(cubin) => {
+                w.write_u8(1);
+                w.write_bytes_bounded(cubin, MAX_WIRE_BYTES, "cubin payload")?;
+            }
+        }
+        for d in self.grid_dims {
+            w.write_u32(d);
+        }
+        for d in self.block_dims {
+            w.write_u32(d);
+        }
+        for d in self.cluster_dims {
+            w.write_u32(d);
+        }
+        w.write_u32(self.shared_memory_bytes);
+
+        let bind_count = check_count(
+            self.buffer_arg_bindings.len(),
+            MAX_TENSORS,
+            "buffer_arg_bindings",
+        )?;
+        w.write_u32(bind_count);
+        for binding in &self.buffer_arg_bindings {
+            match *binding {
+                BufferBinding::Operand(idx) => {
+                    w.write_u8(0);
+                    w.write_u32(idx);
+                }
+                BufferBinding::Result(idx) => {
+                    w.write_u8(1);
+                    w.write_u32(idx);
+                }
+            }
+        }
+
+        let zero_count = check_count(
+            self.zeroed_output_indices.len(),
+            MAX_TENSORS,
+            "zeroed_output_indices",
+        )?;
+        w.write_u32(zero_count);
+        for &idx in &self.zeroed_output_indices {
+            w.write_u32(idx);
+        }
+
+        w.write_bool(self.use_pdl);
+        match self.metrics {
+            None => w.write_bool(false),
+            Some(m) => {
+                w.write_bool(true);
+                w.write_u32(m.registers);
+                w.write_u32(m.frame_bytes);
+            }
+        }
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+        let mut r = WireReader::new(bytes, MAGIC_COMPILE_RESP)?;
+        let kernel_digest = r.read_exact::<32>()?;
+        let entry_symbol = r.read_str("entry_symbol")?;
+        let payload = match r.read_u8()? {
+            0 => {
+                let raw = r.read_bytes(MAX_WIRE_BYTES, "ptx payload")?;
+                let text = String::from_utf8(raw)
+                    .map_err(|_| XlaError::Wire("ptx payload is not valid UTF-8".into()))?;
+                CompiledKernelPayload::Ptx(text)
+            }
+            1 => CompiledKernelPayload::Cubin(r.read_bytes(MAX_WIRE_BYTES, "cubin payload")?),
+            other => return Err(XlaError::Wire(format!("unknown payload tag {other}"))),
+        };
+        let grid_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+        let block_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+        let cluster_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+        let shared_memory_bytes = r.read_u32()?;
+
+        let bind_count = r.read_bounded_count(MAX_TENSORS, 5, "buffer_arg_bindings")?;
+        let mut buffer_arg_bindings = Vec::with_capacity(bind_count);
+        for _ in 0..bind_count {
+            let binding = match r.read_u8()? {
+                0 => BufferBinding::Operand(r.read_u32()?),
+                1 => BufferBinding::Result(r.read_u32()?),
+                other => {
+                    return Err(XlaError::Wire(format!(
+                        "unknown BufferBinding tag {other}"
+                    )));
+                }
+            };
+            buffer_arg_bindings.push(binding);
+        }
+
+        let zero_count = r.read_bounded_count(MAX_TENSORS, 4, "zeroed_output_indices")?;
+        let mut zeroed_output_indices = Vec::with_capacity(zero_count);
+        for _ in 0..zero_count {
+            zeroed_output_indices.push(r.read_u32()?);
+        }
+
+        let use_pdl = r.read_bool()?;
+        let metrics = if r.read_bool()? {
+            Some(KernelMetrics {
+                registers: r.read_u32()?,
+                frame_bytes: r.read_u32()?,
+            })
+        } else {
+            None
+        };
+        r.finish()?;
+        Ok(Self {
+            kernel_digest,
+            entry_symbol,
+            payload,
+            grid_dims,
+            block_dims,
+            cluster_dims,
+            shared_memory_bytes,
+            buffer_arg_bindings,
+            zeroed_output_indices,
+            use_pdl,
+            metrics,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_rejects_oversized_attr_list_empty_finalized_layout_and_bad_perm() {
+        let target = DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 160,
+            clock_mhz: 2032,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 132_120_576,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 8,
+        };
+        let bad_attr_req = RegionPlanRequest {
+            composite_name: "rime.gemm_bf16_leaf".into(),
+            composite_version: 1,
+            target,
+            operands: Vec::new(),
+            results: Vec::new(),
+            attrs: vec![("xs".into(), AttrValue::I64List(vec![0; MAX_ATTR_LIST_LEN + 1]))],
+            has_inplace_accumulator: false,
+        };
+        assert!(bad_attr_req.encode().is_err());
+
+        let empty_finalized = CompileKernelRequest {
+            backend_config: KernelPlan::GemmBf16Leaf {
+                m: 16,
+                n: 16,
+                k: 16,
+                transpose_a: false,
+                transpose_b: false,
+                accumulate: AccumulateMode::None,
+            }
+            .encode()
+            .unwrap(),
+            target,
+            operands: vec![TensorDesc {
+                dtype: Dtype::Bf16,
+                dims: vec![16, 16],
+                minor_to_major: Vec::new(),
+            }],
+            results: Vec::new(),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        };
+        assert!(empty_finalized.encode().is_err());
+
+        let bad_resp = RegionPlanResponse {
+            plan_digest: [0; 32],
+            custom_call_target: "__rime$kernel".into(),
+            operand_layouts: vec![vec![1, 1]],
+            result_layouts: Vec::new(),
+            output_aliases: Vec::new(),
+            backend_config: Vec::new(),
+        };
+        assert!(bad_resp.encode().is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn kani_minor_to_major_validation_bounded() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut arr = [0u32; 4];
+        for i in 0..len {
+            arr[i] = kani::any();
+        }
+        let ok = is_valid_minor_to_major(len, &arr[..len]);
+        if ok {
+            for i in 0..len {
+                assert!((arr[i] as usize) < len);
+                for j in (i + 1)..len {
+                    assert!(arr[i] != arr[j]);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_kernel_plan_decode_never_panics() {
+        let len: usize = kani::any();
+        kani::assume(len <= 40);
+        let buf: [u8; 40] = kani::any();
+        let _ = KernelPlan::decode_checked(&buf[..len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_kernel_plan_roundtrip_bijective() {
+        let acc_tag: u8 = kani::any();
+        kani::assume(acc_tag <= 2);
+        let plan = KernelPlan::GemmBf16Leaf {
+            m: kani::any(),
+            n: kani::any(),
+            k: kani::any(),
+            transpose_a: kani::any(),
+            transpose_b: kani::any(),
+            accumulate: AccumulateMode::from_u8(acc_tag).unwrap(),
+        };
+        let encoded = plan.encode_fixed();
+        let decoded = KernelPlan::decode_checked(&encoded).expect("encoded plan must decode");
+        assert_eq!(decoded, plan);
+    }
+}

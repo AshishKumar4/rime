@@ -320,6 +320,24 @@ pub fn lookup_named_root(egraph: &NativeEGraph, func: FuncId, name: &str) -> Opt
     Some(egraph.uf[si].find_const(row.out as u32))
 }
 
+/// Looks up the original concrete `OrigENode` ID registered under `func(name)`.
+pub fn lookup_named_root_orig_enode(
+    egraph: &NativeEGraph,
+    func: FuncId,
+    name: &str,
+) -> Option<u32> {
+    let &str_id = egraph.str_index.get(name)?;
+    let key = crate::egraph::TupleKey::from_slice(&[str_id as u64]);
+    let &row_idx = egraph.funcs[func as usize].key_to_row.get(&key)?;
+    let row = &egraph.funcs[func as usize].rows[row_idx];
+    if !row.alive {
+        return None;
+    }
+    egraph.fact_witnesses[row.witness_id as usize]
+        .orig_out
+        .map(|v| v as u32)
+}
+
 struct NativeNodeView<'a> {
     egraph: &'a NativeEGraph,
     facts: &'a NativePricingFacts,
@@ -1153,7 +1171,12 @@ mod tests {
         builtin_term_rulesets, cached_chunk_rulesets, compile_rule_spec,
     };
     use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
-    use crate::egraph::proof::{CertEmitter, JudgmentKind};
+    use crate::egraph::proof::{certify_enode_pair, certify_term_extraction};
+    use crate::validate::kernel::{
+        Aval, BinaryPrim, DtypeInfo, DtypeKind, ParamContract, ParamPrim, ReducePrim, TermContract,
+        UnaryPrim,
+    };
+    use crate::validate::replay::Level;
     use crate::scan_rules::ChunkSpec;
     use crate::schema::{FuncId, RelId};
 
@@ -1372,15 +1395,50 @@ mod tests {
             "native e-graph must prove (a*b)+(a*c) == a*(b+c)"
         );
 
-        let mut emitter = CertEmitter::new(&eg);
-        let goal_step = emitter
-            .prove_enodes_equal(root_enode, factored_enode)
-            .expect("proof forest must link input root and factored form");
-        let in_t = emitter.lower_enode(root_enode);
-        let out_t = emitter.lower_enode(factored_enode);
-        let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal_step);
-        assert!(cert.check_forward_pass(), "emitted EquationalCert must satisfy ref_step < cur_step");
-        assert!(!cert.term_args.is_empty(), "emitted EquationalCert must populate concrete subst/fact args");
+        let contract = TermContract {
+            dtypes: vec![DtypeInfo {
+                kind: DtypeKind::Float,
+                bits: 32,
+                real: 0,
+            }],
+            bool_dtype: 0,
+            leaves: vec![
+                Aval { dims: vec![64, 64], dtype: 0 },
+                Aval { dims: vec![64, 64], dtype: 0 },
+                Aval { dims: vec![64, 64], dtype: 0 },
+            ],
+            literals: Vec::new(),
+            states: Vec::new(),
+            params: vec![
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Mul),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Add),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+            ],
+            roots: Vec::new(),
+            trailing_roots: true,
+            rescaled: Vec::new(),
+            markers: false,
+            root_sides: None,
+        };
+        let frozen = crate::egraph::session::FrozenPremises::from_egraph_snapshot(&eg);
+        let (_, _, verdict) =
+            certify_enode_pair(&eg, &frozen, root_enode, factored_enode, contract, false)
+                .expect("Lean replay checker must verify (a*b)+(a*c) == a*(b+c)");
+        assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
+        assert!(verdict.step_count > 0);
     }
 
     #[test]
@@ -1540,14 +1598,21 @@ mod tests {
             .count();
         assert_eq!(binary_count, 2, "expected factored a*(b+c) with 2 TermBinary ops");
 
-        let mut emitter = CertEmitter::new(&sess.egraph);
-        let goal = emitter
-            .prove_enodes_equal(input_orig_enode, chosen_orig_enode)
-            .expect("cert links input to chosen");
-        let in_t = emitter.lower_enode(input_orig_enode);
-        let out_t = emitter.lower_enode(chosen_orig_enode);
-        let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal);
-        assert!(cert.check_forward_pass());
+        let contract = crate::validate::build_term_contract(&spec, None, false)
+            .expect("build TermContract");
+        let (_, _, verdict) = certify_term_extraction(
+            &sess.egraph,
+            &sess.frozen,
+            &bundle,
+            root_cls,
+            &extracted.chosen_by_class,
+            input_orig_enode,
+            contract,
+        )
+        .expect("Lean replay checker must certify extracted factored DAG");
+        assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
+        assert_eq!(verdict.input_unions_used, 0);
+        let _ = chosen_orig_enode;
         // Factored form `a * (b + c)` uses 2 binary ops instead of 3, so operations = 2 * 64 * 64.
         assert_eq!(native_work.operations, 2.0 * 64.0 * 64.0);
         assert!(native_extra.is_zero());
@@ -1724,14 +1789,39 @@ mod tests {
         let log1p_cls = s.egraph.uf[0].find_const(log1p_root) as usize;
         assert_eq!(facts.term_shapes[log1p_cls].as_deref(), Some(&[32][..]));
 
-        let mut emitter = CertEmitter::new(&s.egraph);
-        let goal = emitter
-            .prove_enodes_equal(root_enode, div_enode)
-            .expect("proof forest must connect exp(x-(m+log(t))) to exp(x-m)/t");
-        let in_t = emitter.lower_enode(root_enode);
-        let out_t = emitter.lower_enode(div_enode);
-        let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal);
-        assert!(cert.check_forward_pass());
+        let contract = TermContract {
+            dtypes: vec![DtypeInfo {
+                kind: DtypeKind::Float,
+                bits: 32,
+                real: 0,
+            }],
+            bool_dtype: 0,
+            leaves: vec![
+                Aval { dims: vec![32, 64], dtype: 0 },
+                Aval { dims: vec![32, 64], dtype: 0 },
+                Aval { dims: vec![32, 64], dtype: 0 },
+            ],
+            literals: vec![Aval { dims: Vec::new(), dtype: 0 }],
+            states: Vec::new(),
+            params: vec![
+                ParamContract { prim: ParamPrim::Unary(UnaryPrim::Log), axes: Vec::new(), dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+                ParamContract { prim: ParamPrim::Binary(BinaryPrim::Add), axes: Vec::new(), dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+                ParamContract { prim: ParamPrim::Binary(BinaryPrim::Sub), axes: Vec::new(), dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+                ParamContract { prim: ParamPrim::Unary(UnaryPrim::Exp), axes: Vec::new(), dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+                ParamContract { prim: ParamPrim::Reduce(ReducePrim::Sum), axes: vec![1], dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+                ParamContract { prim: ParamPrim::Binary(BinaryPrim::Div), axes: Vec::new(), dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+                ParamContract { prim: ParamPrim::Unary(UnaryPrim::Log1p), axes: Vec::new(), dims: Vec::new(), out_dtype: None, exponent: 0, dot: None },
+            ],
+            roots: Vec::new(),
+            trailing_roots: true,
+            rescaled: Vec::new(),
+            markers: false,
+            root_sides: None,
+        };
+        let (_, _, verdict) =
+            certify_enode_pair(&s.egraph, &s.frozen, root_enode, div_enode, contract, false)
+                .expect("Lean replay checker must verify exp(x-(m+log(t))) == exp(x-m)/t");
+        assert_eq!(verdict.claim_levels, vec![Level::Bounded]);
     }
 
     #[test]

@@ -5,14 +5,25 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
+use rime_facts::bounds::{
+    select_candidates, CandidateSelection, ResidualCalibrator, ResidualCell, ResidualEstimate,
+    ResidualObservation, SkuBounds, WorkloadDemands,
+};
 use rime_facts::catalog::{
-    self, Architecture, Clocked, Control, Measured, Multiprocessor, RegisterRaises, SETMAXNREG,
-    TargetSpec,
+    self, Architecture, ArchitectureRates, CatalogTarget, Clocked, Control, FactProvenance,
+    IsaLegality, Measured, Multiprocessor, ProvenanceDep, RegisterRaises, SETMAXNREG, TargetSpec,
+};
+use rime_facts::{Provenance, ProvenanceKind, UnitKind};
+
+type PyProvenanceRow = (String, String, String, String, String);
+use rime_facts::gbdt::{
+    self, GbdtConfig, GbdtEnsemble, GbdtMember, LaunchFeatureInput, RegressionTree, TreeNode,
 };
 use rime_facts::nvgpu_lean;
 use rime_facts::op_work::{self, DotArithmeticSpec, FormsTable, OpWorkRequest};
@@ -20,6 +31,193 @@ use rime_facts::work::{
     self, Chain, FusedSchedule, KernelFormsKind, PricedTarget, Rate, Rates, Serial, UnitSeconds,
     WalkSchedule, Work,
 };
+
+struct ArgReader<'a, 'py> {
+    cls_name: &'static str,
+    args: &'a Bound<'py, PyTuple>,
+    kwargs: Option<&'a Bound<'py, PyDict>>,
+    seen: usize,
+    used_kw: usize,
+}
+
+impl<'a, 'py> ArgReader<'a, 'py> {
+    fn new(
+        cls_name: &'static str,
+        args: &'a Bound<'py, PyTuple>,
+        kwargs: Option<&'a Bound<'py, PyDict>>,
+        max_pos: usize,
+    ) -> PyResult<Self> {
+        if args.len() > max_pos {
+            return Err(PyTypeError::new_err(format!(
+                "{cls_name}() takes at most {max_pos} positional arguments ({} given)",
+                args.len()
+            )));
+        }
+        Ok(Self {
+            cls_name,
+            args,
+            kwargs,
+            seen: 0,
+            used_kw: 0,
+        })
+    }
+
+    fn next_raw(&mut self, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let idx = self.seen;
+        self.seen += 1;
+        let pos_val = if idx < self.args.len() {
+            Some(self.args.get_item(idx)?)
+        } else {
+            None
+        };
+        let kw_val = match self.kwargs {
+            Some(kw) => kw.get_item(name)?,
+            None => None,
+        };
+        if pos_val.is_some() && kw_val.is_some() {
+            return Err(PyTypeError::new_err(format!(
+                "{}() got multiple values for argument {name:?}",
+                self.cls_name
+            )));
+        }
+        if kw_val.is_some() {
+            self.used_kw += 1;
+            Ok(kw_val)
+        } else {
+            Ok(pos_val)
+        }
+    }
+
+    fn next_or<T: FromPyObject<'py>>(&mut self, name: &str, default: T) -> PyResult<T> {
+        match self.next_raw(name)? {
+            Some(v) => v.extract(),
+            None => Ok(default),
+        }
+    }
+
+    fn finish(self, allowed: &[&str]) -> PyResult<()> {
+        if let Some(kw) = self.kwargs
+            && kw.len() != self.used_kw
+        {
+            for (k, _) in kw.iter() {
+                let name: String = k.extract()?;
+                if !allowed.contains(&name.as_str()) {
+                    return Err(PyTypeError::new_err(format!(
+                        "{}() got an unexpected keyword argument {name:?}",
+                        self.cls_name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extract_rate_map(obj: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, i64>> {
+    let mut out = BTreeMap::new();
+    for pair in obj.call_method0("items")?.try_iter()? {
+        let (k, v): (String, i64) = pair?.extract()?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+fn read_named_field<'py, T: FromPyObject<'py>>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        match dict.get_item(name)? {
+            Some(val) => val.extract(),
+            None => Err(PyValueError::new_err(format!("missing field {name:?}"))),
+        }
+    } else {
+        obj.getattr(name)?.extract()
+    }
+}
+
+fn check_allowed_dict_keys(obj: &Bound<'_, PyAny>, allowed: &[&str], kind: &str) -> PyResult<()> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        for (k, _) in dict.iter() {
+            let name: String = k.extract()?;
+            if !allowed.contains(&name.as_str()) {
+                return Err(PyTypeError::new_err(format!(
+                    "{kind} got unexpected field {name:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_named_map<T>(
+    obj: Option<&Bound<'_, PyAny>>,
+    parse: impl Fn(&Bound<'_, PyAny>) -> PyResult<T>,
+) -> PyResult<BTreeMap<String, T>> {
+    let mut out = BTreeMap::new();
+    let Some(mapping) = obj else {
+        return Ok(out);
+    };
+    for pair in mapping.call_method0("items")?.try_iter()? {
+        let (k, v): (String, Bound<'_, PyAny>) = pair?.extract()?;
+        out.insert(k, parse(&v)?);
+    }
+    Ok(out)
+}
+
+macro_rules! define_named_py_codec {
+    ($ty:ident, $label:expr, $to_dict:ident, $extract:ident, [ $($field:ident),+ $(,)? ]) => {
+        fn $to_dict<'py>(py: Python<'py>, value: &$ty) -> PyResult<Bound<'py, PyDict>> {
+            let d = PyDict::new(py);
+            $( d.set_item(stringify!($field), value.$field)?; )+
+            Ok(d)
+        }
+
+        fn $extract(obj: &Bound<'_, PyAny>) -> PyResult<$ty> {
+            const ALLOWED: &[&str] = &[ $( stringify!($field) ),+ ];
+            check_allowed_dict_keys(obj, ALLOWED, $label)?;
+            Ok($ty {
+                $( $field: read_named_field(obj, stringify!($field))?, )+
+            })
+        }
+    };
+}
+
+define_named_py_codec!(
+    Measured,
+    "Measured",
+    measured_to_pydict,
+    extract_measured,
+    [
+        fixed,
+        bytes_per_second,
+        launch,
+        handoff,
+        loaded_clock,
+        l2_bytes_per_second,
+        copy,
+        summed_walks,
+    ]
+);
+
+define_named_py_codec!(
+    Clocked,
+    "Clocked",
+    clocked_to_pydict,
+    extract_clocked,
+    [
+        step,
+        kernel_step,
+        product,
+        barrier,
+        copy,
+        mma,
+        fence,
+        store,
+        store_reduce,
+        gather,
+    ]
+);
 
 fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
@@ -1270,23 +1468,993 @@ impl PySerial {
     }
 }
 
+#[pyclass(name = "Architecture", module = "_rime", frozen)]
+#[derive(Clone)]
+pub struct PyArchitecture {
+    pub inner: Architecture,
+}
+
+#[pymethods]
+impl PyArchitecture {
+    #[new]
+    #[pyo3(signature = (*args, **kwargs))]
+    fn new(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        const FIELDS: &[&str] = &[
+            "issuers",
+            "tensor_rates",
+            "multiprocessor",
+            "vector_per_clock",
+            "exponentials_per_clock",
+            "integer_per_clock",
+            "integer_multiply_adds_per_clock",
+            "global_reduction_requests_per_clock",
+            "whole_reduction_requests_per_clock",
+            "pair_reduction_requests_per_clock",
+            "l2_reduction_bytes_per_clock",
+            "l2_shares_reductions",
+            "control",
+            "tma",
+            "dependent_launch",
+            "tmem_columns",
+            "scoped_vmem",
+            "vmem_bytes",
+            "deep_left_copy",
+            "cluster",
+            "portable_max_cluster_ctas",
+            "nonportable_max_cluster_ctas",
+            "block_scales",
+            "float16",
+            "fp32_by_bf16_precise",
+            "accurate_exp",
+        ];
+        let mut r = ArgReader::new("Architecture", args, kwargs, FIELDS.len())?;
+        let issuers: Vec<String> = match r.next_raw("issuers")? {
+            Some(v) => v.extract()?,
+            None => {
+                return Err(PyTypeError::new_err(
+                    "Architecture() missing required argument 'issuers'",
+                ));
+            }
+        };
+        let tensor_rates = match r.next_raw("tensor_rates")? {
+            Some(v) => extract_rate_map(&v)?,
+            None => BTreeMap::new(),
+        };
+        let multiprocessor: Option<Multiprocessor> = match r.next_raw("multiprocessor")? {
+            Some(v) if v.is_none() => None,
+            Some(v) => Some(v.extract::<PyMultiprocessor>()?.inner),
+            None => Some(Multiprocessor::default()),
+        };
+        let vector_per_clock = r.next_or("vector_per_clock", None)?;
+        let exponentials_per_clock = r.next_or("exponentials_per_clock", None)?;
+        let integer_per_clock = r.next_or("integer_per_clock", None)?;
+        let integer_multiply_adds_per_clock = r.next_or("integer_multiply_adds_per_clock", None)?;
+        let global_reduction_requests_per_clock =
+            r.next_or("global_reduction_requests_per_clock", None)?;
+        let whole_reduction_requests_per_clock =
+            r.next_or("whole_reduction_requests_per_clock", None)?;
+        let pair_reduction_requests_per_clock =
+            r.next_or("pair_reduction_requests_per_clock", None)?;
+        let l2_reduction_bytes_per_clock = r.next_or("l2_reduction_bytes_per_clock", None)?;
+        let l2_shares_reductions = r.next_or("l2_shares_reductions", false)?;
+        let control: Option<PyControl> = r.next_or("control", None)?;
+        let tma = r.next_or("tma", false)?;
+        let dependent_launch = r.next_or("dependent_launch", false)?;
+        let tmem_columns = r.next_or("tmem_columns", None)?;
+        let scoped_vmem = r.next_or("scoped_vmem", None)?;
+        let vmem_bytes = r.next_or("vmem_bytes", None)?;
+        let deep_left_copy = r.next_or("deep_left_copy", 1.0)?;
+        let cluster = r.next_or("cluster", 1)?;
+        let portable_max_cluster_ctas = r.next_or("portable_max_cluster_ctas", 1)?;
+        let nonportable_max_cluster_ctas = r.next_or("nonportable_max_cluster_ctas", 1)?;
+        let block_scales = r.next_or("block_scales", false)?;
+        let float16 = r.next_or("float16", true)?;
+        let fp32_by_bf16_precise = r.next_or("fp32_by_bf16_precise", true)?;
+        let accurate_exp = r.next_or("accurate_exp", true)?;
+        r.finish(FIELDS)?;
+
+        Ok(Self {
+            inner: Architecture {
+                legality: IsaLegality {
+                    issuers,
+                    tma,
+                    dependent_launch,
+                    tmem_columns,
+                    scoped_vmem,
+                    vmem_bytes,
+                    deep_left_copy,
+                    cluster,
+                    portable_max_cluster_ctas,
+                    nonportable_max_cluster_ctas,
+                    block_scales,
+                    float16,
+                    fp32_by_bf16_precise,
+                    accurate_exp,
+                },
+                rates: ArchitectureRates {
+                    tensor_rates,
+                    vector_per_clock,
+                    exponentials_per_clock,
+                    integer_per_clock,
+                    integer_multiply_adds_per_clock,
+                    global_reduction_requests_per_clock,
+                    whole_reduction_requests_per_clock,
+                    pair_reduction_requests_per_clock,
+                    l2_reduction_bytes_per_clock,
+                    l2_shares_reductions,
+                },
+                multiprocessor,
+                control: control.map(|c| c.inner),
+            },
+        })
+    }
+
+    #[getter]
+    fn issuers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.inner.legality.issuers)
+    }
+    #[getter]
+    fn tensor_rates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let dict = (&self.inner.rates.tensor_rates).into_pyobject(py)?;
+        py.import("types")?
+            .getattr("MappingProxyType")?
+            .call1((dict,))
+    }
+    #[getter]
+    fn multiprocessor(&self) -> Option<PyMultiprocessor> {
+        self.inner
+            .multiprocessor
+            .map(|inner| PyMultiprocessor { inner })
+    }
+    #[getter] fn vector_per_clock(&self) -> Option<f64> { self.inner.rates.vector_per_clock }
+    #[getter] fn exponentials_per_clock(&self) -> Option<f64> { self.inner.rates.exponentials_per_clock }
+    #[getter] fn integer_per_clock(&self) -> Option<f64> { self.inner.rates.integer_per_clock }
+    #[getter] fn integer_multiply_adds_per_clock(&self) -> Option<f64> { self.inner.rates.integer_multiply_adds_per_clock }
+    #[getter] fn global_reduction_requests_per_clock(&self) -> Option<f64> { self.inner.rates.global_reduction_requests_per_clock }
+    #[getter] fn whole_reduction_requests_per_clock(&self) -> Option<f64> { self.inner.rates.whole_reduction_requests_per_clock }
+    #[getter] fn pair_reduction_requests_per_clock(&self) -> Option<f64> { self.inner.rates.pair_reduction_requests_per_clock }
+    #[getter] fn l2_reduction_bytes_per_clock(&self) -> Option<f64> { self.inner.rates.l2_reduction_bytes_per_clock }
+    #[getter] fn l2_shares_reductions(&self) -> bool { self.inner.rates.l2_shares_reductions }
+    #[getter]
+    fn control(&self) -> Option<PyControl> {
+        self.inner.control.map(|inner| PyControl { inner })
+    }
+    #[getter] fn tma(&self) -> bool { self.inner.legality.tma }
+    #[getter] fn dependent_launch(&self) -> bool { self.inner.legality.dependent_launch }
+    #[getter] fn tmem_columns(&self) -> Option<i64> { self.inner.legality.tmem_columns }
+    #[getter] fn scoped_vmem(&self) -> Option<i64> { self.inner.legality.scoped_vmem }
+    #[getter] fn vmem_bytes(&self) -> Option<i64> { self.inner.legality.vmem_bytes }
+    #[getter] fn deep_left_copy(&self) -> f64 { self.inner.legality.deep_left_copy }
+    #[getter] fn cluster(&self) -> i64 { self.inner.legality.cluster }
+    #[getter] fn portable_max_cluster_ctas(&self) -> i64 { self.inner.legality.portable_max_cluster_ctas }
+    #[getter] fn nonportable_max_cluster_ctas(&self) -> i64 { self.inner.legality.nonportable_max_cluster_ctas }
+    #[getter] fn block_scales(&self) -> bool { self.inner.legality.block_scales }
+    #[getter] fn float16(&self) -> bool { self.inner.legality.float16 }
+    #[getter] fn fp32_by_bf16_precise(&self) -> bool { self.inner.legality.fp32_by_bf16_precise }
+    #[getter] fn accurate_exp(&self) -> bool { self.inner.legality.accurate_exp }
+
+    #[getter]
+    fn family(&self) -> Option<&str> {
+        self.inner.family()
+    }
+    #[getter]
+    fn wgmma(&self) -> bool {
+        self.inner.wgmma()
+    }
+    #[getter]
+    fn fp8(&self) -> bool {
+        self.inner.fp8()
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyArchitecture>>()
+            .is_ok_and(|o| self.inner == o.inner)
+    }
+
+    fn __hash__(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let l = &self.inner.legality;
+        let r = &self.inner.rates;
+        l.issuers.hash(&mut h);
+        for (k, v) in &r.tensor_rates {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        hash_opt_f64(&mut h, r.vector_per_clock);
+        hash_opt_f64(&mut h, r.exponentials_per_clock);
+        hash_opt_f64(&mut h, r.integer_per_clock);
+        hash_opt_f64(&mut h, r.integer_multiply_adds_per_clock);
+        hash_opt_f64(&mut h, r.global_reduction_requests_per_clock);
+        hash_opt_f64(&mut h, r.whole_reduction_requests_per_clock);
+        hash_opt_f64(&mut h, r.pair_reduction_requests_per_clock);
+        hash_opt_f64(&mut h, r.l2_reduction_bytes_per_clock);
+        r.l2_shares_reductions.hash(&mut h);
+        l.tma.hash(&mut h);
+        l.dependent_launch.hash(&mut h);
+        l.tmem_columns.hash(&mut h);
+        l.scoped_vmem.hash(&mut h);
+        l.vmem_bytes.hash(&mut h);
+        hash_f64(&mut h, l.deep_left_copy);
+        l.cluster.hash(&mut h);
+        l.portable_max_cluster_ctas.hash(&mut h);
+        l.nonportable_max_cluster_ctas.hash(&mut h);
+        l.block_scales.hash(&mut h);
+        l.float16.hash(&mut h);
+        l.fp32_by_bf16_precise.hash(&mut h);
+        l.accurate_exp.hash(&mut h);
+        h.finish()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyArchitecture>();
+        let l = &self.inner.legality;
+        let r = &self.inner.rates;
+        let mp = self.inner.multiprocessor.map(|inner| PyMultiprocessor { inner });
+        let ctrl = self.inner.control.map(|inner| PyControl { inner });
+        let args = PyTuple::new(
+            py,
+            [
+                PyTuple::new(py, &l.issuers)?.into_any(),
+                (&r.tensor_rates).into_pyobject(py)?.into_any(),
+                mp.into_pyobject(py)?.into_any(),
+                r.vector_per_clock.into_pyobject(py)?.into_any(),
+                r.exponentials_per_clock.into_pyobject(py)?.into_any(),
+                r.integer_per_clock.into_pyobject(py)?.into_any(),
+                r.integer_multiply_adds_per_clock.into_pyobject(py)?.into_any(),
+                r.global_reduction_requests_per_clock.into_pyobject(py)?.into_any(),
+                r.whole_reduction_requests_per_clock.into_pyobject(py)?.into_any(),
+                r.pair_reduction_requests_per_clock.into_pyobject(py)?.into_any(),
+                r.l2_reduction_bytes_per_clock.into_pyobject(py)?.into_any(),
+                r.l2_shares_reductions.into_pyobject(py)?.to_owned().into_any(),
+                ctrl.into_pyobject(py)?.into_any(),
+                l.tma.into_pyobject(py)?.to_owned().into_any(),
+                l.dependent_launch.into_pyobject(py)?.to_owned().into_any(),
+                l.tmem_columns.into_pyobject(py)?.into_any(),
+                l.scoped_vmem.into_pyobject(py)?.into_any(),
+                l.vmem_bytes.into_pyobject(py)?.into_any(),
+                l.deep_left_copy.into_pyobject(py)?.into_any(),
+                l.cluster.into_pyobject(py)?.into_any(),
+                l.portable_max_cluster_ctas.into_pyobject(py)?.into_any(),
+                l.nonportable_max_cluster_ctas.into_pyobject(py)?.into_any(),
+                l.block_scales.into_pyobject(py)?.to_owned().into_any(),
+                l.float16.into_pyobject(py)?.to_owned().into_any(),
+                l.fp32_by_bf16_precise.into_pyobject(py)?.to_owned().into_any(),
+                l.accurate_exp.into_pyobject(py)?.to_owned().into_any(),
+            ],
+        )?;
+        (cls, args).into_pyobject(py)
+    }
+}
+
+#[pyclass(name = "ResidualEstimate", module = "_rime", frozen)]
+#[derive(Clone, Copy)]
+pub struct PyResidualEstimate {
+    pub inner: ResidualEstimate,
+}
+
+#[pymethods]
+impl PyResidualEstimate {
+    #[staticmethod]
+    fn from_lognormal(physics_seconds: f64, log_mu: f64, log_sigma: f64) -> PyResult<Self> {
+        let inner = ResidualEstimate::from_lognormal(physics_seconds, log_mu, log_sigma)
+            .map_err(val_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter] fn physics_seconds(&self) -> f64 { self.inner.physics_seconds }
+    #[getter] fn mu_seconds(&self) -> f64 { self.inner.mu_seconds }
+    #[getter] fn sigma_seconds(&self) -> f64 { self.inner.sigma_seconds }
+    #[getter] fn log_mu(&self) -> f64 { self.inner.log_mu }
+    #[getter] fn log_sigma(&self) -> f64 { self.inner.log_sigma }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyResidualEstimate>>()
+            .is_ok_and(|o| self.inner == o.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
+#[pyclass(name = "CandidateSelection", module = "_rime", frozen)]
+#[derive(Clone)]
+pub struct PyCandidateSelection {
+    pub inner: CandidateSelection,
+}
+
+#[pymethods]
+impl PyCandidateSelection {
+    #[getter] fn prob_best(&self) -> Vec<f64> { self.inner.prob_best.clone() }
+    #[getter] fn expected_regret(&self) -> Vec<f64> { self.inner.expected_regret.clone() }
+    #[getter] fn best_regret_index(&self) -> usize { self.inner.best_regret_index }
+    #[getter] fn shortlist(&self) -> Vec<usize> { self.inner.shortlist.clone() }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyCandidateSelection>>()
+            .is_ok_and(|o| self.inner == o.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
+#[pyclass(name = "ResidualCalibrator", module = "_rime", frozen)]
+#[derive(Clone)]
+pub struct PyResidualCalibrator {
+    pub inner: ResidualCalibrator,
+}
+
+fn gbdt_to_pydict<'py>(py: Python<'py>, g: &GbdtEnsemble) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("feature_dim", g.feature_dim)?;
+    d.set_item("oob_var", g.oob_var)?;
+    d.set_item("min_target", g.min_target)?;
+    d.set_item("max_target", g.max_target)?;
+    let members = PyList::empty(py);
+    for m in &g.members {
+        let md = PyDict::new(py);
+        md.set_item("base_score", m.base_score)?;
+        let trees = PyList::empty(py);
+        for t in &m.trees {
+            let nodes: Vec<(u16, u16, u16, f64)> = t
+                .nodes
+                .iter()
+                .map(|n| (n.feature, n.left, n.right, n.value))
+                .collect();
+            trees.append(nodes)?;
+        }
+        md.set_item("trees", trees)?;
+        members.append(md)?;
+    }
+    d.set_item("members", members)?;
+    Ok(d)
+}
+
+fn extract_seq<'py>(
+    obj: &Bound<'py, PyAny>,
+    expected_len: usize,
+    label: &str,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut elems = Vec::with_capacity(expected_len);
+    for item in obj.try_iter()? {
+        elems.push(item?);
+    }
+    if elems.len() != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{label} must have length {expected_len}, got {}",
+            elems.len()
+        )));
+    }
+    Ok(elems)
+}
+
+fn extract_gbdt(obj: &Bound<'_, PyAny>) -> PyResult<GbdtEnsemble> {
+    let d = obj.downcast::<PyDict>()?;
+    let feature_dim: usize = d
+        .get_item("feature_dim")?
+        .ok_or_else(|| val_err("gbdt dict missing 'feature_dim'"))?
+        .extract()?;
+    let oob_var: f64 = d
+        .get_item("oob_var")?
+        .ok_or_else(|| val_err("gbdt dict missing 'oob_var'"))?
+        .extract()?;
+    let min_target: f64 = d
+        .get_item("min_target")?
+        .ok_or_else(|| val_err("gbdt dict missing 'min_target'"))?
+        .extract()?;
+    let max_target: f64 = d
+        .get_item("max_target")?
+        .ok_or_else(|| val_err("gbdt dict missing 'max_target'"))?
+        .extract()?;
+    let members_any = d
+        .get_item("members")?
+        .ok_or_else(|| val_err("gbdt dict missing 'members'"))?;
+    let mut members = Vec::new();
+    for item in members_any.try_iter()? {
+        let item = item?;
+        let md = item.downcast::<PyDict>()?;
+        let base_score: f64 = md
+            .get_item("base_score")?
+            .ok_or_else(|| val_err("gbdt member missing 'base_score'"))?
+            .extract()?;
+        let trees_any = md
+            .get_item("trees")?
+            .ok_or_else(|| val_err("gbdt member missing 'trees'"))?;
+        let mut trees = Vec::new();
+        for t_item in trees_any.try_iter()? {
+            let mut nodes = Vec::new();
+            for n_item in t_item?.try_iter()? {
+                let elems = extract_seq(&n_item?, 4, "tree node")?;
+                nodes.push(TreeNode {
+                    feature: elems[0].extract()?,
+                    left: elems[1].extract()?,
+                    right: elems[2].extract()?,
+                    value: elems[3].extract()?,
+                });
+            }
+            trees.push(RegressionTree { nodes });
+        }
+        members.push(GbdtMember { base_score, trees });
+    }
+    GbdtEnsemble::from_parts(feature_dim, oob_var, min_target, max_target, members).map_err(val_err)
+}
+
+fn parse_residual_observations(
+    observations: &Bound<'_, PyAny>,
+) -> PyResult<Vec<ResidualObservation>> {
+    let mut parsed = Vec::new();
+    for item in observations.try_iter()? {
+        let item = item?;
+        let mut elems = Vec::with_capacity(6);
+        for field in item.try_iter()? {
+            elems.push(field?);
+        }
+        let len = elems.len();
+        if !(4..=6).contains(&len) {
+            return Err(PyValueError::new_err(format!(
+                "each observation must be a 4-tuple (sku, family, physics_s, observed_s), 5-tuple with features, or 6-tuple with base_is_rime; got length {len}"
+            )));
+        }
+        let sku: String = elems[0].extract()?;
+        let family: String = elems[1].extract()?;
+        let physics_seconds: f64 = elems[2].extract()?;
+        let observed_seconds: f64 = elems[3].extract()?;
+        let features: Option<Vec<f64>> = if len >= 5 {
+            elems[4].extract()?
+        } else {
+            None
+        };
+        let base_is_rime: bool = if len == 6 {
+            let explicit: bool = elems[5].extract()?;
+            if let Some(ref f) = features {
+                let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
+                if explicit != feat_rime {
+                    return Err(PyValueError::new_err(format!(
+                        "observation base_is_rime={explicit} contradicts features[rime_priced]={}",
+                        f[gbdt::RIME_PRICED_FEATURE_IDX]
+                    )));
+                }
+            }
+            explicit
+        } else if let Some(ref f) = features {
+            gbdt::features_indicate_rime_base(f).map_err(val_err)?
+        } else {
+            false
+        };
+        parsed.push(ResidualObservation {
+            sku,
+            family,
+            physics_seconds,
+            observed_seconds,
+            features,
+            base_is_rime,
+        });
+    }
+    Ok(parsed)
+}
+
+#[pymethods]
+impl PyResidualCalibrator {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        global_bias=0.0,
+        global_var=0.0,
+        global_count=0,
+        min_log_residual=0.0,
+        max_log_residual=0.0,
+        sku_cells=vec![],
+        family_cells=vec![],
+        pair_cells=vec![],
+        feature_cell_counts=vec![],
+        min_gbdt_cell_rows=8,
+        gbdt=None
+    ))]
+    fn new(
+        global_bias: f64,
+        global_var: f64,
+        global_count: u64,
+        min_log_residual: f64,
+        max_log_residual: f64,
+        sku_cells: Vec<(String, f64, f64, u64)>,
+        family_cells: Vec<(String, f64, f64, u64)>,
+        pair_cells: Vec<(String, String, f64, f64, u64)>,
+        feature_cell_counts: Vec<(String, String, u64)>,
+        min_gbdt_cell_rows: u64,
+        gbdt: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let skus = sku_cells
+            .into_iter()
+            .map(|(k, bias, variance, count)| (k, ResidualCell { bias, variance, count }))
+            .collect();
+        let families = family_cells
+            .into_iter()
+            .map(|(k, bias, variance, count)| (k, ResidualCell { bias, variance, count }))
+            .collect();
+        let pairs = pair_cells
+            .into_iter()
+            .map(|(s, f, bias, variance, count)| ((s, f), ResidualCell { bias, variance, count }))
+            .collect();
+        let feat_counts = feature_cell_counts
+            .into_iter()
+            .map(|(s, f, cnt)| ((s, f), cnt))
+            .collect();
+        let gbdt_model = gbdt.map(extract_gbdt).transpose()?;
+        let inner = ResidualCalibrator::from_cells_with_gbdt(
+            global_bias,
+            global_var,
+            global_count,
+            min_log_residual,
+            max_log_residual,
+            skus,
+            families,
+            pairs,
+            feat_counts,
+            min_gbdt_cell_rows,
+            gbdt_model,
+        )
+        .map_err(val_err)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn pure_physics() -> Self {
+        Self {
+            inner: ResidualCalibrator::pure_physics(),
+        }
+    }
+
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        observations,
+        prior_weight=1.0,
+        family_shrinkage=3.0,
+        sku_shrinkage=3.0,
+        cell_shrinkage=5.0,
+        var_prior_weight=4.0,
+        min_gbdt_cell_rows=8,
+        gbdt_members=16,
+        gbdt_max_trees=160,
+        gbdt_learning_rate=0.05,
+        gbdt_max_leaf_nodes=15,
+        gbdt_max_depth=6,
+        gbdt_min_samples_leaf=8,
+        gbdt_l2=1.0,
+        gbdt_max_bins=64,
+        gbdt_seed=0
+    ))]
+    fn fit(
+        observations: &Bound<'_, PyAny>,
+        prior_weight: f64,
+        family_shrinkage: f64,
+        sku_shrinkage: f64,
+        cell_shrinkage: f64,
+        var_prior_weight: f64,
+        min_gbdt_cell_rows: u64,
+        gbdt_members: usize,
+        gbdt_max_trees: usize,
+        gbdt_learning_rate: f64,
+        gbdt_max_leaf_nodes: usize,
+        gbdt_max_depth: usize,
+        gbdt_min_samples_leaf: usize,
+        gbdt_l2: f64,
+        gbdt_max_bins: usize,
+        gbdt_seed: u64,
+    ) -> PyResult<Self> {
+        let parsed = parse_residual_observations(observations)?;
+        let cfg = GbdtConfig {
+            num_members: gbdt_members,
+            max_trees: gbdt_max_trees,
+            learning_rate: gbdt_learning_rate,
+            max_leaf_nodes: gbdt_max_leaf_nodes,
+            max_depth: gbdt_max_depth,
+            min_samples_leaf: gbdt_min_samples_leaf,
+            l2_regularization: gbdt_l2,
+            max_bins: gbdt_max_bins,
+            min_cell_rows: min_gbdt_cell_rows,
+            seed: gbdt_seed,
+        };
+        let inner = ResidualCalibrator::fit_with_gbdt(
+            &parsed,
+            prior_weight,
+            family_shrinkage,
+            sku_shrinkage,
+            cell_shrinkage,
+            var_prior_weight,
+            &cfg,
+        )
+        .map_err(val_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter] fn global_bias(&self) -> f64 { self.inner.global_bias }
+    #[getter] fn global_var(&self) -> f64 { self.inner.global_var }
+    #[getter] fn global_count(&self) -> u64 { self.inner.global_count }
+    #[getter] fn min_log_residual(&self) -> f64 { self.inner.min_log_residual }
+    #[getter] fn max_log_residual(&self) -> f64 { self.inner.max_log_residual }
+    #[getter] fn has_gbdt(&self) -> bool { self.inner.gbdt.is_some() }
+    #[getter] fn feature_dim(&self) -> Option<usize> { self.inner.gbdt.as_ref().map(|g| g.feature_dim) }
+    #[getter] fn min_gbdt_cell_rows(&self) -> u64 { self.inner.min_gbdt_cell_rows }
+    #[getter]
+    fn feature_cell_counts(&self) -> BTreeMap<(String, String), u64> {
+        self.inner.feature_cell_counts.clone()
+    }
+    #[getter]
+    fn sku_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
+        self.inner
+            .sku_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect()
+    }
+    #[getter]
+    fn family_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
+        self.inner
+            .family_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect()
+    }
+    #[getter]
+    fn pair_cells(&self) -> BTreeMap<(String, String), (f64, f64, u64)> {
+        self.inner
+            .pair_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect()
+    }
+
+    #[pyo3(signature = (sku=None, family=None, features=None, base_is_rime=None))]
+    fn gbdt_active_for(
+        &self,
+        sku: Option<&str>,
+        family: Option<&str>,
+        features: Option<Vec<f64>>,
+        base_is_rime: Option<bool>,
+    ) -> PyResult<bool> {
+        let effective_rime = match (features.as_deref(), base_is_rime) {
+            (Some(f), explicit) => {
+                let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
+                if let Some(exp) = explicit
+                    && exp != feat_rime
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "gbdt_active_for base_is_rime={exp} contradicts features[rime_priced]={}",
+                        f[gbdt::RIME_PRICED_FEATURE_IDX]
+                    )));
+                }
+                feat_rime
+            }
+            (None, explicit) => explicit.unwrap_or(true),
+        };
+        Ok(effective_rime && self.inner.gbdt_active_for(sku, family))
+    }
+
+    #[pyo3(signature = (physics_seconds, sku=None, family=None, features=None, base_is_rime=None))]
+    fn predict(
+        &self,
+        physics_seconds: f64,
+        sku: Option<&str>,
+        family: Option<&str>,
+        features: Option<Vec<f64>>,
+        base_is_rime: Option<bool>,
+    ) -> PyResult<PyResidualEstimate> {
+        let effective_rime = match (features.as_deref(), base_is_rime) {
+            (Some(f), explicit) => {
+                let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
+                if let Some(exp) = explicit
+                    && exp != feat_rime
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "predict base_is_rime={exp} contradicts features[rime_priced]={}",
+                        f[gbdt::RIME_PRICED_FEATURE_IDX]
+                    )));
+                }
+                feat_rime
+            }
+            (None, explicit) => explicit.unwrap_or(false),
+        };
+        let est = self
+            .inner
+            .predict_with_features(
+                physics_seconds,
+                sku,
+                family,
+                features.as_deref(),
+                effective_rime,
+            )
+            .map_err(val_err)?;
+        Ok(PyResidualEstimate { inner: est })
+    }
+
+    /// Exports the full Layer 1 + Layer 2 fitted state as a JSON-serializable Python dict.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("global_bias", self.inner.global_bias)?;
+        d.set_item("global_var", self.inner.global_var)?;
+        d.set_item("global_count", self.inner.global_count)?;
+        d.set_item("min_log_residual", self.inner.min_log_residual)?;
+        d.set_item("max_log_residual", self.inner.max_log_residual)?;
+        let skus: BTreeMap<String, (f64, f64, u64)> = self
+            .inner
+            .sku_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect();
+        let fams: BTreeMap<String, (f64, f64, u64)> = self
+            .inner
+            .family_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect();
+        let pairs: Vec<(String, String, f64, f64, u64)> = self
+            .inner
+            .pair_cells
+            .iter()
+            .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let fcounts: Vec<(String, String, u64)> = self
+            .inner
+            .feature_cell_counts
+            .iter()
+            .map(|((s, f), &cnt)| (s.clone(), f.clone(), cnt))
+            .collect();
+        d.set_item("sku_cells", skus)?;
+        d.set_item("family_cells", fams)?;
+        d.set_item("pair_cells", pairs)?;
+        d.set_item("feature_cell_counts", fcounts)?;
+        d.set_item("min_gbdt_cell_rows", self.inner.min_gbdt_cell_rows)?;
+        match &self.inner.gbdt {
+            Some(g) => d.set_item("gbdt", gbdt_to_pydict(py, g)?)?,
+            None => d.set_item("gbdt", py.None())?,
+        }
+        Ok(d)
+    }
+
+    /// Reconstructs and validates a `ResidualCalibrator` from a `to_dict()` / JSON payload.
+    #[staticmethod]
+    fn from_dict(data: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let req = |k: &str| {
+            data.get_item(k)?
+                .ok_or_else(|| val_err(format!("calibrator dict missing '{k}'")))
+        };
+        let global_bias: f64 = req("global_bias")?.extract()?;
+        let global_var: f64 = req("global_var")?.extract()?;
+        let global_count: u64 = req("global_count")?.extract()?;
+        let min_log_residual: f64 = req("min_log_residual")?.extract()?;
+        let max_log_residual: f64 = req("max_log_residual")?.extract()?;
+        let parse_cell_map = |val: Bound<'_, PyAny>, label: &str| -> PyResult<BTreeMap<String, ResidualCell>> {
+            let mut out = BTreeMap::new();
+            let d = val.downcast::<PyDict>()?;
+            for (k, v) in d.iter() {
+                let key: String = k.extract()?;
+                let elems = extract_seq(&v, 3, label)?;
+                out.insert(
+                    key,
+                    ResidualCell {
+                        bias: elems[0].extract()?,
+                        variance: elems[1].extract()?,
+                        count: elems[2].extract()?,
+                    },
+                );
+            }
+            Ok(out)
+        };
+        let skus = parse_cell_map(req("sku_cells")?, "sku_cells entry")?;
+        let fams = parse_cell_map(req("family_cells")?, "family_cells entry")?;
+        let mut pairs = BTreeMap::new();
+        for item in req("pair_cells")?.try_iter()? {
+            let elems = extract_seq(&item?, 5, "pair_cells entry")?;
+            let s: String = elems[0].extract()?;
+            let f: String = elems[1].extract()?;
+            pairs.insert(
+                (s, f),
+                ResidualCell {
+                    bias: elems[2].extract()?,
+                    variance: elems[3].extract()?,
+                    count: elems[4].extract()?,
+                },
+            );
+        }
+        let mut fcounts = BTreeMap::new();
+        if let Some(v) = data.get_item("feature_cell_counts")?
+            && !v.is_none()
+        {
+            for item in v.try_iter()? {
+                let elems = extract_seq(&item?, 3, "feature_cell_counts entry")?;
+                let s: String = elems[0].extract()?;
+                let f: String = elems[1].extract()?;
+                let cnt: u64 = elems[2].extract()?;
+                fcounts.insert((s, f), cnt);
+            }
+        }
+        let min_gbdt_cell_rows: u64 = match data.get_item("min_gbdt_cell_rows")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => GbdtConfig::default().min_cell_rows,
+        };
+        let gbdt_model = match data.get_item("gbdt")? {
+            Some(v) if !v.is_none() => Some(extract_gbdt(&v)?),
+            _ => None,
+        };
+        let inner = ResidualCalibrator::from_cells_with_gbdt(
+            global_bias,
+            global_var,
+            global_count,
+            min_log_residual,
+            max_log_residual,
+            skus,
+            fams,
+            pairs,
+            fcounts,
+            min_gbdt_cell_rows,
+            gbdt_model,
+        )
+        .map_err(val_err)?;
+        Ok(Self { inner })
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyResidualCalibrator>>()
+            .is_ok_and(|o| self.inner == o.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyResidualCalibrator>();
+        let skus: Vec<(String, f64, f64, u64)> = self
+            .inner
+            .sku_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let fams: Vec<(String, f64, f64, u64)> = self
+            .inner
+            .family_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let pairs: Vec<(String, String, f64, f64, u64)> = self
+            .inner
+            .pair_cells
+            .iter()
+            .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let fcounts: Vec<(String, String, u64)> = self
+            .inner
+            .feature_cell_counts
+            .iter()
+            .map(|((s, f), &cnt)| (s.clone(), f.clone(), cnt))
+            .collect();
+        let gbdt_py: Py<PyAny> = match &self.inner.gbdt {
+            Some(g) => gbdt_to_pydict(py, g)?.into_any().unbind(),
+            None => py.None(),
+        };
+        let args = (
+            self.inner.global_bias,
+            self.inner.global_var,
+            self.inner.global_count,
+            self.inner.min_log_residual,
+            self.inner.max_log_residual,
+            skus,
+            fams,
+            pairs,
+            fcounts,
+            self.inner.min_gbdt_cell_rows,
+            gbdt_py,
+        );
+        (cls, args).into_pyobject(py)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (sku, launches, rime_seconds=None, sm_clock_mhz=None))]
+fn facts_extract_residual_features(
+    sku: &str,
+    launches: &Bound<'_, PyAny>,
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+) -> PyResult<(f64, Vec<f64>)> {
+    let mut parsed = Vec::new();
+    for item in launches.try_iter()? {
+        let item = item?;
+        let work: PyRef<'_, PyWork> = read_named_field(&item, "work")?;
+        let programs: u64 = read_named_field(&item, "programs")?;
+        let resident: u64 = read_named_field(&item, "resident")?;
+        let warps: f64 = read_named_field(&item, "warps")?;
+        let live_regs: f64 = if let Ok(d) = item.downcast::<PyDict>() {
+            match d.get_item("live_regs")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0.0,
+            }
+        } else {
+            item.getattr("live_regs")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or(0.0)
+        };
+        let shared_bytes_cta: u64 = if let Ok(d) = item.downcast::<PyDict>() {
+            match d.get_item("shared_bytes_cta")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0,
+            }
+        } else {
+            item.getattr("shared_bytes_cta")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or(0)
+        };
+        parsed.push(LaunchFeatureInput {
+            work: work.inner.clone(),
+            programs,
+            resident,
+            warps,
+            live_regs,
+            shared_bytes_cta,
+        });
+    }
+    let (lean_s, feats) =
+        gbdt::extract_residual_features(sku, &parsed, rime_seconds, sm_clock_mhz)
+            .map_err(val_err)?;
+    Ok((lean_s, feats.to_vec()))
+}
+
 /// Native Rust handle holding a target prepared for pricing (`PricedTarget`): its facts, read in
-/// O(1), and its units' rates, derived once.
+/// O(1), its units' rates, derived once, its bound provenance leaf dependencies, and its cached
+/// cross-process semantic key and hash.
 #[pyclass(name = "TargetHandle", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyTargetHandle {
-    pub priced: PricedTarget,
+    pub priced: Arc<PricedTarget>,
+    provenance_deps: Arc<[ProvenanceDep]>,
+    semantic_hash: u64,
+    semantic_key: Arc<str>,
+}
+
+impl PyTargetHandle {
+    fn from_spec(spec: TargetSpec, provenance_deps: Vec<ProvenanceDep>) -> PyResult<Self> {
+        debug_assert_eq!(spec.provenance.len(), provenance_deps.len());
+        let digest = spec.semantic_key_digest();
+        let semantic_hash = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let semantic_key: Arc<str> = Arc::from(TargetSpec::format_semantic_key(&digest));
+        let priced = Arc::new(PricedTarget::new(spec).map_err(val_err)?);
+        Ok(Self {
+            priced,
+            provenance_deps: Arc::from(provenance_deps),
+            semantic_hash,
+            semantic_key,
+        })
+    }
 }
 
 #[pymethods]
 impl PyTargetHandle {
     #[new]
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         generation,
         device_kind,
         shared_limit=None,
-        dense_peaks=BTreeMap::new(),
+        dense_peaks=None,
         aliases=vec![],
         multiprocessors=None,
         clock_hz=None,
@@ -1294,20 +2462,22 @@ impl PyTargetHandle {
         memory=None,
         l2_bytes=None,
         l2_partitions=None,
-        measured=BTreeMap::new(),
-        clocked=BTreeMap::new(),
+        measured=None,
+        clocked=None,
         int8_triton_gemm=false,
         triton_gemm_fusions=true,
         dot_merger=false,
         vmem_rate=None,
         compile_topology=None,
-        host_links=BTreeMap::new()
+        host_links=None,
+        provenance=None,
+        provenance_deps=None
     ))]
     fn new(
         generation: String,
         device_kind: String,
         shared_limit: Option<i64>,
-        dense_peaks: BTreeMap<String, BTreeMap<String, f64>>,
+        dense_peaks: Option<&Bound<'_, PyAny>>,
         aliases: Vec<String>,
         multiprocessors: Option<NonZeroU32>,
         clock_hz: Option<f64>,
@@ -1315,91 +2485,45 @@ impl PyTargetHandle {
         memory: Option<i64>,
         l2_bytes: Option<i64>,
         l2_partitions: Option<i64>,
-        measured: BTreeMap<
-            String,
-            (
-                Option<f64>,
-                Option<f64>,
-                Option<f64>,
-                Option<f64>,
-                Option<f64>,
-                Option<f64>,
-                Option<(f64, f64)>,
-                bool,
-            ),
-        >,
-        clocked: BTreeMap<
-            String,
-            (
-                Option<f64>,
-                Option<f64>,
-                Option<(f64, f64)>,
-                Option<f64>,
-                Option<(f64, f64)>,
-                Option<(f64, f64)>,
-                Option<(f64, f64)>,
-                Option<(f64, f64)>,
-                Option<(f64, f64)>,
-                Option<(f64, f64)>,
-            ),
-        >,
+        measured: Option<&Bound<'_, PyAny>>,
+        clocked: Option<&Bound<'_, PyAny>>,
         int8_triton_gemm: bool,
         triton_gemm_fusions: bool,
         dot_merger: bool,
         vmem_rate: Option<f64>,
         compile_topology: Option<String>,
-        host_links: BTreeMap<String, f64>,
+        host_links: Option<&Bound<'_, PyAny>>,
+        provenance: Option<Vec<PyProvenanceRow>>,
+        provenance_deps: Option<Vec<String>>,
     ) -> PyResult<Self> {
-        let measured_map = measured
-            .into_iter()
-            .map(
-                |(k, (fixed, bps, launch, handoff, loaded_clock, l2_bps, copy, summed_walks))| {
-                    (
-                        k,
-                        Measured {
-                            fixed,
-                            bytes_per_second: bps,
-                            launch,
-                            handoff,
-                            loaded_clock,
-                            l2_bytes_per_second: l2_bps,
-                            copy,
-                            summed_walks,
-                        },
-                    )
-                },
-            )
-            .collect();
-        let clocked_map = clocked
-            .into_iter()
-            .map(
-                |(
-                    k,
-                    (step, kernel_step, product, barrier, copy, mma, fence, store, store_reduce, gather),
-                )| {
-                    (
-                        k,
-                        Clocked {
-                            step,
-                            kernel_step,
-                            product,
-                            barrier,
-                            copy,
-                            mma,
-                            fence,
-                            store,
-                            store_reduce,
-                            gather,
-                        },
-                    )
-                },
-            )
-            .collect();
+        let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
+            extract_named_map(Some(inner), |v| v.extract::<f64>())
+        })?;
+        let measured_map = extract_named_map(measured, extract_measured)?;
+        let clocked_map = extract_named_map(clocked, extract_clocked)?;
+        let host_links_map = extract_named_map(host_links, |v| v.extract::<f64>())?;
+        let mut parsed_prov = Vec::new();
+        if let Some(entries) = provenance {
+            parsed_prov.reserve(entries.len());
+            for (field, kind_s, subject_sku, units_s, source) in entries {
+                let kind = ProvenanceKind::parse_exact(&kind_s).map_err(val_err)?;
+                let units = UnitKind::parse_exact(&units_s).map_err(val_err)?;
+                parsed_prov.push(FactProvenance {
+                    field,
+                    provenance: Provenance {
+                        kind,
+                        subject_sku,
+                        units,
+                        source,
+                    },
+                });
+            }
+        }
         let spec = TargetSpec {
             generation,
             device_kind,
             shared_limit,
-            dense_peaks,
+            dense_peaks: dense_peaks_map,
             aliases,
             multiprocessors,
             clock_hz,
@@ -1414,12 +2538,257 @@ impl PyTargetHandle {
             dot_merger,
             vmem_rate,
             compile_topology,
-            host_links,
-            provenance: Vec::new(),
+            host_links: host_links_map,
+            provenance: parsed_prov,
         };
-        Ok(Self {
-            priced: PricedTarget::new(spec).map_err(val_err)?,
-        })
+        let parsed_deps = match provenance_deps {
+            Some(raw_deps) => {
+                if raw_deps.len() != spec.provenance.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "provenance_deps length ({}) does not match provenance length ({})",
+                        raw_deps.len(),
+                        spec.provenance.len()
+                    )));
+                }
+                raw_deps
+                    .iter()
+                    .map(|raw| ProvenanceDep::parse_exact(raw).map_err(val_err))
+                    .collect::<PyResult<Vec<_>>>()?
+            }
+            None => spec
+                .provenance
+                .iter()
+                .map(|p| ProvenanceDep::infer_for_custom_field(&spec, &p.field).map_err(val_err))
+                .collect::<PyResult<Vec<_>>>()?,
+        };
+        Self::from_spec(spec, parsed_deps)
+    }
+
+    #[pyo3(signature = (**kwargs))]
+    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Some(kw) = kwargs else {
+            return Ok(self.clone());
+        };
+        if kw.is_empty() {
+            return Ok(self.clone());
+        }
+        let old = self.priced.spec();
+        let mut updated: Option<TargetSpec> = None;
+        for (k, v) in kw.iter() {
+            let name: String = k.extract()?;
+            match name.as_str() {
+                "generation" => {
+                    let next: String = v.extract()?;
+                    if next != old.generation {
+                        updated.get_or_insert_with(|| old.clone()).generation = next;
+                    }
+                }
+                "device_kind" => {
+                    let next: String = v.extract()?;
+                    if next != old.device_kind {
+                        updated.get_or_insert_with(|| old.clone()).device_kind = next;
+                    }
+                }
+                "shared_limit" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.shared_limit {
+                        updated.get_or_insert_with(|| old.clone()).shared_limit = next;
+                    }
+                }
+                "dense_peaks" => {
+                    let next = extract_named_map(Some(&v), |inner| {
+                        extract_named_map(Some(inner), |x| x.extract::<f64>())
+                    })?;
+                    if next != old.dense_peaks {
+                        updated.get_or_insert_with(|| old.clone()).dense_peaks = next;
+                    }
+                }
+                "aliases" => {
+                    let next: Vec<String> = v.extract()?;
+                    if next != old.aliases {
+                        updated.get_or_insert_with(|| old.clone()).aliases = next;
+                    }
+                }
+                "multiprocessors" => {
+                    let next: Option<NonZeroU32> = v.extract()?;
+                    if next != old.multiprocessors {
+                        updated.get_or_insert_with(|| old.clone()).multiprocessors = next;
+                    }
+                }
+                "clock_hz" => {
+                    let next: Option<f64> = v.extract()?;
+                    if next != old.clock_hz {
+                        updated.get_or_insert_with(|| old.clone()).clock_hz = next;
+                    }
+                }
+                "memory_bandwidth" => {
+                    let next: Option<f64> = v.extract()?;
+                    if next != old.memory_bandwidth {
+                        updated.get_or_insert_with(|| old.clone()).memory_bandwidth = next;
+                    }
+                }
+                "memory" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.memory {
+                        updated.get_or_insert_with(|| old.clone()).memory = next;
+                    }
+                }
+                "l2_bytes" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.l2_bytes {
+                        updated.get_or_insert_with(|| old.clone()).l2_bytes = next;
+                    }
+                }
+                "l2_partitions" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.l2_partitions {
+                        updated.get_or_insert_with(|| old.clone()).l2_partitions = next;
+                    }
+                }
+                "measured" => {
+                    let next = extract_named_map(Some(&v), extract_measured)?;
+                    if next != old.measured {
+                        updated.get_or_insert_with(|| old.clone()).measured = next;
+                    }
+                }
+                "clocked" => {
+                    let next = extract_named_map(Some(&v), extract_clocked)?;
+                    if next != old.clocked {
+                        updated.get_or_insert_with(|| old.clone()).clocked = next;
+                    }
+                }
+                "int8_triton_gemm" => {
+                    let next: bool = v.extract()?;
+                    if next != old.int8_triton_gemm {
+                        updated.get_or_insert_with(|| old.clone()).int8_triton_gemm = next;
+                    }
+                }
+                "triton_gemm_fusions" => {
+                    let next: bool = v.extract()?;
+                    if next != old.triton_gemm_fusions {
+                        updated.get_or_insert_with(|| old.clone()).triton_gemm_fusions = next;
+                    }
+                }
+                "dot_merger" => {
+                    let next: bool = v.extract()?;
+                    if next != old.dot_merger {
+                        updated.get_or_insert_with(|| old.clone()).dot_merger = next;
+                    }
+                }
+                "vmem_rate" => {
+                    let next: Option<f64> = v.extract()?;
+                    if next != old.vmem_rate {
+                        updated.get_or_insert_with(|| old.clone()).vmem_rate = next;
+                    }
+                }
+                "compile_topology" => {
+                    let next: Option<String> = v.extract()?;
+                    if next != old.compile_topology {
+                        updated.get_or_insert_with(|| old.clone()).compile_topology = next;
+                    }
+                }
+                "host_links" => {
+                    let next = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
+                    if next != old.host_links {
+                        updated.get_or_insert_with(|| old.clone()).host_links = next;
+                    }
+                }
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "TargetHandle.replace() got unexpected keyword argument {other:?}"
+                    )));
+                }
+            }
+        }
+        let Some(mut spec) = updated else {
+            return Ok(self.clone());
+        };
+        let mut deps = self.provenance_deps.to_vec();
+        spec.retain_valid_provenance(&mut deps, old);
+        Self::from_spec(spec, deps)
+    }
+
+    #[getter] fn generation(&self) -> &str { &self.priced.spec().generation }
+    #[getter] fn device_kind(&self) -> &str { &self.priced.spec().device_kind }
+    #[getter] fn shared_limit(&self) -> Option<i64> { self.priced.spec().shared_limit }
+    #[getter]
+    fn dense_peaks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (k, inner) in &self.priced.spec().dense_peaks {
+            out.set_item(k, inner)?;
+        }
+        Ok(out)
+    }
+    #[getter]
+    fn aliases<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.priced.spec().aliases)
+    }
+    #[getter] fn multiprocessors(&self) -> Option<u32> { self.priced.spec().multiprocessors.map(NonZeroU32::get) }
+    #[getter] fn clock_hz(&self) -> Option<f64> { self.priced.spec().clock_hz }
+    #[getter] fn memory_bandwidth(&self) -> Option<f64> { self.priced.spec().memory_bandwidth }
+    #[getter] fn memory(&self) -> Option<i64> { self.priced.spec().memory }
+    #[getter] fn l2_bytes(&self) -> Option<i64> { self.priced.spec().l2_bytes }
+    #[getter] fn l2_partitions(&self) -> Option<i64> { self.priced.spec().l2_partitions }
+    #[getter]
+    fn measured<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (k, m) in &self.priced.spec().measured {
+            out.set_item(k, measured_to_pydict(py, m)?)?;
+        }
+        Ok(out)
+    }
+    #[getter]
+    fn clocked<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (k, c) in &self.priced.spec().clocked {
+            out.set_item(k, clocked_to_pydict(py, c)?)?;
+        }
+        Ok(out)
+    }
+    #[getter] fn int8_triton_gemm(&self) -> bool { self.priced.spec().int8_triton_gemm }
+    #[getter] fn triton_gemm_fusions(&self) -> bool { self.priced.spec().triton_gemm_fusions }
+    #[getter] fn dot_merger(&self) -> bool { self.priced.spec().dot_merger }
+    #[getter] fn vmem_rate(&self) -> Option<f64> { self.priced.spec().vmem_rate }
+    #[getter] fn compile_topology(&self) -> Option<&str> { self.priced.spec().compile_topology.as_deref() }
+    #[getter]
+    fn host_links<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (k, &v) in &self.priced.spec().host_links {
+            out.set_item(k, v)?;
+        }
+        Ok(out)
+    }
+    #[getter]
+    fn provenance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let provs = PyList::empty(py);
+        for p in &self.priced.spec().provenance {
+            provs.append((
+                &p.field,
+                p.provenance.kind.as_str(),
+                &p.provenance.subject_sku,
+                p.provenance.units.as_str(),
+                &p.provenance.source,
+            ))?;
+        }
+        Ok(provs)
+    }
+
+    fn architecture(&self) -> PyArchitecture {
+        PyArchitecture {
+            inner: self.priced.spec().architecture(),
+        }
+    }
+
+    fn clocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        clocked_to_pydict(py, &self.priced.spec().clocks())
+    }
+
+    fn part<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.priced
+            .spec()
+            .part()
+            .map(|m| measured_to_pydict(py, &m))
+            .transpose()
     }
 
     fn measured_key(&self) -> Option<&str> {
@@ -1486,6 +2855,60 @@ impl PyTargetHandle {
         self.priced.spec().tensor_rate(mode)
     }
 
+    fn semantic_key(&self) -> &str {
+        &self.semantic_key
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.extract::<PyRef<'_, PyTargetHandle>>().is_ok_and(|o| {
+            Arc::ptr_eq(&self.priced, &o.priced)
+                || (self.semantic_hash == o.semantic_hash
+                    && self.priced.spec().semantic_eq(o.priced.spec()))
+        })
+    }
+
+    fn __hash__(&self) -> u64 {
+        self.semantic_hash
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyTargetHandle>();
+        let s = self.priced.spec();
+        let deps = PyList::empty(py);
+        for dep in self.provenance_deps.iter() {
+            deps.append(dep.as_str().as_ref())?;
+        }
+        let items: Vec<Py<PyAny>> = vec![
+            s.generation.as_str().into_pyobject(py)?.into_any().unbind(),
+            s.device_kind.as_str().into_pyobject(py)?.into_any().unbind(),
+            s.shared_limit.into_pyobject(py)?.into_any().unbind(),
+            self.dense_peaks(py)?.into_any().unbind(),
+            s.aliases.clone().into_pyobject(py)?.into_any().unbind(),
+            s.multiprocessors
+                .map(NonZeroU32::get)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind(),
+            s.clock_hz.into_pyobject(py)?.into_any().unbind(),
+            s.memory_bandwidth.into_pyobject(py)?.into_any().unbind(),
+            s.memory.into_pyobject(py)?.into_any().unbind(),
+            s.l2_bytes.into_pyobject(py)?.into_any().unbind(),
+            s.l2_partitions.into_pyobject(py)?.into_any().unbind(),
+            self.measured(py)?.into_any().unbind(),
+            self.clocked(py)?.into_any().unbind(),
+            s.int8_triton_gemm.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.triton_gemm_fusions.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.dot_merger.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.vmem_rate.into_pyobject(py)?.into_any().unbind(),
+            s.compile_topology.as_deref().into_pyobject(py)?.into_any().unbind(),
+            self.host_links(py)?.into_any().unbind(),
+            self.provenance(py)?.into_any().unbind(),
+            deps.into_any().unbind(),
+        ];
+        let args = PyTuple::new(py, items)?;
+        (cls, args).into_pyobject(py)
+    }
+
     fn __repr__(&self) -> String {
         format!("{:?}", self.priced.spec())
     }
@@ -1498,76 +2921,14 @@ pub(crate) fn extract_target<'py>(obj: &Bound<'py, PyAny>) -> PyResult<PyRef<'py
     obj.getattr("_rime_handle")?.extract::<PyRef<'py, PyTargetHandle>>()
 }
 
-fn arch_to_pydict<'py>(py: Python<'py>, arch: &Architecture) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("issuers", PyTuple::new(py, &arch.legality.issuers)?)?;
-    d.set_item("tensor_rates", &arch.rates.tensor_rates)?;
-    d.set_item(
-        "multiprocessor",
-        arch.multiprocessor
-            .map(|inner| PyMultiprocessor { inner }),
-    )?;
-    d.set_item("vector_per_clock", arch.rates.vector_per_clock)?;
-    d.set_item("exponentials_per_clock", arch.rates.exponentials_per_clock)?;
-    d.set_item("integer_per_clock", arch.rates.integer_per_clock)?;
-    d.set_item(
-        "integer_multiply_adds_per_clock",
-        arch.rates.integer_multiply_adds_per_clock,
-    )?;
-    d.set_item(
-        "global_reduction_requests_per_clock",
-        arch.rates.global_reduction_requests_per_clock,
-    )?;
-    d.set_item(
-        "whole_reduction_requests_per_clock",
-        arch.rates.whole_reduction_requests_per_clock,
-    )?;
-    d.set_item(
-        "pair_reduction_requests_per_clock",
-        arch.rates.pair_reduction_requests_per_clock,
-    )?;
-    d.set_item(
-        "l2_reduction_bytes_per_clock",
-        arch.rates.l2_reduction_bytes_per_clock,
-    )?;
-    d.set_item("l2_shares_reductions", arch.rates.l2_shares_reductions)?;
-    d.set_item("control", arch.control.map(|inner| PyControl { inner }))?;
-    d.set_item("tma", arch.legality.tma)?;
-    d.set_item("dependent_launch", arch.legality.dependent_launch)?;
-    d.set_item("tmem_columns", arch.legality.tmem_columns)?;
-    d.set_item("scoped_vmem", arch.legality.scoped_vmem)?;
-    d.set_item("vmem_bytes", arch.legality.vmem_bytes)?;
-    d.set_item("deep_left_copy", arch.legality.deep_left_copy)?;
-    d.set_item("cluster", arch.legality.cluster)?;
-    d.set_item(
-        "portable_max_cluster_ctas",
-        arch.legality.portable_max_cluster_ctas,
-    )?;
-    d.set_item(
-        "nonportable_max_cluster_ctas",
-        arch.legality.nonportable_max_cluster_ctas,
-    )?;
-    d.set_item("block_scales", arch.legality.block_scales)?;
-    d.set_item("float16", arch.legality.float16)?;
-    d.set_item("fp32_by_bf16_precise", arch.legality.fp32_by_bf16_precise)?;
-    d.set_item("accurate_exp", arch.legality.accurate_exp)?;
-    Ok(d)
-}
-
 #[pyfunction]
 fn facts_capability(generation: &str) -> Option<(u32, u32)> {
     catalog::capability(generation)
 }
 
 #[pyfunction]
-fn facts_architecture_for<'py>(
-    py: Python<'py>,
-    generation: &str,
-) -> PyResult<Option<Bound<'py, PyDict>>> {
-    match catalog::architecture_for(generation) {
-        None => Ok(None),
-        Some(arch) => Ok(Some(arch_to_pydict(py, &arch)?)),
-    }
+fn facts_architecture_for(generation: &str) -> Option<PyArchitecture> {
+    catalog::architecture_for(generation).map(|inner| PyArchitecture { inner })
 }
 
 #[pyfunction]
@@ -1575,83 +2936,15 @@ fn facts_family_for(generation: &str) -> Option<String> {
     catalog::family_for(generation)
 }
 
-fn target_spec_to_pydict<'py>(py: Python<'py>, spec: &TargetSpec) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("generation", &spec.generation)?;
-    d.set_item("device_kind", &spec.device_kind)?;
-    d.set_item("shared_limit", spec.shared_limit)?;
-    d.set_item("dense_peaks", &spec.dense_peaks)?;
-    d.set_item("aliases", PyTuple::new(py, &spec.aliases)?)?;
-    d.set_item("multiprocessors", spec.multiprocessors)?;
-    d.set_item("clock_hz", spec.clock_hz)?;
-    d.set_item("memory_bandwidth", spec.memory_bandwidth)?;
-    d.set_item("memory", spec.memory)?;
-    d.set_item("l2_bytes", spec.l2_bytes)?;
-    d.set_item("l2_partitions", spec.l2_partitions)?;
-
-    let mdict = PyDict::new(py);
-    for (k, m) in &spec.measured {
-        mdict.set_item(
-            k,
-            (
-                m.fixed,
-                m.bytes_per_second,
-                m.launch,
-                m.handoff,
-                m.loaded_clock,
-                m.l2_bytes_per_second,
-                m.copy,
-                m.summed_walks,
-            ),
-        )?;
-    }
-    d.set_item("measured", mdict)?;
-
-    let cdict = PyDict::new(py);
-    for (k, c) in &spec.clocked {
-        cdict.set_item(
-            k,
-            (
-                c.step,
-                c.kernel_step,
-                c.product,
-                c.barrier,
-                c.copy,
-                c.mma,
-                c.fence,
-                c.store,
-                c.store_reduce,
-                c.gather,
-            ),
-        )?;
-    }
-    d.set_item("clocked", cdict)?;
-    d.set_item("int8_triton_gemm", spec.int8_triton_gemm)?;
-    d.set_item("triton_gemm_fusions", spec.triton_gemm_fusions)?;
-    d.set_item("dot_merger", spec.dot_merger)?;
-    d.set_item("vmem_rate", spec.vmem_rate)?;
-    d.set_item("compile_topology", &spec.compile_topology)?;
-    d.set_item("host_links", &spec.host_links)?;
-
-    let provs = PyList::empty(py);
-    for p in &spec.provenance {
-        provs.append((
-            &p.field,
-            p.provenance.kind.as_str(),
-            &p.provenance.subject_sku,
-            p.provenance.units.as_str(),
-            &p.provenance.source,
-        ))?;
-    }
-    d.set_item("provenance", provs)?;
-    Ok(d)
+fn target_handle_from_catalog(target: CatalogTarget) -> PyResult<PyTargetHandle> {
+    PyTargetHandle::from_spec(target.spec, target.provenance_deps)
 }
 
 #[pyfunction]
 fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for (gen_key, spec) in catalog::catalog_targets() {
-        out.set_item(gen_key, target_spec_to_pydict(py, &spec)?)?;
+    for (gen_key, target) in catalog::catalog_targets_with_deps() {
+        out.set_item(gen_key, target_handle_from_catalog(target)?)?;
     }
     Ok(out)
 }
@@ -1659,25 +2952,158 @@ fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 #[pyfunction]
 fn facts_catalog_skus<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for ((sku_id, isa), spec) in catalog::catalog_skus() {
-        out.set_item((sku_id, isa), target_spec_to_pydict(py, &spec)?)?;
+    for ((sku_id, isa), target) in catalog::catalog_skus_with_deps() {
+        out.set_item((sku_id, isa), target_handle_from_catalog(target)?)?;
     }
     Ok(out)
 }
 
 #[pyfunction]
-fn facts_target_by_sku<'py>(
+fn facts_target_by_sku(sku_id: &str, isa: &str) -> PyResult<PyTargetHandle> {
+    let target = catalog::target_with_deps_by_sku(sku_id, isa).map_err(val_err)?;
+    target_handle_from_catalog(target)
+}
+
+#[pyfunction]
+fn facts_sku_bounds_summary<'py>(py: Python<'py>, sku: &str) -> PyResult<Bound<'py, PyDict>> {
+    let bounds = SkuBounds::for_sku(sku).map_err(val_err)?;
+    let d = PyDict::new(py);
+    d.set_item("sku", bounds.sku)?;
+    d.set_item("sms", bounds.sms)?;
+    d.set_item("smsps", bounds.smsps)?;
+    d.set_item("clock_mhz", bounds.clock_mhz)?;
+    d.set_item(
+        "dram_bytes_per_cycle",
+        bounds.dram.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "l1_bytes_per_cycle",
+        bounds.l1.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "sm_in_bytes_per_cycle",
+        bounds.sm_in.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "tma_bytes_per_cycle",
+        bounds.tma_issue.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "tensor_macs_16_per_cycle",
+        bounds.tensor_macs_16.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "tensor_macs_tf32_per_cycle",
+        bounds.tensor_macs_tf32.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "tensor_macs_8_per_cycle",
+        bounds.tensor_macs_8.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    let pipes = PyDict::new(py);
+    for (op, p) in &bounds.pipes {
+        pipes.set_item(op, (p.instances, p.interval))?;
+    }
+    d.set_item("pipes", pipes)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (sku, spec, **kwargs))]
+fn facts_sku_roofline_bound<'py>(
     py: Python<'py>,
-    sku_id: &str,
-    isa: &str,
+    sku: &str,
+    spec: &str,
+    kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let spec = catalog::target_by_sku(sku_id, isa).map_err(val_err)?;
-    target_spec_to_pydict(py, &spec)
+    let bounds = SkuBounds::for_sku(sku).map_err(val_err)?;
+    let mut demands = WorkloadDemands::default();
+    if let Some(kw) = kwargs {
+        for (k, v) in kw.iter() {
+            let name: String = k.extract()?;
+            match name.as_str() {
+                "dram_bytes" => demands.dram_bytes = v.extract()?,
+                "l2_bytes" => demands.l2_bytes = v.extract()?,
+                "l1_bytes" => demands.l1_bytes = v.extract()?,
+                "sm_in_bytes" => demands.sm_in_bytes = v.extract()?,
+                "tma_bytes" => demands.tma_bytes = v.extract()?,
+                "macs_16" => demands.macs_16 = v.extract()?,
+                "macs_tf32" => demands.macs_tf32 = v.extract()?,
+                "macs_8" => demands.macs_8 = v.extract()?,
+                "macs_f64" => demands.macs_f64 = v.extract()?,
+                "issued_warps" => demands.issued_warps = v.extract()?,
+                "pipe_warps" => demands.pipe_warps = v.extract()?,
+                "chain_latencies" => demands.chain_latencies = v.extract()?,
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "facts_sku_roofline_bound() got unexpected keyword argument {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    let bound = bounds.roofline_bound(spec, &demands).map_err(val_err)?;
+    let total_cycles = bound.cycles().map_err(val_err)?;
+    let binding = bound
+        .binding()
+        .map_err(val_err)?
+        .map(|(t, _)| t.resource.clone());
+    let terms = PyList::empty(py);
+    for t in &bound.terms {
+        let cyc = t.demand.cycles().map_err(val_err)?;
+        terms.append((&t.resource, &t.unit, cyc, bounds.cycles_to_seconds(cyc)))?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("spec", &bound.spec)?;
+    out.set_item("gpu", &bound.gpu)?;
+    out.set_item("cycles", total_cycles)?;
+    out.set_item("seconds", bounds.cycles_to_seconds(total_cycles))?;
+    out.set_item("binding", binding)?;
+    out.set_item("terms", terms)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (estimates, min_prob_best=0.05, num_draws=256, seed=0))]
+fn facts_select_candidates(
+    estimates: Vec<PyResidualEstimate>,
+    min_prob_best: f64,
+    num_draws: usize,
+    seed: u64,
+) -> PyResult<PyCandidateSelection> {
+    let raw: Vec<ResidualEstimate> = estimates.into_iter().map(|e| e.inner).collect();
+    let inner = select_candidates(&raw, min_prob_best, num_draws, seed).map_err(val_err)?;
+    Ok(PyCandidateSelection { inner })
 }
 
 #[pyfunction]
 fn facts_is_free_primitive(prim_name: &str) -> bool {
     op_work::is_free_prim(prim_name)
+}
+
+#[pyfunction]
+fn facts_operation_prim_names() -> Vec<&'static str> {
+    op_work::OPERATION_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_reduction_prim_names() -> Vec<&'static str> {
+    op_work::REDUCTION_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_special_prim_names() -> Vec<&'static str> {
+    op_work::SPECIAL_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_extra_elementwise_prim_names() -> Vec<&'static str> {
+    op_work::EXTRA_ELEMENTWISE_PRIMS.to_vec()
+}
+
+#[pyfunction]
+fn facts_form_prim_names() -> Vec<&'static str> {
+    op_work::FORM_PRIMS.to_vec()
 }
 
 #[pyfunction]
@@ -2222,10 +3648,15 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SETMAXNREG", PyRegisterRaises { inner: SETMAXNREG })?;
     m.add("SUMMED_UNITS", work::SUMMED_UNITS.to_vec())?;
     m.add("ISSUED_UNITS", work::ISSUED_UNITS.to_vec())?;
+    m.add("RESIDUAL_FEATURE_NAMES", gbdt::RESIDUAL_FEATURE_NAMES.to_vec())?;
 
     m.add_class::<PyRegisterRaises>()?;
     m.add_class::<PyControl>()?;
     m.add_class::<PyMultiprocessor>()?;
+    m.add_class::<PyArchitecture>()?;
+    m.add_class::<PyResidualEstimate>()?;
+    m.add_class::<PyCandidateSelection>()?;
+    m.add_class::<PyResidualCalibrator>()?;
     m.add_class::<PyChain>()?;
     m.add_class::<PyWork>()?;
     m.add_class::<PyRates>()?;
@@ -2239,7 +3670,16 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_catalog_targets, m)?)?;
     m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
     m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_special_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_extra_elementwise_prim_names, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_form_prim_names, m)?)?;
     m.add_function(wrap_pyfunction!(facts_dtype_lossless_in, m)?)?;
     m.add_function(wrap_pyfunction!(facts_dtype_round_trips_in, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_nvgpu_lean_facts, m)?)?;

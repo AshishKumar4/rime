@@ -1,0 +1,609 @@
+//! Finalized-layout kernel emission for XLA's native `"__rime$kernel"` handler.
+//!
+//! Translates a canonical [`KernelPlan`] plus finalized XLA `minor_to_major` layouts into either
+//! verified PTX or a verified `ET_EXEC` zero-spill CUBIN plus `xla::gpu::CustomKernelThunk`
+//! launch metadata.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+
+use rime_canon::framing::{DigestWriter, to_hex};
+use rime_facts::TargetSm;
+use rime_ptx::leaf::{
+    FLAG_ACCUMULATE_BF16_ROUNDED, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B,
+    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta, emit_gemm_bf16_leaf_specialized_ptx,
+};
+use rime_ptx::ptxas::assemble_ptx;
+
+use crate::plan::{
+    COMPOSITE_GEMM_BF16_LEAF, check_bf16_matrix_byte_bounds, supports_bf16_gemm_leaf,
+    validated_gemm_leaf_grid_dims,
+};
+use crate::XlaError;
+use crate::wire::{
+    AccumulateMode, BufferBinding, CompileKernelRequest, CompileKernelResponse,
+    CompiledKernelPayload, Dtype, KernelMetrics, KernelPlan, OutputAlias,
+};
+
+/// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
+pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
+    let target_sm = req.target.to_target_sm().ok_or_else(|| {
+        XlaError::Verification(format!(
+            "unsupported CUDA target sm_{}.{} ({:?})",
+            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
+        ))
+    })?;
+    let plan = KernelPlan::decode(&req.backend_config)?;
+    match plan {
+        KernelPlan::GemmBf16Leaf {
+            m,
+            n,
+            k,
+            transpose_a,
+            transpose_b,
+            accumulate,
+        } => compile_gemm_bf16_leaf(
+            req,
+            target_sm,
+            m,
+            n,
+            k,
+            transpose_a,
+            transpose_b,
+            accumulate,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_gemm_bf16_leaf(
+    req: &CompileKernelRequest,
+    target_sm: TargetSm,
+    m: u64,
+    n: u64,
+    k: u64,
+    transpose_a: bool,
+    transpose_b: bool,
+    accumulate: AccumulateMode,
+) -> Result<CompileKernelResponse, XlaError> {
+    if !supports_bf16_gemm_leaf(target_sm) {
+        return Err(XlaError::Verification(format!(
+            "target {target_sm} does not support bf16 GEMM leaf (requires sm_80+)"
+        )));
+    }
+    check_bf16_matrix_byte_bounds(m, n, k, COMPOSITE_GEMM_BF16_LEAF)?;
+    let grid_dims = validated_gemm_leaf_grid_dims(m, n).map_err(XlaError::Verification)?;
+    if req.ptxas_path.is_none()
+        && let Some((min_maj, min_min)) = target_sm.min_ptx_isa()
+        && (req.target.driver_ptx_major != 0 || req.target.driver_ptx_minor != 0)
+        && (
+            u32::from(req.target.driver_ptx_major),
+            u32::from(req.target.driver_ptx_minor),
+        ) < (min_maj, min_min)
+    {
+        return Err(XlaError::Verification(format!(
+            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
+        )));
+    }
+    let has_acc = accumulate != AccumulateMode::None;
+    let expected_operands = if has_acc { 3 } else { 2 };
+    if req.operands.len() != expected_operands {
+        return Err(XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "expected {expected_operands} finalized operands (accumulate={accumulate:?}), got {}",
+                req.operands.len()
+            ),
+        });
+    }
+    if req.results.len() != 1 {
+        return Err(XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "expected 1 finalized result, got {}",
+                req.results.len()
+            ),
+        });
+    }
+
+    let expected_a = if transpose_a { [k, m] } else { [m, k] };
+    let expected_b = if transpose_b { [n, k] } else { [k, n] };
+    let expected_c = [m, n];
+    for (label, desc, want) in [
+        ("operand 0 (A)", &req.operands[0], expected_a),
+        ("operand 1 (B)", &req.operands[1], expected_b),
+        ("result 0 (C)", &req.results[0], expected_c),
+    ] {
+        if desc.dtype != Dtype::Bf16 || desc.dims.as_slice() != want {
+            return Err(XlaError::InvalidContract {
+                composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+                detail: format!(
+                    "finalized {label} ({:?} {:?}) does not match plan (Bf16 {:?})",
+                    desc.dtype, desc.dims, want
+                ),
+            });
+        }
+    }
+    if has_acc {
+        let cin = &req.operands[2];
+        if cin.dtype != Dtype::Bf16 || cin.dims.as_slice() != expected_c {
+            return Err(XlaError::InvalidContract {
+                composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+                detail: format!(
+                    "finalized operand 2 (C_in) ({:?} {:?}) does not match plan (Bf16 {:?})",
+                    cin.dtype, cin.dims, expected_c
+                ),
+            });
+        }
+        let expected_alias = OutputAlias {
+            result_index: 0,
+            operand_index: 2,
+        };
+        if req.output_aliases.as_slice() != [expected_alias] {
+            return Err(XlaError::InvalidContract {
+                composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+                detail: format!(
+                    "in-place accumulation requires exact alias [result 0 -> operand 2], got {:?}",
+                    req.output_aliases
+                ),
+            });
+        }
+    } else if !req.output_aliases.is_empty() {
+        return Err(XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "non-accumulating kernel forbids output aliases, got {:?}",
+                req.output_aliases
+            ),
+        });
+    }
+
+    let a_col_major = parse_2d_col_major(&req.operands[0].minor_to_major, "operand 0 (A)")?;
+    let b_col_major = parse_2d_col_major(&req.operands[1].minor_to_major, "operand 1 (B)")?;
+    let c_col_major = parse_2d_col_major(&req.results[0].minor_to_major, "result 0 (C)")?;
+    if c_col_major {
+        return Err(XlaError::UnsupportedLayout(
+            "result 0 (C) requires row-major [1, 0] layout".into(),
+        ));
+    }
+    if has_acc {
+        let cin_col_major =
+            parse_2d_col_major(&req.operands[2].minor_to_major, "operand 2 (C_in)")?;
+        if cin_col_major {
+            return Err(XlaError::UnsupportedLayout(
+                "aliased operand 2 (C_in) must match result 0 row-major [1, 0] layout".into(),
+            ));
+        }
+    }
+
+    // Physical col-major [0, 1] storage of a 2D tensor is algebraically equivalent to transposing
+    // its logical axes, so fold physical layout XOR logical transpose directly into kernel flags
+    // with zero extra copy thunks.
+    let phys_trans_a = transpose_a ^ a_col_major;
+    let phys_trans_b = transpose_b ^ b_col_major;
+    let mut flags = match accumulate {
+        AccumulateMode::None => 0u32,
+        AccumulateMode::InplaceFp32 => FLAG_ACCUMULATE_INPLACE,
+        AccumulateMode::ResidualBf16 => FLAG_ACCUMULATE_BF16_ROUNDED,
+    };
+    if phys_trans_a {
+        flags |= FLAG_TRANSPOSE_A;
+    }
+    if phys_trans_b {
+        flags |= FLAG_TRANSPOSE_B;
+    }
+
+    let meta = GemmLeafMeta {
+        m,
+        n,
+        k,
+        lda: if phys_trans_a { m } else { k },
+        ldb: if phys_trans_b { k } else { n },
+        ldc: n,
+        flags,
+        _pad: [0; 3],
+    };
+
+    let symbol_hash = gemm_symbol_digest(target_sm, meta);
+    let symbol_hex = to_hex(&symbol_hash);
+    let entry_symbol = format!("rime_gemm_bf16_xla_{}", &symbol_hex[..16]);
+
+    let ptx = emit_gemm_bf16_leaf_specialized_ptx(target_sm, &entry_symbol, meta)?;
+
+    let (payload, metrics) = match (&req.ptxas_path, &req.scratch_dir) {
+        (None, _) => (CompiledKernelPayload::Ptx(ptx), None),
+        (Some(_), None) => {
+            return Err(XlaError::Verification(
+                "ptxas_path requires an explicit scratch_dir".into(),
+            ));
+        }
+        (Some(ptxas_path), Some(scratch_dir)) => {
+            let assembled = assemble_ptx(
+                &ptx,
+                target_sm,
+                Path::new(ptxas_path),
+                Path::new(scratch_dir),
+                &[],
+            )?;
+            if !assembled.info.is_executable() {
+                return Err(XlaError::Verification(format!(
+                    "assembled CUBIN for {entry_symbol} is not ET_EXEC (e_type={})",
+                    assembled.info.elf_type
+                )));
+            }
+            let Some(kinfo) = assembled
+                .info
+                .kernels
+                .iter()
+                .find(|k| k.name == entry_symbol)
+            else {
+                return Err(XlaError::Verification(format!(
+                    "assembled CUBIN missing entry symbol {entry_symbol}"
+                )));
+            };
+            if !kinfo.is_kernel_entry || !kinfo.has_text {
+                return Err(XlaError::Verification(format!(
+                    "symbol {entry_symbol} is not a launchable STO_CUDA_ENTRY kernel with text"
+                )));
+            }
+            if kinfo.frame_bytes != 0 {
+                return Err(XlaError::Verification(format!(
+                    "kernel {entry_symbol} spilled {} local frame bytes",
+                    kinfo.frame_bytes
+                )));
+            }
+            (
+                CompiledKernelPayload::Cubin(assembled.cubin),
+                Some(KernelMetrics {
+                    registers: kinfo.registers,
+                    frame_bytes: kinfo.frame_bytes,
+                }),
+            )
+        }
+    };
+
+    let block_dims = [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1];
+    let cluster_dims = [0, 0, 0];
+    let shared_memory_bytes = GEMM_LEAF_SMEM_BYTES;
+    let buffer_arg_bindings = vec![
+        BufferBinding::Operand(0),
+        BufferBinding::Operand(1),
+        BufferBinding::Result(0),
+    ];
+    let zeroed_output_indices = Vec::new();
+    let use_pdl = false;
+
+    let kernel_digest = compute_kernel_digest(
+        target_sm,
+        &entry_symbol,
+        &payload,
+        grid_dims,
+        block_dims,
+        cluster_dims,
+        shared_memory_bytes,
+        &buffer_arg_bindings,
+        &zeroed_output_indices,
+        use_pdl,
+    );
+
+    Ok(CompileKernelResponse {
+        kernel_digest,
+        entry_symbol,
+        payload,
+        grid_dims,
+        block_dims,
+        cluster_dims,
+        shared_memory_bytes,
+        buffer_arg_bindings,
+        zeroed_output_indices,
+        use_pdl,
+        metrics,
+    })
+}
+
+fn parse_2d_col_major(layout: &[u32], label: &str) -> Result<bool, XlaError> {
+    match layout {
+        [1, 0] => Ok(false),
+        [0, 1] => Ok(true),
+        other => Err(XlaError::UnsupportedLayout(format!(
+            "{label} requires 2D layout [1, 0] or [0, 1], got {other:?}"
+        ))),
+    }
+}
+
+fn gemm_symbol_digest(target_sm: TargetSm, meta: GemmLeafMeta) -> [u8; 32] {
+    let mut dw = DigestWriter::new(b"rime.xla.gemm_bf16_symbol.v1");
+    dw.write_u16(target_sm.as_u16());
+    dw.write_u64(meta.m);
+    dw.write_u64(meta.n);
+    dw.write_u64(meta.k);
+    dw.write_u64(meta.lda);
+    dw.write_u64(meta.ldb);
+    dw.write_u64(meta.ldc);
+    dw.write_u32(meta.flags);
+    dw.finalize().0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_kernel_digest(
+    target_sm: TargetSm,
+    entry_symbol: &str,
+    payload: &CompiledKernelPayload,
+    grid_dims: [u32; 3],
+    block_dims: [u32; 3],
+    cluster_dims: [u32; 3],
+    shared_memory_bytes: u32,
+    buffer_arg_bindings: &[BufferBinding],
+    zeroed_output_indices: &[u32],
+    use_pdl: bool,
+) -> [u8; 32] {
+    let mut dw = DigestWriter::new(b"rime.xla.kernel.v1");
+    dw.write_u16(target_sm.as_u16());
+    dw.write_str(entry_symbol);
+    match payload {
+        CompiledKernelPayload::Ptx(ptx) => {
+            dw.write_u8(0);
+            dw.write_bytes(ptx.as_bytes());
+        }
+        CompiledKernelPayload::Cubin(cubin) => {
+            dw.write_u8(1);
+            dw.write_bytes(cubin);
+        }
+    }
+    for d in grid_dims {
+        dw.write_u32(d);
+    }
+    for d in block_dims {
+        dw.write_u32(d);
+    }
+    for d in cluster_dims {
+        dw.write_u32(d);
+    }
+    dw.write_u32(shared_memory_bytes);
+    dw.write_u32(buffer_arg_bindings.len() as u32);
+    for b in buffer_arg_bindings {
+        match *b {
+            BufferBinding::Operand(i) => {
+                dw.write_u8(0);
+                dw.write_u32(i);
+            }
+            BufferBinding::Result(i) => {
+                dw.write_u8(1);
+                dw.write_u32(i);
+            }
+        }
+    }
+    dw.write_u32(zeroed_output_indices.len() as u32);
+    for &idx in zeroed_output_indices {
+        dw.write_u32(idx);
+    }
+    dw.write_bool(use_pdl);
+    dw.finalize().0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{ArchSuffix, DeviceTarget, TensorDesc};
+
+    fn sm_target(sm_major: u16, sm_minor: u16, ptx_maj: u16, ptx_min: u16) -> DeviceTarget {
+        DeviceTarget {
+            sm_major,
+            sm_minor,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 1830,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 52_428_800,
+            driver_ptx_major: ptx_maj,
+            driver_ptx_minor: ptx_min,
+        }
+    }
+
+    fn sm90a_target() -> DeviceTarget {
+        sm_target(9, 0, 8, 5)
+    }
+
+    fn bf16_desc(dims: Vec<u64>, minor_to_major: Vec<u32>) -> TensorDesc {
+        TensorDesc {
+            dtype: Dtype::Bf16,
+            dims,
+            minor_to_major,
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_layouts_stale_plan_missing_alias_and_unsupported_target() {
+        let plan_bytes = KernelPlan::GemmBf16Leaf {
+            m: 32,
+            n: 48,
+            k: 64,
+            transpose_a: false,
+            transpose_b: false,
+            accumulate: AccumulateMode::ResidualBf16,
+        }
+        .encode()
+        .unwrap();
+
+        let alias_c = vec![OutputAlias {
+            result_index: 0,
+            operand_index: 2,
+        }];
+        let base_operands = vec![
+            bf16_desc(vec![32, 64], vec![1, 0]),
+            bf16_desc(vec![64, 48], vec![1, 0]),
+            bf16_desc(vec![32, 48], vec![1, 0]),
+        ];
+
+        // PTX-only compile reports `metrics: None` (never bogus zeros).
+        let ok_ptx = CompileKernelRequest {
+            backend_config: plan_bytes.clone(),
+            target: sm90a_target(),
+            operands: base_operands.clone(),
+            results: vec![bf16_desc(vec![32, 48], vec![1, 0])],
+            output_aliases: alias_c.clone(),
+            ptxas_path: None,
+            scratch_dir: None,
+        };
+        let ok_resp = compile_kernel(&ok_ptx).unwrap();
+        assert_eq!(ok_resp.metrics, None);
+
+        // Stale same-rank plan with different finalized dimensions is rejected.
+        let mut stale_dims = ok_ptx.clone();
+        stale_dims.operands[0] = bf16_desc(vec![16, 64], vec![1, 0]);
+        assert!(matches!(
+            compile_kernel(&stale_dims),
+            Err(XlaError::InvalidContract { .. })
+        ));
+
+        // Missing or conflicting aliases (`[(0,0), (0,2)]` for A @ B + A) are rejected.
+        let mut no_alias = ok_ptx.clone();
+        no_alias.output_aliases.clear();
+        assert!(matches!(
+            compile_kernel(&no_alias),
+            Err(XlaError::InvalidContract { .. })
+        ));
+        let mut conflicting_alias = ok_ptx.clone();
+        conflicting_alias.output_aliases = vec![
+            OutputAlias {
+                result_index: 0,
+                operand_index: 0,
+            },
+            OutputAlias {
+                result_index: 0,
+                operand_index: 2,
+            },
+        ];
+        assert!(matches!(
+            compile_kernel(&conflicting_alias),
+            Err(XlaError::InvalidContract { .. })
+        ));
+        // Unexpected alias on non-accumulating call is rejected.
+        let non_acc_plan = KernelPlan::GemmBf16Leaf {
+            m: 32,
+            n: 48,
+            k: 64,
+            transpose_a: false,
+            transpose_b: false,
+            accumulate: AccumulateMode::None,
+        }
+        .encode()
+        .unwrap();
+        let unexpected_alias = CompileKernelRequest {
+            backend_config: non_acc_plan,
+            target: sm90a_target(),
+            operands: vec![
+                bf16_desc(vec![32, 64], vec![1, 0]),
+                bf16_desc(vec![64, 48], vec![1, 0]),
+            ],
+            results: vec![bf16_desc(vec![32, 48], vec![1, 0])],
+            output_aliases: vec![OutputAlias {
+                result_index: 0,
+                operand_index: 0,
+            }],
+            ptxas_path: None,
+            scratch_dir: None,
+        };
+        assert!(matches!(
+            compile_kernel(&unexpected_alias),
+            Err(XlaError::InvalidContract { .. })
+        ));
+
+        // Col-major output C is rejected.
+        let mut bad_c = ok_ptx.clone();
+        bad_c.results = vec![bf16_desc(vec![32, 48], vec![0, 1])];
+        assert!(matches!(
+            compile_kernel(&bad_c),
+            Err(XlaError::UnsupportedLayout(_))
+        ));
+
+        // Mismatched aliased C_in layout is rejected.
+        let mut bad_cin = ok_ptx.clone();
+        bad_cin.operands[2] = bf16_desc(vec![32, 48], vec![0, 1]);
+        assert!(matches!(
+            compile_kernel(&bad_cin),
+            Err(XlaError::UnsupportedLayout(_))
+        ));
+
+        // ptxas_path without explicit scratch_dir is rejected.
+        let mut no_scratch = ok_ptx.clone();
+        no_scratch.ptxas_path = Some("/usr/local/cuda/bin/ptxas".into());
+        assert!(matches!(
+            compile_kernel(&no_scratch),
+            Err(XlaError::Verification(_))
+        ));
+
+        // sm_75 target rejected at compile boundary as well as plan boundary.
+        let mut sm75 = sm90a_target();
+        sm75.sm_major = 7;
+        sm75.sm_minor = 5;
+        sm75.arch_suffix = ArchSuffix::Base;
+        let mut bad_sm = ok_ptx;
+        bad_sm.target = sm75;
+        assert!(matches!(
+            compile_kernel(&bad_sm),
+            Err(XlaError::Verification(_))
+        ));
+    }
+
+    #[test]
+    fn assembles_zero_spill_executable_cubin_for_hopper_and_blackwell() {
+        let required = std::env::var("RIME_REQUIRE_PTXAS").as_deref() == Ok("1");
+        let ptxas_path = match std::env::var("RIME_TEST_PTXAS") {
+            Ok(p) => p,
+            Err(_) if required => panic!("RIME_TEST_PTXAS required when RIME_REQUIRE_PTXAS=1"),
+            Err(_) => return,
+        };
+        let scratch_dir = match std::env::var("RIME_TEST_SCRATCH") {
+            Ok(p) => p,
+            Err(_) if required => panic!("RIME_TEST_SCRATCH required when RIME_REQUIRE_PTXAS=1"),
+            Err(_) => return,
+        };
+        let plan_bytes = KernelPlan::GemmBf16Leaf {
+            m: 17,
+            n: 33,
+            k: 19,
+            transpose_a: false,
+            transpose_b: true,
+            accumulate: AccumulateMode::ResidualBf16,
+        }
+        .encode()
+        .unwrap();
+        for target in [
+            sm_target(9, 0, 8, 5),
+            sm_target(10, 0, 8, 8),
+            sm_target(10, 3, 8, 8),
+        ] {
+            let req = CompileKernelRequest {
+                backend_config: plan_bytes.clone(),
+                target,
+                operands: vec![
+                    bf16_desc(vec![17, 19], vec![1, 0]),
+                    bf16_desc(vec![33, 19], vec![0, 1]),
+                    bf16_desc(vec![17, 33], vec![1, 0]),
+                ],
+                results: vec![bf16_desc(vec![17, 33], vec![1, 0])],
+                output_aliases: vec![OutputAlias {
+                    result_index: 0,
+                    operand_index: 2,
+                }],
+                ptxas_path: Some(ptxas_path.clone()),
+                scratch_dir: Some(scratch_dir.clone()),
+            };
+            let resp = compile_kernel(&req).unwrap();
+            let metrics = resp.metrics.expect("CUBIN compile must report hardware metrics");
+            assert_eq!(metrics.frame_bytes, 0);
+            assert!(metrics.registers > 0);
+            let CompiledKernelPayload::Cubin(cubin) = &resp.payload else {
+                panic!("expected Cubin payload");
+            };
+            assert!(cubin.starts_with(b"\x7fELF"));
+            eprintln!(
+                "rime-xla ptxas sm_{}{}a: registers={} frame_bytes={}",
+                target.sm_major, target.sm_minor, metrics.registers, metrics.frame_bytes
+            );
+        }
+    }
+}

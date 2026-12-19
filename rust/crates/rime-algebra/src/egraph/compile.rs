@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use thiserror::Error;
 
-use crate::ast::{Action, Expr, Fact, RuleSpec, RulesetSpec};
+use crate::ast::{Action, Expr, Fact, RoundingClass, RuleSpec, RulesetSpec};
 use crate::egraph::{CANON_QNAN_BITS, ColMask};
 use crate::scan_rules::ChunkSpec;
 use crate::schema::{CtorId, FuncId, PrimId, RelId, Sort, Symbol};
@@ -243,6 +243,10 @@ pub struct CompiledRule {
     pub experimental: bool,
     pub var_sorts: Vec<Sort>,
     pub var_names: Vec<String>,
+    /// Canonical flattened premise table atoms (single source shared with `cert_table`).
+    pub atoms: Vec<TableAtom>,
+    /// Canonical flattened premise primitive constraints (single source shared with `cert_table`).
+    pub prims: Vec<PrimStep>,
     pub atom_count: u16,
     /// `K` differential sub-plans (one per `TableAtom`), or empty if `table_atoms == 0` / unsat.
     pub subplans: Vec<Vec<PlanStep>>,
@@ -258,6 +262,7 @@ pub struct CompiledRule {
 #[derive(Debug, Clone)]
 pub struct CompiledRuleset {
     pub id: String,
+    pub rounding: RoundingClass,
     pub rules: Vec<CompiledRule>,
     pub required_indices: Vec<(TableRef, ColMask)>,
 }
@@ -1569,13 +1574,16 @@ fn compile_directed_rule(
     required_indices.sort_unstable();
     required_indices.dedup();
 
+    let atom_count = atoms.len() as u16;
     Ok(CompiledRule {
         rule_id,
         forward,
         experimental,
         var_sorts,
         var_names,
-        atom_count: atoms.len() as u16,
+        atoms,
+        prims,
+        atom_count,
         subplans,
         zero_atom_steps,
         unsatisfiable: ctx.unsatisfiable,
@@ -1910,6 +1918,7 @@ pub fn compile_ruleset_spec(
     }
     Ok(CompiledRuleset {
         id: spec.egglog_id.to_owned(),
+        rounding: spec.rounding,
         rules,
         required_indices: idx_set.into_iter().collect(),
     })
@@ -1936,6 +1945,7 @@ pub fn compile_runtime_native_ruleset(
     }
     Ok(CompiledRuleset {
         id: id.to_owned(),
+        rounding: RoundingClass::Bounded,
         rules,
         required_indices: idx_set.into_iter().collect(),
     })

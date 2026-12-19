@@ -15,7 +15,7 @@
 
 mod session;
 
-pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
+pub use session::{MilpSession, ResolvedMilpChoices};
 
 use std::path::{Path, PathBuf};
 
@@ -57,34 +57,23 @@ pub struct MilpProblem {
     pub var_upper: Vec<f64>,
 }
 
-impl MilpProblem {
-    /// Converts a [`MilpStepProblem`] into a typed [`MilpProblem`] with compact `u8` integrality.
-    pub fn from_step(step: &MilpStepProblem) -> Self {
-        Self {
-            width: step.width,
-            cost_vec: step.cost_vec.clone(),
-            row_data: step.row_data.clone(),
-            row_indices: step.row_indices.clone(),
-            row_indptr: step.row_indptr.clone(),
-            row_lower: step.row_lower.clone(),
-            row_upper: step.row_upper.clone(),
-            integrality: step
-                .integrality
-                .iter()
-                .map(|&v| if v >= 0.5 { 1u8 } else { 0u8 })
-                .collect(),
-            var_lower: step.var_lower.clone(),
-            var_upper: step.var_upper.clone(),
-        }
-    }
-}
-
 /// Untrusted primal + optional dual proposal returned by a [`MilpOracle`] or verdict cache.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MilpProposal {
     pub objective: f64,
     pub col_values: Vec<f64>,
     pub dual_bound: Option<f64>,
+}
+
+/// Untrusted continuous LP relaxation primal + row duals returned by [`MilpOracle::solve_lp`] for
+/// Lagrangian `BranchCert` emission (always verified in exact arithmetic by `validate::optimal`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LpDualProposal {
+    pub objective: f64,
+    pub col_values: Vec<f64>,
+    /// Row dual multipliers using HiGHS minimization sign convention (`>= 0` on active `>=` rows,
+    /// `<= 0` on active `<=` rows).
+    pub row_duals: Vec<f64>,
 }
 
 /// Solver version, options, defaults, feasibility slack, and checker version used to key verdicts.
@@ -124,6 +113,16 @@ pub trait MilpOracle {
         problem: &MilpProblem,
         options: &[(String, MilpOptionValue)],
     ) -> Result<MilpProposal, MilpError>;
+
+    /// Solves the continuous LP relaxation (ignoring `integrality`) and returns primal column
+    /// values and row dual multipliers for Lagrangian optimality certificate construction.
+    fn solve_lp(
+        &self,
+        _problem: &MilpProblem,
+        _options: &[(String, MilpOptionValue)],
+    ) -> Result<Option<LpDualProposal>, MilpError> {
+        Ok(None)
+    }
 }
 
 /// Verdict cache outcome telemetry matching `dew.algebra.records.record_verdict`.
@@ -133,6 +132,7 @@ pub struct VerdictTelemetry {
     pub solved: usize,
     pub refused: usize,
     pub unkeyable: usize,
+    pub write_failed: usize,
 }
 
 /// Result of reading one cached verdict entry.
@@ -143,10 +143,21 @@ pub enum VerdictLookup {
     Refused,
 }
 
+/// Typed outcome of attempting to persist one freshly solved verdict entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictWriteOutcome {
+    /// Persisted cleanly into the writable cache root.
+    Written,
+    /// No writable cache root configured (read-only cache).
+    Skipped,
+    /// Payload encoding or bounded framed write failed (valid solve result still stands).
+    Failed,
+}
+
 /// Pluggable content-addressed verdict cache (backed by `RIMEDER1` files on disk in production).
 pub trait VerdictCache {
     fn read(&self, key: &[u8; 32], width: usize) -> VerdictLookup;
-    fn write(&self, key: &[u8; 32], proposal: &MilpProposal);
+    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) -> VerdictWriteOutcome;
 }
 
 fn canonical_f64_bits(x: f64) -> u64 {
@@ -368,16 +379,19 @@ impl VerdictCache for DiskVerdictCache {
         VerdictLookup::Missing
     }
 
-    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
+    fn write(&self, key: &[u8; 32], proposal: &MilpProposal) -> VerdictWriteOutcome {
         let Some(ref root) = self.writable_root else {
-            return;
+            return VerdictWriteOutcome::Skipped;
         };
         let Some(payload) = encode_verdict_payload(proposal) else {
-            return;
+            return VerdictWriteOutcome::Failed;
         };
         let rel = Path::new(VERDICTS_SUBDIR).join(verdict_entry_filename(key));
-        // Best-effort cache write: an unusable/symlinked or oversized verdict never aborts a solve.
-        let _ = store::write_bounded_framed_under(root, &rel, key, &payload, store::MAX_VERDICT_BYTES);
+        match store::write_bounded_framed_under(root, &rel, key, &payload, store::MAX_VERDICT_BYTES)
+        {
+            Ok(true) => VerdictWriteOutcome::Written,
+            Ok(false) | Err(_) => VerdictWriteOutcome::Failed,
+        }
     }
 }
 
@@ -392,16 +406,18 @@ impl MilpSession {
         options: &[(String, MilpOptionValue)],
         cache: Option<&dyn VerdictCache>,
     ) -> Result<VerdictTelemetry, AlgebraError> {
-        let identity = oracle.identity(options).map_err(map_milp_error)?;
+        let identity = match cache {
+            Some(_) => Some(oracle.identity(options).map_err(map_milp_error)?),
+            None => None,
+        };
         let mut telemetry = VerdictTelemetry::default();
 
         while let Some(step) = self.next_step()? {
-            let problem = MilpProblem::from_step(&step);
-            let key = verdict_cache_key(&problem, &identity);
-
+            let mut writeback: Option<(&dyn VerdictCache, [u8; 32])> = None;
             let mut refused_cached = false;
-            if let Some(store) = cache {
-                match store.read(&key, problem.width) {
+            if let (Some(store), Some(id)) = (cache, identity.as_ref()) {
+                let key = verdict_cache_key(step, id);
+                match store.read(&key, step.width) {
                     VerdictLookup::Held(cached) => {
                         if self
                             .submit_solution(
@@ -415,7 +431,7 @@ impl MilpSession {
                             continue;
                         }
                         // Cached verdict failed primal/DAG replay (`submit_solution` left
-                        // `self.pending_step` untouched). Count refusal and solve fresh.
+                        // `self.pending_step` untouched). Drop `cached` before solving fresh.
                         refused_cached = true;
                     }
                     VerdictLookup::Refused => {
@@ -423,6 +439,7 @@ impl MilpSession {
                     }
                     VerdictLookup::Missing => {}
                 }
+                writeback = Some((store, key));
             }
 
             if refused_cached {
@@ -431,10 +448,19 @@ impl MilpSession {
                 telemetry.solved += 1;
             }
 
-            let fresh = oracle.solve(&problem, options).map_err(map_milp_error)?;
+            let fresh = {
+                let Some(problem) = self.pending_step() else {
+                    return Err(AlgebraError::ExtractionFailed(
+                        "MILP session missing pending step after cache miss/refusal".to_owned(),
+                    ));
+                };
+                oracle.solve(problem, options).map_err(map_milp_error)?
+            };
             self.submit_solution(fresh.objective, &fresh.col_values, fresh.dual_bound)?;
-            if let Some(store) = cache {
-                store.write(&key, &fresh);
+            if let Some((store, key)) = writeback
+                && matches!(store.write(&key, &fresh), VerdictWriteOutcome::Failed)
+            {
+                telemetry.write_failed += 1;
             }
         }
         Ok(telemetry)
@@ -450,7 +476,7 @@ impl MilpSession {
         cache: Option<&dyn VerdictCache>,
     ) -> Result<(ResolvedMilpChoices, VerdictTelemetry), AlgebraError> {
         let telemetry = self.run_steps_with_oracle(oracle, options, cache)?;
-        let resolved = self.finish_choices(true, false)?;
+        let resolved = self.finish_choices_with_oracle(true, false, Some(oracle))?;
         Ok((resolved, telemetry))
     }
 }
@@ -496,9 +522,13 @@ mod tests {
             }
         }
 
-        fn write(&self, key: &[u8; 32], proposal: &MilpProposal) {
-            if let Some(raw) = encode_verdict_payload(proposal) {
-                self.entries.borrow_mut().insert(*key, raw);
+        fn write(&self, key: &[u8; 32], proposal: &MilpProposal) -> VerdictWriteOutcome {
+            match encode_verdict_payload(proposal) {
+                Some(raw) => {
+                    self.entries.borrow_mut().insert(*key, raw);
+                    VerdictWriteOutcome::Written
+                }
+                None => VerdictWriteOutcome::Failed,
             }
         }
     }
@@ -506,6 +536,7 @@ mod tests {
     /// Minimal exact brute-force oracle for small synthetic 2-node extraction MILPs in unit tests.
     struct SmallExactOracle {
         calls: RefCell<usize>,
+        identity_calls: RefCell<usize>,
         poison_solve: bool,
     }
 
@@ -513,6 +544,7 @@ mod tests {
         fn new(poison_solve: bool) -> Self {
             Self {
                 calls: RefCell::new(0),
+                identity_calls: RefCell::new(0),
                 poison_solve,
             }
         }
@@ -523,6 +555,7 @@ mod tests {
             &self,
             options: &[(String, MilpOptionValue)],
         ) -> Result<MilpSolverIdentity, MilpError> {
+            *self.identity_calls.borrow_mut() += 1;
             Ok(MilpSolverIdentity {
                 solver_name: "small-exact-test",
                 major: 1,
@@ -767,16 +800,31 @@ mod tests {
         let cache = MemoryVerdictCache::new();
         let oracle = SmallExactOracle::new(false);
 
-        // 1. Fresh solve populates cache.
+        // 0. Uncached solve skips solver identity queries and verdict key hashing completely.
+        let mut s0 = build_two_leaf_session();
+        let (res0, tel0) = s0
+            .solve_choices_with_oracle(&oracle, &[], None)
+            .expect("uncached solve");
+        assert!(tel0.solved >= 1 && tel0.held == 0 && tel0.refused == 0);
+        assert_eq!(*oracle.identity_calls.borrow(), 0);
+        assert_eq!(*oracle.calls.borrow(), tel0.solved);
+        assert!(res0.certified_global);
+
+        // 1. Fresh cached solve queries identity once and populates cache.
+        let calls_after_uncached = *oracle.calls.borrow();
         let mut s1 = build_two_leaf_session();
         let (res1, tel1) = s1
             .solve_choices_with_oracle(&oracle, &[], Some(&cache))
             .expect("fresh solve");
-        assert!(tel1.solved >= 1 && tel1.held == 0 && tel1.refused == 0);
-        assert_eq!(*oracle.calls.borrow(), tel1.solved);
+        assert_eq!(tel1.solved, tel0.solved);
+        assert!(tel1.held == 0 && tel1.refused == 0);
+        assert_eq!(*oracle.identity_calls.borrow(), 1);
+        assert_eq!(*oracle.calls.borrow(), calls_after_uncached + tel1.solved);
         assert!(res1.certified_global);
+        assert_eq!(res1.chosen_by_class, res0.chosen_by_class);
+        assert_eq!(res1.total_cost, res0.total_cost);
 
-        // 2. Identical second solve hits cache with zero oracle invocations.
+        // 2. Identical second solve hits cache with zero oracle invocations and identical checked DAG.
         let calls_before = *oracle.calls.borrow();
         let mut s2 = build_two_leaf_session();
         let (res2, tel2) = s2
@@ -786,6 +834,8 @@ mod tests {
         assert_eq!(tel2.held, tel1.solved);
         assert_eq!(tel2.solved, 0);
         assert_eq!(tel2.refused, 0);
+        assert_eq!(res2.chosen_by_class, res1.chosen_by_class);
+        assert_eq!(res2.total_cost, res1.total_cost);
         assert_eq!(res2.total_work.flops, res1.total_work.flops);
 
         // 3. Poison every cached entry with an infeasible all-zero primal vector:
@@ -808,6 +858,8 @@ mod tests {
             .expect("refused poisoned cache must recover via fresh solve");
         assert_eq!(tel3.refused, tel1.solved);
         assert_eq!(tel3.held, 0);
+        assert_eq!(res3.chosen_by_class, res1.chosen_by_class);
+        assert_eq!(res3.total_cost, res1.total_cost);
         assert_eq!(res3.total_work.flops, res1.total_work.flops);
 
         // 4. Poisoned oracle itself MUST fail loudly and never silently accept infeasible output.
@@ -817,5 +869,58 @@ mod tests {
             s4.solve_choices_with_oracle(&bad_oracle, &[], None).is_err(),
             "infeasible oracle proposal must fail loudly"
         );
+        assert_eq!(*bad_oracle.identity_calls.borrow(), 0);
+    }
+
+    #[test]
+    fn disk_verdict_cache_reports_write_failures_and_skips_readonly_without_failing_solve() {
+        let oracle = SmallExactOracle::new(false);
+
+        // Read-only cache (writable_root = None) skips persistence cleanly with write_failed == 0.
+        let ro_cache = DiskVerdictCache::new(None, Vec::new());
+        let mut s_ro = build_two_leaf_session();
+        let (res_ro, tel_ro) = s_ro
+            .solve_choices_with_oracle(&oracle, &[], Some(&ro_cache))
+            .expect("read-only disk cache solve must succeed");
+        assert!(tel_ro.solved >= 1);
+        assert_eq!(tel_ro.write_failed, 0);
+        assert!(res_ro.certified_global);
+
+        // Blocked writable root (`verdicts` is a regular file, so framed publish fails): the valid
+        // solve still succeeds, and telemetry reports every failed write loudly.
+        let dir = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime_verdict_write_fail")
+            .expect("temp dir");
+        std::fs::write(dir.path().join(VERDICTS_SUBDIR), b"blocking file").expect("blocker");
+        let blocked_cache = DiskVerdictCache::new(Some(dir.path().to_path_buf()), Vec::new());
+        let mut s_blocked = build_two_leaf_session();
+        let (res_blocked, tel_blocked) = s_blocked
+            .solve_choices_with_oracle(&oracle, &[], Some(&blocked_cache))
+            .expect("blocked disk cache must not abort a valid solve");
+        // Reading under a non-directory `verdicts` entry refuses the lookup (`refused`), then the
+        // fresh solve succeeds and attempting to persist fails (`write_failed`).
+        assert_eq!(tel_blocked.refused, tel_ro.solved);
+        assert_eq!(tel_blocked.solved, 0);
+        assert_eq!(tel_blocked.write_failed, tel_ro.solved);
+        assert!(tel_blocked.write_failed >= 1);
+        assert_eq!(res_blocked.chosen_by_class, res_ro.chosen_by_class);
+        assert_eq!(res_blocked.total_cost, res_ro.total_cost);
+
+        // Clean writable root succeeds with `write_failed == 0` and serves the second solve warm.
+        let clean = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime_verdict_write_ok")
+            .expect("clean temp dir");
+        let ok_cache = DiskVerdictCache::new(Some(clean.path().to_path_buf()), Vec::new());
+        let mut s_ok = build_two_leaf_session();
+        let (_, tel_ok) = s_ok
+            .solve_choices_with_oracle(&oracle, &[], Some(&ok_cache))
+            .expect("clean writable disk cache must succeed");
+        assert_eq!(tel_ok.solved, tel_ro.solved);
+        assert_eq!(tel_ok.write_failed, 0);
+        let mut s_warm = build_two_leaf_session();
+        let (_, tel_warm) = s_warm
+            .solve_choices_with_oracle(&oracle, &[], Some(&ok_cache))
+            .expect("warm disk cache must hit");
+        assert_eq!(tel_warm.held, tel_ro.solved);
+        assert_eq!(tel_warm.solved, 0);
+        assert_eq!(tel_warm.write_failed, 0);
     }
 }

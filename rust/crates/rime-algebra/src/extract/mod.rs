@@ -4,8 +4,10 @@
 //! zero-callback dense arena extraction priced directly by `rime-facts::Work` (`Fused`/`Walk`),
 //! reusing `rime_canon::cert::tarjan_reachable` for SCC cycle detection.
 
+mod cert;
 mod exact;
 
+pub use cert::*;
 pub use exact::*;
 
 use std::cmp::Ordering;
@@ -16,6 +18,9 @@ use rime_canon::cert::{GraphView, tarjan_reachable};
 use crate::engine::AlgebraError;
 use rime_facts::exact::ExactSum;
 use rime_facts::work::{FusedSchedule, PricedTarget, WalkSchedule, Work};
+
+use crate::validate::choice::{Choice, ChoiceProblem};
+use crate::validate::optimal::{LevelSpec, Objective};
 
 /// Relative slack matching `extract.FEASIBLE` (1e-6) for lexicographic level bounds.
 pub const FEASIBLE_SLACK: f64 = 1e-6;
@@ -548,6 +553,108 @@ impl ExtractGraph {
         cyclic
     }
 
+    /// Builds a flat CSR [`ChoiceProblem`] over this graph's classes, node owners, unique child
+    /// classes, roots, active cuts (node IDs), and caller-supplied per-node `sums`/`maxes` rows
+    /// for verification through Lean-proved `validate::choice::check_choice`.
+    pub fn build_choice_problem(
+        &self,
+        roots: Vec<usize>,
+        cuts: &[Vec<usize>],
+        sum_width: usize,
+        sums: Vec<Vec<f64>>,
+        max_width: usize,
+        maxes: Vec<Vec<f64>>,
+    ) -> ChoiceProblem {
+        let num_nodes = self.nodes.len();
+        let mut node_owner = Vec::with_capacity(num_nodes);
+        let mut child_indptr = Vec::with_capacity(num_nodes + 1);
+        child_indptr.push(0);
+        let mut child_classes = Vec::new();
+        for node in &self.nodes {
+            node_owner.push(node.owner);
+            child_classes.extend_from_slice(&node.unique_children);
+            child_indptr.push(child_classes.len());
+        }
+        let mut cut_indptr = Vec::with_capacity(cuts.len() + 1);
+        cut_indptr.push(0);
+        let mut cut_nodes = Vec::new();
+        for cut in cuts {
+            cut_nodes.extend_from_slice(cut);
+            cut_indptr.push(cut_nodes.len());
+        }
+        ChoiceProblem {
+            num_classes: self.num_classes,
+            node_owner,
+            child_indptr,
+            child_classes,
+            roots,
+            cut_indptr,
+            cut_nodes,
+            sum_width,
+            sums,
+            max_width,
+            maxes,
+        }
+    }
+
+    /// Builds an exact `(ChoiceProblem, Objective)` pair matching [`ExtractGraph::price_chosen`]
+    /// bit-for-bit across all levels (`summed`, `peak`, `added`) for Lean-proved optimality
+    /// certification through `validate::optimal::check_optimal`.
+    pub fn build_exact_choice_objective(
+        &self,
+        root: usize,
+        cuts: &[Vec<usize>],
+    ) -> (ChoiceProblem, Objective) {
+        let mut levels = Vec::with_capacity(self.num_levels);
+        let mut sum_width = 0usize;
+        let mut level_sum_base = Vec::with_capacity(self.num_levels);
+        let mut level_added_col = Vec::with_capacity(self.num_levels);
+        for l in 0..self.num_levels {
+            let base = sum_width;
+            let w = self.level_widths[l];
+            let pieces: Vec<usize> = (base..base + w).collect();
+            sum_width += w;
+            let added = if self.level_has_added[l] {
+                let col = sum_width;
+                sum_width += 1;
+                Some(col)
+            } else {
+                None
+            };
+            level_sum_base.push(base);
+            level_added_col.push(added);
+            levels.push(LevelSpec {
+                pieces,
+                peak: Some(l),
+                added,
+            });
+        }
+        let max_width = self.num_levels;
+        let mut sums = Vec::with_capacity(self.nodes.len());
+        let mut maxes = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let mut s_row = vec![0.0; sum_width];
+            let mut m_row = vec![0.0; max_width];
+            for l in 0..self.num_levels {
+                if let Some(lvl) = node.cost.levels.get(l) {
+                    let base = level_sum_base[l];
+                    for (q, &v) in lvl.summed.iter().take(self.level_widths[l]).enumerate() {
+                        s_row[base + q] = v;
+                    }
+                    if let Some(col) = level_added_col[l] {
+                        s_row[col] = lvl.added;
+                    }
+                    m_row[l] = lvl.peak;
+                }
+            }
+            sums.push(s_row);
+            maxes.push(m_row);
+        }
+        let problem =
+            self.build_choice_problem(vec![root], cuts, sum_width, sums, max_width, maxes);
+        (problem, Objective { levels })
+    }
+
     /// The exact order-independent deduplicated DAG cost of `chosen_nodes`: each level's pieces
     /// and added amounts summed exactly (`ExactSum`, so subsets are exactly monotone for
     /// branch-and-bound lower bounds), never rounded, and its largest peak.
@@ -759,15 +866,17 @@ pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<Extractio
     extract_greedy_dag_with(graph, root, |nodes| graph.price_chosen(nodes))
 }
 
-/// Dense, allocation-minimal 3-color iterative DFS cycle check over functional class->children choices
-/// (Aeneas-extractable pure safe sequential core). Returns `Some(visited_mask)` of classes reachable
-/// from `root` iff the induced subgraph is acyclic, or `None` if a cycle is encountered.
-pub fn check_acyclic_dense(
+/// Dense, allocation-minimal 3-color iterative DFS cycle check over functional class->children
+/// choices that also computes post-order topological ranks (`rank[child] < rank[parent]` for every
+/// chosen edge) for Lean-proved `validate::choice::check_choice`. Returns `Some((reachable, rank))`
+/// iff the induced subgraph rooted at `root` is acyclic and closed, or `None` on any cycle or
+/// missing child.
+pub fn check_acyclic_with_ranks(
     num_classes: usize,
     root: usize,
     children_of: &[&[usize]],
     present: &[bool],
-) -> Option<Vec<bool>> {
+) -> Option<(Vec<bool>, Vec<usize>)> {
     if root >= num_classes || !present[root] {
         return None;
     }
@@ -777,6 +886,8 @@ pub fn check_acyclic_dense(
     let mut color = vec![0u8; num_classes];
     let mut stack_cls = vec![0usize; num_classes];
     let mut stack_idx = vec![0usize; num_classes];
+    let mut rank = vec![0usize; num_classes];
+    let mut next_rank = 0usize;
     color[root] = 1;
     stack_cls[0] = root;
     stack_idx[0] = 0;
@@ -811,6 +922,8 @@ pub fn check_acyclic_dense(
             }
         } else {
             color[cur_cls] = 2;
+            rank[cur_cls] = next_rank;
+            next_rank += 1;
             sp -= 1;
         }
     }
@@ -818,7 +931,48 @@ pub fn check_acyclic_dense(
     for i in 0..num_classes {
         reachable[i] = color[i] == 2;
     }
-    Some(reachable)
+    Some((reachable, rank))
+}
+
+/// Dense, allocation-minimal 3-color iterative DFS cycle check over functional class->children choices
+/// (Aeneas-extractable pure safe sequential core). Returns `Some(visited_mask)` of classes reachable
+/// from `root` iff the induced subgraph is acyclic, or `None` if a cycle is encountered.
+pub fn check_acyclic_dense(
+    num_classes: usize,
+    root: usize,
+    children_of: &[&[usize]],
+    present: &[bool],
+) -> Option<Vec<bool>> {
+    check_acyclic_with_ranks(num_classes, root, children_of, present).map(|(reachable, _)| reachable)
+}
+
+/// Checks acyclicity of a class->node assignment starting at `root` (3-color iterative DFS),
+/// prunes unreachable orphan classes, and returns both the pruned map and the ranked
+/// [`validate::choice::Choice`] witness (`rank[child] < rank[parent]`) for `check_choice`.
+pub(crate) fn prune_and_rank_acyclic(
+    graph: &ExtractGraph,
+    root: usize,
+    choices: &BTreeMap<usize, usize>,
+) -> Option<(BTreeMap<usize, usize>, Choice)> {
+    let n = graph.num_classes;
+    let mut present = vec![false; n];
+    let mut children_of: Vec<&[usize]> = vec![&[]; n];
+    for (&cls, &nid) in choices {
+        if cls < n && nid < graph.nodes.len() && graph.nodes[nid].owner == cls {
+            present[cls] = true;
+            children_of[cls] = &graph.nodes[nid].unique_children;
+        }
+    }
+    let (reachable, rank) = check_acyclic_with_ranks(n, root, &children_of, &present)?;
+    let mut pruned: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut chosen: Vec<Option<usize>> = vec![None; n];
+    for (&cls, &nid) in choices {
+        if cls < n && reachable[cls] {
+            pruned.insert(cls, nid);
+            chosen[cls] = Some(nid);
+        }
+    }
+    Some((pruned, Choice { chosen, rank }))
 }
 
 /// Checks acyclicity of a class->node assignment starting at `root` (3-color iterative DFS)
@@ -828,23 +982,7 @@ pub(crate) fn prune_and_check_acyclic(
     root: usize,
     choices: &BTreeMap<usize, usize>,
 ) -> Option<BTreeMap<usize, usize>> {
-    let n = graph.num_classes;
-    let mut present = vec![false; n];
-    let mut children_of: Vec<&[usize]> = vec![&[]; n];
-    for (&cls, &nid) in choices {
-        if cls < n {
-            present[cls] = true;
-            children_of[cls] = &graph.nodes[nid].unique_children;
-        }
-    }
-    let reachable = check_acyclic_dense(n, root, &children_of, &present)?;
-    let mut pruned: BTreeMap<usize, usize> = BTreeMap::new();
-    for (&cls, &nid) in choices {
-        if cls < n && reachable[cls] {
-            pruned.insert(cls, nid);
-        }
-    }
-    Some(pruned)
+    prune_and_rank_acyclic(graph, root, choices).map(|(pruned, _)| pruned)
 }
 
 /// Extracts up to `max_variants` distinct valid acyclic DAGs for `root` ordered by cost using

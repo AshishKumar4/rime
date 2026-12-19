@@ -259,116 +259,116 @@ axiom alloc.vec.Vec.Insts.CoreDefaultDefault.default
   (T : Type _) : Result (alloc.vec.Vec T)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::is_tpu]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 261:4-263:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 825:4-827:5
     Visibility: public -/
 axiom catalog.TargetSpec.is_tpu : catalog.TargetSpec → Result Bool
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::architecture]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 265:4-267:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 829:4-831:5
     Visibility: public -/
 axiom catalog.TargetSpec.architecture
   : catalog.TargetSpec → Result catalog.Architecture
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::bf16_peak]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 284:4-286:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 848:4-850:5
     Visibility: public -/
 axiom catalog.TargetSpec.bf16_peak : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fp8_peak]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 288:4-290:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 852:4-854:5
     Visibility: public -/
 axiom catalog.TargetSpec.fp8_peak : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::clocks]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 300:4-302:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 864:4-866:5
     Visibility: public -/
 axiom catalog.TargetSpec.clocks : catalog.TargetSpec → Result catalog.Clocked
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::memory_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 304:4-308:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 868:4-872:5
     Visibility: public -/
 axiom catalog.TargetSpec.memory_rate
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::loaded_clock_hz]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 310:4-312:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 874:4-876:5
     Visibility: public -/
 axiom catalog.TargetSpec.loaded_clock_hz
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::step_seconds]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 314:4-316:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 878:4-880:5
     Visibility: public -/
 axiom catalog.TargetSpec.step_seconds
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::kernel_step_seconds]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 318:4-320:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 882:4-884:5
     Visibility: public -/
 axiom catalog.TargetSpec.kernel_step_seconds
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::product_latency]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 322:4-324:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 886:4-888:5
     Visibility: public -/
 axiom catalog.TargetSpec.product_latency
   : catalog.TargetSpec → Result (Option (F64 × F64))
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::mma_latency]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 326:4-328:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 890:4-892:5
     Visibility: public -/
 axiom catalog.TargetSpec.mma_latency
   : catalog.TargetSpec → Result (Option (F64 × F64))
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::store_latency]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 330:4-332:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 894:4-896:5
     Visibility: public -/
 axiom catalog.TargetSpec.store_latency
   : catalog.TargetSpec → Result (Option (F64 × F64))
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::store_reduce_latency]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 334:4-336:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 898:4-900:5
     Visibility: public -/
 axiom catalog.TargetSpec.store_reduce_latency
   : catalog.TargetSpec → Result (Option (F64 × F64))
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fence_latency]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 342:4-344:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 906:4-908:5
     Visibility: public -/
 axiom catalog.TargetSpec.fence_latency
   : catalog.TargetSpec → Result (Option (F64 × F64))
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::barrier_seconds]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 346:4-348:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 910:4-912:5
     Visibility: public -/
 axiom catalog.TargetSpec.barrier_seconds
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::l2_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 350:4-352:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 914:4-916:5
     Visibility: public -/
 axiom catalog.TargetSpec.l2_rate : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::copy_latency]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 354:4-358:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 918:4-922:5
     Visibility: public -/
 axiom catalog.TargetSpec.copy_latency
   : catalog.TargetSpec → Result (Option (F64 × F64))
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fixed_seconds]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 360:4-362:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 924:4-926:5
     Visibility: public -/
 axiom catalog.TargetSpec.fixed_seconds
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::launch_seconds]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 364:4-366:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 928:4-930:5
     Visibility: public -/
 axiom catalog.TargetSpec.launch_seconds
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::tensor_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 409:4-419:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 973:4-983:5
     Visibility: public -/
 axiom catalog.TargetSpec.tensor_rate
   : catalog.TargetSpec → Str → Result (Option F64)

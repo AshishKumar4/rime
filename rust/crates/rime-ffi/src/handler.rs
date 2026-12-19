@@ -303,27 +303,33 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
     };
 
-    // Resolve and cryptographically re-verify image BEFORE any kernel launch can occur.
+    // Resolve immutable registry entry verified at install/load, then verify descriptor binding.
     let image = match registry::get_verified(&desc.image_digest) {
         Ok(img) => img,
         Err(err) => return unsafe { make_error(api, XLA_FFI_ERR_NOT_FOUND, &err.to_string()) },
     };
-    if let Err(err) = image.verify() {
-        return unsafe { make_error(api, XLA_FFI_ERR_DATA_LOSS, &err.to_string()) };
-    }
-    if image.target_sm != desc.target_sm {
+    if image.record.target_sm != desc.target_sm {
         let msg = format!(
             "target mismatch: launch descriptor expects {}, verified image is {}",
-            desc.target_sm, image.target_sm
+            desc.target_sm, image.record.target_sm
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
     }
-    if image.entry_symbol != desc.entry_symbol {
+    if image.record.entry_symbol != desc.entry_symbol {
         let msg = format!(
             "entry symbol mismatch: descriptor expects {}, image has {}",
-            desc.entry_symbol, image.entry_symbol
+            desc.entry_symbol, image.record.entry_symbol
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
+    }
+    if image.record.recipe_key != desc.recipe_key {
+        return unsafe {
+            make_error(
+                api,
+                XLA_FFI_ERR_FAILED_PRECONDITION,
+                "recipe_key mismatch between launch descriptor and verified launch record",
+            )
+        };
     }
 
     let mut type_id = match unsafe { ensure_state_type_id(api) } {
@@ -501,15 +507,6 @@ unsafe fn extract_gemm_buffers_and_meta(
         ));
     }
 
-    // Grid-stride leaf covers arbitrary 64-bit `(m, n)` from any legal non-zero 16x16 grid.
-    let _ = validate_launch_dims(&state.desc)?;
-    if state.desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
-        return Err(format!(
-            "GEMM leaf requires block [{GEMM_LEAF_TILE}, {GEMM_LEAF_TILE}, 1], got {:?}",
-            state.desc.block
-        ));
-    }
-
     if donate {
         if n_args < 3 {
             return Err("in-place accumulate flag set without donated C operand".into());
@@ -538,7 +535,7 @@ unsafe fn extract_gemm_buffers_and_meta(
         ldb,
         ldc,
         flags: state.desc.flags,
-        _pad: 0,
+        _pad: [0; 3],
     };
 
     Ok((buf_a.data, buf_b.data, buf_c.data, meta))
@@ -601,8 +598,8 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 struct_size: xla_struct_size!(XLA_FFI_KernelSpec, format),
                 extension_start: ptr::null_mut(),
                 name: XLA_FFI_ByteSpan {
-                    ptr: state.image.entry_symbol.as_ptr() as *const c_char,
-                    len: state.image.entry_symbol.len(),
+                    ptr: state.image.record.entry_symbol.as_ptr() as *const c_char,
+                    len: state.image.record.entry_symbol.len(),
                 },
                 data: state.image.cubin.as_ptr() as *const c_void,
                 size: state.image.cubin.len(),
@@ -623,8 +620,8 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 extension_start: ptr::null_mut(),
                 state: unsafe { (*ext_ptr).state },
                 kernel_spec: &spec,
-                uses_pdl: i32::from(state.image.uses_pdl),
-                required_features: state.image.required_features,
+                uses_pdl: i32::from(state.image.record.uses_pdl),
+                required_features: state.image.record.required_features,
                 existing_kernel: cached,
                 result: &mut result,
             };
@@ -1032,19 +1029,18 @@ mod tests {
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
         let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
-        let digest = *blake3::hash(&cubin).as_bytes();
-        let image = Arc::new(ImageEntry {
-            image_digest: digest,
-            recipe_key: [0x11; 32],
-            target_sm: TargetSm::Sm90a,
-            entry_symbol: GEMM_BF16_LEAF_SYMBOL.into(),
-            smem_bytes: GEMM_LEAF_SMEM_BYTES,
-            uses_pdl: false,
-            required_features: 0,
-            reg_count: 32,
-            frame_bytes: 0,
+        let image = Arc::new(ImageEntry::new(
             cubin,
-        });
+            [0x11; 32],
+            TargetSm::Sm90a,
+            GEMM_BF16_LEAF_SYMBOL.into(),
+            GEMM_LEAF_SMEM_BYTES,
+            false,
+            0,
+            32,
+            0,
+        ));
+        let digest = image.record.image_digest;
         let desc = LaunchDescriptor {
             abi_version: crate::bundle::LAUNCH_ABI_VERSION,
             image_digest: digest,
@@ -1251,6 +1247,16 @@ mod tests {
             unsafe { extract_gemm_buffers_and_meta(&mut frame, &skinny_state) }.unwrap();
         assert_eq!(meta.m, 1_048_561);
         assert_eq!(meta.n, 1);
+        // Every byte of the 64-byte HostValue passed by value to CUDA EXECUTE/RECORD must be
+        // initialized (Miri flags reading uninitialized tail padding as UB).
+        let raw_meta = unsafe {
+            std::slice::from_raw_parts(
+                (&meta as *const GemmLeafMeta).cast::<u8>(),
+                std::mem::size_of::<GemmLeafMeta>(),
+            )
+        };
+        assert_eq!(raw_meta.len(), 64);
+        assert_eq!(&raw_meta[52..64], &[0u8; 12]);
 
         // Exceeding CUDA limits, signed i32 grid.x, or grid.z > 1 on the 2D leaf MUST be rejected.
         for bad_grid in [

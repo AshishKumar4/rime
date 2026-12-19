@@ -5,7 +5,7 @@ use rime_facts::FactsError;
 use rime_facts::catalog::TargetSpec;
 use rime_facts::exact::ExactSum;
 use rime_facts::work::{
-    Chain, PricedTarget, Rate, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained,
+    Chain, PricedTarget, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained,
     grouped_for_flags, parallel_chains, path, spanned, step_latency, units_seconds_scalars,
 };
 
@@ -924,9 +924,22 @@ pub fn lower_bound_margin_down(v: f64) -> f64 {
 /// directly from raw `Work` counters so MILP objective `L_lo(y) <= E_canon(y) / unit` holds for
 /// EVERY feasible DAG `y` (eliminating `1/10 + 2/10 != 3/10` per-node upward rounding drift).
 fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
-    let sum_scaled = |items: &[(f64, Option<Rate>)]| -> f64 {
+    let items = rime_facts::work::unit_items(&done.scalars(), 0.0, 0.0, at);
+    let ranges = rime_facts::work::UNIT_ITEM_RANGES;
+    let sum_scaled = |(from, to): (usize, usize)| -> f64 {
         let mut acc = ExactSum::new();
-        for &(amount, rate) in items {
+        for (offset, &(raw_amount, rate)) in items[from..to].iter().enumerate() {
+            // The first `cuda` entry (`operations + conversions`) sums two counters; step down
+            // 1 ULP when both are positive so the sum cannot exceed the exact real sum before
+            // directed division.
+            let amount = if from + offset == ranges[1].0
+                && done.operations > 0.0
+                && done.conversions > 0.0
+            {
+                raw_amount.next_down().max(0.0)
+            } else {
+                raw_amount
+            };
             if let Some(ps) = rate
                 && amount > 0.0
             {
@@ -941,31 +954,14 @@ fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds 
         }
     };
     UnitSeconds {
-        tensor: sum_scaled(&[
-            (done.flops, at.tensor),
-            (done.tf32_flops, at.tf32),
-            (done.fp8_flops, at.eight),
-            (done.nvfp4_flops, at.nvfp4),
-            (done.nvfp4_k96_flops, at.nvfp4_k96),
-        ]),
-        cuda: sum_scaled(&[
-            (done.operations, at.cuda),
-            (done.conversions, at.cuda),
-            (done.fused_multiply_adds, at.fused),
-            (done.integer_multiply_adds, at.multiply_adds),
-        ]),
-        special: sum_scaled(&[(done.exponentials, at.special)]),
-        on_chip: sum_scaled(&[(done.shared_bytes, at.shared), (done.kept_bytes, at.kept)]),
-        device: sum_scaled(&[(done.device_bytes, at.device), (done.l2_bytes, at.l2)]),
-        integer: sum_scaled(&[(done.integer_operations, at.integer)]),
-        reductions: sum_scaled(&[
-            (done.global_reductions, at.reductions),
-            (done.partial_reductions, Some(at.partial_reductions)),
-            (done.whole_reductions, Some(at.whole_reductions)),
-            (done.pair_reductions, at.pair_reductions),
-            (done.bulk_reductions, at.bulk_reductions),
-        ]),
-        issue: sum_scaled(&[(done.issued(), at.issue)]),
+        tensor: sum_scaled(ranges[0]),
+        cuda: sum_scaled(ranges[1]),
+        special: sum_scaled(ranges[2]),
+        on_chip: sum_scaled(ranges[3]),
+        device: sum_scaled(ranges[4]),
+        integer: sum_scaled(ranges[5]),
+        reductions: sum_scaled(ranges[6]),
+        issue: sum_scaled(ranges[7]),
         unpriced: 0.0,
     }
 }

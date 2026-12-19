@@ -8,6 +8,7 @@ members = [
     "crates/rime-highs",
     "crates/rime-ptx",
     "crates/rime-ffi",
+    "crates/rime-xla",
     "crates/rime-py",
 ]
 

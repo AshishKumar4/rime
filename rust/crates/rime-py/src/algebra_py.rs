@@ -661,7 +661,7 @@ pub(crate) fn parse_schedule(name: &str) -> PyResult<PriceSchedule> {
     }
 }
 
-fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo>> {
+pub(crate) fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo>> {
     let mut out = BTreeMap::new();
     for (k, v) in obj.iter() {
         let idx: i64 = k.extract()?;
@@ -695,7 +695,7 @@ fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo
     Ok(out)
 }
 
-fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
+pub(crate) fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
     let mut out = Vec::with_capacity(obj.len());
     for item in obj.iter() {
         let d = item.downcast::<PyDict>()?;
@@ -961,7 +961,7 @@ pub(crate) fn build_price_spec(
 ) -> PyResult<RegionPriceSpec> {
     let handle = extract_target(target)?;
     Ok(RegionPriceSpec {
-        target: handle.priced.clone(),
+        target: (*handle.priced).clone(),
         schedule: parse_schedule(schedule)?,
         stable,
         forbid_derivation_markers,

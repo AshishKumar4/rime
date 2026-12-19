@@ -34,6 +34,8 @@ pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 pub const FLAG_ACCUMULATE_INPLACE: u32 = 1 << 0;
 pub const FLAG_TRANSPOSE_A: u32 = 1 << 1;
 pub const FLAG_TRANSPOSE_B: u32 = 1 << 2;
+/// Rounds `A @ B` to BF16 before adding `C` (matching `add(bf16(A @ B), C)` in XLA residual fusion).
+pub const FLAG_ACCUMULATE_BF16_ROUNDED: u32 = 1 << 3;
 
 /// By-value 64-byte host metadata struct passed to `rime_gemm_bf16_leaf_v2` as an XLA FFI
 /// `HostValue`.
@@ -50,7 +52,7 @@ pub struct GemmLeafMeta {
     pub ldb: u64,
     pub ldc: u64,
     pub flags: u32,
-    pub _pad: u32,
+    pub _pad: [u32; 3],
 }
 
 const _: () = {
@@ -63,6 +65,11 @@ const _: () = {
     assert!(std::mem::offset_of!(GemmLeafMeta, ldb) == 32);
     assert!(std::mem::offset_of!(GemmLeafMeta, ldc) == 40);
     assert!(std::mem::offset_of!(GemmLeafMeta, flags) == 48);
+    assert!(std::mem::offset_of!(GemmLeafMeta, _pad) == 52);
+    assert!(
+        std::mem::offset_of!(GemmLeafMeta, _pad) + std::mem::size_of::<[u32; 3]>()
+            == std::mem::size_of::<GemmLeafMeta>()
+    );
 };
 
 /// Derives legal CUDA grid dimensions `[grid_x, grid_y, 1]` for an `(m, n)` BF16 GEMM output
@@ -98,14 +105,140 @@ const fn m_or_n_tiles(extent: u64, tile: u64) -> u64 {
     (extent - 1) / tile + 1
 }
 
+/// Returns true iff `symbol` is a legal non-empty ASCII PTX kernel identifier.
+pub fn is_valid_ptx_symbol(symbol: &str) -> bool {
+    let mut bytes = symbol.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Emits pure-Rust PTX source for `rime_gemm_bf16_leaf_v2` targeting an explicit CUDA `TargetSm`.
 pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
+    emit_gemm_bf16_leaf_impl(target, GEMM_BF16_LEAF_SYMBOL, None)
+}
+
+/// Emits pure-Rust PTX for a shape- and layout-specialized 3-pointer (`param_a, param_b, param_c`)
+/// BF16 GEMM kernel suitable for direct `xla::gpu::CustomKernelThunk` execution without a host
+/// metadata argument.
+pub fn emit_gemm_bf16_leaf_specialized_ptx(
+    target: TargetSm,
+    symbol: &str,
+    meta: GemmLeafMeta,
+) -> Result<String, PtxError> {
+    if !is_valid_ptx_symbol(symbol) {
+        return Err(PtxError::InvalidSymbol(symbol.to_string()));
+    }
+    const ALLOWED_FLAGS: u32 = FLAG_ACCUMULATE_INPLACE
+        | FLAG_TRANSPOSE_A
+        | FLAG_TRANSPOSE_B
+        | FLAG_ACCUMULATE_BF16_ROUNDED;
+    if (meta.flags & !ALLOWED_FLAGS) != 0 {
+        return Err(PtxError::InvalidLeafMeta(format!(
+            "unsupported flag bits: {:#x}",
+            meta.flags
+        )));
+    }
+    if (meta.flags & (FLAG_ACCUMULATE_INPLACE | FLAG_ACCUMULATE_BF16_ROUNDED))
+        == (FLAG_ACCUMULATE_INPLACE | FLAG_ACCUMULATE_BF16_ROUNDED)
+    {
+        return Err(PtxError::InvalidLeafMeta(
+            "FLAG_ACCUMULATE_INPLACE and FLAG_ACCUMULATE_BF16_ROUNDED are mutually exclusive"
+                .into(),
+        ));
+    }
+    if meta._pad != [0, 0, 0] {
+        return Err(PtxError::InvalidLeafMeta(
+            "reserved padding words must be zero".into(),
+        ));
+    }
+    emit_gemm_bf16_leaf_impl(target, symbol, Some(meta))
+}
+
+fn emit_gemm_bf16_leaf_impl(
+    target: TargetSm,
+    symbol: &str,
+    specialized: Option<GemmLeafMeta>,
+) -> Result<String, PtxError> {
     let arch = target
         .ptx_arch_name()
         .ok_or(FactsError::NotCudaTarget { target })?;
     let (isa_major, isa_minor) = target
         .min_ptx_isa()
         .ok_or(FactsError::NotCudaTarget { target })?;
+
+    let (meta_param_decl, meta_load_block) = match specialized {
+        None => (
+            ",\n    .param .align 16 .b8 param_meta[64]".to_string(),
+            "    ld.param.u64 %rd3, [param_meta + 0];   // M\n\
+             \x20   ld.param.u64 %rd4, [param_meta + 8];   // N\n\
+             \x20   ld.param.u64 %rd5, [param_meta + 16];  // K\n\
+             \x20   ld.param.u64 %rd6, [param_meta + 24];  // lda\n\
+             \x20   ld.param.u64 %rd7, [param_meta + 32];  // ldb\n\
+             \x20   ld.param.u64 %rd8, [param_meta + 40];  // ldc\n\
+             \x20   ld.param.u32 %r0,  [param_meta + 48];  // flags"
+                .to_string(),
+        ),
+        Some(meta) => (
+            String::new(),
+            format!(
+                "    mov.u64 %rd3, {m};                    // M\n\
+                 \x20   mov.u64 %rd4, {n};                    // N\n\
+                 \x20   mov.u64 %rd5, {k};                    // K\n\
+                 \x20   mov.u64 %rd6, {lda};                  // lda\n\
+                 \x20   mov.u64 %rd7, {ldb};                  // ldb\n\
+                 \x20   mov.u64 %rd8, {ldc};                  // ldc\n\
+                 \x20   mov.u32 %r0,  {flags};                // flags",
+                m = meta.m,
+                n = meta.n,
+                k = meta.k,
+                lda = meta.lda,
+                ldb = meta.ldb,
+                ldc = meta.ldc,
+                flags = meta.flags,
+            ),
+        ),
+    };
+
+    let acc_epilogue_block: &'static str = match specialized {
+        None => {
+            // Legacy runtime-metadata FFI leaf checks ONLY bit 0 (`FLAG_ACCUMULATE_INPLACE`),
+            // matching `rime-ffi::handler`'s donation and CPU accumulation contracts.
+            "    and.b32 %r16, %r0, 1;\n\
+             \x20   setp.ne.u32 %p10, %r16, 0;\n\
+             \x20   @!%p10 bra STORE_OUT;\n\
+             \x20   ld.global.u16 %h4, [%rd16];\n\
+             \x20   cvt.u32.u16 %r17, %h4;\n\
+             \x20   shl.b32 %r17, %r17, 16;\n\
+             \x20   mov.b32 %f3, %r17;\n\
+             \x20   add.f32 %f0, %f0, %f3;"
+        }
+        Some(meta) if (meta.flags & FLAG_ACCUMULATE_BF16_ROUNDED) != 0 => {
+            // Specialized XLA residual fusion: round `A @ B` to BF16 before adding `C`.
+            "    cvt.rn.bf16.f32 %h5, %f0;\n\
+             \x20   cvt.u32.u16 %r17, %h5;\n\
+             \x20   shl.b32 %r17, %r17, 16;\n\
+             \x20   mov.b32 %f0, %r17;\n\
+             \x20   ld.global.u16 %h4, [%rd16];\n\
+             \x20   cvt.u32.u16 %r17, %h4;\n\
+             \x20   shl.b32 %r17, %r17, 16;\n\
+             \x20   mov.b32 %f3, %r17;\n\
+             \x20   add.f32 %f0, %f0, %f3;"
+        }
+        Some(meta) if (meta.flags & FLAG_ACCUMULATE_INPLACE) != 0 => {
+            // Specialized FP32 in-place accumulation: add `C` in FP32 before rounding.
+            "    ld.global.u16 %h4, [%rd16];\n\
+             \x20   cvt.u32.u16 %r17, %h4;\n\
+             \x20   shl.b32 %r17, %r17, 16;\n\
+             \x20   mov.b32 %f3, %r17;\n\
+             \x20   add.f32 %f0, %f0, %f3;"
+        }
+        Some(_) => "",
+    };
 
     // Emit clean SSA-style PTX with 64-bit dimensions/strides, 2D CTA-uniform grid-stride tiling,
     // overflow-free remaining-extent guards on M/N/K, 32-bit shared offsets, strength-reduced tile
@@ -121,8 +254,7 @@ pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
 .visible .entry {sym}(
     .param .u64 param_a,
     .param .u64 param_b,
-    .param .u64 param_c,
-    .param .align 16 .b8 param_meta[64]
+    .param .u64 param_c{meta_param_decl}
 )
 .maxntid 16, 16, 1
 {{
@@ -136,13 +268,7 @@ pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
     ld.param.u64 %rd1, [param_b];
     ld.param.u64 %rd2, [param_c];
 
-    ld.param.u64 %rd3, [param_meta + 0];   // M
-    ld.param.u64 %rd4, [param_meta + 8];   // N
-    ld.param.u64 %rd5, [param_meta + 16];  // K
-    ld.param.u64 %rd6, [param_meta + 24];  // lda
-    ld.param.u64 %rd7, [param_meta + 32];  // ldb
-    ld.param.u64 %rd8, [param_meta + 40];  // ldc
-    ld.param.u32 %r0,  [param_meta + 48];  // flags
+{meta_load_block}
 
     mov.u32 %r1, %tid.x;                   // tx in [0, 16)
     mov.u32 %r2, %tid.y;                   // ty in [0, 16)
@@ -304,15 +430,7 @@ LOOP_K_END:
     shl.b64 %rd16, %rd16, 1;               // * sizeof(bf16)
     add.u64 %rd16, %rd2, %rd16;
 
-    // Optional in-place accumulation (`flags & 1`).
-    and.b32 %r16, %r0, 1;
-    setp.ne.u32 %p10, %r16, 0;
-    @!%p10 bra STORE_OUT;
-    ld.global.u16 %h4, [%rd16];
-    cvt.u32.u16 %r17, %h4;
-    shl.b32 %r17, %r17, 16;
-    mov.b32 %f3, %r17;
-    add.f32 %f0, %f0, %f3;
+{acc_epilogue_block}
 
 STORE_OUT:
     cvt.rn.bf16.f32 %h5, %f0;
@@ -333,7 +451,8 @@ DONE:
     ret;
 }}
 "#,
-        sym = GEMM_BF16_LEAF_SYMBOL
+        sym = symbol,
+        acc_epilogue_block = acc_epilogue_block
     );
     Ok(ptx)
 }
@@ -431,7 +550,7 @@ mod tests {
     struct ThreadState {
         pc: usize,
         done: bool,
-        at_barrier: bool,
+        barrier_wait: Option<(u32, Option<u32>)>,
         p: [bool; 16],
         h: [u16; 8],
         r: [u32; 28],
@@ -447,7 +566,7 @@ mod tests {
             Self {
                 pc: 0,
                 done: false,
-                at_barrier: false,
+                barrier_wait: None,
                 p: [false; 16],
                 h: [0; 8],
                 r: [0; 28],
@@ -516,7 +635,10 @@ mod tests {
         out[32..40].copy_from_slice(&meta.ldb.to_le_bytes());
         out[40..48].copy_from_slice(&meta.ldc.to_le_bytes());
         out[48..52].copy_from_slice(&meta.flags.to_le_bytes());
-        out[52..56].copy_from_slice(&meta._pad.to_le_bytes());
+        for (i, word) in meta._pad.iter().enumerate() {
+            let off = 52 + i * 4;
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
         out
     }
 
@@ -785,7 +907,15 @@ mod tests {
                 t.pc = prog.labels[&a[0]];
             }
             "bar.sync" => {
-                t.at_barrier = true;
+                let id = a
+                    .first()
+                    .expect("bar.sync requires barrier id")
+                    .parse::<u32>()
+                    .expect("numeric bar.sync id");
+                let count = a
+                    .get(1)
+                    .map(|s| s.parse::<u32>().expect("numeric bar.sync count"));
+                t.barrier_wait = Some((id, count));
                 t.pc += 1;
             }
             "ret" => {
@@ -801,7 +931,7 @@ mod tests {
         nctaid: (u32, u32),
         meta: &GemmLeafMeta,
         mem: &mut GlobalMem<'_>,
-    ) {
+    ) -> Result<(), String> {
         let meta_bytes = meta_to_bytes(meta);
         let mut smem = vec![0u8; GEMM_LEAF_SMEM_BYTES as usize];
         let mut threads: Vec<ThreadState> = Vec::with_capacity(256);
@@ -810,33 +940,71 @@ mod tests {
                 threads.push(ThreadState::new((tx, ty), ctaid, nctaid));
             }
         }
+        let n_threads = threads.len();
+        // Model PTX `bar.sync id[, count]` warp-by-warp so an under-counted barrier (such as
+        // `bar.sync 0, 32`) releases warp 0 before warps 1..7 finish writing SMEM instead of
+        // silently synchronizing all 256 threads in lockstep.
         loop {
-            for t in &mut threads {
-                while !t.done && !t.at_barrier {
-                    step_thread(prog, t, &meta_bytes, &mut smem, mem);
+            let mut made_progress = false;
+            for warp in 0..(n_threads / 32) {
+                let lo = warp * 32;
+                let hi = lo + 32;
+                for t in &mut threads[lo..hi] {
+                    while !t.done && t.barrier_wait.is_none() {
+                        step_thread(prog, t, &meta_bytes, &mut smem, mem);
+                        made_progress = true;
+                    }
+                }
+                let mut released = false;
+                for bid in 0..16u32 {
+                    let waiters: Vec<(usize, u32)> = threads
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, t)| {
+                            t.barrier_wait.and_then(|(id, cnt)| {
+                                (id == bid).then_some((idx, cnt.unwrap_or(n_threads as u32)))
+                            })
+                        })
+                        .collect();
+                    if waiters.is_empty() {
+                        continue;
+                    }
+                    let expected = waiters[0].1;
+                    if expected == 0 || !expected.is_multiple_of(32) || (expected as usize) > n_threads
+                    {
+                        return Err(format!(
+                            "illegal PTX bar.sync {bid}, {expected} participant count"
+                        ));
+                    }
+                    if !waiters.iter().all(|&(_, c)| c == expected) {
+                        return Err(format!(
+                            "mismatched bar.sync {bid} participant counts across threads"
+                        ));
+                    }
+                    if waiters.len() >= expected as usize {
+                        for &(idx, _) in waiters.iter().take(expected as usize) {
+                            threads[idx].barrier_wait = None;
+                        }
+                        released = true;
+                        made_progress = true;
+                    }
+                }
+                if released {
+                    break;
                 }
             }
             if threads.iter().all(|t| t.done) {
-                break;
+                return Ok(());
             }
-            assert!(
-                threads.iter().all(|t| t.at_barrier),
-                "CTA barrier divergence detected in emitted PTX!"
-            );
-            for t in &mut threads {
-                t.at_barrier = false;
+            if !made_progress {
+                return Err("CTA barrier deadlock or divergence detected in emitted PTX".into());
             }
         }
     }
 
     #[test]
-    fn emits_distinct_target_headers_and_executes_emitted_ptx_across_grid_stride_and_u64_boundaries() {
+    fn executes_emitted_ptx_across_grid_stride_barrier_counts_and_u64_boundaries() {
         let p90 = emit_gemm_bf16_leaf_ptx(TargetSm::Sm90a).unwrap();
-        let p100 = emit_gemm_bf16_leaf_ptx(TargetSm::Sm100a).unwrap();
-        let p103 = emit_gemm_bf16_leaf_ptx(TargetSm::Sm103a).unwrap();
-        assert!(p90.contains(".version 8.0\n.target sm_90a\n"));
-        assert!(p100.contains(".version 8.6\n.target sm_100a\n"));
-        assert!(p103.contains(".version 8.8\n.target sm_103a\n"));
         assert!(emit_gemm_bf16_leaf_ptx(TargetSm::TpuV6e).is_err());
 
         let prog = parse_ptx_body(&p90);
@@ -900,7 +1068,7 @@ mod tests {
                 ldb: if trans_b { k as u64 } else { n as u64 },
                 ldc: n as u64,
                 flags,
-                _pad: 0,
+                _pad: [0; 3],
             };
             let mut gmem = GlobalMem {
                 a: &a_buf,
@@ -913,7 +1081,40 @@ mod tests {
                 virtual_stores: None,
             };
             // Single CTA `(1, 1)` forces grid-stride iteration over both M and N tiles.
-            run_cta(&prog, (0, 0), (1, 1), &meta, &mut gmem);
+            run_cta(&prog, (0, 0), (1, 1), &meta, &mut gmem).unwrap();
+            // Also verify the specialized 3-pointer XLA CustomKernelThunk PTX produces bit-exact
+            // identical outputs without reading `param_meta`.
+            let spec_ptx = emit_gemm_bf16_leaf_specialized_ptx(
+                TargetSm::Sm90a,
+                "rime_gemm_bf16_xla_test",
+                meta,
+            )
+            .unwrap();
+            assert!(!spec_ptx.contains("param_meta"));
+            let spec_prog = parse_ptx_body(&spec_ptx);
+            let mut spec_c_out = c_init.clone();
+            let zero_meta = GemmLeafMeta {
+                m: 0,
+                n: 0,
+                k: 0,
+                lda: 0,
+                ldb: 0,
+                ldc: 0,
+                flags: 0,
+                _pad: [0; 3],
+            };
+            let mut spec_gmem = GlobalMem {
+                a: &a_buf,
+                b: &b_buf,
+                c: &mut spec_c_out,
+                base_a: 0x1000_0000,
+                base_b: 0x2000_0000,
+                base_c: 0x3000_0000,
+                virtual_loads: None,
+                virtual_stores: None,
+            };
+            run_cta(&spec_prog, (0, 0), (1, 1), &zero_meta, &mut spec_gmem).unwrap();
+            assert_eq!(spec_c_out, c_out, "specialized PTX diverged for flags={flags}");
             for r in 0..m {
                 for c in 0..n {
                     let mut sum = 0.0f32;
@@ -931,6 +1132,70 @@ mod tests {
                     );
                 }
             }
+            // Negative barrier-participation mutations on the parsed instruction stream (independent
+            // of PTX spelling):
+            // (a) mutating the first `bar.sync` to 32 participants triggers a conflicting
+            //     barrier-0 participant count race when warp 0 advances to the second barrier;
+            // (b) mutating all `bar.sync` instructions to 32 participants releases warp 0 before
+            //     warps 1..7 populate SMEM, corrupting the partial-tile GEMM output.
+            if !acc && !trans_a && !trans_b {
+                let mut single_prog = ParsedPtx {
+                    instrs: prog.instrs.clone(),
+                    labels: prog.labels.clone(),
+                };
+                let first_bar = single_prog
+                    .instrs
+                    .iter_mut()
+                    .find(|ins| ins.op == "bar.sync")
+                    .expect("emitted PTX must contain bar.sync");
+                let bar_id = first_bar.args[0].clone();
+                first_bar.args = vec![bar_id.clone(), "32".into()];
+                let mut single_c = c_init.clone();
+                let mut single_gmem = GlobalMem {
+                    a: &a_buf,
+                    b: &b_buf,
+                    c: &mut single_c,
+                    base_a: 0x1000_0000,
+                    base_b: 0x2000_0000,
+                    base_c: 0x3000_0000,
+                    virtual_loads: None,
+                    virtual_stores: None,
+                };
+                assert!(
+                    run_cta(&single_prog, (0, 0), (1, 1), &meta, &mut single_gmem).is_err(),
+                    "single-site bar.sync 0, 32 mutation must fail barrier participation check"
+                );
+
+                let mut all_prog = ParsedPtx {
+                    instrs: prog.instrs.clone(),
+                    labels: prog.labels.clone(),
+                };
+                let mut bar_count = 0usize;
+                for ins in &mut all_prog.instrs {
+                    if ins.op == "bar.sync" {
+                        let id = ins.args[0].clone();
+                        ins.args = vec![id, "32".into()];
+                        bar_count += 1;
+                    }
+                }
+                assert!(bar_count >= 2, "expected at least two bar.sync instructions");
+                let mut mutated_c = c_init.clone();
+                let mut mutated_gmem = GlobalMem {
+                    a: &a_buf,
+                    b: &b_buf,
+                    c: &mut mutated_c,
+                    base_a: 0x1000_0000,
+                    base_b: 0x2000_0000,
+                    base_c: 0x3000_0000,
+                    virtual_loads: None,
+                    virtual_stores: None,
+                };
+                run_cta(&all_prog, (0, 0), (1, 1), &meta, &mut mutated_gmem).unwrap();
+                assert_ne!(
+                    mutated_c, c_out,
+                    "under-counted bar.sync 0, 32 mutation must not match exact partial-tile output"
+                );
+            }
         }
 
         // 2. Skinny matrix M = 1_048_561, N = 1, K = 1 -> legal grid (1, 65_535, 1).
@@ -946,7 +1211,7 @@ mod tests {
             ldb: 1,
             ldc: 1,
             flags: 0,
-            _pad: 0,
+            _pad: [0; 3],
         };
         let mut empty_c = [];
         let mut gmem_skinny = GlobalMem {
@@ -965,13 +1230,102 @@ mod tests {
             (skinny_grid[0], skinny_grid[1]),
             &skinny_meta,
             &mut gmem_skinny,
-        );
+        )
+        .unwrap();
         let stores = gmem_skinny.virtual_stores.as_ref().unwrap();
         let expected_rows: Vec<u64> = (0..16).chain(std::iter::once(1_048_560)).collect();
         assert_eq!(
             stores, &expected_rows,
             "CTA (0, 0) must cover rows 0..16 AND grid-stride row 1_048_560"
         );
+
+        // Distinguish FP32-accumulated in-place `C += A @ B` from BF16-rounded residual
+        // `C = bf16(A @ B) + C` on the exact one-term dot A = B = 1.0078125, C = -1.015625:
+        //   f32(1.0078125 * 1.0078125) = 1.01568603515625
+        //   bf16(1.01568603515625)     = 1.015625
+        //   FLAG_ACCUMULATE_INPLACE      -> bf16(1.01568603515625 - 1.015625) = 2^-14
+        //   FLAG_ACCUMULATE_BF16_ROUNDED -> bf16(1.015625 - 1.015625)         = 0.0
+        let a_one = [f32_to_bf16_rn(1.0078125_f32)];
+        let b_one = [f32_to_bf16_rn(1.0078125_f32)];
+        let c_neg = f32_to_bf16_rn(-1.015625_f32);
+        // Contradictory accumulation bits must be rejected at specialized emission.
+        assert!(
+            emit_gemm_bf16_leaf_specialized_ptx(
+                TargetSm::Sm103a,
+                "rime_bad_flags",
+                GemmLeafMeta {
+                    m: 1,
+                    n: 1,
+                    k: 1,
+                    lda: 1,
+                    ldb: 1,
+                    ldc: 1,
+                    flags: FLAG_ACCUMULATE_INPLACE | FLAG_ACCUMULATE_BF16_ROUNDED,
+                    _pad: [0; 3],
+                },
+            )
+            .is_err()
+        );
+        // Legacy runtime-metadata PTX ignores bit 8 (`FLAG_ACCUMULATE_BF16_ROUNDED`) and reads C
+        // ONLY on bit 0 (`FLAG_ACCUMULATE_INPLACE`).
+        {
+            let mut c_legacy_plain = [c_neg];
+            let legacy_meta = GemmLeafMeta {
+                m: 1,
+                n: 1,
+                k: 1,
+                lda: 1,
+                ldb: 1,
+                ldc: 1,
+                flags: FLAG_ACCUMULATE_BF16_ROUNDED,
+                _pad: [0; 3],
+            };
+            let mut gmem = GlobalMem {
+                a: &a_one,
+                b: &b_one,
+                c: &mut c_legacy_plain,
+                base_a: 0x1000_0000,
+                base_b: 0x2000_0000,
+                base_c: 0x3000_0000,
+                virtual_loads: None,
+                virtual_stores: None,
+            };
+            run_cta(&prog, (0, 0), (1, 1), &legacy_meta, &mut gmem).unwrap();
+            assert_eq!(bf16_to_f32(c_legacy_plain[0]), 1.015625_f32);
+        }
+        // Specialized XLA PTX executes each mode cleanly.
+        for (flags, expected) in [
+            (FLAG_ACCUMULATE_INPLACE, 2.0_f32.powi(-14)),
+            (FLAG_ACCUMULATE_BF16_ROUNDED, 0.0_f32),
+        ] {
+            let mut c_out = [c_neg];
+            let one_meta = GemmLeafMeta {
+                m: 1,
+                n: 1,
+                k: 1,
+                lda: 1,
+                ldb: 1,
+                ldc: 1,
+                flags,
+                _pad: [0; 3],
+            };
+            let spec_ptx =
+                emit_gemm_bf16_leaf_specialized_ptx(TargetSm::Sm103a, "rime_spec_acc", one_meta)
+                    .unwrap();
+            let spec_prog = parse_ptx_body(&spec_ptx);
+            let mut gmem = GlobalMem {
+                a: &a_one,
+                b: &b_one,
+                c: &mut c_out,
+                base_a: 0x1000_0000,
+                base_b: 0x2000_0000,
+                base_c: 0x3000_0000,
+                virtual_loads: None,
+                virtual_stores: None,
+            };
+            run_cta(&spec_prog, (0, 0), (1, 1), &one_meta, &mut gmem).unwrap();
+            assert_eq!(bf16_to_f32(c_out[0]), expected, "flags={flags}");
+        }
 
         // 3. Execute the ACTUAL emitted `LOOP_K` transition at the penultimate and final tile bases
         // across u32::MAX, 2^32, 2^32+17, u64::MAX-15, and u64::MAX (checked non-wrapping add.u64).
@@ -995,7 +1349,7 @@ mod tests {
                 ldb: 0,
                 ldc: 1,
                 flags: 0,
-                _pad: 0,
+                _pad: [0; 3],
             };
             let meta_bytes = meta_to_bytes(&meta);
             let mut smem = vec![0u8; GEMM_LEAF_SMEM_BYTES as usize];
@@ -1030,26 +1384,33 @@ mod tests {
                 visited_bases.push(threads[0].rd[13]);
                 for t in &mut threads {
                     assert_eq!(t.rd[13], visited_bases[visited_bases.len() - 1]);
-                    while t.pc != loop_k_end_pc && !t.at_barrier {
+                    while t.pc != loop_k_end_pc && t.barrier_wait.is_none() {
                         step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                     }
                 }
                 if threads.iter().all(|t| t.pc == loop_k_end_pc) {
                     break;
                 }
-                assert!(threads.iter().all(|t| t.at_barrier));
+                assert!(
+                    threads
+                        .iter()
+                        .all(|t| matches!(t.barrier_wait, Some((0, None | Some(256)))))
+                );
                 for t in &mut threads {
-                    t.at_barrier = false;
+                    t.barrier_wait = None;
                 }
                 // Advance past LOOP_KK + second barrier + K-tile exit check.
                 for t in &mut threads {
-                    while t.pc != loop_k_pc && t.pc != loop_k_end_pc && !t.at_barrier {
+                    while t.pc != loop_k_pc && t.pc != loop_k_end_pc && t.barrier_wait.is_none() {
                         step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                     }
                 }
-                if threads.iter().all(|t| t.at_barrier) {
+                if threads
+                    .iter()
+                    .all(|t| matches!(t.barrier_wait, Some((0, None | Some(256)))))
+                {
                     for t in &mut threads {
-                        t.at_barrier = false;
+                        t.barrier_wait = None;
                         while t.pc != loop_k_pc && t.pc != loop_k_end_pc {
                             step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                         }

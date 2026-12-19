@@ -651,139 +651,171 @@ pub fn is_divided_dtype(dtype_name: &str) -> bool {
     matches!(dtype_name, "float32" | "bfloat16" | "float16")
 }
 
+pub const OPERATION_PRIMS: &[&str] = &[
+    "abs",
+    "add",
+    "and",
+    "ceil",
+    "clamp",
+    "div",
+    "eq",
+    "floor",
+    "ge",
+    "gt",
+    "le",
+    "lt",
+    "max",
+    "min",
+    "mul",
+    "ne",
+    "neg",
+    "not",
+    "or",
+    "rem",
+    "select_n",
+    "shift_left",
+    "shift_right_logical",
+    "shift_right_arithmetic",
+    "sign",
+    "sub",
+    "xor",
+    "integer_pow",
+    "square",
+    "round",
+    "one_minus_square",
+    "add_any",
+    "clz",
+    "is_finite",
+    "erf",
+    "expm1",
+    "nextafter",
+    "correctly_rounded_divide",
+];
+
+pub const REDUCTION_PRIMS: &[&str] = &[
+    "reduce_max",
+    "reduce_min",
+    "reduce_sum",
+    "reduce_prod",
+    "reduce_and",
+    "reduce_or",
+    "reduce_xor",
+];
+
+pub const SPECIAL_PRIMS: &[&str] = &[
+    "exp",
+    "exp2",
+    "log",
+    "log2",
+    "log1p",
+    "tanh",
+    "logistic",
+    "sin",
+    "cos",
+    "sqrt",
+    "rsqrt",
+    "pow",
+];
+
+pub const EXTRA_ELEMENTWISE_PRIMS: &[&str] = &[
+    "convert_element_type",
+    "reduce_precision",
+    "atan2",
+    "erfc",
+];
+
+pub const FORM_PRIMS: &[&str] = &[
+    "exp",
+    "exp2",
+    "log",
+    "log2",
+    "log1p",
+    "tanh",
+    "sin",
+    "cos",
+    "sqrt",
+    "rsqrt",
+    "logistic",
+    "div",
+    "erf",
+    "atan2",
+];
+
+pub const FREE_PRIMS: &[&str] = &[
+    "axis_index",
+    "barrier_arrive",
+    "barrier_wait",
+    "bitcast_convert_type",
+    "broadcast_in_dim",
+    "commit_smem",
+    "commit_tmem",
+    "griddepcontrol_launch_dependents",
+    "griddepcontrol_wait",
+    "iota",
+    "layout_cast",
+    "optimization_barrier",
+    "set_max_registers",
+    "slice",
+    "squeeze",
+    "reshape",
+    "transpose",
+    "tcgen05_commit_arrive",
+    "wgmma_wait",
+    "wait_smem_to_gmem",
+    "wait_load_tmem",
+    "wgmma_accumulator_deref",
+    "wgmma_accumulator_store",
+    "load",
+    "store",
+    "swap",
+    // `jax._src.pallas.mosaic_gpu.primitives.async_load_tmem_p` has `.name == "async_load"`.
+    "async_load",
+    "async_store_tmem",
+    "get",
+    "program_id",
+    "dma_wait",
+    "wait_gmem_to_smem",
+    "reshard",
+    "gather",
+    "dynamic_slice",
+    "dynamic_update_slice",
+    "concatenate",
+    "pad",
+    "rev",
+    // A TPU core's rotation of a value's rows or lanes (Pallas TPU's `roll`), its XLU's, as a
+    // `transpose` is.
+    "roll",
+    "split",
+    "copy",
+    "stack",
+    "tile",
+    "unstack",
+    "commit_group",
+    "stop_gradient",
+    "pvary",
+    "reduced_vary_cast",
+    "get_global",
+    "async_prefetch",
+];
+
 pub fn is_operation_prim(name: &str) -> bool {
-    matches!(
-        name,
-        "abs"
-            | "add"
-            | "and"
-            | "ceil"
-            | "clamp"
-            | "div"
-            | "eq"
-            | "floor"
-            | "ge"
-            | "gt"
-            | "le"
-            | "lt"
-            | "max"
-            | "min"
-            | "mul"
-            | "ne"
-            | "neg"
-            | "not"
-            | "or"
-            | "rem"
-            | "select_n"
-            | "shift_left"
-            | "shift_right_logical"
-            | "shift_right_arithmetic"
-            | "sign"
-            | "sub"
-            | "xor"
-            | "integer_pow"
-            | "square"
-            | "round"
-            | "one_minus_square"
-            | "add_any"
-            | "clz"
-            | "is_finite"
-            | "erf"
-            | "expm1"
-            | "nextafter"
-            | "correctly_rounded_divide"
-    )
+    OPERATION_PRIMS.contains(&name)
 }
 
 pub fn is_reduction_prim(name: &str) -> bool {
-    matches!(
-        name,
-        "reduce_max"
-            | "reduce_min"
-            | "reduce_sum"
-            | "reduce_prod"
-            | "reduce_and"
-            | "reduce_or"
-            | "reduce_xor"
-    )
+    REDUCTION_PRIMS.contains(&name)
 }
 
 pub fn is_special_prim(name: &str) -> bool {
-    matches!(
-        name,
-        "exp"
-            | "exp2"
-            | "log"
-            | "log2"
-            | "log1p"
-            | "tanh"
-            | "logistic"
-            | "sin"
-            | "cos"
-            | "sqrt"
-            | "rsqrt"
-            | "pow"
-    )
+    SPECIAL_PRIMS.contains(&name)
+}
+
+pub fn is_elementwise_prim(name: &str) -> bool {
+    is_operation_prim(name) || is_special_prim(name) || EXTRA_ELEMENTWISE_PRIMS.contains(&name)
 }
 
 pub fn is_free_prim(name: &str) -> bool {
-    matches!(
-        name,
-        "axis_index"
-            | "barrier_arrive"
-            | "barrier_wait"
-            | "bitcast_convert_type"
-            | "broadcast_in_dim"
-            | "commit_smem"
-            | "commit_tmem"
-            | "griddepcontrol_launch_dependents"
-            | "griddepcontrol_wait"
-            | "iota"
-            | "layout_cast"
-            | "optimization_barrier"
-            | "set_max_registers"
-            | "slice"
-            | "squeeze"
-            | "reshape"
-            | "transpose"
-            | "tcgen05_commit_arrive"
-            | "wgmma_wait"
-            | "wait_smem_to_gmem"
-            | "wait_load_tmem"
-            | "wgmma_accumulator_deref"
-            | "wgmma_accumulator_store"
-            | "load"
-            | "store"
-            | "swap"
-            // `jax._src.pallas.mosaic_gpu.primitives.async_load_tmem_p` has `.name == "async_load"`.
-            | "async_load"
-            | "async_store_tmem"
-            | "get"
-            | "program_id"
-            | "dma_wait"
-            | "wait_gmem_to_smem"
-            | "reshard"
-            | "gather"
-            | "dynamic_slice"
-            | "dynamic_update_slice"
-            | "concatenate"
-            | "pad"
-            | "rev"
-            // A TPU core's rotation of a value's rows or lanes (Pallas TPU's `roll`), its XLU's, as a
-            // `transpose` is.
-            | "roll"
-            | "split"
-            | "copy"
-            | "stack"
-            | "tile"
-            | "unstack"
-            | "commit_group"
-            | "stop_gradient"
-            | "pvary"
-            | "reduced_vary_cast"
-            | "get_global"
-            | "async_prefetch"
-    )
+    FREE_PRIMS.contains(&name)
 }
 
 /// Exclusive Rust product-mode rule returning `(work_field, passes)` for `dot_general`.

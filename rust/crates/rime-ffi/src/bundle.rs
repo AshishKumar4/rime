@@ -5,35 +5,46 @@
 //!   full 32-byte `image_digest` and minimal launch facts. Zero CUBIN bytes, zero filesystem
 //!   paths, and zero process handles appear in HLO.
 //! - One `KernelBundle` travels atomically alongside the serialized executable (`ahead.Executable`),
-//!   storing each unique CUBIN image at most ONCE (multiplicity == 1 per full digest).
-//! - `KernelBundle::decode_and_verify` validates magic, version, framing, ELF64 header, and full
-//!   32-byte BLAKE3 digest for EVERY blob before any image enters `ImageRegistry`.
+//!   storing each unique CUBIN binary at most ONCE (`cubin_digest` multiplicity == 1) and each
+//!   unique launch record at most ONCE (`image_digest` multiplicity == 1), so multiple kernels or
+//!   recipes sharing one CUBIN never overwrite each other and never duplicate CUBIN bytes.
+//! - `KernelBundle::decode_and_verify` validates magic, version, framing, ELF64 `ET_EXEC` +
+//!   `STO_CUDA_ENTRY` symbols, full 32-byte CUBIN BLAKE3 digests, and canonical launch-record
+//!   digests before any image enters `ImageRegistry`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
-use rime_canon::framing::{from_hex, to_hex};
+use rime_canon::framing::{blake3_domain, from_hex, to_hex};
 use rime_facts::TargetSm;
 
 use crate::FfiError;
 
-/// Provisional bundle wire schema version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
-/// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
-pub const BUNDLE_SCHEMA_VERSION: u32 = 2;
+/// Provisional bundle wire schema version (bumped to 3 for separated deduplicated CUBIN binaries
+/// and launch-record identities; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
+pub const BUNDLE_SCHEMA_VERSION: u32 = 3;
 /// Provisional launch descriptor ABI version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
 /// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
 pub const LAUNCH_ABI_VERSION: u32 = 2;
+/// Domain tag authenticating every launch-record identity (`image_digest`).
+pub const LAUNCH_RECORD_DOMAIN: &[u8] = b"dew.rime.launch_record.v1";
 
 const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
+const RECORD_FILE_MAGIC: &[u8; 8] = b"RIMEREC1";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
 /// Fixed byte header before `entry_symbol` in `LaunchDescriptor` (magic + abi + 2x32B digests + sm + args/rets + 3x12B dims + smem + flags + u32 sym_len).
 const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 1 + 1 + 12 + 12 + 12 + 4 + 4 + 4;
 const LAUNCH_CHECKSUM_BYTES: usize = 4;
 
-/// One deduplicated compiled kernel binary inside a `KernelBundle`.
+/// Metadata-only launch record committing to a deduplicated CUBIN via `cubin_digest`.
+///
+/// Stored on disk as `<image_digest_hex>.rimekb` (`RIMEREC1`) beside `<cubin_digest_hex>.rimecubin`
+/// and inside `KernelBundle` v3 without duplicating CUBIN bytes across kernels or recipes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageEntry {
+pub struct LaunchRecord {
     pub image_digest: [u8; 32],
+    pub cubin_digest: [u8; 32],
     pub recipe_key: [u8; 32],
     pub target_sm: TargetSm,
     pub entry_symbol: String,
@@ -42,7 +53,72 @@ pub struct ImageEntry {
     pub required_features: u32,
     pub reg_count: u32,
     pub frame_bytes: u32,
-    pub cubin: Vec<u8>,
+}
+
+/// One verified launch record paired with its shared deduplicated CUBIN binary (`Arc<[u8]>`).
+///
+/// Owns a single [`LaunchRecord`] as the sole source of truth for launch-record fields, digest
+/// computation, and `RIMEREC1` framing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageEntry {
+    pub record: LaunchRecord,
+    pub cubin: Arc<[u8]>,
+}
+
+/// Appends the canonical metadata bytes authenticated by `LAUNCH_RECORD_DOMAIN`.
+#[allow(clippy::too_many_arguments)]
+fn encode_record_metadata_into(
+    out: &mut Vec<u8>,
+    cubin_digest: &[u8; 32],
+    recipe_key: &[u8; 32],
+    target_sm: TargetSm,
+    uses_pdl: bool,
+    smem_bytes: u32,
+    required_features: u32,
+    reg_count: u32,
+    frame_bytes: u32,
+    entry_symbol: &str,
+) {
+    out.extend_from_slice(cubin_digest);
+    out.extend_from_slice(recipe_key);
+    out.extend_from_slice(&target_sm.as_u16().to_le_bytes());
+    out.push(u8::from(uses_pdl));
+    out.push(0); // reserved alignment byte
+    out.extend_from_slice(&smem_bytes.to_le_bytes());
+    out.extend_from_slice(&required_features.to_le_bytes());
+    out.extend_from_slice(&reg_count.to_le_bytes());
+    out.extend_from_slice(&frame_bytes.to_le_bytes());
+    write_len_bytes(out, entry_symbol.as_bytes());
+}
+
+/// Computes the canonical launch-record identity committing to `cubin_digest` and every launch
+/// metadata field so distinct symbols or recipes sharing one CUBIN never collide.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_record_digest(
+    cubin_digest: &[u8; 32],
+    recipe_key: &[u8; 32],
+    target_sm: TargetSm,
+    uses_pdl: bool,
+    smem_bytes: u32,
+    required_features: u32,
+    reg_count: u32,
+    frame_bytes: u32,
+    entry_symbol: &str,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(92 + entry_symbol.len());
+    encode_record_metadata_into(
+        &mut buf,
+        cubin_digest,
+        recipe_key,
+        target_sm,
+        uses_pdl,
+        smem_bytes,
+        required_features,
+        reg_count,
+        frame_bytes,
+        entry_symbol,
+    );
+    blake3_domain(LAUNCH_RECORD_DOMAIN, &buf)
 }
 
 /// Zero-drop, stack-only wire decode error used inside `Cursor` and borrowed frame parsers.
@@ -125,11 +201,36 @@ fn is_valid_ptx_symbol(bytes: &[u8]) -> bool {
     true
 }
 
-/// Zero-allocation borrowed view of one `ImageEntry` wire frame.
-/// Production `ImageEntry::decode_frame` calls `ImageEntryFrame::decode_from` directly.
+/// Zero-allocation borrowed view of one deduplicated CUBIN frame in `KernelBundle` v3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ImageEntryFrame<'a> {
+struct CubinFrame<'a> {
+    cubin_digest: &'a [u8],
+    cubin: &'a [u8],
+}
+
+impl<'a> CubinFrame<'a> {
+    fn decode_from(cur: &mut Cursor<'a>) -> Result<Self, WireDecodeError> {
+        let cubin_digest = cur.read_exact(32)?;
+        let cubin = cur.read_len_bytes()?;
+        Ok(Self {
+            cubin_digest,
+            cubin,
+        })
+    }
+
+    fn digest_array(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.cubin_digest);
+        out
+    }
+}
+
+/// Zero-allocation borrowed view of one metadata-only `LaunchRecord` wire frame (shared by
+/// `KernelBundle` v3 and persistent `<image_digest>.rimekb` files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaunchRecordFrame<'a> {
     image_digest: &'a [u8],
+    cubin_digest: &'a [u8],
     recipe_key: &'a [u8],
     target_sm: TargetSm,
     entry_symbol: &'a [u8],
@@ -138,12 +239,12 @@ struct ImageEntryFrame<'a> {
     required_features: u32,
     reg_count: u32,
     frame_bytes: u32,
-    cubin: &'a [u8],
 }
 
-impl<'a> ImageEntryFrame<'a> {
+impl<'a> LaunchRecordFrame<'a> {
     fn decode_from(cur: &mut Cursor<'a>) -> Result<Self, WireDecodeError> {
         let image_digest = cur.read_exact(32)?;
+        let cubin_digest = cur.read_exact(32)?;
         let recipe_key = cur.read_exact(32)?;
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code).ok_or(WireDecodeError::UnknownTargetSm(sm_code))?;
@@ -157,10 +258,10 @@ impl<'a> ImageEntryFrame<'a> {
         if !is_valid_ptx_symbol(entry_symbol) {
             return Err(WireDecodeError::InvalidBundlePtxSymbol);
         }
-        let cubin = cur.read_len_bytes()?;
 
         Ok(Self {
             image_digest,
+            cubin_digest,
             recipe_key,
             target_sm,
             entry_symbol,
@@ -169,19 +270,21 @@ impl<'a> ImageEntryFrame<'a> {
             required_features,
             reg_count,
             frame_bytes,
-            cubin,
         })
     }
 
-    fn into_owned(self) -> ImageEntry {
+    fn into_owned(self) -> LaunchRecord {
         let mut image_digest = [0u8; 32];
         image_digest.copy_from_slice(self.image_digest);
+        let mut cubin_digest = [0u8; 32];
+        cubin_digest.copy_from_slice(self.cubin_digest);
         let mut recipe_key = [0u8; 32];
         recipe_key.copy_from_slice(self.recipe_key);
         let entry_symbol =
             String::from_utf8(self.entry_symbol.to_vec()).expect("validated ASCII PTX symbol");
-        ImageEntry {
+        LaunchRecord {
             image_digest,
+            cubin_digest,
             recipe_key,
             target_sm: self.target_sm,
             entry_symbol,
@@ -190,34 +293,199 @@ impl<'a> ImageEntryFrame<'a> {
             required_features: self.required_features,
             reg_count: self.reg_count,
             frame_bytes: self.frame_bytes,
-            cubin: self.cubin.to_vec(),
         }
     }
 }
 
-impl ImageEntry {
-    /// Decodes a single `ImageEntry` frame from `cur` without running BLAKE3/ELF verification.
-    fn decode_frame(cur: &mut Cursor<'_>) -> Result<Self, FfiError> {
-        Ok(ImageEntryFrame::decode_from(cur)?.into_owned())
+/// Minimum serialized bytes of one `CubinFrame` (32-byte digest + 8-byte length prefix).
+const MIN_CUBIN_FRAME_BYTES: usize = 32 + 8;
+/// Minimum serialized bytes of one `LaunchRecordFrame` (3×32-byte digests + 2B SM + 2B flags +
+/// 4×4B u32 metadata + 8-byte symbol length prefix + >=1-byte non-empty PTX symbol).
+const MIN_LAUNCH_RECORD_FRAME_BYTES: usize = 32 + 32 + 32 + 2 + 2 + 16 + 8 + 1;
+
+impl LaunchRecord {
+    /// Constructs a `LaunchRecord` computing its canonical `image_digest` over `cubin_digest`
+    /// and all launch metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cubin_digest: [u8; 32],
+        recipe_key: [u8; 32],
+        target_sm: TargetSm,
+        entry_symbol: String,
+        smem_bytes: u32,
+        uses_pdl: bool,
+        required_features: u32,
+        reg_count: u32,
+        frame_bytes: u32,
+    ) -> Self {
+        let image_digest = compute_record_digest(
+            &cubin_digest,
+            &recipe_key,
+            target_sm,
+            uses_pdl,
+            smem_bytes,
+            required_features,
+            reg_count,
+            frame_bytes,
+            &entry_symbol,
+        );
+        Self {
+            image_digest,
+            cubin_digest,
+            recipe_key,
+            target_sm,
+            entry_symbol,
+            smem_bytes,
+            uses_pdl,
+            required_features,
+            reg_count,
+            frame_bytes,
+        }
     }
 
-    /// Verifies that `self.cubin` hashes to `self.image_digest` and is a valid ELF64 CUBIN
-    /// exporting `self.entry_symbol` as a launchable CUDA kernel entry (`STT_FUNC` +
-    /// `STO_CUDA_ENTRY` defined in a non-empty executable `SHT_PROGBITS | SHF_EXECINSTR` section).
-    pub fn verify(&self) -> Result<(), FfiError> {
-        let computed = *blake3::hash(&self.cubin).as_bytes();
+    /// Appends this launch record's wire frame (`image_digest` + canonical metadata) to `out`.
+    pub fn encode_frame_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.image_digest);
+        encode_record_metadata_into(
+            out,
+            &self.cubin_digest,
+            &self.recipe_key,
+            self.target_sm,
+            self.uses_pdl,
+            self.smem_bytes,
+            self.required_features,
+            self.reg_count,
+            self.frame_bytes,
+            &self.entry_symbol,
+        );
+    }
+
+    /// Verifies that `self.entry_symbol` is a valid PTX symbol and `self.image_digest` matches
+    /// the canonical domain-separated BLAKE3 digest over `self.cubin_digest` and all metadata.
+    pub fn verify_record_digest(&self) -> Result<(), FfiError> {
+        if !is_valid_ptx_symbol(self.entry_symbol.as_bytes()) {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "invalid PTX entry symbol",
+            )));
+        }
+        let computed = compute_record_digest(
+            &self.cubin_digest,
+            &self.recipe_key,
+            self.target_sm,
+            self.uses_pdl,
+            self.smem_bytes,
+            self.required_features,
+            self.reg_count,
+            self.frame_bytes,
+            &self.entry_symbol,
+        );
         if computed != self.image_digest {
             return Err(FfiError::DigestMismatch {
                 digest: to_hex(&self.image_digest),
                 computed: to_hex(&computed),
             });
         }
-        // Require a linked executable CUBIN (`ET_EXEC`, rejecting unlinked `ET_REL` objects) AND
-        // positive evidence of a defined, exported launchable CUDA kernel entry symbol
-        // (`STO_CUDA_ENTRY` + `STT_FUNC` bound to executable text) so sectionless ELFs,
-        // metadata-only `.nv.info` stubs, symtab-free binaries, unlinked objects, and device-only
-        // callees are rejected before install or launch.
-        let info = rime_ptx::cubin::inspect_cubin(&self.cubin)?;
+        Ok(())
+    }
+
+    /// Encodes this launch record into the canonical self-verifying `RIMEREC1` on-disk frame.
+    pub fn encode_file(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(136 + self.entry_symbol.len());
+        out.extend_from_slice(RECORD_FILE_MAGIC);
+        out.extend_from_slice(&BUNDLE_SCHEMA_VERSION.to_le_bytes());
+        self.encode_frame_into(&mut out);
+        out
+    }
+
+    /// Decodes and cryptographically verifies a `RIMEREC1` on-disk launch-record file.
+    pub fn decode_and_verify_file(bytes: &[u8]) -> Result<Self, FfiError> {
+        let mut cur = Cursor::new(bytes);
+        let magic = cur.read_exact(8)?;
+        if magic != RECORD_FILE_MAGIC {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "bad launch record magic header",
+            )));
+        }
+        let schema_version = cur.read_u32()?;
+        if schema_version != BUNDLE_SCHEMA_VERSION {
+            return Err(FfiError::UnsupportedBundleSchema {
+                got: schema_version,
+                expected: BUNDLE_SCHEMA_VERSION,
+            });
+        }
+        let record = LaunchRecordFrame::decode_from(&mut cur)?.into_owned();
+        if !cur.is_empty() {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "trailing bytes after launch record",
+            )));
+        }
+        record.verify_record_digest()?;
+        Ok(record)
+    }
+
+    pub fn into_entry(self, cubin: Arc<[u8]>) -> ImageEntry {
+        ImageEntry {
+            record: self,
+            cubin,
+        }
+    }
+}
+
+impl ImageEntry {
+    /// Constructs an `ImageEntry` computing both `cubin_digest` (raw CUBIN BLAKE3) and
+    /// `image_digest` (canonical launch-record BLAKE3 committing to `cubin_digest` + metadata).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cubin: impl Into<Arc<[u8]>>,
+        recipe_key: [u8; 32],
+        target_sm: TargetSm,
+        entry_symbol: String,
+        smem_bytes: u32,
+        uses_pdl: bool,
+        required_features: u32,
+        reg_count: u32,
+        frame_bytes: u32,
+    ) -> Self {
+        let cubin: Arc<[u8]> = cubin.into();
+        let cubin_digest = *blake3::hash(&cubin).as_bytes();
+        let record = LaunchRecord::new(
+            cubin_digest,
+            recipe_key,
+            target_sm,
+            entry_symbol,
+            smem_bytes,
+            uses_pdl,
+            required_features,
+            reg_count,
+            frame_bytes,
+        );
+        Self { record, cubin }
+    }
+
+    /// Encodes ONLY the compact metadata-only `RIMEREC1` launch record (zero CUBIN copying).
+    pub fn encode_record_file(&self) -> Vec<u8> {
+        self.record.encode_file()
+    }
+
+    /// Verifies `self.record.entry_symbol` syntax and `self.record.image_digest`.
+    pub fn verify_record_digest(&self) -> Result<(), FfiError> {
+        self.record.verify_record_digest()
+    }
+
+    /// Verifies raw CUBIN bytes against `expected_digest` and requires a linked ELF64 `ET_EXEC`
+    /// binary, returning parsed `CubinInfo` once for all launch records sharing that CUBIN.
+    pub fn verify_cubin_bytes(
+        cubin: &[u8],
+        expected_digest: &[u8; 32],
+    ) -> Result<rime_ptx::cubin::CubinInfo, FfiError> {
+        let computed = *blake3::hash(cubin).as_bytes();
+        if computed != *expected_digest {
+            return Err(FfiError::DigestMismatch {
+                digest: to_hex(expected_digest),
+                computed: to_hex(&computed),
+            });
+        }
+        let info = rime_ptx::cubin::inspect_cubin(cubin)?;
         if !info.is_executable() {
             return Err(FfiError::InvalidBundle(Cow::Owned(format!(
                 "CUBIN is not a linked executable (expected ET_EXEC={}, got e_type={})",
@@ -225,65 +493,165 @@ impl ImageEntry {
                 info.elf_type
             ))));
         }
+        Ok(info)
+    }
+
+    /// Requires positive evidence that `info` exports `entry_symbol` as a launchable CUDA kernel
+    /// entry (`STT_FUNC` + `STO_CUDA_ENTRY` bound to executable text).
+    pub fn verify_entry_symbol(
+        info: &rime_ptx::cubin::CubinInfo,
+        entry_symbol: &str,
+    ) -> Result<(), FfiError> {
         if !info
             .kernels
             .iter()
-            .any(|k| k.name == self.entry_symbol && k.has_text && k.is_kernel_entry)
+            .any(|k| k.name == entry_symbol && k.has_text && k.is_kernel_entry)
         {
             return Err(FfiError::InvalidBundle(Cow::Owned(format!(
-                "CUBIN does not export launchable CUDA kernel entry symbol {:?}",
-                self.entry_symbol
+                "CUBIN does not export launchable CUDA kernel entry symbol {entry_symbol:?}",
             ))));
         }
         Ok(())
     }
+
+    /// Verifies launch-record digest, CUBIN BLAKE3 digest, linked ELF64 `ET_EXEC` format, and
+    /// exported launchable CUDA kernel entry (`STT_FUNC` + `STO_CUDA_ENTRY`).
+    pub fn verify(&self) -> Result<(), FfiError> {
+        self.record.verify_record_digest()?;
+        let info = Self::verify_cubin_bytes(&self.cubin, &self.record.cubin_digest)?;
+        Self::verify_entry_symbol(&info, &self.record.entry_symbol)
+    }
 }
 
-/// Atomic deduplicated image bundle carried beside a serialized XLA executable.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Deduplicated CUBIN binary table inside a [`KernelBundle`].
+pub type BundleCubins = BTreeMap<[u8; 32], Arc<[u8]>>;
+
+/// Verified launch-record table inside a [`KernelBundle`].
+pub type BundleEntries = BTreeMap<[u8; 32], ImageEntry>;
+
+/// Atomic deduplicated bundle carried beside a serialized XLA executable: stores each unique
+/// CUBIN binary ONCE in `cubins` and each unique launch record ONCE in `entries`.
+///
+/// Fields stay private so constructible bundles always satisfy schema v3, exact `image_digest`
+/// map keys, shared `Arc<[u8]>` CUBIN references, and zero unreferenced CUBINs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelBundle {
-    pub schema_version: u32,
-    pub entries: BTreeMap<[u8; 32], ImageEntry>,
+    schema_version: u32,
+    cubins: BundleCubins,
+    entries: BundleEntries,
+}
+
+impl Default for KernelBundle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl KernelBundle {
     pub fn new() -> Self {
         Self {
             schema_version: BUNDLE_SCHEMA_VERSION,
+            cubins: BTreeMap::new(),
             entries: BTreeMap::new(),
         }
     }
 
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    pub fn cubins(&self) -> &BundleCubins {
+        &self.cubins
+    }
+
+    pub fn entries(&self) -> &BundleEntries {
+        &self.entries
+    }
+
+    pub(crate) fn insert_already_verified(&mut self, mut entry: ImageEntry) {
+        let shared = self
+            .cubins
+            .entry(entry.record.cubin_digest)
+            .or_insert_with(|| Arc::clone(&entry.cubin));
+        entry.cubin = Arc::clone(shared);
+        self.entries.insert(entry.record.image_digest, entry);
+    }
+
+    pub(crate) fn into_parts(self) -> (BundleCubins, BundleEntries) {
+        (self.cubins, self.entries)
+    }
+
     pub fn insert_verified(&mut self, entry: ImageEntry) -> Result<(), FfiError> {
         entry.verify()?;
-        self.entries.insert(entry.image_digest, entry);
+        self.insert_already_verified(entry);
         Ok(())
     }
 
-    /// Encodes the bundle with unambiguous length-delimited binary framing.
+    /// Verifies schema v3, every unique CUBIN ONCE, every launch record ONCE, and exact key-set
+    /// parity between `self.cubins` and referenced entries (matching `decode_and_verify` exactly).
+    pub fn verify(&self) -> Result<(), FfiError> {
+        if self.schema_version != BUNDLE_SCHEMA_VERSION {
+            return Err(FfiError::UnsupportedBundleSchema {
+                got: self.schema_version,
+                expected: BUNDLE_SCHEMA_VERSION,
+            });
+        }
+        let mut verified_cubins: HashMap<[u8; 32], rime_ptx::cubin::CubinInfo> =
+            HashMap::with_capacity(self.cubins.len());
+        let mut referenced_cubins: HashSet<[u8; 32]> = HashSet::with_capacity(self.cubins.len());
+        for (digest, cubin) in &self.cubins {
+            let info = ImageEntry::verify_cubin_bytes(cubin, digest)?;
+            verified_cubins.insert(*digest, info);
+        }
+        for (key, entry) in &self.entries {
+            if *key != entry.record.image_digest {
+                return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                    "bundle entry key does not match entry image_digest",
+                )));
+            }
+            entry.record.verify_record_digest()?;
+            let Some(bundled) = self.cubins.get(&entry.record.cubin_digest) else {
+                return Err(FfiError::InvalidBundle(Cow::Owned(format!(
+                    "launch record references unknown cubin_digest {}",
+                    to_hex(&entry.record.cubin_digest)
+                ))));
+            };
+            if !Arc::ptr_eq(bundled, &entry.cubin) && bundled.as_ref() != entry.cubin.as_ref() {
+                return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                    "bundle entry CUBIN bytes disagree with deduplicated cubins table",
+                )));
+            }
+            let info = &verified_cubins[&entry.record.cubin_digest];
+            ImageEntry::verify_entry_symbol(info, &entry.record.entry_symbol)?;
+            referenced_cubins.insert(entry.record.cubin_digest);
+        }
+        if referenced_cubins.len() != self.cubins.len() {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "bundle contains unreferenced CUBIN binary",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Encodes the bundle with unambiguous length-delimited binary framing directly from
+    /// `self.cubins` and `self.entries` without implicit table synthesis.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(BUNDLE_MAGIC);
         out.extend_from_slice(&self.schema_version.to_le_bytes());
+        out.extend_from_slice(&(self.cubins.len() as u32).to_le_bytes());
+        for (cubin_digest, cubin) in &self.cubins {
+            out.extend_from_slice(cubin_digest);
+            write_len_bytes(&mut out, cubin);
+        }
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-
         for entry in self.entries.values() {
-            out.extend_from_slice(&entry.image_digest);
-            out.extend_from_slice(&entry.recipe_key);
-            out.extend_from_slice(&entry.target_sm.as_u16().to_le_bytes());
-            out.push(u8::from(entry.uses_pdl));
-            out.push(0); // reserved alignment byte
-            out.extend_from_slice(&entry.smem_bytes.to_le_bytes());
-            out.extend_from_slice(&entry.required_features.to_le_bytes());
-            out.extend_from_slice(&entry.reg_count.to_le_bytes());
-            out.extend_from_slice(&entry.frame_bytes.to_le_bytes());
-            write_len_bytes(&mut out, entry.entry_symbol.as_bytes());
-            write_len_bytes(&mut out, &entry.cubin);
+            entry.record.encode_frame_into(&mut out);
         }
         out
     }
 
-    /// Decodes and validates the 16-byte `KernelBundle` header (`magic`, `schema_version`, `count`).
+    /// Decodes and validates the 16-byte `KernelBundle` header (`magic`, `schema_version`, `cubin_count`).
     fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), WireDecodeError> {
         let magic = cur.read_exact(8)?;
         if magic[0] != BUNDLE_MAGIC[0]
@@ -304,25 +672,70 @@ impl KernelBundle {
                 expected: BUNDLE_SCHEMA_VERSION,
             });
         }
-        let count = cur.read_u32()? as usize;
-        Ok((schema_version, count))
+        let cubin_count = cur.read_u32()? as usize;
+        Ok((schema_version, cubin_count))
     }
 
-    /// Decodes the binary wire framing of a bundle without running cryptographic BLAKE3/ELF checks.
-    /// Production callers MUST use `decode_and_verify`, which calls `decode_frames` and verifies
-    /// every entry before returning.
-    pub(crate) fn decode_frames(bytes: &[u8]) -> Result<Self, FfiError> {
+    /// Decodes a `KernelBundle` v3 and verifies EVERY unique CUBIN (BLAKE3 + ELF64 `ET_EXEC`)
+    /// ONCE and EVERY launch record (`image_digest` + `STO_CUDA_ENTRY`) ONCE before returning.
+    pub fn decode_and_verify(bytes: &[u8]) -> Result<Self, FfiError> {
         let mut cur = Cursor::new(bytes);
-        let (schema_version, count) = Self::decode_header(&mut cur)?;
-        let mut entries = BTreeMap::new();
+        let (schema_version, cubin_count) = Self::decode_header(&mut cur)?;
+        if cubin_count > cur.remaining() / MIN_CUBIN_FRAME_BYTES {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "declared cubin count exceeds remaining bundle bytes",
+            )));
+        }
+        let mut cubins: BTreeMap<[u8; 32], Arc<[u8]>> = BTreeMap::new();
+        let mut cubin_infos: HashMap<[u8; 32], rime_ptx::cubin::CubinInfo> = HashMap::new();
 
-        for _ in 0..count {
-            let entry = ImageEntry::decode_frame(&mut cur)?;
-            if entries.insert(entry.image_digest, entry).is_some() {
+        for _ in 0..cubin_count {
+            let frame = CubinFrame::decode_from(&mut cur)?;
+            let digest = frame.digest_array();
+            if cubins.contains_key(&digest) {
+                return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                    "duplicate cubin_digest in bundle (multiplicity must be 1)",
+                )));
+            }
+            let info = ImageEntry::verify_cubin_bytes(frame.cubin, &digest)?;
+            cubins.insert(digest, Arc::from(frame.cubin));
+            cubin_infos.insert(digest, info);
+        }
+
+        let entry_count = cur.read_u32()? as usize;
+        if entry_count > cur.remaining() / MIN_LAUNCH_RECORD_FRAME_BYTES {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "declared launch record count exceeds remaining bundle bytes",
+            )));
+        }
+        let mut entries: BTreeMap<[u8; 32], ImageEntry> = BTreeMap::new();
+        let mut referenced: HashSet<[u8; 32]> = HashSet::new();
+
+        for _ in 0..entry_count {
+            let record = LaunchRecordFrame::decode_from(&mut cur)?.into_owned();
+            if entries.contains_key(&record.image_digest) {
                 return Err(FfiError::InvalidBundle(Cow::Borrowed(
                     "duplicate image_digest in bundle (multiplicity must be 1)",
                 )));
             }
+            record.verify_record_digest()?;
+            let Some(cubin) = cubins.get(&record.cubin_digest) else {
+                return Err(FfiError::InvalidBundle(Cow::Owned(format!(
+                    "launch record references unknown cubin_digest {}",
+                    to_hex(&record.cubin_digest)
+                ))));
+            };
+            let info = &cubin_infos[&record.cubin_digest];
+            ImageEntry::verify_entry_symbol(info, &record.entry_symbol)?;
+            referenced.insert(record.cubin_digest);
+            let entry = record.into_entry(Arc::clone(cubin));
+            entries.insert(entry.record.image_digest, entry);
+        }
+
+        if referenced.len() != cubins.len() {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "bundle contains unreferenced CUBIN binary",
+            )));
         }
         if !cur.is_empty() {
             return Err(FfiError::InvalidBundle(Cow::Borrowed(
@@ -332,17 +745,9 @@ impl KernelBundle {
 
         Ok(Self {
             schema_version,
+            cubins,
             entries,
         })
-    }
-
-    /// Decodes a bundle and verifies EVERY entry's BLAKE3 digest and ELF64 validity before returning.
-    pub fn decode_and_verify(bytes: &[u8]) -> Result<Self, FfiError> {
-        let bundle = Self::decode_frames(bytes)?;
-        for entry in bundle.entries.values() {
-            entry.verify()?;
-        }
-        Ok(bundle)
     }
 }
 
@@ -694,6 +1099,10 @@ impl<'a> Cursor<'a> {
         self.pos == self.bytes.len()
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], WireDecodeError> {
         let end = self
             .pos
@@ -757,7 +1166,7 @@ pub(crate) mod tests {
     /// Minimal ELF64 `EM_CUDA` CUBIN containing executable `.text.<sym>` sections and a `.symtab`
     /// exporting each `(name, is_kernel_entry)` function symbol (`STO_CUDA_ENTRY` iff
     /// `is_kernel_entry` is true).
-    fn minimal_elf_cubin_with_funcs(funcs: &[(&str, bool)]) -> Vec<u8> {
+    pub(crate) fn minimal_elf_cubin_with_funcs(funcs: &[(&str, bool)]) -> Vec<u8> {
         let mut shstr = vec![0u8];
         let shstr_name_off = shstr.len() as u32;
         shstr.extend_from_slice(b".shstrtab\0");
@@ -1028,13 +1437,18 @@ pub(crate) mod tests {
             Err(FfiError::InvalidLaunchDescriptor(_))
         ));
 
-        // Legacy v1 KernelBundle (schema_version == 1) must be rejected on restore.
-        let mut legacy_bundle = KernelBundle::new();
-        legacy_bundle.schema_version = 1;
-        assert!(matches!(
-            KernelBundle::decode_and_verify(&legacy_bundle.encode()),
-            Err(FfiError::UnsupportedBundleSchema { got: 1, expected: BUNDLE_SCHEMA_VERSION })
-        ));
+        // Legacy v1 & v2 KernelBundles must be rejected on restore.
+        for legacy_ver in [1u32, 2u32] {
+            let mut legacy_bundle = KernelBundle::new();
+            legacy_bundle.schema_version = legacy_ver;
+            assert!(matches!(
+                KernelBundle::decode_and_verify(&legacy_bundle.encode()),
+                Err(FfiError::UnsupportedBundleSchema {
+                    got,
+                    expected: BUNDLE_SCHEMA_VERSION
+                }) if got == legacy_ver
+            ));
+        }
     }
 
     #[test]
@@ -1043,7 +1457,18 @@ pub(crate) mod tests {
 
         for sym in ["%entry", "_z0$1", "$kern", long_sym.as_str()] {
             let fake_cubin = minimal_elf_cubin_for_symbol(sym);
-            let digest = *blake3::hash(&fake_cubin).as_bytes();
+            let entry = ImageEntry::new(
+                fake_cubin,
+                [0x22; 32],
+                TargetSm::Sm90a,
+                sym.to_string(),
+                0,
+                false,
+                0,
+                32,
+                0,
+            );
+            let digest = entry.record.image_digest;
             let desc = LaunchDescriptor {
                 abi_version: LAUNCH_ABI_VERSION,
                 image_digest: digest,
@@ -1062,23 +1487,11 @@ pub(crate) mod tests {
             assert_eq!(decoded.entry_symbol, sym);
 
             let mut bundle = KernelBundle::new();
-            bundle
-                .insert_verified(ImageEntry {
-                    image_digest: digest,
-                    recipe_key: [0x22; 32],
-                    target_sm: TargetSm::Sm90a,
-                    entry_symbol: sym.to_string(),
-                    smem_bytes: 0,
-                    uses_pdl: false,
-                    required_features: 0,
-                    reg_count: 32,
-                    frame_bytes: 0,
-                    cubin: fake_cubin,
-                })
-                .expect(sym);
+            bundle.insert_verified(entry).expect(sym);
             let dec_bundle = KernelBundle::decode_and_verify(&bundle.encode()).expect(sym);
+            assert_eq!(dec_bundle.cubins.len(), 1);
             assert_eq!(
-                dec_bundle.entries.get(&digest).expect("entry").entry_symbol,
+                dec_bundle.entries.get(&digest).expect("entry").record.entry_symbol,
                 sym
             );
         }
@@ -1087,22 +1500,125 @@ pub(crate) mod tests {
         // device-only callee (no STO_CUDA_ENTRY), and wrong-symbol CUBINs must all be rejected.
         let multi_func =
             minimal_elf_cubin_with_funcs(&[("rime_entry_only", true), ("rime_expected", false)]);
-        let multi_digest = *blake3::hash(&multi_func).as_bytes();
-        let ok_entry = ImageEntry {
-            image_digest: multi_digest,
-            recipe_key: [0x33; 32],
-            target_sm: TargetSm::Sm90a,
-            entry_symbol: "rime_entry_only".into(),
-            smem_bytes: 0,
-            uses_pdl: false,
-            required_features: 0,
-            reg_count: 32,
-            frame_bytes: 0,
-            cubin: multi_func.clone(),
-        };
+        let ok_entry = ImageEntry::new(
+            multi_func.clone(),
+            [0x33; 32],
+            TargetSm::Sm90a,
+            "rime_entry_only".into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+        );
         let mut ok_bundle = KernelBundle::new();
         ok_bundle.insert_verified(ok_entry).expect("exported kernel entry");
         assert!(KernelBundle::decode_and_verify(&ok_bundle.encode()).is_ok());
+
+        // Two distinct exported kernels sharing ONE CUBIN deduplicate the CUBIN on the wire.
+        let two_kern = minimal_elf_cubin_with_funcs(&[("rime_k_a", true), ("rime_k_b", true)]);
+        let e_a = ImageEntry::new(
+            two_kern.clone(),
+            [0x41; 32],
+            TargetSm::Sm90a,
+            "rime_k_a".into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+        );
+        let e_b = ImageEntry::new(
+            two_kern,
+            [0x42; 32],
+            TargetSm::Sm90a,
+            "rime_k_b".into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+        );
+        assert_eq!(e_a.record.cubin_digest, e_b.record.cubin_digest);
+        assert_ne!(e_a.record.image_digest, e_b.record.image_digest);
+        let mut shared_bundle = KernelBundle::new();
+        shared_bundle.insert_verified(e_a.clone()).unwrap();
+        shared_bundle.insert_verified(e_b.clone()).unwrap();
+        assert_eq!(shared_bundle.cubins.len(), 1);
+        assert_eq!(shared_bundle.entries.len(), 2);
+        let dec_shared = KernelBundle::decode_and_verify(&shared_bundle.encode()).unwrap();
+        assert_eq!(dec_shared.cubins.len(), 1);
+        assert_eq!(dec_shared.entries.len(), 2);
+        assert!(Arc::ptr_eq(
+            &dec_shared.entries[&e_a.record.image_digest].cubin,
+            &dec_shared.entries[&e_b.record.image_digest].cubin,
+        ));
+
+        // Unchecked wire counts MUST be rejected before allocating memory.
+        let mut huge_cubins = Vec::new();
+        huge_cubins.extend_from_slice(BUNDLE_MAGIC);
+        huge_cubins.extend_from_slice(&BUNDLE_SCHEMA_VERSION.to_le_bytes());
+        huge_cubins.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            KernelBundle::decode_and_verify(&huge_cubins),
+            Err(FfiError::InvalidBundle(_))
+        ));
+        let mut huge_entries = Vec::new();
+        huge_entries.extend_from_slice(BUNDLE_MAGIC);
+        huge_entries.extend_from_slice(&BUNDLE_SCHEMA_VERSION.to_le_bytes());
+        huge_entries.extend_from_slice(&0u32.to_le_bytes());
+        huge_entries.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            KernelBundle::decode_and_verify(&huge_entries),
+            Err(FfiError::InvalidBundle(_))
+        ));
+
+        // In-memory `verify()` and wire `decode_and_verify(&encode())` must agree on schema v3
+        // and exact key-set membership (rejecting orphan CUBIN A paired with unindexed entry B).
+        let mut wrong_schema = shared_bundle.clone();
+        wrong_schema.schema_version = BUNDLE_SCHEMA_VERSION - 1;
+        assert!(matches!(
+            wrong_schema.verify(),
+            Err(FfiError::UnsupportedBundleSchema {
+                got,
+                expected: BUNDLE_SCHEMA_VERSION
+            }) if got == BUNDLE_SCHEMA_VERSION - 1
+        ));
+        assert!(matches!(
+            KernelBundle::decode_and_verify(&wrong_schema.encode()),
+            Err(FfiError::UnsupportedBundleSchema {
+                got,
+                expected: BUNDLE_SCHEMA_VERSION
+            }) if got == BUNDLE_SCHEMA_VERSION - 1
+        ));
+
+        let other_cubin = minimal_elf_cubin_for_symbol("rime_k_other");
+        let e_other = ImageEntry::new(
+            other_cubin,
+            [0x43; 32],
+            TargetSm::Sm90a,
+            "rime_k_other".into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+        );
+        let mut mismatched_bundle = KernelBundle::new();
+        mismatched_bundle
+            .cubins
+            .insert(e_a.record.cubin_digest, Arc::clone(&e_a.cubin));
+        mismatched_bundle
+            .entries
+            .insert(e_other.record.image_digest, e_other);
+        assert!(matches!(
+            mismatched_bundle.verify(),
+            Err(FfiError::InvalidBundle(_))
+        ));
+        assert!(matches!(
+            KernelBundle::decode_and_verify(&mismatched_bundle.encode()),
+            Err(FfiError::InvalidBundle(_))
+        ));
 
         let mut unlinked_reloc = minimal_elf_cubin_for_symbol("rime_expected");
         unlinked_reloc[16..18].copy_from_slice(&rime_ptx::cubin::ET_REL.to_le_bytes());
@@ -1115,24 +1631,30 @@ pub(crate) mod tests {
             ("device_only_callee_no_sto_cuda_entry", multi_func),
             ("wrong_symbol_exec", minimal_elf_cubin_for_symbol("rime_other")),
         ] {
-            let entry = ImageEntry {
-                image_digest: *blake3::hash(&bad_cubin).as_bytes(),
-                recipe_key: [0x33; 32],
-                target_sm: TargetSm::Sm90a,
-                entry_symbol: "rime_expected".into(),
-                smem_bytes: 0,
-                uses_pdl: false,
-                required_features: 0,
-                reg_count: 32,
-                frame_bytes: 0,
-                cubin: bad_cubin,
-            };
+            let entry = ImageEntry::new(
+                bad_cubin,
+                [0x33; 32],
+                TargetSm::Sm90a,
+                "rime_expected".into(),
+                0,
+                false,
+                0,
+                32,
+                0,
+            );
             assert!(
                 matches!(entry.verify(), Err(FfiError::InvalidBundle(_))),
                 "ImageEntry::verify must reject {label}"
             );
             let mut bad_bundle = KernelBundle::new();
-            bad_bundle.entries.insert(entry.image_digest, entry);
+            bad_bundle
+                .cubins
+                .insert(entry.record.cubin_digest, Arc::clone(&entry.cubin));
+            bad_bundle.entries.insert(entry.record.image_digest, entry);
+            assert!(
+                matches!(bad_bundle.verify(), Err(FfiError::InvalidBundle(_))),
+                "KernelBundle::verify must reject {label}"
+            );
             assert!(
                 matches!(
                     KernelBundle::decode_and_verify(&bad_bundle.encode()),
@@ -1141,6 +1663,23 @@ pub(crate) mod tests {
                 "KernelBundle::decode_and_verify must reject {label}"
             );
         }
+
+        // `KernelBundle::default()` equals `KernelBundle::new()` (schema v3), installs directly,
+        // and round-trips through wire encode/decode cleanly both empty and populated.
+        let empty_default = KernelBundle::default();
+        assert_eq!(empty_default.schema_version(), BUNDLE_SCHEMA_VERSION);
+        empty_default.verify().expect("empty default bundle verifies");
+        assert_eq!(
+            KernelBundle::decode_and_verify(&empty_default.encode()).unwrap(),
+            empty_default
+        );
+        let mut populated_default = KernelBundle::default();
+        populated_default.insert_verified(e_a.clone()).unwrap();
+        populated_default.verify().expect("populated default bundle verifies");
+        assert_eq!(
+            KernelBundle::decode_and_verify(&populated_default.encode()).unwrap(),
+            populated_default
+        );
 
         for invalid in ["", "%", "_", "$", "0bad", "a b", "a.b"] {
             assert!(
@@ -1243,10 +1782,10 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(18)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
-        // Exercises exact production `KernelBundle::decode_header` + `ImageEntryFrame::decode_from`
-        // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, PTX ISA §4.4 symbol,
-        // and cubin length checks) across all `sym_len: u64` with zero heap allocations.
-        let mut buf = [0u8; 124];
+        // Exercises exact production `KernelBundle::decode_header` + `CubinFrame::decode_from` +
+        // `LaunchRecordFrame::decode_from` across symbolic counts, `target_sm`, `cubin_len`, and
+        // `sym_len` with zero heap allocations.
+        let mut buf = [0u8; 192];
         buf[0] = BUNDLE_MAGIC[0];
         buf[1] = BUNDLE_MAGIC[1];
         buf[2] = BUNDLE_MAGIC[2];
@@ -1257,39 +1796,42 @@ mod kani_proofs {
         buf[7] = BUNDLE_MAGIC[7];
         let ver: u32 = kani::any();
         write_u32_le(&mut buf, 8, ver);
-        let entry_count: u32 = kani::any();
-        write_u32_le(&mut buf, 12, entry_count);
-        let sm_code: u16 = kani::any();
-        write_u16_le(&mut buf, 80, sm_code);
-        let sym_len: u64 = kani::any();
-        let sb = sym_len.to_le_bytes();
-        buf[100] = sb[0];
-        buf[101] = sb[1];
-        buf[102] = sb[2];
-        buf[103] = sb[3];
-        buf[104] = sb[4];
-        buf[105] = sb[5];
-        buf[106] = sb[6];
-        buf[107] = sb[7];
-        buf[108] = kani::any();
-        buf[109] = kani::any();
+        let cubin_count: u32 = kani::any();
+        write_u32_le(&mut buf, 12, cubin_count);
+        // CubinFrame at offset 16: 32B digest + 8B cubin_len + 4B payload = 44B (ends at 60)
         let cubin_len: u64 = kani::any();
         let cb = cubin_len.to_le_bytes();
-        buf[110] = cb[0];
-        buf[111] = cb[1];
-        buf[112] = cb[2];
-        buf[113] = cb[3];
-        buf[114] = cb[4];
-        buf[115] = cb[5];
-        buf[116] = cb[6];
-        buf[117] = cb[7];
+        buf[48] = cb[0];
+        buf[49] = cb[1];
+        buf[50] = cb[2];
+        buf[51] = cb[3];
+        buf[52] = cb[4];
+        buf[53] = cb[5];
+        buf[54] = cb[6];
+        buf[55] = cb[7];
+        // LaunchRecordFrame at offset 60: 3x32B digests + 2B sm + 2B flags + 16B u32s + 8B sym_len + 4B sym
+        let sm_code: u16 = kani::any();
+        write_u16_le(&mut buf, 156, sm_code);
+        let sym_len: u64 = kani::any();
+        let sb = sym_len.to_le_bytes();
+        buf[176] = sb[0];
+        buf[177] = sb[1];
+        buf[178] = sb[2];
+        buf[179] = sb[3];
+        buf[180] = sb[4];
+        buf[181] = sb[5];
+        buf[182] = sb[6];
+        buf[183] = sb[7];
+        buf[184] = kani::any();
+        buf[185] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let mut cur = Cursor::new(&buf[..len]);
         if let Ok((_schema, count)) = KernelBundle::decode_header(&mut cur)
             && count > 0
+            && CubinFrame::decode_from(&mut cur).is_ok()
         {
-            let _ = ImageEntryFrame::decode_from(&mut cur);
+            let _ = LaunchRecordFrame::decode_from(&mut cur);
         }
     }
 }

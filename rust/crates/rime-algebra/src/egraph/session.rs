@@ -4,11 +4,13 @@
 //! dense `u32` e-class handles and typed `(CtorId, FuncId, RelId, Sort)` operations checked
 //! against [`crate::schema`] before insertion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::egraph::compile::{CompiledRuleset, builtin_term_rulesets};
 use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
-use crate::egraph::{CANON_QNAN_BITS, FactWitness, MAX_ARITY, NativeEGraph, UnionReason, Val};
+use crate::egraph::{
+    CANON_QNAN_BITS, FactWitness, MAX_ARITY, NativeEGraph, OrigENode, TupleKey, UnionReason, Val,
+};
 use crate::engine::{AlgebraError, Saturation, SaturationReport};
 use crate::schema::{CtorId, FuncId, RelId, Sort};
 
@@ -90,11 +92,180 @@ pub struct TypedRegionJob {
     pub saturation: Saturation,
 }
 
-/// Interactive and batch native e-graph session with sequential seed/union provenance tracking
-/// and persistent postorder `node_table` for zero-s-expression incremental ingestion.
+/// One caller-supplied fact/function seed tuple frozen before saturation/rewriting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenSeed {
+    pub is_func: bool,
+    pub table_id: u8,
+    pub orig_args: TupleKey,
+    pub orig_out: Option<Val>,
+}
+
+/// Independent pre-rewriting ledger of caller-supplied assumptions (`InputSeed`, `InputUnion`),
+/// named source root e-nodes, and frozen pre-rewriting `OrigENode`/`TermVec`/`Str`/`I64Vec`
+/// payloads.
+///
+/// Checked by `egraph/proof.rs` before admitting any `Seed::Fact` or `Seed::Union` into
+/// `Statement.seeds` and before certifying any source endpoint, so a corrupted witness, mutated
+/// scalar pool payload, or post-union representative substitution can never fabricate its own
+/// premise or self-proof.
+#[derive(Debug, Clone, Default)]
+pub struct FrozenPremises {
+    pub seeds: Vec<FrozenSeed>,
+    pub unions: Vec<(Sort, u32, u32)>,
+    pub named_roots: BTreeMap<(FuncId, String), u32>,
+    pub input_bundle_enodes: Vec<u32>,
+    pub enodes: HashMap<u32, OrigENode>,
+    pub term_vecs: HashMap<u32, Vec<u32>>,
+    pub strings: HashMap<u32, String>,
+    pub i64_vecs: HashMap<u32, Vec<i64>>,
+}
+
+impl FrozenPremises {
+    pub fn snapshot_str(&mut self, egraph: &NativeEGraph, str_id: u32) {
+        if !self.strings.contains_key(&str_id)
+            && let Some(s) = egraph.strings.get(str_id as usize)
+        {
+            self.strings.insert(str_id, s.clone());
+        }
+    }
+
+    pub fn snapshot_i64_vec(&mut self, egraph: &NativeEGraph, vec_id: u32) {
+        if !self.i64_vecs.contains_key(&vec_id)
+            && let Some(v) = egraph.i64_vecs.get(vec_id as usize)
+        {
+            self.i64_vecs.insert(vec_id, v.clone());
+        }
+    }
+
+    /// Iteratively snapshots `start_enode` and all reachable EQ-sort / `TermVec` / `Str` /
+    /// `I64Vec` payloads (including embedded primitive names) from `egraph` into this frozen
+    /// ledger without recursing on DAG depth.
+    pub fn snapshot_enode_tree(&mut self, egraph: &NativeEGraph, start_enode: u32) {
+        let mut stack = vec![start_enode];
+        while let Some(enode_id) = stack.pop() {
+            if self.enodes.contains_key(&enode_id) {
+                continue;
+            }
+            let Some(orig) = egraph.orig_enodes.get(enode_id as usize) else {
+                continue;
+            };
+            let sig = orig.ctor.sig();
+            for (i, &arg_sort) in sig.args.iter().enumerate() {
+                let v = orig.orig_args.vals[i];
+                if arg_sort.is_eq_sort() {
+                    let ch = v as u32;
+                    if !self.enodes.contains_key(&ch) {
+                        stack.push(ch);
+                    }
+                } else if arg_sort == Sort::TermVec {
+                    let tv_id = v as u32;
+                    if let Some(tv) = egraph.term_vecs.get(tv_id as usize) {
+                        self.term_vecs
+                            .entry(tv_id)
+                            .or_insert_with(|| tv.orig_enodes.clone());
+                        for &elem_e in &tv.orig_enodes {
+                            if !self.enodes.contains_key(&elem_e) {
+                                stack.push(elem_e);
+                            }
+                        }
+                    }
+                } else if arg_sort == Sort::Str {
+                    self.snapshot_str(egraph, v as u32);
+                } else if arg_sort == Sort::I64Vec {
+                    self.snapshot_i64_vec(egraph, v as u32);
+                }
+            }
+            self.enodes.insert(enode_id, orig.clone());
+        }
+    }
+
+    /// Snapshots one `TermVec` entry and all of its element e-node trees.
+    pub fn snapshot_term_vec(&mut self, egraph: &NativeEGraph, tv_id: u32) {
+        let Some(tv) = egraph.term_vecs.get(tv_id as usize) else {
+            return;
+        };
+        self.term_vecs
+            .entry(tv_id)
+            .or_insert_with(|| tv.orig_enodes.clone());
+        let elems = tv.orig_enodes.clone();
+        for elem_e in elems {
+            self.snapshot_enode_tree(egraph, elem_e);
+        }
+    }
+
+    fn snapshot_val(&mut self, egraph: &NativeEGraph, sort: Sort, orig_val: Val) {
+        if sort.is_eq_sort() {
+            self.snapshot_enode_tree(egraph, orig_val as u32);
+        } else if sort == Sort::TermVec {
+            self.snapshot_term_vec(egraph, orig_val as u32);
+        } else if sort == Sort::Str {
+            self.snapshot_str(egraph, orig_val as u32);
+        } else if sort == Sort::I64Vec {
+            self.snapshot_i64_vec(egraph, orig_val as u32);
+        }
+    }
+
+    /// Test-only helper for unit tests that construct a raw [`NativeEGraph`] without
+    /// [`NativeSession`]: snapshots every existing `OrigENode`, `TermVec`, `Str`, `I64Vec`,
+    /// `InputSeed`, and `InputUnion` currently present in `egraph`.
+    #[cfg(test)]
+    pub fn from_egraph_snapshot(egraph: &NativeEGraph) -> Self {
+        let mut out = Self::default();
+        for idx in 0..egraph.strings.len() {
+            out.snapshot_str(egraph, idx as u32);
+        }
+        for idx in 0..egraph.i64_vecs.len() {
+            out.snapshot_i64_vec(egraph, idx as u32);
+        }
+        for idx in 0..egraph.orig_enodes.len() {
+            out.snapshot_enode_tree(egraph, idx as u32);
+        }
+        for idx in 0..egraph.term_vecs.len() {
+            out.snapshot_term_vec(egraph, idx as u32);
+        }
+        for rec in &egraph.fact_witnesses {
+            if let FactWitness::InputSeed { seed_idx } = rec.kind {
+                let idx = seed_idx as usize;
+                if out.seeds.len() <= idx {
+                    out.seeds.resize(
+                        idx + 1,
+                        FrozenSeed {
+                            is_func: false,
+                            table_id: 0,
+                            orig_args: TupleKey::from_slice(&[]),
+                            orig_out: None,
+                        },
+                    );
+                }
+                out.seeds[idx] = FrozenSeed {
+                    is_func: rec.is_func,
+                    table_id: rec.table_id,
+                    orig_args: rec.orig_args,
+                    orig_out: rec.orig_out,
+                };
+            }
+        }
+        for edge in &egraph.proof_edges {
+            if let UnionReason::InputUnion { union_idx } = edge.reason {
+                let idx = union_idx as usize;
+                let sort = egraph.orig_enodes[edge.u_enode as usize].ctor.sig().ret;
+                if out.unions.len() <= idx {
+                    out.unions.resize(idx + 1, (Sort::Term, 0, 0));
+                }
+                out.unions[idx] = (sort, edge.u_enode, edge.v_enode);
+            }
+        }
+        out
+    }
+}
+
+/// Interactive and batch native e-graph session with sequential seed/union provenance tracking,
+/// independent frozen pre-rewriting assumptions, and persistent postorder `node_table`.
 #[derive(Debug, Default)]
 pub struct NativeSession {
     pub egraph: NativeEGraph,
+    pub frozen: FrozenPremises,
     node_table: Vec<(Sort, Val, Val)>,
     next_seed_idx: u32,
     next_union_idx: u32,
@@ -105,6 +276,7 @@ impl NativeSession {
     pub fn new() -> Self {
         Self {
             egraph: NativeEGraph::new(),
+            frozen: FrozenPremises::default(),
             node_table: Vec::new(),
             next_seed_idx: 0,
             next_union_idx: 0,
@@ -144,8 +316,8 @@ impl NativeSession {
             | TypedArg::Affine(c)
             | TypedArg::Chunk(c) => {
                 let canon = self.check_eq_class(expected, *c)?;
-                let rep = self.egraph.rep_enode(expected, canon);
-                Ok((canon as Val, rep as Val))
+                let orig = self.egraph.class_orig_enode(expected, *c);
+                Ok((canon as Val, orig as Val))
             }
             TypedArg::Int(v) => Ok((*v as Val, *v as Val)),
             TypedArg::Float(bits) => {
@@ -163,11 +335,13 @@ impl NativeSession {
             TypedArg::TermVec(elems) => {
                 let mut orig_enodes = Vec::with_capacity(elems.len());
                 for &cls in elems {
-                    let canon = self.check_eq_class(Sort::Term, cls)?;
-                    orig_enodes.push(self.egraph.rep_enode(Sort::Term, canon));
+                    let _ = self.check_eq_class(Sort::Term, cls)?;
+                    orig_enodes.push(self.egraph.class_orig_enode(Sort::Term, cls));
                 }
-                let id = self.egraph.intern_term_vec(elems.clone(), orig_enodes) as Val;
-                Ok((id, id))
+                let (canon_id, orig_id) = self
+                    .egraph
+                    .intern_term_vec_preserving_origin(elems.clone(), orig_enodes);
+                Ok((canon_id as Val, orig_id as Val))
             }
         }
     }
@@ -219,8 +393,165 @@ impl NativeSession {
             orig[i] = o;
         }
         let n = sig.args.len();
-        let (cls, enode, _) = self.egraph.add_ctor(ctor, &raw[..n], &orig[..n]);
+        let (cls, enode, _) = self
+            .egraph
+            .add_ctor_preserving_origin(ctor, &raw[..n], &orig[..n]);
+        self.frozen.snapshot_enode_tree(&self.egraph, enode);
+        if ctor == CtorId::TermBundle {
+            self.frozen.input_bundle_enodes.push(enode);
+        }
         Ok((cls, enode))
+    }
+
+    /// Interns a `TermVec` from concrete `OrigENode` handles, preserving exact caller origins even
+    /// when elements share e-classes with previously ingested nodes after a `Reorders` union.
+    pub fn intern_term_vec_from_enodes(&mut self, elem_enodes: &[u32]) -> Result<(u32, u32), String> {
+        let mut raw_cls = Vec::with_capacity(elem_enodes.len());
+        for &e in elem_enodes {
+            let orig = self
+                .egraph
+                .orig_enodes
+                .get(e as usize)
+                .ok_or_else(|| format!("TermVec element enode {e} out of bounds"))?;
+            if orig.ctor.sig().ret != Sort::Term {
+                return Err(format!("TermVec element enode {e} is not Sort::Term"));
+            }
+            raw_cls.push(self.egraph.uf[0].find_const(orig.init_class));
+        }
+        let (canon_tv, orig_tv) = self
+            .egraph
+            .intern_term_vec_preserving_origin(raw_cls, elem_enodes.to_vec());
+        self.frozen.snapshot_term_vec(&self.egraph, orig_tv);
+        Ok((canon_tv, orig_tv))
+    }
+
+    /// Interns a constructor e-node directly from concrete original argument values (`OrigENode`
+    /// IDs for EQ-sorts, `orig_tv` for `TermVec`), preserving exact caller origin provenance even
+    /// after canonical merges.
+    pub fn intern_node_from_origins(
+        &mut self,
+        ctor: CtorId,
+        orig_args: &[Val],
+    ) -> Result<(u32, u32), String> {
+        let sig = ctor.sig();
+        if orig_args.len() != sig.args.len() {
+            return Err(format!(
+                "constructor {} expects {} args, got {}",
+                sig.name,
+                sig.args.len(),
+                orig_args.len()
+            ));
+        }
+        let mut raw = [0u64; MAX_ARITY];
+        let mut clean_orig = [0u64; MAX_ARITY];
+        for (i, (&arg_sort, &ov)) in sig.args.iter().zip(orig_args.iter()).enumerate() {
+            match arg_sort {
+                Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
+                    let si = match arg_sort {
+                        Sort::Term => 0,
+                        Sort::Token => 1,
+                        Sort::Affine => 2,
+                        Sort::Chunk => 3,
+                        _ => unreachable!(),
+                    };
+                    let enode_id = u32::try_from(ov)
+                        .map_err(|_| format!("arg {i} enode handle {ov} exceeds u32"))?;
+                    let node = self
+                        .egraph
+                        .orig_enodes
+                        .get(enode_id as usize)
+                        .ok_or_else(|| format!("arg {i} enode {enode_id} out of bounds"))?;
+                    if node.ctor.sig().ret != arg_sort {
+                        return Err(format!("arg {i} enode {enode_id} sort mismatch"));
+                    }
+                    raw[i] = self.egraph.uf[si].find_const(node.init_class) as Val;
+                    clean_orig[i] = Val::from(enode_id);
+                }
+                Sort::TermVec => {
+                    let tv_id = u32::try_from(ov)
+                        .map_err(|_| format!("arg {i} TermVec handle {ov} exceeds u32"))?;
+                    if (tv_id as usize) >= self.egraph.term_vecs.len() {
+                        return Err(format!("arg {i} TermVec {tv_id} out of bounds"));
+                    }
+                    raw[i] = self.egraph.term_vec_uf.find_const(tv_id) as Val;
+                    clean_orig[i] = Val::from(tv_id);
+                }
+                Sort::Str => {
+                    let str_id = u32::try_from(ov)
+                        .map_err(|_| format!("arg {i} Str handle {ov} exceeds u32"))?;
+                    if (str_id as usize) >= self.egraph.strings.len() {
+                        return Err(format!("arg {i} Str {str_id} out of bounds"));
+                    }
+                    raw[i] = Val::from(str_id);
+                    clean_orig[i] = Val::from(str_id);
+                }
+                Sort::I64Vec => {
+                    let vec_id = u32::try_from(ov)
+                        .map_err(|_| format!("arg {i} I64Vec handle {ov} exceeds u32"))?;
+                    if (vec_id as usize) >= self.egraph.i64_vecs.len() {
+                        return Err(format!("arg {i} I64Vec {vec_id} out of bounds"));
+                    }
+                    raw[i] = Val::from(vec_id);
+                    clean_orig[i] = Val::from(vec_id);
+                }
+                Sort::F64 => {
+                    let canon = Self::canonical_float_bits(ov);
+                    raw[i] = canon;
+                    clean_orig[i] = canon;
+                }
+                Sort::I64 => {
+                    raw[i] = ov;
+                    clean_orig[i] = ov;
+                }
+            }
+        }
+        let n = sig.args.len();
+        let (cls, enode, _) = self
+            .egraph
+            .add_ctor_preserving_origin(ctor, &raw[..n], &clean_orig[..n]);
+        self.frozen.snapshot_enode_tree(&self.egraph, enode);
+        if ctor == CtorId::TermBundle {
+            self.frozen.input_bundle_enodes.push(enode);
+        }
+        Ok((cls, enode))
+    }
+
+    /// Binds a named root function (`RimeRoot`, `RimeTokenRoot`, `RimeChunkRoot`) directly to
+    /// exact input `orig_enode` (never substituting a post-union representative) and records both
+    /// the root mapping and its `InputSeed` in `self.frozen`.
+    pub fn bind_named_root_enode(
+        &mut self,
+        root_func: FuncId,
+        name: &str,
+        sort: Sort,
+        raw_cls: u32,
+        orig_enode: u32,
+    ) -> Result<u32, String> {
+        let name_id = self.egraph.intern_str(name) as Val;
+        let canon_rv = self.egraph.canonical_val_const(sort, raw_cls as Val) as u32;
+        self.frozen.snapshot_str(&self.egraph, name_id as u32);
+        self.frozen.snapshot_enode_tree(&self.egraph, orig_enode);
+        let seed_idx = self.next_seed_idx;
+        self.next_seed_idx += 1;
+        debug_assert_eq!(self.frozen.seeds.len(), seed_idx as usize);
+        self.frozen.seeds.push(FrozenSeed {
+            is_func: true,
+            table_id: root_func as u8,
+            orig_args: TupleKey::from_slice(&[name_id]),
+            orig_out: Some(orig_enode as Val),
+        });
+        self.frozen
+            .named_roots
+            .insert((root_func, name.to_owned()), orig_enode);
+        self.egraph.set_func(
+            root_func,
+            &[name_id],
+            &[name_id],
+            canon_rv as Val,
+            orig_enode as Val,
+            FactWitness::InputSeed { seed_idx },
+        );
+        Ok(canon_rv)
     }
 
     /// Installs one `:merge old` function fact seed with sequential input provenance.
@@ -245,10 +576,28 @@ impl NativeSession {
             let (r, o) = self.encode_arg_mut(expected, arg)?;
             raw[i] = r;
             orig[i] = o;
+            self.frozen.snapshot_val(&self.egraph, expected, o);
         }
         let (out, orig_out) = self.encode_arg_mut(sig.ret, val)?;
+        self.frozen.snapshot_val(&self.egraph, sig.ret, orig_out);
         let seed_idx = self.next_seed_idx;
         self.next_seed_idx += 1;
+        debug_assert_eq!(self.frozen.seeds.len(), seed_idx as usize);
+        self.frozen.seeds.push(FrozenSeed {
+            is_func: true,
+            table_id: func as u8,
+            orig_args: TupleKey::from_slice(&orig[..sig.args.len()]),
+            orig_out: Some(orig_out),
+        });
+        if matches!(
+            func,
+            FuncId::RimeRoot | FuncId::RimeTokenRoot | FuncId::RimeChunkRoot
+        ) && let Some(TypedArg::Str(name)) = args.first()
+        {
+            self.frozen
+                .named_roots
+                .insert((func, name.clone()), orig_out as u32);
+        }
         Ok(self.egraph.set_func(
             func,
             &raw[..sig.args.len()],
@@ -276,9 +625,17 @@ impl NativeSession {
             let (r, o) = self.encode_arg_mut(expected, arg)?;
             raw[i] = r;
             orig[i] = o;
+            self.frozen.snapshot_val(&self.egraph, expected, o);
         }
         let seed_idx = self.next_seed_idx;
         self.next_seed_idx += 1;
+        debug_assert_eq!(self.frozen.seeds.len(), seed_idx as usize);
+        self.frozen.seeds.push(FrozenSeed {
+            is_func: false,
+            table_id: rel as u8,
+            orig_args: TupleKey::from_slice(&orig[..sig.args.len()]),
+            orig_out: None,
+        });
         Ok(self.egraph.insert_rel(
             rel,
             &raw[..sig.args.len()],
@@ -296,8 +653,12 @@ impl NativeSession {
         }
         let ua = self.egraph.rep_enode(sort, ca);
         let ub = self.egraph.rep_enode(sort, cb);
+        self.frozen.snapshot_enode_tree(&self.egraph, ua);
+        self.frozen.snapshot_enode_tree(&self.egraph, ub);
         let union_idx = self.next_union_idx;
         self.next_union_idx += 1;
+        debug_assert_eq!(self.frozen.unions.len(), union_idx as usize);
+        self.frozen.unions.push((sort, ua, ub));
         let merged = self.egraph.union_classes_with_proof(
             sort,
             ca,
@@ -340,6 +701,14 @@ impl NativeSession {
     }
 
     fn lookup_func_raw(&self, func: FuncId, args: &[TypedArg]) -> Result<Option<Val>, String> {
+        Ok(self.lookup_func_with_witness(func, args)?.map(|(v, _)| v))
+    }
+
+    fn lookup_func_with_witness(
+        &self,
+        func: FuncId,
+        args: &[TypedArg],
+    ) -> Result<Option<(Val, u32)>, String> {
         let sig = func.sig();
         if args.len() != sig.args.len() {
             return Err(format!(
@@ -356,7 +725,9 @@ impl NativeSession {
             };
             raw[i] = v;
         }
-        Ok(self.egraph.lookup_func(func, &raw[..sig.args.len()]))
+        Ok(self
+            .egraph
+            .lookup_func_with_witness(func, &raw[..sig.args.len()]))
     }
 
     pub fn lookup_i64(&self, func: FuncId, args: &[TypedArg]) -> Result<Option<i64>, String> {
@@ -376,25 +747,58 @@ impl NativeSession {
     }
 
     pub fn lookup_eq_class(&self, func: FuncId, args: &[TypedArg]) -> Result<Option<u32>, String> {
+        Ok(self
+            .lookup_eq_class_with_witness(func, args)?
+            .map(|(cls, _)| cls))
+    }
+
+    /// Looks up a canonical EQ-sort function output together with its defining `FactWitnessId`.
+    pub fn lookup_eq_class_with_witness(
+        &self,
+        func: FuncId,
+        args: &[TypedArg],
+    ) -> Result<Option<(u32, u32)>, String> {
         if func.sig().ret.eq_sort_index().is_none() {
             return Err(format!(
                 "function {} does not return an equivalence sort",
                 func.sig().name
             ));
         }
-        Ok(self.lookup_func_raw(func, args)?.map(|v| v as u32))
+        Ok(self
+            .lookup_func_with_witness(func, args)?
+            .map(|(v, wid)| (v as u32, wid)))
     }
 
-    /// Resolves the canonical EQ-sort e-class handle for an ingested `node_table` index.
-    pub fn node_eclass(&self, node_idx: usize) -> Result<u32, String> {
-        let (sort, rv, _) = *self
+    /// Resolves `(canonical_eclass, original_ingested_enode)` for an ingested `node_table` index.
+    pub fn node_class_and_enode(&self, node_idx: usize) -> Result<(u32, u32), String> {
+        let (sort, rv, ov) = *self
             .node_table
             .get(node_idx)
             .ok_or_else(|| format!("node index {node_idx} out of bounds"))?;
         let si = sort
             .eq_sort_index()
             .ok_or_else(|| format!("node {node_idx} has non-EQ sort {sort:?}"))?;
-        Ok(self.egraph.uf[si].find_const(rv as u32))
+        Ok((self.egraph.uf[si].find_const(rv as u32), ov as u32))
+    }
+
+    /// Resolves `(canonical_term_eclass, original_ingested_enode)` for a `Sort::Term`
+    /// `node_table` index, rejecting non-`Term` handles before any `uf[0]` access.
+    pub fn term_node_class_and_enode(&self, node_idx: usize) -> Result<(u32, u32), String> {
+        let (sort, rv, ov) = *self
+            .node_table
+            .get(node_idx)
+            .ok_or_else(|| format!("node index {node_idx} out of bounds"))?;
+        if sort != Sort::Term {
+            return Err(format!(
+                "node {node_idx} has sort {sort:?}, expected Sort::Term"
+            ));
+        }
+        Ok((self.egraph.uf[0].find_const(rv as u32), ov as u32))
+    }
+
+    /// Resolves the canonical EQ-sort e-class handle for an ingested `node_table` index.
+    pub fn node_eclass(&self, node_idx: usize) -> Result<u32, String> {
+        Ok(self.node_class_and_enode(node_idx)?.0)
     }
 
     /// O(1) relation membership check using ingested `node_table` indices.
@@ -546,8 +950,11 @@ impl NativeSession {
                         raw_cls.push(rv as u32);
                         orig_enodes.push(ov as u32);
                     }
-                    let id = self.egraph.intern_term_vec(raw_cls, orig_enodes) as Val;
-                    (Sort::TermVec, id, id)
+                    let (canon_tv, orig_tv) = self
+                        .egraph
+                        .intern_term_vec_preserving_origin(raw_cls, orig_enodes);
+                    self.frozen.snapshot_term_vec(&self.egraph, orig_tv);
+                    (Sort::TermVec, canon_tv as Val, orig_tv as Val)
                 }
                 TypedNodeDef::Ctor { ctor, children } => {
                     let sig = ctor.sig();
@@ -580,7 +987,13 @@ impl NativeSession {
                         orig[ci] = ov;
                     }
                     let n = sig.args.len();
-                    let (cls, enode, _) = self.egraph.add_ctor(*ctor, &raw[..n], &orig[..n]);
+                    let (cls, enode, _) = self
+                        .egraph
+                        .add_ctor_preserving_origin(*ctor, &raw[..n], &orig[..n]);
+                    self.frozen.snapshot_enode_tree(&self.egraph, enode);
+                    if *ctor == CtorId::TermBundle {
+                        self.frozen.input_bundle_enodes.push(enode);
+                    }
                     (sig.ret, cls as Val, enode as Val)
                 }
             };
@@ -626,6 +1039,17 @@ impl NativeSession {
                     }
                     let seed_idx = self.next_seed_idx;
                     self.next_seed_idx += 1;
+                    for (ci, &expected) in sig.args.iter().enumerate() {
+                        self.frozen.snapshot_val(&self.egraph, expected, orig[ci]);
+                    }
+                    self.frozen.snapshot_val(&self.egraph, sig.ret, vov);
+                    debug_assert_eq!(self.frozen.seeds.len(), seed_idx as usize);
+                    self.frozen.seeds.push(FrozenSeed {
+                        is_func: true,
+                        table_id: *func as u8,
+                        orig_args: TupleKey::from_slice(&orig[..sig.args.len()]),
+                        orig_out: Some(vov),
+                    });
                     self.egraph.set_func(
                         *func,
                         &raw[..sig.args.len()],
@@ -662,6 +1086,16 @@ impl NativeSession {
                     }
                     let seed_idx = self.next_seed_idx;
                     self.next_seed_idx += 1;
+                    for (ci, &expected) in sig.args.iter().enumerate() {
+                        self.frozen.snapshot_val(&self.egraph, expected, orig[ci]);
+                    }
+                    debug_assert_eq!(self.frozen.seeds.len(), seed_idx as usize);
+                    self.frozen.seeds.push(FrozenSeed {
+                        is_func: false,
+                        table_id: *rel as u8,
+                        orig_args: TupleKey::from_slice(&orig[..sig.args.len()]),
+                        orig_out: None,
+                    });
                     self.egraph.insert_rel(
                         *rel,
                         &raw[..sig.args.len()],
@@ -683,8 +1117,12 @@ impl NativeSession {
                             "union sort mismatch or non-EQ sort: lhs={ls:?}, rhs={rs:?}"
                         ));
                     }
+                    self.frozen.snapshot_enode_tree(&self.egraph, lov as u32);
+                    self.frozen.snapshot_enode_tree(&self.egraph, rov as u32);
                     let union_idx = self.next_union_idx;
                     self.next_union_idx += 1;
+                    debug_assert_eq!(self.frozen.unions.len(), union_idx as usize);
+                    self.frozen.unions.push((ls, lov as u32, rov as u32));
                     if self.egraph.union_classes_with_proof(
                         ls,
                         lrv as u32,
@@ -719,14 +1157,8 @@ impl NativeSession {
                     ));
                 }
             };
-            let val_arg = match s {
-                Sort::Term => TypedArg::Term(rv as u32),
-                Sort::Affine => TypedArg::Affine(rv as u32),
-                Sort::Chunk => TypedArg::Chunk(rv as u32),
-                _ => unreachable!(),
-            };
-            self.set_fact(root_func, &[TypedArg::Str(name.clone())], &val_arg)?;
-            let canon_rv = self.egraph.canonical_val_const(s, rv) as u32;
+            let canon_rv =
+                self.bind_named_root_enode(root_func, name, s, rv as u32, ov as u32)?;
             root_map.insert(name.clone(), (canon_rv, ov as u32));
         }
         Ok(root_map)

@@ -4,17 +4,616 @@
     "sms": 108,
     "smsps": 4,
     "clockMHz": 1410,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 36, "cycles": 1}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_80", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "compute capability 8.0"}, "note": ""},
-      {"name": "sms", "number": 108, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": "Fig. 7"}, "note": ""},
-      {"name": "clockMHz", "number": 1410, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "maxClusterCtas", "number": 1, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 32"}, "note": ""},
-      {"name": "smemPerSM", "number": 167936, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 166912, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 41943040, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": "p. 35"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 1555000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": "Table 4: 1555 GB/sec"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_80, compute capability 8.0"
+        },
+        "note": "",
+        "value": "sm_80"
+      },
+      {
+        "name": "sms",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 108
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Fig. 7: the A100 SM's four processing blocks (sub-partitions)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1410
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 32: thread block clusters need compute capability 9.0"
+        },
+        "note": "",
+        "number": 1
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 8.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 8.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 8.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 167936
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 166912
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ampere-tuning",
+          "loc": "\u00a71.4.2.3: 1 KB of shared memory is reserved for system use per block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table V: shared 128.0, L1 99.5\u2013120.0 bytes/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 41943040
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "p. 35: the L2 cache is divided into two partitions"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "A100 SXM4 40GB",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 4: 1555 GB/sec"
+        },
+        "note": "",
+        "number": 1555000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table V: global memory 1407.2 GB/s"
+        },
+        "note": "",
+        "number": 1407200000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 168
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 314
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table IV: global memory 466.3 cycles"
+        },
+        "note": "",
+        "number": 466
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table IV: shared memory 29.0 cycles per chase step"
+        },
+        "note": "",
+        "number": 29
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 1: peak FP16/BF16 tensor 312 TFLOPS dense at 1410 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 1: peak TF32 tensor 156 TFLOPS dense"
+        },
+        "note": "",
+        "number": 512
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 36: FP8 tensor cores need compute capability 8.9 or 9.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 19.5 TFLOPS"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-best-practices",
+          "loc": "\u00a712.1.1 Table 5, compute capability 8.0: 32-bit floating-point add, multiply, multiply-add, 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 2, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-best-practices",
+          "loc": "\u00a712.1.1 Table 5, compute capability 8.0: warp shuffle, 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 32: no tensor memory accelerator before 9.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 32: no clusters before 9.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "A100 SXM4 40GB",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 0, MEMBAR.ALL.GPU: 151, MEMBAR.SC.GPU: 149, MEMBAR.ALL.SYS: 3299"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 77 after other requests, 418 after atomics, MEMBAR.SC.GPU: 77 after other requests, 418 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -22,17 +621,616 @@
     "sms": 108,
     "smsps": 4,
     "clockMHz": 1410,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 36, "cycles": 1}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_80", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "compute capability 8.0"}, "note": ""},
-      {"name": "sms", "number": 108, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": "Fig. 7"}, "note": ""},
-      {"name": "clockMHz", "number": 1410, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "maxClusterCtas", "number": 1, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 32"}, "note": ""},
-      {"name": "smemPerSM", "number": 167936, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 166912, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 41943040, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": "p. 35"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 2039000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-datasheet-80", "loc": "p. 1: HBM2e, 2039 GB/s (SXM)"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_80, compute capability 8.0"
+        },
+        "note": "",
+        "value": "sm_80"
+      },
+      {
+        "name": "sms",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 108
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Fig. 7: the A100 SM's four processing blocks (sub-partitions)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1410
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 32: thread block clusters need compute capability 9.0"
+        },
+        "note": "",
+        "number": 1
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 8.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 8.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 8.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 167936
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 166912
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ampere-tuning",
+          "loc": "\u00a71.4.2.3: 1 KB of shared memory is reserved for system use per block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table V: shared 128.0, L1 99.5\u2013120.0 bytes/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 41943040
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "p. 35: the L2 cache is divided into two partitions"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "A100 SXM4 40GB",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-datasheet-80",
+          "loc": "p. 1: HBM2e, 2039 GB/s (SXM)"
+        },
+        "note": "",
+        "number": 2039000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "inferred",
+        "measuredOn": "A100 PCIe",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table V: 1407.2 of 1555 GB/s"
+        },
+        "note": "",
+        "number": 1845000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 168
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 314
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table IV: global memory 466.3 cycles"
+        },
+        "note": "",
+        "number": 466
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "published",
+        "measuredOn": "A100 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2024",
+          "loc": "Table IV: shared memory 29.0 cycles per chase step"
+        },
+        "note": "",
+        "number": 29
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 1: peak FP16/BF16 tensor 312 TFLOPS dense at 1410 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 1: peak TF32 tensor 156 TFLOPS dense"
+        },
+        "note": "",
+        "number": 512
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 36: FP8 tensor cores need compute capability 8.9 or 9.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "a100-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 19.5 TFLOPS"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-best-practices",
+          "loc": "\u00a712.1.1 Table 5, compute capability 8.0: 32-bit floating-point add, multiply, multiply-add, 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 2, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-best-practices",
+          "loc": "\u00a712.1.1 Table 5, compute capability 8.0: warp shuffle, 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 32: no tensor memory accelerator before 9.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 32: no clusters before 9.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "A100 SXM4 40GB",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 0, MEMBAR.ALL.GPU: 151, MEMBAR.SC.GPU: 149, MEMBAR.ALL.SYS: 3299"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 77 after other requests, 418 after atomics, MEMBAR.SC.GPU: 77 after other requests, 418 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -40,17 +1238,616 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1980,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 1586, "cycles": 33}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "architecture-specific Hopper target"}, "note": ""},
-      {"name": "sms", "number": 132, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1980, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "Table 3: boost clock 1980 MHz"}, "note": "operating point: boost"},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-tuning", "loc": "nonportable cluster size 16; portable max 8"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 52428800, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": "4.1"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 3352000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "Table 3, H100 SXM5: 3352 GB/sec"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_90a, the architecture-specific Hopper target"
+        },
+        "note": "",
+        "value": "sm_90a"
+      },
+      {
+        "name": "sms",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 132
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: GPU boost clock for FP64 tensor, FP32 and FP64 non-tensor operations, 1980 MHz"
+        },
+        "note": "operating point: boost",
+        "number": 1980
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.1.3: nonportable cluster size 16 by opting in; portable maximum 8"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 228 KB shared memory per SM"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 227 KB per thread block"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.2.4: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52428800
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "\u00a74.1"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3, H100 SXM5: 3352 GB/sec"
+        },
+        "note": "",
+        "number": 3352000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 3210000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 274
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: L2 cache near hit 258.0, far hit 414.1"
+        },
+        "note": "",
+        "number": 430
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 654
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP16/BF16 tensor 989.4 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak TF32 tensor 494.7 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP8 tensor 1978.9 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 66.9 TFLOPS; Table 3: at 1980 MHz"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 395
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 17, MEMBAR.ALL.GPU: 129, MEMBAR.SC.GPU: 128, MEMBAR.ALL.SYS: 1010"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 24 after other requests, 290 after atomics, MEMBAR.SC.GPU: 24 after other requests, 290 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -58,17 +1855,616 @@
     "sms": 114,
     "smsps": 4,
     "clockMHz": 1755,
+    "resources": [
+      {"name": "L2 slices", "instances": 80, "units": 488, "cycles": 9}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "architecture-specific Hopper target"}, "note": ""},
-      {"name": "sms", "number": 114, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1755, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-tuning", "loc": "nonportable cluster size 16; portable max 8"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 52428800, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": "4.1"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 2039000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "Table 3, H100 PCIe: 2039 GB/sec"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_90a, the architecture-specific Hopper target"
+        },
+        "note": "",
+        "value": "sm_90a"
+      },
+      {
+        "name": "sms",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 114
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1755
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.1.3: nonportable cluster size 16 by opting in; portable maximum 8"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 228 KB shared memory per SM"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 227 KB per thread block"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.2.4: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52428800
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "\u00a74.1"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3, H100 PCIe: 2039 GB/sec"
+        },
+        "note": "",
+        "number": 2039000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5 (global memory throughput)"
+        },
+        "note": "",
+        "number": 1861500000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 3 (near L2 hit)"
+        },
+        "note": "",
+        "number": 258
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 3 (far L2 hit)"
+        },
+        "note": "",
+        "number": 414
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: near 555.5, far 743.7 cycles"
+        },
+        "note": "",
+        "number": 650
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP16/BF16 tensor 989.4 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak TF32 tensor 494.7 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP8 tensor 1978.9 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 66.9 TFLOPS; Table 3: at 1980 MHz"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 395
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 17, MEMBAR.ALL.GPU: 129, MEMBAR.SC.GPU: 128, MEMBAR.ALL.SYS: 1010"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 24 after other requests, 290 after atomics, MEMBAR.SC.GPU: 24 after other requests, 290 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -76,17 +2472,616 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1785,
+    "resources": [
+      {"name": "L2 slices", "instances": 96, "units": 6344, "cycles": 119}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "architecture-specific Hopper target"}, "note": ""},
-      {"name": "sms", "number": 132, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "h100-datasheet", "loc": "p.2: FP32 60 TFLOPS at 1785 MHz boost"}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1785, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-nvl-brief", "loc": "Table 1: boost 1785 MHz, base 1080 MHz"}, "note": "operating point: boost"},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-tuning", "loc": "nonportable cluster size 16; portable max 8"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 52428800, "kind": "measured", "measuredOn": "H100 SXM5", "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": "4.1"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 3938000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-nvl-brief", "loc": "Table 2: 3938 GB/s"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_90a, the architecture-specific Hopper target"
+        },
+        "note": "",
+        "value": "sm_90a"
+      },
+      {
+        "name": "sms",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "h100-datasheet",
+          "loc": "p.2: FP32 60 TFLOPS at 1785 MHz boost"
+        },
+        "note": "",
+        "number": 132
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "h100-nvl-brief",
+          "loc": "Table 1: boost 1785 MHz, base 1080 MHz"
+        },
+        "note": "operating point: boost",
+        "number": 1785
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.1.3: nonportable cluster size 16 by opting in; portable maximum 8"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 228 KB shared memory per SM"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 227 KB per thread block"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.2.4: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": "H100 SXM5",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52428800
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "\u00a74.1"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "h100-nvl-brief",
+          "loc": "Table 2: 3938 GB/s"
+        },
+        "note": "",
+        "number": 3938000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 3772000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 274
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: L2 cache near hit 258.0, far hit 414.1"
+        },
+        "note": "",
+        "number": 430
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 654
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP16/BF16 tensor 989.4 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak TF32 tensor 494.7 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP8 tensor 1978.9 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 66.9 TFLOPS; Table 3: at 1980 MHz"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 395
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 17, MEMBAR.ALL.GPU: 129, MEMBAR.SC.GPU: 128, MEMBAR.ALL.SYS: 1010"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 24 after other requests, 290 after atomics, MEMBAR.SC.GPU: 24 after other requests, 290 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -94,17 +3089,616 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1980,
+    "resources": [
+      {"name": "L2 slices", "instances": 96, "units": 1586, "cycles": 33}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "architecture-specific Hopper target"}, "note": ""},
-      {"name": "sms", "number": 132, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1980, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-tuning", "loc": "nonportable cluster size 16; portable max 8"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 62914560, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": "4.1"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 4800000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h200-product", "loc": "Specifications, H200 SXM: 4.8 TB/s"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_90a, the architecture-specific Hopper target"
+        },
+        "note": "",
+        "value": "sm_90a"
+      },
+      {
+        "name": "sms",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 132
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1980
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.1.3: nonportable cluster size 16 by opting in; portable maximum 8"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 228 KB shared memory per SM"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 227 KB per thread block"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.2.4: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 62914560
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "\u00a74.1"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "h200-product",
+          "loc": "Specifications, H200 SXM: GPU memory bandwidth 4.8 TB/s"
+        },
+        "note": "",
+        "number": 4800000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 4610000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 274
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: L2 cache near hit 258.0, far hit 414.1"
+        },
+        "note": "",
+        "number": 430
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 654
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP16/BF16 tensor 989.4 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak TF32 tensor 494.7 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP8 tensor 1978.9 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 66.9 TFLOPS; Table 3: at 1980 MHz"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 395
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 17, MEMBAR.ALL.GPU: 129, MEMBAR.SC.GPU: 128, MEMBAR.ALL.SYS: 1010"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 24 after other requests, 290 after atomics, MEMBAR.SC.GPU: 24 after other requests, 290 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -112,17 +3706,616 @@
     "sms": 132,
     "smsps": 4,
     "clockMHz": 1980,
+    "resources": [
+      {"name": "L2 slices", "instances": 96, "units": 1586, "cycles": 33}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "architecture-specific Hopper target"}, "note": ""},
-      {"name": "sms", "number": 132, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1980, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-tuning", "loc": "nonportable cluster size 16; portable max 8"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 62914560, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": "4.1"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 4023000000000, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_90a, the architecture-specific Hopper target"
+        },
+        "note": "",
+        "value": "sm_90a"
+      },
+      {
+        "name": "sms",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 132
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1980
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.1.3: nonportable cluster size 16 by opting in; portable maximum 8"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 9.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 228 KB shared memory per SM"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 227 KB per thread block"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-tuning",
+          "loc": "\u00a71.4.2.4: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 62914560
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "\u00a74.1"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 52
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 4023000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 3604900000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 274
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: L2 cache near hit 258.0, far hit 414.1"
+        },
+        "note": "",
+        "number": 430
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 654
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP16/BF16 tensor 989.4 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak TF32 tensor 494.7 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 3: peak FP8 tensor 1978.9 TFLOPS dense at 1830 MHz"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "Table 1: peak FP64 tensor 66.9 TFLOPS; Table 3: at 1980 MHz"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 4"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 395
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 17, MEMBAR.ALL.GPU: 129, MEMBAR.SC.GPU: 128, MEMBAR.ALL.SYS: 1010"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 24 after other requests, 290 after atomics, MEMBAR.SC.GPU: 24 after other requests, 290 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -130,35 +4323,1257 @@
     "sms": 148,
     "smsps": 4,
     "clockMHz": 1965,
+    "resources": [
+      {"name": "L2 slices", "instances": 192, "units": 7320, "cycles": 131}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_100a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.5", "loc": "tcgen05 requires sm_100a or sm_103a"}, "note": ""},
-      {"name": "sms", "number": 148, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1965, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": ""},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "B200 allows a nonportable cluster size of 16"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 132120576, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "L2 cache capacity 126 MB"}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 4, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV: four L2 cache partitions"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 7672000000000, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18 Target ISA notes: tcgen05 requires sm_100a or sm_103a"
+        },
+        "note": "",
+        "value": "sm_100a"
+      },
+      {
+        "name": "sms",
+        "kind": "published",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "jarmusch2025",
+          "loc": "\u00a7IV"
+        },
+        "note": "",
+        "number": 148
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "published",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "jarmusch2025",
+          "loc": "\u00a7IV"
+        },
+        "note": "",
+        "number": 1965
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.1.2: B200 allows a nonportable cluster size of 16"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 10.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 10.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 10.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34, compute capability 10.0: 64 K"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34, compute capability 10.0: 228 KB"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34, compute capability 10.0: 227 KB"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.2.3: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.2.2: L2 cache capacity 126 MB"
+        },
+        "note": "",
+        "number": 132120576
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "jarmusch2025",
+          "loc": "\u00a7IV: four L2 cache partitions (double those in Hopper)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 60
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 7672000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 7311000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 115
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1800
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 299
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: far hit \u2212 near hit = 156 cycles"
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "inferred",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "jarmusch2025",
+          "loc": "\u00a7V"
+        },
+        "note": "",
+        "number": 781
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: FP16/BF16 tensor 36 PFLOPS sparse for eight GPUs"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: TF32 tensor 18 PFLOPS sparse"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: FP8/FP6 tensor 72 PFLOPS sparse"
+        },
+        "note": "",
+        "number": 8192
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: FP64/FP64 tensor 296 TFLOPS for eight GPUs"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 3"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 23"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 57
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 380
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 37
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1710
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 7, FENCE.VIEW.ASYNC.S: 15, MEMBAR.ALL.GPU: 259, MEMBAR.SC.GPU: 258, MEMBAR.ALL.SYS: 1694"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "inferred",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 259 after other requests, 750 after atomics, MEMBAR.SC.GPU: 258 after other requests, 750 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1662
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 886
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 472
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 796
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 793000
+      },
+      {
+        "value": "1220000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 1220000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
+      }
     ]
   },
   {
     "part": "b300",
     "sms": 148,
     "smsps": 4,
-    "clockMHz": 1965,
+    "clockMHz": 2032,
+    "resources": [
+      {"name": "L2 slices", "instances": 192, "units": 13725, "cycles": 254}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_103a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.5", "loc": "tcgen05 on sm_103a"}, "note": ""},
-      {"name": "sms", "number": 148, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "hgx-b200", "loc": "HGX B300 and HGX B200 parity"}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "hopper-whitepaper", "loc": "four SM sub-partitions"}, "note": ""},
-      {"name": "clockMHz", "number": 1965, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": "borrowed from B200"},
-      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "B200 allows a nonportable cluster size of 16"}, "note": ""},
-      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 228 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 227 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 132120576, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "L2 cache capacity 126 MB"}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 4, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV: four L2 cache partitions"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 7672000000000, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18 Target ISA notes: tcgen05 on sm_103a"
+        },
+        "note": "",
+        "value": "sm_103a"
+      },
+      {
+        "name": "sms",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B300 and HGX B200: FP32 600 TFLOPS, FP16/BF16 36 and FP8 72 PFLOPS sparse alike"
+        },
+        "note": "",
+        "number": 148
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hopper-whitepaper",
+          "loc": "H100 SM key features: four SM sub-partitions (processing blocks)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 2032
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.1.2: B200 allows a nonportable cluster size of 16"
+        },
+        "note": "",
+        "number": 16
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 10.0"
+        },
+        "note": "",
+        "number": 32
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 10.0"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 10.0"
+        },
+        "note": "",
+        "number": 64
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34, compute capability 10.0: 64 K"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34, compute capability 10.0: 228 KB"
+        },
+        "note": "",
+        "number": 233472
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34, compute capability 10.0: 227 KB"
+        },
+        "note": "",
+        "number": 232448
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.2.3: CUDA reserves 1 KB of shared memory per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "published",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 5: L1 125.8 (FP32), 124.1 (FP32.v4); shared 127.4, 127.9 byte/clk/SM"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.2.2: L2 cache capacity 126 MB"
+        },
+        "note": "",
+        "number": 132120576
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "published",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "jarmusch2025",
+          "loc": "\u00a7IV: four L2 cache partitions (double those in Hopper)"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 60
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 7672000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 7311000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 115
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1800
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 299
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "inferred",
+        "measuredOn": "H800 PCIe",
+        "role": "engine",
+        "source": {
+          "ref": "luo2025",
+          "loc": "Table 4: far hit \u2212 near hit = 156 cycles"
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "inferred",
+        "measuredOn": "B200",
+        "role": "engine",
+        "source": {
+          "ref": "jarmusch2025",
+          "loc": "\u00a7V"
+        },
+        "note": "",
+        "number": 781
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 23
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: FP16/BF16 tensor 36 PFLOPS sparse for eight GPUs"
+        },
+        "note": "",
+        "number": 4096
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: TF32 tensor 18 PFLOPS sparse"
+        },
+        "note": "",
+        "number": 2048
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: FP8/FP6 tensor 72 PFLOPS sparse"
+        },
+        "note": "",
+        "number": 8192
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B300: FP64/FP64 Tensor Core 10 TFLOPS for eight GPUs"
+        },
+        "note": "",
+        "number": 2
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "MUFU.EX2",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 4, latency 14"
+      },
+      {
+        "name": "MUFU.EX2.F16x2",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 18"
+      },
+      {
+        "name": "IMAD",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 3"
+      },
+      {
+        "name": "IADD3",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 17"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 259600000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 63
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 332
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 3940
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 7, FENCE.VIEW.ASYNC.S: 15, MEMBAR.ALL.GPU: 259, MEMBAR.SC.GPU: 258, MEMBAR.ALL.SYS: 3924"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 259 after other requests, 457 after atomics, MEMBAR.SC.GPU: 258 after other requests, 457 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1021
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 538
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 514
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 499
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 471000
+      },
+      {
+        "value": "1220000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 1220000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": null,
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": null,
+        "kind": "measured"
+      }
     ]
   },
   {
@@ -166,17 +5581,616 @@
     "sms": 188,
     "smsps": 4,
     "clockMHz": 2377,
+    "resources": [
+      {"name": "L2 slices", "instances": 128, "units": 49723, "cycles": 2377}
+    ],
     "facts": [
-      {"name": "target", "value": "sm_120a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "compute capability 12.0"}, "note": ""},
-      {"name": "sms", "number": 188, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro6000-server", "loc": "p. 3: 24,064 CUDA cores"}, "note": ""},
-      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": "Fig. 5: four processing blocks per SM"}, "note": ""},
-      {"name": "clockMHz", "number": 2377, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-smi", "loc": "sm_clock_mhz=2377 under load"}, "note": "operating point: under load (default clocks; 2430 MHz max reported)"},
-      {"name": "maxClusterCtas", "number": 8, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "portable cluster size 8"}, "note": ""},
-      {"name": "smemPerSM", "number": 102400, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 100 KB"}, "note": ""},
-      {"name": "smemPerCtaMax", "number": 101376, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-guide", "loc": "Table 34: 99 KB"}, "note": ""},
-      {"name": "mem.l2Bytes", "number": 134217728, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": "p. 9 and Table 4: 128 MB L2"}, "note": ""},
-      {"name": "mem.l2Partitions", "number": 1, "kind": "inferred", "measuredOn": "RTX PRO 6000 Blackwell", "role": "engine", "source": {"ref": "chipsandcheese-blackwell", "loc": "GPU-Wide Memory Subsystem"}, "note": ""},
-      {"name": "mem.dramBytesPerSec", "number": 1597000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro6000-server", "loc": "p. 3: 1597 GB/s"}, "note": ""}
+      {
+        "name": "target",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.4",
+          "loc": "\u00a75 (Target ISA notes): sm_120a, compute capability 12.0 with its\n    architecture-specific features"
+        },
+        "note": "",
+        "value": "sm_120a"
+      },
+      {
+        "name": "sms",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro6000-server",
+          "loc": "p. 3: 24,064 CUDA cores"
+        },
+        "note": "",
+        "number": 188
+      },
+      {
+        "name": "smsps",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro-whitepaper",
+          "loc": "Fig. 5: four processing blocks per SM"
+        },
+        "note": "",
+        "number": 4
+      },
+      {
+        "name": "clockMHz",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": "sm_clock_mhz=2377 under load"
+        },
+        "note": "operating point: under load",
+        "number": 2377
+      },
+      {
+        "name": "maxClusterCtas",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.1.2: portable cluster size 8"
+        },
+        "note": "",
+        "number": 8
+      },
+      {
+        "name": "maxCtasPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 12.0"
+        },
+        "note": "",
+        "number": 24
+      },
+      {
+        "name": "maxThreadsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 12.0"
+        },
+        "note": "",
+        "number": 1536
+      },
+      {
+        "name": "maxWarpsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 33, compute capability 12.0"
+        },
+        "note": "",
+        "number": 48
+      },
+      {
+        "name": "regsPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 64 K 32-bit registers per SM"
+        },
+        "note": "",
+        "number": 65536
+      },
+      {
+        "name": "smemPerSM",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 100 KB shared memory per SM"
+        },
+        "note": "",
+        "number": 102400
+      },
+      {
+        "name": "smemPerCtaMax",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1.3 Table 34: 99 KB per thread block"
+        },
+        "note": "",
+        "number": 101376
+      },
+      {
+        "name": "smemReservedPerCta",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-tuning",
+          "loc": "\u00a71.4.2.3: 1 KB of shared memory reserved per thread block"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "mem.l1BytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "chipsandcheese-blackwell",
+          "loc": "SM Memory Subsystem: L1 63,029 GB/s, shared 62,038 GB/s (RTX PRO 6000 workstation)"
+        },
+        "note": "",
+        "number": 128
+      },
+      {
+        "name": "mem.l2Bytes",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro-whitepaper",
+          "loc": "p. 9 and Table 4: 128 MB L2 (workstation edition)"
+        },
+        "note": "",
+        "number": 134217728
+      },
+      {
+        "name": "mem.l2Partitions",
+        "kind": "inferred",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "chipsandcheese-blackwell",
+          "loc": "GPU-Wide Memory Subsystem"
+        },
+        "note": "",
+        "number": 1
+      },
+      {
+        "name": "mem.l2SliceBytesPerCycle",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 19
+      },
+      {
+        "name": "mem.dramBytesPerSec",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro6000-server",
+          "loc": "p. 3: 1597 GB/s"
+        },
+        "note": "",
+        "number": 1597000000000
+      },
+      {
+        "name": "mem.dramStreamBytesPerSec",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1530000000000
+      },
+      {
+        "name": "mem.xbarBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 107
+      },
+      {
+        "name": "mem.gpcLinkBytesPerCycle",
+        "kind": "inferred",
+        "measuredOn": "GH200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 690
+      },
+      {
+        "name": "mem.l2NearHitLatency",
+        "kind": "published",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "chipsandcheese-blackwell",
+          "loc": "GPU-Wide Memory Subsystem: L2 130.02 ns (OpenCL)"
+        },
+        "note": "",
+        "number": 340
+      },
+      {
+        "name": "mem.l2FarHitLatency",
+        "kind": "published",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "chipsandcheese-blackwell",
+          "loc": "GPU-Wide Memory Subsystem: L2 130.02 ns (OpenCL)"
+        },
+        "note": "",
+        "number": 340
+      },
+      {
+        "name": "mem.dramLatency",
+        "kind": "published",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "chipsandcheese-blackwell",
+          "loc": "GPU-Wide Memory Subsystem: DRAM 329 ns"
+        },
+        "note": "",
+        "number": 861
+      },
+      {
+        "name": "mem.smemLatency",
+        "kind": "published",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "chipsandcheese-blackwell",
+          "loc": "SM Memory Subsystem: shared memory 11.96 ns"
+        },
+        "note": "",
+        "number": 31
+      },
+      {
+        "name": "tensor.fmaPerCycle16",
+        "kind": "inferred",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro-whitepaper",
+          "loc": "Table 4: dense FP16 tensor 503.8 TFLOPS at 2617 MHz (workstation)"
+        },
+        "note": "",
+        "number": 512
+      },
+      {
+        "name": "tensor.fmaPerCycleTF32",
+        "kind": "inferred",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro-whitepaper",
+          "loc": "Table 4: dense TF32 tensor"
+        },
+        "note": "",
+        "number": 256
+      },
+      {
+        "name": "tensor.fmaPerCycle8",
+        "kind": "inferred",
+        "measuredOn": "RTX PRO 6000 Blackwell",
+        "role": "engine",
+        "source": {
+          "ref": "rtxpro-whitepaper",
+          "loc": "Table 4: dense FP8 tensor"
+        },
+        "note": "",
+        "number": 1024
+      },
+      {
+        "name": "tensor.fmaPerCycleF64",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "derivation input",
+        "source": {
+          "ref": "cuda-guide",
+          "loc": "\u00a75.1 Table 36: no FP64 tensor cores on compute capability 12.0"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tmemLatency",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "tensor.tcgen05MinCycles",
+        "kind": "documented",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "ptx-isa-9.5",
+          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+        },
+        "note": "",
+        "number": 0
+      },
+      {
+        "name": "FFMA",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 128 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmalite, every 1, latency 4"
+      },
+      {
+        "name": "MUFU",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "xu, every 8, latency 17"
+      },
+      {
+        "name": "IMAD",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 64 results per clock per SM"
+        },
+        "note": "",
+        "value": "fmaheavy, every 2, latency 3"
+      },
+      {
+        "name": "IADD3",
+        "kind": "published",
+        "measuredOn": "RTX PRO 6000 Blackwell Server Edition",
+        "role": "engine",
+        "source": {
+          "ref": "blackwell-isa-stallfix",
+          "loc": "sm120.json, stallfix"
+        },
+        "note": "",
+        "value": "alu, every 2, latency 4"
+      },
+      {
+        "name": "SHFL",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "cuda-guide-12.6",
+          "loc": "\u00a75.4.1 Table 4: 32 results per clock per SM"
+        },
+        "note": "",
+        "value": "lsu, every 4, latency 16"
+      },
+      {
+        "name": "tma.issueBytesPerSec",
+        "kind": "inferred",
+        "measuredOn": "RTX 5090",
+        "role": "engine",
+        "source": {
+          "ref": "yu2026",
+          "loc": "\u00a7III-C: TMA about 32 bytes per SM per cycle"
+        },
+        "note": "",
+        "number": 83750000000
+      },
+      {
+        "name": "sync.mbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 65
+      },
+      {
+        "name": "sync.clusterMbarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 395
+      },
+      {
+        "name": "sync.namedBarrierLatency",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 36
+      },
+      {
+        "name": "sync.fenceAcqRelSys",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 1155
+      },
+      {
+        "name": "sync.fenceCycles",
+        "kind": "inferred",
+        "measuredOn": "A100 SXM4 40GB",
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.CTA: 0, FENCE.VIEW.ASYNC.S: 0, MEMBAR.ALL.GPU: 151, MEMBAR.SC.GPU: 149, MEMBAR.ALL.SYS: 3299"
+      },
+      {
+        "name": "sync.fenceDrainCycles",
+        "kind": "measured",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "value": "MEMBAR.ALL.GPU: 77 after other requests, 418 after atomics, MEMBAR.SC.GPU: 77 after other requests, 418 after atomics"
+      },
+      {
+        "name": "sync.atomAcqRelGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 882
+      },
+      {
+        "name": "sync.atomRelaxedGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 470
+      },
+      {
+        "name": "sync.ldAcquireGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 434
+      },
+      {
+        "name": "sync.redReleaseGpu",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 426
+      },
+      {
+        "name": "sync.flagHopPs",
+        "kind": "measured",
+        "measuredOn": "H200",
+        "role": "observed: bound input, not read by the engine",
+        "source": {
+          "ref": "device-measurement",
+          "loc": ""
+        },
+        "note": "",
+        "number": 443000
+      },
+      {
+        "value": "2940000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "observed: bound input, not read by the engine",
+        "number": 2940000,
+        "note": "",
+        "name": "launch.emptyGraphPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "768000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 768000,
+        "note": "",
+        "name": "launch.kernelGapPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      },
+      {
+        "value": "512000",
+        "source": {
+          "ref": "meas-h200",
+          "loc": ""
+        },
+        "section": "Launch (picoseconds)",
+        "role": "engine",
+        "number": 512000,
+        "note": "",
+        "name": "launch.kernelGapPdlPs",
+        "measuredOn": "H200",
+        "kind": "measured"
+      }
     ]
   }
 ]

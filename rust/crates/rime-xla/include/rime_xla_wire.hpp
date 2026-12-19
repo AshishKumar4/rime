@@ -1,0 +1,717 @@
+#ifndef RIME_XLA_WIRE_HPP_
+#define RIME_XLA_WIRE_HPP_
+
+// Header-only, exception-free (-fno-exceptions safe) C++17 wire codec and RAII
+// client matching rust/crates/rime-xla/src/wire.rs verbatim.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "rime_xla.h"
+
+namespace rime::xla_wire {
+
+constexpr size_t kMaxWireBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxTensors = 256u;
+constexpr size_t kMaxTensorRank = 16u;
+constexpr size_t kMaxAttrs = 256u;
+constexpr size_t kMaxAttrListLen = 256u;
+constexpr size_t kMaxStringBytes = 65536u;
+constexpr size_t kMaxBackendConfigBytes = 1024u * 1024u;
+
+enum class ArchSuffix : uint8_t {
+  kBase = 0,
+  kAccelerated = 1,
+};
+
+struct DeviceTarget {
+  uint16_t sm_major = 0;
+  uint16_t sm_minor = 0;
+  ArchSuffix arch_suffix = ArchSuffix::kBase;
+  uint32_t sm_count = 0;
+  uint32_t clock_mhz = 0;
+  uint32_t smem_per_block_optin = 0;
+  uint64_t l2_bytes = 0;
+  uint16_t driver_ptx_major = 0;
+  uint16_t driver_ptx_minor = 0;
+};
+
+enum class Dtype : uint8_t {
+  kBf16 = 1,
+  kF16 = 2,
+  kF32 = 3,
+  kF64 = 4,
+  kF8E4M3Fn = 5,
+  kF8E5M2 = 6,
+  kS32 = 7,
+  kU32 = 8,
+  kS64 = 9,
+  kU64 = 10,
+  kPred = 11,
+};
+
+struct TensorDesc {
+  Dtype dtype = Dtype::kBf16;
+  std::vector<uint64_t> dims;
+  std::vector<uint32_t> minor_to_major;
+};
+
+using AttrValue =
+    std::variant<bool, int64_t, double, std::string, std::vector<int64_t>>;
+
+struct NamedAttr {
+  std::string key;
+  AttrValue value;
+};
+
+struct RegionPlanRequest {
+  std::string composite_name;
+  uint32_t composite_version = 1;
+  DeviceTarget target;
+  std::vector<TensorDesc> operands;
+  std::vector<TensorDesc> results;
+  std::vector<NamedAttr> attrs;
+  bool has_inplace_accumulator = false;
+};
+
+struct OutputAlias {
+  uint32_t result_index = 0;
+  uint32_t operand_index = 0;
+};
+
+struct RegionPlanResponse {
+  std::array<uint8_t, 32> plan_digest{};
+  std::string custom_call_target;
+  std::vector<std::vector<uint32_t>> operand_layouts;
+  std::vector<std::vector<uint32_t>> result_layouts;
+  std::vector<OutputAlias> output_aliases;
+  std::vector<uint8_t> backend_config;
+};
+
+struct CompileKernelRequest {
+  std::vector<uint8_t> backend_config;
+  DeviceTarget target;
+  std::vector<TensorDesc> operands;
+  std::vector<TensorDesc> results;
+  std::vector<OutputAlias> output_aliases;
+  std::optional<std::string> ptxas_path;
+  std::optional<std::string> scratch_dir;
+};
+
+enum class BufferBindingKind : uint8_t {
+  kOperand = 0,
+  kResult = 1,
+};
+
+struct BufferBinding {
+  BufferBindingKind kind = BufferBindingKind::kOperand;
+  uint32_t index = 0;
+};
+
+enum class PayloadKind : uint8_t {
+  kPtx = 0,
+  kCubin = 1,
+};
+
+struct KernelMetrics {
+  uint32_t registers = 0;
+  uint32_t frame_bytes = 0;
+};
+
+struct CompileKernelResponse {
+  std::array<uint8_t, 32> kernel_digest{};
+  std::string entry_symbol;
+  PayloadKind payload_kind = PayloadKind::kPtx;
+  std::vector<uint8_t> payload_bytes;
+  std::array<uint32_t, 3> grid_dims{};
+  std::array<uint32_t, 3> block_dims{};
+  std::array<uint32_t, 3> cluster_dims{};
+  uint32_t shared_memory_bytes = 0;
+  std::vector<BufferBinding> buffer_arg_bindings;
+  std::vector<uint32_t> zeroed_output_indices;
+  bool use_pdl = false;
+  std::optional<KernelMetrics> metrics;
+};
+
+inline bool IsValidMinorToMajor(const std::vector<uint32_t>& layout) {
+  if (layout.size() > kMaxTensorRank) return false;
+  uint32_t seen = 0;
+  for (uint32_t axis : layout) {
+    if (axis >= layout.size()) return false;
+    uint32_t bit = uint32_t{1} << axis;
+    if ((seen & bit) != 0) return false;
+    seen |= bit;
+  }
+  return true;
+}
+
+inline bool ValidateLayout(const std::vector<uint32_t>& layout,
+                           bool allow_empty,
+                           std::optional<size_t> expected_rank,
+                           std::string& err) {
+  if (layout.size() > kMaxTensorRank) {
+    err = "layout rank exceeds maximum";
+    return false;
+  }
+  if (layout.empty()) {
+    if (allow_empty) return true;
+    err = "expected non-empty finalized layout";
+    return false;
+  }
+  if (expected_rank.has_value() && layout.size() != *expected_rank) {
+    err = "layout rank does not match tensor rank";
+    return false;
+  }
+  if (!IsValidMinorToMajor(layout)) {
+    err = "invalid minor_to_major permutation";
+    return false;
+  }
+  return true;
+}
+
+// Move-only RAII wrapper ensuring every buffer returned by librime_xla.a is
+// released via rime_xla_free_buf.
+class OwnedBuf {
+ public:
+  OwnedBuf() : buf_{nullptr, 0, 0} {}
+  ~OwnedBuf() { rime_xla_free_buf(buf_); }
+
+  OwnedBuf(const OwnedBuf&) = delete;
+  OwnedBuf& operator=(const OwnedBuf&) = delete;
+
+  OwnedBuf(OwnedBuf&& other) noexcept : buf_(other.buf_) {
+    other.buf_ = {nullptr, 0, 0};
+  }
+  OwnedBuf& operator=(OwnedBuf&& other) noexcept {
+    if (this != &other) {
+      rime_xla_free_buf(buf_);
+      buf_ = other.buf_;
+      other.buf_ = {nullptr, 0, 0};
+    }
+    return *this;
+  }
+
+  RimeXlaBuf* mutable_raw() { return &buf_; }
+  const uint8_t* data() const { return buf_.ptr; }
+  size_t size() const { return buf_.len; }
+  bool empty() const { return buf_.ptr == nullptr || buf_.len == 0; }
+
+  std::string ToString() const {
+    if (empty()) return {};
+    return std::string(reinterpret_cast<const char*>(buf_.ptr), buf_.len);
+  }
+
+ private:
+  RimeXlaBuf buf_;
+};
+
+namespace detail {
+
+class Writer {
+ public:
+  Writer(const char magic[4], std::vector<uint8_t>& out) : out_(out) {
+    out_.clear();
+    out_.reserve(256);
+    out_.insert(out_.end(), magic, magic + 4);
+    WriteU32(RIME_XLA_ABI_VERSION);
+  }
+
+  void WriteU8(uint8_t v) { out_.push_back(v); }
+  void WriteBool(bool v) { WriteU8(v ? 1u : 0u); }
+
+  void WriteU16(uint16_t v) {
+    out_.push_back(static_cast<uint8_t>(v & 0xffu));
+    out_.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+  }
+
+  void WriteU32(uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      out_.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xffu));
+    }
+  }
+
+  void WriteU64(uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      out_.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xffu));
+    }
+  }
+
+  void WriteI64(int64_t v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    WriteU64(bits);
+  }
+
+  void WriteF64(double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    WriteU64(bits);
+  }
+
+  bool WriteBytes(const uint8_t* data, size_t len, size_t max_len,
+                  std::string& err) {
+    if (len > max_len || len > UINT32_MAX) {
+      err = "wire byte field exceeds maximum length";
+      return false;
+    }
+    WriteU32(static_cast<uint32_t>(len));
+    if (len > 0) {
+      out_.insert(out_.end(), data, data + len);
+    }
+    return true;
+  }
+
+  bool WriteStr(const std::string& s, std::string& err) {
+    return WriteBytes(reinterpret_cast<const uint8_t*>(s.data()), s.size(),
+                      kMaxStringBytes, err);
+  }
+
+  bool WriteOptStr(const std::optional<std::string>& s, std::string& err) {
+    if (!s.has_value()) {
+      WriteBool(false);
+      return true;
+    }
+    WriteBool(true);
+    return WriteStr(*s, err);
+  }
+
+  void WriteDeviceTarget(const DeviceTarget& t) {
+    WriteU16(t.sm_major);
+    WriteU16(t.sm_minor);
+    WriteU8(static_cast<uint8_t>(t.arch_suffix));
+    WriteU32(t.sm_count);
+    WriteU32(t.clock_mhz);
+    WriteU32(t.smem_per_block_optin);
+    WriteU64(t.l2_bytes);
+    WriteU16(t.driver_ptx_major);
+    WriteU16(t.driver_ptx_minor);
+  }
+
+  bool WriteLayout(const std::vector<uint32_t>& layout, bool allow_empty,
+                   std::string& err) {
+    if (!ValidateLayout(layout, allow_empty, std::nullopt, err)) return false;
+    WriteU32(static_cast<uint32_t>(layout.size()));
+    for (uint32_t axis : layout) {
+      WriteU32(axis);
+    }
+    return true;
+  }
+
+  bool WriteTensors(const std::vector<TensorDesc>& tensors, bool allow_empty,
+                    std::string& err) {
+    if (tensors.size() > kMaxTensors) {
+      err = "tensor count exceeds cap";
+      return false;
+    }
+    WriteU32(static_cast<uint32_t>(tensors.size()));
+    for (const TensorDesc& t : tensors) {
+      if (t.dims.size() > kMaxTensorRank) {
+        err = "tensor rank exceeds cap";
+        return false;
+      }
+      if (!ValidateLayout(t.minor_to_major, allow_empty, t.dims.size(), err)) {
+        return false;
+      }
+      WriteU8(static_cast<uint8_t>(t.dtype));
+      WriteU32(static_cast<uint32_t>(t.dims.size()));
+      for (uint64_t d : t.dims) {
+        WriteU64(d);
+      }
+      if (!WriteLayout(t.minor_to_major, allow_empty, err)) return false;
+    }
+    return true;
+  }
+
+  bool WriteAliases(const std::vector<OutputAlias>& aliases, std::string& err) {
+    if (aliases.size() > kMaxTensors) {
+      err = "output alias count exceeds cap";
+      return false;
+    }
+    WriteU32(static_cast<uint32_t>(aliases.size()));
+    for (const OutputAlias& a : aliases) {
+      WriteU32(a.result_index);
+      WriteU32(a.operand_index);
+    }
+    return true;
+  }
+
+  bool Finish(std::string& err) const {
+    if (out_.size() > kMaxWireBytes) {
+      err = "encoded wire buffer exceeds maximum size";
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  std::vector<uint8_t>& out_;
+};
+
+class Reader {
+ public:
+  Reader(const uint8_t* data, size_t len) : data_(data), len_(len), pos_(0) {}
+
+  bool Init(const char expected_magic[4], std::string& err) {
+    if (len_ > kMaxWireBytes || (len_ > 0 && data_ == nullptr)) {
+      err = "invalid wire buffer";
+      return false;
+    }
+    if (Remaining() < 8) {
+      err = "wire buffer truncated before header";
+      return false;
+    }
+    if (std::memcmp(data_, expected_magic, 4) != 0) {
+      err = "wire magic mismatch";
+      return false;
+    }
+    pos_ = 4;
+    uint32_t version = 0;
+    if (!ReadU32(version, err)) return false;
+    if (version != RIME_XLA_ABI_VERSION) {
+      err = "wire ABI version mismatch";
+      return false;
+    }
+    return true;
+  }
+
+  size_t Remaining() const { return len_ - pos_; }
+
+  bool Finish(std::string& err) const {
+    if (pos_ != len_) {
+      err = "trailing unparsed bytes in wire buffer";
+      return false;
+    }
+    return true;
+  }
+
+  bool ReadU8(uint8_t& out, std::string& err) {
+    if (Remaining() < 1) {
+      err = "unexpected EOF reading u8";
+      return false;
+    }
+    out = data_[pos_++];
+    return true;
+  }
+
+  bool ReadBool(bool& out, std::string& err) {
+    uint8_t raw = 0;
+    if (!ReadU8(raw, err)) return false;
+    if (raw > 1) {
+      err = "invalid boolean byte";
+      return false;
+    }
+    out = (raw == 1);
+    return true;
+  }
+
+  bool ReadU32(uint32_t& out, std::string& err) {
+    if (Remaining() < 4) {
+      err = "unexpected EOF reading u32";
+      return false;
+    }
+    out = static_cast<uint32_t>(data_[pos_]) |
+          (static_cast<uint32_t>(data_[pos_ + 1]) << 8) |
+          (static_cast<uint32_t>(data_[pos_ + 2]) << 16) |
+          (static_cast<uint32_t>(data_[pos_ + 3]) << 24);
+    pos_ += 4;
+    return true;
+  }
+
+  bool ReadFixed32(std::array<uint8_t, 32>& out, std::string& err) {
+    if (Remaining() < 32) {
+      err = "unexpected EOF reading 32-byte digest";
+      return false;
+    }
+    std::memcpy(out.data(), data_ + pos_, 32);
+    pos_ += 32;
+    return true;
+  }
+
+  bool ReadBoundedCount(size_t max_count, size_t min_item_bytes, size_t& out,
+                        std::string& err) {
+    uint32_t raw = 0;
+    if (!ReadU32(raw, err)) return false;
+    size_t count = static_cast<size_t>(raw);
+    if (count > max_count) {
+      err = "wire count exceeds cap";
+      return false;
+    }
+    if (min_item_bytes > 0 && count > Remaining() / min_item_bytes) {
+      err = "wire count exceeds remaining bytes";
+      return false;
+    }
+    out = count;
+    return true;
+  }
+
+  bool ReadBytes(size_t max_len, std::vector<uint8_t>& out, std::string& err) {
+    size_t n = 0;
+    if (!ReadBoundedCount(max_len, 1, n, err)) return false;
+    out.assign(data_ + pos_, data_ + pos_ + n);
+    pos_ += n;
+    return true;
+  }
+
+  bool ReadStr(std::string& out, std::string& err) {
+    size_t n = 0;
+    if (!ReadBoundedCount(kMaxStringBytes, 1, n, err)) return false;
+    out.assign(reinterpret_cast<const char*>(data_ + pos_), n);
+    pos_ += n;
+    return true;
+  }
+
+  bool ReadLayout(std::vector<uint32_t>& out, bool allow_empty,
+                  std::string& err) {
+    size_t n = 0;
+    if (!ReadBoundedCount(kMaxTensorRank, 4, n, err)) return false;
+    out.clear();
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      uint32_t axis = 0;
+      if (!ReadU32(axis, err)) return false;
+      out.push_back(axis);
+    }
+    return ValidateLayout(out, allow_empty, std::nullopt, err);
+  }
+
+  bool ReadAliases(std::vector<OutputAlias>& out, std::string& err) {
+    size_t alias_count = 0;
+    if (!ReadBoundedCount(kMaxTensors, 8, alias_count, err)) return false;
+    out.clear();
+    out.reserve(alias_count);
+    for (size_t i = 0; i < alias_count; ++i) {
+      OutputAlias alias;
+      if (!ReadU32(alias.result_index, err)) return false;
+      if (!ReadU32(alias.operand_index, err)) return false;
+      out.push_back(alias);
+    }
+    return true;
+  }
+
+ private:
+  const uint8_t* data_;
+  size_t len_;
+  size_t pos_;
+};
+
+}  // namespace detail
+
+inline bool EncodeRegionPlanRequest(const RegionPlanRequest& req,
+                                    std::vector<uint8_t>& out,
+                                    std::string& err) {
+  detail::Writer w("RXPL", out);
+  if (!w.WriteStr(req.composite_name, err)) return false;
+  w.WriteU32(req.composite_version);
+  w.WriteDeviceTarget(req.target);
+  w.WriteBool(req.has_inplace_accumulator);
+
+  if (!w.WriteTensors(req.operands, true, err)) return false;
+  if (!w.WriteTensors(req.results, true, err)) return false;
+
+  if (req.attrs.size() > kMaxAttrs) {
+    err = "attribute count exceeds cap";
+    return false;
+  }
+  w.WriteU32(static_cast<uint32_t>(req.attrs.size()));
+  for (const NamedAttr& attr : req.attrs) {
+    if (!w.WriteStr(attr.key, err)) return false;
+    if (const auto* b = std::get_if<bool>(&attr.value)) {
+      w.WriteU8(0);
+      w.WriteBool(*b);
+    } else if (const auto* i = std::get_if<int64_t>(&attr.value)) {
+      w.WriteU8(1);
+      w.WriteI64(*i);
+    } else if (const auto* f = std::get_if<double>(&attr.value)) {
+      w.WriteU8(2);
+      w.WriteF64(*f);
+    } else if (const auto* s = std::get_if<std::string>(&attr.value)) {
+      w.WriteU8(3);
+      if (!w.WriteStr(*s, err)) return false;
+    } else if (const auto* xs = std::get_if<std::vector<int64_t>>(&attr.value)) {
+      if (xs->size() > kMaxAttrListLen) {
+        err = "i64 attribute list exceeds cap";
+        return false;
+      }
+      w.WriteU8(4);
+      w.WriteU32(static_cast<uint32_t>(xs->size()));
+      for (int64_t x : *xs) {
+        w.WriteI64(x);
+      }
+    }
+  }
+  return w.Finish(err);
+}
+
+inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
+                                     RegionPlanResponse& out,
+                                     std::string& err) {
+  detail::Reader r(ptr, len);
+  if (!r.Init("RXPR", err)) return false;
+  if (!r.ReadFixed32(out.plan_digest, err)) return false;
+  if (!r.ReadStr(out.custom_call_target, err)) return false;
+
+  auto read_layouts = [&](std::vector<std::vector<uint32_t>>& layouts) -> bool {
+    size_t count = 0;
+    if (!r.ReadBoundedCount(kMaxTensors, 4, count, err)) return false;
+    layouts.clear();
+    layouts.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      std::vector<uint32_t> layout;
+      if (!r.ReadLayout(layout, true, err)) return false;
+      layouts.push_back(std::move(layout));
+    }
+    return true;
+  };
+  if (!read_layouts(out.operand_layouts)) return false;
+  if (!read_layouts(out.result_layouts)) return false;
+  if (!r.ReadAliases(out.output_aliases, err)) return false;
+  if (!r.ReadBytes(kMaxBackendConfigBytes, out.backend_config, err)) {
+    return false;
+  }
+  return r.Finish(err);
+}
+
+inline bool EncodeCompileKernelRequest(const CompileKernelRequest& req,
+                                       std::vector<uint8_t>& out,
+                                       std::string& err) {
+  detail::Writer w("RXCK", out);
+  if (!w.WriteBytes(req.backend_config.data(), req.backend_config.size(),
+                    kMaxBackendConfigBytes, err)) {
+    return false;
+  }
+  w.WriteDeviceTarget(req.target);
+  if (!w.WriteTensors(req.operands, false, err)) return false;
+  if (!w.WriteTensors(req.results, false, err)) return false;
+  if (!w.WriteAliases(req.output_aliases, err)) return false;
+  if (!w.WriteOptStr(req.ptxas_path, err)) return false;
+  if (!w.WriteOptStr(req.scratch_dir, err)) return false;
+  return w.Finish(err);
+}
+
+inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
+                                        CompileKernelResponse& out,
+                                        std::string& err) {
+  detail::Reader r(ptr, len);
+  if (!r.Init("RXKR", err)) return false;
+  if (!r.ReadFixed32(out.kernel_digest, err)) return false;
+  if (!r.ReadStr(out.entry_symbol, err)) return false;
+  uint8_t payload_tag = 0;
+  if (!r.ReadU8(payload_tag, err)) return false;
+  if (payload_tag == 0) {
+    out.payload_kind = PayloadKind::kPtx;
+  } else if (payload_tag == 1) {
+    out.payload_kind = PayloadKind::kCubin;
+  } else {
+    err = "unknown compiled kernel payload tag";
+    return false;
+  }
+  if (!r.ReadBytes(kMaxWireBytes, out.payload_bytes, err)) return false;
+  for (uint32_t& d : out.grid_dims) {
+    if (!r.ReadU32(d, err)) return false;
+  }
+  for (uint32_t& d : out.block_dims) {
+    if (!r.ReadU32(d, err)) return false;
+  }
+  for (uint32_t& d : out.cluster_dims) {
+    if (!r.ReadU32(d, err)) return false;
+  }
+  if (!r.ReadU32(out.shared_memory_bytes, err)) return false;
+
+  size_t bind_count = 0;
+  if (!r.ReadBoundedCount(kMaxTensors, 5, bind_count, err)) return false;
+  out.buffer_arg_bindings.clear();
+  out.buffer_arg_bindings.reserve(bind_count);
+  for (size_t i = 0; i < bind_count; ++i) {
+    uint8_t kind = 0;
+    uint32_t idx = 0;
+    if (!r.ReadU8(kind, err)) return false;
+    if (!r.ReadU32(idx, err)) return false;
+    if (kind == 0) {
+      out.buffer_arg_bindings.push_back({BufferBindingKind::kOperand, idx});
+    } else if (kind == 1) {
+      out.buffer_arg_bindings.push_back({BufferBindingKind::kResult, idx});
+    } else {
+      err = "unknown BufferBinding tag";
+      return false;
+    }
+  }
+
+  size_t zero_count = 0;
+  if (!r.ReadBoundedCount(kMaxTensors, 4, zero_count, err)) return false;
+  out.zeroed_output_indices.clear();
+  out.zeroed_output_indices.reserve(zero_count);
+  for (size_t i = 0; i < zero_count; ++i) {
+    uint32_t idx = 0;
+    if (!r.ReadU32(idx, err)) return false;
+    out.zeroed_output_indices.push_back(idx);
+  }
+
+  if (!r.ReadBool(out.use_pdl, err)) return false;
+  bool has_metrics = false;
+  if (!r.ReadBool(has_metrics, err)) return false;
+  if (has_metrics) {
+    KernelMetrics m;
+    if (!r.ReadU32(m.registers, err)) return false;
+    if (!r.ReadU32(m.frame_bytes, err)) return false;
+    out.metrics = m;
+  } else {
+    out.metrics = std::nullopt;
+  }
+  return r.Finish(err);
+}
+
+inline RimeXlaStatus PlanRegion(const RegionPlanRequest& req,
+                                RegionPlanResponse& out, std::string& err) {
+  std::vector<uint8_t> encoded;
+  if (!EncodeRegionPlanRequest(req, encoded, err)) {
+    return RIME_XLA_STATUS_INVALID_INPUT;
+  }
+  OwnedBuf plan_buf;
+  OwnedBuf err_buf;
+  int32_t rc = rime_xla_plan_region(encoded.data(), encoded.size(),
+                                    plan_buf.mutable_raw(),
+                                    err_buf.mutable_raw());
+  auto status = static_cast<RimeXlaStatus>(rc);
+  if (status != RIME_XLA_STATUS_OK) {
+    err = err_buf.ToString();
+    return status;
+  }
+  if (!DecodeRegionPlanResponse(plan_buf.data(), plan_buf.size(), out, err)) {
+    return RIME_XLA_STATUS_COMPILE_FAILED;
+  }
+  return RIME_XLA_STATUS_OK;
+}
+
+inline RimeXlaStatus CompileKernel(const CompileKernelRequest& req,
+                                   CompileKernelResponse& out,
+                                   std::string& err) {
+  std::vector<uint8_t> encoded;
+  if (!EncodeCompileKernelRequest(req, encoded, err)) {
+    return RIME_XLA_STATUS_INVALID_INPUT;
+  }
+  OwnedBuf kernel_buf;
+  OwnedBuf err_buf;
+  int32_t rc = rime_xla_compile_kernel(encoded.data(), encoded.size(),
+                                       kernel_buf.mutable_raw(),
+                                       err_buf.mutable_raw());
+  auto status = static_cast<RimeXlaStatus>(rc);
+  if (status != RIME_XLA_STATUS_OK) {
+    err = err_buf.ToString();
+    return status;
+  }
+  if (!DecodeCompileKernelResponse(kernel_buf.data(), kernel_buf.size(), out,
+                                   err)) {
+    return RIME_XLA_STATUS_COMPILE_FAILED;
+  }
+  return RIME_XLA_STATUS_OK;
+}
+
+}  // namespace rime::xla_wire
+
+#endif  // RIME_XLA_WIRE_HPP_

@@ -18,11 +18,12 @@ use rime_facts::op_work::{
     DotArithmeticSpec, FormsTable, OpWorkRequest, dtype_itemsize, operation_work_rules,
     product_mode_rules,
 };
-use rime_facts::work::{PricedTarget, Work, multiplied};
+use rime_facts::work::{PricedTarget, Work, by_buffer_add, multiplied, parallel_chains};
 
 use crate::engine::AlgebraError;
-use crate::extract::{ExactCost, ExtractGraph, MultiLevelCost};
+use crate::extract::{ExactCost, ExtractGraph, MultiLevelCost, prune_and_rank_acyclic};
 use crate::rules::{CONTRACTED_MUL, bound_as};
+use crate::validate::choice::{ChoiceProblem, check_choice};
 
 /// Vector-lane byte width for a reduction's on-chip intermediate (`cost.LANE_BYTES`).
 pub const LANE_BYTES: f64 = 4.0;
@@ -795,8 +796,290 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
     })
 }
 
-/// Sums `(Work, extra)` across every unique node reachable from `root_class` in `chosen_by_class`,
-/// the extras exactly.
+/// Number of scalar `Work` counters + `extra` summed through Lean-proved `validate::choice::check_choice`.
+const WORK_CHOICE_SUM_WIDTH: usize = 27;
+
+fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
+    [
+        w.flops,
+        w.operations,
+        w.exponentials,
+        w.conversions,
+        w.device_bytes,
+        w.l2_bytes,
+        w.shared_bytes,
+        w.tf32_flops,
+        w.fp8_flops,
+        w.nvfp4_flops,
+        w.nvfp4_k96_flops,
+        w.kernels,
+        w.kept_bytes,
+        w.integer_operations,
+        w.integer_multiply_adds,
+        w.unpriced_operations,
+        w.fused_multiply_adds,
+        w.issue_excess,
+        w.shuffles,
+        w.global_reductions,
+        w.partial_reductions,
+        w.whole_reductions,
+        w.pair_reductions,
+        w.quad_reductions,
+        w.bulk_reductions,
+        w.control,
+        extra,
+    ]
+}
+
+fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
+    debug_assert_eq!(sums.len(), WORK_CHOICE_SUM_WIDTH);
+    let work = Work {
+        flops: sums[0],
+        operations: sums[1],
+        exponentials: sums[2],
+        conversions: sums[3],
+        device_bytes: sums[4],
+        l2_bytes: sums[5],
+        device_reads: Vec::new(),
+        shared_bytes: sums[6],
+        tf32_flops: sums[7],
+        span,
+        fp8_flops: sums[8],
+        nvfp4_flops: sums[9],
+        nvfp4_k96_flops: sums[10],
+        kernels: sums[11],
+        kept_bytes: sums[12],
+        integer_operations: sums[13],
+        integer_multiply_adds: sums[14],
+        unpriced_operations: sums[15],
+        fused_multiply_adds: sums[16],
+        issue_excess: sums[17],
+        shuffles: sums[18],
+        global_reductions: sums[19],
+        partial_reductions: sums[20],
+        whole_reductions: sums[21],
+        pair_reductions: sums[22],
+        quad_reductions: sums[23],
+        bulk_reductions: sums[24],
+        control: sums[25],
+        chains: Vec::new(),
+    };
+    (work, sums[26])
+}
+
+fn merge_nonscalar_work(dst: &mut Work, src: &Work) -> Result<(), FactsError> {
+    if !src.device_reads.is_empty() {
+        dst.device_reads = by_buffer_add(&dst.device_reads, &src.device_reads);
+    }
+    if !src.chains.is_empty() {
+        dst.chains = parallel_chains(&dst.chains, &src.chains)?;
+    }
+    Ok(())
+}
+
+/// Builds a Lean-auditable [`ChoiceProblem`] for region extraction (27 scalar work sums + 1 span
+/// max in `Fused`/`Walk`; 54 scalar sums + 2 span maxes in `Carry` mode).
+pub fn build_region_choice_problem(
+    graph: &ExtractGraph,
+    node_works: &[(Work, bool, f64)],
+    root_class: usize,
+    carry_mode: bool,
+    cuts: &[Vec<usize>],
+) -> ChoiceProblem {
+    let sum_width = if carry_mode {
+        WORK_CHOICE_SUM_WIDTH * 2
+    } else {
+        WORK_CHOICE_SUM_WIDTH
+    };
+    let max_width = if carry_mode { 2 } else { 1 };
+    let mut sums = Vec::with_capacity(graph.nodes().len());
+    let mut maxes = Vec::with_capacity(graph.nodes().len());
+    for nid in 0..graph.nodes().len() {
+        let (done, reads_state, extra) = node_works
+            .get(nid)
+            .map(|(w, rs, ex)| (w, *rs, *ex))
+            .unwrap_or_else(|| {
+                static ZERO: Work = Work {
+                    flops: 0.0,
+                    operations: 0.0,
+                    exponentials: 0.0,
+                    conversions: 0.0,
+                    device_bytes: 0.0,
+                    l2_bytes: 0.0,
+                    device_reads: Vec::new(),
+                    shared_bytes: 0.0,
+                    tf32_flops: 0.0,
+                    span: 0.0,
+                    fp8_flops: 0.0,
+                    nvfp4_flops: 0.0,
+                    nvfp4_k96_flops: 0.0,
+                    kernels: 0.0,
+                    kept_bytes: 0.0,
+                    integer_operations: 0.0,
+                    integer_multiply_adds: 0.0,
+                    unpriced_operations: 0.0,
+                    fused_multiply_adds: 0.0,
+                    issue_excess: 0.0,
+                    shuffles: 0.0,
+                    global_reductions: 0.0,
+                    partial_reductions: 0.0,
+                    whole_reductions: 0.0,
+                    pair_reductions: 0.0,
+                    quad_reductions: 0.0,
+                    bulk_reductions: 0.0,
+                    control: 0.0,
+                    chains: Vec::new(),
+                };
+                (&ZERO, false, 0.0)
+            });
+        let row = work_choice_sums(done, extra);
+        if carry_mode {
+            let mut full = vec![0.0; sum_width];
+            if reads_state {
+                full[WORK_CHOICE_SUM_WIDTH..].copy_from_slice(&row);
+                maxes.push(vec![0.0, if done.span < 1.0 { 1.0 } else { done.span }]);
+            } else {
+                full[..WORK_CHOICE_SUM_WIDTH].copy_from_slice(&row);
+                maxes.push(vec![done.span, 0.0]);
+            }
+            sums.push(full);
+        } else {
+            sums.push(row.to_vec());
+            maxes.push(vec![done.span]);
+        }
+    }
+    graph.build_choice_problem(vec![root_class], cuts, sum_width, sums, max_width, maxes)
+}
+
+/// Exact verified region choice result returned by [`check_region_choice_with_problem`]:
+/// `(pruned_choices, main_work, seq_work, main_extra, seq_extra)`.
+pub type CheckedRegionChoice = (BTreeMap<usize, usize>, Work, Work, ExactSum, ExactSum);
+
+/// Validates a region extraction choice strictly through Lean-proved `validate::choice::check_choice`
+/// (root coverage, owner match, closure, strict rank order, zero orphans, no-good/disabled cuts,
+/// non-negative prices, and `ExactSum` aggregation) and reconstructs exact `(pruned, main_work,
+/// seq_work, main_extra, seq_extra)` with unrounded `ExactSum` extras matching `ExactWorkSum`.
+pub fn check_region_choice_with_problem(
+    problem: &ChoiceProblem,
+    graph: &ExtractGraph,
+    node_works: &[(Work, bool, f64)],
+    root_class: usize,
+    carry_mode: bool,
+    choices: &BTreeMap<usize, usize>,
+) -> Result<CheckedRegionChoice, AlgebraError> {
+    let (pruned, choice) = prune_and_rank_acyclic(graph, root_class, choices).ok_or_else(|| {
+        AlgebraError::ExtractionFailed("extraction choice is cyclic or disconnected from root".into())
+    })?;
+    let price = check_choice(problem, &choice).map_err(|rej| {
+        AlgebraError::ExtractionFailed(format!(
+            "Lean choice checker rejected extraction at {} ({:?})",
+            rej.at, rej.fault
+        ))
+    })?;
+    let (mut main_work, _) =
+        work_from_choice_sums(&price.sums[..WORK_CHOICE_SUM_WIDTH], price.maxes[0]);
+    let (mut seq_work, _) = if carry_mode {
+        work_from_choice_sums(&price.sums[WORK_CHOICE_SUM_WIDTH..], price.maxes[1])
+    } else {
+        (Work::default(), 0.0)
+    };
+    let mut main_extra = ExactSum::new();
+    let mut seq_extra = ExactSum::new();
+    let mut chosen_nodes: Vec<usize> = pruned.values().copied().collect();
+    chosen_nodes.sort_unstable();
+    chosen_nodes.dedup();
+    for nid in chosen_nodes {
+        if let Some((done, reads_state, extra)) = node_works.get(nid) {
+            if carry_mode && *reads_state {
+                merge_nonscalar_work(&mut seq_work, done)?;
+                seq_extra.add(*extra);
+            } else {
+                merge_nonscalar_work(&mut main_work, done)?;
+                main_extra.add(*extra);
+            }
+        }
+    }
+    Ok((pruned, main_work, seq_work, main_extra, seq_extra))
+}
+
+/// Builds a Lean-auditable [`ChoiceProblem`] for chunk extraction (27 scalar work sums + own span
+/// non-negativity checked via `maxes`).
+pub fn build_chunk_choice_problem(
+    graph: &ExtractGraph,
+    node_works: &[(Work, f64)],
+    root_class: usize,
+    cuts: &[Vec<usize>],
+) -> ChoiceProblem {
+    let mut sums = Vec::with_capacity(graph.nodes().len());
+    let mut maxes = Vec::with_capacity(graph.nodes().len());
+    for nid in 0..graph.nodes().len() {
+        if let Some((done, extra)) = node_works.get(nid) {
+            sums.push(work_choice_sums(done, *extra).to_vec());
+            maxes.push(vec![done.span]);
+        } else {
+            sums.push(vec![0.0; WORK_CHOICE_SUM_WIDTH]);
+            maxes.push(vec![0.0]);
+        }
+    }
+    graph.build_choice_problem(vec![root_class], cuts, WORK_CHOICE_SUM_WIDTH, sums, 1, maxes)
+}
+
+/// Validates a chunk extraction choice strictly through Lean-proved `validate::choice::check_choice`
+/// and computes the exact critical-path `span` in one bottom-up pass ordered by the Lean-verified
+/// `Choice::rank` (guaranteed acyclic topological order), keeping `total_extra` as an exact
+/// unrounded `ExactSum`.
+pub fn check_chunk_choice_with_problem(
+    problem: &ChoiceProblem,
+    graph: &ExtractGraph,
+    node_works: &[(Work, f64)],
+    root_class: usize,
+    choices: &BTreeMap<usize, usize>,
+) -> Result<(BTreeMap<usize, usize>, Work, ExactSum), AlgebraError> {
+    let (pruned, choice) = prune_and_rank_acyclic(graph, root_class, choices).ok_or_else(|| {
+        AlgebraError::ExtractionFailed("chunk extraction choice is cyclic or disconnected from root".into())
+    })?;
+    let price = check_choice(problem, &choice).map_err(|rej| {
+        AlgebraError::ExtractionFailed(format!(
+            "Lean choice checker rejected chunk extraction at {} ({:?})",
+            rej.at, rej.fault
+        ))
+    })?;
+    let (mut total_work, _) = work_from_choice_sums(&price.sums, 0.0);
+    // Compute critical-path span along the Lean-certified ascending `rank` order (`rank[child] < rank[parent]`).
+    let mut ordered: Vec<(usize, usize, usize)> = pruned
+        .iter()
+        .map(|(&cls, &nid)| (choice.rank[cls], cls, nid))
+        .collect();
+    ordered.sort_unstable_by_key(|&(rank, _, _)| rank);
+    let mut span_dp = vec![0.0f64; graph.num_classes()];
+    for (_, cls, nid) in ordered {
+        let own_span = node_works.get(nid).map_or(0.0, |(w, _)| w.span);
+        let mut max_child = 0.0f64;
+        for &ch_cls in &graph.nodes()[nid].unique_children {
+            let s = span_dp[ch_cls];
+            if s.is_nan() || s > max_child {
+                max_child = s;
+            }
+        }
+        span_dp[cls] = own_span + max_child;
+    }
+    total_work.span = span_dp[root_class];
+    let mut total_extra = ExactSum::new();
+    let mut chosen_nodes: Vec<usize> = pruned.values().copied().collect();
+    chosen_nodes.sort_unstable();
+    chosen_nodes.dedup();
+    for nid in chosen_nodes {
+        if let Some((done, extra)) = node_works.get(nid) {
+            merge_nonscalar_work(&mut total_work, done)?;
+            total_extra.add(*extra);
+        }
+    }
+    Ok((pruned, total_work, total_extra))
+}
+
+/// Validates and aggregates exact deduplicated `Work` + `extra` (kept as exact unrounded
+/// `ExactSum`) over the chosen DAG rooted at `root_class` strictly through Lean-proved
+/// `validate::choice::check_choice`.
 ///
 /// For `Fused` / `Walk`, returns `(total_work, Work::default(), total_extra, 0)`.
 /// For `Carry`, returns `(parallel_work, sequential_work, par_extra, seq_extra)` where each
@@ -807,44 +1090,16 @@ pub fn sum_chosen_work(
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
     carry_mode: bool,
-) -> Result<(Work, Work, ExactSum, ExactSum), FactsError> {
-    let mut visited = vec![false; graph.num_classes()];
-    let mut stack = vec![root_class];
-    let mut reached_nodes = Vec::new();
-    while let Some(cls) = stack.pop() {
-        if cls >= graph.num_classes() || visited[cls] {
-            continue;
-        }
-        visited[cls] = true;
-        let Some(&nid) = chosen_by_class.get(&cls) else {
-            continue;
-        };
-        reached_nodes.push(nid);
-        for &child in &graph.nodes()[nid].children {
-            if child < graph.num_classes() && !visited[child] {
-                stack.push(child);
-            }
-        }
-    }
-    reached_nodes.sort_unstable();
-    reached_nodes.dedup();
-    let mut main_acc = ExactWorkSum::default();
-    let mut seq_acc = ExactWorkSum::default();
-    for nid in reached_nodes {
-        if let Some((done, reads_state, extra)) = node_works.get(nid) {
-            if carry_mode && *reads_state {
-                let mut w = done.clone();
-                if w.span < 1.0 {
-                    w.span = 1.0;
-                }
-                seq_acc.add(&w, *extra)?;
-            } else {
-                main_acc.add(done, *extra)?;
-            }
-        }
-    }
-    let (main_work, main_extra) = main_acc.finish();
-    let (seq_work, seq_extra) = seq_acc.finish();
+) -> Result<(Work, Work, ExactSum, ExactSum), AlgebraError> {
+    let problem = build_region_choice_problem(graph, node_works, root_class, carry_mode, &[]);
+    let (_, main_work, seq_work, main_extra, seq_extra) = check_region_choice_with_problem(
+        &problem,
+        graph,
+        node_works,
+        root_class,
+        carry_mode,
+        chosen_by_class,
+    )?;
     Ok((main_work, seq_work, main_extra, seq_extra))
 }
 
@@ -1144,6 +1399,23 @@ impl ChunkPriceSpec {
         )
         .map_err(AlgebraError::Product)
     }
+    /// Validates a Chunk DAG choice strictly through Lean-proved `validate::choice::check_choice`
+    /// and prices the resulting work once against hardware rates, preserving `total_extra` as an
+    /// exact unrounded `ExactSum`.
+    pub fn check_dag_work_and_cost(
+        &self,
+        graph: &ExtractGraph,
+        node_works: &[(Work, f64)],
+        chosen_by_class: &BTreeMap<usize, usize>,
+        root_class: usize,
+    ) -> Result<(Work, ExactCost), AlgebraError> {
+        let problem = build_chunk_choice_problem(graph, node_works, root_class, &[]);
+        let (_, total_work, total_extra) =
+            check_chunk_choice_with_problem(&problem, graph, node_works, root_class, chosen_by_class)?;
+        let cost = ExactCost::priced_whole(&self.work_to_cost(&total_work, 0.0), &total_extra);
+        Ok((total_work, cost))
+    }
+
     /// Single canonical dependency-aware Chunk DAG pricer shared across greedy selection, exact
     /// B&B, MILP verification, and reported `critical_work`: sums non-span `Work` + `extra` via
     /// `ExactWorkSum` over unique reachable chosen nodes, computes `span` along the longest
@@ -1893,5 +2165,62 @@ mod tests {
         // Normal range remains tight (`<= canon_sec / unit` within 4 ULPs).
         let lb = lower_div_real(1e12, 1e15, 1e-3);
         assert!(lb > 0.999_999_999_999 && lb <= (1e12 / 1e15) / 1e-3);
+    }
+
+    #[test]
+    fn lean_choice_checker_validates_region_and_chunk_choices_and_rejects_faults() {
+        let mut g = ExtractGraph::new(3, 2);
+        let n_root_ab = g.add_node(0, "root_ab", vec![1, 2], MultiLevelCost::zero(2)).unwrap();
+        let n_root_a = g.add_node(0, "root_a", vec![1], MultiLevelCost::zero(2)).unwrap();
+        let n_leaf1 = g.add_node(1, "leaf1", vec![], MultiLevelCost::zero(2)).unwrap();
+        let n_leaf2 = g.add_node(2, "leaf2", vec![1], MultiLevelCost::zero(2)).unwrap();
+        let n_cycle2 = g.add_node(2, "cycle2", vec![0], MultiLevelCost::zero(2)).unwrap();
+
+        let works = vec![
+            (Work { operations: 0.1, span: 2.0, ..Work::default() }, false, 0.25),
+            (Work { operations: 0.7, span: 5.0, ..Work::default() }, true, 0.5),
+            (Work { operations: 0.2, span: 3.0, ..Work::default() }, false, 0.0),
+            (Work { operations: 0.3, span: 4.0, ..Work::default() }, true, 0.125),
+            (Work { operations: 1.0, span: 1.0, ..Work::default() }, false, 0.0),
+        ];
+
+        // 1. Valid region choice with a no-good cut excluding `{n_root_ab, n_leaf2}`:
+        let problem = build_region_choice_problem(&g, &works, 0, true, &[vec![n_root_ab, n_leaf2]]);
+        let ok_choice = BTreeMap::from([(0, n_root_a), (1, n_leaf1)]);
+        let (pruned, main_w, seq_w, main_ex, seq_ex) =
+            check_region_choice_with_problem(&problem, &g, &works, 0, true, &ok_choice)
+                .expect("valid carry choice");
+        assert_eq!(pruned, ok_choice);
+        assert_eq!(main_w.operations, 0.2);
+        assert_eq!(main_w.span, 3.0);
+        assert_eq!(main_ex.finish(), 0.0);
+        assert_eq!(seq_w.operations, 0.7);
+        assert_eq!(seq_w.span, 5.0);
+        assert_eq!(seq_ex.finish(), 0.5);
+
+        // 2. Violated no-good cut rejected by Lean `check_choice`.
+        let cut_choice = BTreeMap::from([(0, n_root_ab), (1, n_leaf1), (2, n_leaf2)]);
+        assert!(check_region_choice_with_problem(&problem, &g, &works, 0, true, &cut_choice).is_err());
+
+        // 3. Cyclic choice rejected.
+        let cyclic_choice = BTreeMap::from([(0, n_root_ab), (1, n_leaf1), (2, n_cycle2)]);
+        assert!(check_region_choice_with_problem(&problem, &g, &works, 0, true, &cyclic_choice).is_err());
+
+        // 4. Negative work counter rejected (`ChoiceFault::Price`).
+        let mut neg_works = works.clone();
+        neg_works[n_leaf1].0.operations = -1.0;
+        let neg_problem = build_region_choice_problem(&g, &neg_works, 0, false, &[]);
+        assert!(check_region_choice_with_problem(&neg_problem, &g, &neg_works, 0, false, &ok_choice).is_err());
+
+        // 5. Chunk choice computes exact critical-path span along Lean-certified rank order:
+        //    root(2) -> leaf2(4) -> leaf1(3) => critical path = 2 + 4 + 3 = 9.
+        let cworks: Vec<(Work, f64)> = works.iter().map(|(w, _, ex)| (w.clone(), *ex)).collect();
+        let cprob = build_chunk_choice_problem(&g, &cworks, 0, &[]);
+        let (_, cwork, cextra) =
+            check_chunk_choice_with_problem(&cprob, &g, &cworks, 0, &cut_choice)
+                .expect("valid chunk choice");
+        assert_eq!(cwork.span, 9.0);
+        assert_eq!(cextra.finish(), 0.375);
+        assert!((cwork.operations - 0.6).abs() < 1e-15);
     }
 }

@@ -11,7 +11,7 @@ use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use rime_algebra::egraph::compile::CompiledRuleset;
 use rime_algebra::egraph::driver::{
     MultiRootExtractionSpec, NativeChunkDeriveResult, NativeDerivationPlanResult,
-    NativeExtractedRegion, NativeOracleConfig, native_check_equivalences,
+    NativeExtractedRegion, NativeOracleConfig, ReplayOutcome, native_check_equivalences,
     native_derive_scan_chunk, native_derive_scan_token, native_price_traced_region,
     native_saturate_and_extract_multi_roots, native_saturate_and_extract_region_full,
 };
@@ -23,11 +23,12 @@ use rime_algebra::milp::{
 use rime_algebra::pricing::{ChunkPriceSpec, RootContractSpec};
 use rime_algebra::scan_rules::ChunkSpec;
 use rime_algebra::schema::{ALL_CTORS, ALL_FUNCS, ALL_RELS, CtorId};
-use rime_algebra::validate::{CheckedDag, CheckedOp};
+use rime_algebra::validate::{CheckedDag, CheckedOp, build_term_contract_for_equivalence};
 use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 
 use crate::algebra_py::{
-    alg_err, build_price_spec, cost_to_py, parse_schedule, report_to_py, val_err,
+    alg_err, build_price_spec, cost_to_py, parse_leaves, parse_params, parse_schedule,
+    report_to_py, val_err,
 };
 use crate::facts_py::{PyWork, extract_target};
 
@@ -269,6 +270,29 @@ fn build_verdict_cache(
     ))
 }
 
+fn replay_outcome_to_py<'py>(
+    py: Python<'py>,
+    outcome: &ReplayOutcome,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("status", outcome.status_str())?;
+    d.set_item("proved", outcome.is_proved_unconditional())?;
+    d.set_item("claim_levels", outcome.claim_level_strs())?;
+    match outcome {
+        ReplayOutcome::Proved(v) => {
+            d.set_item("input_unions_used", v.input_unions_used)?;
+            d.set_item("input_facts_used", v.input_facts_used)?;
+            d.set_item("step_count", v.step_count)?;
+        }
+        ReplayOutcome::Uncertified => {
+            d.set_item("input_unions_used", 0usize)?;
+            d.set_item("input_facts_used", 0usize)?;
+            d.set_item("step_count", 0usize)?;
+        }
+    }
+    Ok(d)
+}
+
 fn verdict_telemetry_to_py<'py>(
     py: Python<'py>,
     tel: VerdictTelemetry,
@@ -278,6 +302,7 @@ fn verdict_telemetry_to_py<'py>(
     d.set_item("solved", tel.solved)?;
     d.set_item("refused", tel.refused)?;
     d.set_item("unkeyable", tel.unkeyable)?;
+    d.set_item("write_failed", tel.write_failed)?;
     Ok(d)
 }
 
@@ -376,6 +401,28 @@ fn native_extracted_to_py<'py>(
     d.set_item("per_root_variants", per_root)?;
     d.set_item("solver_within_tol", res.solver_within_tol)?;
     d.set_item("certified_global", res.certified_global)?;
+    d.set_item(
+        "replay_verdict",
+        replay_outcome_to_py(py, &res.replay_verdict)?,
+    )?;
+    match res.stable_replay_verdict {
+        Some(ref sv) => d.set_item("stable_replay_verdict", replay_outcome_to_py(py, sv)?)?,
+        None => d.set_item("stable_replay_verdict", py.None())?,
+    }
+    let var_replays = PyList::empty(py);
+    for vr in &res.variant_replay_verdicts {
+        var_replays.append(replay_outcome_to_py(py, vr)?)?;
+    }
+    d.set_item("variant_replay_verdicts", var_replays)?;
+    let pr_replays = PyList::empty(py);
+    for forms in &res.per_root_replay_verdicts {
+        let fl = PyList::empty(py);
+        for fr in forms {
+            fl.append(replay_outcome_to_py(py, fr)?)?;
+        }
+        pr_replays.append(fl)?;
+    }
+    d.set_item("per_root_replay_verdicts", pr_replays)?;
     d.set_item(
         "verdict_telemetry",
         verdict_telemetry_to_py(py, res.verdict_telemetry)?,
@@ -1011,6 +1058,9 @@ fn native_algebra_price_traced_region<'py>(
     depth,
     admitted_rulesets,
     pairs,
+    leaves,
+    params,
+    literals=None,
     growth=DEFAULT_SATURATION.growth,
     iter_depth=DEFAULT_SATURATION.depth,
     extra_rulesets=None,
@@ -1025,10 +1075,13 @@ fn native_algebra_check_equivalences(
     depth: usize,
     admitted_rulesets: Vec<String>,
     pairs: Vec<(String, String)>,
+    leaves: &Bound<'_, PyDict>,
+    params: &Bound<'_, PyList>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
     growth: usize,
     iter_depth: usize,
     extra_rulesets: Option<&Bound<'_, PyList>>,
-) -> PyResult<Vec<bool>> {
+) -> PyResult<Vec<&'static str>> {
     let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
     let job = TypedRegionJob {
         nodes: parse_typed_nodes(nodes)?,
@@ -1039,15 +1092,23 @@ fn native_algebra_check_equivalences(
         admitted_rulesets,
         saturation: sat,
     };
+    let parsed_leaves = parse_leaves(leaves)?;
+    let parsed_params = parse_params(params)?;
+    let parsed_literals = literals.unwrap_or_default();
+    let contract =
+        build_term_contract_for_equivalence(&parsed_leaves, &parsed_params, &parsed_literals)
+            .map_err(|e| val_err(e.to_string()))?;
     let parsed_extras = parse_extra_rulesets(extra_rulesets)?;
-    py.allow_threads(move || {
-        let extra_refs: Vec<(&str, &CompiledRuleset)> = parsed_extras
-            .iter()
-            .map(|(n, rs)| (n.as_str(), rs.as_ref()))
-            .collect();
-        native_check_equivalences(&job, &extra_refs, &pairs)
-    })
-    .map_err(alg_err)
+    let statuses = py
+        .allow_threads(move || {
+            let extra_refs: Vec<(&str, &CompiledRuleset)> = parsed_extras
+                .iter()
+                .map(|(n, rs)| (n.as_str(), rs.as_ref()))
+                .collect();
+            native_check_equivalences(&job, &extra_refs, &pairs, &contract)
+        })
+        .map_err(alg_err)?;
+    Ok(statuses.into_iter().map(|s| s.as_str()).collect())
 }
 
 #[pyfunction]
@@ -1198,7 +1259,7 @@ fn native_algebra_derive_scan_chunk<'py>(
         apart,
         across,
         readout_stride,
-        target: handle.priced.clone(),
+        target: (*handle.priced).clone(),
         schedule: parse_schedule(schedule)?,
         precision_names,
         asks_default,

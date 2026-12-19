@@ -15,7 +15,7 @@ const roadmap = [
 	{ stage: 'Stage 2', scope: 'Typed parallel e-graph, algebraic proof tracks, in-process HiGHS MILP + Lean-proved validator', status: 'Shipped (Lean 4 audited)' },
 	{ stage: 'Stage 3', scope: 'Async/TMA/tcgen05 schedule IR (rime-schedule) with deadlock-free proofs in Lean 4', status: 'Merging next' },
 	{ stage: 'Stage 4', scope: 'Native PTX/CUBIN emission for GEMM, Attention, Recurrence, and Reduction across sm_80 to sm_120a', status: 'Merging next' },
-	{ stage: 'Stage 5', scope: 'In-process librime_xla.a pass inside XLA:GPU over stablehlo.composite emitting KernelThunks', status: 'In progress' },
+	{ stage: 'Stage 5', scope: 'In-process librime_xla.a pass (rime-xla) inside XLA:GPU over stablehlo.composite emitting KernelThunks', status: 'Slice 5.0 shipped; 5.1 in progress' },
 	{ stage: 'Stage 6', scope: 'Standalone StableHLO/graph compiler, collective scheduling, memory planning, and native GPU runtime', status: 'Planned' },
 ];
 ---
@@ -64,8 +64,8 @@ const roadmap = [
 
 		<section class="rm-stats" aria-label="Verified compiler facts">
 			<div>
-				<div class="rm-stat-value">8 crates</div>
-				<div class="rm-stat-label">Safe Rust core + audited FFI seams</div>
+				<div class="rm-stat-value">9 crates</div>
+				<div class="rm-stat-label">Safe Rust core + audited FFI &amp; XLA seams</div>
 			</div>
 			<div>
 				<div class="rm-stat-value">134</div>

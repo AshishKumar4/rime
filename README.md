@@ -153,6 +153,7 @@ Compilers have historically been built only for human engineers reading text dum
 | `rime-fs` | Audited OS boundary + Miri | Root-anchored, handle-relative no-follow filesystem I/O (`openat`/`renameat`), size-bounded framed reads, atomic temp-file publication |
 | `rime-highs` | Audited FFI boundary | Static MIT HiGHS C-API wrapper (zero `dlopen`, compile-time header verification); outputs are untrusted proposals verified by `rime-algebra` |
 | `rime-ffi` | Audited FFI boundary + Miri | XLA FFI v0.5 handlers, content-addressed `.rimekb` bundle codec, verified `ImageRegistry` |
+| `rime-xla` | Audited C99/C++17 FFI + Miri | Static `librime_xla.a` pass & thunk wire codec integrating Rime directly inside XLA:GPU |
 | `rime-py` | PyO3 `abi3-py312` bridge | Python extension module `_rime` exposing all Rime stages with zero CUDA or `jaxlib` linkage |
 
 ## Verification
@@ -190,7 +191,7 @@ sh tools/miri.sh
 | Stage 2 | Native typed e-graph, algebraic proof tracks, in-process HiGHS MILP + Lean-proved extraction validator (`rime-algebra`, `rime-highs`) | Shipped on `main` (Lean 4 audited) |
 | Stage 3 | Verified async/TMA/tcgen05 schedule IR (`rime-schedule`) with deadlock-free protocol proofs in Lean 4 | Merging next |
 | Stage 4 | Native PTX/CUBIN emission across `sm_80` through `sm_120a` (GEMM, Attention, Recurrence, Reduction), zero spills, validated on emulated Hopper and Blackwell | Merging next |
-| Stage 5 | In-process `librime_xla.a` pass inside XLA:GPU reading `stablehlo.composite` ops and emitting native `KernelThunk`s | In progress |
+| Stage 5 | In-process `librime_xla.a` pass (`rime-xla`) inside XLA:GPU reading `stablehlo.composite` ops and emitting native `KernelThunk`s | Slice 5.0 shipped on `main`; Slice 5.1 in progress |
 | Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and native GPU runtime replacing XLA | Planned |
 
 ## Companion projects

@@ -1,0 +1,73 @@
+#ifndef RIME_XLA_H_
+#define RIME_XLA_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Wire protocol and C ABI version. Bumped on any breaking framing change. */
+#define RIME_XLA_ABI_VERSION 1u
+
+/* XLA HloCustomCallInstruction target emitted by RimeFusionAndLoweringPass
+ * and folded into xla::gpu::CustomKernelThunk by the native handler. */
+#define RIME_XLA_CUSTOM_CALL_TARGET "__rime$kernel"
+
+typedef enum RimeXlaStatus {
+  RIME_XLA_STATUS_OK = 0,
+  RIME_XLA_STATUS_DECLINED = 1,
+  RIME_XLA_STATUS_INVALID_INPUT = 2,
+  RIME_XLA_STATUS_COMPILE_FAILED = 3,
+  RIME_XLA_STATUS_INTERNAL_PANIC = 4,
+} RimeXlaStatus;
+
+/* Owned byte buffer returned by librime_xla.a.
+ * Callers must release every non-empty buffer via rime_xla_free_buf().
+ * Calling rime_xla_free_buf() on a zeroed or empty buffer is a safe no-op. */
+typedef struct RimeXlaBuf {
+  uint8_t* ptr;
+  size_t len;
+  size_t cap;
+} RimeXlaBuf;
+
+/* Returns RIME_XLA_ABI_VERSION compiled into librime_xla.a. */
+uint32_t rime_xla_abi_version(void);
+
+/* Plans lowering of one stablehlo.composite region inside XLA:GPU's HLO pass.
+ *
+ * - req_ptr/req_len: canonical binary RegionPlanRequest (magic "RXPL").
+ * - out_plan: receives canonical RegionPlanResponse (magic "RXPR") on OK;
+ *   zeroed on entry and on non-OK return. Must not be NULL.
+ * - out_err: optional (may be NULL). Receives UTF-8 diagnostic bytes on
+ *   DECLINED or error; zeroed on entry and on OK return.
+ */
+int32_t rime_xla_plan_region(const uint8_t* req_ptr,
+                             size_t req_len,
+                             RimeXlaBuf* out_plan,
+                             RimeXlaBuf* out_err);
+
+/* Compiles a planned "__rime$kernel" custom call after XLA LayoutAssignment
+ * into a verified PTX or CUBIN payload + CustomKernelThunk launch metadata.
+ *
+ * - req_ptr/req_len: canonical binary CompileKernelRequest (magic "RXCK").
+ * - out_kernel: receives canonical CompileKernelResponse (magic "RXKR") on OK;
+ *   zeroed on entry and on non-OK return. Must not be NULL.
+ * - out_err: optional (may be NULL). Receives UTF-8 diagnostic bytes on error;
+ *   zeroed on entry and on OK return.
+ */
+int32_t rime_xla_compile_kernel(const uint8_t* req_ptr,
+                                size_t req_len,
+                                RimeXlaBuf* out_kernel,
+                                RimeXlaBuf* out_err);
+
+/* Releases a buffer allocated by rime_xla_plan_region or
+ * rime_xla_compile_kernel. */
+void rime_xla_free_buf(RimeXlaBuf buf);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* RIME_XLA_H_ */

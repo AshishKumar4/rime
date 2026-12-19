@@ -19,7 +19,7 @@ use rime_canon::region::{
 use rime_facts::{AssemblerFingerprint, TargetSm};
 use rime_ffi::bundle::{
     BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
-    parse_digest_hex,
+    LaunchRecord, parse_digest_hex,
 };
 use rime_ffi::handler::{
     CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME, probe_snapshot, reset_probe_counters,
@@ -45,6 +45,24 @@ fn val_err(msg: impl ToString) -> PyErr {
 fn parse_hash32(hex: &str) -> PyResult<[u8; 32]> {
     from_hex(hex).ok_or_else(|| val_err(format!("expected 64-char hex digest, got {hex:?}")))
 }
+
+/// Native frozen namespace exposing every `rime_canon::graph::NodeKind` numeric tag directly
+/// from the single Rust `for_each_canon_node_kind!` declaration (zero Python tag duplication).
+#[pyclass(name = "CanonNodeKinds", module = "_rime", frozen)]
+pub struct PyCanonNodeKinds;
+
+macro_rules! impl_py_canon_node_kinds {
+    ( $( $variant:ident => ($const_name:ident, $str_name:literal, $tag:literal) ),* $(,)? ) => {
+        #[pymethods]
+        impl PyCanonNodeKinds {
+            $(
+                #[classattr]
+                const $const_name: u8 = NodeKind::$variant as u8;
+            )*
+        }
+    };
+}
+rime_canon::for_each_canon_node_kind!(impl_py_canon_node_kinds);
 
 /// Stateful per-session arena for unconditional `O(V + E + B)` canonical graph hashing.
 #[pyclass]
@@ -551,7 +569,9 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
     Ok(out)
 }
 
-/// Installs a verified compiled kernel image into the process `ImageRegistry`.
+/// Installs a verified compiled kernel launch record into the process `ImageRegistry`, returning
+/// its canonical launch-record digest (`image_digest`, distinct from raw CUBIN binary identity so
+/// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0))]
@@ -567,19 +587,17 @@ fn install_verified_image(
     required_features: u32,
 ) -> PyResult<String> {
     let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
-    let image_digest = *blake3::hash(cubin).as_bytes();
-    let entry = ImageEntry {
-        image_digest,
-        recipe_key: parse_hash32(recipe_key_hex)?,
-        target_sm: sm,
+    let entry = ImageEntry::new(
+        cubin.to_vec(),
+        parse_hash32(recipe_key_hex)?,
+        sm,
         entry_symbol,
         smem_bytes,
         uses_pdl,
         required_features,
         reg_count,
         frame_bytes,
-        cubin: cubin.to_vec(),
-    };
+    );
     let installed = registry::install_entry(entry).map_err(val_err)?;
     Ok(to_hex(&installed))
 }
@@ -684,6 +702,24 @@ fn install_schedule_ref(schedule_key_hex: &str, image_digest_hex: &str) -> PyRes
     registry::install_schedule_ref(&sched, &digest).map_err(val_err)
 }
 
+fn launch_record_to_py_dict<'py>(
+    py: Python<'py>,
+    record: &LaunchRecord,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ed = PyDict::new(py);
+    ed.set_item("image_digest", to_hex(&record.image_digest))?;
+    ed.set_item("cubin_digest", to_hex(&record.cubin_digest))?;
+    ed.set_item("recipe_key", to_hex(&record.recipe_key))?;
+    ed.set_item("target_sm", record.target_sm.to_string())?;
+    ed.set_item("entry_symbol", &record.entry_symbol)?;
+    ed.set_item("smem_bytes", record.smem_bytes)?;
+    ed.set_item("reg_count", record.reg_count)?;
+    ed.set_item("frame_bytes", record.frame_bytes)?;
+    ed.set_item("uses_pdl", record.uses_pdl)?;
+    ed.set_item("required_features", record.required_features)?;
+    Ok(ed)
+}
+
 /// Resolves a verified `ImageEntry` from a compiler-free `schedule_key` without invoking `ptxas`.
 /// Returns `None` on clean miss, a verified `BundleEntryDict` on hit, or raises on tamper/missing blob.
 #[pyfunction]
@@ -695,17 +731,7 @@ fn lookup_schedule_ref_verified<'py>(
     let Some(entry) = registry::lookup_schedule_ref_verified(&sched).map_err(val_err)? else {
         return Ok(None);
     };
-    let ed = PyDict::new(py);
-    ed.set_item("image_digest", to_hex(&entry.image_digest))?;
-    ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
-    ed.set_item("target_sm", entry.target_sm.to_string())?;
-    ed.set_item("entry_symbol", &entry.entry_symbol)?;
-    ed.set_item("smem_bytes", entry.smem_bytes)?;
-    ed.set_item("reg_count", entry.reg_count)?;
-    ed.set_item("frame_bytes", entry.frame_bytes)?;
-    ed.set_item("uses_pdl", entry.uses_pdl)?;
-    ed.set_item("required_features", entry.required_features)?;
-    Ok(Some(ed))
+    Ok(Some(launch_record_to_py_dict(py, &entry.record)?))
 }
 
 /// Exports a deduplicated atomic `KernelBundle` (exact multiplicity == 1 per digest) as bytes.
@@ -728,12 +754,28 @@ fn install_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<usize> {
     registry::install_bundle_bytes(bundle_bytes).map_err(val_err)
 }
 
+/// Decodes, verifies EVERY blob digest + ELF64 header, and atomically installs a `KernelBundle`
+/// in one pass, returning `(schema_version, entries)` with each entry's verified metadata.
+#[pyfunction]
+fn install_kernel_bundle_entries<'py>(
+    py: Python<'py>,
+    bundle_bytes: &[u8],
+) -> PyResult<(u32, Bound<'py, pyo3::types::PyList>)> {
+    let (schema_version, records) =
+        registry::install_bundle_bytes_returning_records(bundle_bytes).map_err(val_err)?;
+    let list = pyo3::types::PyList::empty(py);
+    for record in &records {
+        list.append(launch_record_to_py_dict(py, record)?)?;
+    }
+    Ok((schema_version, list))
+}
+
 /// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entry_digests)`.
 #[pyfunction]
 fn inspect_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<(u32, Vec<String>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
-    let digests = bundle.entries.keys().map(to_hex).collect();
-    Ok((bundle.schema_version, digests))
+    let digests = bundle.entries().keys().map(to_hex).collect();
+    Ok((bundle.schema_version(), digests))
 }
 
 /// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entries)`
@@ -745,20 +787,10 @@ fn inspect_kernel_bundle_entries<'py>(
 ) -> PyResult<(u32, Bound<'py, pyo3::types::PyList>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
     let list = pyo3::types::PyList::empty(py);
-    for entry in bundle.entries.values() {
-        let ed = PyDict::new(py);
-        ed.set_item("image_digest", to_hex(&entry.image_digest))?;
-        ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
-        ed.set_item("target_sm", entry.target_sm.to_string())?;
-        ed.set_item("entry_symbol", &entry.entry_symbol)?;
-        ed.set_item("smem_bytes", entry.smem_bytes)?;
-        ed.set_item("reg_count", entry.reg_count)?;
-        ed.set_item("frame_bytes", entry.frame_bytes)?;
-        ed.set_item("uses_pdl", entry.uses_pdl)?;
-        ed.set_item("required_features", entry.required_features)?;
-        list.append(ed)?;
+    for entry in bundle.entries().values() {
+        list.append(launch_record_to_py_dict(py, &entry.record)?)?;
     }
-    Ok((bundle.schema_version, list))
+    Ok((bundle.schema_version(), list))
 }
 
 #[pyfunction]
@@ -853,6 +885,8 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
         node_kinds.set_item(name, tag)?;
     }
     m.add("CANON_NODE_KINDS", node_kinds)?;
+    m.add_class::<PyCanonNodeKinds>()?;
+    m.add("NODE_KINDS", Py::new(m.py(), PyCanonNodeKinds)?)?;
 
     m.add_class::<CanonSession>()?;
     m.add_class::<RegionBuilder>()?;
@@ -877,6 +911,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lookup_schedule_ref_verified, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(install_kernel_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(install_kernel_bundle_entries, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle_entries, m)?)?;
     m.add_function(wrap_pyfunction!(has_verified_image, m)?)?;

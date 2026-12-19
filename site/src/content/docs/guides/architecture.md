@@ -18,6 +18,7 @@ rust/
 │   ├── rime-fs/         Audited handle-relative OS I/O + Miri
 │   ├── rime-highs/      Audited static MIT HiGHS C-API adapter
 │   ├── rime-ffi/        Audited XLA FFI v0.5 runtime & .rimekb bundles + Miri
+│   ├── rime-xla/        Audited C99/C++17 static librime_xla.a XLA:GPU bridge + Miri
 │   └── rime-py/         Thin PyO3 abi3-py312 bridge (_rime)
 └── lean/
     ├── Generated/       Charon + Aeneas extracted Lean (checked byte for byte)
@@ -36,4 +37,5 @@ rust/
 - **`rime-fs`:** Root-anchored, handle-relative filesystem I/O (`openat`/`fstatat`/`renameat` on Unix; `NtCreateFile`/`NtSetInformationFile` on Windows) that never follows symlinks, enforces explicit read size caps, and publishes files atomically via private temp directories.
 - **`rime-highs`:** Builds pinned MIT HiGHS statically in `build.rs` (`BUILD_SHARED_EXTRAS_LIB=OFF`, zero `dlopen`, zero `libclang`) and verifies C-API prototypes against `highs_c_api.h` at compile time. Outputs are untrusted proposals validated by `rime-algebra`.
 - **`rime-ffi`:** Pure-Rust XLA FFI v0.5 runtime, `KernelBundle` (`.rimekb`) wire codec, and verified `ImageRegistry` with zero compile-time CUDA or `jaxlib` linkage.
+- **`rime-xla`:** Static C99/C++17 archive (`librime_xla.a`) exposing `RimeCompositeRewriter` and the thunk wire codec so XLA:GPU can call Rime directly in process, verified under Miri.
 - **`rime-py`:** Thin PyO3 `abi3-py312` Python module (`_rime`) exposing Rime to Python hosts such as Dew.

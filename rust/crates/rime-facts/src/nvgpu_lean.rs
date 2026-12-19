@@ -247,6 +247,35 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+/// Parsed execution-pipe timing specification (`"<pipe>, every <interval>, latency <latency>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PipeSpec {
+    pub pipe: String,
+    pub interval: u32,
+    pub latency: u32,
+}
+
+/// Parses an `nvgpu-lean` opcode timing string (`"<pipe>, every <interval>, latency <latency>"`).
+pub fn parse_pipe_spec(raw: &str) -> Option<PipeSpec> {
+    let mut parts = raw.split(',').map(str::trim);
+    let pipe = parts.next()?.trim();
+    let every = parts.next()?.strip_prefix("every ")?.trim();
+    let lat = parts.next()?.strip_prefix("latency ")?.trim();
+    if pipe.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    let interval: u32 = every.parse().ok()?;
+    let latency: u32 = lat.parse().ok()?;
+    if interval == 0 {
+        return None;
+    }
+    Some(PipeSpec {
+        pipe: pipe.to_string(),
+        interval,
+        latency,
+    })
+}
+
 /// One fact row decoded from `nvgpu-lean` `facts-*.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvgpuFactRow {
@@ -269,12 +298,124 @@ pub struct NvgpuLeanFacts {
     pub sms: Option<NonZeroU32>,
     pub smsps: Option<i64>,
     pub clock_mhz: Option<f64>,
+    pub max_ctas_per_sm: Option<i64>,
+    pub max_threads_per_sm: Option<i64>,
+    pub max_warps_per_sm: Option<i64>,
+    pub regs_per_sm: Option<i64>,
+    pub smem_per_sm: Option<i64>,
     pub smem_per_cta_max: Option<i64>,
+    pub smem_reserved_per_cta: Option<i64>,
+    pub l1_bytes_per_cycle: Option<i64>,
     pub l2_bytes: Option<i64>,
     pub l2_partitions: Option<i64>,
+    pub l2_slices: Option<i64>,
+    pub l2_slice_bytes_per_cycle: Option<i64>,
+    /// Exact `(instances, units, cycles)` for the `NV.Bounds` `"L2 slices"` resource when present.
+    pub l2_resource: Option<(u64, u64, u64)>,
     pub dram_bytes_per_sec: Option<f64>,
+    pub dram_stream_bytes_per_sec: Option<f64>,
+    pub xbar_bytes_per_cycle: Option<i64>,
+    pub gpc_link_bytes_per_cycle: Option<i64>,
+    pub l2_near_hit_latency: Option<u32>,
+    pub l2_far_hit_latency: Option<u32>,
+    pub dram_latency: Option<u32>,
+    pub smem_latency: Option<u32>,
+    pub tensor_fma_per_cycle_16: Option<i64>,
+    pub tensor_fma_per_cycle_tf32: Option<i64>,
+    pub tensor_fma_per_cycle_8: Option<i64>,
+    pub tensor_fma_per_cycle_f64: Option<i64>,
+    pub tma_issue_bytes_per_sec: Option<f64>,
     pub max_cluster_ctas: Option<i64>,
+    pub pipes: BTreeMap<String, PipeSpec>,
+    pub sync_mbarrier_latency: Option<u32>,
+    pub sync_cluster_mbarrier_latency: Option<u32>,
+    pub sync_named_barrier_latency: Option<u32>,
+    pub sync_fence_acq_rel_sys: Option<u32>,
+    pub sync_atom_acq_rel_gpu: Option<u32>,
+    pub sync_atom_relaxed_gpu: Option<u32>,
+    pub sync_ld_acquire_gpu: Option<u32>,
+    pub sync_red_release_gpu: Option<u32>,
+    pub sync_flag_hop_ps: Option<u64>,
+    pub launch_empty_graph_ps: Option<u64>,
+    pub launch_kernel_gap_ps: Option<u64>,
+    pub launch_kernel_gap_pdl_ps: Option<u64>,
     pub rows: Vec<NvgpuFactRow>,
+}
+
+impl NvgpuLeanFacts {
+    /// Derives per-clock SM tensor FLOP rates (`2 * fmaPerCycle`) directly from the SKU facts.
+    pub fn tensor_flop_rates(&self) -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        if let Some(v) = self.tensor_fma_per_cycle_16.filter(|&v| v > 0) {
+            out.insert("16bit".into(), 2 * v);
+        }
+        if let Some(v) = self.tensor_fma_per_cycle_tf32.filter(|&v| v > 0) {
+            out.insert("tf32".into(), 2 * v);
+        }
+        if let Some(v) = self.tensor_fma_per_cycle_8.filter(|&v| v > 0) {
+            out.insert("8bit".into(), 2 * v);
+        }
+        out
+    }
+
+    /// Derives per-clock SM FP32 vector FLOPs (`smsps * 32 * 2 / FFMA.interval`).
+    pub fn vector_per_clock(&self) -> Option<f64> {
+        let smsps = self.smsps.filter(|&v| v > 0)?;
+        let interval = self.pipes.get("FFMA")?.interval;
+        Some((smsps * 32 * 2) as f64 / f64::from(interval))
+    }
+
+    /// Derives per-clock SM exponential ops (`smsps * 32 / (MUFU.EX2 ?? MUFU).interval`).
+    pub fn exponentials_per_clock(&self) -> Option<f64> {
+        let smsps = self.smsps.filter(|&v| v > 0)?;
+        let spec = self.pipes.get("MUFU.EX2").or_else(|| self.pipes.get("MUFU"))?;
+        Some((smsps * 32) as f64 / f64::from(spec.interval))
+    }
+
+    /// Derives per-clock SM integer ALU ops (`smsps * 32 / IADD3.interval`).
+    pub fn integer_per_clock(&self) -> Option<f64> {
+        let smsps = self.smsps.filter(|&v| v > 0)?;
+        let interval = self.pipes.get("IADD3")?.interval;
+        Some((smsps * 32) as f64 / f64::from(interval))
+    }
+
+    /// Derives per-clock SM integer multiply-add ops (`smsps * 32 / IMAD.interval`).
+    pub fn integer_multiply_adds_per_clock(&self) -> Option<f64> {
+        let smsps = self.smsps.filter(|&v| v > 0)?;
+        let interval = self.pipes.get("IMAD")?.interval;
+        Some((smsps * 32) as f64 / f64::from(interval))
+    }
+
+    /// Derives SM resource limits directly from the SKU facts.
+    pub fn multiprocessor_limits(&self) -> crate::catalog::Multiprocessor {
+        let defaults = crate::catalog::Multiprocessor::default();
+        let registers = self.regs_per_sm.unwrap_or(defaults.registers);
+        let smsps = self.smsps.filter(|&v| v > 0);
+        crate::catalog::Multiprocessor {
+            resident_threads: self.max_threads_per_sm.unwrap_or(defaults.resident_threads),
+            resident_blocks: self.max_ctas_per_sm.unwrap_or(defaults.resident_blocks),
+            registers,
+            block_registers: registers.min(defaults.block_registers),
+            reserved_shared: self.smem_reserved_per_cta.unwrap_or(defaults.reserved_shared),
+            shared_bytes_per_clock: self
+                .l1_bytes_per_cycle
+                .unwrap_or(defaults.shared_bytes_per_clock),
+            issue_per_clock: smsps.map_or(defaults.issue_per_clock, |s| s * defaults.warp_threads),
+            ..defaults
+        }
+    }
+
+    /// Returns `(portable_max_cluster_ctas, nonportable_max_cluster_ctas)` keeping portable
+    /// launch legality strictly bounded by CUDA's portable cluster cap (8).
+    pub fn cluster_limits(&self) -> (i64, i64) {
+        let nonportable = self.max_cluster_ctas.unwrap_or(1).max(1);
+        (nonportable.min(8), nonportable)
+    }
+
+    /// Looks up a single fact row by its exact `name`.
+    pub fn row(&self, name: &str) -> Option<&NvgpuFactRow> {
+        self.rows.iter().find(|r| r.name == name)
+    }
 }
 
 /// A discrepancy surfaced when reconciling simulator calibration against native target facts.
@@ -323,11 +464,73 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
 
     let mut target_isa: Option<String> = None;
+    let mut max_ctas_per_sm: Option<i64> = None;
+    let mut max_threads_per_sm: Option<i64> = None;
+    let mut max_warps_per_sm: Option<i64> = None;
+    let mut regs_per_sm: Option<i64> = None;
+    let mut smem_per_sm: Option<i64> = None;
     let mut smem_per_cta_max: Option<i64> = None;
+    let mut smem_reserved_per_cta: Option<i64> = None;
+    let mut l1_bytes_per_cycle: Option<i64> = None;
+    let as_u32 = |n: Option<f64>| {
+        n.filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
+            .map(|v| v as u32)
+    };
+    let as_u64 = |n: Option<f64>| {
+        n.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
+    };
+
     let mut l2_bytes: Option<i64> = None;
     let mut l2_partitions: Option<i64> = None;
+    let mut l2_slices: Option<i64> = None;
+    let mut l2_slice_bytes_per_cycle: Option<i64> = None;
+    let mut l2_resource: Option<(u64, u64, u64)> = None;
+    if let Some(res_arr) = obj.get("resources").and_then(JsonVal::as_arr) {
+        for item in res_arr {
+            let Some(ro) = item.as_obj() else {
+                continue;
+            };
+            if ro.get("name").and_then(JsonVal::as_str) == Some("L2 slices") {
+                let instances = as_u64(ro.get("instances").and_then(JsonVal::as_f64));
+                let units = as_u64(ro.get("units").and_then(JsonVal::as_f64));
+                let cycles = as_u64(ro.get("cycles").and_then(JsonVal::as_f64));
+                if let (Some(i), Some(u), Some(c)) = (instances, units, cycles)
+                    && i > 0
+                    && u > 0
+                    && c > 0
+                {
+                    l2_resource = Some((i, u, c));
+                }
+            }
+        }
+    }
     let mut dram_bytes_per_sec: Option<f64> = None;
+    let mut dram_stream_bytes_per_sec: Option<f64> = None;
+    let mut xbar_bytes_per_cycle: Option<i64> = None;
+    let mut gpc_link_bytes_per_cycle: Option<i64> = None;
+    let mut l2_near_hit_latency: Option<u32> = None;
+    let mut l2_far_hit_latency: Option<u32> = None;
+    let mut dram_latency: Option<u32> = None;
+    let mut smem_latency: Option<u32> = None;
+    let mut tensor_fma_per_cycle_16: Option<i64> = None;
+    let mut tensor_fma_per_cycle_tf32: Option<i64> = None;
+    let mut tensor_fma_per_cycle_8: Option<i64> = None;
+    let mut tensor_fma_per_cycle_f64: Option<i64> = None;
+    let mut tma_issue_bytes_per_sec: Option<f64> = None;
     let mut max_cluster_ctas: Option<i64> = None;
+    let mut pipes: BTreeMap<String, PipeSpec> = BTreeMap::new();
+    let mut sync_mbarrier_latency: Option<u32> = None;
+    let mut sync_cluster_mbarrier_latency: Option<u32> = None;
+    let mut sync_named_barrier_latency: Option<u32> = None;
+    let mut sync_fence_acq_rel_sys: Option<u32> = None;
+    let mut sync_atom_acq_rel_gpu: Option<u32> = None;
+    let mut sync_atom_relaxed_gpu: Option<u32> = None;
+    let mut sync_ld_acquire_gpu: Option<u32> = None;
+    let mut sync_red_release_gpu: Option<u32> = None;
+    let mut sync_flag_hop_ps: Option<u64> = None;
+    let mut launch_empty_graph_ps: Option<u64> = None;
+    let mut launch_kernel_gap_ps: Option<u64> = None;
+    let mut launch_kernel_gap_pdl_ps: Option<u64> = None;
 
     let mut rows = Vec::new();
     if let Some(arr) = obj.get("facts").and_then(JsonVal::as_arr) {
@@ -380,22 +583,51 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                         target_isa = Some(v.trim().to_string());
                     }
                 }
-                "smemPerCtaMax" => {
-                    smem_per_cta_max = number.map(|v| v as i64);
+                "maxCtasPerSM" => max_ctas_per_sm = number.map(|v| v as i64),
+                "maxThreadsPerSM" => max_threads_per_sm = number.map(|v| v as i64),
+                "maxWarpsPerSM" => max_warps_per_sm = number.map(|v| v as i64),
+                "regsPerSM" => regs_per_sm = number.map(|v| v as i64),
+                "smemPerSM" => smem_per_sm = number.map(|v| v as i64),
+                "smemPerCtaMax" => smem_per_cta_max = number.map(|v| v as i64),
+                "smemReservedPerCta" => smem_reserved_per_cta = number.map(|v| v as i64),
+                "mem.l1BytesPerCycle" => l1_bytes_per_cycle = number.map(|v| v as i64),
+                "mem.l2Bytes" => l2_bytes = number.map(|v| v as i64),
+                "mem.l2Partitions" => l2_partitions = number.map(|v| v as i64),
+                "mem.l2Slices" => l2_slices = number.map(|v| v as i64),
+                "mem.l2SliceBytesPerCycle" => l2_slice_bytes_per_cycle = number.map(|v| v as i64),
+                "mem.dramBytesPerSec" => dram_bytes_per_sec = number,
+                "mem.dramStreamBytesPerSec" => dram_stream_bytes_per_sec = number,
+                "mem.xbarBytesPerCycle" => xbar_bytes_per_cycle = number.map(|v| v as i64),
+                "mem.gpcLinkBytesPerCycle" => gpc_link_bytes_per_cycle = number.map(|v| v as i64),
+                "mem.l2NearHitLatency" => l2_near_hit_latency = as_u32(number),
+                "mem.l2FarHitLatency" => l2_far_hit_latency = as_u32(number),
+                "mem.dramLatency" => dram_latency = as_u32(number),
+                "mem.smemLatency" => smem_latency = as_u32(number),
+                "tensor.fmaPerCycle16" => tensor_fma_per_cycle_16 = number.map(|v| v as i64),
+                "tensor.fmaPerCycleTF32" => tensor_fma_per_cycle_tf32 = number.map(|v| v as i64),
+                "tensor.fmaPerCycle8" => tensor_fma_per_cycle_8 = number.map(|v| v as i64),
+                "tensor.fmaPerCycleF64" => tensor_fma_per_cycle_f64 = number.map(|v| v as i64),
+                "tma.issueBytesPerSec" => tma_issue_bytes_per_sec = number,
+                "maxClusterCtas" => max_cluster_ctas = number.map(|v| v as i64),
+                "sync.mbarrierLatency" => sync_mbarrier_latency = as_u32(number),
+                "sync.clusterMbarrierLatency" => sync_cluster_mbarrier_latency = as_u32(number),
+                "sync.namedBarrierLatency" => sync_named_barrier_latency = as_u32(number),
+                "sync.fenceAcqRelSys" => sync_fence_acq_rel_sys = as_u32(number),
+                "sync.atomAcqRelGpu" => sync_atom_acq_rel_gpu = as_u32(number),
+                "sync.atomRelaxedGpu" => sync_atom_relaxed_gpu = as_u32(number),
+                "sync.ldAcquireGpu" => sync_ld_acquire_gpu = as_u32(number),
+                "sync.redReleaseGpu" => sync_red_release_gpu = as_u32(number),
+                "sync.flagHopPs" => sync_flag_hop_ps = as_u64(number),
+                "launch.emptyGraphPs" => launch_empty_graph_ps = as_u64(number),
+                "launch.kernelGapPs" => launch_kernel_gap_ps = as_u64(number),
+                "launch.kernelGapPdlPs" => launch_kernel_gap_pdl_ps = as_u64(number),
+                _ => {
+                    if let Some(ref v) = value
+                        && let Some(spec) = parse_pipe_spec(v)
+                    {
+                        pipes.insert(name.clone(), spec);
+                    }
                 }
-                "mem.l2Bytes" => {
-                    l2_bytes = number.map(|v| v as i64);
-                }
-                "mem.l2Partitions" => {
-                    l2_partitions = number.map(|v| v as i64);
-                }
-                "mem.dramBytesPerSec" => {
-                    dram_bytes_per_sec = number;
-                }
-                "maxClusterCtas" => {
-                    max_cluster_ctas = number.map(|v| v as i64);
-                }
-                _ => {}
             }
 
             rows.push(NvgpuFactRow {
@@ -417,11 +649,46 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         sms,
         smsps,
         clock_mhz,
+        max_ctas_per_sm,
+        max_threads_per_sm,
+        max_warps_per_sm,
+        regs_per_sm,
+        smem_per_sm,
         smem_per_cta_max,
+        smem_reserved_per_cta,
+        l1_bytes_per_cycle,
         l2_bytes,
         l2_partitions,
+        l2_slices,
+        l2_slice_bytes_per_cycle,
+        l2_resource,
         dram_bytes_per_sec,
+        dram_stream_bytes_per_sec,
+        xbar_bytes_per_cycle,
+        gpc_link_bytes_per_cycle,
+        l2_near_hit_latency,
+        l2_far_hit_latency,
+        dram_latency,
+        smem_latency,
+        tensor_fma_per_cycle_16,
+        tensor_fma_per_cycle_tf32,
+        tensor_fma_per_cycle_8,
+        tensor_fma_per_cycle_f64,
+        tma_issue_bytes_per_sec,
         max_cluster_ctas,
+        pipes,
+        sync_mbarrier_latency,
+        sync_cluster_mbarrier_latency,
+        sync_named_barrier_latency,
+        sync_fence_acq_rel_sys,
+        sync_atom_acq_rel_gpu,
+        sync_atom_relaxed_gpu,
+        sync_ld_acquire_gpu,
+        sync_red_release_gpu,
+        sync_flag_hop_ps,
+        launch_empty_graph_ps,
+        launch_kernel_gap_ps,
+        launch_kernel_gap_pdl_ps,
         rows,
     })
 }
@@ -675,5 +942,40 @@ mod tests {
         for unstated in [r#"{"part": "b300"}"#, r#"{"part": "b300", "sms": null}"#] {
             assert_eq!(parse_facts_json(unstated).unwrap().sms, None, "{unstated}");
         }
+    }
+
+    #[test]
+    fn parses_pipe_specs_and_derives_b300_measured_rates_from_pinned_facts() {
+        assert_eq!(
+            parse_pipe_spec("xu, every 4, latency 14"),
+            Some(PipeSpec {
+                pipe: "xu".into(),
+                interval: 4,
+                latency: 14,
+            })
+        );
+        assert_eq!(parse_pipe_spec("xu, every 0, latency 14"), None);
+        assert_eq!(parse_pipe_spec("not a pipe spec"), None);
+
+        let b300 = crate::catalog::pinned_facts_for("b300").expect("pinned b300 facts");
+        assert_eq!(b300.clock_mhz, Some(2032.0));
+        assert_eq!(b300.exponentials_per_clock(), Some(32.0));
+        assert_eq!(b300.vector_per_clock(), Some(256.0));
+        assert_eq!(b300.integer_per_clock(), Some(64.0));
+        assert_eq!(b300.integer_multiply_adds_per_clock(), Some(64.0));
+        assert_eq!(b300.pipes.get("MUFU.EX2").map(|p| (p.interval, p.latency)), Some((4, 14)));
+        assert_eq!(b300.pipes.get("MUFU.EX2.F16x2").map(|p| (p.interval, p.latency)), Some((8, 18)));
+        assert_eq!(b300.sync_mbarrier_latency, Some(63));
+        assert_eq!(b300.sync_cluster_mbarrier_latency, Some(332));
+        assert_eq!(b300.sync_fence_acq_rel_sys, Some(3940));
+        assert_eq!(b300.sync_atom_acq_rel_gpu, Some(1021));
+        assert_eq!(b300.cluster_limits(), (8, 16));
+
+        let a100 = crate::catalog::pinned_facts_for("a100-40").expect("pinned a100-40 facts");
+        assert_eq!(a100.vector_per_clock(), Some(128.0));
+        assert_eq!(a100.exponentials_per_clock(), Some(16.0));
+        assert!(!a100.tensor_flop_rates().contains_key("8bit"));
+        assert_eq!(a100.tensor_flop_rates().get("16bit"), Some(&2048));
+        assert_eq!(a100.tensor_flop_rates().get("tf32"), Some(&1024));
     }
 }

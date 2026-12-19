@@ -8,9 +8,14 @@ authors.workspace = true
 [dependencies]
 rime-algebra = { path = "../rime-algebra" }
 
+[dev-dependencies]
+rime-facts = { path = "../rime-facts" }
+rime-fs = { path = "../rime-fs" }
+
 [build-dependencies]
 cc = "1"
 cmake = "0.1"
+rime-fs = { path = "../rime-fs" }
 
 [lints]
 workspace = true

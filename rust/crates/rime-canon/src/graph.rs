@@ -28,8 +28,68 @@ pub const CANON_VERSION: u32 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
+/// Single source of truth for every canonical graph [`NodeKind`] variant, exported so both
+/// `rime-canon` and `rime-py` (`_rime.CanonNodeKinds`) expand from one declaration.
+#[macro_export]
+macro_rules! for_each_canon_node_kind {
+    ($mac:ident) => {
+        $mac! {
+            Null => (NULL, "NULL", 0),
+            Bool => (BOOL, "BOOL", 1),
+            Int => (INT, "INT", 2),
+            FloatBits => (FLOAT_BITS, "FLOAT_BITS", 3),
+            ComplexBits => (COMPLEX_BITS, "COMPLEX_BITS", 4),
+            Str => (STR, "STR", 5),
+            Bytes => (BYTES, "BYTES", 6),
+            DType => (DTYPE, "DTYPE", 7),
+            ScalarArray => (SCALAR_ARRAY, "SCALAR_ARRAY", 8),
+            NdArray => (ND_ARRAY, "ND_ARRAY", 9),
+            JaxArray => (JAX_ARRAY, "JAX_ARRAY", 10),
+            Sequence => (SEQUENCE, "SEQUENCE", 11),
+            Set => (SET, "SET", 12),
+            Map => (MAP, "MAP", 13),
+            MapEntry => (MAP_ENTRY, "MAP_ENTRY", 14),
+            Record => (RECORD, "RECORD", 15),
+            NamedField => (NAMED_FIELD, "NAMED_FIELD", 16),
+            Named => (NAMED, "NAMED", 17),
+            Class => (CLASS, "CLASS", 18),
+            Own => (OWN, "OWN", 19),
+            ClassDef => (CLASS_DEF, "CLASS_DEF", 20),
+            GeneratedField => (GENERATED_FIELD, "GENERATED_FIELD", 21),
+            Function => (FUNCTION, "FUNCTION", 22),
+            FunctionReads => (FUNCTION_READS, "FUNCTION_READS", 23),
+            Module => (MODULE, "MODULE", 24),
+            Logger => (LOGGER, "LOGGER", 25),
+            Partial => (PARTIAL, "PARTIAL", 26),
+            Method => (METHOD, "METHOD", 27),
+            Jit => (JIT, "JIT", 28),
+            OuterProgram => (OUTER_PROGRAM, "OUTER_PROGRAM", 29),
+            Native => (NATIVE, "NATIVE", 30),
+            Stateless => (STATELESS, "STATELESS", 31),
+            MadeClass => (MADE_CLASS, "MADE_CLASS", 32),
+            Object => (OBJECT, "OBJECT", 33),
+            Format => (FORMAT, "FORMAT", 34),
+            LayoutAuto => (LAYOUT_AUTO, "LAYOUT_AUTO", 35),
+            Device => (DEVICE, "DEVICE", 36),
+            DeviceSharding => (DEVICE_SHARDING, "DEVICE_SHARDING", 37),
+            Traceback => (TRACEBACK, "TRACEBACK", 38),
+            TreeNode => (TREE_NODE, "TREE_NODE", 39),
+            TreeLeaf => (TREE_LEAF, "TREE_LEAF", 40),
+            TreeNone => (TREE_NONE, "TREE_NONE", 41),
+            Converter => (CONVERTER, "CONVERTER", 42),
+            LibrarySentinel => (LIBRARY_SENTINEL, "LIBRARY_SENTINEL", 43),
+            CustomRule => (CUSTOM_RULE, "CUSTOM_RULE", 44),
+            KnownOverride => (KNOWN_OVERRIDE, "KNOWN_OVERRIDE", 45),
+            Missing => (MISSING, "MISSING", 46),
+            Unspecified => (UNSPECIFIED, "UNSPECIFIED", 47),
+            UnorderedSet => (UNORDERED_SET, "UNORDERED_SET", 48),
+            UnorderedMap => (UNORDERED_MAP, "UNORDERED_MAP", 49),
+        }
+    };
+}
+
 macro_rules! define_node_kinds {
-    ( $( $variant:ident => ($name:literal, $tag:literal) ),* $(,)? ) => {
+    ( $( $variant:ident => ($const_name:ident, $name:literal, $tag:literal) ),* $(,)? ) => {
         /// Semantic tag for every canonical graph node kind.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[repr(u8)]
@@ -54,58 +114,7 @@ macro_rules! define_node_kinds {
     };
 }
 
-define_node_kinds! {
-    Null => ("NULL", 0),
-    Bool => ("BOOL", 1),
-    Int => ("INT", 2),
-    FloatBits => ("FLOAT_BITS", 3),
-    ComplexBits => ("COMPLEX_BITS", 4),
-    Str => ("STR", 5),
-    Bytes => ("BYTES", 6),
-    DType => ("DTYPE", 7),
-    ScalarArray => ("SCALAR_ARRAY", 8),
-    NdArray => ("ND_ARRAY", 9),
-    JaxArray => ("JAX_ARRAY", 10),
-    Sequence => ("SEQUENCE", 11),
-    Set => ("SET", 12),
-    Map => ("MAP", 13),
-    MapEntry => ("MAP_ENTRY", 14),
-    Record => ("RECORD", 15),
-    NamedField => ("NAMED_FIELD", 16),
-    Named => ("NAMED", 17),
-    Class => ("CLASS", 18),
-    Own => ("OWN", 19),
-    ClassDef => ("CLASS_DEF", 20),
-    GeneratedField => ("GENERATED_FIELD", 21),
-    Function => ("FUNCTION", 22),
-    FunctionReads => ("FUNCTION_READS", 23),
-    Module => ("MODULE", 24),
-    Logger => ("LOGGER", 25),
-    Partial => ("PARTIAL", 26),
-    Method => ("METHOD", 27),
-    Jit => ("JIT", 28),
-    OuterProgram => ("OUTER_PROGRAM", 29),
-    Native => ("NATIVE", 30),
-    Stateless => ("STATELESS", 31),
-    MadeClass => ("MADE_CLASS", 32),
-    Object => ("OBJECT", 33),
-    Format => ("FORMAT", 34),
-    LayoutAuto => ("LAYOUT_AUTO", 35),
-    Device => ("DEVICE", 36),
-    DeviceSharding => ("DEVICE_SHARDING", 37),
-    Traceback => ("TRACEBACK", 38),
-    TreeNode => ("TREE_NODE", 39),
-    TreeLeaf => ("TREE_LEAF", 40),
-    TreeNone => ("TREE_NONE", 41),
-    Converter => ("CONVERTER", 42),
-    LibrarySentinel => ("LIBRARY_SENTINEL", 43),
-    CustomRule => ("CUSTOM_RULE", 44),
-    KnownOverride => ("KNOWN_OVERRIDE", 45),
-    Missing => ("MISSING", 46),
-    Unspecified => ("UNSPECIFIED", 47),
-    UnorderedSet => ("UNORDERED_SET", 48),
-    UnorderedMap => ("UNORDERED_MAP", 49),
-}
+for_each_canon_node_kind!(define_node_kinds);
 
 const _: () = {
     // Compile-time guarantee that `NodeKind::ALL_TAGS` covers every tag `0..ALL_TAGS.len()` densely

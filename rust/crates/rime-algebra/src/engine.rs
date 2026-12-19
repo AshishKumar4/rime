@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use rime_facts::FactsError;
 use thiserror::Error;
 
-pub use crate::milp::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
+pub use crate::milp::{MilpProblem, MilpSession, ResolvedMilpChoices};
 use crate::validate::ValidationError;
 
 /// Derived saturation budget (`engine.Saturation`): nodes at `growth` per equation and iterations

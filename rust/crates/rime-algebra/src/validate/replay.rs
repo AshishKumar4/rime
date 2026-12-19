@@ -429,7 +429,7 @@ fn lifts(
 /// Whether `op` is a walk's phase marker (held, stepped, merged, finished): its value reads the
 /// state carried across tiles and its operand's role in the walk (summed or peaked), not only the
 /// operand's value, so it is a congruence only over identical children, at every level.
-fn phase_marker(op: CheckedOp) -> bool {
+pub(crate) fn phase_marker(op: CheckedOp) -> bool {
     matches!(
         op,
         CheckedOp::TermHeld
