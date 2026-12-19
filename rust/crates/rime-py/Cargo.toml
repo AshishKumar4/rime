@@ -1,0 +1,32 @@
+[package]
+name = "rime-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "_rime"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+blake3.workspace = true
+rime-algebra = { path = "../rime-algebra" }
+rime-canon = { path = "../rime-canon" }
+rime-facts = { path = "../rime-facts" }
+rime-ffi = { path = "../rime-ffi" }
+rime-highs = { path = "../rime-highs" }
+rime-ptx = { path = "../rime-ptx" }
+pyo3.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
+
+[lints]
+workspace = true

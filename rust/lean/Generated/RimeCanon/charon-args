@@ -1,0 +1,8 @@
+--start-from=rime_canon::cert::canonicalize_graph_many
+--start-from=rime_canon::cert::canonicalize_graph
+--start-from=rime_canon::cert::tarjan_reachable
+--start-from=rime_canon::cert::TarjanResult::scc_count
+--start-from=rime_canon::cert::TarjanResult::scc_slice
+--start-from=rime_canon::framing::hex_digits
+--start-from=rime_canon::framing::from_hex_digits
+--start-from=rime_canon::framing::DigestWriter

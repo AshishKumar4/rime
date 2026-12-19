@@ -1,0 +1,238 @@
+#!/bin/sh
+# Rime's Lean 4 proofs, checked against the Rust that ships. Charon and Aeneas extract each crate's pinned
+# chain (rust/lean/Generated/<Crate>/charon-args: the items Charon starts from and keeps opaque, one argument a
+# line) into Lean, which must match the extraction checked in under rust/lean/Generated file for file; Lake then
+# builds every proof, and Rime.Audit fails the build where a guarantee's theorem rests on anything but Lean's own
+# axioms, where the extraction holds an axiom, and where a function reaches external models its guarantee does
+# not trust:
+#   sh tools/aeneas_lean.sh           # extract and compare, then build and audit
+#   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated, deleting what it no longer emits (and
+#                                     # pinning lake-manifest.json), then build
+# Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
+# and its nightly from the Aeneas release of the revision Lake's dependency pins (tools/rust_toolchain.sh's
+# rustup); Aeneas built from that revision with rust/lean/aeneas-ieee754.patch (Rust floats as
+# rust/lean/Rime/Float/Model.lean's IEEE 754 data); elan, which installs the Lean that rust/lean/lean-toolchain
+# names; and Lake's packages, Mathlib's downloaded build among them.
+set -eu
+opam_version=2.6.1
+ocaml_version=5.3.0
+elan_version=v4.5.0
+write=false
+case "${1:-}" in
+  --write) write=true ;;
+  "") ;;
+  *) echo "aeneas_lean.sh: unknown argument $1" >&2; exit 2 ;;
+esac
+tools=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$tools")
+lean=$root/rust/lean
+# The Aeneas revision is Lake's: the one rust/lean/lakefile.toml's `aeneas` requirement names, which
+# lake-manifest.json's `aeneas` package must resolve to, from the same repository and directory (--write
+# updates the manifest). The extractor is that revision's release, each archive's SHA-256 pinned here a
+# revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
+aeneas_rev=$(python3 - "$lean" "$write" <<'EOF'
+import json
+import sys
+import tomllib
+
+lean, write = sys.argv[1], sys.argv[2] == "true"
+
+
+def aeneas(entries, where):
+    named = [entry for entry in entries if entry.get("name") == "aeneas"]
+    if len(named) != 1:
+        sys.exit(f"aeneas_lean.sh: {where} names aeneas {len(named)} times, not once")
+    return named[0]
+
+
+with open(f"{lean}/lakefile.toml", "rb") as f:
+    required = aeneas(tomllib.load(f).get("require", []), "lakefile.toml's [[require]]")
+source = required.get("git", {})
+pinned = {"url": source.get("url"), "subDir": source.get("subDir"), "rev": required.get("rev")}
+if not write:
+    with open(f"{lean}/lake-manifest.json") as f:
+        locked = aeneas(json.load(f).get("packages", []), "lake-manifest.json's packages")
+    resolved = {key: locked.get(key) for key in pinned}
+    if resolved != pinned:
+        sys.exit(f"aeneas_lean.sh: lake-manifest.json resolves aeneas to {resolved}, not lakefile.toml's "
+                 f"{pinned} (run --write)")
+print(pinned["rev"])
+EOF
+)
+case $aeneas_rev in
+  b89ab1eb38812ae8d668fae9974bbb92ca3eb37f)
+    aeneas_tag=nightly-2026.12.15-b89ab1e
+    aeneas_sha_x86_64=a1362b9955f1cd5540984419cb855776828a4ff938abc87139e9030473c2bbc2
+    aeneas_sha_aarch64=a326434eb3eae1569f3a213f6d2fc1280d50d020741f149b610f5bf471ddc1c3 ;;
+  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 2 ;;
+esac
+case $aeneas_tag in
+  *-"$(echo "$aeneas_rev" | cut -c1-7)") ;;
+  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 2 ;;
+esac
+case $(uname -m) in
+  x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
+    aeneas_sha=$aeneas_sha_x86_64
+    opam_sha=b533d393a6967150d6ef41cb3d71e147e93ecbabeb59e921aa412c0ae79ebe3d
+    elan_sha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4 ;;
+  aarch64) arch=aarch64 opam_arch=arm64 elan_triple=aarch64-unknown-linux-gnu
+    aeneas_sha=$aeneas_sha_aarch64
+    opam_sha=8b24ef2f3f44a31763f54878454fb52afa1f2db7e00abed58b8d4e7ee7e290a6
+    elan_sha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695 ;;
+  *) echo "aeneas_lean.sh: no toolchains pinned for $(uname -m)" >&2; exit 2 ;;
+esac
+home=${DEW_VERIFY_HOME:-$HOME/.cache/dew/verify}
+rust_home=${DEW_RUST_HOME:-$HOME/.cache/dew/rust}
+patch=$lean/aeneas-ieee754.patch
+mkdir -p "$home"
+
+# fetch URL SHA256 FILE: FILE holds URL's bytes, which hash to SHA256.
+fetch() {
+  if [ -f "$3" ] && echo "$2  $3" | sha256sum -c --quiet - 2>/dev/null; then return 0; fi
+  curl -fsSL --retry 3 -o "$3.part" "$1"
+  if ! echo "$2  $3.part" | sha256sum -c --quiet -; then
+    echo "aeneas_lean.sh: $1 does not hash to $2" >&2
+    rm -f "$3.part"
+    exit 1
+  fi
+  mv "$3.part" "$3"
+}
+
+release=$home/aeneas-$aeneas_tag
+# The patched Aeneas is cached under every input it is built from: the commit, the patch, opam and OCaml.
+build=$home/aeneas-build-$({ echo "$aeneas_rev $opam_version $ocaml_version"; cat "$patch"; } | sha256sum | cut -c1-16)
+export OPAMROOT="$home/opam" OPAMYES=1 OPAMCOLOR=never OPAMCONFIRMLEVEL=unsafe-yes
+export ELAN_HOME="$home/elan"
+(
+  flock 9
+  # Charon, its driver and the nightly it runs on, from the Aeneas release.
+  if [ ! -x "$release/charon" ]; then
+    fetch "https://github.com/AeneasVerif/aeneas/releases/download/$aeneas_tag/aeneas-linux-$arch.tar.gz" \
+      "$aeneas_sha" "$home/aeneas-$aeneas_tag.tar.gz"
+    mkdir -p "$release.part" && tar -xzf "$home/aeneas-$aeneas_tag.tar.gz" -C "$release.part"
+    mv "$release.part" "$release"
+    rm "$home/aeneas-$aeneas_tag.tar.gz"
+  fi
+  nightly=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$release/rust-toolchain")
+  if ! said=$(sh "$tools/rust_toolchain.sh" rustup toolchain install --no-self-update --profile minimal \
+      --component rustc-dev,rust-src,llvm-tools "$nightly" 2>&1); then
+    echo "$said" >&2
+    exit 1
+  fi
+  # Aeneas, built from Lake's revision with the float patch, once per patch.
+  if [ ! -x "$build/aeneas" ]; then
+    fetch "https://github.com/ocaml/opam/releases/download/$opam_version/opam-$opam_version-$opam_arch-linux" \
+      "$opam_sha" "$home/opam-$opam_version"
+    chmod +x "$home/opam-$opam_version"
+    opam="$home/opam-$opam_version"
+    [ -d "$OPAMROOT" ] || "$opam" init --bare --disable-sandboxing -n -q
+    "$opam" switch list -s 2>/dev/null | grep -qx "$ocaml_version" || "$opam" switch create -q "$ocaml_version"
+    src=$build.src
+    rm -rf "$src" && git clone -q https://github.com/AeneasVerif/aeneas "$src"
+    git -C "$src" checkout -q "$aeneas_rev"
+    git clone -q https://github.com/AeneasVerif/charon "$src/charon"
+    git -C "$src/charon" checkout -q "$(tail -1 "$src/charon-pin")"
+    git -C "$src" apply "$patch"
+    "$opam" install -q --switch="$ocaml_version" "$src/src" "$src/charon" --deps-only
+    (cd "$src/src" && "$opam" exec --switch="$ocaml_version" -- dune build ./main.exe)
+    mkdir -p "$build" && cp "$src/src/_build/default/main.exe" "$build/aeneas"
+    rm -rf "$src"
+  fi
+  if [ ! -x "$ELAN_HOME/bin/elan" ]; then
+    fetch "https://github.com/leanprover/elan/releases/download/$elan_version/elan-$elan_triple.tar.gz" \
+      "$elan_sha" "$home/elan-$elan_version.tar.gz"
+    tar -xzf "$home/elan-$elan_version.tar.gz" -C "$home"
+    "$home/elan-init" -y --no-modify-path --default-toolchain none > /dev/null
+    rm "$home/elan-init" "$home/elan-$elan_version.tar.gz"
+  fi
+) 9>"$home/.lock"
+
+# Extract every pinned chain, then compare it with (or write it over) the extraction checked in. A module's
+# directory holds its chain (charon-args), the handwritten models of what the chain calls but Aeneas does not
+# translate (<Name>External.lean, one for each <Name>External template Aeneas emits) and what Aeneas emits
+# (Types.lean, Funs.lean, the templates as <Name>.template), and nothing else: a file the extraction no longer
+# accounts for is stale, and --write deletes it, as it does a module directory with no chain.
+export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust_home/cargo/bin:$ELAN_HOME/bin:$PATH"
+staged=$(mktemp -d "$home/extract.XXXXXX")
+trap 'rm -rf "$staged"' EXIT
+stale=false
+# retire PATH: PATH is not what the extraction accounts for.
+retire() {
+  if $write; then
+    rm -rf "$1"
+  else
+    echo "aeneas_lean.sh: $1 is not what the extraction accounts for" >&2
+    stale=true
+  fi
+}
+for dir in "$lean"/Generated/*/; do
+  dir=${dir%/}
+  [ -f "$dir/charon-args" ] || retire "$dir"
+done
+for chain in "$lean"/Generated/*/charon-args; do
+  [ -f "$chain" ] || continue
+  dir=$(dirname "$chain")
+  module=$(basename "$dir")
+  crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
+  name=$(echo "$crate" | tr - _)
+  # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
+  # `--cfg charon` turns on the crates' `#[cfg_attr(charon, charon::...)]` extraction attributes; Charon hands
+  # it to rustc beside whatever flags the caller's Cargo takes (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, config).
+  if ! said=$(cd "$root/rust/crates/$crate" && CARGO_TARGET_DIR="$home/charon-target" "$release/charon" cargo \
+      --preset=aeneas --rustc-arg=--cfg=charon $(grep -v '^$' "$chain") --dest-file "$staged/$name.llbc" 2>&1); then
+    echo "$said" >&2
+    exit 1
+  fi
+  mkdir -p "$staged/$module"
+  if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
+      -warnings-as-errors -no-progress-bar -dest "$staged/$module" "$staged/$name.llbc" 2>&1); then
+    echo "$said" >&2
+    exit 1
+  fi
+  accounted="charon-args"
+  for made in "$staged/$module"/*.lean; do
+    kept=$(basename "$made")
+    case "$kept" in
+      *_Template.lean)
+        model=$(basename "$kept" _Template.lean)
+        kept=$model.template
+        accounted="$accounted $model.lean"
+        if [ ! -f "$dir/$model.lean" ]; then
+          echo "aeneas_lean.sh: $dir/$model.lean, the models of $kept's declarations, is missing" >&2
+          stale=true
+        fi ;;
+    esac
+    accounted="$accounted $kept"
+    if $write; then
+      cp "$made" "$dir/$kept"
+    elif ! cmp -s "$made" "$dir/$kept"; then
+      echo "aeneas_lean.sh: $dir/$kept is not what Aeneas extracts from the crate:" >&2
+      diff -u "$dir/$kept" "$made" >&2 || true
+      stale=true
+    fi
+  done
+  for file in "$dir"/*; do
+    case " $accounted " in
+      *" $(basename "$file") "*) ;;
+      *) retire "$file" ;;
+    esac
+  done
+done
+if $stale; then
+  echo "aeneas_lean.sh: run sh tools/aeneas_lean.sh --write, then prove what moved" >&2
+  exit 1
+fi
+
+# Build every proof, the audit of the guarantees among them, against the packages kept for this machine (which
+# one build at a time writes).
+mkdir -p "$home/lake-packages" "$lean/.lake"
+[ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
+cd "$lean"
+(
+  flock 9
+  if $write; then
+    lake update -q
+  fi
+  lake exe cache get > /dev/null
+  lake build
+) 9>"$home/.lake.lock"

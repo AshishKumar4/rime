@@ -1,0 +1,782 @@
+import Lean
+import Rime.Facts.Wave
+import Rime.Facts.Target
+import Rime.Facts.Pricing
+import Rime.Facts.Agree
+import Rime.Facts.Exact
+import Rime.Facts.Dtype
+import Rime.Algebra.Phase
+import Rime.Algebra.Replay
+import Rime.Algebra.Choice
+import Rime.Algebra.OptimalCheck
+import Rime.Canon.Main
+import Rime.Canon.Hex
+import Rime.Canon.Schema
+import Rime.Canon.Reach
+import Rime.Canon.Reaches
+
+/-!
+# Rime's guarantees, and the audit every build runs over them
+
+Each public guarantee names the extracted production function it covers, the theorem proving it, and
+the external models it trusts: the handwritten definitions (`Generated/<Crate>/FunsExternal.lean`,
+`TypesExternal.lean`) standing for the library functions and types Aeneas does not translate. The
+build fails where a guarantee's theorem is missing, states nothing of its function, or rests on an
+axiom other than Lean's own three; where an extracted crate declares an axiom (a body Aeneas could not
+translate, or an external function assumed rather than defined); and where the external models a
+guarantee's programs reach through the extraction (its function's, and those of every program its
+theorem's statement runs beside it) are not exactly the ones it trusts. Aeneas's own
+library (`Aeneas.Std`) and the float model (`Rime.Float.Model`) are the translation's shared base,
+trusted by every guarantee alike. A guarantee's `domain` says in words where its theorem holds; the
+theorem's statement is what is checked.
+
+A function that divides takes the division as an interpretation (`[Division]`; the extraction
+translates every `/` of floats to `Division.quot`). Its guarantee must hold for every lawful division:
+the build instantiates it at `Division.exact`, Rust's IEEE division, and at `Division.strict`, which
+fails on a zero divisor, and requires the function's agreement (`<f>.agree`, `Rime.Facts.Agree`): a
+strict run that completes is the exact run, so the exact run divided by no zero
+(`Rime.Strict.exact_of_strict`). The build also fails where a function reaches IEEE division other
+than through the interpretation.
+
+What is assumed, not proved:
+- the shared base above, and each guarantee's external models, among them the catalog's accessors,
+  whose own arithmetic (`tensor_rate`'s scaling by a quotient) is outside the zero-divisor check;
+- that the allocator returns the memory a valid layout asks for (Aeneas's `Vec` never fails below
+  `usize::MAX` elements; Rust's also panics past `isize::MAX` bytes, which the chain lists' guarantees
+  rule out by `ChainsFit` at the target's `size_of::<Chain>()`, every other `Vec` the pricing makes
+  holding at most a slice already in memory or a handful);
+- that a `Rate`, `Divisor` or `PricedTarget` holds its invariant (`RateOk`, `DivisorOk`, `PricedOk`):
+  their fields are private to Rust, so every value is made by a constructor, each of which has its
+  guarantee here, while the extraction erases the privacy and the prices' theorems assume it.
+-/
+
+open Lean Elab Command
+
+namespace Rime.Audit
+
+structure Guarantee where
+  /-- The extracted production function (its Lean name). -/
+  entry : Name
+  /-- The theorem. -/
+  proof : Name
+  /-- Where it holds, in words (the theorem states it). -/
+  domain : String
+  /-- The other extracted functions the theorem's statement runs beside the entry, where it states
+  a program of several (summing with `ExactSum`: `new`, then `add` folded, then the entry). -/
+  runs : List Name := []
+  /-- The external models its functions reach. -/
+  trusts : List Name := []
+
+/-- The modules Aeneas extracts, which may declare no axiom. -/
+def extracted : List Name := [`RimeFacts, `RimeCanon, `RimeAlgebra, `Rime.Models.Std]
+
+/-- The extracted crates' handwritten external models. -/
+def externalModels : List Name :=
+  [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
+    `RimeCanon.TypesExternal, `Rime.Models.Std]
+
+/-- Lean's own axioms: the only ones a guarantee may rest on. -/
+def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+
+/-- `NonZero<u64>` and the niche behind it. -/
+def nonZeroU64 : List Name := [`core.num.nonzero.NonZero, `core.num.niche_types.NonZeroU64Inner]
+
+/-- The niche a `NonZero` holds its value in (`TypesExternal.lean`). -/
+def niche : List Name :=
+  [`core.num.niche_types.Niche, `core.num.niche_types.Niche.mk, `core.num.niche_types.Niche.value]
+
+/-- Reading a `NonZero<u64>` (`get`, through its niche and `ZeroablePrimitive`'s `Clone` of it). -/
+def readsNonZeroU64 : List Name :=
+  nonZeroU64 ++ niche ++ [`core.num.nonzero.NonZero.get,
+    `core.num.niche_types.NonZeroU64Inner.Insts.CoreCloneClone.clone, `instNicheNonZeroU64InnerU64]
+
+/-- `at_least_one`'s: `NonZero<u64>::MIN`, its `saturating_add` and `i64::unsigned_abs`. -/
+def atLeastOne : List Name :=
+  nonZeroU64 ++ [`core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
+    `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add, `core.num.I64.unsigned_abs,
+    `clamped_ne_zero]
+
+/-- Widening a `NonZero<u32>` into a `NonZero<u64>`. -/
+def widensNonZeroU32 : List Name :=
+  [`core.num.niche_types.NonZeroU32Inner,
+    `core.num.nonzero.NonZeroU64NonZeroU64Inner.Insts.CoreConvertFromNonZeroU32NonZeroU32Inner.from]
+
+/-- What every function given a target reaches through its type: the catalog's maps and its
+`Option<NonZeroU32>` multiprocessor count. -/
+def targetTypes : List Name :=
+  [`alloc.collections.btree.map.BTreeMap, `core.num.niche_types.NonZeroU32Inner,
+    `core.num.nonzero.NonZero]
+
+/-- What every function given a chain reaches through its type: its `NonZeroU32` stages. -/
+def chainStages : List Name := [`core.num.niche_types.NonZeroU32Inner, `core.num.nonzero.NonZero]
+
+/-- The derived `Default`s of an architecture's records, which its accessor's model needs. -/
+def inhabitedArchitecture : List Name :=
+  [`instInhabitedArchitecture, `instInhabitedArchitecture.default, `instInhabitedArchitectureRates,
+    `instInhabitedArchitectureRates.default, `instInhabitedIsaLegality,
+    `instInhabitedIsaLegality.default]
+
+/-- Reading a `NonZero<u32>` (`get`, through its niche and `ZeroablePrimitive`'s `Clone` of it). -/
+def readsNonZeroU32 : List Name :=
+  [`core.num.nonzero.NonZero, `core.num.niche_types.NonZeroU32Inner, `core.num.nonzero.NonZero.get,
+    `core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone] ++ niche ++
+    [`instNicheNonZeroU32InnerU32]
+
+/-- Comparing two chains' stages (`NonZero<u32>`'s `<=`, through its niche). -/
+def comparesStages : List Name :=
+  niche ++ [`core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone,
+    `core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le, `instNicheNonZeroU32InnerU32]
+
+/-- The fewer of two chains' stages (`NonZero<u32>`'s `Ord::min`). -/
+def fewestStages : List Name :=
+  [`core.num.nonzero.NonZero.Insts.CoreCmpOrd.min, `core.num.nonzero.NonZero.Insts.CoreCmpOrd.min.match_1]
+
+/-- Comparing strings, and an error message's text (`to_string` of a `str`). -/
+def toStringModel : List Name :=
+  [`Str.Insts.CoreCmpPartialEqStr.eq, `Str.Insts.CoreFmtDisplay.fmt,
+    `alloc.string.ToString.Blanket.to_string, `alloc.string.ToString.Blanket.to_string.read]
+
+/-- A chain list's room (`chain_room`): `size_of::<Chain>()`, uninterpreted, and `Vec::truncate`. -/
+def chainRoom : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.vec.Vec.truncate]
+
+/-- A target's facts, each read through its uninterpreted accessor: `TargetSpec::<fact>` and the
+`read` its model returns. -/
+def reads (facts : List String) : List Name :=
+  facts.flatMap fun f => [.str `catalog.TargetSpec f, .str (.str `catalog.TargetSpec f) "read"]
+
+/-- The blake3 model: a hasher is the bytes it was given; a digest, uninterpreted. -/
+def blake3Model : List Name :=
+  [`blake3.Hasher, `blake3.Hash, `blake3.Hasher.new, `blake3.Hasher.update, `blake3.Hasher.finalize,
+    `blake3.Hash.as_bytes, `blake3.digest]
+
+/-- What canonicalization's validation reads: `size_of` (uninterpreted), and `Vec::truncate`. -/
+def canonLayouts : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.vec.Vec.truncate]
+
+def guarantees : List Guarantee := [
+  -- Canonicalization (`rime-canon`): no panic on any input; Tarjan's components; hex round trips.
+  { entry := `rime_canon.cert.canonicalize_graph_many,
+    proof := `Rime.Canon.canonicalize_graph_many_spec
+    domain := "every graph view and roots: no panic; Ok with one digest a root"
+    trusts := blake3Model ++ canonLayouts },
+  { entry := `rime_canon.cert.canonicalize_graph, proof := `Rime.Canon.canonicalize_graph_spec
+    domain := "every graph view and root: no panic"
+    trusts := blake3Model ++ canonLayouts },
+  { entry := `rime_canon.cert.tarjan_of, proof := `Rime.Canon.tarjan_of_spec
+    domain := "every valid graph whose counts fit, roots below its nodes: components laid out by \
+      offsets, exactly the strongly connected ones among the nodes the roots reach, in reverse \
+      topological order (SccNumbering), a node in one exactly where a root reaches it"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_canon.cert.tarjan_reachable, proof := `Rime.Canon.tarjan_reachable_spec
+    domain := "every valid graph whose counts fit and root below its nodes: tarjan_of's result for \
+      the roots [root]"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_canon.cert.TarjanResult.scc_count, proof := `Rime.Canon.scc_count_spec
+    domain := "every result with an offset: its component count" },
+  { entry := `rime_canon.cert.TarjanResult.scc_slice, proof := `Rime.Canon.scc_slice_members
+    domain := "every Tarjan result and component it counts: exactly the nodes in that component, \
+      each once" },
+  { entry := `rime_canon.cert.shallow_node_tag, proof := `Rime.Canon.shallow_node_tag_spec
+    domain := "every valid graph and reached child: a memoized tag returned unchanged, encoding \
+      nothing; otherwise the digest of the child-tag schema's fields, memoized"
+    trusts := blake3Model },
+  { entry := `rime_canon.cert.unordered_child_tag, proof := `Rime.Canon.unordered_child_tag_spec
+    domain := "every valid graph and reached child: a map entry of two, the digest of the pair \
+      schema over its key's and value's memoized tags; any other child, its memoized tag"
+    trusts := blake3Model },
+  { entry := `rime_canon.cert.get_cyclic_discriminator,
+    proof := `Rime.Canon.get_cyclic_discriminator_spec
+    domain := "every valid graph, reached node and memo with room: a memoized discriminator \
+      returned with the memo unchanged; otherwise the digest of its node-body schema over its \
+      children's tags, memoized"
+    trusts := blake3Model },
+  { entry := `rime_canon.cert.words4_cmp, proof := `Rime.Canon.words4_cmp_spec
+    domain := "every two four-word lists: their three-way lexicographic order" },
+  { entry := `rime_canon.cert.edge_key_less, proof := `Rime.Canon.edge_key_less_spec
+    domain := "every two sort keys and count below usize::MAX: lexicographic on rank, primary, \
+      secondary, extra degree, own digest, then original position; one comparison counted" },
+  { entry := `rime_canon.cert.hash_acyclic, proof := `Rime.Canon.hash_acyclic_spec
+    domain := "every valid graph, reached node and memo with room: the digest of its node-body \
+      schema over its children's hashes (an unordered container's in its sort's order)"
+    trusts := blake3Model },
+  { entry := `rime_canon.cert.document_digest, proof := `Rime.Canon.document_digest_spec
+    domain := "every valid graph and document order its nodes satisfy: the digest of the cyclic \
+      document schema over its nodes"
+    trusts := blake3Model },
+  { entry := `rime_canon.cert.reaches_cycle_of, proof := `Rime.Canon.reaches_cycle_of_marks
+    domain := "every valid graph, roots below its nodes and its Tarjan result: of the reached \
+      nodes' components, exactly those whose nodes reach a node on a cycle" },
+  { entry := `rime_canon.cert.cyclic_root_digest, proof := `Rime.Canon.cyclic_root_digest_spec
+    domain := "every document digest and ordinal: the digest of the cyclic-root schema's bytes"
+    trusts := blake3Model },
+  { entry := `rime_canon.framing.hex_digits, proof := `Rime.Canon.hex_digits_spec
+    domain := "every 32-byte digest" },
+  { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_spec
+    domain := "every byte slice" },
+  { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_hex_digits
+    domain := "every 32-byte digest: its hex decodes to it"
+    runs := [`rime_canon.framing.hex_digits] },
+  { entry := `rime_facts.work.spread, proof := `Rime.Facts.spread_spec
+    domain := "every programs: i64 and over: NonZeroU64"
+    trusts := readsNonZeroU64 },
+  { entry := `rime_facts.work.at_least_one, proof := `Rime.Facts.at_least_one_spec
+    domain := "every count: i64"
+    trusts := atLeastOne },
+  { entry := `rime_facts.work.wave, proof := `Rime.Facts.wave_spec
+    domain := "every multiprocessors: Option<NonZeroU32> and resident: i64"
+    trusts := atLeastOne ++ widensNonZeroU32 ++
+      [`core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul] },
+  { entry := `rime_facts.work.busiest_programs, proof := `Rime.Facts.busiest_programs_spec
+    domain := "every programs: i64, wave_size: NonZeroU64, multiprocessors: NonZeroU32"
+    trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ [`core.num.I64.saturating_mul,
+      `core.num.I64.unsigned_abs] },
+  { entry := `rime_facts.work.spans_price, proof := `Rime.Facts.spans_price_spec
+    domain := "every blocks, programs: u64 and wave_size, count: NonZeroU64"
+    trusts := readsNonZeroU64 },
+  { entry := `rime_facts.work.waved_spans, proof := `Rime.Facts.waved_spans_spec
+    domain := "every blocks, programs, fewest: u64 and wave_size: NonZeroU64"
+    trusts := readsNonZeroU64 ++ [`clamped_ne_zero, `core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
+      `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add] },
+  -- Dtype containment: a cast `lossless_in` admits loses no value.
+  { entry := `rime_facts.op_work.DtypeInfo.lossless_in, proof := `Rime.Facts.lossless_in_sound
+    domain := "every source and target DtypeInfo: where it holds, every value of the source (a \
+      floating dtype's signed grid points between its finfo extrema, and -0, the infinities and NaN \
+      where its descriptor holds them; an integer of an integer dtype's range, a boolean's 0 and 1, \
+      a complex dtype's pair of component values) is one of the target's, so a cast there and back \
+      keeps each value"
+    runs := [`rime_facts.op_work.DtypeInfo.finfo_min, `rime_facts.op_work.DtypeInfo.finfo_max,
+      `rime_facts.op_work.DtypeInfo.complex_component] },
+  { entry := `rime_facts.op_work.DtypeInfo.round_trips_in, proof := `Rime.Facts.round_trips_in_sound
+    domain := "every source and target DtypeInfo, every encoding of the source (each code valued \
+      in its values, one code for each value but NaN, nan_codes codes for NaN) and every two casts \
+      keeping each value their target holds and a NaN a NaN: where it holds, the casts there and \
+      back give each code"
+    runs := [`rime_facts.op_work.DtypeInfo.finfo_min, `rime_facts.op_work.DtypeInfo.finfo_max] },
+  { entry := `rime_facts.catalog.RegisterRaises.below, proof := `Rime.Facts.setmaxnreg_below_spec
+    domain := "SETMAXNREG and every registers: i64" },
+  { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.from_u16_as_u16
+    domain := "every TargetSm"
+    runs := [`rime_facts.TargetSm.as_u16] },
+  { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.as_u16_from_u16
+    domain := "every code: u16"
+    runs := [`rime_facts.TargetSm.as_u16] },
+  { entry := `rime_facts.TargetSm.elf_sm_number, proof := `Rime.Facts.elf_sm_number_spec
+    domain := "every TargetSm"
+    runs := [`rime_facts.TargetSm.compute_capability] },
+  -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
+  { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
+    domain := "the empty sum: limbs holding 0, the non-finite sum +0" },
+  { entry := `rime_facts.exact.ExactSum.reset, proof := `Rime.Facts.exact_reset_spec
+    domain := "every sum: back to the empty one" },
+  { entry := `rime_facts.exact.ExactSum.add, proof := `Rime.Facts.exact_add_spec
+    domain := "every sum and x: f64: a finite x's exact count of 2^-1074 added to the limbs modulo \
+      2^2176; any other x added in IEEE arithmetic to the non-finite sum"
+    trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_finish_spec
+    domain := "every sum: the limbs' two's-complement count of 2^-1074 rounded once to nearest, \
+      ties to even (overflowing to an infinity), an exact zero to +0; the non-finite sum where it \
+      is not finite" },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_spec
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 summands added in order from new(): the nearest f64, ties to \
+      even, to their exact sum, +0 for an exact zero; the IEEE sum of the summands that are not \
+      finite where there are any"
+    trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_perm
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 summands from new(): any permutation of them finishes the same"
+    trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_le
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 finite non-negative summands from new(): a sub-multiset of them, \
+      in any order, finishes no larger"
+    trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  -- The solver boundary's shape rules (`rime-algebra`): JAX's own, `none` exactly where JAX raises.
+  { entry := `rime_algebra.validate.kernel.broadcast2, proof := `Rime.Algebra.broadcast2_spec
+    domain := "every two shapes: broadcasting_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.select_shape, proof := `Rime.Algebra.select_shape_spec
+    domain := "every predicate and two case shapes: _select_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.clamp_shape, proof := `Rime.Algebra.clamp_shape_spec
+    domain := "every bound and operand shapes: _clamp_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.reduce_shape, proof := `Rime.Algebra.reduce_shape_spec
+    domain := "every shape and axes: _reduce_op_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.transpose_shape,
+    proof := `Rime.Algebra.transpose_shape_spec
+    domain := "every shape and permutation: _transpose_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.squeeze_shape, proof := `Rime.Algebra.squeeze_shape_spec
+    domain := "every shape and axes: _compute_squeeze_shape" },
+  { entry := `rime_algebra.validate.kernel.broadcast_in_dim_shape,
+    proof := `Rime.Algebra.broadcast_in_dim_shape_spec
+    domain := "every operand and target shapes and axes: _broadcast_in_dim_shape_rule" },
+  { entry := `rime_algebra.validate.kernel.reshape_shape, proof := `Rime.Algebra.reshape_shape_spec
+    domain := "every two shapes of fewer than 2^128 elements and permutation: reshape's rule; \
+      none where either shape has more" },
+  { entry := `rime_algebra.validate.kernel.dot_shape, proof := `Rime.Algebra.dot_shape_spec
+    domain := "every two operands whose ranks fit in a usize together and dimension numbers: \
+      _dot_general_shape_computation with its rule's checks" },
+  -- The solver boundary's checker: a DAG is accepted exactly where JAX types it.
+  { entry := `rime_algebra.validate.kernel.check_layout, proof := `Rime.Algebra.check_layout_spec
+    domain := "every DAG: accepted exactly when its spans are well formed, its root is a node and \
+      every child precedes its node" },
+  { entry := `rime_algebra.validate.kernel.type_term_dag,
+    proof := `Rime.Algebra.type_term_dag_spec
+    domain := "every DAG and frozen contract: every node's type, accepted exactly when the DAG is \
+      laid out, JAX's rules type every node, its root has the frozen roots' values and each root \
+      reads only the sides of state its phase does" },
+  { entry := `rime_algebra.validate.kernel.sort_dag, proof := `Rime.Algebra.sort_dag_spec
+    domain := "every DAG and language: every node's sort, accepted exactly when the DAG is laid \
+      out, every node fits its language's signatures and its root has the language's sort" },
+  -- The solver boundary's certificates: a replayed certificate proves its claims.
+  { entry := `rime_algebra.validate.replay.check_cert, proof := `Rime.Algebra.check_cert_sound
+    domain := "every rule table, every statement the caller supplies (its anchored terms, the \
+      seeds it vouches for, its claims) and every certificate whose steps, each appending at most \
+      a seed's, step's and head's arguments, fit a usize: in every model of agreement where the \
+      table's rows are sound and the statement's seeds hold, each claim's source and extracted \
+      terms agree at the level reported (Reorders lifted only through operands read for their \
+      real value, given their dtypes by the statement's typing, the never-zero facts concluded \
+      of them and integer_pow's frozen exponent; at Bounded the rewriting alone, which only the \
+      final candidate's measured error admits)" },
+  -- The solver boundary's extraction choices: an accepted choice is feasible and priced exactly.
+  { entry := `rime_algebra.validate.choice.check_choice, proof := `Rime.Algebra.check_choice_sound
+    domain := "every extraction problem and solver choice: accepted only where every root is \
+      taken, every taken class's node is its own, priced at nothing below zero nor NaN and \
+      reading only taken classes ranked below its own (so no cycle), every taken class a root or \
+      read by a taken node (so exactly the classes reached from the roots), and no no-good cut is \
+      taken whole; priced at each sum's exact value over the chosen nodes rounded once and each \
+      max the largest of +0 and theirs"
+    trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  -- The solver boundary's optimality certificates: an accepted one proves the choice cheapest.
+  { entry := `rime_algebra.validate.optimal.check_optimal,
+    proof := `Rime.Algebra.check_optimal_sound
+    domain := "every extraction problem, objective, solver choice check_choice accepts (laid out \
+      over the problem and feasible) and branch certificate: accepted only where every rooted \
+      feasible choice prices at least as much as the choice, lexicographically over the levels \
+      in exact arithmetic (each level the largest of its pieces' sums and its peak, plus its added \
+      sum, infinite where a value taken is); each level's tree covers by its leaves' fixings every \
+      choice no dearer at the earlier levels, each leaf breaking a row every such choice \
+      satisfies or bounding the level below by a Lagrangian relaxation recomputed exactly"
+    trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  -- Rates and divisors: each constructor makes a valid one; each division is by one.
+  { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
+    domain := "the unlimited rate, +∞, is a rate"
+    trusts := [`core.f64.F64.INFINITY] },
+  { entry := `rime_facts.work.ratio.Rate.new, proof := `Rime.Facts.rate_new_spec
+    domain := "every value: f64; Some only of a positive one" },
+  { entry := `rime_facts.work.ratio.Rate.get, proof := `Rime.Facts.rate_get_spec
+    domain := "every rate" },
+  { entry := `rime_facts.work.ratio.Rate.per, proof := `Rime.Facts.rate_per_spec
+    domain := "every rate (RateOk) and amount: f64" },
+  { entry := `rime_facts.work.ratio.Rate.times, proof := `Rime.Facts.rate_times_spec
+    domain := "every two rates; Some only of a rate" },
+  { entry := `rime_facts.work.ratio.Rate.count, proof := `Rime.Facts.rate_count_spec
+    domain := "every count: NonZeroU32; a rate"
+    trusts := readsNonZeroU32 ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.ratio.Rate.shared, proof := `Rime.Facts.rate_shared_spec
+    domain := "every rate and count: NonZeroU32; Some only of a rate"
+    trusts := readsNonZeroU64 ++ widensNonZeroU32 },
+  { entry := `rime_facts.work.ratio.Divisor.new, proof := `Rime.Facts.divisor_new_spec
+    domain := "every value: f64; Some only of one not ±0" },
+  { entry := `rime_facts.work.ratio.Divisor.count, proof := `Rime.Facts.divisor_count_spec
+    domain := "every count: NonZeroU64; not ±0"
+    trusts := readsNonZeroU64 },
+  { entry := `rime_facts.work.ratio.Divisor.stages, proof := `Rime.Facts.divisor_stages_spec
+    domain := "every stages: NonZeroU32; not ±0"
+    trusts := readsNonZeroU32 ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.ratio.Divisor.Insts.CoreConvertFromRate.from,
+    proof := `Rime.Facts.divisor_from_spec, domain := "every rate (RateOk); not ±0" },
+  { entry := `rime_facts.work.ratio.Divisor.get, proof := `Rime.Facts.divisor_get_spec
+    domain := "every divisor" },
+  { entry := `rime_facts.work.ratio.Divisor.quotient, proof := `Rime.Facts.divisor_quotient_spec
+    domain := "every divisor (DivisorOk) and numerator: f64" },
+  -- Chains and works.
+  { entry := `rime_facts.work.Chain.validate, proof := `Rime.Facts.chain_validate_spec
+    domain := "every chain; Ok, or InvalidRingStages"
+    trusts := readsNonZeroU32 ++ [`I64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.Chain.copied, proof := `Rime.Facts.copied_spec
+    domain := "every chain"
+    trusts := chainStages },
+  { entry := `rime_facts.work.Chain.then, proof := `Rime.Facts.chain_then_spec
+    domain := "every two chains"
+    trusts := chainStages ++ fewestStages ++ niche ++
+      [`core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone,
+      `instNicheNonZeroU32InnerU32] },
+  { entry := `rime_facts.work.Chain.whole, proof := `Rime.Facts.chain_whole_spec
+    domain := "every chain"
+    trusts := chainStages ++ [`core.num.nonzero.NonZeroU32NonZeroU32Inner.MIN] },
+  { entry := `rime_facts.work.Chain.times, proof := `Rime.Facts.chain_times_spec
+    domain := "every chain and count: f64"
+    trusts := chainStages },
+  { entry := `rime_facts.work.Chain.outlasts, proof := `Rime.Facts.outlasts_spec
+    domain := "every two chains"
+    trusts := chainStages ++ comparesStages },
+  { entry := `rime_facts.work.kept_chains, proof := `Rime.Facts.kept_chains_spec
+    domain := "every chains"
+    trusts := chainStages ++ comparesStages ++ [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.chain_room, proof := `Rime.Facts.chain_room_spec
+    domain := "every count (None: more than a usize counts): room exactly where that many chains \
+      fit one allocation, UnrepresentableChains otherwise"
+    trusts := chainStages ++ [`core.mem.size_of, `core.mem.size_of.read] },
+  { entry := `rime_facts.work.parallel_chains, proof := `Rime.Facts.parallel_chains_spec
+    domain := "every left and right chains; Ok where both fit one allocation, \
+      UnrepresentableChains otherwise"
+    trusts := chainStages ++ comparesStages ++ chainRoom },
+  { entry := `rime_facts.work.followed_chains, proof := `Rime.Facts.followed_chains_spec
+    domain := "every first and then chains; Ok where every pair fits one allocation, \
+      UnrepresentableChains otherwise"
+    trusts := chainStages ++ comparesStages ++ fewestStages ++ chainRoom },
+  { entry := `rime_facts.work.by_buffer_add, proof := `Rime.Facts.by_buffer_add_spec
+    domain := "every left and right" },
+  { entry := `rime_facts.work.Work.add_parallel, proof := `Rime.Facts.add_parallel_spec
+    domain := "every two works; Ok where their chains fit one allocation"
+    trusts := chainStages ++ comparesStages ++ chainRoom },
+  { entry := `rime_facts.work.Work.then, proof := `Rime.Facts.work_then_spec
+    domain := "every two works; Ok where every pair of their chains fits one allocation"
+    trusts := chainStages ++ comparesStages ++ fewestStages ++ chainRoom },
+  { entry := `rime_facts.work.Work.repeated, proof := `Rime.Facts.work_repeated_spec
+    domain := "every work and count: f64"
+    trusts := chainStages },
+  { entry := `rime_facts.work.Work.scalars, proof := `Rime.Facts.scalars_spec
+    domain := "every work"
+    trusts := chainStages },
+  { entry := `rime_facts.work.ScalarWork.issued, proof := `Rime.Facts.scalar_issued_spec
+    domain := "every scalar work" },
+  { entry := `rime_facts.work.Work.issued, proof := `Rime.Facts.issued_spec
+    domain := "every work"
+    trusts := chainStages },
+  { entry := `rime_facts.work.Work.with_scalar_field, proof := `Rime.Facts.with_scalar_field_spec
+    domain := "every work, field and value: f64; Ok, or UnknownWorkField"
+    trusts := chainStages ++ toStringModel },
+  { entry := `rime_facts.work.Work.scaled_per_program, proof := `Rime.Facts.scaled_per_program_spec
+    domain := "every work and programs: NonZeroU64"
+    trusts := readsNonZeroU64 ++ chainStages },
+  { entry := `rime_facts.work.most_works, proof := `Rime.Facts.most_works_spec
+    domain := "every works; Ok where all their chains fit one allocation"
+    trusts := chainStages ++ comparesStages ++ chainRoom ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.multiplied, proof := `Rime.Facts.multiplied_spec
+    domain := "every field and flops: f64; Ok, or UnknownWorkField"
+    trusts := chainStages ++ toStringModel ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.nvfp4_product, proof := `Rime.Facts.nvfp4_product_spec
+    domain := "every rows_columns, depth: i64 and wide"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  -- A target prepared for pricing.
+  { entry := `rime_facts.work.PricedTarget.new, proof := `Rime.Facts.priced_target_new_spec
+    domain := "every target; Ok of one whose every rate is a rate, or InvalidRate or \
+      UnrepresentableRate"
+    trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ targetTypes ++ inhabitedArchitecture ++
+      readsNonZeroU32 ++ reads ["architecture", "bf16_peak", "fp8_peak", "is_tpu", "l2_rate",
+      "loaded_clock_hz", "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from,
+      `core.f64.F64.INFINITY, `core.option.Option.or] },
+  { entry := `rime_facts.work.PricedTarget.rates, proof := `Rime.Facts.priced_rates_spec
+    domain := "every prepared target (PricedOk) and device: bool"
+    trusts := targetTypes },
+  { entry := `rime_facts.work.PricedTarget.impl.spec, proof := `Rime.Facts.priced_spec_spec
+    domain := "every prepared target (PricedOk)"
+    trusts := targetTypes },
+  { entry := `rime_facts.work.PricedTarget.core_rates, proof := `Rime.Facts.priced_core_rates_spec
+    domain := "every prepared target (PricedOk)"
+    trusts := targetTypes },
+  -- Prices.
+  { entry := `rime_facts.work.UnitSeconds.as_array, proof := `Rime.Facts.as_array_spec
+    domain := "every unit seconds" },
+  { entry := `rime_facts.work.UnitSeconds.sum, proof := `Rime.Facts.unit_sum_spec
+    domain := "every unit seconds" },
+  { entry := `rime_facts.work.UnitSeconds.max_unit, proof := `Rime.Facts.max_unit_spec
+    domain := "every unit seconds"
+    trusts := [`core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.units_seconds_scalars, proof := `Rime.Facts.units_seconds_scalars_spec
+    domain := "every scalar work and rates whose every rate is a rate (RatesOk)" },
+  { entry := `rime_facts.work.units, proof := `Rime.Facts.units_spec
+    domain := "every work and rates whose every rate is a rate (RatesOk)"
+    trusts := chainStages },
+  { entry := `rime_facts.work.latency_bound, proof := `Rime.Facts.latency_bound_spec
+    domain := "every work, target, held: f64 and rates whose every rate is a rate (RatesOk)"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture"] },
+  { entry := `rime_facts.work.spanned, proof := `Rime.Facts.spanned_spec
+    domain := "every work and latency: Option<f64>"
+    trusts := chainStages },
+  { entry := `rime_facts.work.step_latency, proof := `Rime.Facts.step_latency_spec
+    domain := "every target and device: bool"
+    trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.chained, proof := `Rime.Facts.chained_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ readsNonZeroU32 ++ reads ["barrier_seconds", "copy_latency",
+      "fence_latency", "kernel_step_seconds", "mma_latency", "product_latency", "store_latency",
+      "store_reduce_latency"] ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.path, proof := `Rime.Facts.path_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ readsNonZeroU32 ++ reads ["barrier_seconds", "copy_latency",
+      "fence_latency", "kernel_step_seconds", "mma_latency", "product_latency", "step_seconds",
+      "store_latency", "store_reduce_latency"] ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.waited_whole, proof := `Rime.Facts.waited_whole_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ reads ["copy_latency"] },
+  { entry := `rime_facts.work.grouped_for_flags, proof := `Rime.Facts.grouped_for_flags_spec
+    domain := "every unit seconds and both flags" },
+  { entry := `rime_facts.work.grouped, proof := `Rime.Facts.grouped_spec
+    domain := "every unit seconds and target"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
+  { entry := `rime_facts.work.overlapped, proof := `Rime.Facts.overlapped_spec
+    domain := "every unit seconds, target and waited: f64"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] ++
+      [`core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.core_computed, proof := `Rime.Facts.core_computed_spec
+    domain := "every work and prepared target (PricedOk)"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
+  { entry := `rime_facts.work.copy_exposed, proof := `Rime.Facts.copy_exposed_spec
+    domain := "every copied, ran: f64 and prepared target (PricedOk)"
+    trusts := targetTypes },
+  { entry := `rime_facts.work.walked, proof := `Rime.Facts.walked_spec
+    domain := "every work and prepared target (PricedOk)"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
+      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
+      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.seconds, proof := `Rime.Facts.seconds_spec
+    domain := "every work and prepared target (PricedOk)"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
+      "launch_seconds", "mma_latency", "product_latency", "step_seconds", "store_latency",
+      "store_reduce_latency"] ++ [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.sharing, proof := `Rime.Facts.sharing_spec
+    domain := "every programs, resident: i64 and target"
+    trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ targetTypes },
+  { entry := `rime_facts.work.streamed, proof := `Rime.Facts.streamed_spec
+    domain := "every bytes: f64, busiest: i64, bandwidth: Rate (RateOk) and multiprocessors: \
+      NonZeroU32"
+    trusts := readsNonZeroU32 ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.Serial.hidden, proof := `Rime.Facts.hidden_spec
+    domain := "every serial schedule and tensor, issue: f64"
+    trusts := readsNonZeroU64 ++ atLeastOne },
+  { entry := `rime_facts.work.launch_seconds, proof := `Rime.Facts.launch_seconds_spec
+    domain := "every work, programs, resident: i64, warps: f64, serial schedule and prepared \
+      target (PricedOk)"
+    trusts := readsNonZeroU64 ++ atLeastOne ++ widensNonZeroU32 ++ targetTypes ++
+      inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture", "barrier_seconds",
+      "clocks", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds", "launch_seconds",
+      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
+      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY, `core.num.I64.saturating_mul,
+      `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul, `instInhabitedClocked,
+      `instInhabitedClocked.default] },
+  -- Schedules.
+  { entry := `rime_facts.work.FusedSchedule.pieces, proof := `Rime.Facts.fused_pieces_spec
+    domain := "every fused schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes ++ reads ["fixed_seconds"] },
+  { entry := `rime_facts.work.FusedSchedule.spanned, proof := `Rime.Facts.fused_spanned_spec
+    domain := "every fused schedule and work"
+    trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.FusedSchedule.price, proof := `Rime.Facts.fused_price_spec
+    domain := "every fused schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes ++ reads ["fixed_seconds", "kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.FusedSchedule.tiebreak, proof := `Rime.Facts.fused_tiebreak_spec
+    domain := "every fused schedule and work"
+    trusts := targetTypes },
+  { entry := `rime_facts.work.FusedSchedule.unpriced, proof := `Rime.Facts.fused_unpriced_spec
+    domain := "every fused schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes ++ reads ["fixed_seconds", "kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.WalkSchedule.pieces, proof := `Rime.Facts.walk_pieces_spec
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
+  { entry := `rime_facts.work.WalkSchedule.spanned, proof := `Rime.Facts.walk_spanned_spec
+    domain := "every walk schedule and work"
+    trusts := targetTypes ++ readsNonZeroU32 ++ reads ["barrier_seconds", "copy_latency",
+      "fence_latency", "kernel_step_seconds", "mma_latency", "product_latency", "step_seconds",
+      "store_latency", "store_reduce_latency"] ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.WalkSchedule.price, proof := `Rime.Facts.walk_price_spec
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
+      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
+      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.WalkSchedule.tiebreak, proof := `Rime.Facts.walk_tiebreak_spec
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes },
+  { entry := `rime_facts.work.WalkSchedule.unpriced, proof := `Rime.Facts.walk_unpriced_spec
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
+    trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.cheaper_values, proof := `Rime.Facts.cheaper_values_spec
+    domain := "every two values and their unpriced slices" },
+  -- Operation forms.
+  { entry := `rime_facts.work.mosaic_division, proof := `Rime.Facts.mosaic_division_spec
+    domain := "the work"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.ieee_division, proof := `Rime.Facts.ieee_division_spec
+    domain := "the work"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.polynomial_form, proof := `Rime.Facts.polynomial_form_spec
+    domain := "every primitive name"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `Str.Insts.CoreCmpPartialEqStr.eq, `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.kernel_form, proof := `Rime.Facts.kernel_form_spec
+    domain := "every kind and primitive name"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `Str.Insts.CoreCmpPartialEqStr.eq, `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.xla_form, proof := `Rime.Facts.xla_form_spec
+    domain := "every primitive name"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `Str.Insts.CoreCmpPartialEqStr.eq, `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.conversion_form, proof := `Rime.Facts.conversion_form_spec
+    domain := "every source and destination dtype name"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `Str.Insts.CoreCmpPartialEqStr.eq, `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.software_division_work, proof := `Rime.Facts.software_division_work_spec
+    domain := "every is_cuda_mp and kind"
+    trusts := chainStages ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
+  { entry := `rime_facts.work.tpu_passes, proof := `Rime.Facts.tpu_passes_spec
+    domain := "every precision name"
+    trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] },
+  { entry := `rime_facts.work.tpu_algorithm_precision, proof := `Rime.Facts.tpu_algorithm_precision_spec
+    domain := "every preset name"
+    trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] },
+  { entry := `rime_facts.work.mode_work_field, proof := `Rime.Facts.mode_work_field_spec
+    domain := "every mode"
+    trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] }
+]
+
+/-- The module that declares `n`, where it is an extracted one. -/
+def extractedModule? (env : Environment) (n : Name) : Option Name := do
+  let idx ← env.getModuleIdxFor? n
+  let mod ← env.header.moduleNames[idx.toNat]?
+  guard (extracted.any (·.isPrefixOf mod))
+  pure mod
+
+/-- The constants a declaration names: its type's, its value's, and an inductive's constructors. -/
+def named (ci : ConstantInfo) : Array Name :=
+  let inner := match ci with
+    | .defnInfo v => v.value.getUsedConstants
+    | .thmInfo v => v.value.getUsedConstants
+    | .opaqueInfo v => v.value.getUsedConstants
+    | .inductInfo v => v.ctors.toArray
+    | _ => #[]
+  ci.type.getUsedConstants ++ inner
+
+/-- Whether `n` is a program the extraction made: a definition in an extracted module, not an
+external model, whose value is a computation (`Result`). -/
+def isProgram (env : Environment) (n : Name) : Bool :=
+  match extractedModule? env n, env.find? n with
+  | some mod, some (.defnInfo v) =>
+    !externalModels.contains mod && v.type.getForallBody.isAppOf ``Aeneas.Std.Result
+  | _, _ => false
+
+/-- Whether `n` is the proof library's own: declared in a `Rime` module the extraction did not
+make. -/
+def inLibrary (env : Environment) (n : Name) : Bool := Id.run do
+  let some idx := env.getModuleIdxFor? n | return false
+  let some mod := env.header.moduleNames[idx.toNat]? | return false
+  return (`Rime).isPrefixOf mod && !extracted.any (·.isPrefixOf mod)
+
+/-- The programs a theorem's statement runs: the extracted programs it names, and those the proof
+library's definitions it names call (a fold of `add`), the library followed, the programs not. -/
+def statedPrograms (env : Environment) (stmt : Expr) : NameSet := Id.run do
+  let mut seen : NameSet := {}
+  let mut found : NameSet := {}
+  let mut todo := stmt.getUsedConstants
+  while h : 0 < todo.size do
+    let n := todo[todo.size - 1]
+    todo := todo.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    if isProgram env n then
+      found := found.insert n
+    else if inLibrary env n then
+      if let some ci := env.find? n then todo := todo ++ named ci
+  return found
+
+/-- The external models `entry` reaches, following the extraction's own declarations only, and
+whether any declaration it reaches divides by IEEE division itself rather than through the
+interpretation (`Division.quot`). -/
+def reached (env : Environment) (entry : Name) : NameSet × Bool := Id.run do
+  let mut seen : NameSet := {}
+  let mut models : NameSet := {}
+  let mut divides := false
+  let mut todo := #[entry]
+  while h : 0 < todo.size do
+    let n := todo[todo.size - 1]
+    todo := todo.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    let some mod := extractedModule? env n | continue
+    if externalModels.contains mod && !n.isInternal then models := models.insert n
+    if let some ci := env.find? n then
+      let uses := named ci
+      if uses.contains ``Aeneas.Std.IEEEFloat.div then divides := true
+      todo := todo ++ uses
+  return (models, divides)
+
+/-- Whether `entry` takes the division interpretation. -/
+def takesDivision (env : Environment) (entry : Name) : Bool :=
+  match env.find? entry with
+  | some ci => ci.type.getUsedConstants.contains ``Aeneas.Std.Division
+  | none => false
+
+/-- `proof` instantiated at a division and its lawfulness, where it is well typed. -/
+def instantiates (proof : Name) (division lawful : Name) : MetaM Bool := do
+  let ci ← getConstInfo proof
+  let e := mkAppN (mkConst proof (ci.levelParams.map Level.param)) #[mkConst division, mkConst lawful]
+  try
+    Meta.check e
+    return true
+  catch _ => return false
+
+run_cmd do
+  let env ← getEnv
+  let mut failures : Array MessageData := #[]
+  for (mod, data) in env.header.moduleNames.zip env.header.moduleData do
+    if extracted.any (·.isPrefixOf mod) then
+      for c in data.constants do
+        if c matches .axiomInfo _ then
+          failures := failures.push m!"{mod} declares the axiom {c.name}"
+  for g in guarantees do
+    let some (.thmInfo thm) := env.find? g.proof
+      | failures := failures.push m!"{g.entry}: its guarantee's theorem {g.proof} does not exist"
+    unless thm.type.getUsedConstants.contains g.entry do
+      failures := failures.push m!"{g.entry}: {g.proof} states nothing of it"
+    for a in ← collectAxioms g.proof do
+      unless leanAxioms.contains a do
+        failures := failures.push m!"{g.entry}: {g.proof} rests on the axiom {a}"
+    -- The programs the statement runs are exactly the entry and its declared others; the models
+    -- and any direct IEEE division are those of all of them.
+    let roots := g.entry :: g.runs
+    let stated := statedPrograms env thm.type
+    for n in stated do
+      unless roots.contains n do
+        failures := failures.push m!"{g.entry}: {g.proof} runs {n}, which its guarantee does not \
+          declare among its programs {roots}"
+    for n in g.runs do
+      unless stated.contains n do
+        failures := failures.push m!"{g.entry}: its guarantee declares {n}, which {g.proof} does \
+          not run"
+    let mut models : NameSet := {}
+    let mut divides := false
+    for n in roots do
+      let (m, d) := reached env n
+      for x in m do
+        models := models.insert x
+      divides := divides || d
+    let unlisted := models.toList.filter (!g.trusts.contains ·)
+    let unreached := g.trusts.filter (!models.contains ·)
+    unless unlisted.isEmpty && unreached.isEmpty do
+      failures := failures.push m!"{g.entry}: reaches the external models {models.toList}, but its \
+        guarantee trusts {g.trusts} (unlisted {unlisted}, unreached {unreached})"
+    if divides then
+      failures := failures.push m!"{g.entry}: reaches IEEE division other than through `Division`"
+    if takesDivision env g.entry then
+      for (division, lawful) in [(``Aeneas.Std.Division.exact, ``Aeneas.Std.Division.exact_lawful),
+          (``Aeneas.Std.Division.strict, ``Aeneas.Std.Division.strict_lawful)] do
+        unless ← liftTermElabM (instantiates g.proof division lawful) do
+          failures := failures.push m!"{g.entry}: {g.proof} does not hold at {division}"
+      match env.find? (g.entry ++ `agree) with
+      | some (.thmInfo _) =>
+        for a in ← collectAxioms (g.entry ++ `agree) do
+          unless leanAxioms.contains a do
+            failures := failures.push m!"{g.entry}: its agreement rests on the axiom {a}"
+      | _ => failures := failures.push m!"{g.entry}: takes a division but has no agreement"
+  unless failures.isEmpty do
+    throwError MessageData.joinSep failures.toList "\n"
+  logInfo m!"{guarantees.length} guarantees audited"
+
+end Rime.Audit

@@ -1,0 +1,15 @@
+--start-from=rime_algebra::validate::kernel::broadcast2
+--start-from=rime_algebra::validate::kernel::select_shape
+--start-from=rime_algebra::validate::kernel::clamp_shape
+--start-from=rime_algebra::validate::kernel::reduce_shape
+--start-from=rime_algebra::validate::kernel::transpose_shape
+--start-from=rime_algebra::validate::kernel::squeeze_shape
+--start-from=rime_algebra::validate::kernel::broadcast_in_dim_shape
+--start-from=rime_algebra::validate::kernel::reshape_shape
+--start-from=rime_algebra::validate::kernel::dot_shape
+--start-from=rime_algebra::validate::kernel::check_layout
+--start-from=rime_algebra::validate::kernel::type_term_dag
+--start-from=rime_algebra::validate::kernel::sort_dag
+--start-from=rime_algebra::validate::replay::check_cert
+--start-from=rime_algebra::validate::choice::check_choice
+--start-from=rime_algebra::validate::optimal::check_optimal

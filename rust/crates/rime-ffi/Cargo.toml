@@ -1,0 +1,17 @@
+[package]
+name = "rime-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+blake3.workspace = true
+rime-canon = { path = "../rime-canon" }
+rime-facts = { path = "../rime-facts" }
+rime-fs = { path = "../rime-fs" }
+rime-ptx = { path = "../rime-ptx" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

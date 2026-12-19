@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rime-facts",
+    "crates/rime-canon",
+    "crates/rime-fs",
+    "crates/rime-algebra",
+    "crates/rime-highs",
+    "crates/rime-ptx",
+    "crates/rime-ffi",
+    "crates/rime-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Ashish Kumar Singh <ashishkmr472@gmail.com>"]
+
+[workspace.dependencies]
+blake3 = "1.8"
+pyo3 = { version = "0.24", features = ["abi3-py312"] }
+thiserror = "2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(charon)'] }
+
+[workspace.lints.clippy]
+all = "warn"
+
+# Kani (tools/kani.sh reads this manifest): harnesses may stub what Lean proves, #[kani::stub].
+[workspace.metadata.kani.unstable]
+stubbing = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"

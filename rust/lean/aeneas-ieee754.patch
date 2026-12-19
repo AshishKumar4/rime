@@ -1,0 +1,532 @@
+Rust floats in Aeneas's Lean backend, carried on Aeneas b89ab1eb38812ae8d668fae9974bbb92ca3eb37f (its
+nightly-2026.12.15 release) by tools/aeneas_lean.sh, which builds Aeneas from that commit with this patch.
+
+Upstream Aeneas translates no f32 or f64 (AeneasVerif/aeneas#828). This patch translates their literals
+(by bit pattern), arithmetic (+ - * %, which cannot fail; / as `Division.quot`, a call of the division
+interpretation each generated file takes through the section variable the new -lean-variable option
+declares), negation, comparisons, IEEE equality, casts to and from integers and between formats, and
+the f64 methods and trait impls whose results Rust determines up to a NaN's sign and payload, to the
+IEEE 754 model in rust/lean/Rime/Float/Model.lean, which generated files import through the new
+-lean-import option; it maps neither max nor min (either zero of
+a +0/-0 tie, each evaluation) nor to_bits. It also numbers a trait's parent clauses that name the same
+trait (core's ZeroablePrimitive, behind NonZero, has two Copy clauses), which upstream extracts as two
+fields of one name, and names no variable as a namespace of a global (a parameter `work` captured
+`work.spread`, which Lean read as its field). Delete it once an Aeneas release translates floats to a
+model with that semantics and does both.
+
+diff -r a/src/Config.ml b/src/Config.ml
+--- a/src/Config.ml
++++ b/src/Config.ml
+@@ -46,6 +46,21 @@
+ 
+ let set_subdir (s : string) : unit = subdir := Some s
+ 
++(** Lean modules every generated file imports after [Aeneas], in order: the
++    models of the primitives the project provides itself (for instance its
++    IEEE 754 float model). *)
++let lean_imports : string list ref = ref []
++
++let add_lean_import (m : string) : unit = lean_imports := !lean_imports @ [ m ]
++
++(** Lean section variables every generated file declares inside its namespace,
++    in order: the parameters the project's models of primitives take (for
++    instance the interpretation of float division). *)
++let lean_variables : string list ref = ref []
++
++let add_lean_variable (v : string) : unit =
++  lean_variables := !lean_variables @ [ v ]
++
+ (** If [true], we do not generate code and simply borrow-check the program
+     instead. This allows us to relax some sanity checks which are present in the
+     symbolic execution only to make sure we will be able to generate the pure
+diff -r a/src/Main.ml b/src/Main.ml
+--- a/src/Main.ml
++++ b/src/Main.ml
+@@ -105,6 +105,14 @@
+         Arg.String set_subdir,
+         " Extract the files in a sub-folder; this option has an impact on the \
+          import paths of the generated files" );
++      ( "-lean-import",
++        Arg.String add_lean_import,
++        " Import this Lean module in every generated file, after Aeneas \
++         (repeatable)" );
++      ( "-lean-variable",
++        Arg.String add_lean_variable,
++        " Declare this Lean section variable in every generated file's \
++         namespace (repeatable)" );
+       ( "-use-lean-modules",
+         Arg.Bool (fun b -> use_lean_modules := b),
+         " Emit Lean files using the module system (default: true). Pass \
+diff -r a/src/Translate.ml b/src/Translate.ml
+--- a/src/Translate.ml
++++ b/src/Translate.ml
+@@ -1371,6 +1371,10 @@
+         if !Config.use_lean_modules then "public import" else "import"
+       in
+       Printf.fprintf out "%s Aeneas\n" import_kw;
++      (* Add the modules every generated file imports ([-lean-import]) *)
++      List.iter
++        (fun m -> Printf.fprintf out "%s %s\n" import_kw m)
++        !Config.lean_imports;
+       (* Add the custom imports *)
+       List.iter
+         (fun m -> Printf.fprintf out "%s %s\n" import_kw m)
+@@ -1417,7 +1421,15 @@
+       (* If we are inside the namespace: declare it *)
+       if fi.in_namespace then Printf.fprintf out "\nnamespace %s\n" fi.namespace;
+       (* We might need to open the namespace *)
+-      if fi.open_namespace then Printf.fprintf out "open %s\n" fi.namespace
++      if fi.open_namespace then Printf.fprintf out "open %s\n" fi.namespace;
++      (* Declare the section variables every generated file takes ([-lean-variable]) *)
++      List.iter
++        (fun v -> Printf.fprintf out "variable %s\n" v)
++        !Config.lean_variables;
++      (* A section variable is an interpretation the definitions take, not a
++         global instance missing *)
++      if !Config.lean_variables <> [] then
++        Printf.fprintf out "set_option linter.concreteInstances false\n"
+   | HOL4 ->
+       Printf.fprintf out "open primitivesLib divDefLib\n";
+       (* Add the custom imports and includes *)
+diff -r a/src/extract/Extract.ml b/src/extract/Extract.ml
+--- a/src/extract/Extract.ml
++++ b/src/extract/Extract.ml
+@@ -475,6 +475,19 @@
+              in
+              let tgt = integer_type_to_string tgt in
+              (cast_str, None, Some tgt)
++         | (TInt _ | TUInt _), TFloat fty when backend () = Lean ->
++             let cast_str =
++               match src with
++               | TInt _ -> "IEEEFloat.ofIScalar"
++               | _ -> "IEEEFloat.ofUScalar"
++             in
++             (cast_str, None, Some (float_format_name span fty))
++         | TFloat _, TInt ity when backend () = Lean ->
++             ("IEEEFloat.toIScalar", None, Some ("." ^ int_name (Signed ity)))
++         | TFloat _, TUInt uty when backend () = Lean ->
++             ("IEEEFloat.toUScalar", None, Some ("." ^ int_name (Unsigned uty)))
++         | TFloat _, TFloat fty when backend () = Lean ->
++             ("IEEEFloat.convert", None, Some (float_format_name span fty))
+          | TInt _, TBool | TUInt _, TBool ->
+              (* This is not allowed by rustc: the way of doing it in Rust is: [x != 0] *)
+              [%craise] span "Unexpected cast: integer to bool"
+@@ -566,7 +579,7 @@
+     (extract_expr : inside:bool -> texpr -> unit) (fmt : F.formatter)
+     ~(inside : bool) (unop : unop) (arg : texpr) : unit =
+   match unop with
+-  | Not _ | Neg _ | ArrayToSlice ->
++  | Not _ | Neg _ | FloatNeg _ | ArrayToSlice ->
+       let unop = unop_name unop in
+       if inside then F.pp_print_string fmt "(";
+       F.pp_print_string fmt unop;
+@@ -592,6 +605,18 @@
+   if inside then F.pp_print_string fmt "(";
+   (* Some binary operations have a special notation depending on the backend *)
+   (match (backend (), binop) with
++  | Lean, (Eq (TLiteral (TFloat _)) | Ne (TLiteral (TFloat _))) ->
++      (* Rust's float equality is IEEE equality (NaN is unequal to itself, [+0]
++         equals [-0]): the model's [BEq], never the propositional equality of
++         bit patterns *)
++      extract_expr ~inside:true arg0;
++      F.pp_print_space fmt ();
++      F.pp_print_string fmt
++        (match binop with
++        | Eq _ -> "=="
++        | _ -> "!=");
++      F.pp_print_space fmt ();
++      extract_expr ~inside:true arg1
+   | HOL4, (Eq _ | Ne _)
+   | (FStar | Coq | Lean), (Eq _ | Lt _ | Le _ | Ne _ | Ge _ | Gt _)
+   | (FStar | Lean), (BoolAnd | BoolOr)
+@@ -2706,16 +2731,29 @@
+   let clause_names =
+     match builtin_info with
+     | None ->
+-        List.map
+-          (fun (c : trait_param) ->
+-            let name = ctx_compute_trait_parent_clause_name ctx trait_decl c in
+-            (* Add a prefix if necessary *)
+-            let name =
+-              if !record_fields_short_names then name
+-              else ctx_compute_trait_decl_name ctx trait_decl ^ name
+-            in
+-            (c.clause_id, name))
+-          trait_decl.parent_clauses
++        let names =
++          List.map
++            (fun (c : trait_param) ->
++              let name = ctx_compute_trait_parent_clause_name ctx trait_decl c in
++              (* Add a prefix if necessary *)
++              let name =
++                if !record_fields_short_names then name
++                else ctx_compute_trait_decl_name ctx trait_decl ^ name
++              in
++              (c.clause_id, name))
++            trait_decl.parent_clauses
++        in
++        (* Two parent clauses can name the same trait (`Copy` of [Self] and of an
++           associated type): number the repeats, as fields must differ *)
++        let _, names =
++          List.fold_left_map
++            (fun seen (cid, name) ->
++              let n = Option.value ~default:0 (List.assoc_opt name seen) in
++              ( (name, n + 1) :: List.remove_assoc name seen,
++                (cid, if n = 0 then name else name ^ string_of_int n) ))
++            [] names
++        in
++        names
+     | Some info ->
+         [%cassert] trait_decl.item_meta.span
+           (List.length trait_decl.parent_clauses
+diff -r a/src/extract/ExtractBase.ml b/src/extract/ExtractBase.ml
+--- a/src/extract/ExtractBase.ml
++++ b/src/extract/ExtractBase.ml
+@@ -941,6 +941,10 @@
+       match backend () with
+       | Lean -> "-."
+       | _ -> int_name int_ty ^ "_neg")
++  | FloatNeg _ -> (
++      match backend () with
++      | Lean -> "IEEEFloat.neg"
++      | _ -> raise (Failure "Floats are only supported by the Lean backend"))
+   | ArrayToSlice -> (
+       match backend () with
+       | Lean -> "Std.Array.to_slice"
+@@ -977,8 +981,24 @@
+   | BoolAnd -> "bool_and"
+   | BoolOr -> "bool_or"
+   | BoolXor -> "bool_xor"
++  | (FloatAdd _ | FloatSub _ | FloatMul _ | FloatDiv _ | FloatRem _)
++    when backend () <> Lean ->
++      raise (Failure "Floats are only supported by the Lean backend")
++  | FloatAdd _ -> "IEEEFloat.add"
++  | FloatSub _ -> "IEEEFloat.sub"
++  | FloatMul _ -> "IEEEFloat.mul"
++  | FloatDiv _ -> "Division.quot"
++  | FloatRem _ -> "IEEEFloat.rem"
+   | _ -> raise (Failure "Unreachable")
+ 
++(** The Lean model's name of a float type's IEEE 754 format. *)
++let float_format_name (span : Meta.span) (fty : float_type) : string =
++  match fty with
++  | F32 -> "binary32"
++  | F64 -> "binary64"
++  | F16 | F128 ->
++      [%craise] span "Only f32 and f64 are supported by the Lean float model"
++
+ let dyn_constructor () = "Dyn.mk" (* TODO: backends other than Lean *)
+ let dyn_ty = "Dyn"
+ 
+@@ -2112,12 +2132,18 @@
+   basename ^ string_of_int i
+ 
+ let basename_to_unique (ctx : extraction_ctx) (name : string) =
++  let names_set = ctx.names_maps.names_map.names_set in
+   let collision s =
+     (* Note that we ignore the "unsafe" names which contain in particular
+        field names: we want to allow using field names for variables if
+        the backend allows such collisions *)
+-    StringSet.mem s ctx.names_maps.names_map.names_set
++    StringSet.mem s names_set
+     || StringSet.mem s ctx.names_maps.strict_names_map.names_set
++    (* A variable named as a namespace of a global would capture the global's
++       qualified references: a local [work] reads [work.spread] as its field *)
++    || StringSet.exists
++         (fun n -> String.starts_with ~prefix:(s ^ ".") n)
++         names_set
+   in
+   basename_to_unique_aux collision name_append_index name
+ 
+diff -r a/src/extract/ExtractBuiltinLean.ml b/src/extract/ExtractBuiltinLean.ml
+--- a/src/extract/ExtractBuiltinLean.ml
++++ b/src/extract/ExtractBuiltinLean.ml
+@@ -197,6 +197,19 @@
+ 
+ let lean_builtin_funs =
+   [
++    (* The IEEE 754 float model the extracting project provides (Dew: rust/lean/Rime/Float/Model.lean).
++       Only operations whose every result Rust determines up to a NaN's sign and payload: not
++       [max]/[min] (either zero of a [+0]/[-0] tie, each evaluation), not [to_bits] (a NaN's bits) *)
++    mk_fun "core::f64::{f64}::abs" "core.f64.abs" ~can_fail:false;
++    mk_fun "core::f64::{f64}::is_nan" "core.f64.is_nan" ~can_fail:false;
++    mk_fun "core::f64::{f64}::is_infinite" "core.f64.is_infinite"
++      ~can_fail:false;
++    mk_fun "core::f64::{f64}::is_finite" "core.f64.is_finite" ~can_fail:false;
++    mk_fun "core::f64::{f64}::from_bits" "core.f64.from_bits" ~can_fail:false;
++    mk_fun "core::clone::impls::{core::clone::Clone<f64>}::clone"
++      "core.clone.impls.CloneF64.clone" ~can_fail:false;
++    mk_fun "core::cmp::impls::{core::cmp::PartialEq<f64, f64>}::eq"
++      "core.cmp.impls.PartialEqF64.eq";
+     (* file: "Aeneas/Std/Alloc/Alloc.lean", line: 15 *)
+     mk_fun "alloc::alloc::{core::clone::Clone<alloc::alloc::Global>}::clone"
+       "alloc.alloc.CloneGlobal.clone";
+@@ -1614,6 +1627,10 @@
+ 
+ let lean_builtin_trait_impls =
+   [
++    (* The IEEE 754 float model the extracting project provides (Dew: rust/lean/Rime/Float/Model.lean) *)
++    mk_trait_impl "core::clone::Clone<f64>" "core.clone.CloneF64";
++    mk_trait_impl "core::marker::Copy<f64>" "core.marker.CopyF64";
++    mk_trait_impl "core::cmp::PartialEq<f64, f64>" "core.cmp.PartialEqF64";
+     (* file: "Aeneas/Std/Core/Borrow.lean", line: 27 *)
+     mk_trait_impl "core::borrow::Borrow<@T, @T>" "core.borrow.Borrow.Blanket";
+     (* file: "Aeneas/Std/Core/Core.lean", line: 127 *)
+diff -r a/src/extract/ExtractTypes.ml b/src/extract/ExtractTypes.ml
+--- a/src/extract/ExtractTypes.ml
++++ b/src/extract/ExtractTypes.ml
+@@ -100,6 +100,17 @@
+           if inside then F.pp_print_string fmt ")")
+   | VStr s -> extract_str span ~inside fmt s
+   | VPureString s -> extract_pure_string fmt s
++  | VFloat { float_ty = (F32 | F64) as fty; float_bits; _ }
++    when backend () = Lean ->
++      (* The literal's exact bit pattern, never its decimal spelling *)
++      let name, width =
++        match fty with
++        | F32 -> ("F32", 32)
++        | _ -> ("F64", 64)
++      in
++      F.pp_print_string fmt
++        ("(" ^ name ^ ".ofBits " ^ Z.to_string float_bits ^ "#"
++       ^ string_of_int width ^ ")")
+   | VChar _ | VFloat _ | VByteStr _ ->
+       [%admit_raise] span
+         "Float, string, non-ASCII chars and byte string literals are \
+diff -r a/src/interp/InterpExpressions.ml b/src/interp/InterpExpressions.ml
+--- a/src/interp/InterpExpressions.ml
++++ b/src/interp/InterpExpressions.ml
+@@ -106,6 +106,9 @@
+   (* Scalar, boolean... *)
+   | TBool, VBool v -> { value = VLiteral (VBool v); ty = TScalar ty }
+   | TChar, VChar v -> { value = VLiteral (VChar v); ty = TScalar ty }
++  | TFloat fty, VFloat fv ->
++      [%sanity_check] span (fv.float_ty = fty);
++      { value = VLiteral (VFloat fv); ty = TScalar ty }
+   | TInteger (Signed int_ty), VScalar (SignedInteger (sv_ty, _) as sv) ->
+       (* Check the type and the ranges *)
+       [%sanity_check] span (int_ty = sv_ty);
+@@ -983,6 +986,7 @@
+         | Not, (TScalar (TInteger (Unsigned _)) as lty) -> lty
+         | Neg OPanic, (TScalar (TInteger (Signed _)) as lty) -> lty
+         | Neg OPanic, (TScalar (TInteger (Unsigned _)) as lty) -> lty
++        | Neg _, (TScalar (TFloat _) as lty) -> lty
+         | Cast (CastScalar tgt_ty), _ -> TScalar tgt_ty
+         | Cast (CastUnsize (ty1, _, _)), ty0 ->
+             (* If the following function succeeds, then it means the cast is well-formed
+@@ -1024,6 +1028,12 @@
+     (v1 : tvalue) (v2 : tvalue) (ctx : eval_ctx) : (tvalue, eval_error) result =
+   (* Equality check binops (Eq, Ne) accept values from a wide variety of types.
+    * The remaining binops only operate on scalars. *)
++  (match v1.ty with
++  | TScalar (TFloat _) ->
++      (* Structural equality of floats is not IEEE equality (NaN, signed zeros):
++         floats are only translated symbolically. *)
++      [%craise] span "Concrete evaluation of floating-point operations"
++  | _ -> ());
+   if binop = Eq || binop = Ne then (
+     (* Equality operations *)
+     [%cassert] span (v1.ty = v2.ty)
+@@ -1188,6 +1198,15 @@
+                  than the operand *)
+               TScalar (integer_as_scalar int_ty1)
+           | Ne | Eq -> [%craise] span "Unreachable")
++      | TScalar (TFloat fty1), TScalar (TFloat fty2) -> (
++          [%sanity_check] span (fty1 = fty2);
++          match binop with
++          | Lt | Le | Ge | Gt -> TScalar TBool
++          | Add _ | Sub _ | Mul _ | Div _ | Rem _ -> TScalar (TFloat fty1)
++          | _ ->
++              [%craise] span
++                ("Unsupported floating-point operation: "
++               ^ binop_to_string binop))
+       | _ -> [%craise] span "Invalid inputs for binop"
+   in
+   let res_sv = { sv_id = res_sv_id; sv_ty = res_sv_ty } in
+diff -r a/src/interp/Invariants.ml b/src/interp/Invariants.ml
+--- a/src/interp/Invariants.ml
++++ b/src/interp/Invariants.ml
+@@ -389,6 +389,7 @@
+       [%sanity_check] span (sv_ty = int_ty)
+   | VScalar (UnsignedInteger (sv_ty, _)), TInteger (Unsigned int_ty) ->
+       [%sanity_check] span (sv_ty = int_ty)
++  | VFloat fv, TFloat fty -> [%sanity_check] span (fv.float_ty = fty)
+   | VBool _, TBool | VChar _, TChar -> ()
+   | _ -> [%craise] span "Erroneous typing"
+ 
+diff -r a/src/pure/PrintPure.ml b/src/pure/PrintPure.ml
+--- a/src/pure/PrintPure.ml
++++ b/src/pure/PrintPure.ml
+@@ -907,12 +907,14 @@
+   match unop with
+   | Not _ -> "¬"
+   | Neg _ -> "-"
++  | FloatNeg fty -> "-::<" ^ float_type_to_string fty ^ ">"
+   | Cast kind -> cast_kind_to_string env kind
+   | ArrayToSlice -> "array_to_slice"
+ 
+ let binop_to_string (env : fmt_env) (binop : binop) =
+   let int_ty_to_string int_ty = "::<" ^ integer_type_to_string int_ty ^ ">" in
+   let lit_ty_to_string lit_ty = "::<" ^ literal_type_to_string lit_ty ^ ">" in
++  let float_ty_to_string fty = "::<" ^ float_type_to_string fty ^ ">" in
+   let int_tys_to_string int_ty0 int_ty1 =
+     "::<"
+     ^ integer_type_to_string int_ty0
+@@ -949,6 +951,11 @@
+       ^ ".>>"
+       ^ int_tys_to_string int_ty0 int_ty1
+   | Cmp int_ty -> "cmp" ^ int_ty_to_string int_ty
++  | FloatAdd fty -> "+" ^ float_ty_to_string fty
++  | FloatSub fty -> "-" ^ float_ty_to_string fty
++  | FloatMul fty -> "*" ^ float_ty_to_string fty
++  | FloatDiv fty -> "/" ^ float_ty_to_string fty
++  | FloatRem fty -> "%" ^ float_ty_to_string fty
+   | BoolAnd -> "&&"
+   | BoolOr -> "||"
+   | BoolXor -> "^^"
+diff -r a/src/pure/Pure.ml b/src/pure/Pure.ml
+--- a/src/pure/Pure.ml
++++ b/src/pure/Pure.ml
+@@ -654,6 +654,12 @@
+   | Shl of overflow_mode * integer_type * integer_type
+   | Shr of overflow_mode * integer_type * integer_type
+   | Cmp of integer_type
++  | FloatAdd of float_type
++  | FloatSub of float_type
++  | FloatMul of float_type
++  | FloatDiv of float_type
++  | FloatRem of float_type
++      (** IEEE 754 arithmetic: it cannot fail, its exceptional results are values. *)
+   | BoolAnd
+       (** Boolean conjunction. Used to translate Rust [a & b] on booleans. *)
+   | BoolOr
+@@ -1212,6 +1218,7 @@
+ type unop =
+   | Not of integer_type option
+   | Neg of integer_type
++  | FloatNeg of float_type
+   | Cast of cast_kind
+   | ArrayToSlice
+ 
+diff -r a/src/pure/PureMicroPassesAnnots.ml b/src/pure/PureMicroPassesAnnots.ml
+--- a/src/pure/PureMicroPassesAnnots.ml
++++ b/src/pure/PureMicroPassesAnnots.ml
+@@ -303,7 +303,7 @@
+               | Fun fid -> begin compute_known_tys_from_fun_id qualif fid end
+               | Unop unop -> begin
+                   match unop with
+-                  | Not _ | Neg _ | Cast _ | ArrayToSlice ->
++                  | Not _ | Neg _ | FloatNeg _ | Cast _ | ArrayToSlice ->
+                       (known_f_ty, known_args_tys, false)
+                 end
+               | Binop _ -> (known_f_ty, known_args_tys, false)
+diff -r a/src/pure/PureMicroPassesGeneral.ml b/src/pure/PureMicroPassesGeneral.ml
+--- a/src/pure/PureMicroPassesGeneral.ml
++++ b/src/pure/PureMicroPassesGeneral.ml
+@@ -722,7 +722,7 @@
+ (** A helper predicate *)
+ let lift_unop (unop : unop) : bool =
+   match unop with
+-  | Not None -> false
++  | Not None | FloatNeg _ -> false
+   | Not (Some _) | Neg _ | Cast _ | ArrayToSlice -> true
+ 
+ (** A helper predicate *)
+@@ -733,6 +733,7 @@
+   match binop with
+   | Eq _ | Lt _ | Le _ | Ne _ | Ge _ | Gt _ | BoolAnd | BoolOr | BoolXor ->
+       false
++  | FloatAdd _ | FloatSub _ | FloatMul _ | FloatDiv _ | FloatRem _ -> false
+   | BitXor _
+   | BitAnd _
+   | BitOr _
+diff -r a/src/pure/PureUtils.ml b/src/pure/PureUtils.ml
+--- a/src/pure/PureUtils.ml
++++ b/src/pure/PureUtils.ml
+@@ -2851,7 +2851,8 @@
+   | Shl (OWrap, _, _)
+   | Shr (OWrap, _, _)
+   | BoolAnd | BoolOr | BoolXor | Cmp _ -> false
+-  | Div _ | Rem _ | Add _ | Sub _ | Mul _ | Shl _ | Shr _ -> true
++  | FloatAdd _ | FloatSub _ | FloatMul _ | FloatRem _ -> false
++  | FloatDiv _ | Div _ | Rem _ | Add _ | Sub _ | Mul _ | Shl _ | Shr _ -> true
+ 
+ let mk_bool_not (b : texpr) : texpr =
+   let qualif =
+diff -r a/src/symbolic/SymbolicToPureExpressions.ml b/src/symbolic/SymbolicToPureExpressions.ml
+--- a/src/symbolic/SymbolicToPureExpressions.ml
++++ b/src/symbolic/SymbolicToPureExpressions.ml
+@@ -557,19 +557,17 @@
+     | S.Unop (E.Neg overflow) -> (
+         match args with
+         | [ arg ] ->
+-            let int_ty = ty_as_integer ctx.span arg.ty in
+-            (* Note that negation can lead to an overflow and thus fail (it
+-             * is thus monadic) *)
+-            let effect_info =
+-              {
+-                can_fail = overflow <> OWrap;
+-                can_diverge = false;
+-                is_rec = false;
+-              }
++            (* Integer negation can overflow and thus fail (it is monadic);
++               float negation flips the sign bit and cannot fail. *)
++            let unop, can_fail =
++              match arg.ty with
++              | TLiteral (TFloat fty) -> (FloatNeg fty, false)
++              | _ -> (Neg (ty_as_integer ctx.span arg.ty), overflow <> OWrap)
+             in
++            let effect_info = { can_fail; can_diverge = false; is_rec = false } in
+             let ctx, dest = fresh_var_for_symbolic_value call.dest ctx in
+             let dest = mk_tpat_from_fvar dest_mplace dest in
+-            (ctx, Unop (Neg int_ty), effect_info, args, [], dest)
++            (ctx, Unop unop, effect_info, args, [], dest)
+         | _ -> [%craise] ctx.span "Unreachable")
+     | S.Unop (E.Cast kind) -> begin
+         let arg_ty =
+@@ -648,9 +646,21 @@
+               args];
+         match args with
+         | [ arg0; arg1 ] ->
++            (* IEEE 754 operations cannot fail: their exceptional results are values. A
++               division is a call of the division interpretation, which may (a strict one
++               fails on a zero divisor). *)
++            let float_ty =
++              match arg0.ty with
++              | TLiteral (TFloat fty) -> Some fty
++              | _ -> None
++            in
+             let effect_info =
+               {
+-                can_fail = ExpressionsUtils.binop_can_fail binop;
++                can_fail =
++                  (match (float_ty, binop) with
++                  | Some _, Expressions.Div _ -> true
++                  | Some _, _ -> false
++                  | None, _ -> ExpressionsUtils.binop_can_fail binop);
+                 can_diverge = false;
+                 is_rec = false;
+               }
+@@ -671,6 +681,13 @@
+               lit_ty0
+             in
+             let binop =
++              match (float_ty, binop) with
++              | Some fty, Expressions.Add _ -> FloatAdd fty
++              | Some fty, Expressions.Sub _ -> FloatSub fty
++              | Some fty, Expressions.Mul _ -> FloatMul fty
++              | Some fty, Expressions.Div _ -> FloatDiv fty
++              | Some fty, Expressions.Rem _ -> FloatRem fty
++              | _, binop -> (
+               match binop with
+               | Expressions.BitXor ->
+                   if arg0.ty = TLiteral TBool then BoolXor
+@@ -704,7 +721,7 @@
+                   let ty0 = ty_as_integer ctx.span arg0.ty in
+                   let ty1 = ty_as_integer ctx.span arg1.ty in
+                   Shr (om, ty0, ty1)
+-              | Expressions.Cmp -> Cmp (get_single_int_ty ())
++              | Expressions.Cmp -> Cmp (get_single_int_ty ()))
+             in
+             (ctx, Binop binop, effect_info, args, [], dest)
+         | _ -> [%craise] ctx.span "Unreachable")

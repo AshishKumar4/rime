@@ -1,0 +1,26 @@
+name = "rime"
+defaultTargets = ["Rime"]
+
+[[require]]
+name = "aeneas"
+git = { url = "https://github.com/AeneasVerif/aeneas", subDir = "backends/lean" }
+rev = "b89ab1eb38812ae8d668fae9974bbb92ca3eb37f"
+
+# The proofs: theorems over the extracted crates, the float model, and the audit of every guarantee.
+[[lean_lib]]
+name = "Rime"
+leanOptions = { warningAsError = true }
+
+# Aeneas's extraction of each crate's pinned chain (tools/aeneas_lean.sh), with the models of the
+# external functions it calls.
+[[lean_lib]]
+name = "RimeFacts"
+srcDir = "Generated"
+
+[[lean_lib]]
+name = "RimeCanon"
+srcDir = "Generated"
+
+[[lean_lib]]
+name = "RimeAlgebra"
+srcDir = "Generated"

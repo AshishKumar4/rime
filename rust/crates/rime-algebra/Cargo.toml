@@ -1,0 +1,27 @@
+[package]
+name = "rime-algebra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+kani-pure = [
+    "blake3/pure",
+    "blake3/no_sse2",
+    "blake3/no_sse41",
+    "blake3/no_avx2",
+    "blake3/no_avx512",
+]
+
+[dependencies]
+blake3.workspace = true
+rime-canon = { path = "../rime-canon" }
+rime-facts = { path = "../rime-facts" }
+rime-fs = { path = "../rime-fs" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

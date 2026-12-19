@@ -1,0 +1,15 @@
+[package]
+name = "rime-ptx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+blake3.workspace = true
+rime-facts = { path = "../rime-facts" }
+rime-fs = { path = "../rime-fs" }
+thiserror.workspace = true
+
+[lints]
+workspace = true
