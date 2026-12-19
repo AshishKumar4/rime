@@ -1,0 +1,51 @@
+---
+title: Crates, targets, and Python API
+description: Reference for Rime workspace crates, TargetSm variants, Python _rime exports, and verification commands.
+---
+
+## Workspace crates (`rust/Cargo.toml`)
+
+| Crate | Path | Safety / Verification | Role |
+|---|---|---|---|
+| `rime-facts` | `rust/crates/rime-facts` | `#![forbid(unsafe_code)]`, Lean 4, Kani | `TargetSm`, SKU catalog, provenance, `Work`/`Rates`/`Chain` pricing |
+| `rime-canon` | `rust/crates/rime-canon` | `#![forbid(unsafe_code)]`, Lean 4, Kani | `CanonArena`, Region DAG IR, Merkle keys |
+| `rime-algebra` | `rust/crates/rime-algebra` | `#![forbid(unsafe_code)]`, Lean 4, Kani | Typed e-graph, proof tracks, MILP, `validate::choice::check_choice` |
+| `rime-ptx` | `rust/crates/rime-ptx` | `#![forbid(unsafe_code)]` | PTX emission, `ptxas` runner, ELF64 CUBIN/SASS inspection |
+| `rime-fs` | `rust/crates/rime-fs` | Audited OS boundary, Miri | Root-anchored handle-relative no-follow I/O, atomic publication |
+| `rime-highs` | `rust/crates/rime-highs` | Audited C-API FFI | Static MIT HiGHS MILP oracle (untrusted; validated by `rime-algebra`) |
+| `rime-ffi` | `rust/crates/rime-ffi` | Audited FFI, Miri | XLA FFI v0.5 runtime, `.rimekb` bundles, `ImageRegistry` |
+| `rime-py` | `rust/crates/rime-py` | PyO3 `abi3-py312` | `_rime` Python extension module |
+
+## Explicit `TargetSm` variants (`rime-facts`)
+
+Target architectures are never promoted silently (`Sm90` never promotes to `Sm90a`; unknown compute capabilities return `FactsError`):
+
+- **NVIDIA GPUs:** `Sm75` (Turing), `Sm80` / `Sm86` / `Sm87` (Ampere), `Sm89` (Ada), `Sm90` / `Sm90a` (Hopper), `Sm100` / `Sm100a` / `Sm103` / `Sm103a` (Blackwell / Blackwell Ultra), `Sm110` / `Sm110a`, `Sm120` / `Sm120a` / `Sm121` / `Sm121a` (Workstation/Consumer Blackwell).
+- **TPUs:** `TpuV2`, `TpuV3`, `TpuV4`, `TpuV5e`, `TpuV5p`, `TpuV6e`, `Tpu7x`.
+
+## Python `_rime` extension exports (`rime-py`)
+
+Key classes and functions exposed by `_rime`:
+
+- **Canonicalization & IR:** `CanonSession`, `RegionBuilder`, `CANON_NODE_KINDS`, `blake3_array_fingerprint`, `blake3_domain_bytes`, `blake3_file`, `derive_target_artifact_key`, `fresh_local_exec_key`.
+- **Hardware facts & pricing:** registered via `facts_py` (`target_by_generation`, `catalog_targets`, `Work`, `Rates`, `Chain`).
+- **E-graph & proofs:** registered via `algebra_py`, `algebra_proofs_py`, and `native_algebra_py`.
+- **PTX, CUBIN & bundles:** `emit_gemm_bf16_leaf`, `gemm_leaf_grid`, `probe_ptxas_binary`, `assemble_and_inspect`, `inspect_cubin_bytes`, `export_kernel_bundle`, `install_kernel_bundle`, `inspect_kernel_bundle`, `install_verified_image`, `has_verified_image`.
+- **XLA FFI & persistent cache:** `ffi_handler_capsule`, `encode_launch_descriptor`, `decode_launch_descriptor`, `set_persistent_cache_dir`, `install_schedule_ref`, `lookup_schedule_ref_verified`, `ffi_probe_snapshot`.
+
+## Verification commands
+
+```sh
+# Rust clippy and release test suite
+cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace --release
+
+# Lean 4 Charon/Aeneas extraction diff + proof build + Rime.Audit
+sh tools/aeneas_lean.sh
+
+# Kani bounded model checking
+sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts --locked
+
+# Miri undefined-behavior checks
+sh tools/miri.sh
+```

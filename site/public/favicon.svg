@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Rime">
+  <defs>
+    <linearGradient id="rime-fav-c" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a5f3fc"/>
+      <stop offset="0.52" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#08111a"/>
+  <g transform="translate(128 128) scale(2.2)">
+    <polygon points="0,-42 36,-21 36,21 0,42 -36,21 -36,-21" fill="url(#rime-fav-c)"/>
+    <path d="M0,-42 V42 M-36,-21 L36,21 M36,-21 L-36,21" stroke="#08111a" stroke-width="2.8" stroke-linecap="round"/>
+    <polygon points="0,-16 14,-8 14,8 0,16 -14,8 -14,-8" fill="#08111a"/>
+    <polygon points="0,-9 8,-4.5 8,4.5 0,9 -8,4.5 -8,-4.5" fill="#a5f3fc"/>
+  </g>
+</svg>

@@ -1,0 +1,333 @@
+/* Landing page styles for rime.dewml.dev */
+
+html[data-template='splash'] {
+	--sl-content-width: 72rem;
+}
+
+.rm-landing {
+	max-width: 70rem;
+	margin: 0 auto;
+	padding: 2.5rem 0 4rem;
+}
+
+.rm-hero {
+	display: grid;
+	grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+	gap: 2.5rem;
+	align-items: center;
+	padding: 2.5rem 0 3.25rem;
+	border-bottom: 1px solid var(--rime-rule);
+}
+
+@media (max-width: 56rem) {
+	.rm-hero {
+		grid-template-columns: 1fr;
+		padding: 1.5rem 0 2.5rem;
+	}
+}
+
+.rm-eyebrow {
+	font-family: var(--rime-font-mono);
+	font-size: 0.78rem;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: var(--rime-accent-text);
+	margin-bottom: 0.9rem;
+}
+
+.rm-hero h1 {
+	font-size: clamp(2.1rem, 4.4vw, 3.25rem);
+	line-height: 1.08;
+	letter-spacing: -0.035em;
+	font-weight: 700;
+	color: var(--sl-color-white);
+	margin: 0 0 1.1rem;
+}
+
+.rm-lead {
+	font-size: 1.08rem;
+	line-height: 1.65;
+	color: var(--sl-color-gray-2);
+	margin: 0 0 1.75rem;
+	max-width: 39rem;
+}
+
+.rm-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem;
+}
+
+.rm-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.45rem;
+	padding: 0.62rem 1.15rem;
+	border-radius: 0.5rem;
+	font-size: 0.9rem;
+	font-weight: 600;
+	text-decoration: none;
+	border: 1px solid var(--rime-rule);
+	color: var(--sl-color-white);
+	background: var(--rime-surface-raised);
+	transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.rm-btn:hover {
+	border-color: var(--sl-color-accent);
+}
+
+.rm-btn-primary {
+	background: var(--rime-accent-fill);
+	border-color: var(--rime-accent-fill);
+	color: #f4f9fd;
+}
+
+.rm-btn-primary:hover {
+	background: #0369a1;
+	border-color: #0369a1;
+}
+
+.rm-terminal {
+	background: var(--rime-surface);
+	border: 1px solid var(--rime-rule);
+	border-radius: 0.75rem;
+	overflow: hidden;
+}
+
+.rm-terminal-bar {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	padding: 0.55rem 0.95rem;
+	border-bottom: 1px solid var(--rime-rule);
+	font-family: var(--rime-font-mono);
+	font-size: 0.75rem;
+	color: var(--rime-muted);
+}
+
+.rm-terminal pre {
+	margin: 0;
+	padding: 1.05rem 1.15rem;
+	overflow-x: auto;
+	font-family: var(--rime-font-mono);
+	font-size: 0.8rem;
+	line-height: 1.65;
+	color: var(--sl-color-gray-1);
+}
+
+.rm-terminal .cmd {
+	color: var(--rime-accent-text);
+}
+
+.rm-terminal .dim {
+	color: var(--rime-muted);
+}
+
+.rm-stats {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 1.25rem;
+	padding: 2rem 0;
+	border-bottom: 1px solid var(--rime-rule);
+}
+
+@media (max-width: 48rem) {
+	.rm-stats {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+.rm-stat-value {
+	font-size: 1.65rem;
+	font-weight: 700;
+	letter-spacing: -0.025em;
+	color: var(--sl-color-white);
+	font-family: var(--rime-font-mono);
+}
+
+.rm-stat-label {
+	font-size: 0.84rem;
+	color: var(--rime-muted);
+	margin-top: 0.2rem;
+}
+
+.rm-section {
+	padding: 2.75rem 0;
+	border-bottom: 1px solid var(--rime-rule);
+}
+
+.rm-section:last-child {
+	border-bottom: 0;
+}
+
+.rm-section h2 {
+	font-size: 1.45rem;
+	letter-spacing: -0.02em;
+	font-weight: 650;
+	color: var(--sl-color-white);
+	margin: 0 0 0.5rem;
+}
+
+.rm-section-sub {
+	color: var(--rime-muted);
+	margin: 0 0 1.75rem;
+	max-width: 46rem;
+	font-size: 0.96rem;
+}
+
+.rm-pipeline {
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 0.85rem;
+}
+
+@media (max-width: 58rem) {
+	.rm-pipeline {
+		grid-template-columns: 1fr;
+	}
+}
+
+.rm-stage {
+	background: var(--rime-surface);
+	border: 1px solid var(--rime-rule);
+	border-radius: 0.65rem;
+	padding: 1rem 1.05rem;
+}
+
+.rm-stage-num {
+	font-family: var(--rime-font-mono);
+	font-size: 0.74rem;
+	color: var(--rime-accent-text);
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+}
+
+.rm-stage h3 {
+	font-size: 0.95rem;
+	font-weight: 650;
+	color: var(--sl-color-white);
+	margin: 0.35rem 0 0.45rem;
+	font-family: var(--rime-font-mono);
+}
+
+.rm-stage p {
+	margin: 0;
+	font-size: 0.84rem;
+	line-height: 1.55;
+	color: var(--sl-color-gray-2);
+}
+
+.rm-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 1.25rem;
+}
+
+@media (max-width: 48rem) {
+	.rm-grid {
+		grid-template-columns: 1fr;
+	}
+}
+
+.rm-card {
+	background: var(--rime-surface);
+	border: 1px solid var(--rime-rule);
+	border-radius: 0.7rem;
+	padding: 1.35rem 1.4rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.65rem;
+}
+
+.rm-card h3 {
+	font-size: 1.05rem;
+	font-weight: 650;
+	color: var(--sl-color-white);
+	margin: 0;
+}
+
+.rm-card p {
+	margin: 0;
+	font-size: 0.92rem;
+	line-height: 1.6;
+	color: var(--sl-color-gray-2);
+}
+
+.rm-card code {
+	font-family: var(--rime-font-mono);
+	font-size: 0.8rem;
+	background: var(--sl-color-bg-inline-code);
+	padding: 0.1rem 0.35rem;
+	border-radius: 0.25rem;
+}
+
+.rm-card a.rm-link {
+	margin-top: auto;
+	padding-top: 0.35rem;
+	font-size: 0.86rem;
+	font-weight: 600;
+	color: var(--rime-accent-text);
+	text-decoration: none;
+}
+
+.rm-card a.rm-link:hover {
+	text-decoration: underline;
+}
+
+.rm-table-wrap {
+	overflow-x: auto;
+	border: 1px solid var(--rime-rule);
+	border-radius: 0.65rem;
+	background: var(--rime-surface);
+}
+
+.rm-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 0.88rem;
+}
+
+.rm-table th,
+.rm-table td {
+	text-align: left;
+	padding: 0.7rem 1rem;
+	border-bottom: 1px solid var(--rime-rule);
+}
+
+.rm-table tr:last-child td {
+	border-bottom: 0;
+}
+
+.rm-table th {
+	font-weight: 600;
+	color: var(--sl-color-white);
+	background: var(--rime-surface-raised);
+}
+
+.rm-table td {
+	color: var(--sl-color-gray-2);
+}
+
+.rm-table code {
+	font-family: var(--rime-font-mono);
+	font-size: 0.82rem;
+	color: var(--rime-accent-text);
+}
+
+.rm-footer-links {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 1.5rem;
+	font-size: 0.9rem;
+}
+
+.rm-footer-links a {
+	color: var(--rime-accent-text);
+	text-decoration: none;
+	font-weight: 500;
+}
+
+.rm-footer-links a:hover {
+	text-decoration: underline;
+}

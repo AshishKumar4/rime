@@ -1,0 +1,73 @@
+/* Rime colors and typography: frost-slate sister palette to dewml.dev. */
+
+:root {
+	--rime-font: var(--font-geist);
+	--rime-font-mono: var(--font-geist-mono);
+	--sl-font: var(--rime-font);
+	--sl-font-mono: var(--rime-font-mono);
+	--sl-line-height: 1.7;
+	--sl-content-width: 48rem;
+	--sl-sidebar-width: 17.5rem;
+
+	--sl-color-white: #eef7fc;
+	--sl-color-gray-1: #d4e4f0;
+	--sl-color-gray-2: #a5c0d6;
+	--sl-color-gray-3: #7191ab;
+	--sl-color-gray-4: #48647d;
+	--sl-color-gray-5: #1f364a;
+	--sl-color-gray-6: #0e1a26;
+	--sl-color-black: #08111a;
+
+	--sl-color-accent: #38bdf8;
+	--sl-color-accent-low: #0a2c44;
+	--sl-color-accent-high: #a5f3fc;
+
+	--sl-color-bg-nav: #08111a;
+	--sl-color-bg-sidebar: #08111a;
+	--sl-color-bg-inline-code: #122435;
+	--sl-color-hairline: #15283a;
+	--sl-color-hairline-light: #1c344a;
+	--sl-color-hairline-shade: #040a10;
+
+	--rime-surface: #0d1824;
+	--rime-surface-raised: #122131;
+	--rime-rule: #1c344a;
+	--rime-muted: #8bacc6;
+	--rime-accent-text: #7dd3fc;
+	--rime-accent-fill: #0284c7;
+}
+
+:root[data-theme='light'] {
+	--sl-color-white: #0c2033;
+	--sl-color-gray-1: #163047;
+	--sl-color-gray-2: #2d4c66;
+	--sl-color-gray-3: #4e6e89;
+	--sl-color-gray-4: #7b99b2;
+	--sl-color-gray-5: #c6dced;
+	--sl-color-gray-6: #e6f1fa;
+	--sl-color-gray-7: #f2f8fd;
+	--sl-color-black: #fbfdff;
+
+	--sl-color-accent: #0284c7;
+	--sl-color-accent-low: #dff2fe;
+	--sl-color-accent-high: #075985;
+
+	--sl-color-bg-nav: #fbfdff;
+	--sl-color-bg-sidebar: #fbfdff;
+	--sl-color-bg-inline-code: #e7f2fa;
+	--sl-color-hairline: #ddebf5;
+	--sl-color-hairline-light: #d2e4f2;
+	--sl-color-hairline-shade: #cadfec;
+
+	--rime-surface: #f1f7fc;
+	--rime-surface-raised: #ffffff;
+	--rime-rule: #d2e4f2;
+	--rime-muted: #4b6c87;
+	--rime-accent-text: #0369a1;
+	--rime-accent-fill: #0284c7;
+}
+
+body {
+	font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+	-webkit-font-smoothing: antialiased;
+}
