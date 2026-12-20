@@ -63,13 +63,39 @@ impl PyCompiledRuleset {
     }
 }
 
-/// Exposes the closed schema ID tables (`ctors`, `funcs`, `rels`) from `rime_algebra::schema`
-/// as Python `dict[str, int]` so Python builders hold zero hardcoded ID tables.
+/// Closed wire discriminants for typed DAG node definitions (`parse_typed_nodes`),
+/// typed seed facts (`parse_typed_seeds`), and decoded `CheckedDag` payloads (`checked_dag_to_py`).
+/// Exported through `algebra_schema_ids()` so Python builders/decoders hold zero hardcoded tags.
+const NODE_TAG_INT: u8 = 0;
+const NODE_TAG_FLOAT: u8 = 1;
+const NODE_TAG_STR: u8 = 2;
+const NODE_TAG_INT_VEC: u8 = 3;
+const NODE_TAG_TERM_VEC: u8 = 4;
+const NODE_TAG_CTOR: u8 = 5;
+
+const SEED_TAG_SET: u8 = 0;
+const SEED_TAG_FACT: u8 = 1;
+const SEED_TAG_UNION: u8 = 2;
+
+const DAG_TAG_INT: u8 = 0;
+const DAG_TAG_FLOAT: u8 = 1;
+const DAG_TAG_STR: u8 = 2;
+const DAG_TAG_VEC_EMPTY: u8 = 3;
+const DAG_TAG_VEC_OF: u8 = 4;
+const DAG_TAG_CTOR: u8 = 5;
+const DAG_TAG_PRIM_CTOR: u8 = 6;
+
+/// Exposes the closed schema ID tables (`ctors`, `ctor_sorts`, `funcs`, `rels`) and wire
+/// discriminants (`node_tags`, `seed_tags`, `dag_tags`) from `rime_algebra::schema` so Python
+/// constructors, builders, and decoders hold zero hardcoded ID tables or tags.
 #[pyfunction]
 fn algebra_schema_ids<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let ctors = PyDict::new(py);
+    let ctor_sorts = PyDict::new(py);
     for (idx, ctor) in ALL_CTORS.iter().enumerate() {
-        ctors.set_item(ctor.sig().name, idx as u8)?;
+        let sig = ctor.sig();
+        ctors.set_item(sig.name, idx as u8)?;
+        ctor_sorts.set_item(sig.name, sig.ret.name())?;
     }
     let funcs = PyDict::new(py);
     for (idx, func) in ALL_FUNCS.iter().enumerate() {
@@ -79,10 +105,33 @@ fn algebra_schema_ids<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     for (idx, rel) in ALL_RELS.iter().enumerate() {
         rels.set_item(rel.sig().name, idx as u8)?;
     }
+    let node_tags = PyDict::new(py);
+    node_tags.set_item("Int", NODE_TAG_INT)?;
+    node_tags.set_item("Float", NODE_TAG_FLOAT)?;
+    node_tags.set_item("Str", NODE_TAG_STR)?;
+    node_tags.set_item("IntVec", NODE_TAG_INT_VEC)?;
+    node_tags.set_item("TermVec", NODE_TAG_TERM_VEC)?;
+    node_tags.set_item("Ctor", NODE_TAG_CTOR)?;
+    let seed_tags = PyDict::new(py);
+    seed_tags.set_item("Set", SEED_TAG_SET)?;
+    seed_tags.set_item("Fact", SEED_TAG_FACT)?;
+    seed_tags.set_item("Union", SEED_TAG_UNION)?;
+    let dag_tags = PyDict::new(py);
+    dag_tags.set_item("Int", DAG_TAG_INT)?;
+    dag_tags.set_item("Float", DAG_TAG_FLOAT)?;
+    dag_tags.set_item("Str", DAG_TAG_STR)?;
+    dag_tags.set_item("VecEmpty", DAG_TAG_VEC_EMPTY)?;
+    dag_tags.set_item("VecOf", DAG_TAG_VEC_OF)?;
+    dag_tags.set_item("Ctor", DAG_TAG_CTOR)?;
+    dag_tags.set_item("PrimCtor", DAG_TAG_PRIM_CTOR)?;
     let out = PyDict::new(py);
     out.set_item("ctors", ctors)?;
+    out.set_item("ctor_sorts", ctor_sorts)?;
     out.set_item("funcs", funcs)?;
     out.set_item("rels", rels)?;
+    out.set_item("node_tags", node_tags)?;
+    out.set_item("seed_tags", seed_tags)?;
+    out.set_item("dag_tags", dag_tags)?;
     Ok(out)
 }
 
@@ -95,38 +144,38 @@ fn parse_typed_nodes(py_nodes: &Bound<'_, PyList>) -> PyResult<Vec<TypedNodeDef>
         }
         let tag: u8 = tup.get_item(0)?.extract()?;
         let def = match tag {
-            0 => {
+            NODE_TAG_INT => {
                 if tup.len() != 2 {
                     return Err(val_err(format!("typed Int node {idx} expects 2 elements")));
                 }
                 TypedNodeDef::Int(tup.get_item(1)?.extract()?)
             }
-            1 => {
+            NODE_TAG_FLOAT => {
                 if tup.len() != 2 {
                     return Err(val_err(format!("typed Float node {idx} expects 2 elements")));
                 }
                 let val: f64 = tup.get_item(1)?.extract()?;
                 TypedNodeDef::Float(val.to_bits())
             }
-            2 => {
+            NODE_TAG_STR => {
                 if tup.len() != 2 {
                     return Err(val_err(format!("typed Str node {idx} expects 2 elements")));
                 }
                 TypedNodeDef::Str(tup.get_item(1)?.extract()?)
             }
-            3 => {
+            NODE_TAG_INT_VEC => {
                 if tup.len() != 2 {
                     return Err(val_err(format!("typed IntVec node {idx} expects 2 elements")));
                 }
                 TypedNodeDef::IntVec(tup.get_item(1)?.extract()?)
             }
-            4 => {
+            NODE_TAG_TERM_VEC => {
                 if tup.len() != 2 {
                     return Err(val_err(format!("typed TermVec node {idx} expects 2 elements")));
                 }
                 TypedNodeDef::TermVec(tup.get_item(1)?.extract()?)
             }
-            5 => {
+            NODE_TAG_CTOR => {
                 if tup.len() != 3 {
                     return Err(val_err(format!("typed Ctor node {idx} expects 3 elements")));
                 }
@@ -158,7 +207,7 @@ fn parse_typed_seeds(py_seeds: &Bound<'_, PyList>) -> PyResult<Vec<TypedSeed>> {
         }
         let tag: u8 = tup.get_item(0)?.extract()?;
         let seed = match tag {
-            0 => {
+            SEED_TAG_SET => {
                 if tup.len() != 4 {
                     return Err(val_err(format!("typed Set seed {idx} expects 4 elements")));
                 }
@@ -171,7 +220,7 @@ fn parse_typed_seeds(py_seeds: &Bound<'_, PyList>) -> PyResult<Vec<TypedSeed>> {
                 let val: usize = tup.get_item(3)?.extract()?;
                 TypedSeed::Set { func, args, val }
             }
-            1 => {
+            SEED_TAG_FACT => {
                 if tup.len() != 3 {
                     return Err(val_err(format!("typed Fact seed {idx} expects 3 elements")));
                 }
@@ -183,7 +232,7 @@ fn parse_typed_seeds(py_seeds: &Bound<'_, PyList>) -> PyResult<Vec<TypedSeed>> {
                 let args: Vec<usize> = tup.get_item(2)?.extract()?;
                 TypedSeed::Fact { rel, args }
             }
-            2 => {
+            SEED_TAG_UNION => {
                 if tup.len() != 3 {
                     return Err(val_err(format!(
                         "typed Union seed {idx} expects 3 elements"
@@ -328,25 +377,27 @@ pub(crate) fn checked_dag_to_py<'py>(
         let end = dag.child_indptr[idx + 1];
         let children = &dag.child_indices[start..end];
         match op {
-            CheckedOp::IntLit(v) => nodes.append((0u8, v))?,
-            CheckedOp::FloatLit(bits) => nodes.append((1u8, f64::from_bits(bits)))?,
+            CheckedOp::IntLit(v) => nodes.append((DAG_TAG_INT, v))?,
+            CheckedOp::FloatLit(bits) => nodes.append((DAG_TAG_FLOAT, f64::from_bits(bits)))?,
             CheckedOp::StrLit(sid) => {
                 let s_idx = sid as usize;
                 let s_start = dag.str_indptr[s_idx];
                 let s_end = dag.str_indptr[s_idx + 1];
                 let text = std::str::from_utf8(&dag.str_bytes[s_start..s_end])
                     .map_err(|err| val_err(format!("invalid UTF-8 in CheckedDag string: {err}")))?;
-                nodes.append((2u8, text))?;
+                nodes.append((DAG_TAG_STR, text))?;
             }
-            CheckedOp::VecEmpty => nodes.append((3u8,))?,
-            CheckedOp::VecOf => nodes.append((4u8, children.to_vec()))?,
+            CheckedOp::VecEmpty => nodes.append((DAG_TAG_VEC_EMPTY,))?,
+            CheckedOp::VecOf => nodes.append((DAG_TAG_VEC_OF, children.to_vec()))?,
             other => {
                 let (ctor, prim_str) = CtorId::from_checked_op(other).ok_or_else(|| {
                     val_err(format!("unmapped CheckedOp {other:?} in checked_dag_to_py"))
                 })?;
                 match prim_str {
-                    Some(prim) => nodes.append((6u8, ctor.sig().name, prim, children.to_vec()))?,
-                    None => nodes.append((5u8, ctor.sig().name, children.to_vec()))?,
+                    Some(prim) => {
+                        nodes.append((DAG_TAG_PRIM_CTOR, ctor.sig().name, prim, children.to_vec()))?
+                    }
+                    None => nodes.append((DAG_TAG_CTOR, ctor.sig().name, children.to_vec()))?,
                 }
             }
         }

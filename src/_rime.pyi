@@ -1254,8 +1254,12 @@ class RimeCompiledRuleset:
 
 class SchemaIdsDict(TypedDict):
     ctors: dict[str, int]
+    ctor_sorts: dict[str, str]
     funcs: dict[str, int]
     rels: dict[str, int]
+    node_tags: dict[str, int]
+    seed_tags: dict[str, int]
+    dag_tags: dict[str, int]
 
 class CheckedDagDict(TypedDict):
     root: int
