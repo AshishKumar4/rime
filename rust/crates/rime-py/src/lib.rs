@@ -3,20 +3,19 @@
 
 mod algebra_proofs_py;
 mod algebra_py;
+mod canon_py;
 mod facts_py;
 mod native_algebra_py;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use rime_canon::framing::{DigestWriter, from_hex, to_hex};
-use rime_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
-use rime_canon::keys::{ArtifactRecipe, LocalExecKey, SemanticKey, TargetArtifactKey};
+use rime_canon::framing::{from_hex, to_hex};
 use rime_canon::region::{
     Atom, Aval, AvalId, AxisMode, ConstBinding, EqnNode, MeshAxis, OpaqueBoundary,
     OpaqueBoundaryId, OpaqueKind, REGION_IR_VERSION, RegionArena, RegionBody, RegionId, VarId,
 };
-use rime_facts::{AssemblerFingerprint, TargetSm};
+use rime_facts::TargetSm;
 use rime_ffi::bundle::{
     BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
     LaunchRecord, parse_digest_hex,
@@ -38,131 +37,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-fn val_err(msg: impl ToString) -> PyErr {
+pub(crate) fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
 }
 
-fn parse_hash32(hex: &str) -> PyResult<[u8; 32]> {
+pub(crate) fn parse_hash32(hex: &str) -> PyResult<[u8; 32]> {
     from_hex(hex).ok_or_else(|| val_err(format!("expected 64-char hex digest, got {hex:?}")))
-}
-
-/// Native frozen namespace exposing every `rime_canon::graph::NodeKind` numeric tag directly
-/// from the single Rust `for_each_canon_node_kind!` declaration (zero Python tag duplication).
-#[pyclass(name = "CanonNodeKinds", module = "_rime", frozen)]
-pub struct PyCanonNodeKinds;
-
-macro_rules! impl_py_canon_node_kinds {
-    ( $( $variant:ident => ($const_name:ident, $str_name:literal, $tag:literal) ),* $(,)? ) => {
-        #[pymethods]
-        impl PyCanonNodeKinds {
-            $(
-                #[classattr]
-                const $const_name: u8 = NodeKind::$variant as u8;
-            )*
-        }
-    };
-}
-rime_canon::for_each_canon_node_kind!(impl_py_canon_node_kinds);
-
-/// Stateful per-session arena for unconditional `O(V + E + B)` canonical graph hashing.
-#[pyclass]
-struct CanonSession {
-    arena: CanonArena,
-}
-
-#[pymethods]
-impl CanonSession {
-    #[new]
-    fn new() -> Self {
-        Self {
-            arena: CanonArena::new(),
-        }
-    }
-
-    fn intern_or_alloc(
-        &mut self,
-        obj_key: u64,
-        policy_ctx: u64,
-        kind: u8,
-        payload: &[u8],
-    ) -> PyResult<(u32, bool)> {
-        let node_kind = NodeKind::from_u8(kind)
-            .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
-        let (id, is_new) = self
-            .arena
-            .intern_or_alloc(obj_key, policy_ctx, node_kind, payload)
-            .map_err(val_err)?;
-        Ok((id.0, is_new))
-    }
-
-    fn alloc_node(&mut self, kind: u8, payload: &[u8]) -> PyResult<u32> {
-        let node_kind = NodeKind::from_u8(kind)
-            .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
-        Ok(self.arena.alloc_node(node_kind, payload).map_err(val_err)?.0)
-    }
-
-    fn set_node_meta(&mut self, node: u32, kind: u8, payload: &[u8]) -> PyResult<()> {
-        let node_kind = NodeKind::from_u8(kind)
-            .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
-        self.arena
-            .set_node_meta(NodeId(node), node_kind, payload)
-            .map_err(val_err)
-    }
-
-    fn set_children(&mut self, node: u32, children: Vec<u32>) -> PyResult<()> {
-        let ids: Vec<NodeId> = children.into_iter().map(NodeId).collect();
-        self.arena.set_children(NodeId(node), &ids).map_err(val_err)
-    }
-
-    /// Finalizes the canonical `O(V + E + B)` versioned digest rooted at `root`.
-    /// Returns `(versioned_digest_str, stats_dict)`.
-    fn finalize<'py>(&self, py: Python<'py>, root: u32) -> PyResult<(String, Bound<'py, PyDict>)> {
-        let res = self.arena.finalize(NodeId(root)).map_err(val_err)?;
-        let stats = PyDict::new(py);
-        stats.set_item("version", res.version)?;
-        stats.set_item("nodes_visited", res.stats.nodes_visited)?;
-        stats.set_item("edges_visited", res.stats.edges_visited)?;
-        stats.set_item("acyclic_nodes", res.stats.acyclic_nodes)?;
-        stats.set_item("cyclic_nodes", res.stats.cyclic_nodes)?;
-        stats.set_item("encoded_bytes", res.stats.encoded_bytes)?;
-        stats.set_item("sort_comparisons", res.stats.sort_comparisons)?;
-        stats.set_item("unordered_cyclic_tie", usize::from(res.stats.unordered_cyclic_tie))?;
-        Ok((res.to_versioned_string(), stats))
-    }
-
-    /// Finalizes the canonical `O(V + E + B)` digest rooted at `root` and returns its raw 32-byte
-    /// BLAKE3 digest alongside its `version` tag.
-    fn finalize_digest_bytes<'py>(&self, py: Python<'py>, root: u32) -> PyResult<Bound<'py, PyBytes>> {
-        let res = self.arena.finalize(NodeId(root)).map_err(val_err)?;
-        Ok(PyBytes::new(py, &res.digest))
-    }
-
-    /// Bulk-finalizes all `roots` in ONE `O(V + E + B)` arena pass and returns `(digests, stats)`.
-    fn finalize_many_digest_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        roots: Vec<u32>,
-    ) -> PyResult<(Vec<Py<PyBytes>>, Bound<'py, PyDict>)> {
-        let ids: Vec<NodeId> = roots.into_iter().map(NodeId).collect();
-        let batch = self.arena.finalize_many(&ids).map_err(val_err)?;
-        let mut out = Vec::with_capacity(batch.digests.len());
-        for d in &batch.digests {
-            out.push(PyBytes::new(py, d).unbind());
-        }
-        let stats = PyDict::new(py);
-        stats.set_item("version", CANON_VERSION)?;
-        stats.set_item("nodes_visited", batch.stats.nodes_visited)?;
-        stats.set_item("edges_visited", batch.stats.edges_visited)?;
-        stats.set_item("acyclic_nodes", batch.stats.acyclic_nodes)?;
-        stats.set_item("cyclic_nodes", batch.stats.cyclic_nodes)?;
-        stats.set_item("encoded_bytes", batch.stats.encoded_bytes)?;
-        stats.set_item("sort_comparisons", batch.stats.sort_comparisons)?;
-        stats.set_item(
-            "unordered_cyclic_tie",
-            usize::from(batch.stats.unordered_cyclic_tie),
-        )?;
-        Ok((out, stats))
-    }
 }
 
 /// Arena builder for post-JAX-transform typed Region DAGs (`REGION_IR_VERSION = 2`).
@@ -364,84 +244,6 @@ impl RegionBuilder {
     fn boundary_count(&self) -> usize {
         self.arena.boundaries.len()
     }
-}
-
-/// Computes a length-delimited BLAKE3 digest over an array header (`dtype`, `shape`) + raw C-order bytes.
-#[pyfunction]
-fn blake3_array_fingerprint(dtype_name: &str, shape: Vec<i64>, raw_bytes: &[u8]) -> String {
-    let mut w = DigestWriter::new(b"dew.array.v1");
-    w.write_str(dtype_name);
-    w.write_u64(shape.len() as u64);
-    for dim in shape {
-        w.write_i64(dim);
-    }
-    w.write_bytes(raw_bytes);
-    let (digest, _) = w.finalize();
-    to_hex(&digest)
-}
-
-/// Computes a length-delimited BLAKE3 digest over raw bytes with an explicit domain tag.
-#[pyfunction]
-fn blake3_domain_bytes(domain: &str, data: &[u8]) -> String {
-    let mut w = DigestWriter::new(domain.as_bytes());
-    w.write_bytes(data);
-    let (digest, _) = w.finalize();
-    to_hex(&digest)
-}
-
-/// Computes the raw BLAKE3 digest of a file on disk without spawning any subprocess.
-#[pyfunction]
-fn blake3_file(path: &str) -> PyResult<String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|err| val_err(format!("failed opening {path:?} for BLAKE3 hash: {err}")))?;
-    let mut hasher = blake3::Hasher::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|err| val_err(format!("failed reading {path:?} for BLAKE3 hash: {err}")))?;
-    Ok(to_hex(hasher.finalize().as_bytes()))
-}
-
-/// Derives a complete `TargetArtifactKey` (recipe key) including schedule/layout/tile config,
-/// option/ABI/schema/rule revisions, and assembler binary fingerprint.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn derive_target_artifact_key(
-    semantic_key_hex: &str,
-    target_sm: &str,
-    target_facts_digest_hex: &str,
-    schedule_layout_digest_hex: &str,
-    compiler_options_digest_hex: &str,
-    abi_version: u32,
-    schema_version: u32,
-    rules_revision: u32,
-    assembler_version: (u32, u32, u32),
-    assembler_build_id: String,
-    assembler_binary_blake3_hex: &str,
-    assembler_flags: Vec<String>,
-) -> PyResult<String> {
-    let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
-    let asm = AssemblerFingerprint {
-        version: assembler_version,
-        build_id: assembler_build_id,
-        binary_blake3: parse_hash32(assembler_binary_blake3_hex)?,
-        flags: assembler_flags,
-    };
-    let recipe = ArtifactRecipe {
-        semantic_key: SemanticKey(parse_hash32(semantic_key_hex)?),
-        target_sm: sm,
-        target_facts_digest: parse_hash32(target_facts_digest_hex)?,
-        schedule_layout_digest: parse_hash32(schedule_layout_digest_hex)?,
-        compiler_options_digest: parse_hash32(compiler_options_digest_hex)?,
-        abi_version,
-        schema_version,
-        rules_revision,
-        assembler: &asm,
-    };
-    Ok(TargetArtifactKey::derive(&recipe).to_hex())
-}
-
-#[pyfunction]
-fn fresh_local_exec_key() -> u64 {
-    LocalExecKey::fresh().raw_process_local()
 }
 
 /// Emits pure-Rust PTX for Vertical Slice #1 BF16 GEMM leaf targeting an explicit `TargetSm`.
@@ -858,7 +660,6 @@ fn ffi_probe_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 
 #[pymodule]
 fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("CANON_VERSION", CANON_VERSION)?;
     m.add("REGION_IR_VERSION", REGION_IR_VERSION)?;
     m.add("BUNDLE_SCHEMA_VERSION", BUNDLE_SCHEMA_VERSION)?;
     m.add("LAUNCH_ABI_VERSION", LAUNCH_ABI_VERSION)?;
@@ -880,22 +681,9 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FLAG_TRANSPOSE_A", FLAG_TRANSPOSE_A)?;
     m.add("FLAG_TRANSPOSE_B", FLAG_TRANSPOSE_B)?;
 
-    let node_kinds = PyDict::new(m.py());
-    for &(name, tag) in NodeKind::ALL_TAGS {
-        node_kinds.set_item(name, tag)?;
-    }
-    m.add("CANON_NODE_KINDS", node_kinds)?;
-    m.add_class::<PyCanonNodeKinds>()?;
-    m.add("NODE_KINDS", Py::new(m.py(), PyCanonNodeKinds)?)?;
-
-    m.add_class::<CanonSession>()?;
+    canon_py::register_canon(m)?;
     m.add_class::<RegionBuilder>()?;
 
-    m.add_function(wrap_pyfunction!(blake3_array_fingerprint, m)?)?;
-    m.add_function(wrap_pyfunction!(blake3_domain_bytes, m)?)?;
-    m.add_function(wrap_pyfunction!(blake3_file, m)?)?;
-    m.add_function(wrap_pyfunction!(derive_target_artifact_key, m)?)?;
-    m.add_function(wrap_pyfunction!(fresh_local_exec_key, m)?)?;
     m.add_function(wrap_pyfunction!(emit_gemm_bf16_leaf, m)?)?;
     m.add_function(wrap_pyfunction!(gemm_leaf_grid, m)?)?;
     m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;

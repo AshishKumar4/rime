@@ -95,6 +95,7 @@ fn main() {
     }
     push_file(&rust_root, "crates/rime-py/src/algebra_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/algebra_proofs_py.rs", &mut algebra_files);
+    push_file(&rust_root, "crates/rime-py/src/canon_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/native_algebra_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/facts_py.rs", &mut algebra_files);
 

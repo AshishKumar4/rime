@@ -794,10 +794,11 @@ class CanonSession:
         self, obj_key: int, policy_ctx: int, kind: int, payload: bytes
     ) -> tuple[int, bool]: ...
     def alloc_node(self, kind: int, payload: bytes) -> int: ...
-    def set_node_meta(self, node_id: int, kind: int, payload: bytes) -> None: ...
-    def set_children(self, node_id: int, children: Sequence[int]) -> None: ...
-    def finalize(self, root_id: int) -> tuple[str, dict[str, int]]: ...
-    def finalize_digest_bytes(self, root_id: int) -> bytes: ...
+    def set_node_meta(self, node: int, kind: int, payload: bytes) -> None: ...
+    def set_children(self, node: int, children: Sequence[int]) -> None: ...
+    def finalize(self, root: int) -> tuple[str, dict[str, int]]: ...
+    def finalize_config_key(self, domain: str, root: int) -> str: ...
+    def finalize_digest_bytes(self, root: int) -> bytes: ...
     def finalize_many_digest_bytes(
         self, roots: Sequence[int]
     ) -> tuple[list[bytes], dict[str, int]]: ...
@@ -857,15 +858,56 @@ def derive_target_artifact_key(
     semantic_key_hex: str,
     target_sm: str,
     target_facts_digest_hex: str,
-    schedule_digest_hex: str,
-    options_digest_hex: str,
-    launch_abi_version: int,
-    bundle_schema_version: int,
-    rule_revision: int,
+    schedule_layout_digest_hex: str,
+    compiler_options_digest_hex: str,
+    abi_version: int,
+    schema_version: int,
+    rules_revision: int,
     assembler_version: tuple[int, int, int],
     assembler_build_id: str,
     assembler_binary_blake3_hex: str,
     assembler_flags: Sequence[str],
+) -> str: ...
+def derive_config_key(
+    domain: str, canon_version: int, canon_digest_hex: str, unordered_cyclic_tie: bool
+) -> str: ...
+def derive_program_binding_key(
+    program_text_digest: str,
+    in_tree_digest: str,
+    out_tree_digest: str,
+    arg_types: Sequence[str] = ...,
+    untold_attrs: Sequence[tuple[str, str]] = ...,
+    compiler_options: Sequence[tuple[str, str]] = ...,
+    hoisted_constant_digests: Sequence[str] = ...,
+) -> str: ...
+def derive_placed_program_key(
+    program_binding_hex: str, device_ids: Sequence[int]
+) -> str: ...
+def derive_rung_program_key(
+    record_version: int,
+    traced_digest: str,
+    code_digests: Sequence[str],
+    splits: Sequence[int],
+    mesh_shape: Sequence[tuple[str, int]],
+    target_key: str,
+    runtime_versions: Sequence[tuple[str, str]],
+    allocator_env: Sequence[tuple[str, str]],
+    remat_policy: str,
+) -> str: ...
+def derive_rung_record_key(
+    rung_program_hex: str,
+    device_limits: Sequence[str] = ...,
+    xla_flags: Sequence[str] = ...,
+) -> str: ...
+def derive_ahead_artifact_key(
+    generation: str,
+    device_count: int,
+    mesh_shape: Sequence[tuple[str, int]],
+    build_target_digest: str,
+    program_binding_hex: str,
+    kernel_bundle_digest_hex: str | None = None,
+    topology_digest: str | None = None,
+    xla_flags: Sequence[str] = ...,
 ) -> str: ...
 def fresh_local_exec_key() -> int: ...
 def emit_gemm_bf16_leaf(target_sm: str) -> str: ...
