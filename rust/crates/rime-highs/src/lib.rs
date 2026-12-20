@@ -1629,4 +1629,179 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn highs_oracle_plans_exact_heterogeneous_schedule_remat() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use rime_algebra::remat::{LiveSpan, RematProblem, RematUnit, evaluate_peak, plan_schedule_remat};
+
+        // 12-layer heterogeneous hybrid step (alternating Attention / GDN / MoE + scan stack +
+        // backward rematerialization intervals + unit recompute scratch) solved end to end through
+        // the real in-process HiGHS MILP oracle.
+        let mut spans = vec![LiveSpan {
+            storage_group: 0,
+            start: 0,
+            end: 30,
+            bytes: 1_000_000_000, // 1.0 GB fixed parameters / optimizer state
+            remat_unit: None,
+            forward_end: 30,
+            recompute_start: 30,
+            stack_group: None,
+            is_stack_fill: false,
+        }];
+        let mut units = Vec::new();
+        let mut dependencies = Vec::new();
+        for layer in 0u32..12 {
+            let t_start = layer + 1;
+            let t_bwd = 25 - layer;
+            let (sel_bytes, dot_bytes, sel_cost, dot_cost) = match layer % 3 {
+                0 => (180_000_000u64, 320_000_000u64, 0.8, 4.5), // Attention
+                1 => (220_000_000u64, 240_000_000u64, 1.1, 3.2), // GDN
+                _ => (260_000_000u64, 410_000_000u64, 1.4, 5.8), // MoE
+            };
+            let u_sel = units.len() as u32;
+            units.push(RematUnit {
+                recompute_cost: sel_cost,
+                recompute_scratch: Some((t_bwd - 1, t_bwd, 32_000_000)),
+                required_when_dropped: Vec::new(),
+            });
+            let u_dot = units.len() as u32;
+            units.push(RematUnit {
+                recompute_cost: dot_cost,
+                recompute_scratch: if layer == 11 {
+                    None
+                } else {
+                    Some((t_bwd - 1, t_bwd, 48_000_000))
+                },
+                required_when_dropped: Vec::new(),
+            });
+            dependencies.push((u_dot, u_sel));
+            spans.push(LiveSpan {
+                storage_group: 100 + u_sel,
+                start: t_start,
+                end: t_bwd,
+                bytes: sel_bytes,
+                remat_unit: Some(u_sel),
+                forward_end: t_start + 1,
+                recompute_start: t_bwd - 1,
+                stack_group: None,
+                is_stack_fill: false,
+            });
+            spans.push(LiveSpan {
+                storage_group: 100 + u_dot,
+                start: t_start,
+                end: t_bwd,
+                bytes: dot_bytes,
+                remat_unit: Some(u_dot),
+                forward_end: t_start + 1,
+                recompute_start: if layer == 11 { t_bwd } else { t_bwd - 1 },
+                stack_group: if layer == 11 { Some(7) } else { None },
+                is_stack_fill: false,
+            });
+        }
+        // Scan stack fill tied to layer 11's dot residual.
+        spans.push(LiveSpan {
+            storage_group: 999,
+            start: 0,
+            end: 25,
+            bytes: 350_000_000,
+            remat_unit: None,
+            forward_end: 25,
+            recompute_start: 25,
+            stack_group: Some(7),
+            is_stack_fill: true,
+        });
+
+        let problem = RematProblem {
+            spans,
+            units,
+            dependencies,
+            memory_budget_bytes: 3_600_000_000, // 3.6 GB budget vs ~7.9 GB keep-all peak
+        };
+        let plan = rime_algebra::remat::plan_schedule_remat_with_budget(
+            &problem,
+            HighsOracle::global(),
+            &[],
+            Some(8_192),
+        )
+        .unwrap();
+        assert!(plan.baseline_peak_bytes > 7_000_000_000);
+        assert!(plan.peak_bytes <= problem.memory_budget_bytes);
+
+        // Independent step-by-step brute-force replay (does NOT share `evaluate_peak`'s sweep!).
+        let stack7_unbuilt = plan.drop_units[23];
+        let mut unbuilt = BTreeSet::new();
+        if stack7_unbuilt {
+            unbuilt.insert(7u32);
+        }
+        let mut replay_peak: u64 = 0;
+        for t in 0u32..30 {
+            let mut per_group: BTreeMap<u32, u64> = BTreeMap::new();
+            for s in &problem.spans {
+                if s.stack_group.is_some_and(|st| unbuilt.contains(&st)) {
+                    continue;
+                }
+                let active = match s.remat_unit {
+                    Some(u) if plan.drop_units[u as usize] => {
+                        (t >= s.start && t < s.forward_end) || (t >= s.recompute_start && t < s.end)
+                    }
+                    _ => t >= s.start && t < s.end,
+                };
+                if active {
+                    let e = per_group.entry(s.storage_group).or_insert(0);
+                    *e = (*e).max(s.bytes);
+                }
+            }
+            let mut live: u64 = per_group.values().copied().sum();
+            for (u, unit) in problem.units.iter().enumerate() {
+                if plan.drop_units[u]
+                    && let Some((ss, se, sb)) = unit.recompute_scratch
+                    && t >= ss
+                    && t < se
+                {
+                    live += sb;
+                }
+            }
+            replay_peak = replay_peak.max(live);
+        }
+        assert_eq!(replay_peak, plan.peak_bytes);
+        let check = evaluate_peak(&problem, &plan.drop_units).unwrap();
+        assert_eq!(check.peak_bytes, plan.peak_bytes);
+        assert_eq!(check.recompute_cost, plan.recompute_cost);
+        // Should keep some expensive units rather than dropping everything (beating coarse full remat).
+        assert!(plan.drop_units.iter().any(|&d| !d));
+        assert!(plan.drop_units.iter().any(|&d| d));
+
+        // Verify exact HiGHS optimality certification on a staggered 2-unit problem through
+        // solve_lp + B&B (keep-all peak 270 at t=2..4; dropping unit 0 yields 190 <= 200).
+        let small = RematProblem {
+            spans: vec![
+                LiveSpan {
+                    storage_group: 0, start: 0, end: 7, bytes: 100,
+                    remat_unit: None, forward_end: 7, recompute_start: 7,
+                    stack_group: None, is_stack_fill: false,
+                },
+                LiveSpan {
+                    storage_group: 1, start: 1, end: 6, bytes: 80,
+                    remat_unit: Some(0), forward_end: 2, recompute_start: 5,
+                    stack_group: None, is_stack_fill: false,
+                },
+                LiveSpan {
+                    storage_group: 2, start: 2, end: 5, bytes: 90,
+                    remat_unit: Some(1), forward_end: 3, recompute_start: 4,
+                    stack_group: None, is_stack_fill: false,
+                },
+            ],
+            units: vec![
+                RematUnit { recompute_cost: 1.5, recompute_scratch: None, required_when_dropped: Vec::new() },
+                RematUnit { recompute_cost: 4.0, recompute_scratch: None, required_when_dropped: Vec::new() },
+            ],
+            dependencies: vec![],
+            memory_budget_bytes: 200,
+        };
+        let small_plan = plan_schedule_remat(&small, HighsOracle::global(), &[]).unwrap();
+        assert_eq!(small_plan.drop_units, vec![true, false]);
+        assert_eq!(small_plan.peak_bytes, 190);
+        assert!(small_plan.certified_optimal);
+    }
 }

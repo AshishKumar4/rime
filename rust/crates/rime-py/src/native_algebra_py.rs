@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use rime_algebra::egraph::compile::CompiledRuleset;
 use rime_algebra::egraph::driver::{
@@ -225,20 +225,30 @@ fn parse_extra_rulesets(
     Ok(out)
 }
 
-fn parse_milp_options(
-    options: Option<&Bound<'_, PyList>>,
+pub(crate) fn parse_milp_options(
+    options: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<(String, MilpOptionValue)>> {
-    let Some(list) = options else {
+    let Some(seq) = options else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::with_capacity(list.len());
-    for item in list.iter() {
-        let tup = item.downcast::<PyTuple>()?;
-        if tup.len() != 2 {
+    if seq.is_instance_of::<PyString>() || seq.is_instance_of::<PyBytes>() {
+        return Err(val_err("oracle_options must be a sequence of (name, value) pairs"));
+    }
+    let mut out = Vec::new();
+    for item in seq.try_iter()? {
+        let item = item?;
+        if item.is_instance_of::<PyString>() || item.is_instance_of::<PyBytes>() {
             return Err(val_err("oracle option entry must be (name, value)"));
         }
-        let name: String = tup.get_item(0)?.extract()?;
-        let val_obj = tup.get_item(1)?;
+        let mut pair = Vec::with_capacity(2);
+        for elem in item.try_iter()? {
+            pair.push(elem?);
+        }
+        if pair.len() != 2 {
+            return Err(val_err("oracle option entry must be (name, value)"));
+        }
+        let name: String = pair[0].extract()?;
+        let val_obj = &pair[1];
         let val = if val_obj.is_instance_of::<PyBool>() {
             MilpOptionValue::Bool(val_obj.extract()?)
         } else if let Ok(i) = val_obj.extract::<i64>() {
@@ -623,7 +633,7 @@ impl PyRimeNativeSession {
         expected_roots: Option<Vec<RootContractSpec>>,
         states: Option<Vec<(Vec<usize>, String)>>,
         rescaled_ops: Option<Vec<String>>,
-        oracle_options: Option<&Bound<'_, PyList>>,
+        oracle_options: Option<&Bound<'_, PyAny>>,
         verdict_writable_dir: Option<String>,
         verdict_fallback_dirs: Vec<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
@@ -774,7 +784,7 @@ fn native_algebra_saturate_and_extract<'py>(
     per_root_variants: usize,
     literals: Option<Vec<(Vec<usize>, String)>>,
     expected_roots: Option<Vec<RootContractSpec>>,
-    oracle_options: Option<&Bound<'_, PyList>>,
+    oracle_options: Option<&Bound<'_, PyAny>>,
     verdict_writable_dir: Option<String>,
     verdict_fallback_dirs: Vec<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -872,7 +882,7 @@ fn native_algebra_saturate_and_extract_multi<'py>(
     extra_rulesets: Option<&Bound<'_, PyList>>,
     growth: usize,
     iter_depth: usize,
-    oracle_options: Option<&Bound<'_, PyList>>,
+    oracle_options: Option<&Bound<'_, PyAny>>,
     verdict_writable_dir: Option<String>,
     verdict_fallback_dirs: Vec<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1221,7 +1231,7 @@ fn native_algebra_derive_scan_chunk<'py>(
     iter_depth: usize,
     checked: bool,
     exact_step_budget: usize,
-    oracle_options: Option<&Bound<'_, PyList>>,
+    oracle_options: Option<&Bound<'_, PyAny>>,
     verdict_writable_dir: Option<String>,
     verdict_fallback_dirs: Vec<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1325,7 +1335,7 @@ fn milp_option_value_to_py(py: Python<'_>, val: &MilpOptionValue) -> PyResult<Py
 #[pyo3(signature = (oracle_options=None))]
 fn native_algebra_oracle_identity<'py>(
     py: Python<'py>,
-    oracle_options: Option<&Bound<'_, PyList>>,
+    oracle_options: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyObject> {
     let Some(oracle) = active_milp_oracle() else {
         return Ok(py.None());

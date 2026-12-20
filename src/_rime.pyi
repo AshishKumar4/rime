@@ -1819,3 +1819,177 @@ class GraphScheduleRanker:
     def to_dict(self) -> dict[str, object]: ...
     @staticmethod
     def from_dict(data: Mapping[str, object]) -> GraphScheduleRanker: ...
+
+class RematSpanDict(TypedDict):
+    storage_group: int
+    start: int
+    end: int
+    bytes: int
+    remat_unit: NotRequired[int | None]
+    forward_end: NotRequired[int | None]
+    recompute_start: NotRequired[int | None]
+    stack_group: NotRequired[int | None]
+    is_stack_fill: NotRequired[bool]
+
+class RematPeakDict(TypedDict):
+    peak_bytes: int
+    peak_time: int
+    recompute_cost: float
+
+class RematPlanDict(TypedDict):
+    drop_units: list[bool]
+    peak_bytes: int
+    peak_time: int
+    baseline_peak_bytes: int
+    recompute_cost: float
+    solver_calls: int
+    certified_optimal: bool
+
+class TensorLifetimeDict(TypedDict):
+    tensor: int
+    bytes: int
+    start: int
+    end: int
+    forward_end: int
+    first_backward_use: int | None
+    is_entry_input: bool
+    is_residual: bool
+    is_pinned_output: bool
+
+class DagLivenessDict(TypedDict):
+    lifetimes: list[TensorLifetimeDict]
+    peak_bytes: int
+    peak_step: int
+
+class ChainRematPlanDict(TypedDict):
+    actions: list[tuple[str, int]]
+    total_forward_cost: float
+    recompute_cost: float
+    peak_checkpoints: int
+
+class DagRematPlanDict(TypedDict):
+    dropped_tensors: list[int]
+    drop_units: list[bool]
+    peak_bytes: int
+    replayed_peak_bytes: int
+    baseline_peak_bytes: int
+    recompute_cost: float
+    solver_calls: int
+    certified_optimal: bool
+
+def remat_evaluate_schedule_peak(
+    spans: Sequence[RematSpanDict],
+    unit_costs: Sequence[float],
+    drop_units: Sequence[bool],
+    dependencies: Sequence[tuple[int, int]] = ...,
+    unit_scratch: Sequence[tuple[int, int, int] | None] | None = None,
+    unit_required_when_dropped: Sequence[Sequence[tuple[int, int, int, int]]] | None = None,
+) -> RematPeakDict: ...
+def remat_plan_schedule(
+    spans: Sequence[RematSpanDict],
+    unit_costs: Sequence[float],
+    memory_budget_bytes: int,
+    dependencies: Sequence[tuple[int, int]] = ...,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    unit_scratch: Sequence[tuple[int, int, int] | None] | None = None,
+    unit_required_when_dropped: Sequence[Sequence[tuple[int, int, int, int]]] | None = None,
+    verifier_node_budget: int | None = None,
+) -> RematPlanDict: ...
+def remat_compute_dag_liveness(
+    ops: Sequence[tuple[Sequence[int], Sequence[int], bool]],
+    tensor_bytes: Sequence[int],
+    pinned_outputs: Sequence[int] = ...,
+) -> DagLivenessDict: ...
+def remat_plan_dag(
+    ops: Sequence[tuple[Sequence[int], Sequence[int], bool]],
+    tensor_bytes: Sequence[int],
+    pinned_outputs: Sequence[int],
+    remat_tensor_costs: Sequence[tuple[int, float, int | None]],
+    memory_budget_bytes: int,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    verifier_node_budget: int | None = None,
+) -> DagRematPlanDict: ...
+def remat_replay_dag_peak(
+    ops: Sequence[tuple[Sequence[int], Sequence[int], bool]],
+    tensor_bytes: Sequence[int],
+    pinned_outputs: Sequence[int],
+    dropped_tensors: Sequence[int],
+    scratch_bytes: Mapping[int, int] | None = None,
+) -> int: ...
+def remat_plan_chain(
+    stage_fwd_costs: Sequence[float],
+    max_checkpoints: int,
+) -> ChainRematPlanDict: ...
+
+class ShardingSpecDict(TypedDict):
+    dims: list[list[str]]
+    unreduced: NotRequired[list[str]]
+    reduced: NotRequired[list[str]]
+
+class CollectiveOpDict(TypedDict):
+    kind: str
+    axes: list[str]
+    bytes_per_device: int
+    scatter_dim: NotRequired[int]
+    concat_dim: NotRequired[int]
+    split_dim: NotRequired[int]
+    gather_dim: NotRequired[int]
+    slice_dim: NotRequired[int]
+    enabled: NotRequired[bool]
+
+class ReshardPlanDict(TypedDict):
+    ops: list[CollectiveOpDict]
+    total_comm_bytes_per_device: int
+
+class SingletonGatherRewriteDict(TypedDict):
+    out_shape: list[int]
+    broadcast_dims: list[int]
+    out_sharding: ShardingSpecDict
+
+def sharding_plan_reshard(
+    mesh_axes: Sequence[tuple[str, int]],
+    global_shape: Sequence[int],
+    elem_bytes: int,
+    src: ShardingSpecDict,
+    dst: ShardingSpecDict,
+) -> ReshardPlanDict: ...
+def sharding_propagate_dot_general(
+    mesh_axes: Sequence[tuple[str, int]],
+    lhs_shape: Sequence[int],
+    lhs: ShardingSpecDict,
+    rhs_shape: Sequence[int],
+    rhs: ShardingSpecDict,
+    lhs_batch: Sequence[int] = ...,
+    rhs_batch: Sequence[int] = ...,
+    lhs_contract: Sequence[int] = ...,
+    rhs_contract: Sequence[int] = ...,
+) -> tuple[list[int], ShardingSpecDict]: ...
+def sharding_propagate_elementwise(
+    mesh_axes: Sequence[tuple[str, int]],
+    op_name: str,
+    is_linear: bool,
+    operands: Sequence[tuple[Sequence[int], ShardingSpecDict]],
+) -> ShardingSpecDict: ...
+def sharding_propagate_reduce_sum(
+    mesh_axes: Sequence[tuple[str, int]],
+    shape: Sequence[int],
+    spec: ShardingSpecDict,
+    reduce_dims: Sequence[int],
+    keep_dims: bool = False,
+) -> tuple[list[int], ShardingSpecDict]: ...
+def sharding_propagate_broadcast_in_dim(
+    mesh_axes: Sequence[tuple[str, int]],
+    in_shape: Sequence[int],
+    spec: ShardingSpecDict,
+    out_shape: Sequence[int],
+    broadcast_dims: Sequence[int],
+) -> ShardingSpecDict: ...
+def sharding_simplify_singleton_gather(
+    mesh_axes: Sequence[tuple[str, int]],
+    operand_shape: Sequence[int],
+    operand_sharding: ShardingSpecDict,
+    indexed_axis: int,
+    index_shape: Sequence[int],
+    index_sharding: ShardingSpecDict | None = None,
+    bounds_mode: str = "unknown",
+) -> SingletonGatherRewriteDict | None: ...

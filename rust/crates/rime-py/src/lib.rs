@@ -7,6 +7,8 @@ mod canon_py;
 mod facts_py;
 mod native_algebra_py;
 mod online_cal_py;
+mod remat_py;
+mod sharding_py;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -714,5 +716,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algebra_py::register_algebra(m)?;
     algebra_proofs_py::register_algebra_proofs(m)?;
     native_algebra_py::register_native_algebra(m)?;
+    remat_py::register_remat(m)?;
+    sharding_py::register_sharding(m)?;
     Ok(())
 }
