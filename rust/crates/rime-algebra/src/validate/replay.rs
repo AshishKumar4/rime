@@ -98,8 +98,10 @@ pub enum Head {
 /// children (row numbers) are `pat_children[pat_indptr[g]..pat_indptr[g + 1]]`. Its guards are
 /// `guards[guard_rows[r]..guard_rows[r + 1]]`, guard `g`'s arguments (row numbers)
 /// `guard_args[guard_indptr[g]..guard_indptr[g + 1]]`. Fact kind `k` survives agreement up to
-/// `facts[k]` (a shape every rewrite, a value's sign only an exact one), and holds only of terms
-/// whose values are never zero where `nonzero[k]` (a positive radicand). A fact of a kind `pinned[k]`
+/// `facts[k]` (a shape every rewrite, a value's sign only an exact one), holds only of terms whose
+/// values are never zero where `nonzero[k]` (a positive radicand), and holds only of real terms
+/// never `-0.0` where `no_neg_zero[k]` (e.g. real exponentials and sums of them, whose zeros are
+/// always `+0.0`). A fact of a kind `pinned[k]`
 /// reads its nodes themselves, not only their values (a walk's carried slot, a summed or peaked
 /// role, a node's syntax), so it moves only to the identical node: a sum and a maximum over one
 /// element agree bit for bit, yet each carries its own slot. A string atom in a
@@ -121,6 +123,7 @@ pub struct RuleTable {
     pub guard_args: Vec<usize>,
     pub facts: Vec<Level>,
     pub nonzero: Vec<bool>,
+    pub no_neg_zero: Vec<bool>,
     pub pinned: Vec<bool>,
     pub str_bytes: Vec<u8>,
     pub str_indptr: Vec<usize>,
@@ -279,18 +282,28 @@ fn agreement(replay: &Replay, i: usize, s: usize) -> Result<(usize, usize, Level
 
 /// Whether operator `op`'s result keeps the real value it has when operand `j` changes for one
 /// equal to it in the reals, given whether both operands are of a real dtype (`real`), whether the
-/// operand's value is never zero (`nonzero`) and whether `op` is an `integer_pow` whose frozen
-/// exponent is nonnegative (`whole`, a polynomial in its base): only where `op` is known to read no
-/// more of that operand than its real value. A zero's sign is read by a divisor, `integer_pow`'s
-/// base under a negative exponent, `pow`'s base and `rsqrt`, unless the operand is never zero; the
-/// side of a complex branch cut (−1+0i against −1−0i) by `log`, `log2`, `log1p`, `sqrt`, `rsqrt`
-/// and `pow`'s base, unless the operand is real; and always by `atan2`, a bitcast, a bitwise
-/// operator and anything not listed. The contracted `fadd`, `fsub` and `fmul` read what `add`,
-/// `sub` and `mul` do, and a derived walk's `rescale` (its exponential of the operands'
-/// difference) their real values. A derivation's phase markers (held, stepped, merged, finished)
-/// are not listed: a step of a walk reads the state carried across tiles and its operand's role
-/// (summed or peaked), not only the operand's value.
-fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool, whole: bool) -> bool {
+/// operand's value is never zero (`nonzero`), whether both operands are real and never `-0.0`
+/// (`no_neg_zero`, so any zero on either side is `+0.0` with identical sign), and whether `op` is
+/// an `integer_pow` whose frozen exponent is nonnegative (`whole`, a polynomial in its base): only
+/// where `op` is known to read no more of that operand than its real value. A zero's sign is read
+/// by a divisor, `integer_pow`'s base under a negative exponent, `pow`'s base and `rsqrt`, unless
+/// the operand is never zero or both sides are real and never `-0.0`; the side of a complex branch
+/// cut (−1+0i against −1−0i) by `log`, `log2`, `log1p`, `sqrt`, `rsqrt` and `pow`'s base, unless
+/// the operand is real; and always by `atan2`, a bitcast, a bitwise operator and anything not
+/// listed. The contracted `fadd`, `fsub` and `fmul` read what `add`, `sub` and `mul` do, and a
+/// derived walk's `rescale` (its exponential of the operands' difference) their real values. A
+/// derivation's phase markers (held, stepped, merged, finished) are not listed: a step of a walk
+/// reads the state carried across tiles and its operand's role (summed or peaked), not only the
+/// operand's value.
+fn respects_reals(
+    op: CheckedOp,
+    j: usize,
+    real: bool,
+    nonzero: bool,
+    no_neg_zero: bool,
+    whole: bool,
+) -> bool {
+    let zero_safe = nonzero || (real && no_neg_zero);
     match op {
         CheckedOp::TermBinary(p) => match p {
             BinaryPrim::Add
@@ -302,8 +315,8 @@ fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool, whole: boo
             | BinaryPrim::Fsub
             | BinaryPrim::Fmul
             | BinaryPrim::Rescale => true,
-            BinaryPrim::Div => j != 1 || nonzero,
-            BinaryPrim::Pow => j == 1 || (real && nonzero),
+            BinaryPrim::Div => j != 1 || zero_safe,
+            BinaryPrim::Pow => j == 1 || (real && zero_safe),
             _ => false,
         },
         CheckedOp::TermUnary(p) => match p {
@@ -326,8 +339,8 @@ fn respects_reals(op: CheckedOp, j: usize, real: bool, nonzero: bool, whole: boo
             | UnaryPrim::Ceil
             | UnaryPrim::Round => true,
             UnaryPrim::Log | UnaryPrim::Log2 | UnaryPrim::Log1p | UnaryPrim::Sqrt => real,
-            UnaryPrim::Rsqrt => real && nonzero,
-            UnaryPrim::IntegerPow => nonzero || (j == 0 && whole),
+            UnaryPrim::Rsqrt => real && zero_safe,
+            UnaryPrim::IntegerPow => zero_safe || (j == 0 && whole),
             _ => false,
         },
         CheckedOp::TermCompare(_)
@@ -384,6 +397,23 @@ fn nonzero_at(table: &RuleTable, replay: &Replay, i: usize, n: usize) -> bool {
     found
 }
 
+/// Whether a step before `i` concluded a fact, of a kind the table marks never `-0.0`, of node `n`
+/// alone.
+fn no_neg_zero_at(table: &RuleTable, replay: &Replay, i: usize, n: usize) -> bool {
+    let mut found = false;
+    let mut s = 0;
+    while !found && s < i {
+        if let Concl::Holds(kind, start, end) = replay.concls[s] {
+            found = (kind as usize) < table.no_neg_zero.len()
+                && table.no_neg_zero[kind as usize]
+                && end - start == 1
+                && replay.concl_args[start] == n;
+        }
+        s += 1;
+    }
+    found
+}
+
 /// Whether node `n` is an `integer_pow` whose frozen exponent is nonnegative: a polynomial in its
 /// base.
 fn whole_pow(stmt: &Statement, n: usize) -> bool {
@@ -405,8 +435,8 @@ fn whole_pow(stmt: &Statement, n: usize) -> bool {
 
 /// Whether operand `j` of `op`, agreeing in the reals with its counterpart, lifts through `op` at
 /// step `i`: for whether both are of a real dtype (`real`) and whether `op` is a polynomial
-/// `integer_pow` (`whole`), and, only where `op` needs it, whether a step before `i` concluded node
-/// `n` never zero.
+/// `integer_pow` (`whole`), and, only where `op` needs it, whether a step before `i` concluded
+/// `left` never zero or concluded both `left` and `right` never `-0.0`.
 #[allow(clippy::too_many_arguments)]
 fn lifts(
     table: &RuleTable,
@@ -416,10 +446,14 @@ fn lifts(
     j: usize,
     real: bool,
     whole: bool,
-    n: usize,
+    left: usize,
+    right: usize,
 ) -> bool {
-    respects_reals(op, j, real, false, whole)
-        || (respects_reals(op, j, real, true, whole) && nonzero_at(table, replay, i, n))
+    respects_reals(op, j, real, false, false, whole)
+        || (respects_reals(op, j, real, true, false, whole) && nonzero_at(table, replay, i, left))
+        || (respects_reals(op, j, real, false, true, whole)
+            && no_neg_zero_at(table, replay, i, left)
+            && no_neg_zero_at(table, replay, i, right))
 }
 
 /// The level joining the agreements of steps `args` cited by step `i`, child `j` of `a` agreeing
@@ -472,6 +506,7 @@ fn cong_level(
                             real[left[j]] && real[right[j]],
                             whole,
                             left[j],
+                            right[j],
                         ))
                 {
                     // A marker's children differ, or an agreement in the reals does not lift
@@ -1193,6 +1228,7 @@ fn table_laid(t: &RuleTable) -> bool {
         && spans_ok(&t.head_indptr, t.head_args.len())
         && t.head_indptr.len() - 1 == rows
         && t.nonzero.len() == t.facts.len()
+        && t.no_neg_zero.len() == t.facts.len()
         && t.pinned.len() == t.facts.len()
         && pat_strs_named(t);
     let mut r = 0;
@@ -1317,6 +1353,7 @@ mod tests {
     const POSITIVE: u16 = 2;
     const SLOT: u16 = 3;
     const PEAKED: u16 = 4;
+    const NO_NEG_ZERO: u16 = 5;
     const F32: u32 = 0;
     const BOOL: u32 = 1;
     const C64: u32 = 2;
@@ -1358,9 +1395,11 @@ mod tests {
                 Level::Reorders,
                 Level::Bounded,
                 Level::Bounded,
+                Level::Exact,
             ],
-            nonzero: vec![false, false, true, false, false],
-            pinned: vec![false, false, false, true, true],
+            nonzero: vec![false, false, true, false, false, false],
+            no_neg_zero: vec![false, false, false, false, false, true],
+            pinned: vec![false, false, false, true, true, false],
             str_bytes: vec![],
             str_indptr: vec![0],
         }
@@ -2021,6 +2060,98 @@ mod tests {
             CheckedOp::StrLit(1),
             CheckedOp::StrLit(1)
         ));
+    }
+
+    #[test]
+    fn no_neg_zero_lifts_real_division_only_when_both_sides_hold() {
+        // Real `x / p` (15) vs `x / n` (16), where `p` (13) and `n` (14) agree at `Reorders`
+        // (seed 4). Holding `NO_NEG_ZERO` on only `p` must still reject `Cong(15, 16)` because
+        // `n` could be `-0.0`; holding it on BOTH `p` and `n` lifts real division cleanly.
+        let (mut stmt_one, cert_one) = case(
+            vec![
+                (CertStep::Refl(7), vec![]),
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(2), vec![]),
+                (CertStep::Seed(14), vec![]),
+                (CertStep::Cong(15, 16), vec![0, 1, 2]),
+            ],
+            vec![(15, 16, 4)],
+        );
+        stmt_one.seeds.push(Seed::Fact(NO_NEG_ZERO));
+        stmt_one.seed_args.push(13);
+        stmt_one.seed_indptr.push(stmt_one.seed_args.len());
+        assert_eq!(
+            check(&(stmt_one, cert_one)),
+            Err(CertRejected {
+                step: 4,
+                fault: CertFault::Level,
+            })
+        );
+
+        let (mut stmt_both, cert_both) = case(
+            vec![
+                (CertStep::Refl(7), vec![]),
+                (CertStep::Seed(4), vec![]),
+                (CertStep::Refl(2), vec![]),
+                (CertStep::Seed(14), vec![]),
+                (CertStep::Seed(15), vec![]),
+                (CertStep::Cong(15, 16), vec![0, 1, 2]),
+            ],
+            vec![(15, 16, 5)],
+        );
+        stmt_both.seeds.push(Seed::Fact(NO_NEG_ZERO));
+        stmt_both.seed_args.push(13);
+        stmt_both.seed_indptr.push(stmt_both.seed_args.len());
+        stmt_both.seeds.push(Seed::Fact(NO_NEG_ZERO));
+        stmt_both.seed_args.push(14);
+        stmt_both.seed_indptr.push(stmt_both.seed_args.len());
+        assert_eq!(check(&(stmt_both, cert_both)), Ok(vec![Level::Reorders]));
+
+        // Complex operands (`q`=19, `r`=20, seed 5) must NOT lift via `no_neg_zero` even when
+        // both sides carry `NO_NEG_ZERO` (complex zero has an imaginary sign bit).
+        let (mut stmt_cplx, cert_cplx) = case(
+            vec![
+                (CertStep::Refl(19), vec![]),
+                (CertStep::Seed(5), vec![]),
+                (CertStep::Refl(2), vec![]),
+                (CertStep::Seed(14), vec![]),
+                (CertStep::Seed(15), vec![]),
+                (CertStep::Cong(50, 51), vec![0, 1, 2]),
+            ],
+            vec![(50, 51, 5)],
+        );
+        // Append complex `q / q` (50) and `q / r` (51).
+        stmt_cplx
+            .terms
+            .ops
+            .push(CheckedOp::TermBinary(BinaryPrim::Div));
+        stmt_cplx.terms.child_indices.extend_from_slice(&[19, 19, 2]);
+        stmt_cplx
+            .terms
+            .child_indptr
+            .push(stmt_cplx.terms.child_indices.len());
+        stmt_cplx
+            .terms
+            .ops
+            .push(CheckedOp::TermBinary(BinaryPrim::Div));
+        stmt_cplx.terms.child_indices.extend_from_slice(&[19, 20, 2]);
+        stmt_cplx
+            .terms
+            .child_indptr
+            .push(stmt_cplx.terms.child_indices.len());
+        stmt_cplx.seeds.push(Seed::Fact(NO_NEG_ZERO));
+        stmt_cplx.seed_args.push(19);
+        stmt_cplx.seed_indptr.push(stmt_cplx.seed_args.len());
+        stmt_cplx.seeds.push(Seed::Fact(NO_NEG_ZERO));
+        stmt_cplx.seed_args.push(20);
+        stmt_cplx.seed_indptr.push(stmt_cplx.seed_args.len());
+        assert_eq!(
+            check(&(stmt_cplx, cert_cplx)),
+            Err(CertRejected {
+                step: 5,
+                fault: CertFault::Level,
+            })
+        );
     }
 
     #[test]

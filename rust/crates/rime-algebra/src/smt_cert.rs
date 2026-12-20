@@ -212,9 +212,11 @@ pub fn all_compiler_rulesets_labeled() -> Result<Vec<(String, RulesetSpec)>, &'s
     push_named(derive_rules::walking_ruleset(true));
     push_named(derive_rules::walking_ruleset(false));
     push_named(derive_rules::derived_shapes_ruleset());
+    push_named(derive_rules::unsigned_nonneg_ruleset());
     let (plain, floored) = derive_rules::plain_and_floored_rulesets();
     push_named(plain);
     push_named(floored);
+    push_named(derive_rules::phase_distribute_ruleset());
     push_named(derive_rules::decoupled_ruleset(true));
     push_named(derive_rules::decoupled_ruleset(false));
     let (m1, m2, m3) = derive_rules::moment_rulesets();
@@ -826,7 +828,16 @@ mod tests {
         }
         let (plain, floored) = derive_rules::plain_and_floored_rulesets();
         let (m1, m2, m3) = derive_rules::moment_rulesets();
-        sets.extend([derive_rules::derived_shapes_ruleset(), plain, floored, m1, m2, m3]);
+        sets.extend([
+            derive_rules::derived_shapes_ruleset(),
+            derive_rules::unsigned_nonneg_ruleset(),
+            derive_rules::phase_distribute_ruleset(),
+            plain,
+            floored,
+            m1,
+            m2,
+            m3,
+        ]);
         sets.push(scan_rules::chunk_stateful_ruleset());
         for spec in accepted_chunk_specs() {
             let (identities, shapes) = scan_rules::chunk_rulesets(spec).unwrap();

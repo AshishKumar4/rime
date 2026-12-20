@@ -31,7 +31,7 @@ use crate::validate::{
     binary_prim_str, compare_prim_str, reduce_prim_str, shaped_prim_str, unary_prim_str,
 };
 
-/// Total number of closed fact kinds (`51` functions `0..51`, then `63` relations `51..114`).
+/// Total number of closed fact kinds (`51` functions `0..51`, then `65` relations `51..116`).
 pub const FACT_KIND_COUNT: usize = FUNC_COUNT + REL_COUNT;
 
 /// Closed fact kind ID for a `:merge old` function (`args ++ [out]`).
@@ -188,6 +188,7 @@ pub const fn rel_survival(rel: RelId) -> Level {
         | RelId::CountingSum
         | RelId::Positive
         | RelId::Nonzero
+        | RelId::UnsignedNonneg
         | RelId::Scales
         | RelId::Zero
         | RelId::UnitArray
@@ -271,6 +272,12 @@ pub const NONZERO_RELS: [RelId; 7] = [
     RelId::DyadicScale,
 ];
 
+/// Whether a unary `Term` relation guarantees its argument is real and never `-0.0` (so two
+/// real operands agreeing at `Reorders` that both satisfy it have identical `+0.0` whenever zero).
+pub const fn rel_no_neg_zero(rel: RelId) -> bool {
+    matches!(rel, RelId::UnsignedNonneg)
+}
+
 /// How `egraph/proof.rs` binds one row-local pattern node `0..np` from a rule firing's pools.
 #[derive(Debug, Clone)]
 pub enum PatSource {
@@ -350,6 +357,24 @@ pub enum ActionRowDispatch {
     },
 }
 
+/// Direct index of compiled [`RuleTable`] rows concluding `RelId::UnsignedNonneg`, populated
+/// strictly from `rs_unsigned_nonneg`'s compiled rows so `egraph/proof.rs` can synthesize
+/// `no_neg_zero` derivations on concrete `CheckedDag` nodes without e-class conflation.
+#[derive(Debug, Default)]
+pub struct UnsignedNonnegRows {
+    pub from_positive: Option<usize>,
+    pub exp_by_dtype: HashMap<String, usize>,
+    pub exp2_by_dtype: HashMap<String, usize>,
+    pub reduce_sum: Option<usize>,
+    pub shaped_by_prim: HashMap<ShapedPrim, usize>,
+    pub finished: Option<usize>,
+    pub add: Option<usize>,
+    pub mul: Option<usize>,
+    pub select: Option<usize>,
+    pub state_local: [Option<usize>; 2],
+    pub state_scales: [Option<usize>; 2],
+}
+
 /// Complete single-source compiled [`RuleTable`] + replay templates for all built-in `Term` and
 /// `Derive` rulesets.
 #[derive(Debug)]
@@ -357,6 +382,7 @@ pub struct CompiledReplayTable {
     pub table: RuleTable,
     pub templates: Vec<RowTemplate>,
     pub dispatch: HashMap<ActionKey, ActionRowDispatch>,
+    pub unsigned_nonneg_rows: UnsignedNonnegRows,
 }
 
 impl CompiledReplayTable {
@@ -544,15 +570,18 @@ impl TableBuilder {
     fn new() -> Self {
         let mut facts = Vec::with_capacity(FACT_KIND_COUNT);
         let mut nonzero = Vec::with_capacity(FACT_KIND_COUNT);
+        let mut no_neg_zero = Vec::with_capacity(FACT_KIND_COUNT);
         let mut pinned = Vec::with_capacity(FACT_KIND_COUNT);
         for &f in &ALL_FUNCS {
             facts.push(func_survival(f));
             nonzero.push(false);
+            no_neg_zero.push(false);
             pinned.push(func_pinned(f));
         }
         for &r in &ALL_RELS {
             facts.push(rel_survival(r));
             nonzero.push(rel_nonzero(r));
+            no_neg_zero.push(rel_no_neg_zero(r));
             pinned.push(rel_pinned(r));
         }
         Self {
@@ -571,6 +600,7 @@ impl TableBuilder {
                 guard_args: Vec::new(),
                 facts,
                 nonzero,
+                no_neg_zero,
                 pinned,
                 str_bytes: Vec::new(),
                 str_indptr: vec![0],
@@ -1388,6 +1418,93 @@ impl<'a> RowBuilder<'a> {
     }
 }
 
+fn index_unsigned_nonneg_rows(table: &RuleTable) -> UnsignedNonnegRows {
+    let mut rows = UnsignedNonnegRows::default();
+    let unn_kind = rel_fact_kind(RelId::UnsignedNonneg);
+    let pos_kind = rel_fact_kind(RelId::Positive);
+    let dtype_kind = func_fact_kind(FuncId::Dtype);
+    let local_kind = rel_fact_kind(RelId::LocalOf);
+    let scales_kind = rel_fact_kind(RelId::Scales);
+
+    for row_id in 0..table.heads.len() {
+        if table.heads[row_id] != Head::Fact(unn_kind) {
+            continue;
+        }
+        let head_slice = &table.head_args[table.head_indptr[row_id]..table.head_indptr[row_id + 1]];
+        if head_slice.len() != 1 {
+            continue;
+        }
+        let pat_base = table.pat_rows[row_id];
+        let head_pat = table.pats[pat_base + head_slice[0]];
+        let guard_slice = &table.guards[table.guard_rows[row_id]..table.guard_rows[row_id + 1]];
+        match head_pat {
+            Pat::Var => {
+                if guard_slice == [Guard::Fact(pos_kind)] {
+                    rows.from_positive = Some(row_id);
+                }
+            }
+            Pat::Op(CheckedOp::TermUnary(prim @ (UnaryPrim::Exp | UnaryPrim::Exp2))) => {
+                if let Some(g_off) = guard_slice.iter().position(|&g| g == Guard::Fact(dtype_kind))
+                {
+                    let g = table.guard_rows[row_id] + g_off;
+                    let gargs = &table.guard_args[table.guard_indptr[g]..table.guard_indptr[g + 1]];
+                    if gargs.len() == 2
+                        && let Pat::Op(CheckedOp::StrLit(sid)) = table.pats[pat_base + gargs[1]]
+                    {
+                        let lo = table.str_indptr[sid as usize];
+                        let hi = table.str_indptr[sid as usize + 1];
+                        if let Ok(dt) = std::str::from_utf8(&table.str_bytes[lo..hi]) {
+                            match prim {
+                                UnaryPrim::Exp => {
+                                    rows.exp_by_dtype.insert(dt.to_owned(), row_id);
+                                }
+                                UnaryPrim::Exp2 => {
+                                    rows.exp2_by_dtype.insert(dt.to_owned(), row_id);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Pat::Op(CheckedOp::TermReduce(ReducePrim::Sum)) => {
+                rows.reduce_sum = Some(row_id);
+            }
+            Pat::Op(CheckedOp::TermShaped(prim)) => {
+                rows.shaped_by_prim.insert(prim, row_id);
+            }
+            Pat::Op(CheckedOp::TermFinished) => {
+                rows.finished = Some(row_id);
+            }
+            Pat::Op(CheckedOp::TermBinary(BinaryPrim::Add)) => {
+                rows.add = Some(row_id);
+            }
+            Pat::Op(CheckedOp::TermBinary(BinaryPrim::Mul)) => {
+                rows.mul = Some(row_id);
+            }
+            Pat::Op(CheckedOp::TermSelect) => {
+                rows.select = Some(row_id);
+            }
+            Pat::Op(CheckedOp::TermState) => {
+                let g = pat_base + head_slice[0];
+                let kids = &table.pat_children[table.pat_indptr[g]..table.pat_indptr[g + 1]];
+                if kids.len() == 2
+                    && let Pat::Op(CheckedOp::IntLit(side)) = table.pats[pat_base + kids[1]]
+                    && (side == 0 || side == 1)
+                {
+                    if guard_slice.contains(&Guard::Fact(local_kind)) {
+                        rows.state_local[side as usize] = Some(row_id);
+                    } else if guard_slice.contains(&Guard::Fact(scales_kind)) {
+                        rows.state_scales[side as usize] = Some(row_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
 fn build_builtin_replay_table() -> CompiledReplayTable {
     let mut tb = TableBuilder::new();
     let mut ordered_sets: Vec<&CompiledRuleset> = Vec::new();
@@ -1397,10 +1514,12 @@ fn build_builtin_replay_table() -> CompiledReplayTable {
     for rs in ordered_sets {
         tb.add_ruleset(rs);
     }
+    let unsigned_nonneg_rows = index_unsigned_nonneg_rows(&tb.table);
     CompiledReplayTable {
         table: tb.table,
         templates: tb.templates,
         dispatch: tb.dispatch,
+        unsigned_nonneg_rows,
     }
 }
 
@@ -1420,7 +1539,26 @@ mod tests {
         let table = &compiled.table;
         assert_eq!(table.facts.len(), FACT_KIND_COUNT);
         assert_eq!(table.nonzero.len(), FACT_KIND_COUNT);
+        assert_eq!(table.no_neg_zero.len(), FACT_KIND_COUNT);
         assert_eq!(table.pinned.len(), FACT_KIND_COUNT);
+        assert!(table.no_neg_zero[rel_fact_kind(RelId::UnsignedNonneg) as usize]);
+        assert!(!table.nonzero[rel_fact_kind(RelId::UnsignedNonneg) as usize]);
+        assert_eq!(
+            table.facts[rel_fact_kind(RelId::UnsignedNonneg) as usize],
+            Level::Exact
+        );
+        let unn = &compiled.unsigned_nonneg_rows;
+        assert!(unn.from_positive.is_some());
+        assert!(unn.exp_by_dtype.contains_key("float32"));
+        assert!(unn.exp2_by_dtype.contains_key("float32"));
+        assert!(unn.reduce_sum.is_some());
+        assert_eq!(unn.shaped_by_prim.len(), ALL_SHAPED_VARIANTS.len());
+        assert!(unn.finished.is_some());
+        assert!(unn.add.is_some());
+        assert!(unn.mul.is_some());
+        assert!(unn.select.is_some());
+        assert!(unn.state_local[0].is_some() && unn.state_local[1].is_some());
+        assert!(unn.state_scales[0].is_some() && unn.state_scales[1].is_some());
         assert_eq!(table.levels.len(), compiled.templates.len());
         assert!(!table.levels.is_empty());
 

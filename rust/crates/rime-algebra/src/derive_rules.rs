@@ -819,34 +819,22 @@ pub fn plain_and_floored_rulesets() -> (RulesetSpec, RulesetSpec) {
     (plain, floored)
 }
 
-/// Online walk decoupling ruleset (`derive._decoupled(rescaling)`).
-pub fn decoupled_ruleset(rescaling: bool) -> RulesetSpec {
+/// Pure bit-exact structural phase-marker distribution (`stepped`/`merged`/`finished`/`held`
+/// distributing through pointwise ops, layout ops, and non-walked reductions/contractions).
+/// Separated from `decoupled_ruleset` (`RoundingClass::Reorders`) because structural distribution
+/// introduces zero floating-point reordering and must stay `Level::Exact` so non-real-lifting ops
+/// such as boolean `And` pass Lean equational replay.
+pub fn phase_distribute_ruleset() -> RulesetSpec {
     let x = Expr::var("x");
     let y = Expr::var("y");
     let z = Expr::var("z");
-    let k = Expr::var("k");
-    let t = Expr::var("t");
-    let stepped = Expr::var("stepped");
-    let merged = Expr::var("merged");
     let name = Expr::var("name");
     let p = Expr::var("p");
     let e = Expr::var("e");
-    let s = Expr::var("s");
     let side = Expr::var("side");
     let a = Expr::var("a");
     let b = Expr::var("b");
-    let at = Expr::var("at");
-    let along = Expr::var("along");
-    let lift = Expr::var("lift");
-    let added = Expr::var("added");
-    let multiplied = Expr::var("multiplied");
-    let largest = Expr::var("largest");
-    let i = Expr::var("i");
-    let floor = Expr::var("floor");
-    let typed = Expr::var("typed");
     let axes = Expr::var("axes");
-    let given = Expr::var("given");
-    let to = Expr::var("to");
 
     let mut rules = Vec::new();
     for mode in 0u8..4u8 {
@@ -939,6 +927,177 @@ pub fn decoupled_ruleset(rescaling: bool) -> RulesetSpec {
             ),
         ]);
     }
+
+    RulesetSpec {
+        name: "phase distribute",
+        egglog_id: "rs_phase_distribute",
+        rounding: RoundingClass::Exact,
+        dev: false,
+        aid: false,
+        families: vec![RuleFamilySpec {
+            name: "structural phase marker distribution",
+            rules,
+        }],
+    }
+}
+
+/// Exact rules proving `unsigned_nonneg(t)` (IEEE-754 real values in `{+0.0} ∪ (0, +∞] ∪ {NaN}`,
+/// never negative and never `-0.0`). Used by the Lean-verified certificate emitter on demand to
+/// justify `Reorders` congruence through real division/rsqrt/pow when both sides are never `-0.0`
+/// (including unguarded floored/unfloored softmax denominators `sum(exp/exp2(...))`).
+/// Never propagates through `convert` so complex-to-real casts cannot leak negative values.
+pub fn unsigned_nonneg_ruleset() -> RulesetSpec {
+    let x = Expr::var("x");
+    let y = Expr::var("y");
+    let z = Expr::var("z");
+    let c = Expr::var("c");
+    let t = Expr::var("t");
+    let s = Expr::var("s");
+    let k = Expr::var("k");
+    let e = Expr::var("e");
+    let sp = Expr::var("sp");
+    let at = Expr::var("at");
+    let i = Expr::var("i");
+    let name = Expr::var("name");
+    let p = Expr::var("p");
+    let axes = Expr::var("axes");
+
+    let mut rules = vec![
+        RuleSpec::rule(
+            vec![rel("positive", vec![x.clone()])],
+            vec![act_rel("unsigned_nonneg", vec![x.clone()])],
+        ),
+    ];
+    for op in ["exp", "exp2"] {
+        for dt in [
+            "float16",
+            "bfloat16",
+            "float32",
+            "float64",
+            "float8_e4m3fn",
+            "float8_e5m2",
+        ] {
+            rules.push(RuleSpec::rule(
+                vec![
+                    Fact::eq(y.clone(), x.clone().term_unary(Expr::str_lit(op), p.clone())),
+                    Fact::eq(Expr::call("dtype", vec![y.clone()]), Expr::str_lit(dt)),
+                ],
+                vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+            ));
+        }
+    }
+    rules.extend([
+        RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), x.clone().term_reduce(Expr::str_lit("sum"), axes.clone(), p.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ),
+        RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), x.clone().term_shaped(name.clone(), p.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ),
+        RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), x.clone().term_finished()),
+                rel("unsigned_nonneg", vec![x.clone()]),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ),
+        RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), x.clone().term_binary(Expr::str_lit("add"), z.clone(), p.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+                rel("unsigned_nonneg", vec![z.clone()]),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ),
+        RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), x.clone().term_binary(Expr::str_lit("mul"), z.clone(), p.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+                rel("unsigned_nonneg", vec![z.clone()]),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ),
+        RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), c.term_select(x.clone(), z.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+                rel("unsigned_nonneg", vec![z.clone()]),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ),
+    ]);
+    for side in [0i64, 1i64] {
+        rules.push(RuleSpec::rule(
+            vec![
+                Fact::eq(t.clone(), x.clone().term_reduce(Expr::str_lit("sum"), axes.clone(), p.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+                rel("summed", vec![t.clone()]),
+                rel("local_of", vec![t.clone()]),
+                Fact::eq(i.clone(), Expr::call("slot", vec![t.clone()])),
+                Fact::eq(s.clone(), Expr::term_state(i.clone(), Expr::int(side))),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![s.clone()])],
+        ));
+        rules.push(RuleSpec::rule(
+            vec![
+                Fact::eq(t.clone(), x.clone().term_reduce(Expr::str_lit("sum"), axes.clone(), p.clone())),
+                rel("unsigned_nonneg", vec![x.clone()]),
+                rel("summed", vec![t.clone()]),
+                Fact::expr(scales_call(x.clone(), k.clone(), name.clone(), e.clone(), sp.clone(), at.clone())),
+                Fact::eq(i.clone(), Expr::call("slot", vec![t.clone()])),
+                Fact::eq(s.clone(), Expr::term_state(i.clone(), Expr::int(side))),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![s.clone()])],
+        ));
+    }
+
+    RulesetSpec {
+        name: "unsigned nonneg",
+        egglog_id: "rs_unsigned_nonneg",
+        rounding: RoundingClass::Exact,
+        dev: false,
+        aid: true,
+        families: vec![RuleFamilySpec {
+            name: "unsigned nonnegative zero-sign preservation",
+            rules,
+        }],
+    }
+}
+
+/// Online walk decoupling ruleset (`derive._decoupled(rescaling)`).
+pub fn decoupled_ruleset(rescaling: bool) -> RulesetSpec {
+    let x = Expr::var("x");
+    let y = Expr::var("y");
+    let k = Expr::var("k");
+    let t = Expr::var("t");
+    let stepped = Expr::var("stepped");
+    let merged = Expr::var("merged");
+    let name = Expr::var("name");
+    let p = Expr::var("p");
+    let e = Expr::var("e");
+    let s = Expr::var("s");
+    let side = Expr::var("side");
+    let at = Expr::var("at");
+    let along = Expr::var("along");
+    let lift = Expr::var("lift");
+    let added = Expr::var("added");
+    let multiplied = Expr::var("multiplied");
+    let largest = Expr::var("largest");
+    let i = Expr::var("i");
+    let floor = Expr::var("floor");
+    let typed = Expr::var("typed");
+    let axes = Expr::var("axes");
+    let given = Expr::var("given");
+    let to = Expr::var("to");
+
+    let mut rules = Vec::new();
 
     let slotted = Fact::eq(i.clone(), Expr::call("slot", vec![t.clone()]));
     rules.push(RuleSpec::rule(

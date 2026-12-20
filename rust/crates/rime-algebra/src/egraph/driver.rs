@@ -1273,6 +1273,7 @@ impl NativeSession {
         let term = builtin_term_rulesets();
         let derive = builtin_derive_rulesets();
         let walking_rs = &derive[if scaled { "rs_walking_scaled" } else { "rs_walking" }];
+        let phase_distribute_rs = &derive["rs_phase_distribute"];
         let decoupled_rs = &derive[if rescaling_decoupled {
             "rs_decoupled_rescaled"
         } else {
@@ -1303,6 +1304,7 @@ impl NativeSession {
                 ))
             })?;
         let mut fact_cursors = vec![0u32; fact_sets.len()];
+        let mut c_phase = 0u32;
         let mut c_dec = 0u32;
         let mut c_mdec = 0u32;
         let mut buf = MatchBuffer::default();
@@ -1320,8 +1322,9 @@ impl NativeSession {
         };
         for _ in 0..decoupled_limit {
             run_derive_facts(&mut self.egraph, &mut fact_cursors, &mut buf);
+            let rp = saturate_ruleset(&mut self.egraph, phase_distribute_rs, &mut c_phase, 1, usize::MAX, &mut buf);
             let r1 = saturate_ruleset(&mut self.egraph, decoupled_rs, &mut c_dec, 1, usize::MAX, &mut buf);
-            let mut updated = r1.changed;
+            let mut updated = rp.changed || r1.changed;
             if moments {
                 let r2 = saturate_ruleset(
                     &mut self.egraph,
@@ -1351,6 +1354,7 @@ impl NativeSession {
         } else {
             "decoupled"
         };
+        step_sets.push(("phase distribute", phase_distribute_rs));
         step_sets.push((decoupled_label, decoupled_rs));
         if moments {
             step_sets.push(("moment decoupled", &derive["rs_moment_decoupled"]));

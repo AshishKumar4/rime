@@ -567,6 +567,7 @@ define_rels! {
     CountingSum => ("counting_sum", [Sort::Term]),
     Positive => ("positive", [Sort::Term]),
     Nonzero => ("nonzero", [Sort::Term]),
+    UnsignedNonneg => ("unsigned_nonneg", [Sort::Term]),
     // Derive & moments (48)
     Keeps => ("keeps", [Sort::I64]),
     Lays => ("lays", [Sort::I64, Sort::I64, Sort::I64]),
@@ -682,7 +683,7 @@ mod tests {
             assert_eq!(FuncId::from_name(name), Some(func));
             assert_eq!(Symbol::from_name(name), Some(Symbol::Func(func)));
         }
-        assert_eq!(REL_COUNT, 64);
+        assert_eq!(REL_COUNT, 65);
         for (idx, &rel) in ALL_RELS.iter().enumerate() {
             assert_eq!(rel as usize, idx);
             let name = rel.sig().name;

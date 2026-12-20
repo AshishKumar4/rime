@@ -158,33 +158,41 @@ zero (`nz`) and whether `op` is an `integer_pow` with a nonnegative exponent (`w
 complex branch cut (`respects_reals`): the contracted `fadd`, `fsub`, `fmul` as `add`, `sub`,
 `mul`; a derived walk's `rescale`, its exponential of the operands' difference. Not a derivation's
 phase markers: a walk's step reads the state carried across tiles and its operand's role. -/
-def respectsReals : CheckedOp → ℕ → Bool → Bool → Bool → Bool
-  | .TermBinary p, j, real, nz, _ => match p with
+def respectsReals : CheckedOp → ℕ → Bool → Bool → Bool → Bool → Bool
+  | .TermBinary p, j, real, nz, nnz, _ =>
+    let zeroSafe := nz || (real && nnz)
+    match p with
     | .Add | .Sub | .Mul | .Max | .Min | .Fadd | .Fsub | .Fmul | .Rescale => true
-    | .Div => j != 1 || nz
-    | .Pow => j == 1 || (real && nz)
+    | .Div => j != 1 || zeroSafe
+    | .Pow => j == 1 || (real && zeroSafe)
     | _ => false
-  | .TermUnary p, j, real, nz, whole => match p with
+  | .TermUnary p, j, real, nz, nnz, whole =>
+    let zeroSafe := nz || (real && nnz)
+    match p with
     | .Sign | .Square | .ErfInv | .IsFinite | .OptimizationBarrier | .Neg | .Abs | .Exp | .Exp2
     | .Expm1 | .Tanh | .Logistic | .Sin | .Cos | .Erf | .Floor | .Ceil | .Round => true
     | .Log | .Log2 | .Log1p | .Sqrt => real
-    | .Rsqrt => real && nz
-    | .IntegerPow => nz || (j == 0 && whole)
+    | .Rsqrt => real && zeroSafe
+    | .IntegerPow => zeroSafe || (j == 0 && whole)
     | _ => false
-  | .TermCompare _, _, _, _, _ | .TermSelect, _, _, _, _ | .TermClamp, _, _, _, _
-  | .TermConvert, _, _, _, _ | .TermShaped _, _, _, _, _ | .TermReduce _, _, _, _, _
-  | .TermDot, _, _, _, _ => true
-  | _, _, _, _, _ => false
+  | .TermCompare _, _, _, _, _, _ | .TermSelect, _, _, _, _, _ | .TermClamp, _, _, _, _, _
+  | .TermConvert, _, _, _, _, _ | .TermShaped _, _, _, _, _, _ | .TermReduce _, _, _, _, _, _
+  | .TermDot, _, _, _, _, _ => true
+  | _, _, _, _, _, _ => false
 
 /-- Operand `j` of node `n`'s operator `op`, agreeing in the reals between nodes `a` and `b`, keeps
 `op`'s real value: for whether both are of a real dtype by their typing, whether `a` is never zero
-by a fact of a kind the table marks `nonzero` (`holds`, the model's facts) and whether `n` is an
+by a fact of a kind the table marks `nonzero`, whether both `a` and `b` are never `-0.0` by facts
+of kinds the table marks `no_neg_zero` (`holds`, the model's facts), and whether `n` is an
 `integer_pow` with a nonnegative exponent. -/
 def Lifts (stmt : Statement) (t : RuleTable) (holds : ℕ → List ℕ → Prop) (op : CheckedOp)
     (n j a b : ℕ) : Prop :=
-  ∃ real nz whole, (real = true → RealAt stmt a ∧ RealAt stmt b) ∧
-    (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ holds k [a]) ∧ (whole = true → WholeAt stmt n) ∧
-    respectsReals op j real nz whole = true
+  ∃ real nz nnz whole, (real = true → RealAt stmt a ∧ RealAt stmt b) ∧
+    (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ holds k [a]) ∧
+    (nnz = true → (∃ k₁, t.no_neg_zero.val[k₁]! = true ∧ holds k₁ [a]) ∧
+      (∃ k₂, t.no_neg_zero.val[k₂]! = true ∧ holds k₂ [b])) ∧
+    (whole = true → WholeAt stmt n) ∧
+    respectsReals op j real nz nnz whole = true
 
 /-- A walk's phase marker (`phase_marker`): held, stepped, merged, finished. -/
 def isPhase : CheckedOp → Bool
@@ -385,39 +393,36 @@ theorem u16_usize (d : Std.U16) : (UScalar.cast .Usize d).val = d.val := by
   have := d.hBounds
   rcases Usize.bounds_eq with e | e <;> scalar_tac
 
-/-- `respects_reals(op, j, real, nonzero, whole)` is `respectsReals`. -/
-theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz whole : Bool) :
-    respects_reals op j real nz whole ⦃ b => b = respectsReals op j.val real nz whole ⦄ := by
+/-- `respects_reals(op, j, real, nonzero, no_neg_zero, whole)` is `respectsReals`. -/
+theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz nnz whole : Bool) :
+    respects_reals op j real nz nnz whole ⦃ b => b = respectsReals op j.val real nz nnz whole ⦄ := by
   unfold respects_reals
   cases op
   case TermBinary p =>
     cases p
     case Div =>
       by_cases hj : j.val = 1
-      · rw [if_neg' (by simp [usize_eq_iff, hj])]
-        simp [respectsReals, hj]
-      · rw [if_pos' (by simpa [usize_eq_iff] using hj)]
-        simp [respectsReals, hj]
+      · cases nz <;> cases real <;> cases nnz <;>
+          simp [respectsReals, hj, usize_eq_iff]
+      · cases nz <;> cases real <;> cases nnz <;>
+          simp [respectsReals, hj, usize_eq_iff]
     case Pow =>
       by_cases hj : j.val = 1
-      · rw [if_pos' (usize_eq_iff.mpr hj)]
-        simp [respectsReals, hj]
-      · rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
-        cases real <;> simp [respectsReals, hj]
-    all_goals simp [respectsReals]
+      · cases nz <;> cases real <;> cases nnz <;>
+          simp [respectsReals, hj, usize_eq_iff]
+      · cases nz <;> cases real <;> cases nnz <;>
+          simp [respectsReals, hj, usize_eq_iff]
+    all_goals cases nz <;> cases real <;> cases nnz <;> simp [respectsReals]
   case TermUnary p =>
     cases p
     case IntegerPow =>
-      cases nz
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        by_cases hj : j.val = 0
-        · rw [if_pos' (usize_eq_iff.mpr hj)]
-          simp [respectsReals, hj]
-        · rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
-          simp [respectsReals, hj]
-      · simp [respectsReals]
-    all_goals cases real <;> simp [respectsReals]
-  all_goals simp [respectsReals]
+      by_cases hj : j.val = 0
+      · cases nz <;> cases real <;> cases nnz <;> cases whole <;>
+          simp [respectsReals, hj, usize_eq_iff]
+      · cases nz <;> cases real <;> cases nnz <;> cases whole <;>
+          simp [respectsReals, hj, usize_eq_iff]
+    all_goals cases nz <;> cases real <;> cases nnz <;> simp [respectsReals]
+  all_goals cases nz <;> cases real <;> cases nnz <;> simp [respectsReals]
 
 /-- `real_ty(sorting, t)` is `realTy`. -/
 theorem real_ty_spec (sorting : Sorting) (nt : NodeType) :
@@ -553,27 +558,130 @@ theorem nonzero_at_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (r
         exact ⟨htb1, by omega, hf1, by omega⟩
   · exact ⟨rfl, by simp, by simp⟩
 
-/-- `lifts(table, replay, i, op, j, real, n)`: where it holds, `op` reads no more of operand `j`
-than its real value, given `real` and, where it asks, a never-zero fact of `n`. -/
+/-- `no_neg_zero_at(table, replay, i, n)`: where it holds, a fact of a kind the table marks
+`no_neg_zero` holds of `n` alone. -/
+theorem no_neg_zero_at_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : Replay)
+    (i n : Std.Usize) (hi : i.val ≤ rp.concls.length) (hv : Valid M rp) :
+    no_neg_zero_at t rp i n ⦃ b =>
+      b = true → ∃ k, t.no_neg_zero.val[k]! = true ∧ M.holds k [n.val] ⦄ := by
+  unfold no_neg_zero_at no_neg_zero_at_loop
+  have hcl : rp.concls.length = rp.concls.val.length := rfl
+  have hal : rp.concl_args.length = rp.concl_args.val.length := rfl
+  apply loop.spec_decr_nat
+    (fun (st : RuleTable × Bool × Std.Usize) => i.val - st.2.2.val)
+    (fun st => st.1 = t ∧ st.2.2.val ≤ i.val ∧
+      (st.2.1 = true → ∃ k, t.no_neg_zero.val[k]! = true ∧ M.holds k [n.val]))
+  · rintro ⟨tb, found, s⟩ ⟨htb, hs, hfound⟩
+    dsimp only at htb hs hfound ⊢
+    subst htb
+    unfold no_neg_zero_at_loop.body
+    cases found with
+    | true => simpa using hfound
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases hlt : s.val < i.val
+      swap
+      · rw [if_neg' (fun h => hlt (by scalar_tac)), WP.spec_ok]
+        simp
+      rw [if_pos' (by scalar_tac)]
+      step with alloc.vec.Vec.index_usize_spec as ⟨c, hc⟩
+      have hok := hv s.val (by omega)
+      rw [getElem!_pos rp.concls.val s.val (by omega), ← hc] at hok
+      apply WP.spec_bind (Pₘ := fun (tf : RuleTable × Bool) => tf.1 = tb ∧
+        (tf.2 = true → ∃ k, tb.no_neg_zero.val[k]! = true ∧ M.holds k [n.val]))
+      · cases c with
+        | Eq a b l => simp
+        | Holds kind start fin =>
+          obtain ⟨hse, hel, hh⟩ := hok
+          simp only [lift, bind_ok]
+          by_cases hk : kind.val < tb.no_neg_zero.length
+          swap
+          · rw [if_neg' (fun e => hk (by
+              have := (UScalar.lt_equiv _ _).mp e; rwa [u16_usize, alloc.vec.Vec.len_val] at this))]
+            simp
+          have hb : (UScalar.cast .Usize kind).val < tb.no_neg_zero.length := by
+            rw [u16_usize]; exact hk
+          rw [if_pos' ((UScalar.lt_equiv _ _).mpr (by rw [alloc.vec.Vec.len_val]; exact hb))]
+          step with alloc.vec.Vec.index_usize_spec as ⟨b1, hb1⟩
+          by_cases hb1t : b1 = true
+          swap
+          · rw [if_neg' hb1t]; simp
+          rw [if_pos' hb1t]
+          step with Usize.sub_spec as ⟨d, hd⟩
+          by_cases hd1 : d.val = 1
+          swap
+          · rw [if_neg' (fun h => hd1 (usize_eq_iff.mp h))]; simp
+          rw [if_pos' (usize_eq_iff.mpr hd1)]
+          have hsl : start.val < rp.concl_args.length := by
+            simp only [List.length_map] at hel; omega
+          step with alloc.vec.Vec.index_usize_spec as ⟨a, ha⟩
+          simp only [decide_eq_true_eq]
+          intro han
+          refine ⟨kind.val, ?_, ?_⟩
+          · rw [getElem!_pos tb.no_neg_zero.val kind.val hk, ← hb1t, hb1]
+            simp only [u16_usize]
+          · have hlist : (List.drop start.val (rp.concl_args.val.map (·.val))).take
+                (fin.val - start.val) = [n.val] := by
+              rw [show fin.val - start.val = 1 by omega,
+                List.drop_eq_getElem_cons (by simp only [List.length_map]; omega)]
+              simp [← ha, han]
+            rw [hlist] at hh
+            exact hh
+      · rintro ⟨tb1, f1⟩ ⟨htb1, hf1⟩
+        dsimp only at htb1 hf1
+        step with Usize.add_spec as ⟨s1, hs1⟩
+        exact ⟨htb1, by omega, hf1, by omega⟩
+  · exact ⟨rfl, by simp, by simp⟩
+
+/-- `lifts(table, replay, i, op, j, real, whole, left, right)`: where it holds, `op` reads no more
+of operand `j` than its real value, given `real` and, where it asks, a never-zero fact of `left`
+or never-negative-zero facts of both `left` and `right`. -/
 theorem lifts_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : Replay)
-    (i : Std.Usize) (op : CheckedOp) (j : Std.Usize) (real whole : Bool) (n : Std.Usize)
+    (i : Std.Usize) (op : CheckedOp) (j : Std.Usize) (real whole : Bool) (left right : Std.Usize)
     (hi : i.val ≤ rp.concls.length) (hv : Valid M rp) :
-    lifts t rp i op j real whole n ⦃ b => b = true → ∃ nz,
-      (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [n.val]) ∧
-      respectsReals op j.val real nz whole = true ⦄ := by
+    lifts t rp i op j real whole left right ⦃ b => b = true → ∃ nz nnz,
+      (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [left.val]) ∧
+      (nnz = true → (∃ k₁, t.no_neg_zero.val[k₁]! = true ∧ M.holds k₁ [left.val]) ∧
+        (∃ k₂, t.no_neg_zero.val[k₂]! = true ∧ M.holds k₂ [right.val])) ∧
+      respectsReals op j.val real nz nnz whole = true ⦄ := by
   unfold lifts
   step with respects_reals_spec as ⟨b, hb⟩
   by_cases hbt : b = true
   · rw [if_pos' hbt, WP.spec_ok]
-    exact fun _ => ⟨false, (fun h => by cases h), by rw [← hb]; exact hbt⟩
+    exact fun _ => ⟨false, false, (fun h => by cases h), (fun h => by cases h),
+      by rw [← hb]; exact hbt⟩
   rw [if_neg' hbt]
-  step with respects_reals_spec as ⟨b1, hb1⟩
-  by_cases hb1t : b1 = true
-  · rw [if_pos' hb1t]
-    apply WP.spec_mono (nonzero_at_spec M rp i n hi hv)
-    exact fun b4 h4 hb4 => ⟨true, fun _ => h4 hb4, by rw [← hb1]; exact hb1t⟩
-  · rw [if_neg' hb1t, WP.spec_ok]
-    intro h; cases h
+  apply WP.spec_bind (Pₘ := fun b2 => b2 = true → ∃ nz nnz,
+      (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [left.val]) ∧
+      (nnz = true → (∃ k₁, t.no_neg_zero.val[k₁]! = true ∧ M.holds k₁ [left.val]) ∧
+        (∃ k₂, t.no_neg_zero.val[k₂]! = true ∧ M.holds k₂ [right.val])) ∧
+      respectsReals op j.val real nz nnz whole = true)
+  · step with respects_reals_spec as ⟨b1, hb1⟩
+    by_cases hb1t : b1 = true
+    · rw [if_pos' hb1t]
+      apply WP.spec_mono (nonzero_at_spec M rp i left hi hv)
+      exact fun b4 h4 hb4 => ⟨true, false, fun _ => h4 hb4, (fun h => by cases h),
+        by rw [← hb1]; exact hb1t⟩
+    · rw [if_neg' hb1t, WP.spec_ok]
+      intro h; cases h
+  · intro b2 hb2
+    by_cases hb2t : b2 = true
+    · rw [if_pos' hb2t, WP.spec_ok]
+      exact fun _ => hb2 hb2t
+    rw [if_neg' hb2t]
+    step with respects_reals_spec as ⟨b3, hb3⟩
+    by_cases hb3t : b3 = true
+    · rw [if_pos' hb3t]
+      step with no_neg_zero_at_spec M rp i left hi hv as ⟨bl, hbl⟩
+      by_cases hblt : bl = true
+      · rw [if_pos' hblt]
+        apply WP.spec_mono (no_neg_zero_at_spec M rp i right hi hv)
+        exact fun br hbr hbrt => ⟨false, true, (fun h => by cases h),
+          fun _ => ⟨hbl hblt, hbr hbrt⟩, by rw [← hb3]; exact hb3t⟩
+      · rw [if_neg' hblt, WP.spec_ok]
+        intro h; cases h
+    · rw [if_neg' hb3t, WP.spec_ok]
+      intro h; cases h
 
 /-- `cong_level`'s loop: unless it failed, the children before `j` agree at the level so far, and
 each one agrees bit for bit, lifts through `op` for its dtypes and facts, or leaves the level
@@ -732,14 +840,14 @@ theorem cong_level_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (r
               · rw [if_neg' hb2t, WP.spec_ok]
                 intro h; cases h
             intro b3 hb3
-            step with lifts_spec M rp i op j b3 whole lx (by omega) hv as ⟨b5, hb5⟩
+            step with lifts_spec M rp i op j b3 whole lx ry (by omega) hv as ⟨b5, hb5⟩
             by_cases hb5t : b5 = true
             · rw [if_pos' hb5t, join_eq]
               simp only [bind_ok]
               step as ⟨j1, hj1⟩
-              obtain ⟨nz, hnz, hresp⟩ := hb5 hb5t
-              have hres := hstep (Or.inr ⟨b3, nz, whole, hb3, fun h => by rw [hx]; exact hnz h,
-                hwhole, hresp⟩)
+              obtain ⟨nz, nnz, hnz, hnnz, hresp⟩ := hb5 hb5t
+              have hres := hstep (Or.inr ⟨b3, nz, nnz, whole, hb3, fun h => by rw [hx]; exact hnz h,
+                fun h => by rw [hx, hy]; exact hnnz h, hwhole, hresp⟩)
               refine ⟨fun _ => ⟨by omega, fun k hk => hres.1 k (by omega),
                 fun k hk => hres.2.1 k (by omega), fun h k hk => hres.2.2 h k (by omega)⟩,
                 by drop_tac⟩
@@ -2768,11 +2876,12 @@ def RowClosed (t : RuleTable) (r : ℕ) : Prop :=
     ∀ a ∈ spanOf t.guard_indptr t.guard_args.val g, a.val < patCount t r) ∧
   ∀ a ∈ spanOf t.head_indptr t.head_args.val r, a.val < patCount t r
 
-/-- A well formed table: its patterns, guards and heads laid out, a `nonzero` and a `pinned` mark
-per fact kind, each row closed. -/
+/-- A well formed table: its patterns, guards and heads laid out, a `nonzero`, `no_neg_zero`, and
+`pinned` mark per fact kind, each row closed. -/
 def TableLaid (t : RuleTable) : Prop :=
   PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧ t.nonzero.length = t.facts.length ∧
-    t.pinned.length = t.facts.length ∧ ∀ r < t.levels.length, RowClosed t r
+    t.no_neg_zero.length = t.facts.length ∧ t.pinned.length = t.facts.length ∧
+    ∀ r < t.levels.length, RowClosed t r
 
 /-- The nodes `bound` bind row `r`'s pattern nodes: one node each, an operator's node that
 operator over the nodes its pattern children are bound to. -/
@@ -2842,7 +2951,7 @@ theorem rule_spec {t : RuleTable} (stmt : Statement) (cert : EquationalCert) (M 
     (htab : TableLaid t) (hsound : ∀ r < t.levels.length, RowSound M r)
     (hroom : rp.concl_args.length + t.head_args.length ≤ Usize.max) :
     rule stmt cert t rp i r dir ⦃ StepOk cert M rp ⦄ := by
-  obtain ⟨hpats, hguards, ⟨hhl, hhil, hhsp⟩, -, -, hrows⟩ := htab
+  obtain ⟨hpats, hguards, ⟨hhl, hhil, hhsp⟩, -, -, -, hrows⟩ := htab
   have hprl := hpats.1
   have hprsp := hpats.2.1
   unfold rule StepOk
@@ -3340,7 +3449,8 @@ theorem table_laid_spec (t : RuleTable) : table_laid t ⦃ b => b = true → Tab
   dsimp only
   step with spans_ok_spec as ⟨b, hb⟩
   apply WP.spec_bind (Pₘ := fun ok1 => ok1 = true → PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧
-    t.nonzero.length = t.facts.length ∧ t.pinned.length = t.facts.length)
+    t.nonzero.length = t.facts.length ∧ t.no_neg_zero.length = t.facts.length ∧
+    t.pinned.length = t.facts.length)
   · by_cases hbt : b = true
     swap
     · rw [if_neg' hbt]; simp
@@ -3446,6 +3556,13 @@ theorem table_laid_spec (t : RuleTable) : table_laid t ⦃ b => b = true → Tab
     have hnzl : t.nonzero.length = t.facts.length := by
       have := congrArg UScalar.val hnz
       rwa [alloc.vec.Vec.len_val, alloc.vec.Vec.len_val] at this
+    by_cases hnnz : alloc.vec.Vec.len t.no_neg_zero = alloc.vec.Vec.len t.facts
+    swap
+    · rw [if_neg' hnnz]; simp
+    rw [if_pos' hnnz]
+    have hnnzl : t.no_neg_zero.length = t.facts.length := by
+      have := congrArg UScalar.val hnnz
+      rwa [alloc.vec.Vec.len_val, alloc.vec.Vec.len_val] at this
     by_cases hpn : alloc.vec.Vec.len t.pinned = alloc.vec.Vec.len t.facts
     swap
     · rw [if_neg' hpn]; simp
@@ -3457,7 +3574,7 @@ theorem table_laid_spec (t : RuleTable) : table_laid t ⦃ b => b = true → Tab
     apply WP.spec_mono (pat_strs_named_spec t hstr)
     intro ok1 hstrs hok1
     exact ⟨⟨hprl, hprsp, hpil, hpisp, hssp, hstrs hok1⟩, ⟨hgrl, hgrsp, hgil, hgisp⟩,
-      ⟨hhl, hhil, hhsp⟩, hnzl, hpnl⟩
+      ⟨hhl, hhil, hhsp⟩, hnzl, hnnzl, hpnl⟩
   · intro ok1 hok1
     unfold table_laid_loop
     have hll : t.levels.length = t.levels.val.length := rfl
@@ -3465,29 +3582,30 @@ theorem table_laid_spec (t : RuleTable) : table_laid t ⦃ b => b = true → Tab
     apply loop.spec_decr_nat (fun (st : Bool × Std.Usize) => t.levels.length - st.2.val)
       (fun st => st.2.val ≤ t.levels.length ∧ (st.1 = true →
         PatsLaid t ∧ GuardsLaid t ∧ HeadsLaid t ∧ t.nonzero.length = t.facts.length ∧
-          t.pinned.length = t.facts.length ∧ ∀ r < st.2.val, RowClosed t r))
+          t.no_neg_zero.length = t.facts.length ∧ t.pinned.length = t.facts.length ∧
+          ∀ r < st.2.val, RowClosed t r))
     · rintro ⟨ok, r⟩ ⟨hr, hinv⟩
       dsimp only at hr hinv
       unfold table_laid_loop.body
       cases ok with
       | false => simp
       | true =>
-        obtain ⟨hp, hg, hh, hnz, hpn, hall⟩ := hinv rfl
+        obtain ⟨hp, hg, hh, hnz, hnnz, hpn, hall⟩ := hinv rfl
         simp only [↓reduceIte]
         by_cases hlt : r.val < t.levels.length
         swap
         · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
-          exact fun _ => ⟨hp, hg, hh, hnz, hpn, fun r' hr' => hall r' (by omega)⟩
+          exact fun _ => ⟨hp, hg, hh, hnz, hnnz, hpn, fun r' hr' => hall r' (by omega)⟩
         rw [if_pos' ((vlt_len_iff _ _).mpr hlt)]
         step with row_args_closed_spec t r hlt hp hg hh as ⟨ok2, hok2⟩
         step as ⟨r1, hr1⟩
-        refine ⟨by omega, fun hok => ⟨hp, hg, hh, hnz, hpn, fun r' hr' => ?_⟩, by omega⟩
+        refine ⟨by omega, fun hok => ⟨hp, hg, hh, hnz, hnnz, hpn, fun r' hr' => ?_⟩, by omega⟩
         by_cases hrr : r' = r.val
         · rw [hrr]; exact hok2 hok
         · exact hall r' (by omega)
     · exact ⟨by simp, fun h => by
-        obtain ⟨hp, hg, hh, hnz, hpn⟩ := hok1 h
-        exact ⟨hp, hg, hh, hnz, hpn, fun r hr => absurd hr (by simp)⟩⟩
+        obtain ⟨hp, hg, hh, hnz, hnnz, hpn⟩ := hok1 h
+        exact ⟨hp, hg, hh, hnz, hnnz, hpn, fun r hr => absurd hr (by simp)⟩⟩
 
 /-! ## The certificate -/
 
@@ -3862,7 +3980,45 @@ theorem rsqrt_reorders_of_nonzero {stmt : Statement} {t : RuleTable} (M : Model 
     rw [hka] at hj ⊢
     rw [hkb]
     rcases j with _ | _ | j
-    · exact Or.inr ⟨true, true, false, fun _ => hreal, fun _ => hnz, (fun h => by cases h), rfl⟩
+    · exact Or.inr ⟨true, true, false, false, fun _ => hreal, fun _ => hnz,
+        (fun h => by cases h), (fun h => by cases h), rfl⟩
+    · exact Or.inl (M.refl p)
+    · simp at hj
+  · intro op hop' hph
+    rw [hop] at hop'
+    cases hop'
+    exact absurd hph (by decide)
+
+/-- A real division over `no_neg_zero` divisors (e.g. unguarded softmax sums `sum(exp/exp2(...))`
+whose zeros are always `+0.0` on both sides): where `num`/`num'` and `den`/`den'` agree in the
+reals, both divisors are real by the statement's typing and both carry a fact of a kind the table
+marks `no_neg_zero`, `div(num, den)` and `div(num', den')` over one parameter agree in the reals
+in every model (`cong_level`'s `lifts`). -/
+theorem div_reorders_of_no_neg_zero {stmt : Statement} {t : RuleTable} (M : Model stmt t)
+    {a b num num' den den' p : ℕ}
+    (hop : stmt.terms.ops.val[a]? = some (.TermBinary .Div))
+    (hopb : stmt.terms.ops.val[b]? = some (.TermBinary .Div))
+    (hka : childrenOf stmt.terms a = [num, den, p])
+    (hkb : childrenOf stmt.terms b = [num', den', p])
+    (hnum : M.agree .Reorders num num') (hden : M.agree .Reorders den den')
+    (hreal : RealAt stmt den ∧ RealAt stmt den')
+    (hnnzl : ∃ k₁, t.no_neg_zero.val[k₁]! = true ∧ M.holds k₁ [den])
+    (hnnzr : ∃ k₂, t.no_neg_zero.val[k₂]! = true ∧ M.holds k₂ [den']) :
+    M.agree .Reorders a b := by
+  have hp : M.agree .Reorders p p := M.mono .Exact .Reorders p p (by simp [rankL]) (M.refl p)
+  apply M.cong .Reorders a b (by rw [hop, hopb])
+  · rw [hka, hkb]
+    exact List.Forall₂.cons hnum (List.Forall₂.cons hden (List.Forall₂.cons hp List.Forall₂.nil))
+  · intro _ op hop' j hj
+    rw [hop] at hop'
+    cases hop'
+    rw [hka] at hj ⊢
+    rw [hkb]
+    rcases j with _ | _ | _ | j
+    · exact Or.inr ⟨false, false, false, false, (fun h => by cases h), (fun h => by cases h),
+        (fun h => by cases h), (fun h => by cases h), rfl⟩
+    · exact Or.inr ⟨true, false, true, false, fun _ => hreal, (fun h => by cases h),
+        fun _ => ⟨hnnzl, hnnzr⟩, (fun h => by cases h), rfl⟩
     · exact Or.inl (M.refl p)
     · simp at hj
   · intro op hop' hph
@@ -3890,8 +4046,8 @@ theorem integer_pow_reorders_of_whole {stmt : Statement} {t : RuleTable} (M : Mo
     rw [hka] at hj ⊢
     rw [hkb]
     rcases j with _ | _ | j
-    · exact Or.inr ⟨false, false, true, (fun h => by cases h), (fun h => by cases h),
-        fun _ => hwhole, rfl⟩
+    · exact Or.inr ⟨false, false, false, true, (fun h => by cases h), (fun h => by cases h),
+        (fun h => by cases h), fun _ => hwhole, rfl⟩
     · exact Or.inl (M.refl q)
     · simp at hj
   · intro op hop' hph
