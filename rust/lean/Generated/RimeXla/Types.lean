@@ -71,14 +71,14 @@ structure rime_ptx.leaf.GemmLeafMeta where
   _pad : Array Std.U32 3#usize
 
 /-- [rime_xla::compile::FinalizedGemmLayouts]
-    Source: 'crates/rime-xla/src/compile.rs', lines 31:0-34:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 32:0-35:1
     Visibility: public -/
 structure compile.FinalizedGemmLayouts where
   a_col_major : Bool
   b_col_major : Bool
 
 /-- [rime_xla::compile::GemmContractFault]
-    Source: 'crates/rime-xla/src/compile.rs', lines 39:0-52:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 40:0-53:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive compile.GemmContractFault where
@@ -137,7 +137,7 @@ structure wire.OutputAlias where
   operand_index : Std.U32
 
 /-- [rime_xla::plan::Bf16MatrixOverflow]
-    Source: 'crates/rime-xla/src/plan.rs', lines 321:0-325:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 323:0-327:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive plan.Bf16MatrixOverflow where
@@ -182,7 +182,7 @@ inductive wire.KernelPlan where
   wire.KernelPlan
 
 /-- [rime_xla::wire::KernelPlanDecodeError]
-    Source: 'crates/rime-xla/src/wire.rs', lines 852:0-859:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 857:0-864:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive wire.KernelPlanDecodeError where

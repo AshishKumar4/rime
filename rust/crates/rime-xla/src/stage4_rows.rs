@@ -340,7 +340,9 @@ impl Stage4RowsPlan {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes)?;
-        let target_sm = target_sm_from_u16(cur.read_u16()?)?;
+        let sm_code = cur.read_u16()?;
+        let target_sm = TargetSm::from_u16(sm_code)
+            .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
         let tag = cur.read_u8()?;
         let plan = match tag {
             1 => {
@@ -684,28 +686,6 @@ fn io_dtype_from_u8(v: u8) -> Result<ReductionIoDType, XlaError> {
         1 => Ok(ReductionIoDType::Bf16),
         2 => Ok(ReductionIoDType::F16),
         other => Err(XlaError::Wire(format!("unknown ReductionIoDType tag {other}"))),
-    }
-}
-
-fn target_sm_from_u16(code: u16) -> Result<TargetSm, XlaError> {
-    match code {
-        80 => Ok(TargetSm::Sm80),
-        86 => Ok(TargetSm::Sm86),
-        87 => Ok(TargetSm::Sm87),
-        89 => Ok(TargetSm::Sm89),
-        90 => Ok(TargetSm::Sm90),
-        91 => Ok(TargetSm::Sm90a),
-        100 => Ok(TargetSm::Sm100),
-        101 => Ok(TargetSm::Sm100a),
-        103 => Ok(TargetSm::Sm103),
-        104 => Ok(TargetSm::Sm103a),
-        110 => Ok(TargetSm::Sm110),
-        111 => Ok(TargetSm::Sm110a),
-        120 => Ok(TargetSm::Sm120),
-        121 => Ok(TargetSm::Sm120a),
-        122 => Ok(TargetSm::Sm121),
-        123 => Ok(TargetSm::Sm121a),
-        other => Err(XlaError::Wire(format!("unknown TargetSm code {other}"))),
     }
 }
 
@@ -1484,8 +1464,9 @@ mod tests {
             attrs: attrs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(plan) = plan_region(&req).expect("plan_region ok") else {
-            panic!("expected {name} to be accepted");
+        let plan = match plan_region(&req).expect("plan_region ok") {
+            PlanOutcome::Accepted(plan) => plan,
+            PlanOutcome::Declined(why) => panic!("expected {name} to be accepted, declined: {why}"),
         };
         let fin_ops = operands
             .into_iter()
@@ -1517,10 +1498,10 @@ mod tests {
 
     #[test]
     fn stage4_rows_composites_plan_verify_abi_and_emit_ptx_with_scalar_args() {
-        // 1. RMSNorm forward (BF16 [512, 2560], weight [2560] -> y [512, 2560], rstd [512])
+        // 1. RMSNorm forward (BF16 [512, 2560], weight BF16 [2560] -> y BF16 [512, 2560], rstd F32 [512])
         let norm = plan_and_compile(
             COMPOSITE_ROW_NORM_FWD,
-            vec![tensor(Dtype::Bf16, &[512, 2560], false), tensor(Dtype::F32, &[2560], false)],
+            vec![tensor(Dtype::Bf16, &[512, 2560], false), tensor(Dtype::Bf16, &[2560], false)],
             vec![tensor(Dtype::Bf16, &[512, 2560], false), tensor(Dtype::F32, &[512], false)],
             vec![("kind", AttrValue::Str("rmsnorm".into())), ("eps", AttrValue::F64(1e-6))],
         );
@@ -1560,11 +1541,15 @@ mod tests {
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarU32(64)));
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarF32Bits(1e-5f32.to_bits())));
 
-        // 4. MoE TopKRouter (F32 [128, 64] -> weights [128, 8], indices [128, 8])
+        // 4. MoE TopKRouter (F32 [128, 64] -> weights [128, 8], indices [128, 8], scores [128, 64])
         let router = plan_and_compile(
             COMPOSITE_ROUTER,
             vec![tensor(Dtype::F32, &[128, 64], false)],
-            vec![tensor(Dtype::F32, &[128, 8], false), tensor(Dtype::S32, &[128, 8], false)],
+            vec![
+                tensor(Dtype::F32, &[128, 8], false),
+                tensor(Dtype::S32, &[128, 8], false),
+                tensor(Dtype::F32, &[128, 64], false),
+            ],
             vec![("top_k", AttrValue::I64(8)), ("renormalize", AttrValue::Bool(true))],
         );
         assert!(router.entry_symbol.contains("router"));
@@ -1607,5 +1592,19 @@ mod tests {
             scratch_dir: None,
         };
         assert!(matches!(compile_kernel(&bad_layout), Err(XlaError::UnsupportedLayout(_))));
+        // Mismatched compile target (H100 vs planned B300) must also fail verification.
+        let mut h100 = b300_target();
+        h100.sm_major = 9;
+        h100.sm_minor = 0;
+        let bad_target = CompileKernelRequest {
+            backend_config: plan.backend_config,
+            target: h100,
+            operands: vec![tensor(Dtype::Bf16, &[32, 128], true)],
+            results: vec![tensor(Dtype::Bf16, &[32, 64], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        };
+        assert!(matches!(compile_kernel(&bad_target), Err(XlaError::Verification(_))));
     }
 }
