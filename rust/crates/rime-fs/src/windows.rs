@@ -628,7 +628,10 @@ impl PinnedDir {
             NtOpenSpec {
                 desired_access: FILE_GENERIC_WRITE | READ_CONTROL | DELETE | SYNCHRONIZE,
                 file_attributes: FILE_ATTRIBUTE_NORMAL,
-                share_access: 0,
+                // Share READ and DELETE (never WRITE) so once `nt_rename_relative` publishes this
+                // handle into the destination slot, concurrent readers and `POSIX_SEMANTICS`
+                // atomic publishers do not hit `STATUS_SHARING_VIOLATION` before `drop(tmp.file)`.
+                share_access: FILE_SHARE_READ | FILE_SHARE_DELETE,
                 create_disposition: FILE_CREATE,
                 create_options: FILE_OPEN_REPARSE_POINT
                     | FILE_NON_DIRECTORY_FILE

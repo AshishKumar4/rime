@@ -122,14 +122,103 @@ def _build_synthetic_pe_dll(*, export_name: bytes | None) -> bytes:
     return bytes(buf)
 
 
-def _build_synthetic_macho_dylib(*, minos: tuple[int, int], sym_name: bytes) -> bytes:
-    strtab = b"\x00" + sym_name + b"\x00"
-    hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", 0x0100000C, 0, 6, 2, 48, 0, 0)
-    minos_word = (minos[0] << 16) | (minos[1] << 8)
-    lc_build = struct.pack("<IIIIII", 0x32, 24, 1, minos_word, minos_word, 0)
-    lc_sym = struct.pack("<IIIIII", 0x2, 24, 80, 1, 96, len(strtab))
-    nlist = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
-    return hdr + lc_build + lc_sym + nlist + strtab
+def _build_synthetic_macho(
+    *,
+    filetype: int,
+    cputype: int = 0x0100000C,
+    minos: tuple[int, int] | None = None,
+    text_syms: tuple[bytes, ...] = (),
+    data_syms: tuple[bytes, ...] = (),
+) -> bytes:
+    """Builds a minimal 64-bit Mach-O binary (`MH_OBJECT=1` or `MH_DYLIB=6`) with a real
+    `LC_SEGMENT_64` defining section 1 (`__TEXT,__text`, instruction flags) and section 2
+    (`__DATA,__data`, non-instruction flags), plus optional `LC_BUILD_VERSION` and `LC_SYMTAB`."""
+    cmds: list[bytes] = []
+    if text_syms or data_syms:
+        text_sec = (
+            b"__text".ljust(16, b"\x00")
+            + b"__TEXT".ljust(16, b"\x00")
+            + struct.pack("<QQIIIIIII", 0, 16, 0, 2, 0, 0, 0x80000400, 0, 0)
+            + struct.pack("<I", 0)
+        )
+        data_sec = (
+            b"__data".ljust(16, b"\x00")
+            + b"__DATA".ljust(16, b"\x00")
+            + struct.pack("<QQIIIIIII", 16, 16, 0, 2, 0, 0, 0, 0, 0)
+            + struct.pack("<I", 0)
+        )
+        assert len(text_sec) == 80 and len(data_sec) == 80
+        seg_cmdsize = 72 + 160
+        seg = (
+            struct.pack("<II", 0x19, seg_cmdsize)
+            + b"".ljust(16, b"\x00")
+            + struct.pack("<QQQQiiII", 0, 32, 0, 0, 7, 5, 2, 0)
+            + text_sec
+            + data_sec
+        )
+        assert len(seg) == seg_cmdsize
+        cmds.append(seg)
+    if minos is not None:
+        minos_word = (minos[0] << 16) | (minos[1] << 8)
+        cmds.append(struct.pack("<IIIIII", 0x32, 24, 1, minos_word, minos_word, 0))
+    all_syms = [(s, 1) for s in text_syms] + [(s, 2) for s in data_syms]
+    strtab, nlists = bytearray(b"\x00"), bytearray()
+    for sym, n_sect in all_syms:
+        off = len(strtab)
+        strtab.extend(sym + b"\x00")
+        nlists.extend(struct.pack("<IBBHQ", off, 0x0F, n_sect, 0, 0))
+    has_symtab = bool(all_syms)
+    sizeofcmds = sum(len(c) for c in cmds) + (24 if has_symtab else 0)
+    ncmds = len(cmds) + (1 if has_symtab else 0)
+    if has_symtab:
+        symoff = 32 + sizeofcmds
+        stroff = symoff + len(nlists)
+        cmds.append(struct.pack("<IIIIII", 0x2, 24, symoff, len(all_syms), stroff, len(strtab)))
+    hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", cputype, 0, filetype, ncmds, sizeofcmds, 0, 0)
+    return hdr + b"".join(cmds) + bytes(nlists) + bytes(strtab)
+
+
+def _build_synthetic_elf64_obj(
+    *,
+    e_machine: int = 62,
+    syms: tuple[tuple[bytes, int, int], ...] = (),
+) -> bytes:
+    """Builds a minimal ELF64 `ET_REL` object with section 1 `.text` (`SHF_EXECINSTR`), section 2
+    `.data` (non-exec), section 3 `.strtab`, and section 4 `SHT_SYMTAB`. Each entry in `syms` is
+    `(name, st_type, st_shndx)` with global binding (`STB_GLOBAL = 1`)."""
+    strtab = bytearray(b"\x00")
+    symtab = bytearray(24)  # null symbol 0
+    for name, st_type, st_shndx in syms:
+        name_off = len(strtab)
+        strtab.extend(name + b"\x00")
+        symtab.extend(struct.pack("<IBBHQQ", name_off, (1 << 4) | st_type, 0, st_shndx, 0, 4))
+    str_off = 64
+    sym_off = str_off + len(strtab)
+    shoff = sym_off + len(symtab)
+    shdrs = (
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)  # 0: SHT_NULL
+        + struct.pack("<IIQQQQIIQQ", 0, 1, 0x6, 0, 64, 4, 0, 0, 4, 0)  # 1: .text (ALLOC|EXECINSTR)
+        + struct.pack("<IIQQQQIIQQ", 0, 1, 0x3, 0, 64, 4, 0, 0, 4, 0)  # 2: .data (ALLOC|WRITE)
+        + struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0)  # 3: .strtab
+        + struct.pack("<IIQQQQIIQQ", 0, 2, 0, 0, sym_off, len(symtab), 3, 1, 8, 24)  # 4: .symtab
+    )
+    ehdr = (
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        + struct.pack("<HHIQQQIHHHHHH", 1, e_machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 0)
+    )
+    assert len(ehdr) == 64
+    return ehdr + bytes(strtab) + bytes(symtab) + shdrs
+
+
+def _build_ar_member(name: str, body: bytes) -> bytes:
+    raw = name.encode("ascii")
+    if len(raw) > 16 or "/" in name:
+        padded = raw + b"\x00" * ((4 - len(raw) % 4) % 4)
+        nf, data = f"#1/{len(padded)}".ljust(16).encode("ascii"), padded + body
+    else:
+        nf, data = name.ljust(16).encode("ascii"), body
+    hdr = nf + b"0           0     0     100644  " + f"{len(data):<10}".encode("ascii") + b"`\n"
+    return hdr + data + (b"\n" if len(data) & 1 else b"")
 
 
 def _assert_wheel_isolated_and_coexistence_pickle(
@@ -249,7 +338,9 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
     # macOS >= 11 pip tags require minor 0: binary with minos 14.4 must reject both `macosx_14_4`
     # (non-zero minor) and `macosx_14_0` (understates floor), while accepting `macosx_15_0`.
     good_macho = tmp_path / "good_mac.so"
-    good_macho.write_bytes(_build_synthetic_macho_dylib(minos=(14, 4), sym_name=b"_PyInit__rime"))
+    good_macho.write_bytes(
+        _build_synthetic_macho(filetype=6, minos=(14, 4), text_syms=(b"_PyInit__rime",))
+    )
     _, w_mac, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "mac_ok"),
         "--prebuilt-ext", str(good_macho), "--platform-tag", "macosx_15_0_arm64",
@@ -268,13 +359,95 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
         check=False,
     )
     assert rc_mac_glibc != 0
-    bad_macho = tmp_path / "bad_mac.so"
-    bad_macho.write_bytes(_build_synthetic_macho_dylib(minos=(14, 0), sym_name=b"_other_sym"))
-    rc_msym, _, _ = _run_release(
-        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "mac_sym_bad"),
-        "--prebuilt-ext", str(bad_macho), "--platform-tag", "macosx_14_0_arm64", check=False,
+    for label, payload in (
+        ("other", _build_synthetic_macho(filetype=6, minos=(14, 0), text_syms=(b"_other_sym",))),
+        ("data", _build_synthetic_macho(filetype=6, minos=(14, 0), data_syms=(b"_PyInit__rime",))),
+    ):
+        bad_macho = tmp_path / f"bad_mac_{label}.so"
+        bad_macho.write_bytes(payload)
+        rc_msym, _, _ = _run_release(
+            "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"mac_sym_{label}"),
+            "--prebuilt-ext", str(bad_macho), "--platform-tag", "macosx_14_0_arm64", check=False,
+        )
+        assert rc_msym != 0
+
+    # Pure-Python `.a` verifier must require real callable text/function exports on BOTH Mach-O
+    # and ELF64 archives, accept empty symbol-less Rust CGUs, and reject data-section symbols.
+    mac_syms = (
+        b"_rime_xla_abi_version",
+        b"_rime_xla_plan_region",
+        b"_rime_xla_compile_kernel",
+        b"_rime_xla_free_buf",
     )
-    assert rc_msym != 0
+    good_mac_ar = tmp_path / "good_mac.a"
+    good_mac_ar.write_bytes(
+        b"!<arch>\n"
+        + _build_ar_member("empty_cgu.rcgu.o", _build_synthetic_macho(filetype=1))
+        + _build_ar_member(
+            "rime_xla_long_name.rcgu.o",
+            _build_synthetic_macho(filetype=1, text_syms=mac_syms),
+        )
+    )
+    _, a_mac, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "mac_ar_ok"),
+        "--prebuilt-lib", str(good_mac_ar), "--target-triple", "aarch64-apple-darwin",
+    )
+    assert Path(a_mac["archive"]).is_file()
+    for label, ar_bytes in (
+        (
+            "missing",
+            b"!<arch>\n" + _build_ar_member("p.o", _build_synthetic_macho(filetype=1, text_syms=mac_syms[:1])),
+        ),
+        (
+            "data_def",
+            b"!<arch>\n"
+            + _build_ar_member(
+                "data.o",
+                _build_synthetic_macho(filetype=1, text_syms=mac_syms[1:], data_syms=mac_syms[:1]),
+            ),
+        ),
+    ):
+        bad_ar = tmp_path / f"bad_mac_{label}.a"
+        bad_ar.write_bytes(ar_bytes)
+        rc_mar, _, _ = _run_release(
+            "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"mac_ar_{label}"),
+            "--prebuilt-lib", str(bad_ar), "--target-triple", "aarch64-apple-darwin", check=False,
+        )
+        assert rc_mar != 0
+
+    elf_names = (
+        b"rime_xla_abi_version",
+        b"rime_xla_plan_region",
+        b"rime_xla_compile_kernel",
+        b"rime_xla_free_buf",
+    )
+    good_elf_ar = tmp_path / "good_elf.a"
+    good_elf_ar.write_bytes(
+        b"!<arch>\n"
+        + _build_ar_member("empty.o", _build_synthetic_elf64_obj())
+        + _build_ar_member(
+            "abi.o",
+            _build_synthetic_elf64_obj(syms=tuple((n, 2, 1) for n in elf_names)),
+        )
+    )
+    _, a_elf, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "elf_ar_ok"),
+        "--prebuilt-lib", str(good_elf_ar), "--target-triple", "x86_64-unknown-linux-gnu",
+    )
+    assert Path(a_elf["archive"]).is_file()
+    for label, bad_syms in (
+        ("data_obj", ((elf_names[0], 1, 2), *((n, 2, 1) for n in elf_names[1:]))),
+        ("nonexec_func", ((elf_names[0], 2, 2), *((n, 2, 1) for n in elf_names[1:]))),
+    ):
+        bad_elf_ar = tmp_path / f"bad_elf_{label}.a"
+        bad_elf_ar.write_bytes(
+            b"!<arch>\n" + _build_ar_member("abi.o", _build_synthetic_elf64_obj(syms=bad_syms))
+        )
+        rc_ear, _, _ = _run_release(
+            "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"elf_ar_{label}"),
+            "--prebuilt-lib", str(bad_elf_ar), "--target-triple", "x86_64-unknown-linux-gnu", check=False,
+        )
+        assert rc_ear != 0
 
 
 def _assert_linux_manylinux_auditwheel_policies(ext_path: Path, tmp_path: Path) -> None:

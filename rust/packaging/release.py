@@ -190,47 +190,78 @@ def _read_cstr(buf: bytes, start: int, limit: int) -> str:
     return buf[start:end].decode("ascii", errors="replace")
 
 
-def _parse_elf64_shared_info(data: bytes) -> tuple[int, set[str]]:
-    """Returns `(e_machine, defined_dynamic_exports)` for a 64-bit ELF shared object."""
+def _parse_elf64_info(
+    data: bytes, *, allowed_e_types: tuple[int, ...], sym_section_type: int
+) -> tuple[int, set[str]]:
+    """Returns `(e_machine, defined_global_func_symbols)` for a 64-bit ELF object or shared lib."""
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] not in (1, 2):
         raise ValueError("not a 64-bit ELF binary")
     end = "<" if data[5] == 1 else ">"
     e_type, e_machine = struct.unpack_from(f"{end}HH", data, 16)
-    if e_type != 3:  # ET_DYN
-        raise ValueError(f"not an ELF shared object (e_type={e_type})")
+    if e_type not in allowed_e_types:
+        raise ValueError(f"unexpected ELF e_type={e_type} (expected one of {allowed_e_types})")
     (e_shoff,) = struct.unpack_from(f"{end}Q", data, 40)
     e_shentsize, e_shnum = struct.unpack_from(f"{end}HH", data, 58)
-    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+    if e_shoff == 0 or e_shentsize < 64:
+        raise ValueError("ELF section table missing or truncated")
+    if e_shnum == 0 and e_shoff + e_shentsize <= len(data):
+        (e_shnum,) = struct.unpack_from(f"{end}Q", data, e_shoff + 32)
+    if e_shnum == 0 or e_shoff + e_shnum * e_shentsize > len(data):
         raise ValueError("ELF section table missing or truncated")
 
-    sections: list[tuple[int, int, int, int, int]] = []
+    sections: list[tuple[int, int, int, int, int, int]] = []
+    shndx_tables: dict[int, tuple[int, int]] = {}
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        (sh_type,) = struct.unpack_from(f"{end}I", data, off + 4)
+        sh_type, sh_flags = struct.unpack_from(f"{end}IQ", data, off + 4)
         sh_offset, sh_size, sh_link = struct.unpack_from(f"{end}QQI", data, off + 24)
         (sh_entsize,) = struct.unpack_from(f"{end}Q", data, off + 56)
-        sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+        sections.append((sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_entsize))
+        if sh_type == 18:  # SHT_SYMTAB_SHNDX
+            if sh_offset + sh_size > len(data):
+                raise ValueError("ELF SHT_SYMTAB_SHNDX section out of bounds")
+            shndx_tables[sh_link] = (sh_offset, sh_size)
 
     exports: set[str] = set()
-    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
-        if sh_type != 11:  # SHT_DYNSYM
+    for sec_i, (sh_type, _, sh_offset, sh_size, sh_link, sh_entsize) in enumerate(sections):
+        if sh_type != sym_section_type:
             continue
         if sh_entsize < 24 or sh_link >= len(sections):
             continue
-        _, str_off, str_size, _, _ = sections[sh_link]
+        _, _, str_off, str_size, _, _ = sections[sh_link]
         if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
-            raise ValueError("ELF .dynsym/.dynstr section out of bounds")
+            raise ValueError("ELF symbol/string section out of bounds")
         str_limit = str_off + str_size
-        for sym_off in range(sh_offset, sh_offset + sh_size - sh_entsize + 1, sh_entsize):
+        ext_shndx = shndx_tables.get(sec_i)
+        nsyms = sh_size // sh_entsize
+        for sym_idx in range(nsyms):
+            sym_off = sh_offset + sym_idx * sh_entsize
             st_name, st_info, _, st_shndx = struct.unpack_from(f"{end}IBBH", data, sym_off)
-            if st_shndx != 0 and (st_info >> 4) in (1, 2):  # defined STB_GLOBAL / STB_WEAK
+            if (st_info >> 4) not in (1, 2) or (st_info & 0x0F) != 2:  # STB_GLOBAL/WEAK + STT_FUNC
+                continue
+            if st_shndx == 0xFFFF:  # SHN_XINDEX
+                if ext_shndx is None or (sym_idx + 1) * 4 > ext_shndx[1]:
+                    raise ValueError("ELF SHN_XINDEX missing SHT_SYMTAB_SHNDX entry")
+                (sec_idx,) = struct.unpack_from(f"{end}I", data, ext_shndx[0] + sym_idx * 4)
+            elif st_shndx == 0 or st_shndx >= 0xFF00:
+                continue
+            else:
+                sec_idx = st_shndx
+            if 0 < sec_idx < len(sections) and (sections[sec_idx][1] & 0x4) != 0:  # SHF_EXECINSTR
                 name = _read_cstr(data, str_off + st_name, str_limit)
                 if name:
                     exports.add(name)
     return e_machine, exports
 
 
-def _parse_macho_slice(sl: bytes) -> tuple[int, tuple[int, int] | None, set[str]]:
+def _parse_elf64_shared_info(data: bytes) -> tuple[int, set[str]]:
+    """Returns `(e_machine, defined_dynamic_exports)` for a 64-bit ELF shared object."""
+    return _parse_elf64_info(data, allowed_e_types=(3,), sym_section_type=11)
+
+
+def _parse_macho_slice(
+    sl: bytes, *, allowed_filetypes: tuple[int, ...] = (6, 8)
+) -> tuple[int, tuple[int, int] | None, set[str]]:
     if len(sl) < 32:
         raise ValueError("Mach-O slice truncated")
     m4 = sl[:4]
@@ -241,14 +272,18 @@ def _parse_macho_slice(sl: bytes) -> tuple[int, tuple[int, int] | None, set[str]
     else:
         raise ValueError(f"unsupported Mach-O magic: {m4!r}")
     cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from(f"{end}IIIIIII", sl, 4)
-    if filetype not in (6, 8):  # MH_DYLIB or MH_BUNDLE
-        raise ValueError(f"Mach-O filetype {filetype} is not a shared library or bundle")
+    if filetype not in allowed_filetypes:
+        raise ValueError(
+            f"unexpected Mach-O filetype {filetype} (expected one of {allowed_filetypes})"
+        )
     cmd_end = 32 + sizeofcmds
     if cmd_end > len(sl):
         raise ValueError("Mach-O load commands exceed slice size")
 
     minos: tuple[int, int] | None = None
-    exports: set[str] = set()
+    code_sects: set[int] = set()
+    symtabs: list[tuple[int, int, int, int]] = []
+    sect_index = 0
     off = 32
     for _ in range(ncmds):
         if off + 8 > cmd_end:
@@ -256,7 +291,18 @@ def _parse_macho_slice(sl: bytes) -> tuple[int, tuple[int, int] | None, set[str]
         cmd, cmdsize = struct.unpack_from(f"{end}II", sl, off)
         if cmdsize < 8 or off + cmdsize > cmd_end:
             raise ValueError("Mach-O load command size invalid")
-        if cmd == 0x32 and cmdsize >= 16:  # LC_BUILD_VERSION
+        if cmd == 0x19:  # LC_SEGMENT_64
+            if cmdsize < 72:
+                raise ValueError("Mach-O LC_SEGMENT_64 truncated")
+            (nsects,) = struct.unpack_from(f"{end}I", sl, off + 64)
+            if 72 + nsects * 80 > cmdsize:
+                raise ValueError("Mach-O LC_SEGMENT_64 sections exceed command size")
+            for j in range(nsects):
+                sect_index += 1
+                (sec_flags,) = struct.unpack_from(f"{end}I", sl, off + 72 + j * 80 + 64)
+                if (sec_flags & (0x80000000 | 0x00000400)) != 0:  # PURE/SOME_INSTRUCTIONS
+                    code_sects.add(sect_index)
+        elif cmd == 0x32 and cmdsize >= 16:  # LC_BUILD_VERSION
             _, raw_ver = struct.unpack_from(f"{end}II", sl, off + 8)
             ver = ((raw_ver >> 16) & 0xFFFF, (raw_ver >> 8) & 0xFF)
             minos = ver if minos is None else max(minos, ver)
@@ -268,14 +314,23 @@ def _parse_macho_slice(sl: bytes) -> tuple[int, tuple[int, int] | None, set[str]
             symoff, nsyms, stroff, strsize = struct.unpack_from(f"{end}IIII", sl, off + 8)
             if symoff + nsyms * 16 > len(sl) or stroff + strsize > len(sl):
                 raise ValueError("Mach-O symbol table out of bounds")
-            str_limit = stroff + strsize
-            for idx in range(nsyms):
-                n_strx, n_type, _, _, _ = struct.unpack_from(f"{end}IBBHQ", sl, symoff + idx * 16)
-                if (n_type & 0xE0) == 0 and (n_type & 0x0E) == 0x0E and (n_type & 0x01) == 0x01:
-                    name = _read_cstr(sl, stroff + n_strx, str_limit)
-                    if name:
-                        exports.add(name)
+            symtabs.append((symoff, nsyms, stroff, strsize))
         off += cmdsize
+
+    exports: set[str] = set()
+    for symoff, nsyms, stroff, strsize in symtabs:
+        str_limit = stroff + strsize
+        for idx in range(nsyms):
+            n_strx, n_type, n_sect, _, _ = struct.unpack_from(f"{end}IBBHQ", sl, symoff + idx * 16)
+            if (
+                (n_type & 0xE0) == 0
+                and (n_type & 0x0E) == 0x0E
+                and (n_type & 0x01) == 0x01
+                and n_sect in code_sects
+            ):
+                name = _read_cstr(sl, stroff + n_strx, str_limit)
+                if name:
+                    exports.add(name)
     return cputype, minos, exports
 
 
@@ -360,7 +415,9 @@ def _parse_pe_dll_info(data: bytes) -> tuple[int, set[str]]:
     return machine, exports
 
 
-def default_platform_tag(*, ext_path: Path | None = None, glibc: str | None = None) -> str:
+def default_platform_tag(
+    *, ext_path: Path | None = None, ext_bytes: bytes | None = None, glibc: str | None = None
+) -> str:
     arch = _canonical_arch()
     if sys.platform == "linux":
         if glibc:
@@ -370,8 +427,11 @@ def default_platform_tag(*, ext_path: Path | None = None, glibc: str | None = No
     if sys.platform == "darwin":
         mac_arch = "arm64" if arch == "aarch64" else arch
         ver: tuple[int, int] | None = None
-        if ext_path is not None and ext_path.is_file():
-            slices = _parse_macho_info(ext_path.read_bytes())
+        raw_ext = ext_bytes if ext_bytes is not None else (
+            ext_path.read_bytes() if ext_path is not None and ext_path.is_file() else None
+        )
+        if raw_ext is not None:
+            slices = _parse_macho_info(raw_ext)
             expected_cpu = _MACHO_CPUTYPE_BY_ARCH[mac_arch]
             if expected_cpu in slices:
                 ver = slices[expected_cpu][0]
@@ -401,9 +461,12 @@ def default_platform_tag(*, ext_path: Path | None = None, glibc: str | None = No
     return f"{sys.platform}_{arch}"
 
 
-def verify_extension_binary(ext_path: Path, plat_tag: str, *, glibc: str | None = None) -> None:
-    """Validates binary format, CPU arch, `PyInit__rime` export, and OS compatibility floor."""
-    data = ext_path.read_bytes()
+def verify_extension_binary(
+    ext_path: Path, plat_tag: str, *, glibc: str | None = None, ext_bytes: bytes | None = None
+) -> bytes:
+    """Validates binary format, CPU arch, `PyInit__rime` export, and OS compatibility floor;
+    returns the verified byte snapshot so packaging never re-reads the file."""
+    data = ext_bytes if ext_bytes is not None else ext_path.read_bytes()
     if not data:
         raise ValueError(f"extension binary is empty: {ext_path}")
     if glibc is not None:
@@ -426,7 +489,7 @@ def verify_extension_binary(ext_path: Path, plat_tag: str, *, glibc: str | None 
             raise ValueError(f"{ext_path} ELF machine {e_machine} disagrees with {plat_tag!r}")
         if "PyInit__rime" not in exports:
             raise ValueError(f"{ext_path} does not export dynamic symbol PyInit__rime")
-        return
+        return data
     if plat_tag.startswith("macosx_"):
         m_mac = re.fullmatch(r"macosx_([0-9]+)_([0-9]+)_(x86_64|arm64)", plat_tag)
         if m_mac is None:
@@ -447,7 +510,7 @@ def verify_extension_binary(ext_path: Path, plat_tag: str, *, glibc: str | None 
             )
         if "_PyInit__rime" not in exports and "PyInit__rime" not in exports:
             raise ValueError(f"{ext_path} Mach-O slice does not export _PyInit__rime")
-        return
+        return data
     if plat_tag.startswith("win_"):
         m_win = re.fullmatch(r"win_(amd64|arm64)", plat_tag)
         if m_win is None:
@@ -457,7 +520,7 @@ def verify_extension_binary(ext_path: Path, plat_tag: str, *, glibc: str | None 
             raise ValueError(f"{ext_path} PE machine {machine:#x} disagrees with {plat_tag!r}")
         if "PyInit__rime" not in exports:
             raise ValueError(f"{ext_path} PE DLL does not export PyInit__rime")
-        return
+        return data
     raise ValueError(f"unsupported platform tag: {plat_tag!r}")
 
 
@@ -721,11 +784,11 @@ def package_wheel(
             if prebuilt_ext is not None
             else build_extension_binary(repo_root, Path(build_dir), glibc=glibc)
         )
-        plat_tag = platform_tag or default_platform_tag(ext_path=ext_src, glibc=glibc)
+        raw_ext = ext_src.read_bytes()
+        plat_tag = platform_tag or default_platform_tag(ext_bytes=raw_ext, glibc=glibc)
         if not _PLAT_TAG_RE.fullmatch(plat_tag):
             raise ValueError(f"invalid platform tag: {plat_tag!r}")
-        verify_extension_binary(ext_src, plat_tag, glibc=glibc)
-        ext_bytes = ext_src.read_bytes()
+        ext_bytes = verify_extension_binary(ext_src, plat_tag, glibc=glibc, ext_bytes=raw_ext)
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"
     init_text = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
@@ -841,14 +904,18 @@ def build_staticlib(
     return built
 
 
-def _verify_ar_member_arch(staticlib: Path, target_triple: str) -> None:
-    """Inspects every ELF/Mach-O object member inside a Unix `.a` archive against `target_triple`."""
+def verify_staticlib_archive(staticlib: Path, target_triple: str) -> bytes:
+    """Inspects every ELF64/Mach-O object member inside a Unix `.a` archive in pure Python,
+    verifying target architecture and exported `rime_xla` C ABI function symbols without host `nm`;
+    returns the verified byte snapshot so packaging never re-reads the file."""
     data = staticlib.read_bytes()
     if not data.startswith(b"!<arch>\n"):
         raise ValueError(f"{staticlib} is not a Unix ar static archive")
     arch = target_triple.split("-", 1)[0]
     expect_darwin = "apple-darwin" in target_triple
     expect_linux = "linux" in target_triple
+    if not (expect_linux or expect_darwin):
+        raise ValueError(f"unsupported staticlib target triple: {target_triple!r}")
     if expect_linux and arch not in _ELF_MACHINE_BY_ARCH:
         raise ValueError(f"unsupported Linux staticlib arch in triple {target_triple!r}")
     if expect_darwin and arch not in _MACHO_CPUTYPE_BY_ARCH:
@@ -856,6 +923,7 @@ def _verify_ar_member_arch(staticlib: Path, target_triple: str) -> None:
 
     pos = 8
     obj_count = 0
+    found: set[str] = set()
     while pos + 60 <= len(data):
         hdr = data[pos : pos + 60]
         if hdr[58:60] != b"`\n":
@@ -868,56 +936,46 @@ def _verify_ar_member_arch(staticlib: Path, target_triple: str) -> None:
             raise ValueError(f"{staticlib} truncated ar member at offset {pos}")
         payload = data[body_start:body_end]
         if name_field.startswith("#1/"):
-            payload = payload[int(name_field[3:]) :]
+            ext_len = int(name_field[3:])
+            if ext_len < 0 or ext_len > len(payload):
+                raise ValueError(f"{staticlib} truncated BSD extended member name at offset {pos}")
+            payload = payload[ext_len:]
         if payload.startswith(b"\x7fELF"):
             if not expect_linux:
-                raise ValueError(f"{staticlib} contains ELF object for non-Linux triple {target_triple!r}")
-            end = "<" if payload[5] == 1 else ">"
-            (e_machine,) = struct.unpack_from(f"{end}H", payload, 18)
+                raise ValueError(
+                    f"{staticlib} contains ELF object for non-Linux triple {target_triple!r}"
+                )
+            e_machine, syms = _parse_elf64_info(
+                payload, allowed_e_types=(1,), sym_section_type=2
+            )
             if e_machine != _ELF_MACHINE_BY_ARCH[arch]:
                 raise ValueError(
                     f"{staticlib} ELF member machine {e_machine} disagrees with {target_triple!r}"
                 )
+            found.update(s for s in syms if s in _REQUIRED_C_ABI_SYMBOLS)
             obj_count += 1
         elif len(payload) >= 8 and payload[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
             if not expect_darwin:
                 raise ValueError(
                     f"{staticlib} contains Mach-O object for non-macOS triple {target_triple!r}"
                 )
-            end = "<" if payload[:4] == b"\xcf\xfa\xed\xfe" else ">"
-            (cputype,) = struct.unpack_from(f"{end}I", payload, 4)
+            cputype, _, syms = _parse_macho_slice(payload, allowed_filetypes=(1,))
             if cputype != _MACHO_CPUTYPE_BY_ARCH[arch]:
                 raise ValueError(
                     f"{staticlib} Mach-O member cputype {cputype:#x} disagrees with {target_triple!r}"
                 )
+            for s in syms:
+                normalized = s[1:] if s.startswith("_") else s
+                if normalized in _REQUIRED_C_ABI_SYMBOLS:
+                    found.add(normalized)
             obj_count += 1
         pos = body_end + (body_end & 1)
     if obj_count == 0:
         raise ValueError(f"{staticlib} contains zero recognized ELF/Mach-O object members")
-
-
-def verify_staticlib_archive(staticlib: Path, target_triple: str) -> None:
-    _verify_ar_member_arch(staticlib, target_triple)
-    nm_bin = shutil.which("nm")
-    if nm_bin is None:
-        raise RuntimeError("nm not found on PATH; cannot verify exported rime_xla C ABI symbols")
-    res = subprocess.run(
-        [nm_bin, "-g", str(staticlib)],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "LC_ALL": "C"},
-        check=True,
-    )
-    found: set[str] = set()
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[1] == "T":
-            sym = parts[2].lstrip("_")
-            if sym in _REQUIRED_C_ABI_SYMBOLS:
-                found.add(sym)
     missing = sorted(_REQUIRED_C_ABI_SYMBOLS - found)
     if missing:
         raise RuntimeError(f"{staticlib} missing required C ABI symbol(s): {', '.join(missing)}")
+    return data
 
 
 def smoke_link_archive(archive_path: Path, scratch_root: Path) -> str:
@@ -1006,7 +1064,7 @@ def package_rime_xla_archive(
         if prebuilt_lib is not None
         else build_staticlib(repo_root, triple, target_dir=target_dir)
     )
-    verify_staticlib_archive(lib_src, triple)
+    lib_bytes = verify_staticlib_archive(lib_src, triple)
 
     crate_dir = repo_root / "rust" / "crates" / "rime-xla"
     module_raw = (crate_dir / "bzlmod" / "MODULE.bazel").read_text(encoding="utf-8")
@@ -1025,7 +1083,7 @@ def package_rime_xla_archive(
                 f"{prefix}/include/rime_xla_wire.hpp",
                 (crate_dir / "include" / "rime_xla_wire.hpp").read_bytes(),
             ),
-            (f"{prefix}/lib/librime_xla.a", lib_src.read_bytes()),
+            (f"{prefix}/lib/librime_xla.a", lib_bytes),
         ],
         key=lambda item: item[0],
     )
