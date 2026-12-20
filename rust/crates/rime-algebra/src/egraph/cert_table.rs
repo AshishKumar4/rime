@@ -366,13 +366,22 @@ pub struct UnsignedNonnegRows {
     pub exp_by_dtype: HashMap<String, usize>,
     pub exp2_by_dtype: HashMap<String, usize>,
     pub reduce_sum: Option<usize>,
-    pub shaped_by_prim: HashMap<ShapedPrim, usize>,
+    pub shaped_by_prim: Vec<(ShapedPrim, usize)>,
     pub finished: Option<usize>,
     pub add: Option<usize>,
     pub mul: Option<usize>,
     pub select: Option<usize>,
     pub state_local: [Option<usize>; 2],
     pub state_scales: [Option<usize>; 2],
+}
+
+impl UnsignedNonnegRows {
+    pub fn shaped(&self, prim: ShapedPrim) -> Option<usize> {
+        self.shaped_by_prim
+            .iter()
+            .find(|(p, _)| *p == prim)
+            .map(|&(_, row)| row)
+    }
 }
 
 /// Complete single-source compiled [`RuleTable`] + replay templates for all built-in `Term` and
@@ -1471,7 +1480,11 @@ fn index_unsigned_nonneg_rows(table: &RuleTable) -> UnsignedNonnegRows {
                 rows.reduce_sum = Some(row_id);
             }
             Pat::Op(CheckedOp::TermShaped(prim)) => {
-                rows.shaped_by_prim.insert(prim, row_id);
+                if let Some(entry) = rows.shaped_by_prim.iter_mut().find(|(p, _)| *p == prim) {
+                    entry.1 = row_id;
+                } else {
+                    rows.shaped_by_prim.push((prim, row_id));
+                }
             }
             Pat::Op(CheckedOp::TermFinished) => {
                 rows.finished = Some(row_id);

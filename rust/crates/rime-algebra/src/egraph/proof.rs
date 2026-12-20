@@ -1273,7 +1273,7 @@ impl<'a> CertEmitter<'a> {
                 Ok(Some(step))
             }
             CheckedOp::TermShaped(prim) => {
-                let Some(&rule_row) = unn.shaped_by_prim.get(&prim) else {
+                let Some(rule_row) = unn.shaped(prim) else {
                     return Ok(None);
                 };
                 let x_node = self.dag_children(node)[0];
@@ -4337,7 +4337,7 @@ mod tests {
     fn phase_distribute_over_boolean_and_stays_exact_in_lean_replay() {
         use crate::egraph::compile::builtin_derive_rulesets;
         use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
-        use crate::validate::kernel::{Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim};
+        use crate::validate::kernel::{Aval, DtypeInfo, DtypeKind, ParamContract};
 
         let mut sess = NativeSession::new();
         let (a, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
@@ -4401,7 +4401,7 @@ mod tests {
     fn congruent_hit_synth_stepped_leaf_bridges_cleanly() {
         use crate::egraph::compile::builtin_derive_rulesets;
         use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
-        use crate::validate::kernel::{Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim};
+        use crate::validate::kernel::{Aval, DtypeInfo, DtypeKind, ParamContract};
 
         // Pre-saturate `stepped(leaf(0)) == leaf(0)` so `leaf(0)` is the representative of the
         // class containing `stepped(leaf(0))`, then distribute `stepped(select(leaf(0), leaf(1),
@@ -4511,7 +4511,7 @@ mod tests {
                 &[
                     TypedArg::Term(exp_x),
                     TypedArg::Str("sum".into()),
-                    TypedArg::I64Vec(vec![1]),
+                    TypedArg::IntVec(vec![1]),
                     TypedArg::Int(1),
                 ],
             )
@@ -4543,23 +4543,23 @@ mod tests {
 
         // Seed dtype("float32") on exp_x and local walked sum facts for `num_src` (slot 0) and
         // `total` (slot 1), plus `state(0, 0) / broadcast(state(1, 0))`.
-        sess.insert_func_premise(
+        sess.set_fact(
             FuncId::Dtype,
             &[TypedArg::Term(exp_x)],
             TypedArg::Str("float32".into()),
         )
         .unwrap();
-        sess.insert_rel_premise(RelId::Summed, &[TypedArg::Term(num_src)])
+        sess.add_rel(RelId::Summed, &[TypedArg::Term(num_src)])
             .unwrap();
-        sess.insert_rel_premise(RelId::LocalOf, &[TypedArg::Term(num_src)])
+        sess.add_rel(RelId::LocalOf, &[TypedArg::Term(num_src)])
             .unwrap();
-        sess.insert_func_premise(FuncId::Slot, &[TypedArg::Term(num_src)], TypedArg::Int(0))
+        sess.set_fact(FuncId::Slot, &[TypedArg::Term(num_src)], TypedArg::Int(0))
             .unwrap();
-        sess.insert_rel_premise(RelId::Summed, &[TypedArg::Term(total)])
+        sess.add_rel(RelId::Summed, &[TypedArg::Term(total)])
             .unwrap();
-        sess.insert_rel_premise(RelId::LocalOf, &[TypedArg::Term(total)])
+        sess.add_rel(RelId::LocalOf, &[TypedArg::Term(total)])
             .unwrap();
-        sess.insert_func_premise(FuncId::Slot, &[TypedArg::Term(total)], TypedArg::Int(1))
+        sess.set_fact(FuncId::Slot, &[TypedArg::Term(total)], TypedArg::Int(1))
             .unwrap();
 
         let (st0, _) = sess
