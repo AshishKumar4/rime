@@ -98,6 +98,7 @@ fn main() {
     push_file(&rust_root, "crates/rime-py/src/canon_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/native_algebra_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/facts_py.rs", &mut algebra_files);
+    push_file(&rust_root, "crates/rime-py/src/online_cal_py.rs", &mut algebra_files);
 
     let mut all_files = algebra_files.clone();
     for crate_name in ["rime-ptx", "rime-ffi"] {

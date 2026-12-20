@@ -448,3 +448,5 @@ mod tests {
 }
 
 pub mod gbdt;
+pub mod neural_ranker;
+pub mod online_cal;

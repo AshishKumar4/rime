@@ -1742,3 +1742,80 @@ def native_algebra_derive_scan_chunk(
     verdict_writable_dir: str | None = None,
     verdict_fallback_dirs: Sequence[str] = ...,
 ) -> NativeScanChunkDict: ...
+
+class ScheduleGraphDict(TypedDict):
+    node_features: Sequence[Sequence[float]]
+    edges: NotRequired[Sequence[tuple[int, int]]]
+    global_features: NotRequired[Sequence[float]]
+
+class NodeSiliconProfile:
+    sku: str
+    spec_clock_mhz: float
+    measured_clock_mhz: float
+    clock_scale: float
+    dram_scale: float
+    l2_scale: float
+    tensor_scale: float
+    launch_gap_seconds: float
+    spec_launch_gap_seconds: float
+    def __init__(self, data: Mapping[str, object]) -> None: ...
+    @staticmethod
+    def catalog(sku: str) -> NodeSiliconProfile: ...
+    @staticmethod
+    def from_probe(
+        sku: str,
+        sm_clock_mhz: float,
+        dram_bytes_per_s: float | None = None,
+        l2_bytes_per_s: float | None = None,
+        tensor16_flops_per_s: float | None = None,
+        launch_gap_seconds: float | None = None,
+    ) -> NodeSiliconProfile: ...
+    def to_dict(self) -> dict[str, object]: ...
+    @staticmethod
+    def from_dict(data: Mapping[str, object]) -> NodeSiliconProfile: ...
+    def runtime_multiplier_for_features(self, features: Sequence[float]) -> float: ...
+    def adjust_estimate(
+        self,
+        estimate: ResidualEstimate,
+        features: Sequence[float] | None = None,
+        launch_count: int = 1,
+    ) -> ResidualEstimate: ...
+
+def facts_refine_finalists_with_oracle(
+    priors: Sequence[ResidualEstimate | None],
+    oracle_timings: Sequence[tuple[int, float, float] | None],
+    profile: NodeSiliconProfile | None = None,
+    candidate_features: Sequence[Sequence[float] | None] | None = None,
+    launch_counts: Sequence[int] | None = None,
+    min_prob_best: float = 0.05,
+    num_draws: int = 512,
+    seed: int = 0,
+) -> tuple[list[ResidualEstimate], CandidateSelection]: ...
+
+class GraphScheduleRanker:
+    node_dim: int
+    global_dim: int
+    hidden_dim: int
+    max_abs_log_residual: float
+    param_count: int
+    def __init__(self, data: Mapping[str, object]) -> None: ...
+    @staticmethod
+    def fit_listwise(
+        examples: Sequence[
+            tuple[ScheduleGraphDict, float, float]
+            | tuple[ScheduleGraphDict, float, float, str | None]
+        ],
+        hidden_dim: int = 64,
+        num_mp_layers: int = 2,
+        max_abs_log_residual: float = 1.5,
+        learning_rate: float = 3e-3,
+        weight_decay: float = 1e-4,
+        epochs: int = 120,
+        listwise_weight: float = 1.0,
+        listwise_temperature: float = 0.25,
+        seed: int = 0,
+    ) -> GraphScheduleRanker: ...
+    def predict_log_residual(self, graph: ScheduleGraphDict) -> float: ...
+    def to_dict(self) -> dict[str, object]: ...
+    @staticmethod
+    def from_dict(data: Mapping[str, object]) -> GraphScheduleRanker: ...

@@ -6,6 +6,7 @@ mod algebra_py;
 mod canon_py;
 mod facts_py;
 mod native_algebra_py;
+mod online_cal_py;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -709,6 +710,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reset_ffi_probe, m)?)?;
     m.add_function(wrap_pyfunction!(ffi_probe_snapshot, m)?)?;
     facts_py::register_facts(m)?;
+    online_cal_py::register_online_cal(m)?;
     algebra_py::register_algebra(m)?;
     algebra_proofs_py::register_algebra_proofs(m)?;
     native_algebra_py::register_native_algebra(m)?;
