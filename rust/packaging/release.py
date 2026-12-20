@@ -660,41 +660,51 @@ def build_extension_binary(repo_root: Path, work_dir: Path, *, glibc: str | None
         subprocess.run(["sh", str(build_script)], cwd=repo_root, env=env, check=True)
         built = work_dir / "_rime.abi3.so"
     else:
-        target_dir = work_dir / "target"
-        cargo_sub = "rustc"
-        extra_target: list[str] = []
-        if sys.platform == "linux" and glibc:
-            maj, minor = _parse_glibc(glibc)
-            if shutil.which("cargo-zigbuild") is None:
+        target_parent = None if sys.platform == "win32" else work_dir
+        with tempfile.TemporaryDirectory(prefix="rt_", dir=target_parent) as short_target_dir:
+            cargo_sub = "rustc"
+            extra_target: list[str] = []
+            if sys.platform == "linux" and glibc:
+                maj, minor = _parse_glibc(glibc)
+                if shutil.which("cargo-zigbuild") is None:
+                    raise RuntimeError(
+                        "--glibc on standalone Linux builds requires tools/build_rust.sh or cargo-zigbuild"
+                    )
+                cargo_sub = "zigbuild"
+                extra_target = ["--target", f"{_canonical_arch()}-unknown-linux-gnu.{maj}.{minor}"]
+            cmd = [
+                "cargo",
+                cargo_sub,
+                "--release",
+                "--locked",
+                "--lib",
+                "--manifest-path",
+                "rust/Cargo.toml",
+                "-p",
+                "rime-py",
+                "--message-format=json-render-diagnostics",
+                *extra_target,
+            ]
+            if sys.platform == "darwin":
+                cmd.extend(["--", "-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"])
+            toolchain = repo_root / "tools" / "rust_toolchain.sh"
+            full_cmd = (
+                ["sh", str(toolchain), *cmd] if sys.platform == "linux" and toolchain.is_file() else cmd
+            )
+            env = {**os.environ}
+            env.setdefault("CARGO_TARGET_DIR", short_target_dir)
+            env.setdefault("PYO3_PYTHON", sys.executable)
+            proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
                 raise RuntimeError(
-                    "--glibc on standalone Linux builds requires tools/build_rust.sh or cargo-zigbuild"
+                    f"cargo {cargo_sub} -p rime-py failed (exit {proc.returncode}):\n"
+                    f"{proc.stderr.strip()}"
                 )
-            cargo_sub = "zigbuild"
-            extra_target = ["--target", f"{_canonical_arch()}-unknown-linux-gnu.{maj}.{minor}"]
-        cmd = [
-            "cargo",
-            cargo_sub,
-            "--release",
-            "--locked",
-            "--lib",
-            "--manifest-path",
-            "rust/Cargo.toml",
-            "-p",
-            "rime-py",
-            "--message-format=json-render-diagnostics",
-            *extra_target,
-        ]
-        if sys.platform == "darwin":
-            cmd.extend(["--", "-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"])
-        toolchain = repo_root / "tools" / "rust_toolchain.sh"
-        full_cmd = (
-            ["sh", str(toolchain), *cmd] if sys.platform == "linux" and toolchain.is_file() else cmd
-        )
-        env = {**os.environ}
-        env.setdefault("CARGO_TARGET_DIR", str(target_dir))
-        env.setdefault("PYO3_PYTHON", sys.executable)
-        proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=True)
-        built = _extract_cargo_artifact(proc.stdout, target_name="_rime", crate_type="cdylib")
+            built_artifact = _extract_cargo_artifact(
+                proc.stdout, target_name="_rime", crate_type="cdylib"
+            )
+            built = work_dir / built_artifact.name
+            shutil.copyfile(built_artifact, built)
     if not built.is_file() or built.stat().st_size == 0:
         raise FileNotFoundError(f"built extension missing or empty at {built}")
     return built

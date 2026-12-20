@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import errno
 import hashlib
 import importlib
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zipfile
 from collections.abc import Callable, Iterator
@@ -702,17 +704,19 @@ def _run_export(*args: str, check: bool = True) -> tuple[int, dict[str, str]]:
     return res.returncode, kv
 
 
-def _fresh_rust_home_without_prebuilt(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
+def _fresh_rust_home_without_prebuilt(
+    tmp_path: Path, cold_target_override: Path | None = None
+) -> tuple[dict[str, str], Path, Path]:
     """Builds an env with a private `HOME`, private `DEW_RUST_HOME`, and private Cargo `target/`
     (NO `kept/` prebuilt extension, NO `$HOME/.cache/dew/rust-artifacts`, NO `DEW_RUST_KEPT`),
     reusing ONLY the read-only `rustup`/`cargo` toolchain+registry and a copied HiGHS source
     tarball so Cargo MUST perform a true cold compile of `dest/rust/crates/rime-py`."""
     orig_home = Path(os.environ.get("DEW_RUST_HOME") or (Path.home() / ".cache" / "dew" / "rust"))
-    isolated_home = tmp_path / "isolated-home"
+    isolated_home = tmp_path / "ih"
     isolated_home.mkdir()
-    fresh_home = isolated_home / ".cache" / "dew" / "rust"
+    fresh_home = isolated_home / "r"
     fresh_home.mkdir(parents=True)
-    cold_target = fresh_home / "target"
+    cold_target = cold_target_override if cold_target_override is not None else (fresh_home / "target")
     if sys.platform == "linux":
         for sub in ("rustup", "cargo"):
             src_sub = orig_home / sub
@@ -887,28 +891,38 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
 
     # Build the standalone wheel directly from `dest` using a private `HOME` and private Cargo
     # `target/` (ZERO prebuilt cache reuse), confirming Cargo compiled `dest`'s own `rime-py`.
-    build_env, fresh_home, cold_target = _fresh_rust_home_without_prebuilt(tmp_path)
-    exported_release = dest / "rust" / "packaging" / "release.py"
-    wheel_out_dir = tmp_path / "exp-wheel"
-    w_res = subprocess.run(
-        [
-            sys.executable, str(exported_release), "wheel", "--repo-root", str(dest),
-            "--out-dir", str(wheel_out_dir),
-        ],
-        capture_output=True, text=True, env=build_env, check=False,
+    # On Windows use a short temp root so HiGHS's nested CMake build paths stay under MAX_PATH.
+    target_ctx = (
+        tempfile.TemporaryDirectory(prefix="rt_")
+        if sys.platform == "win32"
+        else contextlib.nullcontext(None)
     )
-    assert w_res.returncode == 0, (
-        f"exported wheel build failed (exit {w_res.returncode}):\n"
-        f"stdout:\n{w_res.stdout}\nstderr:\n{w_res.stderr}"
-    )
-    if sys.platform == "linux":
-        assert (fresh_home / "src" / "rust" / "crates" / "rime-py" / "src" / "lib.rs").is_file()
-        assert (cold_target / "release" / "lib_rime.so").is_file()
-    elif sys.platform == "darwin":
-        assert (cold_target / "release" / "lib_rime.dylib").is_file()
-    elif sys.platform == "win32":
-        assert (cold_target / "release" / "_rime.dll").is_file()
-    assert not list(wheel_out_dir.glob(".rime_ext_build_*"))
+    with target_ctx as short_cold_target:
+        cold_override = Path(short_cold_target) if short_cold_target is not None else None
+        build_env, fresh_home, cold_target = _fresh_rust_home_without_prebuilt(
+            tmp_path, cold_target_override=cold_override
+        )
+        exported_release = dest / "rust" / "packaging" / "release.py"
+        wheel_out_dir = tmp_path / "exp-wheel"
+        w_res = subprocess.run(
+            [
+                sys.executable, str(exported_release), "wheel", "--repo-root", str(dest),
+                "--out-dir", str(wheel_out_dir),
+            ],
+            capture_output=True, text=True, env=build_env, check=False,
+        )
+        assert w_res.returncode == 0, (
+            f"exported wheel build failed (exit {w_res.returncode}):\n"
+            f"stdout:\n{w_res.stdout}\nstderr:\n{w_res.stderr}"
+        )
+        if sys.platform == "linux":
+            assert (fresh_home / "src" / "rust" / "crates" / "rime-py" / "src" / "lib.rs").is_file()
+            assert (cold_target / "release" / "lib_rime.so").is_file()
+        elif sys.platform == "darwin":
+            assert (cold_target / "release" / "lib_rime.dylib").is_file()
+        elif sys.platform == "win32":
+            assert (cold_target / "release" / "_rime.dll").is_file()
+        assert not list(wheel_out_dir.glob(".rime_ext_build_*"))
     w_kv = dict(line.split("=", 1) for line in w_res.stdout.splitlines() if "=" in line)
     built_wheel = Path(w_kv["wheel"])
     built_ext_dir = tmp_path / "built-ext"
