@@ -23,9 +23,10 @@ use rime_ptx::codegen::rows::{
     GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
     MixedSourcesKind, MixedSourcesSpec, ResidualMode, RouterSpec, RowHardwareFacts, RowNormEpilogue,
     RowNormKind, RowNormSpec, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
-    emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx,
-    emit_mixed_sources_ptx, emit_router_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx,
-    emit_sinkhorn_ptx, emit_swiglu_ptx,
+    emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_facts,
+    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_facts,
+    emit_router_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_facts,
+    emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
 };
 use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
@@ -159,75 +160,35 @@ impl Stage4RowsPlan {
         }
     }
 
-    fn emit_kernel(self) -> Result<GeneratedKernel, RowSpecError> {
+    fn emit_kernel_with_facts(self, facts: RowHardwareFacts) -> Result<GeneratedKernel, RowSpecError> {
         match self {
             Self::RowNorm {
                 spec,
                 backward: false,
                 ..
-            } => emit_row_norm_fwd_ptx(spec),
+            } => emit_row_norm_fwd_ptx_with_facts(spec, facts),
             Self::RowNorm {
                 spec,
                 backward: true,
                 ..
-            } => emit_row_norm_bwd_ptx(spec),
-            Self::Swiglu { spec } => emit_swiglu_ptx(spec),
-            Self::MhcCollapsedNorm { spec, .. } => emit_mhc_collapsed_norm_ptx(spec),
-            Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx(spec),
-            Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx(spec),
-            Self::MixedSources { spec, .. } => emit_mixed_sources_ptx(spec),
-            Self::Router { spec } => emit_router_ptx(spec),
-            Self::GatherRow { spec } => emit_gather_row_ptx(spec),
+            } => emit_row_norm_bwd_ptx_with_facts(spec, facts),
+            Self::Swiglu { spec } => emit_swiglu_ptx_with_facts(spec, facts),
+            Self::MhcCollapsedNorm { spec, .. } => emit_mhc_collapsed_norm_ptx_with_facts(spec, facts),
+            Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(spec, facts),
+            Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(spec, facts),
+            Self::MixedSources { spec, .. } => emit_mixed_sources_ptx_with_facts(spec, facts),
+            Self::Router { spec } => emit_router_ptx_with_facts(spec, facts),
+            Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(spec, facts),
         }
     }
 
-    fn autosize_candidates_for_smem(self) -> Vec<Self> {
-        match self {
-            Self::RowNorm {
-                mut spec,
-                backward,
-                eps_bits,
-            } if spec.row_width_hint > 0 => {
-                spec.row_width_hint = 0;
-                vec![Self::RowNorm {
-                    spec,
-                    backward,
-                    eps_bits,
-                }]
-            }
-            Self::MhcCollapsedNorm { mut spec, eps_bits } if spec.row_width_hint > 0 => {
-                spec.row_width_hint = 0;
-                vec![Self::MhcCollapsedNorm { spec, eps_bits }]
-            }
-            Self::MhcStreamMix { mut spec } if spec.row_width_hint > 0 => {
-                spec.row_width_hint = 0;
-                vec![Self::MhcStreamMix { spec }]
-            }
-            Self::MixedSources { mut spec, eps_bits } if spec.row_width_hint > 0 => {
-                spec.row_width_hint = 0;
-                vec![Self::MixedSources { spec, eps_bits }]
-            }
-            Self::GatherRow { mut spec } if spec.row_width_hint > 0 => {
-                spec.row_width_hint = 0;
-                vec![Self::GatherRow { spec }]
-            }
-            Self::Sinkhorn { spec, eps_bits } if spec.threads_per_block == 0 => [64u32, 32u32]
-                .into_iter()
-                .map(|t| {
-                    let mut s = spec;
-                    s.threads_per_block = t;
-                    Self::Sinkhorn { spec: s, eps_bits }
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn encode(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
+    pub fn encode(self, max_smem_bytes: u32, sm_count: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(72);
         out.extend_from_slice(MAGIC_STAGE4_ROWS_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&self.target_sm().as_u16().to_le_bytes());
+        out.extend_from_slice(&max_smem_bytes.to_le_bytes());
+        out.extend_from_slice(&sm_count.to_le_bytes());
         let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
         match self {
             Self::RowNorm {
@@ -381,11 +342,13 @@ impl Stage4RowsPlan {
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+    pub fn decode(bytes: &[u8]) -> Result<(Self, u32, u32), XlaError> {
         let mut cur = PlanCursor::new(bytes)?;
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code)
             .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
+        let max_smem_bytes = cur.read_u32()?;
+        let sm_count = cur.read_u32()?;
         let tag = cur.read_u8()?;
         let plan = match tag {
             1 => {
@@ -644,7 +607,7 @@ impl Stage4RowsPlan {
             v => return Err(XlaError::Wire(format!("unknown Stage4RowsPlan tag {v}"))),
         };
         cur.finish()?;
-        Ok(plan)
+        Ok((plan, max_smem_bytes, sm_count))
     }
 }
 
@@ -1387,10 +1350,16 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
             req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
         )));
     };
-    if RowHardwareFacts::for_sm(target_sm).is_err() {
+    let Ok(mut facts) = RowHardwareFacts::for_sm(target_sm) else {
         return Ok(PlanOutcome::Declined(format!(
             "target {target_sm} unsupported by Stage 4 rows planner"
         )));
+    };
+    if req.target.smem_per_block_optin > 0 {
+        facts.max_smem_bytes = facts.max_smem_bytes.min(req.target.smem_per_block_optin);
+    }
+    if req.target.sm_count > 0 {
+        facts.multiprocessors = req.target.sm_count.clamp(1, 4096);
     }
     if !driver_ptx_supports_target(
         target_sm,
@@ -1404,30 +1373,20 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         )));
     }
 
-    let mut plan = match build_rows_plan(req, target_sm)? {
+    let plan = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let mut generated = match plan.emit_kernel() {
+    let generated = match plan.emit_kernel_with_facts(facts) {
         Ok(g) => g,
         Err(err) => return Ok(PlanOutcome::Declined(format!("Stage 4 rows spec rejected: {err:?}"))),
     };
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
-        for cand_plan in plan.autosize_candidates_for_smem() {
-            if let Ok(cand_gen) = cand_plan.emit_kernel()
-                && cand_gen.formal_abi.smem_bytes <= smem_limit
-            {
-                plan = cand_plan;
-                generated = cand_gen;
-                break;
-            }
-        }
-    }
-    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
+    if req.target.smem_per_block_optin > 0
+        && generated.formal_abi.smem_bytes > req.target.smem_per_block_optin
+    {
         return Ok(PlanOutcome::Declined(format!(
             "Stage 4 rows kernel SMEM {} B exceeds target smem_per_block_optin {} B",
-            generated.formal_abi.smem_bytes, smem_limit
+            generated.formal_abi.smem_bytes, req.target.smem_per_block_optin
         )));
     }
     let (ptx_maj, ptx_min) = generated.module.ptx_version;
@@ -1466,7 +1425,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         .iter()
         .map(|t| row_major_layout(t.dims.len()))
         .collect::<Vec<_>>();
-    let backend_config = plan.encode();
+    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors);
     let mut dw = DigestWriter::new(b"rime.xla.plan.stage4_rows.v1");
     dw.write_u16(target_sm.as_u16());
     dw.write_str(RIME_XLA_CUSTOM_CALL_TARGET);
@@ -1501,13 +1460,29 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
             req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
         ))
     })?;
-    let plan = Stage4RowsPlan::decode(&req.backend_config)?;
+    let (plan, planned_max_smem, planned_sm_count) = Stage4RowsPlan::decode(&req.backend_config)?;
     if plan.target_sm() != target_sm {
         return Err(XlaError::Verification(format!(
             "Stage 4 rows plan target {} != compile request target {target_sm}",
             plan.target_sm()
         )));
     }
+    let mut facts = RowHardwareFacts::for_sm(target_sm).map_err(|err| {
+        XlaError::Verification(format!("target {target_sm} unsupported by Stage 4 rows: {err:?}"))
+    })?;
+    if planned_max_smem == 0 || planned_max_smem > facts.max_smem_bytes {
+        return Err(XlaError::Verification(format!(
+            "planned max_smem_bytes {planned_max_smem} outside [1, {}] for {target_sm}",
+            facts.max_smem_bytes
+        )));
+    }
+    facts.max_smem_bytes = planned_max_smem;
+    if planned_sm_count == 0 || planned_sm_count > 4096 {
+        return Err(XlaError::Verification(format!(
+            "planned sm_count {planned_sm_count} outside [1, 4096] for {target_sm}"
+        )));
+    }
+    facts.multiprocessors = planned_sm_count;
     if req.ptxas_path.is_none()
         && !driver_ptx_supports_target(
             target_sm,
@@ -1521,7 +1496,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
             req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
         )));
     }
-    let generated = plan.emit_kernel().map_err(|err| {
+    let generated = plan.emit_kernel_with_facts(facts).map_err(|err| {
         XlaError::Verification(format!(
             "Stage 4 rows PTX emission failed for {}: {err:?}",
             plan.composite_name()
@@ -1848,9 +1823,10 @@ mod tests {
         };
         assert!(compile_kernel(&ok_aot_compile).is_ok());
 
-        // 2. P0 witness: B300 Sinkhorn backward dim=8, iters=20 with tight smem_per_block_optin=163840
-        //    is declined at plan_region and rejected at compile_kernel (emitted 204800 B > 163840 B),
-        //    while wide RowNorm autosizes to streaming when smem_per_block_optin is tight.
+        // 2. P0 witness: B300 Sinkhorn backward dim=8, iters=20 under smem_per_block_optin=163840
+        //    natively plans 64 threads + 4 checkpoints (stride 5) = 151552 B <= 163840 B and compiles
+        //    identically; a full-budget (232448 B -> 204800 B) plan is rejected on the 163840 B target;
+        //    and truly insufficient SMEM (32768 B < 43008 B min base workspace) is declined.
         let mut tight_b300 = b300_target();
         tight_b300.smem_per_block_optin = 163_840;
         let sink_req = |t: DeviceTarget| RegionPlanRequest {
@@ -1866,11 +1842,26 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        assert!(matches!(plan_region(&sink_req(tight_b300)), Ok(PlanOutcome::Declined(_))));
+        let PlanOutcome::Accepted(tight_sink_plan) = plan_region(&sink_req(tight_b300)).unwrap() else {
+            panic!("expected feasible B300 H8/I20 Sinkhorn backward at 163840 B to be accepted");
+        };
+        let tight_sink_ok = compile_kernel(&CompileKernelRequest {
+            backend_config: tight_sink_plan.backend_config,
+            target: tight_b300,
+            operands: vec![tensor(Dtype::F32, &[64, 64], true), tensor(Dtype::F32, &[64, 64], true)],
+            results: vec![tensor(Dtype::F32, &[64, 64], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(tight_sink_ok.block_dims, [64, 1, 1]);
+        assert_eq!(tight_sink_ok.shared_memory_bytes, 151_552);
+
         let PlanOutcome::Accepted(full_sink_plan) = plan_region(&sink_req(b300_target())).unwrap() else {
             panic!("expected full B300 sinkhorn backward to be accepted");
         };
-        let tight_sink_compile = CompileKernelRequest {
+        let full_on_tight = CompileKernelRequest {
             backend_config: full_sink_plan.backend_config,
             target: tight_b300,
             operands: vec![tensor(Dtype::F32, &[64, 64], true), tensor(Dtype::F32, &[64, 64], true)],
@@ -1879,7 +1870,11 @@ mod tests {
             ptxas_path: None,
             scratch_dir: None,
         };
-        assert!(matches!(compile_kernel(&tight_sink_compile), Err(XlaError::Verification(_))));
+        assert!(matches!(compile_kernel(&full_on_tight), Err(XlaError::Verification(_))));
+
+        let mut impossible_b300 = b300_target();
+        impossible_b300.smem_per_block_optin = 32_768;
+        assert!(matches!(plan_region(&sink_req(impossible_b300)), Ok(PlanOutcome::Declined(_))));
 
         // Wide BF16 RMSNorm (width=16384 -> 32768 B staged) autosizes to streaming under 8192 B optin SMEM.
         let mut tiny_smem = b300_target();

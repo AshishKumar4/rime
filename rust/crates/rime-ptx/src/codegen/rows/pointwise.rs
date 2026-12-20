@@ -58,6 +58,13 @@ fn emit_swiglu_dgate(
 /// forward or backward, arbitrary non-power-of-2 widths via 128-bit `v4` bulk + scalar tail).
 pub fn emit_swiglu_ptx(spec: SwigluSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_swiglu_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_swiglu_ptx_with_facts(
+    spec: SwigluSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_swiglu_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let packed = matches!(spec.layout, SwigluLayout::Packed);
@@ -373,6 +380,13 @@ pub fn emit_mhc_collapsed_norm_ptx(
     spec: MhcCollapsedNormSpec,
 ) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_mhc_collapsed_norm_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_mhc_collapsed_norm_ptx_with_facts(
+    spec: MhcCollapsedNormSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_mhc_collapsed_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -853,6 +867,13 @@ pub fn emit_mhc_collapsed_norm_ptx(
 /// all `S` lanes in a single pass with zero intermediate stream materialization.
 pub fn emit_mhc_stream_mix_ptx(spec: MhcStreamMixSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_mhc_stream_mix_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_mhc_stream_mix_ptx_with_facts(
+    spec: MhcStreamMixSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_mhc_stream_mix_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -1102,6 +1123,13 @@ pub fn emit_mhc_stream_mix_ptx(spec: MhcStreamMixSpec) -> Result<GeneratedKernel
 /// and replays at most `checkpoint_every - 1` rounds per backward step with zero register spills.
 pub fn emit_sinkhorn_ptx(spec: SinkhornSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_sinkhorn_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_sinkhorn_ptx_with_facts(
+    spec: SinkhornSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_sinkhorn_spec(spec, facts)?;
     let threads = plan.threads_per_block;
     let kept = plan.kept_checkpoints;
@@ -1490,6 +1518,13 @@ pub fn emit_sinkhorn_ptx(spec: SinkhornSpec) -> Result<GeneratedKernel, RowSpecE
 /// `n * softmax` shares in SMEM, and weighted departure (+ optional shifted state add) in Pass 2.
 pub fn emit_mixed_sources_ptx(spec: MixedSourcesSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_mixed_sources_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_mixed_sources_ptx_with_facts(
+    spec: MixedSourcesSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_mixed_sources_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();

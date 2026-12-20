@@ -401,6 +401,13 @@ pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKerne
 /// renormalized softmax weights over chosen experts, and optional single-row expert counts.
 pub fn emit_router_ptx(spec: RouterSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_router_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_router_ptx_with_facts(
+    spec: RouterSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_router_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let stride = plan.threads_per_block;
@@ -671,6 +678,13 @@ pub fn emit_router_ptx(spec: RouterSpec) -> Result<GeneratedKernel, RowSpecError
 /// Emits zero-atomic routed gather kernels (`GatherSum` combine & `GatherDot` route-weight cotangent).
 pub fn emit_gather_row_ptx(spec: GatherRowSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_gather_row_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_gather_row_ptx_with_facts(
+    spec: GatherRowSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_gather_row_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();

@@ -23,7 +23,10 @@ pub mod primitives;
 mod ptx_eval;
 pub mod quantize;
 
-pub use norm::{emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx};
+pub use norm::{
+    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx,
+    emit_row_norm_fwd_ptx_with_facts,
+};
 pub use plan::{
     BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
     MAX_FUSED_STREAMS, MAX_SINKHORN_DIM, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
@@ -36,10 +39,14 @@ pub use plan::{
     validate_router_spec, validate_row_norm_spec, validate_sinkhorn_spec, validate_swiglu_spec,
 };
 pub use pointwise::{
-    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
-    emit_sinkhorn_ptx, emit_swiglu_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
+    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
+    emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx, emit_swiglu_ptx_with_facts,
 };
-pub use quantize::{emit_block_quantize_ptx, emit_gather_row_ptx, emit_router_ptx};
+pub use quantize::{
+    emit_block_quantize_ptx, emit_gather_row_ptx, emit_gather_row_ptx_with_facts, emit_router_ptx,
+    emit_router_ptx_with_facts,
+};
 
 #[cfg(test)]
 mod tests {

@@ -175,6 +175,13 @@ fn emit_fwd_norm_elem(
 /// StreamRmsNorm / Injected mHC seam / GatedRMSNorm 4 forms / periodic QK-norm / FP8 quantize).
 pub fn emit_row_norm_fwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_row_norm_fwd_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_row_norm_fwd_ptx_with_facts(
+    spec: RowNormSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_row_norm_spec(spec, facts)?;
     let kernel_name = norm_kernel_name(spec, false);
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -876,10 +883,17 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
 /// StreamRmsNorm with fused `ds` add / Injected `dinject` row dot / GatedRMSNorm 4 forms /
 /// periodic-weight `dw` & `db` persistent partial-row accumulation in SMEM or disjoint GMEM).
 pub fn emit_row_norm_bwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, RowSpecError> {
+    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_row_norm_bwd_ptx_with_facts(spec, facts)
+}
+
+pub fn emit_row_norm_bwd_ptx_with_facts(
+    spec: RowNormSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     // Backward SMEM staging holds fp32 `dw` (and `db` for LayerNorm) partials across the persistent walk!
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
     let base_plan = validate_row_norm_spec(spec, facts)?;
