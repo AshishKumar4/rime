@@ -1013,10 +1013,13 @@ impl<'a> CertEmitter<'a> {
         let guard_lo = table.guard_rows[row_id];
         let guard_hi = table.guard_rows[row_id + 1];
         let mut guard_steps: Vec<Option<usize>> = vec![None; guard_hi - guard_lo];
-        let mut used_prem = vec![false; premises.len()];
 
-        // Match fact guards iteratively (anchored guards first, then guards that bind fresh vars
-        // like `Slot(t, i)` -> binds `t` -> propagates downward into `x, axes, p`).
+        // Match fact guards iteratively:
+        // - Once every pattern arg of a guard is bound, any supplied premise with identical
+        //   `(kind, bound_args)` discharges it (permitting one proved step to discharge repeated
+        //   guards in `mul(x, x)`, `add(x, x)`, or `select(c, x, x)`).
+        // - While some pattern args remain unbound (e.g. `Slot(t, i)` binding `t`), match when all
+        //   compatible premises agree on one concrete argument tuple.
         let mut progress = true;
         while progress {
             progress = false;
@@ -1029,14 +1032,14 @@ impl<'a> CertEmitter<'a> {
                         "unsigned_nonneg row {row_id} unexpected non-fact guard"
                     ));
                 };
-                let gargs = &table.guard_args[table.guard_indptr[g_idx]..table.guard_indptr[g_idx + 1]];
-                // Prefer matching only once at least one arg is already bound (or unique kind).
+                let gargs =
+                    &table.guard_args[table.guard_indptr[g_idx]..table.guard_indptr[g_idx + 1]];
+                let all_bound = gargs.iter().all(|&gp| bound[gp].is_some());
                 let matching: Vec<usize> = premises
                     .iter()
                     .enumerate()
-                    .filter(|&(pi, (pk, _, pargs))| {
-                        !used_prem[pi]
-                            && *pk == kind
+                    .filter(|&(_, (pk, _, pargs))| {
+                        *pk == kind
                             && pargs.len() == gargs.len()
                             && gargs
                                 .iter()
@@ -1045,9 +1048,18 @@ impl<'a> CertEmitter<'a> {
                     })
                     .map(|(pi, _)| pi)
                     .collect();
-                if matching.len() == 1 {
-                    let pi = matching[0];
-                    used_prem[pi] = true;
+                let chosen = if all_bound {
+                    matching.first().copied()
+                } else if !matching.is_empty()
+                    && matching
+                        .iter()
+                        .all(|&pi| premises[pi].2 == premises[matching[0]].2)
+                {
+                    Some(matching[0])
+                } else {
+                    None
+                };
+                if let Some(pi) = chosen {
                     guard_steps[g_off] = Some(premises[pi].1);
                     for (&gp, &pn) in gargs.iter().zip(premises[pi].2.iter()) {
                         bound[gp] = Some(pn);
@@ -1072,29 +1084,6 @@ impl<'a> CertEmitter<'a> {
             step_args.push(s);
         }
         Ok(self.push_step(CertStep::Rule(row_id, Dir::Fwd), &step_args, None))
-    }
-
-    /// Synthesizes a Lean-checked `RelId::UnsignedNonneg` proof step directly on concrete
-    /// `CheckedDag` node `node` (never conflating across `Reorders` e-classes). Returns
-    /// `Ok(Some(step))` when `node` is proven never negative and never `-0.0`.
-    fn ensure_no_neg_zero(
-        &mut self,
-        node: usize,
-        orig: Option<&NodeOrigin>,
-        visiting: &mut HashSet<usize>,
-    ) -> Result<Option<usize>, String> {
-        if let Some(&step) = self.no_neg_zero_proved.get(&node) {
-            return Ok(Some(step));
-        }
-        if !visiting.insert(node) {
-            return Ok(None);
-        }
-        let res = self.ensure_no_neg_zero_inner(node, orig, visiting);
-        visiting.remove(&node);
-        if let Ok(Some(step)) = res {
-            self.no_neg_zero_proved.insert(node, step);
-        }
-        res
     }
 
     fn resolve_enode_for_node(&self, node: usize, orig: Option<&NodeOrigin>) -> Option<u32> {
@@ -1146,362 +1135,553 @@ impl<'a> CertEmitter<'a> {
         }
     }
 
-    fn ensure_no_neg_zero_inner(
+    fn try_no_neg_zero_from_positive(
         &mut self,
         node: usize,
         orig: Option<&NodeOrigin>,
-        visiting: &mut HashSet<usize>,
     ) -> Result<Option<usize>, String> {
-        let op = self.ops[node];
-        let unn = &self.compiled.unsigned_nonneg_rows;
-        let unn_kind = rel_fact_kind(RelId::UnsignedNonneg);
-
-        // 1. Direct `Positive` witness on this exact node (or `Exact`-equal to it).
-        if let (Some(pos_row), Some(e)) = (unn.from_positive, self.resolve_enode_for_node(node, orig)) {
-            let canon = self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class);
-            let pos_tbl = &self.egraph.rels[RelId::Positive as usize];
-            let mut found_wid: Option<(u32, u32)> = None;
-            for row in &pos_tbl.rows {
-                if row.alive && row.cols.vals[0] == canon as Val {
-                    let wid = row.witness_id;
-                    let orig_e = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
-                    found_wid = Some((wid, orig_e));
-                    if self.enode_to_node.get(&orig_e) == Some(&node) {
-                        break;
-                    }
-                }
-            }
-            if let Some((wid, e_w)) = found_wid {
-                let mut pos_step = self.emit_fact_witness(wid)?;
-                let w_node = self.lower_enode(e_w)?;
-                let mut exact_ok = w_node == node;
-                if !exact_ok {
-                    let eq_s = self.prove_origins_equal(
-                        w_node,
-                        &NodeOrigin::ENode(e_w),
-                        node,
-                        orig.unwrap_or(&NodeOrigin::ENode(e)),
-                    )?;
-                    if self.step_levels[eq_s] == Some(Level::Exact) {
-                        pos_step = self.push_step(CertStep::FactCong(pos_step), &[eq_s], None);
-                        exact_ok = true;
-                    }
-                }
-                if exact_ok {
-                    let step = self.bind_unsigned_nonneg_row(
-                        pos_row,
-                        node,
-                        &[(rel_fact_kind(RelId::Positive), pos_step, vec![node])],
-                    )?;
-                    return Ok(Some(step));
+        let Some(pos_row) = self.compiled.unsigned_nonneg_rows.from_positive else {
+            return Ok(None);
+        };
+        let Some(e) = self.resolve_enode_for_node(node, orig) else {
+            return Ok(None);
+        };
+        let canon = self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class);
+        let pos_tbl = &self.egraph.rels[RelId::Positive as usize];
+        let mut found_wid: Option<(u32, u32)> = None;
+        for row in &pos_tbl.rows {
+            if row.alive && row.cols.vals[0] == canon as Val {
+                let wid = row.witness_id;
+                let orig_e = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
+                found_wid = Some((wid, orig_e));
+                if self.enode_to_node.get(&orig_e) == Some(&node) {
+                    break;
                 }
             }
         }
+        let Some((wid, e_w)) = found_wid else {
+            return Ok(None);
+        };
+        let mut pos_step = self.emit_fact_witness(wid)?;
+        let w_node = self.lower_enode(e_w)?;
+        let mut exact_ok = w_node == node;
+        if !exact_ok {
+            let eq_s = self.prove_origins_equal(
+                w_node,
+                &NodeOrigin::ENode(e_w),
+                node,
+                orig.unwrap_or(&NodeOrigin::ENode(e)),
+            )?;
+            if self.step_levels[eq_s] == Some(Level::Exact) {
+                pos_step = self.push_step(CertStep::FactCong(pos_step), &[eq_s], None);
+                exact_ok = true;
+            }
+        }
+        if !exact_ok {
+            return Ok(None);
+        }
+        let step = self.bind_unsigned_nonneg_row(
+            pos_row,
+            node,
+            &[(rel_fact_kind(RelId::Positive), pos_step, vec![node])],
+        )?;
+        Ok(Some(step))
+    }
 
-        // 2. Structural rules over concrete `CheckedDag` syntax (no cross-`Reorders` conflation).
-        match op {
-            CheckedOp::TermUnary(prim @ (UnaryPrim::Exp | UnaryPrim::Exp2)) => {
-                let Some(e) = self.resolve_enode_for_node(node, orig) else {
-                    return Ok(None);
-                };
-                let canon =
-                    self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class);
-                let dt_rows = &self.egraph.funcs[FuncId::Dtype as usize].rows;
-                let mut matched: Option<(u32, u32, usize)> = None;
-                for row in dt_rows {
-                    if !row.alive || row.cols.vals[0] != canon as Val {
+    fn try_no_neg_zero_exp(
+        &mut self,
+        node: usize,
+        orig: Option<&NodeOrigin>,
+        prim: UnaryPrim,
+    ) -> Result<Option<usize>, String> {
+        let Some(e) = self.resolve_enode_for_node(node, orig) else {
+            return Ok(None);
+        };
+        let canon = self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class);
+        let unn = &self.compiled.unsigned_nonneg_rows;
+        let dt_rows = &self.egraph.funcs[FuncId::Dtype as usize].rows;
+        let mut matched: Option<(u32, u32, usize)> = None;
+        for row in dt_rows {
+            if !row.alive || row.cols.vals[0] != canon as Val {
+                continue;
+            }
+            let Some(dt_str) = self.egraph.strings.get(row.out as usize) else {
+                continue;
+            };
+            let row_opt = match prim {
+                UnaryPrim::Exp => unn.exp_by_dtype.get(dt_str.as_str()).copied(),
+                UnaryPrim::Exp2 => unn.exp2_by_dtype.get(dt_str.as_str()).copied(),
+                _ => None,
+            };
+            if let Some(rule_row) = row_opt {
+                let wid = row.witness_id;
+                let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
+                matched = Some((wid, e_w, rule_row));
+                if self.enode_to_node.get(&e_w) == Some(&node) {
+                    break;
+                }
+            }
+        }
+        let Some((wid, e_w, rule_row)) = matched else {
+            return Ok(None);
+        };
+        let mut dt_step = self.emit_fact_witness(wid)?;
+        let w_node = self.lower_enode(e_w)?;
+        let orig_out = self.egraph.fact_witnesses[wid as usize]
+            .orig_out
+            .ok_or("dtype witness missing output string")?;
+        let dt_node = self.lower_val(Sort::Str, orig_out)?.0;
+        if w_node != node {
+            let eq_s = self.prove_origins_equal(
+                w_node,
+                &NodeOrigin::ENode(e_w),
+                node,
+                orig.unwrap_or(&NodeOrigin::ENode(e)),
+            )?;
+            let refl_dt = self.emit_refl(dt_node);
+            dt_step = self.push_step(CertStep::FactCong(dt_step), &[eq_s, refl_dt], None);
+        }
+        let step = self.bind_unsigned_nonneg_row(
+            rule_row,
+            node,
+            &[(func_fact_kind(FuncId::Dtype), dt_step, vec![node, dt_node])],
+        )?;
+        Ok(Some(step))
+    }
+
+    /// Synthesizes a Lean-checked `RelId::UnsignedNonneg` proof step directly on concrete
+    /// `CheckedDag` node `start_node` using an explicit heap-allocated postorder worklist
+    /// (`O(1)` Rust call-stack depth; never conflates across `Reorders` e-classes).
+    fn ensure_no_neg_zero(
+        &mut self,
+        start_node: usize,
+        start_orig: Option<&NodeOrigin>,
+    ) -> Result<Option<usize>, String> {
+        if let Some(&step) = self.no_neg_zero_proved.get(&start_node) {
+            return Ok(Some(step));
+        }
+
+        enum Frame {
+            Visit {
+                node: usize,
+                orig: Option<NodeOrigin>,
+            },
+            FinishUnary {
+                node: usize,
+                rule_row: usize,
+                child: usize,
+            },
+            FinishBinary {
+                node: usize,
+                rule_row: usize,
+                child_a: usize,
+                child_b: usize,
+            },
+            FinishState {
+                node: usize,
+                side_idx: usize,
+                slot_kid: usize,
+                candidates: Vec<(u32, u32, u32, usize, u32, usize)>,
+            },
+        }
+
+        let unn_kind = rel_fact_kind(RelId::UnsignedNonneg);
+        let mut active: HashSet<usize> = HashSet::new();
+        let mut failed: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<Frame> = vec![Frame::Visit {
+            node: start_node,
+            orig: start_orig.cloned(),
+        }];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Visit { node, orig } => {
+                    if self.no_neg_zero_proved.contains_key(&node)
+                        || failed.contains(&node)
+                        || !active.insert(node)
+                    {
                         continue;
                     }
-                    let Some(dt_str) = self.egraph.strings.get(row.out as usize) else {
+                    if let Some(step) = self.try_no_neg_zero_from_positive(node, orig.as_ref())? {
+                        self.no_neg_zero_proved.insert(node, step);
+                        active.remove(&node);
                         continue;
-                    };
-                    let row_opt = match prim {
-                        UnaryPrim::Exp => unn.exp_by_dtype.get(dt_str.as_str()).copied(),
-                        UnaryPrim::Exp2 => unn.exp2_by_dtype.get(dt_str.as_str()).copied(),
-                        _ => None,
-                    };
-                    if let Some(rule_row) = row_opt {
-                        let wid = row.witness_id;
-                        let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
-                        matched = Some((wid, e_w, rule_row));
-                        if self.enode_to_node.get(&e_w) == Some(&node) {
-                            break;
+                    }
+                    let op = self.ops[node];
+                    match op {
+                        CheckedOp::TermUnary(prim @ (UnaryPrim::Exp | UnaryPrim::Exp2)) => {
+                            if let Some(step) =
+                                self.try_no_neg_zero_exp(node, orig.as_ref(), prim)?
+                            {
+                                self.no_neg_zero_proved.insert(node, step);
+                            } else {
+                                failed.insert(node);
+                            }
+                            active.remove(&node);
+                        }
+                        CheckedOp::TermReduce(ReducePrim::Sum) => {
+                            let Some(rule_row) = self.compiled.unsigned_nonneg_rows.reduce_sum
+                            else {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            };
+                            let child = self.dag_children(node)[0];
+                            let child_orig = self.child_origin_for(orig.as_ref(), 0);
+                            stack.push(Frame::FinishUnary {
+                                node,
+                                rule_row,
+                                child,
+                            });
+                            stack.push(Frame::Visit {
+                                node: child,
+                                orig: child_orig,
+                            });
+                        }
+                        CheckedOp::TermShaped(prim) => {
+                            let Some(rule_row) = self.compiled.unsigned_nonneg_rows.shaped(prim)
+                            else {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            };
+                            let child = self.dag_children(node)[0];
+                            let child_orig = self.child_origin_for(orig.as_ref(), 0);
+                            stack.push(Frame::FinishUnary {
+                                node,
+                                rule_row,
+                                child,
+                            });
+                            stack.push(Frame::Visit {
+                                node: child,
+                                orig: child_orig,
+                            });
+                        }
+                        CheckedOp::TermFinished => {
+                            let Some(rule_row) = self.compiled.unsigned_nonneg_rows.finished
+                            else {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            };
+                            let child = self.dag_children(node)[0];
+                            let child_orig = self.child_origin_for(orig.as_ref(), 0);
+                            stack.push(Frame::FinishUnary {
+                                node,
+                                rule_row,
+                                child,
+                            });
+                            stack.push(Frame::Visit {
+                                node: child,
+                                orig: child_orig,
+                            });
+                        }
+                        CheckedOp::TermBinary(prim @ (BinaryPrim::Add | BinaryPrim::Mul)) => {
+                            let rule_row = match prim {
+                                BinaryPrim::Add => self.compiled.unsigned_nonneg_rows.add,
+                                BinaryPrim::Mul => self.compiled.unsigned_nonneg_rows.mul,
+                                _ => None,
+                            };
+                            let Some(rule_row) = rule_row else {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            };
+                            let kids: Vec<usize> = self.dag_children(node).to_vec();
+                            let orig_a = self.child_origin_for(orig.as_ref(), 0);
+                            let orig_b = self.child_origin_for(orig.as_ref(), 1);
+                            stack.push(Frame::FinishBinary {
+                                node,
+                                rule_row,
+                                child_a: kids[0],
+                                child_b: kids[1],
+                            });
+                            stack.push(Frame::Visit {
+                                node: kids[1],
+                                orig: orig_b,
+                            });
+                            stack.push(Frame::Visit {
+                                node: kids[0],
+                                orig: orig_a,
+                            });
+                        }
+                        CheckedOp::TermSelect => {
+                            let Some(rule_row) = self.compiled.unsigned_nonneg_rows.select else {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            };
+                            let kids: Vec<usize> = self.dag_children(node).to_vec();
+                            let orig_a = self.child_origin_for(orig.as_ref(), 1);
+                            let orig_b = self.child_origin_for(orig.as_ref(), 2);
+                            stack.push(Frame::FinishBinary {
+                                node,
+                                rule_row,
+                                child_a: kids[1],
+                                child_b: kids[2],
+                            });
+                            stack.push(Frame::Visit {
+                                node: kids[2],
+                                orig: orig_b,
+                            });
+                            stack.push(Frame::Visit {
+                                node: kids[1],
+                                orig: orig_a,
+                            });
+                        }
+                        CheckedOp::TermState => {
+                            let kids: Vec<usize> = self.dag_children(node).to_vec();
+                            if kids.len() != 2 {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            }
+                            let (CheckedOp::IntLit(slot_val), CheckedOp::IntLit(side_val)) =
+                                (self.ops[kids[0]], self.ops[kids[1]])
+                            else {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            };
+                            if side_val != 0 && side_val != 1 {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            }
+                            let slot_rows: Vec<(u32, u32)> = self.egraph.funcs[FuncId::Slot as usize]
+                                .rows
+                                .iter()
+                                .filter(|r| r.alive && r.out == slot_val as Val)
+                                .map(|r| {
+                                    let wid = r.witness_id;
+                                    let t_e =
+                                        self.egraph.fact_witnesses[wid as usize].orig_args.vals[0]
+                                            as u32;
+                                    (wid, t_e)
+                                })
+                                .collect();
+                            let mut candidates = Vec::new();
+                            for (slot_fw, t_e) in slot_rows {
+                                let t_orig = &self.egraph.orig_enodes[t_e as usize];
+                                if t_orig.ctor != CtorId::TermReduce {
+                                    continue;
+                                }
+                                let prim_sid = t_orig.orig_args.vals[1] as usize;
+                                if self.egraph.strings.get(prim_sid).map(String::as_str)
+                                    != Some("sum")
+                                {
+                                    continue;
+                                }
+                                let x_e = t_orig.orig_args.vals[0] as u32;
+                                // `Summed` is pinned: require exact witness on `t_e`.
+                                let Some(summed_fw) = self.egraph.rels[RelId::Summed as usize]
+                                    .rows
+                                    .iter()
+                                    .find(|r| {
+                                        r.alive
+                                            && self.egraph.fact_witnesses[r.witness_id as usize]
+                                                .orig_args
+                                                .vals[0]
+                                                as u32
+                                                == t_e
+                                    })
+                                    .map(|r| r.witness_id)
+                                else {
+                                    continue;
+                                };
+                                let t_node = self.lower_enode(t_e)?;
+                                let x_node = self.lower_enode(x_e)?;
+                                candidates.push((slot_fw, t_e, summed_fw, t_node, x_e, x_node));
+                            }
+                            if candidates.is_empty() {
+                                failed.insert(node);
+                                active.remove(&node);
+                                continue;
+                            }
+                            let visit_x: Vec<(usize, u32)> = candidates
+                                .iter()
+                                .map(|&(_, _, _, _, x_e, x_node)| (x_node, x_e))
+                                .collect();
+                            stack.push(Frame::FinishState {
+                                node,
+                                side_idx: side_val as usize,
+                                slot_kid: kids[0],
+                                candidates,
+                            });
+                            for (x_node, x_e) in visit_x.into_iter().rev() {
+                                stack.push(Frame::Visit {
+                                    node: x_node,
+                                    orig: Some(NodeOrigin::ENode(x_e)),
+                                });
+                            }
+                        }
+                        _ => {
+                            failed.insert(node);
+                            active.remove(&node);
                         }
                     }
                 }
-                let Some((wid, e_w, rule_row)) = matched else {
-                    return Ok(None);
-                };
-                let mut dt_step = self.emit_fact_witness(wid)?;
-                let w_node = self.lower_enode(e_w)?;
-                let orig_out = self.egraph.fact_witnesses[wid as usize]
-                    .orig_out
-                    .ok_or("dtype witness missing output string")?;
-                let dt_node = self.lower_val(Sort::Str, orig_out)?.0;
-                if w_node != node {
-                    let eq_s = self.prove_origins_equal(
-                        w_node,
-                        &NodeOrigin::ENode(e_w),
-                        node,
-                        orig.unwrap_or(&NodeOrigin::ENode(e)),
-                    )?;
-                    let refl_dt = self.emit_refl(dt_node);
-                    dt_step = self.push_step(CertStep::FactCong(dt_step), &[eq_s, refl_dt], None);
-                }
-                let step = self.bind_unsigned_nonneg_row(
-                    rule_row,
+                Frame::FinishUnary {
                     node,
-                    &[(func_fact_kind(FuncId::Dtype), dt_step, vec![node, dt_node])],
-                )?;
-                Ok(Some(step))
-            }
-            CheckedOp::TermReduce(ReducePrim::Sum) => {
-                let Some(rule_row) = unn.reduce_sum else {
-                    return Ok(None);
-                };
-                let x_node = self.dag_children(node)[0];
-                let x_orig = self.child_origin_for(orig, 0);
-                let Some(x_step) = self.ensure_no_neg_zero(x_node, x_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let step = self.bind_unsigned_nonneg_row(
                     rule_row,
-                    node,
-                    &[(unn_kind, x_step, vec![x_node])],
-                )?;
-                Ok(Some(step))
-            }
-            CheckedOp::TermShaped(prim) => {
-                let Some(rule_row) = unn.shaped(prim) else {
-                    return Ok(None);
-                };
-                let x_node = self.dag_children(node)[0];
-                let x_orig = self.child_origin_for(orig, 0);
-                let Some(x_step) = self.ensure_no_neg_zero(x_node, x_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let step = self.bind_unsigned_nonneg_row(
-                    rule_row,
-                    node,
-                    &[(unn_kind, x_step, vec![x_node])],
-                )?;
-                Ok(Some(step))
-            }
-            CheckedOp::TermFinished => {
-                let Some(rule_row) = unn.finished else {
-                    return Ok(None);
-                };
-                let x_node = self.dag_children(node)[0];
-                let x_orig = self.child_origin_for(orig, 0);
-                let Some(x_step) = self.ensure_no_neg_zero(x_node, x_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let step = self.bind_unsigned_nonneg_row(
-                    rule_row,
-                    node,
-                    &[(unn_kind, x_step, vec![x_node])],
-                )?;
-                Ok(Some(step))
-            }
-            CheckedOp::TermBinary(prim @ (BinaryPrim::Add | BinaryPrim::Mul)) => {
-                let rule_row = match prim {
-                    BinaryPrim::Add => unn.add,
-                    BinaryPrim::Mul => unn.mul,
-                    _ => None,
-                };
-                let Some(rule_row) = rule_row else {
-                    return Ok(None);
-                };
-                let kids: Vec<usize> = self.dag_children(node).to_vec();
-                let x_orig = self.child_origin_for(orig, 0);
-                let z_orig = self.child_origin_for(orig, 1);
-                let Some(x_step) = self.ensure_no_neg_zero(kids[0], x_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let Some(z_step) = self.ensure_no_neg_zero(kids[1], z_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let step = self.bind_unsigned_nonneg_row(
-                    rule_row,
-                    node,
-                    &[
-                        (unn_kind, x_step, vec![kids[0]]),
-                        (unn_kind, z_step, vec![kids[1]]),
-                    ],
-                )?;
-                Ok(Some(step))
-            }
-            CheckedOp::TermSelect => {
-                let Some(rule_row) = unn.select else {
-                    return Ok(None);
-                };
-                let kids: Vec<usize> = self.dag_children(node).to_vec();
-                let a_orig = self.child_origin_for(orig, 1);
-                let b_orig = self.child_origin_for(orig, 2);
-                let Some(a_step) = self.ensure_no_neg_zero(kids[1], a_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let Some(b_step) = self.ensure_no_neg_zero(kids[2], b_orig.as_ref(), visiting)?
-                else {
-                    return Ok(None);
-                };
-                let step = self.bind_unsigned_nonneg_row(
-                    rule_row,
-                    node,
-                    &[
-                        (unn_kind, a_step, vec![kids[1]]),
-                        (unn_kind, b_step, vec![kids[2]]),
-                    ],
-                )?;
-                Ok(Some(step))
-            }
-            CheckedOp::TermState => {
-                let kids: Vec<usize> = self.dag_children(node).to_vec();
-                if kids.len() != 2 {
-                    return Ok(None);
-                }
-                let (CheckedOp::IntLit(slot_val), CheckedOp::IntLit(side_val)) =
-                    (self.ops[kids[0]], self.ops[kids[1]])
-                else {
-                    return Ok(None);
-                };
-                if side_val != 0 && side_val != 1 {
-                    return Ok(None);
-                }
-                let side_idx = side_val as usize;
-                let slot_rows: Vec<(u32, u32)> = self.egraph.funcs[FuncId::Slot as usize]
-                    .rows
-                    .iter()
-                    .filter(|r| r.alive && r.out == slot_val as Val)
-                    .map(|r| {
-                        let wid = r.witness_id;
-                        let t_e = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
-                        (wid, t_e)
-                    })
-                    .collect();
-                for (slot_fw, t_e) in slot_rows {
-                    let t_orig = &self.egraph.orig_enodes[t_e as usize];
-                    if t_orig.ctor != CtorId::TermReduce {
-                        continue;
+                    child,
+                } => {
+                    active.remove(&node);
+                    if let Some(&c_step) = self.no_neg_zero_proved.get(&child) {
+                        let step = self.bind_unsigned_nonneg_row(
+                            rule_row,
+                            node,
+                            &[(unn_kind, c_step, vec![child])],
+                        )?;
+                        self.no_neg_zero_proved.insert(node, step);
+                    } else {
+                        failed.insert(node);
                     }
-                    let prim_sid = t_orig.orig_args.vals[1] as usize;
-                    if self.egraph.strings.get(prim_sid).map(String::as_str) != Some("sum") {
-                        continue;
-                    }
-                    let x_e = t_orig.orig_args.vals[0] as u32;
-                    // `Summed` is pinned: require exact witness on `t_e`.
-                    let Some(summed_fw) = self.egraph.rels[RelId::Summed as usize]
-                        .rows
-                        .iter()
-                        .find(|r| {
-                            r.alive
-                                && self.egraph.fact_witnesses[r.witness_id as usize]
-                                    .orig_args
-                                    .vals[0] as u32
-                                    == t_e
-                        })
-                        .map(|r| r.witness_id)
-                    else {
-                        continue;
-                    };
-                    let t_node = self.lower_enode(t_e)?;
-                    let x_node = self.lower_enode(x_e)?;
-                    let Some(x_step) =
-                        self.ensure_no_neg_zero(x_node, Some(&NodeOrigin::ENode(x_e)), visiting)?
-                    else {
-                        continue;
-                    };
-                    // Path A: plain local walked sum (`local_of(t)`).
-                    if let (Some(rule_row), Some(local_fw)) = (
-                        self.compiled.unsigned_nonneg_rows.state_local[side_idx],
-                        self.egraph.rels[RelId::LocalOf as usize]
-                            .rows
-                            .iter()
-                            .find(|r| {
-                                r.alive
-                                    && self.egraph.fact_witnesses[r.witness_id as usize]
-                                        .orig_args
-                                        .vals[0] as u32
-                                        == t_e
-                            })
-                            .map(|r| r.witness_id),
+                }
+                Frame::FinishBinary {
+                    node,
+                    rule_row,
+                    child_a,
+                    child_b,
+                } => {
+                    active.remove(&node);
+                    if let (Some(&sa), Some(&sb)) = (
+                        self.no_neg_zero_proved.get(&child_a),
+                        self.no_neg_zero_proved.get(&child_b),
                     ) {
-                        let slot_step = self.emit_fact_witness(slot_fw)?;
-                        let summed_step = self.emit_fact_witness(summed_fw)?;
-                        let local_step = self.emit_fact_witness(local_fw)?;
                         let step = self.bind_unsigned_nonneg_row(
                             rule_row,
                             node,
                             &[
-                                (unn_kind, x_step, vec![x_node]),
-                                (rel_fact_kind(RelId::Summed), summed_step, vec![t_node]),
-                                (rel_fact_kind(RelId::LocalOf), local_step, vec![t_node]),
-                                (func_fact_kind(FuncId::Slot), slot_step, vec![t_node, kids[0]]),
+                                (unn_kind, sa, vec![child_a]),
+                                (unn_kind, sb, vec![child_b]),
                             ],
                         )?;
-                        return Ok(Some(step));
+                        self.no_neg_zero_proved.insert(node, step);
+                    } else {
+                        failed.insert(node);
                     }
-                    // Path B: rescaled/anchored walked sum (`scales(x, k, name, e, sp, at)`).
-                    if let Some(rule_row) = self.compiled.unsigned_nonneg_rows.state_scales[side_idx]
-                    {
-                        let x_canon = self.egraph.uf[0]
-                            .find_const(self.egraph.orig_enodes[x_e as usize].init_class);
-                        let scales_candidates: Vec<u32> = self.egraph.rels[RelId::Scales as usize]
-                            .rows
-                            .iter()
-                            .filter(|r| r.alive && r.cols.vals[0] == x_canon as Val)
-                            .map(|r| r.witness_id)
-                            .collect();
-                        for scales_fw in scales_candidates {
-                            let mut scales_step = self.emit_fact_witness(scales_fw)?;
-                            let (_, mut scales_nodes, _) =
-                                self.fact_witness_orig_nodes_and_origins(scales_fw)?;
-                            if scales_nodes.len() != 6 {
-                                continue;
-                            }
-                            if scales_nodes[0] != x_node {
-                                let sx_e = self.egraph.fact_witnesses[scales_fw as usize]
-                                    .orig_args
-                                    .vals[0] as u32;
-                                let eq_s = self.prove_enodes_equal(sx_e, x_e)?;
-                                if self.step_levels[eq_s] != Some(Level::Exact) {
-                                    continue;
-                                }
-                                let mut fc_args = Vec::with_capacity(6);
-                                fc_args.push(eq_s);
-                                for &sn in &scales_nodes[1..] {
-                                    fc_args.push(self.emit_refl(sn));
-                                }
-                                scales_step =
-                                    self.push_step(CertStep::FactCong(scales_step), &fc_args, None);
-                                scales_nodes[0] = x_node;
-                            }
+                }
+                Frame::FinishState {
+                    node,
+                    side_idx,
+                    slot_kid,
+                    candidates,
+                } => {
+                    active.remove(&node);
+                    let mut proved_step = None;
+                    for (slot_fw, t_e, summed_fw, t_node, x_e, x_node) in candidates {
+                        let Some(&x_step) = self.no_neg_zero_proved.get(&x_node) else {
+                            continue;
+                        };
+                        // Path A: plain local walked sum (`local_of(t)`).
+                        if let (Some(rule_row), Some(local_fw)) = (
+                            self.compiled.unsigned_nonneg_rows.state_local[side_idx],
+                            self.egraph.rels[RelId::LocalOf as usize]
+                                .rows
+                                .iter()
+                                .find(|r| {
+                                    r.alive
+                                        && self.egraph.fact_witnesses[r.witness_id as usize]
+                                            .orig_args
+                                            .vals[0]
+                                            as u32
+                                            == t_e
+                                })
+                                .map(|r| r.witness_id),
+                        ) {
                             let slot_step = self.emit_fact_witness(slot_fw)?;
                             let summed_step = self.emit_fact_witness(summed_fw)?;
-                            let step = self.bind_unsigned_nonneg_row(
+                            let local_step = self.emit_fact_witness(local_fw)?;
+                            proved_step = Some(self.bind_unsigned_nonneg_row(
                                 rule_row,
                                 node,
                                 &[
                                     (unn_kind, x_step, vec![x_node]),
                                     (rel_fact_kind(RelId::Summed), summed_step, vec![t_node]),
-                                    (rel_fact_kind(RelId::Scales), scales_step, scales_nodes),
-                                    (func_fact_kind(FuncId::Slot), slot_step, vec![t_node, kids[0]]),
+                                    (rel_fact_kind(RelId::LocalOf), local_step, vec![t_node]),
+                                    (
+                                        func_fact_kind(FuncId::Slot),
+                                        slot_step,
+                                        vec![t_node, slot_kid],
+                                    ),
                                 ],
-                            )?;
-                            return Ok(Some(step));
+                            )?);
+                            break;
+                        }
+                        // Path B: rescaled/anchored walked sum (`scales(x, k, name, e, sp, at)`).
+                        if let Some(rule_row) =
+                            self.compiled.unsigned_nonneg_rows.state_scales[side_idx]
+                        {
+                            let x_canon = self.egraph.uf[0]
+                                .find_const(self.egraph.orig_enodes[x_e as usize].init_class);
+                            let scales_candidates: Vec<u32> = self.egraph.rels
+                                [RelId::Scales as usize]
+                                .rows
+                                .iter()
+                                .filter(|r| r.alive && r.cols.vals[0] == x_canon as Val)
+                                .map(|r| r.witness_id)
+                                .collect();
+                            for scales_fw in scales_candidates {
+                                let mut scales_step = self.emit_fact_witness(scales_fw)?;
+                                let (_, mut scales_nodes, _) =
+                                    self.fact_witness_orig_nodes_and_origins(scales_fw)?;
+                                if scales_nodes.len() != 6 {
+                                    continue;
+                                }
+                                if scales_nodes[0] != x_node {
+                                    let sx_e = self.egraph.fact_witnesses[scales_fw as usize]
+                                        .orig_args
+                                        .vals[0]
+                                        as u32;
+                                    let eq_s = self.prove_enodes_equal(sx_e, x_e)?;
+                                    if self.step_levels[eq_s] != Some(Level::Exact) {
+                                        continue;
+                                    }
+                                    let mut fc_args = Vec::with_capacity(6);
+                                    fc_args.push(eq_s);
+                                    for &sn in &scales_nodes[1..] {
+                                        fc_args.push(self.emit_refl(sn));
+                                    }
+                                    scales_step = self.push_step(
+                                        CertStep::FactCong(scales_step),
+                                        &fc_args,
+                                        None,
+                                    );
+                                    scales_nodes[0] = x_node;
+                                }
+                                let slot_step = self.emit_fact_witness(slot_fw)?;
+                                let summed_step = self.emit_fact_witness(summed_fw)?;
+                                proved_step = Some(self.bind_unsigned_nonneg_row(
+                                    rule_row,
+                                    node,
+                                    &[
+                                        (unn_kind, x_step, vec![x_node]),
+                                        (rel_fact_kind(RelId::Summed), summed_step, vec![t_node]),
+                                        (rel_fact_kind(RelId::Scales), scales_step, scales_nodes),
+                                        (
+                                            func_fact_kind(FuncId::Slot),
+                                            slot_step,
+                                            vec![t_node, slot_kid],
+                                        ),
+                                    ],
+                                )?);
+                                break;
+                            }
+                            if proved_step.is_some() {
+                                break;
+                            }
                         }
                     }
+                    if let Some(step) = proved_step {
+                        self.no_neg_zero_proved.insert(node, step);
+                    } else {
+                        failed.insert(node);
+                    }
                 }
-                Ok(None)
             }
-            _ => Ok(None),
         }
+        Ok(self.no_neg_zero_proved.get(&start_node).copied())
     }
 
     /// Read-only lookup of a `NONZERO_RELS` witness in `canon`'s e-class (preferring one already
@@ -1680,19 +1860,15 @@ impl<'a> CertEmitter<'a> {
             // Fallback when neither side is proven strictly nonzero: if both sides are real
             // `unsigned_nonneg` (`no_neg_zero`, never `-0.0`), synthesize direct `UnsignedNonneg`
             // proofs on both `left_child` and `right_child` for `validate::replay::lifts`.
-            if !self.nonzero_proved.contains(&left_child) {
-                let mut vis_l = HashSet::new();
-                if self
-                    .ensure_no_neg_zero(left_child, lhs_child_origins.get(j), &mut vis_l)?
+            if !self.nonzero_proved.contains(&left_child)
+                && self
+                    .ensure_no_neg_zero(left_child, lhs_child_origins.get(j))?
                     .is_some()
-                {
-                    let mut vis_r = HashSet::new();
-                    let _ = self.ensure_no_neg_zero(
-                        right_child,
-                        rhs_child_origins.and_then(|o| o.get(j)),
-                        &mut vis_r,
-                    )?;
-                }
+            {
+                let _ = self.ensure_no_neg_zero(
+                    right_child,
+                    rhs_child_origins.and_then(|o| o.get(j)),
+                )?;
             }
         }
         Ok(self.push_step(CertStep::Cong(lhs_node, rhs_node), child_steps, Some(level)))
@@ -4683,5 +4859,319 @@ mod tests {
         )
         .expect("unguarded softmax division must certify via unsigned_nonneg on both sides");
         assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
+    }
+
+    #[test]
+    fn unsigned_nonneg_handles_repeated_child_mul_and_deep_chain_on_small_stack() {
+        use crate::egraph::compile::builtin_derive_rulesets;
+        use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
+        use crate::validate::kernel::{
+            Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim, ReducePrim, ShapedPrim,
+            UnaryPrim,
+        };
+
+        // 1. Repeated-child `sum(mul(exp(x), exp(x)))` exercises duplicate bound `UnsignedNonneg`
+        //    guards discharged by the same cached proof step.
+        let mut sess = NativeSession::new();
+        let (x, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (num_src, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+        let (exp_x, _) = sess
+            .intern_node(
+                CtorId::TermUnary,
+                &[TypedArg::Term(x), TypedArg::Str("exp".into()), TypedArg::Int(0)],
+            )
+            .unwrap();
+        let (mul_sq, _) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(exp_x),
+                    TypedArg::Str("mul".into()),
+                    TypedArg::Term(exp_x),
+                    TypedArg::Int(4),
+                ],
+            )
+            .unwrap();
+        let (total, _) = sess
+            .intern_node(
+                CtorId::TermReduce,
+                &[
+                    TypedArg::Term(mul_sq),
+                    TypedArg::Str("sum".into()),
+                    TypedArg::IntVec(vec![1]),
+                    TypedArg::Int(1),
+                ],
+            )
+            .unwrap();
+        let (bcast_total, _) = sess
+            .intern_node(
+                CtorId::TermShaped,
+                &[
+                    TypedArg::Term(total),
+                    TypedArg::Str("broadcast_in_dim".into()),
+                    TypedArg::Int(2),
+                ],
+            )
+            .unwrap();
+        let (div_term, _) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(num_src),
+                    TypedArg::Str("div".into()),
+                    TypedArg::Term(bcast_total),
+                    TypedArg::Int(3),
+                ],
+            )
+            .unwrap();
+        let (_, finished_div_e) = sess
+            .intern_node(CtorId::TermFinished, &[TypedArg::Term(div_term)])
+            .unwrap();
+        sess.set_fact(FuncId::Dtype, &[TypedArg::Term(exp_x)], &TypedArg::Str("float32".into()))
+            .unwrap();
+        sess.add_rel(RelId::Summed, &[TypedArg::Term(num_src)]).unwrap();
+        sess.add_rel(RelId::LocalOf, &[TypedArg::Term(num_src)]).unwrap();
+        sess.set_fact(FuncId::Slot, &[TypedArg::Term(num_src)], &TypedArg::Int(0)).unwrap();
+        sess.add_rel(RelId::Summed, &[TypedArg::Term(total)]).unwrap();
+        sess.add_rel(RelId::LocalOf, &[TypedArg::Term(total)]).unwrap();
+        sess.set_fact(FuncId::Slot, &[TypedArg::Term(total)], &TypedArg::Int(1)).unwrap();
+
+        let (st0, _) = sess
+            .intern_node(CtorId::TermState, &[TypedArg::Int(0), TypedArg::Int(0)])
+            .unwrap();
+        let (st1, _) = sess
+            .intern_node(CtorId::TermState, &[TypedArg::Int(1), TypedArg::Int(0)])
+            .unwrap();
+        let (bcast_st1, _) = sess
+            .intern_node(
+                CtorId::TermShaped,
+                &[
+                    TypedArg::Term(st1),
+                    TypedArg::Str("broadcast_in_dim".into()),
+                    TypedArg::Int(2),
+                ],
+            )
+            .unwrap();
+        let (_, target_div_e) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(st0),
+                    TypedArg::Str("div".into()),
+                    TypedArg::Term(bcast_st1),
+                    TypedArg::Int(3),
+                ],
+            )
+            .unwrap();
+        let derive = builtin_derive_rulesets();
+        let mut c_p = 0u32;
+        let mut c_d = 0u32;
+        let mut buf = MatchBuffer::default();
+        for _ in 0..8 {
+            let r1 = saturate_ruleset(
+                &mut sess.egraph,
+                &derive["rs_phase_distribute"],
+                &mut c_p,
+                usize::MAX,
+                usize::MAX,
+                &mut buf,
+            );
+            let r2 = saturate_ruleset(
+                &mut sess.egraph,
+                &derive["rs_decoupled"],
+                &mut c_d,
+                usize::MAX,
+                usize::MAX,
+                &mut buf,
+            );
+            if !r1.changed && !r2.changed {
+                break;
+            }
+        }
+        let contract = TermContract {
+            dtypes: vec![DtypeInfo {
+                kind: DtypeKind::Float,
+                bits: 32,
+                real: 0,
+            }],
+            bool_dtype: 0,
+            leaves: vec![
+                Aval { dims: vec![4, 8], dtype: 0 },
+                Aval { dims: vec![4, 2], dtype: 0 },
+            ],
+            literals: Vec::new(),
+            states: vec![
+                Aval { dims: vec![4, 2], dtype: 0 },
+                Aval { dims: vec![4], dtype: 0 },
+            ],
+            params: vec![
+                ParamContract {
+                    prim: ParamPrim::Unary(UnaryPrim::Exp),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Reduce(ReducePrim::Sum),
+                    axes: vec![1],
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Shaped(ShapedPrim::BroadcastInDim),
+                    axes: vec![0],
+                    dims: vec![4, 2],
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Div),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Mul),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+            ],
+            roots: Vec::new(),
+            trailing_roots: true,
+            rescaled: Vec::new(),
+            markers: true,
+            root_sides: None,
+        };
+        let (_, _, verdict) = certify_enode_pair(
+            &sess.egraph,
+            &sess.frozen,
+            finished_div_e,
+            target_div_e,
+            contract,
+            true,
+        )
+        .expect("repeated-child mul(exp_x, exp_x) must discharge both unsigned_nonneg guards");
+        assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
+
+        // 2. 800-deep `broadcast(broadcast(...exp(y)...))` on a 512 KiB stack must certify
+        //    iteratively with zero Nonzero seed.
+        let handle = std::thread::Builder::new()
+            .name("deep-unsigned-nonneg".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 800;
+                let mut sess = NativeSession::new();
+                let (x, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+                let (y, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+                let (exp_y, _) = sess
+                    .intern_node(
+                        CtorId::TermUnary,
+                        &[TypedArg::Term(y), TypedArg::Str("exp".into()), TypedArg::Int(2)],
+                    )
+                    .unwrap();
+                sess.set_fact(
+                    FuncId::Dtype,
+                    &[TypedArg::Term(exp_y)],
+                    &TypedArg::Str("float32".into()),
+                )
+                .unwrap();
+                let mut cur = exp_y;
+                for _ in 0..DEPTH {
+                    let (next, _) = sess
+                        .intern_node(
+                            CtorId::TermShaped,
+                            &[
+                                TypedArg::Term(cur),
+                                TypedArg::Str("broadcast_in_dim".into()),
+                                TypedArg::Int(1),
+                            ],
+                        )
+                        .unwrap();
+                    cur = next;
+                }
+                let (_, d0_e) = sess
+                    .intern_node(
+                        CtorId::TermBinary,
+                        &[
+                            TypedArg::Term(x),
+                            TypedArg::Str("div".into()),
+                            TypedArg::Term(cur),
+                            TypedArg::Int(0),
+                        ],
+                    )
+                    .unwrap();
+                let (_, d1_e) = sess
+                    .intern_node(
+                        CtorId::TermBinary,
+                        &[
+                            TypedArg::Term(x),
+                            TypedArg::Str("div".into()),
+                            TypedArg::Term(exp_y),
+                            TypedArg::Int(0),
+                        ],
+                    )
+                    .unwrap();
+                assert!(sess.union_premise(Sort::Term, cur, exp_y).unwrap());
+
+                let contract = TermContract {
+                    dtypes: vec![DtypeInfo {
+                        kind: DtypeKind::Float,
+                        bits: 32,
+                        real: 0,
+                    }],
+                    bool_dtype: 0,
+                    leaves: (0..2).map(|_| Aval { dims: vec![16], dtype: 0 }).collect(),
+                    literals: Vec::new(),
+                    states: Vec::new(),
+                    params: vec![
+                        ParamContract {
+                            prim: ParamPrim::Binary(BinaryPrim::Div),
+                            axes: Vec::new(),
+                            dims: Vec::new(),
+                            out_dtype: None,
+                            exponent: 0,
+                            dot: None,
+                        },
+                        ParamContract {
+                            prim: ParamPrim::Shaped(ShapedPrim::BroadcastInDim),
+                            axes: vec![0],
+                            dims: vec![16],
+                            out_dtype: None,
+                            exponent: 0,
+                            dot: None,
+                        },
+                        ParamContract {
+                            prim: ParamPrim::Unary(UnaryPrim::Exp),
+                            axes: Vec::new(),
+                            dims: Vec::new(),
+                            out_dtype: None,
+                            exponent: 0,
+                            dot: None,
+                        },
+                    ],
+                    roots: Vec::new(),
+                    trailing_roots: true,
+                    rescaled: Vec::new(),
+                    markers: false,
+                    root_sides: None,
+                };
+                let (_, _, verdict) =
+                    certify_enode_pair(&sess.egraph, &sess.frozen, d0_e, d1_e, contract, true)
+                        .expect("800-deep unsigned_nonneg chain must certify iteratively on 512 KiB stack");
+                assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
+                assert!(verdict.step_count >= DEPTH);
+            })
+            .expect("spawn deep-unsigned-nonneg thread");
+        handle.join().expect("deep-unsigned-nonneg thread panicked");
     }
 }

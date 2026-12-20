@@ -567,7 +567,6 @@ define_rels! {
     CountingSum => ("counting_sum", [Sort::Term]),
     Positive => ("positive", [Sort::Term]),
     Nonzero => ("nonzero", [Sort::Term]),
-    UnsignedNonneg => ("unsigned_nonneg", [Sort::Term]),
     // Derive & moments (48)
     Keeps => ("keeps", [Sort::I64]),
     Lays => ("lays", [Sort::I64, Sort::I64, Sort::I64]),
@@ -619,6 +618,8 @@ define_rels! {
     MomentSecondOf => ("moment_second_of", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
     // Scan (1)
     Free => ("free", [Sort::Token]),
+    // Appended after v0.1.1 wire IDs to preserve existing RelId numbering.
+    UnsignedNonneg => ("unsigned_nonneg", [Sort::Term]),
 }
 
 define_prims! {
