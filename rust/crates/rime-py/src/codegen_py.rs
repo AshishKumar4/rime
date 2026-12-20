@@ -15,7 +15,10 @@ use rime_ptx::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
+    AttentionCodegenSpec, AttentionDirection, AttentionHardwareFacts, AttentionMask,
+    AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
+    derive_attention_plan, emit_attention_ptx, emit_flash_decode_merge_ptx,
+    emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind,
@@ -1534,7 +1537,7 @@ fn codegen_plan_gemm_launch<'py>(
     d.set_item("uses_clc", plan.uses_clc)?;
     d.set_item("uses_tma", plan.uses_tma)?;
     d.set_item("splits", plan.splits)?;
-    d.set_item("swizzle", format!("{:?}", plan.swizzle))?;
+    d.set_item("swizzle", plan.swizzle.tag())?;
     d.set_item("active_ctas", plan.active_ctas)?;
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     d.set_item("tma_box_m", tma_box_m)?;
@@ -1741,6 +1744,294 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+fn parse_attention_schedule_kind(s: &str) -> PyResult<AttentionScheduleKind> {
+    match s {
+        "prefill_fwd" => Ok(AttentionScheduleKind::PrefillForward),
+        "prefill_bwd" => Ok(AttentionScheduleKind::PrefillBackward),
+        "decode_split" => Ok(AttentionScheduleKind::DecodeSplitKv),
+        "decode_merge" => Ok(AttentionScheduleKind::DecodeMerge),
+        "qsa_fwd" => Ok(AttentionScheduleKind::QsaForward),
+        "qsa_bwd" => Ok(AttentionScheduleKind::QsaBackward),
+        other => Err(val_err(format!("unknown AttentionScheduleKind {other:?}"))),
+    }
+}
+
+fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionMask> {
+    match mask {
+        "full" => Ok(AttentionMask::Full),
+        "causal" => Ok(AttentionMask::Causal),
+        "sliding_window" => Ok(AttentionMask::SlidingWindow { window_size }),
+        other => Err(val_err(format!("unknown AttentionMask {other:?}"))),
+    }
+}
+
+/// Hardware-derived Stage 4 attention / FlashDecoding / QSA launch planner.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_q,
+    seq_kv,
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    *,
+    value_dim=0,
+    kind="decode_split",
+    dtype="bf16",
+    page_size=0,
+    mask="causal",
+    window_size=0,
+    softcap=false,
+    has_sinks=false,
+    has_doc_ids=false,
+    accurate=false,
+    uses_pdl=false,
+    requested_block_q=0,
+    requested_block_kv=0,
+    requested_stages=0,
+    requested_splits=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_attention_launch<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_q: u32,
+    seq_kv: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    value_dim: u32,
+    kind: &str,
+    dtype: &str,
+    page_size: u32,
+    mask: &str,
+    window_size: u32,
+    softcap: bool,
+    has_sinks: bool,
+    has_doc_ids: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_block_q: u32,
+    requested_block_kv: u32,
+    requested_stages: u32,
+    requested_splits: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = AttentionHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let req = AttentionPlanRequest {
+        kind: parse_attention_schedule_kind(kind)?,
+        dtype: parse_mma_dtype(dtype)?,
+        batch,
+        seq_q,
+        seq_kv,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        value_dim: if value_dim == 0 { head_dim } else { value_dim },
+        page_size,
+        mask: parse_attention_mask_str(mask, window_size)?,
+        softcap,
+        has_sinks,
+        has_doc_ids,
+        accurate,
+        uses_pdl,
+        requested_block_q,
+        requested_block_kv,
+        requested_stages,
+        requested_splits,
+    };
+    let plan = derive_attention_plan(req, facts)
+        .map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
+    let d = PyDict::new(py);
+    d.set_item("family", format!("{:?}", plan.family))?;
+    d.set_item("block_q", plan.block_q)?;
+    d.set_item("block_kv", plan.block_kv)?;
+    d.set_item("head_dim", plan.head_dim)?;
+    d.set_item("value_dim", plan.value_dim)?;
+    d.set_item("gqa_ratio", plan.gqa_ratio)?;
+    d.set_item("gqa_packed_q", plan.gqa_packed_q)?;
+    d.set_item("stages", plan.stages)?;
+    d.set_item("threads_per_block", plan.threads_per_block)?;
+    d.set_item("smem_bytes", plan.smem_bytes)?;
+    d.set_item("tmem_columns", plan.tmem_columns)?;
+    d.set_item("kv_splits", plan.kv_splits)?;
+    d.set_item("page_size", plan.page_size)?;
+    d.set_item("swizzle", plan.swizzle.tag())?;
+    Ok(d)
+}
+
+/// Emits GQA-packed FlashDecoding Split-KV or Split-Merge direct PTX kernel.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_q,
+    seq_kv,
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    *,
+    value_dim=0,
+    merge=false,
+    io_dtype="bf16",
+    page_size=0,
+    mask="causal",
+    window_size=0,
+    softcap=false,
+    has_sinks=false,
+    accurate=false,
+    uses_pdl=false,
+    requested_block_kv=0,
+    requested_splits=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_flash_decode_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_q: u32,
+    seq_kv: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    value_dim: u32,
+    merge: bool,
+    io_dtype: &str,
+    page_size: u32,
+    mask: &str,
+    window_size: u32,
+    softcap: bool,
+    has_sinks: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_block_kv: u32,
+    requested_splits: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = FlashDecodeSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: AttentionPlanRequest {
+            kind: if merge {
+                AttentionScheduleKind::DecodeMerge
+            } else {
+                AttentionScheduleKind::DecodeSplitKv
+            },
+            dtype: io.to_mma_dtype(),
+            batch,
+            seq_q,
+            seq_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            value_dim: if value_dim == 0 { head_dim } else { value_dim },
+            page_size,
+            mask: parse_attention_mask_str(mask, window_size)?,
+            softcap,
+            has_sinks,
+            has_doc_ids: false,
+            accurate,
+            uses_pdl,
+            requested_block_q: 0,
+            requested_block_kv,
+            requested_stages: 0,
+            requested_splits,
+        },
+    };
+    let generated = if merge {
+        emit_flash_decode_merge_ptx(spec)
+    } else {
+        emit_flash_decode_split_kv_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("flash decode codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits QSA / sink-augmented / packed-document / asymmetric-dim Forward or Backward Attention PTX.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_q,
+    seq_kv,
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    *,
+    value_dim=0,
+    backward=false,
+    io_dtype="bf16",
+    mask="causal",
+    window_size=0,
+    softcap=false,
+    has_sinks=false,
+    has_doc_ids=false,
+    accurate=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_qsa_attention_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_q: u32,
+    seq_kv: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    value_dim: u32,
+    backward: bool,
+    io_dtype: &str,
+    mask: &str,
+    window_size: u32,
+    softcap: bool,
+    has_sinks: bool,
+    has_doc_ids: bool,
+    accurate: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = QsaAttentionSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: AttentionPlanRequest {
+            kind: if backward {
+                AttentionScheduleKind::QsaBackward
+            } else {
+                AttentionScheduleKind::QsaForward
+            },
+            dtype: io.to_mma_dtype(),
+            batch,
+            seq_q,
+            seq_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            value_dim: if value_dim == 0 { head_dim } else { value_dim },
+            page_size: 0,
+            mask: parse_attention_mask_str(mask, window_size)?,
+            softcap,
+            has_sinks,
+            has_doc_ids,
+            accurate,
+            uses_pdl,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        },
+    };
+    let generated = if backward {
+        emit_qsa_attention_bwd_ptx(spec)
+    } else {
+        emit_qsa_attention_fwd_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("qsa attention codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
@@ -1748,6 +2039,9 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_grouped_gmm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_grouped_tgmm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_plan_attention_launch, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_flash_decode_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_qsa_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;

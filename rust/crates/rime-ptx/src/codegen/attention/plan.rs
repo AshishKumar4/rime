@@ -1,0 +1,948 @@
+//! Pure safe hardware-derived FlashAttention / FlashDecoding / QSA planner (`#![forbid(unsafe_code)]`).
+//!
+//! Zero `String`, zero `Vec`, zero floats, zero panics: derives GQA ratios, GQA query-head packing,
+//! FlashDecoding split-KV wave counts, paged-KV alignment, arbitrary hardware-bounded `head_dim`/
+//! `value_dim` (including absorbed MLA `576/512`), CUDA grid legality, and exact SMEM/TMEM budgets
+//! directly from `AttentionHardwareFacts` (`rime-facts`), serving as the single source of truth
+//! shared with `attention/mod.rs` and certified unboundedly in Lean 4 (`Rime/Ptx/Attention.lean`).
+
+use rime_facts::TargetSm;
+use rime_facts::catalog::target_by_generation;
+
+use crate::codegen::attention::AttentionMask;
+use crate::codegen::gemm::plan::derive_gemm_swizzle;
+use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
+use crate::codegen::legalize::{
+    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, isa_family_for,
+};
+
+/// Maximum FlashDecoding split-KV partitions auto-derived to fill an SM wave.
+pub const ATTENTION_MAX_KV_SPLITS: u32 = 64;
+/// Maximum attention pipeline ring stages.
+pub const ATTENTION_MAX_STAGES: u32 = 4;
+/// CUDA maximum `grid.y` / `grid.z` launch extent (`65,535`).
+pub const CUDA_MAX_GRID_YZ: u32 = 65_535;
+/// CUDA maximum `grid.x` launch extent (`2^31 - 1`).
+pub const CUDA_MAX_GRID_X: u32 = 2_147_483_647;
+
+/// Attention schedule family covering training prefill, serving decode, and QSA/sink variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionScheduleKind {
+    PrefillForward,
+    PrefillBackward,
+    DecodeSplitKv,
+    DecodeMerge,
+    QsaForward,
+    QsaBackward,
+}
+
+impl AttentionScheduleKind {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::PrefillForward => "prefill_fwd",
+            Self::PrefillBackward => "prefill_bwd",
+            Self::DecodeSplitKv => "decode_split",
+            Self::DecodeMerge => "decode_merge",
+            Self::QsaForward => "qsa_fwd",
+            Self::QsaBackward => "qsa_bwd",
+        }
+    }
+}
+
+/// Rejections returned by the certifying Stage 4 attention planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionPlanError {
+    InvalidDimensions,
+    InvalidGqaRatio,
+    InvalidPageAlignment,
+    InvalidWindowSize,
+    InvalidSplitCount,
+    UnsupportedDTypeOnTarget,
+    PdlUnsupportedOnTarget,
+    SmemBudgetExceeded,
+    TmemBudgetExceeded,
+    TileUnsupportedOnFamily,
+    Legalize(IsaLegalityError),
+}
+
+/// Pure hardware capability record for attention planning (derived from `rime_facts::TargetSm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionHardwareFacts {
+    pub target_sm: TargetSm,
+    pub family: NvidiaIsaFamily,
+    pub max_smem_bytes: u32,
+    pub max_tmem_columns: u32,
+    pub max_threads_per_block: u32,
+    pub multiprocessors: u32,
+    pub supports_tma: bool,
+    pub supports_pdl: bool,
+    pub supports_cta_group_2: bool,
+    pub supports_fp8: bool,
+}
+
+impl AttentionHardwareFacts {
+    /// Derives exact attention planning facts from `rime_facts::TargetSm`.
+    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
+        let family = isa_family_for(sm)?;
+        let gen_name = match sm {
+            TargetSm::Sm80 => "sm80",
+            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
+            TargetSm::Sm89 => "sm89",
+            TargetSm::Sm90a => "sm90",
+            TargetSm::Sm100a => "sm100",
+            TargetSm::Sm103a => "sm103",
+            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
+            _ => return Err(IsaLegalityError::NotCudaTarget),
+        };
+        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
+        let nf = NvidiaTargetFacts::from_target_spec(&spec);
+        let multiprocessors = spec.multiprocessors.map_or(108, |n| n.get()).clamp(1, 4096);
+        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        Ok(Self {
+            target_sm: sm,
+            family,
+            max_smem_bytes: nf.max_smem_bytes,
+            max_tmem_columns: nf.max_tmem_columns,
+            max_threads_per_block: nf.max_threads_per_block,
+            multiprocessors,
+            supports_tma: nf.supports_tma,
+            supports_pdl: nf.supports_pdl,
+            supports_cta_group_2: is_blackwell_dc,
+            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
+        })
+    }
+}
+
+/// Complete Stage 4 attention / decode / QSA planning request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionPlanRequest {
+    pub kind: AttentionScheduleKind,
+    pub dtype: MmaDType,
+    pub batch: u32,
+    pub seq_q: u32,
+    pub seq_kv: u32,
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub value_dim: u32,
+    /// `0` = contiguous KV cache; `> 0` = paged KV block size (tokens/page).
+    pub page_size: u32,
+    pub mask: AttentionMask,
+    pub softcap: bool,
+    pub has_sinks: bool,
+    pub has_doc_ids: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    /// Optional explicit overrides (`0` = hardware-derived).
+    pub requested_block_q: u32,
+    pub requested_block_kv: u32,
+    pub requested_stages: u32,
+    pub requested_splits: u32,
+}
+
+/// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionLaunchPlan {
+    pub family: NvidiaIsaFamily,
+    pub block_q: u32,
+    pub block_kv: u32,
+    pub head_dim: u32,
+    pub value_dim: u32,
+    pub gqa_ratio: u32,
+    pub gqa_packed_q: bool,
+    pub stages: u32,
+    pub cluster_ctas: u32,
+    pub uses_cta_group_2: bool,
+    pub threads_per_block: u32,
+    pub smem_bytes: u32,
+    pub tmem_columns: u32,
+    pub kv_splits: u32,
+    pub page_size: u32,
+    pub swizzle: SwizzleMode,
+}
+
+/// Tile configuration passed to the shared prefill SMEM/TMEM/thread resource derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillTileConfig {
+    pub family: NvidiaIsaFamily,
+    pub is_bwd: bool,
+    pub dtype: MmaDType,
+    pub block_q: u32,
+    pub block_kv: u32,
+    pub head_dim: u32,
+    pub stages: u32,
+    pub cta_div: u32,
+}
+
+/// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillResources {
+    pub smem_bytes: u32,
+    pub tmem_columns: u32,
+    pub threads_per_block: u32,
+    pub pv_k: u32,
+}
+
+/// Validates and derives exact GQA ratio `num_q_heads / num_kv_heads >= 1`, bounding
+/// `num_q_heads <= 65535` so CUDA `grid.z` and formal ABI `u16` multipliers never overflow.
+pub fn derive_attention_gqa_ratio(
+    num_q_heads: u32,
+    num_kv_heads: u32,
+) -> Result<u32, AttentionPlanError> {
+    if num_q_heads == 0
+        || num_q_heads > CUDA_MAX_GRID_YZ
+        || num_kv_heads == 0
+        || !num_q_heads.is_multiple_of(num_kv_heads)
+    {
+        return Err(AttentionPlanError::InvalidGqaRatio);
+    }
+    Ok(num_q_heads / num_kv_heads)
+}
+
+/// Validates paged-KV alignment (`page_size == 0`, or `page_size % block_kv == 0`, or
+/// `block_kv % page_size == 0`), matching `attention_mosaic_derivation._pages_hold`.
+pub fn validate_paged_kv_alignment(page_size: u32, block_kv: u32) -> Result<(), AttentionPlanError> {
+    if page_size == 0 {
+        return Ok(());
+    }
+    if block_kv == 0 {
+        return Err(AttentionPlanError::InvalidPageAlignment);
+    }
+    if page_size.is_multiple_of(block_kv) || block_kv.is_multiple_of(page_size) {
+        Ok(())
+    } else {
+        Err(AttentionPlanError::InvalidPageAlignment)
+    }
+}
+
+/// Derives FlashDecoding split-KV count (`splits ∈ [1, 64]`) saturating the SM wave while
+/// keeping at least one `block_kv` tile per split.
+pub fn derive_decode_kv_splits(
+    batch: u32,
+    num_kv_heads: u32,
+    seq_kv: u32,
+    block_kv: u32,
+    multiprocessors: u32,
+    requested_splits: u32,
+) -> Result<u32, AttentionPlanError> {
+    if batch == 0 || num_kv_heads == 0 || seq_kv == 0 || block_kv == 0 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let kv_tiles = (seq_kv - 1) / block_kv + 1;
+    if requested_splits > 0 {
+        if requested_splits > ATTENTION_MAX_KV_SPLITS {
+            return Err(AttentionPlanError::InvalidSplitCount);
+        }
+        return Ok(requested_splits);
+    }
+    let base_work = (batch as u64) * (num_kv_heads as u64);
+    let target_wave = if multiprocessors == 0 {
+        1u64
+    } else {
+        (multiprocessors as u64) * 2
+    };
+    if base_work >= target_wave || kv_tiles <= 1 {
+        return Ok(1);
+    }
+    let raw_need = (target_wave - 1) / base_work + 1;
+    let capped_by_tiles = if raw_need > (kv_tiles as u64) {
+        kv_tiles as u64
+    } else {
+        raw_need
+    };
+    let capped_final = if capped_by_tiles > (ATTENTION_MAX_KV_SPLITS as u64) {
+        ATTENTION_MAX_KV_SPLITS
+    } else if capped_by_tiles == 0 {
+        1
+    } else {
+        capped_by_tiles as u32
+    };
+    Ok(capped_final)
+}
+
+fn check_attention_request(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+) -> Result<u32, AttentionPlanError> {
+    if req.batch == 0
+        || req.seq_q == 0
+        || req.seq_kv == 0
+        || req.head_dim == 0
+        || req.value_dim == 0
+    {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    if matches!(req.mask, AttentionMask::SlidingWindow { window_size: 0 }) {
+        return Err(AttentionPlanError::InvalidWindowSize);
+    }
+    let gqa_ratio = derive_attention_gqa_ratio(req.num_q_heads, req.num_kv_heads)?;
+    if !dtype_supported_on(facts.target_sm, req.dtype) || req.dtype.is_block_scaled_fp4() {
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+    }
+    if req.uses_pdl && !facts.supports_pdl {
+        return Err(AttentionPlanError::PdlUnsupportedOnTarget);
+    }
+    Ok(gqa_ratio)
+}
+
+fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
+    if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32) {
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+    }
+    if req.has_doc_ids || req.requested_stages > 1 {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.requested_block_q > 0 && req.requested_block_q != req.seq_q {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.seq_q > CUDA_MAX_GRID_YZ {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let bh = (req.batch as u64) * (req.num_q_heads as u64);
+    if bh > CUDA_MAX_GRID_X as u64 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    Ok(())
+}
+
+fn compute_scalar_scratch_smem(
+    dqk_mult: u32,
+    head_dim: u32,
+    value_dim: u32,
+    max_smem_bytes: u32,
+) -> Result<u32, AttentionPlanError> {
+    let dqk_bytes = match head_dim.checked_mul(dqk_mult) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let dv_bytes = match value_dim.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let s1 = match 128u32.checked_add(dqk_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let raw_smem = match s1.checked_add(dv_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem_bytes = match checked_align_up(raw_smem, 128) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if smem_bytes > max_smem_bytes {
+        Err(AttentionPlanError::SmemBudgetExceeded)
+    } else {
+        Ok(smem_bytes)
+    }
+}
+
+fn plan_attention_decode(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    check_decode_caps(req)?;
+    let block_kv = if req.requested_block_kv > 0 {
+        req.requested_block_kv
+    } else if req.page_size > 0 && req.page_size <= 64 {
+        req.page_size
+    } else {
+        32
+    };
+    validate_paged_kv_alignment(req.page_size, block_kv)?;
+    let kv_splits = derive_decode_kv_splits(
+        req.batch,
+        req.num_kv_heads,
+        req.seq_kv,
+        block_kv,
+        facts.multiprocessors,
+        req.requested_splits,
+    )?;
+    let threads_per_block: u32 = 128;
+    if threads_per_block > facts.max_threads_per_block {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    // Check `splits * value_dim * 4` so global partial row strides never overflow `u32`.
+    let dv_bytes = match req.value_dim.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if kv_splits.checked_mul(dv_bytes).is_none() {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
+    let smem_bytes = if is_merge {
+        if 256u32 > facts.max_smem_bytes {
+            return Err(AttentionPlanError::SmemBudgetExceeded);
+        }
+        256u32
+    } else {
+        compute_scalar_scratch_smem(4, req.head_dim, req.value_dim, facts.max_smem_bytes)?
+    };
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q: req.seq_q,
+        block_kv,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: gqa_ratio > 1,
+        stages: 1,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block,
+        smem_bytes,
+        tmem_columns: 0,
+        kv_splits,
+        page_size: req.page_size,
+        swizzle: SwizzleMode::None,
+    })
+}
+
+fn check_qsa_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
+    if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32) {
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+    }
+    if req.page_size > 0 {
+        return Err(AttentionPlanError::InvalidPageAlignment);
+    }
+    if req.requested_splits > 1 {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    if req.requested_stages > 1 || req.requested_block_q > 1 || req.requested_block_kv > 1 {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.seq_q > CUDA_MAX_GRID_X || req.batch > CUDA_MAX_GRID_YZ {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    Ok(())
+}
+
+fn plan_attention_qsa(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    check_qsa_caps(req)?;
+    let threads_per_block: u32 = 128;
+    if threads_per_block > facts.max_threads_per_block {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    let is_bwd = matches!(req.kind, AttentionScheduleKind::QsaBackward);
+    let dqk_mult = if is_bwd { 8u32 } else { 4u32 };
+    let smem_bytes =
+        compute_scalar_scratch_smem(dqk_mult, req.head_dim, req.value_dim, facts.max_smem_bytes)?;
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q: 1,
+        block_kv: 1,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: false,
+        stages: 1,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block,
+        smem_bytes,
+        tmem_columns: 0,
+        kv_splits: 1,
+        page_size: 0,
+        swizzle: SwizzleMode::None,
+    })
+}
+
+fn checked_aligned_tile_bytes(dtype: MmaDType, elems: u32) -> Result<u32, AttentionPlanError> {
+    let raw = match dtype.checked_tile_bytes(elems) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    match checked_align_up(raw, 1024) {
+        Some(v) => Ok(v),
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
+}
+
+fn prefill_pv_k(
+    is_blackwell_dc: bool,
+    is_bwd: bool,
+    dtype: MmaDType,
+    block_kv: u32,
+) -> Result<u32, AttentionPlanError> {
+    if is_blackwell_dc && !is_bwd {
+        match checked_align_up(block_kv, dtype.tcgen05_k()) {
+            Some(v) => Ok(v),
+            None => Err(AttentionPlanError::SmemBudgetExceeded),
+        }
+    } else {
+        Ok(block_kv)
+    }
+}
+
+fn derive_prefill_tmem(
+    family: NvidiaIsaFamily,
+    is_bwd: bool,
+    block_kv: u32,
+    head_dim: u32,
+    max_tmem_columns: u32,
+) -> Result<u32, AttentionPlanError> {
+    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return Ok(0);
+    }
+    let needed = if is_bwd {
+        let tail = if block_kv >= head_dim {
+            block_kv
+        } else {
+            head_dim
+        };
+        let d2 = match head_dim.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        };
+        match d2.checked_add(tail) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        }
+    } else {
+        match block_kv.checked_add(head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        }
+    };
+    if needed > 512 {
+        return Err(AttentionPlanError::TmemBudgetExceeded);
+    }
+    let cols = if needed <= 32 {
+        32
+    } else if needed <= 64 {
+        64
+    } else if needed <= 128 {
+        128
+    } else if needed <= 256 {
+        256
+    } else {
+        512
+    };
+    if cols > max_tmem_columns {
+        Err(AttentionPlanError::TmemBudgetExceeded)
+    } else {
+        Ok(cols)
+    }
+}
+
+/// Validates tensor-core FlashAttention prefill tile shapes and dtype legality for `family`.
+/// Shared by both the certifying planner (`plan.rs`) and `AttentionCodegenSpec::to_isa_request`.
+pub fn validate_prefill_tiles(
+    family: NvidiaIsaFamily,
+    is_bwd: bool,
+    dtype: MmaDType,
+    local_q: u32,
+    block_kv: u32,
+    head_dim: u32,
+    uses_cta_group_2: bool,
+) -> Result<(), AttentionPlanError> {
+    let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    if is_blackwell_dc {
+        if dtype.is_block_scaled_fp4() {
+            return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        }
+        let valid_q = local_q == 128 || (local_q == 64 && !uses_cta_group_2);
+        if !valid_q {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        if is_bwd {
+            if block_kv != 64 && block_kv != 128 {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+        } else {
+            if block_kv < 16 || !block_kv.is_multiple_of(16) {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+            if block_kv > 256 {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+        }
+        let tc_k = dtype.tcgen05_k();
+        if head_dim < 16 || !head_dim.is_multiple_of(16) || !head_dim.is_multiple_of(tc_k) {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        if head_dim > 256 {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        Ok(())
+    } else {
+        if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
+            return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        }
+        if uses_cta_group_2 || local_q != 64 {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        let max_kv = if is_hopper { 256 } else { 128 };
+        let max_d = if is_bwd { 128 } else { 256 };
+        if is_bwd {
+            if block_kv != 64 {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+        } else {
+            if block_kv < 16 || !block_kv.is_multiple_of(16) {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+            if block_kv > max_kv {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
+        }
+        if head_dim < 16 || !head_dim.is_multiple_of(16) {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        if head_dim > max_d {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        Ok(())
+    }
+}
+
+fn compute_prefill_smem_for_cfg(
+    cfg: PrefillTileConfig,
+    local_q: u32,
+    local_kv: u32,
+    local_d: u32,
+    pv_k: u32,
+) -> Result<u32, AttentionPlanError> {
+    let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let q_elems = match local_q.checked_mul(cfg.head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let q_bytes = checked_aligned_tile_bytes(cfg.dtype, q_elems)?;
+    if cfg.is_bwd {
+        let kv_elems = match cfg.block_kv.checked_mul(cfg.head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let kv_aligned = checked_aligned_tile_bytes(cfg.dtype, kv_elems)?;
+        let p_elems = match local_q.checked_mul(pv_k) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let p_bytes = checked_aligned_tile_bytes(cfg.dtype, p_elems)?;
+        let kv2 = match kv_aligned.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let q2 = match q_bytes.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let p2 = match p_bytes.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let s1 = match 1024u32.checked_add(kv2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let s2 = match s1.checked_add(q2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        match s2.checked_add(p2) {
+            Some(v) => Ok(v),
+            None => Err(AttentionPlanError::SmemBudgetExceeded),
+        }
+    } else {
+        let k_elems = match local_kv.checked_mul(cfg.head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let k_bytes = match cfg.dtype.checked_tile_bytes(k_elems) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let v_elems = match pv_k.checked_mul(local_d) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let v_bytes = match cfg.dtype.checked_tile_bytes(v_elems) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let kv_raw = match k_bytes.checked_add(v_bytes) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let kv_stage = match checked_align_up(kv_raw, 1024) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let p_stage = if is_blackwell_dc {
+            let p_elems = match local_q.checked_mul(pv_k) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            checked_aligned_tile_bytes(cfg.dtype, p_elems)?
+        } else {
+            0
+        };
+        let kv_total = match kv_stage.checked_mul(cfg.stages) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let qkv_bytes = match kv_total.checked_add(q_bytes) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let qkvp_bytes = match qkv_bytes.checked_add(p_stage) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let st16 = match cfg.stages.checked_mul(16) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let trailer_raw = match st16.checked_add(128) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let trailer = match checked_align_up(trailer_raw, 1024) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        match qkvp_bytes.checked_add(trailer) {
+            Some(v) => Ok(v),
+            None => Err(AttentionPlanError::SmemBudgetExceeded),
+        }
+    }
+}
+
+/// Single source of truth for FlashAttention prefill SMEM, TMEM, thread count, and PV-K padding,
+/// called by both `plan.rs` and `AttentionCodegenSpec::to_isa_request` in `attention/mod.rs`.
+pub fn derive_prefill_resources(
+    cfg: PrefillTileConfig,
+) -> Result<PrefillResources, AttentionPlanError> {
+    if cfg.cta_div != 1 && cfg.cta_div != 2 {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if !cfg.block_q.is_multiple_of(cfg.cta_div)
+        || !cfg.block_kv.is_multiple_of(cfg.cta_div)
+        || !cfg.head_dim.is_multiple_of(cfg.cta_div)
+    {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    let local_q = cfg.block_q / cfg.cta_div;
+    let local_kv = cfg.block_kv / cfg.cta_div;
+    let local_d = cfg.head_dim / cfg.cta_div;
+    let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
+    let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
+    let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_d, pv_k)?;
+    let tmem_columns = derive_prefill_tmem(cfg.family, cfg.is_bwd, cfg.block_kv, cfg.head_dim, 512)?;
+    let threads_per_block = if is_hopper && !cfg.is_bwd { 256 } else { 128 };
+    Ok(PrefillResources {
+        smem_bytes,
+        tmem_columns,
+        threads_per_block,
+        pv_k,
+    })
+}
+
+fn try_prefill_candidate(
+    facts: AttentionHardwareFacts,
+    is_bwd: bool,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    head_dim: u32,
+    stages: u32,
+) -> Result<PrefillResources, AttentionPlanError> {
+    validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, false)?;
+    let res = derive_prefill_resources(PrefillTileConfig {
+        family: facts.family,
+        is_bwd,
+        dtype,
+        block_q,
+        block_kv,
+        head_dim,
+        stages,
+        cta_div: 1,
+    })?;
+    if res.smem_bytes > facts.max_smem_bytes {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    if res.tmem_columns > facts.max_tmem_columns {
+        return Err(AttentionPlanError::TmemBudgetExceeded);
+    }
+    if res.threads_per_block > facts.max_threads_per_block {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    Ok(res)
+}
+
+fn pick_prefill_kv(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    is_bwd: bool,
+    block_q: u32,
+    stages: u32,
+) -> Result<(u32, PrefillResources), AttentionPlanError> {
+    if req.requested_block_kv > 0 {
+        let res = try_prefill_candidate(
+            facts,
+            is_bwd,
+            req.dtype,
+            block_q,
+            req.requested_block_kv,
+            req.head_dim,
+            stages,
+        )?;
+        return Ok((req.requested_block_kv, res));
+    }
+    if is_bwd {
+        let res =
+            try_prefill_candidate(facts, true, req.dtype, block_q, 64, req.head_dim, stages)?;
+        return Ok((64, res));
+    }
+    match try_prefill_candidate(facts, false, req.dtype, block_q, 64, req.head_dim, stages) {
+        Ok(res) => Ok((64, res)),
+        Err(first_err) => {
+            match try_prefill_candidate(facts, false, req.dtype, block_q, 32, req.head_dim, stages)
+            {
+                Ok(res) => Ok((32, res)),
+                Err(_) => match try_prefill_candidate(
+                    facts,
+                    false,
+                    req.dtype,
+                    block_q,
+                    16,
+                    req.head_dim,
+                    stages,
+                ) {
+                    Ok(res) => Ok((16, res)),
+                    Err(_) => Err(first_err),
+                },
+            }
+        }
+    }
+}
+
+fn pick_prefill_for_stages(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    is_bwd: bool,
+    stages: u32,
+) -> Result<(u32, u32, PrefillResources), AttentionPlanError> {
+    if req.requested_block_q > 0 {
+        let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, req.requested_block_q, stages)?;
+        return Ok((req.requested_block_q, bkv, res));
+    }
+    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    if is_blackwell_dc && !is_bwd {
+        match pick_prefill_kv(req, facts, false, 128, stages) {
+            Ok((bkv, res)) => Ok((128, bkv, res)),
+            Err(first_err) => match pick_prefill_kv(req, facts, false, 64, stages) {
+                Ok((bkv, res)) => Ok((64, bkv, res)),
+                Err(_) => Err(first_err),
+            },
+        }
+    } else {
+        let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, 64, stages)?;
+        Ok((64, bkv, res))
+    }
+}
+
+fn check_prefill_caps(
+    req: AttentionPlanRequest,
+    is_bwd: bool,
+) -> Result<(), AttentionPlanError> {
+    if req.head_dim != req.value_dim {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    if req.page_size > 0 {
+        return Err(AttentionPlanError::InvalidPageAlignment);
+    }
+    if req.requested_splits > 1 {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    if req.has_sinks || req.has_doc_ids {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.requested_stages > ATTENTION_MAX_STAGES {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let grid_y_heads = if is_bwd {
+        req.num_kv_heads
+    } else {
+        req.num_q_heads
+    };
+    let grid_y = (req.batch as u64) * (grid_y_heads as u64);
+    if grid_y > CUDA_MAX_GRID_YZ as u64 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let seq_axis = if is_bwd { req.seq_kv } else { req.seq_q };
+    if seq_axis > CUDA_MAX_GRID_X {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    Ok(())
+}
+
+fn plan_attention_prefill(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let is_bwd = matches!(req.kind, AttentionScheduleKind::PrefillBackward);
+    check_prefill_caps(req, is_bwd)?;
+    let (stages, block_q, block_kv, res) = if req.requested_stages > 0 {
+        let (bq, bkv, r) = pick_prefill_for_stages(req, facts, is_bwd, req.requested_stages)?;
+        (req.requested_stages, bq, bkv, r)
+    } else {
+        match pick_prefill_for_stages(req, facts, is_bwd, 2) {
+            Ok((bq, bkv, r)) => (2, bq, bkv, r),
+            Err(first_err) => match pick_prefill_for_stages(req, facts, is_bwd, 1) {
+                Ok((bq, bkv, r)) => (1, bq, bkv, r),
+                Err(_) => return Err(first_err),
+            },
+        }
+    };
+    let swizzle = derive_gemm_swizzle(facts.family, req.dtype, req.head_dim);
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q,
+        block_kv,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: false,
+        stages,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block: res.threads_per_block,
+        smem_bytes: res.smem_bytes,
+        tmem_columns: res.tmem_columns,
+        kv_splits: 1,
+        page_size: 0,
+        swizzle,
+    })
+}
+
+/// Derives a complete, hardware-certified `AttentionLaunchPlan` for prefill, FlashDecoding
+/// (split-KV + paged KV + GQA packing), or QSA (sinks + packed doc IDs + asymmetric `D_qk`/`D_v`).
+pub fn derive_attention_plan(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let gqa_ratio = check_attention_request(req, facts)?;
+    match req.kind {
+        AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeMerge => {
+            plan_attention_decode(req, facts, gqa_ratio)
+        }
+        AttentionScheduleKind::QsaForward | AttentionScheduleKind::QsaBackward => {
+            plan_attention_qsa(req, facts, gqa_ratio)
+        }
+        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
+            plan_attention_prefill(req, facts, gqa_ratio)
+        }
+    }
+}

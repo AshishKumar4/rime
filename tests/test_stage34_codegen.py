@@ -895,3 +895,85 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
 
+
+def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
+    # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128).
+    plan_dec = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+    )
+    assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
+    assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16
+
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128)
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True)
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch(
+            "sm_103a", 2, 64, 64, 8, 4, 128, kind="qsa_fwd", page_size=16
+        )
+
+    plan_mrg = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, kind="decode_merge", page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+    )
+    assert plan_mrg["kv_splits"] == plan_dec["kv_splits"]
+    assert plan_mrg["smem_bytes"] == 256
+
+    split_gen = rime.codegen_emit_flash_decode_ptx(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+    )
+    merge_gen = rime.codegen_emit_flash_decode_ptx(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, merge=True, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+    )
+    qsa_fwd_gen = rime.codegen_emit_qsa_attention_ptx(
+        "sm_100a", 2, 1024, 1024, 32, 4, 192, value_dim=128,
+        mask="causal", softcap=True, has_sinks=True, has_doc_ids=True, uses_pdl=True,
+    )
+    qsa_bwd_gen = rime.codegen_emit_qsa_attention_ptx(
+        "sm_100a", 2, 1024, 1024, 32, 4, 192, value_dim=128, backward=True,
+        mask="causal", softcap=True, has_sinks=True, has_doc_ids=True, uses_pdl=True,
+    )
+    assert split_gen["smem_bytes"] == plan_dec["smem_bytes"]
+    assert merge_gen["smem_bytes"] == plan_mrg["smem_bytes"]
+    for gen in (split_gen, merge_gen, qsa_fwd_gen, qsa_bwd_gen):
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )
+
+    # Canonical lowercase swizzle + tight-SMEM auto prefill plan -> emit round-trip (sm_89 D=192, sm_100a D=128).
+    for sm, d_head, exp_swz in (("sm_89", 192, "none"), ("sm_100a", 128, "b128")):
+        pre_plan = rime.codegen_plan_attention_launch(
+            sm, 2, 256, 256, 8, 4, d_head, kind="prefill_fwd", dtype="bf16", mask="causal"
+        )
+        assert pre_plan["swizzle"] == exp_swz
+        if sm == "sm_89":
+            assert pre_plan["block_q"] == 64 and pre_plan["block_kv"] == 32 and pre_plan["stages"] == 2
+        pre_gen = rime.codegen_emit_attention_ptx(
+            f"rime_attn_rt_{sm}_{d_head}",
+            sm,
+            direction="forward",
+            dtype="bf16",
+            block_q=pre_plan["block_q"],
+            block_kv=pre_plan["block_kv"],
+            head_dim=pre_plan["head_dim"],
+            stages=pre_plan["stages"],
+            swizzle=pre_plan["swizzle"],
+            gqa_ratio=pre_plan["gqa_ratio"],
+        )
+        assert pre_gen["smem_bytes"] == pre_plan["smem_bytes"]
+        assert pre_gen["tmem_columns"] == pre_plan["tmem_columns"]
+
+    # Absorbed MLA Dqk=576 (512+64), Dv=512 and large B=1024, Hq=64 CUDA-legal grids.
+    mla576_plan = rime.codegen_plan_attention_launch(
+        "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, kind="qsa_bwd"
+    )
+    assert mla576_plan["smem_bytes"] == 6784
+    mla576_gen = rime.codegen_emit_qsa_attention_ptx(
+        "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, backward=True
+    )
+    assert mla576_gen["smem_bytes"] == 6784

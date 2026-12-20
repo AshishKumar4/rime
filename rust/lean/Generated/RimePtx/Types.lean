@@ -55,6 +55,197 @@ inductive rime_facts.TargetSm where
 | TpuV6e : rime_facts.TargetSm
 | Tpu7x : rime_facts.TargetSm
 
+/-- [rime_ptx::codegen::attention::AttentionMask]
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 59:0-63:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.attention.AttentionMask where
+| Full : codegen.attention.AttentionMask
+| Causal : codegen.attention.AttentionMask
+| SlidingWindow : Std.U32 → codegen.attention.AttentionMask
+
+/-- [rime_ptx::codegen::attention::plan::AttentionScheduleKind]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 30:0-37:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.attention.plan.AttentionScheduleKind where
+| PrefillForward : codegen.attention.plan.AttentionScheduleKind
+| PrefillBackward : codegen.attention.plan.AttentionScheduleKind
+| DecodeSplitKv : codegen.attention.plan.AttentionScheduleKind
+| DecodeMerge : codegen.attention.plan.AttentionScheduleKind
+| QsaForward : codegen.attention.plan.AttentionScheduleKind
+| QsaBackward : codegen.attention.plan.AttentionScheduleKind
+
+/-- [rime_ptx::codegen::legalize::IsaLegalityError]
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 142:0-162:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.legalize.IsaLegalityError where
+| NotCudaTarget : codegen.legalize.IsaLegalityError
+| RequiresArchAcceleratedTarget : codegen.legalize.IsaLegalityError
+| UnsupportedDTypeForTarget : codegen.legalize.IsaLegalityError
+| TmaUnsupportedOnTarget : codegen.legalize.IsaLegalityError
+| CtaGroup2UnsupportedOnTarget : codegen.legalize.IsaLegalityError
+| CtaGroup2RequiresEvenCluster : codegen.legalize.IsaLegalityError
+| ClcUnsupportedOnTarget : codegen.legalize.IsaLegalityError
+| PdlUnsupportedOnTarget : codegen.legalize.IsaLegalityError
+| TmemUnsupportedOnTarget : codegen.legalize.IsaLegalityError
+| TmemAlignmentInvalid : Std.U32 → codegen.legalize.IsaLegalityError
+| TmemExceedsBudget : Std.U32 → Std.U32 → codegen.legalize.IsaLegalityError
+| SmemExceedsBudget : Std.U32 → Std.U32 → codegen.legalize.IsaLegalityError
+| ClusterZero : codegen.legalize.IsaLegalityError
+| ClusterExceedsPortableLimit :
+  Std.U32 →
+  Std.U32 →
+  codegen.legalize.IsaLegalityError
+| ClusterExceedsHardwareLimit :
+  Std.U32 →
+  Std.U32 →
+  codegen.legalize.IsaLegalityError
+| ThreadsInvalid : Std.U32 → codegen.legalize.IsaLegalityError
+| TileAlignmentInvalid :
+  Std.U32 →
+  Std.U32 →
+  Std.U32 →
+  codegen.legalize.IsaLegalityError
+| StagesZero : codegen.legalize.IsaLegalityError
+| ArithmeticOverflow : codegen.legalize.IsaLegalityError
+
+/-- [rime_ptx::codegen::attention::plan::AttentionPlanError]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 54:0-66:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.attention.plan.AttentionPlanError where
+| InvalidDimensions : codegen.attention.plan.AttentionPlanError
+| InvalidGqaRatio : codegen.attention.plan.AttentionPlanError
+| InvalidPageAlignment : codegen.attention.plan.AttentionPlanError
+| InvalidWindowSize : codegen.attention.plan.AttentionPlanError
+| InvalidSplitCount : codegen.attention.plan.AttentionPlanError
+| UnsupportedDTypeOnTarget : codegen.attention.plan.AttentionPlanError
+| PdlUnsupportedOnTarget : codegen.attention.plan.AttentionPlanError
+| SmemBudgetExceeded : codegen.attention.plan.AttentionPlanError
+| TmemBudgetExceeded : codegen.attention.plan.AttentionPlanError
+| TileUnsupportedOnFamily : codegen.attention.plan.AttentionPlanError
+| Legalize :
+  codegen.legalize.IsaLegalityError →
+  codegen.attention.plan.AttentionPlanError
+
+/-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 96:0-105:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.legalize.NvidiaIsaFamily where
+| AmpereAdaMmaSync : codegen.legalize.NvidiaIsaFamily
+| HopperWgmmaTma : codegen.legalize.NvidiaIsaFamily
+| BlackwellTcgen05Tmem : codegen.legalize.NvidiaIsaFamily
+| BlackwellConsumerMmaTma : codegen.legalize.NvidiaIsaFamily
+
+/-- [rime_ptx::codegen::attention::plan::AttentionHardwareFacts]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 70:0-81:1
+    Visibility: public -/
+structure codegen.attention.plan.AttentionHardwareFacts where
+  target_sm : rime_facts.TargetSm
+  family : codegen.legalize.NvidiaIsaFamily
+  max_smem_bytes : Std.U32
+  max_tmem_columns : Std.U32
+  max_threads_per_block : Std.U32
+  multiprocessors : Std.U32
+  supports_tma : Bool
+  supports_pdl : Bool
+  supports_cta_group_2 : Bool
+  supports_fp8 : Bool
+
+/-- [rime_ptx::codegen::ir::MmaDType]
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 163:0-171:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.ir.MmaDType where
+| Bf16 : codegen.ir.MmaDType
+| F16 : codegen.ir.MmaDType
+| Tf32 : codegen.ir.MmaDType
+| F8E4M3 : codegen.ir.MmaDType
+| F8E5M2 : codegen.ir.MmaDType
+| NvFp4 : codegen.ir.MmaDType
+| MxFp4 : codegen.ir.MmaDType
+
+/-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 118:0-141:1
+    Visibility: public -/
+structure codegen.attention.plan.AttentionPlanRequest where
+  kind : codegen.attention.plan.AttentionScheduleKind
+  dtype : codegen.ir.MmaDType
+  batch : Std.U32
+  seq_q : Std.U32
+  seq_kv : Std.U32
+  num_q_heads : Std.U32
+  num_kv_heads : Std.U32
+  head_dim : Std.U32
+  value_dim : Std.U32
+  page_size : Std.U32
+  mask : codegen.attention.AttentionMask
+  softcap : Bool
+  has_sinks : Bool
+  has_doc_ids : Bool
+  accurate : Bool
+  uses_pdl : Bool
+  requested_block_q : Std.U32
+  requested_block_kv : Std.U32
+  requested_stages : Std.U32
+  requested_splits : Std.U32
+
+/-- [rime_ptx::codegen::ir::SwizzleMode]
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 56:0-61:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.ir.SwizzleMode where
+| None : codegen.ir.SwizzleMode
+| B32 : codegen.ir.SwizzleMode
+| B64 : codegen.ir.SwizzleMode
+| B128 : codegen.ir.SwizzleMode
+
+/-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 145:0-162:1
+    Visibility: public -/
+structure codegen.attention.plan.AttentionLaunchPlan where
+  family : codegen.legalize.NvidiaIsaFamily
+  block_q : Std.U32
+  block_kv : Std.U32
+  head_dim : Std.U32
+  value_dim : Std.U32
+  gqa_ratio : Std.U32
+  gqa_packed_q : Bool
+  stages : Std.U32
+  cluster_ctas : Std.U32
+  uses_cta_group_2 : Bool
+  threads_per_block : Std.U32
+  smem_bytes : Std.U32
+  tmem_columns : Std.U32
+  kv_splits : Std.U32
+  page_size : Std.U32
+  swizzle : codegen.ir.SwizzleMode
+
+/-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 166:0-175:1
+    Visibility: public -/
+structure codegen.attention.plan.PrefillTileConfig where
+  family : codegen.legalize.NvidiaIsaFamily
+  is_bwd : Bool
+  dtype : codegen.ir.MmaDType
+  block_q : Std.U32
+  block_kv : Std.U32
+  head_dim : Std.U32
+  stages : Std.U32
+  cta_div : Std.U32
+
+/-- [rime_ptx::codegen::attention::plan::PrefillResources]
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 179:0-184:1
+    Visibility: public -/
+structure codegen.attention.plan.PrefillResources where
+  smem_bytes : Std.U32
+  tmem_columns : Std.U32
+  threads_per_block : Std.U32
+  pv_k : Std.U32
+
 /-- [rime_ptx::codegen::gemm::plan::GemmKernelKind]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 26:0-30:1
     Visibility: public -/
@@ -109,41 +300,6 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | BlockScaledMxFp8 : codegen.gemm.plan.GemmScaleMode
 | BlockScaledNvFp4 : codegen.gemm.plan.GemmScaleMode
 
-/-- [rime_ptx::codegen::legalize::IsaLegalityError]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 142:0-162:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.legalize.IsaLegalityError where
-| NotCudaTarget : codegen.legalize.IsaLegalityError
-| RequiresArchAcceleratedTarget : codegen.legalize.IsaLegalityError
-| UnsupportedDTypeForTarget : codegen.legalize.IsaLegalityError
-| TmaUnsupportedOnTarget : codegen.legalize.IsaLegalityError
-| CtaGroup2UnsupportedOnTarget : codegen.legalize.IsaLegalityError
-| CtaGroup2RequiresEvenCluster : codegen.legalize.IsaLegalityError
-| ClcUnsupportedOnTarget : codegen.legalize.IsaLegalityError
-| PdlUnsupportedOnTarget : codegen.legalize.IsaLegalityError
-| TmemUnsupportedOnTarget : codegen.legalize.IsaLegalityError
-| TmemAlignmentInvalid : Std.U32 → codegen.legalize.IsaLegalityError
-| TmemExceedsBudget : Std.U32 → Std.U32 → codegen.legalize.IsaLegalityError
-| SmemExceedsBudget : Std.U32 → Std.U32 → codegen.legalize.IsaLegalityError
-| ClusterZero : codegen.legalize.IsaLegalityError
-| ClusterExceedsPortableLimit :
-  Std.U32 →
-  Std.U32 →
-  codegen.legalize.IsaLegalityError
-| ClusterExceedsHardwareLimit :
-  Std.U32 →
-  Std.U32 →
-  codegen.legalize.IsaLegalityError
-| ThreadsInvalid : Std.U32 → codegen.legalize.IsaLegalityError
-| TileAlignmentInvalid :
-  Std.U32 →
-  Std.U32 →
-  Std.U32 →
-  codegen.legalize.IsaLegalityError
-| StagesZero : codegen.legalize.IsaLegalityError
-| ArithmeticOverflow : codegen.legalize.IsaLegalityError
-
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 143:0-161:1
     Visibility: public -/
@@ -169,16 +325,6 @@ inductive codegen.gemm.plan.GemmPlanError where
   codegen.legalize.IsaLegalityError →
   codegen.gemm.plan.GemmPlanError
 
-/-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 96:0-105:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.legalize.NvidiaIsaFamily where
-| AmpereAdaMmaSync : codegen.legalize.NvidiaIsaFamily
-| HopperWgmmaTma : codegen.legalize.NvidiaIsaFamily
-| BlackwellTcgen05Tmem : codegen.legalize.NvidiaIsaFamily
-| BlackwellConsumerMmaTma : codegen.legalize.NvidiaIsaFamily
-
 /-- [rime_ptx::codegen::gemm::plan::GemmHardwareFacts]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 165:0-179:1
     Visibility: public -/
@@ -196,19 +342,6 @@ structure codegen.gemm.plan.GemmHardwareFacts where
   supports_fp8 : Bool
   supports_fp4 : Bool
   supports_pingpong : Bool
-
-/-- [rime_ptx::codegen::ir::MmaDType]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 153:0-161:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.ir.MmaDType where
-| Bf16 : codegen.ir.MmaDType
-| F16 : codegen.ir.MmaDType
-| Tf32 : codegen.ir.MmaDType
-| F8E4M3 : codegen.ir.MmaDType
-| F8E5M2 : codegen.ir.MmaDType
-| NvFp4 : codegen.ir.MmaDType
-| MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 220:0-242:1
@@ -234,16 +367,6 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_tile_n : Std.U32
   requested_tile_k : Std.U32
   requested_stages : Std.U32
-
-/-- [rime_ptx::codegen::ir::SwizzleMode]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 56:0-61:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.ir.SwizzleMode where
-| None : codegen.ir.SwizzleMode
-| B32 : codegen.ir.SwizzleMode
-| B64 : codegen.ir.SwizzleMode
-| B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 246:0-268:1

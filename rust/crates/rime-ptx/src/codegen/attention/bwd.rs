@@ -329,19 +329,15 @@ fn emit_tcgen05_gemm_issue(
             tma_atom_subtile_offset(n_cols, b_atom_bytes, sub_k_bytes, s)
         };
         let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
-        body.extend([
-            format!("add.u32 %r_step_a, {a_base_reg}, {a_off};"),
-            "shr.u32 %r_step_a, %r_step_a, 4;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-            format!("or.b64 %rd_desc_a, %rd_tmp, {a_desc_base:#018x};"),
-            format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
-            "shr.u32 %r_step_b, %r_step_b, 4;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-            format!("or.b64 %rd_desc_b, %rd_tmp, {b_desc_base:#018x};"),
-            format!(
-                "@%p_w0 tcgen05.mma.cta_group::1.{kind} [{tmem_dst_reg}], %rd_desc_a, %rd_desc_b, %r_idesc, {acc};"
-            ),
-        ]);
+    body.extend([
+        format!("add.u32 %r_step_a, {a_base_reg}, {a_off};"),
+        format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
+    ]);
+    super::emit_smem_desc_addr(body, "%rd_desc_a", &format!("{a_desc_base:#018x}"), "%r_step_a", "%rd_tmp");
+    super::emit_smem_desc_addr(body, "%rd_desc_b", &format!("{b_desc_base:#018x}"), "%r_step_b", "%rd_tmp");
+    body.push(format!(
+        "@%p_w0 tcgen05.mma.cta_group::1.{kind} [{tmem_dst_reg}], %rd_desc_a, %rd_desc_b, %r_idesc, {acc};"
+    ));
     }
     body.push(format!(
         "@%p_w0 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {bar_off}];"
@@ -494,6 +490,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     if spec.softcap {
         body.push("ld.param.f32 %f_cap, [softcap_val];".into());
         body.push("mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into());
+        body.push("rcp.approx.ftz.f32 %f_inv_cap, %f_cap;".into());
     }
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),
@@ -673,11 +670,15 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
             body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale;"));
             if spec.softcap {
-                body.push(format!("div.approx.f32 %f_tmp, %f_s{c}, %f_cap;"));
-                body.push("tanh.approx.f32 %f_t, %f_tmp;".into());
-                body.push(format!("mul.f32 %f_s{c}, %f_t, %f_cap;"));
-                body.push("mul.f32 %f_tmp, %f_t, %f_t;".into());
-                body.push("sub.f32 %f_dcap, 0f3F800000, %f_tmp;".into());
+                body.push(format!("mul.f32 %f_sc_z, %f_s{c}, %f_inv_cap;"));
+                super::emit_softcap_from_z_f32(
+                    &mut body,
+                    "%f_sc_z",
+                    &format!("%f_s{c}"),
+                    "%f_cap",
+                    Some("%f_dcap"),
+                    false,
+                );
             }
             emit_score_mask_pred(&mut body, spec, "%r_q_tok", "%r_kv_tok");
             body.push(format!("sub.f32 %f_p{c}, %f_s{c}, %f_lse;"));
@@ -1034,6 +1035,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     "%f_scale",
                     "%f_scale_ln",
                     "%f_cap",
+                    "%f_inv_cap",
+                    "%f_sc_z",
+                    "%f_sc_e",
+                    "%f_sc_den",
                     "%f_lse",
                     "%f_drow",
                     "%f_tmp",
@@ -1119,11 +1124,15 @@ fn emit_two_row_bwd_p_and_ds_stage(
             ] {
                 body.push(format!("mul.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
                 if spec.softcap {
-                    body.push(format!("div.approx.f32 %f_tmp, %f_s{idx}, %f_cap;"));
-                    body.push("tanh.approx.f32 %f_t, %f_tmp;".into());
-                    body.push(format!("mul.f32 %f_s{idx}, %f_t, %f_cap;"));
-                    body.push("mul.f32 %f_tmp, %f_t, %f_t;".into());
-                    body.push("sub.f32 %f_dcap, 0f3F800000, %f_tmp;".into());
+                    body.push(format!("mul.f32 %f_sc_z, %f_s{idx}, %f_inv_cap;"));
+                    super::emit_softcap_from_z_f32(
+                        body,
+                        "%f_sc_z",
+                        &format!("%f_s{idx}"),
+                        "%f_cap",
+                        Some("%f_dcap"),
+                        false,
+                    );
                 }
                 emit_score_mask_pred(body, spec, q_reg, "%r_kv_tok");
                 body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
@@ -1268,19 +1277,15 @@ fn emit_hopper_wgmma_ss(
             tma_atom_subtile_offset(n_cols, b_atom_bytes, sub_k_bytes, s)
         };
         let scale_d = u8::from(accumulate || s > 0);
-        body.extend([
-            format!("add.u32 %r_step_a, {a_base_reg}, {a_off};"),
-            "shr.u32 %r_step_a, %r_step_a, 4;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-            format!("or.b64 %rd_desc_a, %rd_tmp, {a_desc_base:#018x};"),
-            format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
-            "shr.u32 %r_step_b, %r_step_b, 4;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-            format!("or.b64 %rd_desc_b, %rd_tmp, {b_desc_base:#018x};"),
-            format!(
-                "wgmma.mma_async.sync.aligned.m64n{n_cols}k{wk}.f32.{dt}.{dt} {{{reg_list}}}, %rd_desc_a, %rd_desc_b, {scale_d}, 1, 1, {ta}, {tb};"
-            ),
-        ]);
+    body.extend([
+        format!("add.u32 %r_step_a, {a_base_reg}, {a_off};"),
+        format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
+    ]);
+    super::emit_smem_desc_addr(body, "%rd_desc_a", &format!("{a_desc_base:#018x}"), "%r_step_a", "%rd_tmp");
+    super::emit_smem_desc_addr(body, "%rd_desc_b", &format!("{b_desc_base:#018x}"), "%r_step_b", "%rd_tmp");
+    body.push(format!(
+        "wgmma.mma_async.sync.aligned.m64n{n_cols}k{wk}.f32.{dt}.{dt} {{{reg_list}}}, %rd_desc_a, %rd_desc_b, {scale_d}, 1, 1, {ta}, {tb};"
+    ));
     }
     body.push("wgmma.commit_group.sync.aligned;".into());
     body.push("wgmma.wait_group.sync.aligned 0;".into());
@@ -1388,6 +1393,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
     if spec.softcap {
         body.push("ld.param.f32 %f_cap, [softcap_val];".into());
         body.push("mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into());
+        body.push("rcp.approx.ftz.f32 %f_inv_cap, %f_cap;".into());
     }
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),
@@ -1738,6 +1744,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
                     "%f_scale",
                     "%f_scale_ln",
                     "%f_cap",
+                    "%f_inv_cap",
+                    "%f_sc_z",
+                    "%f_sc_e",
+                    "%f_sc_den",
                     "%f_lse0",
                     "%f_lse1",
                     "%f_drow0",
@@ -2067,6 +2077,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     if spec.softcap {
         body.push("ld.param.f32 %f_cap, [softcap_val];".into());
         body.push("mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into());
+        body.push("rcp.approx.ftz.f32 %f_inv_cap, %f_cap;".into());
     }
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),
@@ -2538,6 +2549,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     "%f_scale",
                     "%f_scale_ln",
                     "%f_cap",
+                    "%f_inv_cap",
+                    "%f_sc_z",
+                    "%f_sc_e",
+                    "%f_sc_den",
                     "%f_lse0",
                     "%f_lse1",
                     "%f_drow0",

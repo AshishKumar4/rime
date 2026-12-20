@@ -579,7 +579,19 @@ pub fn run_ptx_grid(
     params: &[(&str, ParamVal)],
     buffers: Vec<Vec<u8>>,
 ) -> EvalResult {
-    run_ptx_grid_with_opts(ptx_text, grid, threads, smem_bytes, params, buffers, false)
+    run_ptx_grid_3d_with_opts(ptx_text, [grid[0], grid[1], 1], threads, smem_bytes, params, buffers, false)
+}
+
+/// Runs `ptx_text` across a 3D `grid = [gx, gy, gz]` of CTAs (`threads` threads, `smem_bytes`).
+pub fn run_ptx_grid_3d(
+    ptx_text: &str,
+    grid: [u32; 3],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
+    run_ptx_grid_3d_with_opts(ptx_text, grid, threads, smem_bytes, params, buffers, false)
 }
 
 /// Variant of `run_ptx_grid` supporting adversarial warp scheduling (`delay_non_issuing_prod_warps`:
@@ -588,6 +600,26 @@ pub fn run_ptx_grid(
 pub fn run_ptx_grid_with_opts(
     ptx_text: &str,
     grid: [u32; 2],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+    delay_non_issuing_prod_warps: bool,
+) -> EvalResult {
+    run_ptx_grid_3d_with_opts(
+        ptx_text,
+        [grid[0], grid[1], 1],
+        threads,
+        smem_bytes,
+        params,
+        buffers,
+        delay_non_issuing_prod_warps,
+    )
+}
+
+fn run_ptx_grid_3d_with_opts(
+    ptx_text: &str,
+    grid: [u32; 3],
     threads: u32,
     smem_bytes: u32,
     params: &[(&str, ParamVal)],
@@ -635,12 +667,17 @@ pub fn run_ptx_grid_with_opts(
     let n_warps = n_threads / 32;
     let n_wgs = n_threads / 128;
 
+    for cz in 0..grid[2] {
     for cy in 0..grid[1] {
         for cx in 0..grid[0] {
             let mut smem = Smem::new(smem_bytes as usize);
             let mut astate = AsyncState::default();
             let mut states: Vec<ThreadState> = (0..n_threads)
-                .map(|_| ThreadState::default())
+                .map(|_| {
+                    let mut st = ThreadState::default();
+                    st.set("%ctaid.z", cz as u64);
+                    st
+                })
                 .collect();
             let mut steps = 0usize;
             let mut prod_dec_passed = false;
@@ -1087,6 +1124,7 @@ pub fn run_ptx_grid_with_opts(
                 mbar_wait_tids.entry(off).or_default().extend(mb.wait_tids);
             }
         }
+    }
     }
 
     EvalResult {
@@ -1627,12 +1665,21 @@ fn exec_scalar(
         ),
         "neg.f32" => st.set_f32(&a[0], -st.get_f32(&a[1], t, cx, cy, nx)),
         "abs.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).abs()),
+        "tanh.approx.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).tanh()),
         "max.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).max(st.get_f32(&a[2], t, cx, cy, nx))),
         "min.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).min(st.get_f32(&a[2], t, cx, cy, nx))),
         "sqrt.rn.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).sqrt()),
         "rsqrt.approx.ftz.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx).sqrt()),
         "rcp.approx.ftz.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx)),
         "ex2.approx.f32" | "ex2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).exp2()),
+        "lg2.approx.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).log2()),
+        "red.global.add.f32" => {
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
+            let delta = st.get_f32(&a[1], t, cx, cy, nx);
+            let b = gmem.read(addr, 4);
+            let cur = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            gmem.write(addr, &(cur + delta).to_le_bytes());
+        }
         "cvt.u32.u64" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
         "cvt.u64.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
         "cvt.u32.u16" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u16) as u64),

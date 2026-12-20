@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
+    AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest,
+    AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, emit_attention_ptx,
+    emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
+    emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType,
@@ -1644,4 +1647,259 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         );
     }
     assert!(failures.is_empty(), "Stage 4 GEMM/MoE ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let pdl = matches!(
+            sm,
+            TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+        );
+        let base_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 1,
+            seq_kv: 8192,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 192,
+            value_dim: 128,
+            page_size: 16,
+            mask: AttentionMask::SlidingWindow { window_size: 4096 },
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: pdl,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: base_req,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_decode_split_paged_sink_cap",
+            &sp.ptx_text,
+            sm,
+            &sp.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let mg = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeMerge,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_decode_merge",
+            &mg.ptx_text,
+            sm,
+            &mg.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let qf = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaForward,
+                seq_q: 1024,
+                seq_kv: 1024,
+                page_size: 0,
+                has_doc_ids: true,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_qsa_fwd_doc_sink_mla",
+            &qf.ptx_text,
+            sm,
+            &qf.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let qb = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                seq_q: 1024,
+                seq_kv: 1024,
+                page_size: 0,
+                has_doc_ids: true,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_qsa_bwd_doc_sink_mla",
+            &qb.ptx_text,
+            sm,
+            &qb.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+
+    // Absorbed MLA `Dqk=576 (512+64), Dv=512` on Blackwell B300 + tight-SMEM auto prefill on L4 (`sm_89`).
+    if ptxas_supports_target(fp.version, TargetSm::Sm103a) {
+        let mla576_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: MmaDType::Bf16,
+            batch: 4,
+            seq_q: 2,
+            seq_kv: 4096,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 576,
+            value_dim: 512,
+            page_size: 16,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: true,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: mla576_req,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_decode_split_mla576",
+            &sp576.ptx_text,
+            TargetSm::Sm103a,
+            &sp576.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+        let qb576 = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                seq_q: 128,
+                seq_kv: 128,
+                page_size: 0,
+                has_doc_ids: true,
+                ..mla576_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_qsa_bwd_mla576",
+            &qb576.ptx_text,
+            TargetSm::Sm103a,
+            &qb576.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+    if ptxas_supports_target(fp.version, TargetSm::Sm89) {
+        let l4_hw = rime_ptx::codegen::attention::AttentionHardwareFacts::for_sm(TargetSm::Sm89).unwrap();
+        let l4_plan = rime_ptx::codegen::attention::derive_attention_plan(
+            AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 256,
+                seq_kv: 256,
+                num_q_heads: 8,
+                num_kv_heads: 4,
+                head_dim: 192,
+                value_dim: 192,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: true,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            l4_hw,
+        )
+        .unwrap();
+        let l4_gen = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "rime_attn_l4_d192_auto".into(),
+            target_sm: TargetSm::Sm89,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: l4_plan.block_q,
+            block_kv: l4_plan.block_kv,
+            head_dim: l4_plan.head_dim,
+            stages: l4_plan.stages,
+            cluster_ctas: l4_plan.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: l4_plan.uses_cta_group_2,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: l4_plan.gqa_ratio,
+            swizzle: l4_plan.swizzle,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_l4_d192_auto_prefill",
+            &l4_gen.ptx_text,
+            TargetSm::Sm89,
+            &l4_gen.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "Stage 4 FlashDecoding/QSA ptxas failures:\n{}",
+        failures.join("\n")
+    );
 }

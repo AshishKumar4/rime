@@ -61,6 +61,16 @@ pub enum SwizzleMode {
 }
 
 impl SwizzleMode {
+    /// Canonical lowercase name accepted by `parse_swizzle` and `parse_tma_swizzle_name`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::B32 => "b32",
+            Self::B64 => "b64",
+            Self::B128 => "b128",
+        }
+    }
+
     pub const fn bytes(self) -> u32 {
         match self {
             Self::None => 0,

@@ -3,7 +3,6 @@
 
 pub mod abi;
 pub mod attention;
-pub mod attention_bwd;
 pub mod gemm;
 pub mod ir;
 pub mod legalize;

@@ -15,17 +15,32 @@
 //! - Passes EVERY variant through `legalize_nvidia_request` with derived SMEM, TMEM, register,
 //!   and barrier budgets.
 
+mod bwd;
+pub mod decode;
+pub mod plan;
+pub mod qsa;
+
+pub use decode::{FlashDecodeSpec, emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx};
+pub use plan::{
+    ATTENTION_MAX_KV_SPLITS, ATTENTION_MAX_STAGES, AttentionHardwareFacts, AttentionLaunchPlan,
+    AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
+    CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, derive_attention_gqa_ratio,
+    derive_attention_plan, derive_decode_kv_splits, derive_prefill_resources,
+    validate_paged_kv_alignment, validate_prefill_tiles,
+};
+pub use qsa::{QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx};
+
 use rime_facts::TargetSm;
 
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, checked_align_up,
-    emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc,
-    encode_tcgen05_idesc_major, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
-    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
+    encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
-    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, legalize_nvidia_request,
+    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, isa_family_for,
+    legalize_nvidia_request,
 };
 use crate::codegen::tma::{
     check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms as emit_tma_3d_tile_atoms,
@@ -68,6 +83,111 @@ pub struct AttentionCodegenSpec {
     pub swizzle: SwizzleMode,
 }
 
+/// Canonical symbol tag for `AttentionMask` so distinct masks never collide on symbol name.
+pub(super) fn attention_mask_tag(mask: AttentionMask) -> String {
+    match mask {
+        AttentionMask::Full => "full".to_string(),
+        AttentionMask::Causal => "causal".to_string(),
+        AttentionMask::SlidingWindow { window_size } => format!("sw{window_size}"),
+    }
+}
+
+/// Emits 14-bit masked SMEM matrix descriptor (`(addr >> 4) & 0x3FFF | desc_base`) per PTX ISA
+/// §9.7.14.5.11 so high generic/shared bits never bleed into LBO bits `[29:16]`.
+pub(super) fn emit_smem_desc_addr(
+    body: &mut Vec<String>,
+    desc_reg: &str,
+    desc_base_expr: &str,
+    step_reg: &str,
+    tmp64_reg: &str,
+) {
+    body.extend([
+        format!("shr.u32 {step_reg}, {step_reg}, 4;"),
+        format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
+        format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
+        format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
+    ]);
+}
+
+/// Hoists softcap constants once per CTA before the KV loop:
+/// - `%f_cap_log2e = cap * log2(e)`
+/// - `%f_scale_inv_cap = (scale_log2e * ln(2)) / cap` (fast `rcp.approx.ftz.f32` in default mode,
+///   IEEE `div.rn.f32` when `accurate = true`), eliminating per-logit division by `cap`.
+pub(super) fn emit_softcap_prologue_f32(
+    body: &mut Vec<String>,
+    scale_log2e_reg: &str,
+    cap_reg: &str,
+    accurate: bool,
+) {
+    body.push(format!("mul.f32 %f_cap_log2e, {cap_reg}, 0f3fb8aa3b;"));
+    body.push(format!("mul.f32 %f_tmp, {scale_log2e_reg}, 0f3f317218;"));
+    if accurate {
+        body.push(format!("div.rn.f32 %f_scale_inv_cap, %f_tmp, {cap_reg};"));
+    } else {
+        body.push(format!("rcp.approx.ftz.f32 %f_scale_inv_cap, {cap_reg};"));
+        body.push("mul.f32 %f_scale_inv_cap, %f_tmp, %f_scale_inv_cap;".into());
+    }
+}
+
+/// Shared overflow-free softcap evaluation from normalized `z_reg = score_nat / cap`:
+/// writes `score_out_reg = tanh(z) * cap_log2e_reg` and optionally `dcap_out_reg = sech^2(z)` via
+/// cancellation-free `4 * e / (1 + e)^2` (`e = exp2(-2 * log2(e) * |z|) ∈ [0, 1]`).
+///
+/// Fast default (`accurate = false`) uses hardware `tanh.approx.f32` + `rcp.approx.ftz.f32` (zero
+/// `div.rn.f32`); accurate mode uses one shared `div.rn.f32` for `1 / (1 + e)`.
+pub(super) fn emit_softcap_from_z_f32(
+    body: &mut Vec<String>,
+    z_reg: &str,
+    score_out_reg: &str,
+    cap_log2e_reg: &str,
+    dcap_out_reg: Option<&str>,
+    accurate: bool,
+) {
+    if !accurate {
+        body.push(format!("tanh.approx.f32 %f_t, {z_reg};"));
+        body.push(format!("mul.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
+        if let Some(dcap) = dcap_out_reg {
+            body.push(format!("abs.f32 %f_tmp, {z_reg};"));
+            body.push("mul.f32 %f_tmp, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e)
+            body.push("ex2.approx.ftz.f32 %f_sc_e, %f_tmp;".into());
+            body.push("add.f32 %f_sc_den, %f_sc_e, 0f3f800000;".into()); // 1 + e ∈ [1, 2]
+            body.push("rcp.approx.ftz.f32 %f_tmp, %f_sc_den;".into());
+            body.push("mul.f32 %f_tmp, %f_tmp, %f_tmp;".into());
+            body.push(format!("mul.f32 {dcap}, %f_sc_e, 0f40800000;"));
+            body.push(format!("mul.f32 {dcap}, {dcap}, %f_tmp;"));
+        }
+    } else {
+        body.push(format!("abs.f32 %f_tmp, {z_reg};"));
+        body.push("mul.f32 %f_tmp, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e)
+        body.push("ex2.approx.f32 %f_sc_e, %f_tmp;".into());
+        body.push("add.f32 %f_sc_den, %f_sc_e, 0f3f800000;".into()); // 1 + e ∈ [1, 2]
+        body.push("div.rn.f32 %f_sc_den, 0f3f800000, %f_sc_den;".into()); // 1 / (1 + e)
+        body.push("sub.f32 %f_tmp, 0f3f800000, %f_sc_e;".into()); // 1 - e
+        body.push("mul.f32 %f_t, %f_tmp, %f_sc_den;".into()); // tanh(|z|)
+        body.push(format!("setp.lt.f32 %p_tmp, {z_reg}, 0f00000000;"));
+        body.push("neg.f32 %f_tmp, %f_t;".into());
+        body.push("selp.f32 %f_t, %f_tmp, %f_t, %p_tmp;".into()); // sign(z) * tanh(|z|)
+        if let Some(dcap) = dcap_out_reg {
+            body.push("mul.f32 %f_tmp, %f_sc_den, %f_sc_den;".into());
+            body.push(format!("mul.f32 {dcap}, %f_sc_e, 0f40800000;"));
+            body.push(format!("mul.f32 {dcap}, {dcap}, %f_tmp;"));
+        }
+        body.push(format!("mul.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
+    }
+}
+
+/// Applies hoisted softcap (`%f_scale_inv_cap`, `%f_cap_log2e` prepared by `emit_softcap_prologue_f32`)
+/// to raw dot-product `score_reg`, optionally writing cancellation-free `sech^2(z)` to `dcap_reg`.
+pub(super) fn emit_softcap_tanh_f32(
+    body: &mut Vec<String>,
+    score_reg: &str,
+    dcap_reg: Option<&str>,
+    accurate: bool,
+) {
+    body.push(format!("mul.f32 %f_sc_z, {score_reg}, %f_scale_inv_cap;"));
+    emit_softcap_from_z_f32(body, "%f_sc_z", score_reg, "%f_cap_log2e", dcap_reg, accurate);
+}
+
 /// Complete certified PTX artifact for Attention forward or backward.
 pub type GeneratedAttentionKernel = GeneratedKernel;
 
@@ -106,10 +226,11 @@ pub(super) fn effective_local_swizzle(
 }
 
 impl AttentionCodegenSpec {
-    /// Derives exact SMEM, TMEM, and thread budgets from `(target_sm, block_q, block_kv, head_dim, stages)`.
+    /// Derives exact SMEM, TMEM, and thread budgets through `plan::validate_prefill_tiles` and
+    /// `plan::derive_prefill_resources` (single source of truth shared with `derive_attention_plan`).
     pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
-        let is_blackwell_dc = matches!(self.target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
-        let is_hopper = matches!(self.target_sm, TargetSm::Sm90a);
+        let family = isa_family_for(self.target_sm)?;
+        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let is_bwd = matches!(self.direction, AttentionDirection::BackwardDkvDq);
         if is_bwd && self.uses_cta_group_2 {
             return Err(IsaLegalityError::CtaGroup2UnsupportedOnTarget);
@@ -130,155 +251,55 @@ impl AttentionCodegenSpec {
             });
         }
         let local_q = self.block_q / cta_div;
-        let local_kv = self.block_kv / cta_div;
         let local_d = self.head_dim / cta_div;
-
-        let q_bytes = local_q
-            .checked_mul(self.head_dim)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .and_then(|b| checked_align_up(b, 1024))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let pv_k = if is_blackwell_dc && !is_bwd {
-            checked_align_up(self.block_kv, self.dtype.tcgen05_k())
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?
-        } else {
-            self.block_kv
+        let map_plan_err = |err: AttentionPlanError| match err {
+            AttentionPlanError::UnsupportedDTypeOnTarget => {
+                IsaLegalityError::UnsupportedDTypeForTarget
+            }
+            AttentionPlanError::TmemBudgetExceeded => {
+                IsaLegalityError::TmemExceedsBudget { need: 513, max: 512 }
+            }
+            AttentionPlanError::SmemBudgetExceeded => IsaLegalityError::ArithmeticOverflow,
+            AttentionPlanError::Legalize(e) => e,
+            _ => IsaLegalityError::TileAlignmentInvalid {
+                tile_m: self.block_q,
+                tile_n: self.block_kv,
+                tile_k: self.head_dim,
+            },
         };
-        let k_stage_bytes = local_kv
-            .checked_mul(self.head_dim)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let v_stage_bytes = pv_k
-            .checked_mul(local_d)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let kv_stage_bytes = k_stage_bytes
-            .checked_add(v_stage_bytes)
-            .and_then(|b| checked_align_up(b, 1024))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let p_bytes_aligned = local_q
-            .checked_mul(pv_k)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .and_then(|b| checked_align_up(b, 1024))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        // Forward: only Blackwell DC stages `P` in SMEM. Backward: ALL families stage `K, V, Q, dO, P, dS`.
-        let smem_bytes = if is_bwd {
-            let kv_aligned = self
-                .block_kv
-                .checked_mul(self.head_dim)
-                .and_then(|e| self.dtype.checked_tile_bytes(e))
-                .and_then(|b| checked_align_up(b, 1024))
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-            1024u32
-                .checked_add(kv_aligned.checked_mul(2).ok_or(IsaLegalityError::ArithmeticOverflow)?)
-                .and_then(|v| v.checked_add(q_bytes.checked_mul(2)?))
-                .and_then(|v| v.checked_add(p_bytes_aligned.checked_mul(2)?))
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?
-        } else {
-            let p_stage_bytes = if is_blackwell_dc { p_bytes_aligned } else { 0 };
-            let trailer_bytes = self
-                .stages
-                .checked_mul(16)
-                .and_then(|v| v.checked_add(128))
-                .and_then(|v| checked_align_up(v, 1024))
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-            kv_stage_bytes
-                .checked_mul(self.stages)
-                .and_then(|v| v.checked_add(q_bytes))
-                .and_then(|v| v.checked_add(p_stage_bytes))
-                .and_then(|v| v.checked_add(trailer_bytes))
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?
-        };
-
+        validate_prefill_tiles(
+            family,
+            is_bwd,
+            self.dtype,
+            local_q,
+            self.block_kv,
+            self.head_dim,
+            self.uses_cta_group_2,
+        )
+        .map_err(map_plan_err)?;
+        let res = derive_prefill_resources(PrefillTileConfig {
+            family,
+            is_bwd,
+            dtype: self.dtype,
+            block_q: self.block_q,
+            block_kv: self.block_kv,
+            head_dim: self.head_dim,
+            stages: self.stages,
+            cta_div,
+        })
+        .map_err(map_plan_err)?;
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
             check_tma_swizzle_row(self.target_sm, self.dtype, self.head_dim, self.swizzle)?;
             if is_blackwell_dc || is_bwd {
-                let p_swz = effective_local_swizzle(self.dtype, pv_k, self.swizzle);
-                check_tma_swizzle_row(self.target_sm, self.dtype, pv_k, p_swz)?;
+                let p_swz = effective_local_swizzle(self.dtype, res.pv_k, self.swizzle);
+                check_tma_swizzle_row(self.target_sm, self.dtype, res.pv_k, p_swz)?;
             }
             if is_blackwell_dc {
                 let v_swz = effective_local_swizzle(self.dtype, local_d, self.swizzle);
                 check_tma_swizzle_row(self.target_sm, self.dtype, local_d, v_swz)?;
             }
         }
-        if is_blackwell_dc {
-            // Blackwell FlashAttention stages softmax probabilities `P` as BF16/F16/FP8/TF32;
-            // block-scaled FP4 requires explicit per-16/32-element scale generation.
-            if self.dtype.is_block_scaled_fp4() {
-                return Err(IsaLegalityError::UnsupportedDTypeForTarget);
-            }
-            let bwd_kv_invalid =
-                is_bwd && (self.block_kv != 64 && self.block_kv != 128);
-            // 1-CTA supports Layout D (`M=128`) and Layout F (`M=64`); 2-CTA requires Layout A (`block_q=256`, `local_q=128`)
-            // so each thread owns one complete row for online softmax without cross-warp Layout B folding.
-            let valid_local_q =
-                local_q == 128 || (local_q == 64 && !self.uses_cta_group_2);
-            if !valid_local_q
-                || !self.block_kv.is_multiple_of(16)
-                || self.block_kv > 256
-                || !self.head_dim.is_multiple_of(16)
-                || self.head_dim > 256
-                || bwd_kv_invalid
-            {
-                return Err(IsaLegalityError::TileAlignmentInvalid {
-                    tile_m: self.block_q,
-                    tile_n: self.block_kv,
-                    tile_k: self.head_dim,
-                });
-            }
-        } else {
-            // Hopper WGMMA and Ampere/Ada/SM120 `mma.sync` require 16-bit BF16/F16 with `block_q = 64`
-            // (and `block_kv = 64` on backward where `dV = P^T @ dO` and `dK = dS^T @ Q` have M = block_kv).
-            if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
-                return Err(IsaLegalityError::UnsupportedDTypeForTarget);
-            }
-            let max_kv = if is_hopper { 256 } else { 128 };
-            // Register-resident KV-stationary backward holds stationary `dK` + `dV` alongside live
-            // `(S, dP)` or `dQ` (`3 * (head_dim / 2)` FP32 regs + scalar/addr regs <= 255/thread).
-            let max_head_dim = if is_bwd { 128 } else { 256 };
-            if self.block_q != 64
-                || (is_bwd && self.block_kv != 64)
-                || self.block_kv < 16
-                || !self.block_kv.is_multiple_of(16)
-                || self.block_kv > max_kv
-                || self.head_dim < 16
-                || !self.head_dim.is_multiple_of(16)
-                || self.head_dim > max_head_dim
-            {
-                return Err(IsaLegalityError::TileAlignmentInvalid {
-                    tile_m: self.block_q,
-                    tile_n: self.block_kv,
-                    tile_k: self.head_dim,
-                });
-            }
-        }
-
-        // Blackwell datacenter keeps both S (block_kv cols) and O/dK/dV (head_dim cols) in TMEM.
-        let tmem_columns = if is_blackwell_dc {
-            let base_cols = match self.direction {
-                AttentionDirection::Forward => self
-                    .block_kv
-                    .checked_add(self.head_dim)
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?,
-                AttentionDirection::BackwardDkvDq => self
-                    .head_dim
-                    .checked_mul(2)
-                    .and_then(|v| v.checked_add(self.block_kv.max(self.head_dim)))
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?,
-            };
-            base_cols
-                .checked_next_power_of_two()
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?
-                .max(32)
-        } else {
-            0
-        };
-
-        // Hopper forward uses 256 threads (1 producer WG + 1 consumer WG); Hopper backward,
-        // Blackwell DC (`tcgen05`, 128 TMEM lanes), and Ampere/Ada/SM120 (`4 warps × 16`) use 128 threads.
-        let threads_per_block = if is_hopper && !is_bwd { 256 } else { 128 };
-
         let req = IsaRequest {
             target_sm: self.target_sm,
             mma_dtype: self.dtype,
@@ -286,9 +307,9 @@ impl AttentionCodegenSpec {
             tile_n: self.block_kv,
             tile_k: self.head_dim,
             stages: self.stages,
-            smem_bytes,
-            tmem_columns,
-            threads_per_block,
+            smem_bytes: res.smem_bytes,
+            tmem_columns: res.tmem_columns,
+            threads_per_block: res.threads_per_block,
             cluster_ctas: self.cluster_ctas,
             allow_nonportable_cluster: self.allow_nonportable_cluster,
             uses_tma,
@@ -297,14 +318,20 @@ impl AttentionCodegenSpec {
             uses_clc: false,
             uses_pdl: self.uses_pdl,
         };
-        Ok((req, smem_bytes, tmem_columns, threads_per_block, uses_tma))
+        Ok((
+            req,
+            res.smem_bytes,
+            res.tmem_columns,
+            res.threads_per_block,
+            uses_tma,
+        ))
     }
 }
 
 /// Legalizes `spec` through `legalize_nvidia_request` and emits native FlashAttention PTX.
 pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttentionKernel, String> {
-    if spec.gqa_ratio == 0 {
-        return Err("gqa_ratio must be >= 1".to_string());
+    if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
+        return Err("gqa_ratio must be in [1, 65535]".to_string());
     }
     if spec.stages == 0 {
         return Err("stages must be >= 1".to_string());
@@ -362,28 +389,16 @@ pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttent
             build_mma_sync_attn_kernel(spec, threads_per_block, false)
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            crate::codegen::attention_bwd::build_blackwell_tcgen05_attn_bwd_kernel(
-                spec,
-                tmem_columns,
-                threads_per_block,
-            )
+            bwd::build_blackwell_tcgen05_attn_bwd_kernel(spec, tmem_columns, threads_per_block)
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::HopperWgmmaTma) => {
-            crate::codegen::attention_bwd::build_hopper_wgmma_attn_bwd_kernel(spec)
+            bwd::build_hopper_wgmma_attn_bwd_kernel(spec)
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
-            crate::codegen::attention_bwd::build_mma_sync_attn_bwd_kernel(
-                spec,
-                threads_per_block,
-                true,
-            )
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
-            crate::codegen::attention_bwd::build_mma_sync_attn_bwd_kernel(
-                spec,
-                threads_per_block,
-                false,
-            )
+            bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
         }
     };
 
@@ -1442,18 +1457,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.extend([
             format!("add.u32 %r_step_a, %r_q_addr, {q_step_off};"),
             format!("add.u32 %r_step_b, %r_k_addr, {k_step_off};"),
-            format!("mov.u64 %rd_desc_q, {q_desc_hi};"),
-            format!("mov.u64 %rd_desc_k, {kv_desc_hi};"),
-            "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_desc_q, %rd_desc_q, %rd_tmp;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_desc_k, %rd_desc_k, %rd_tmp;".into(),
-            format!(
-                "@%p_issue tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem], %rd_desc_q, %rd_desc_k, %r_idesc_qk, {acc_pred};"
-            ),
         ]);
+        emit_smem_desc_addr(&mut body, "%rd_desc_q", &format!("{q_desc_hi}"), "%r_step_a", "%rd_tmp");
+        emit_smem_desc_addr(&mut body, "%rd_desc_k", &format!("{kv_desc_hi}"), "%r_step_b", "%rd_tmp");
+        body.push(format!(
+            "@%p_issue tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem], %rd_desc_q, %rd_desc_k, %r_idesc_qk, {acc_pred};"
+        ));
     }
     body.extend([
         if cta_group == 2 {
@@ -1724,18 +1733,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.extend([
             format!("add.u32 %r_step_a, %r_p_addr, {p_step_off};"),
             format!("add.u32 %r_step_b, %r_v_addr, {v_step_off};"),
-            format!("mov.u64 %rd_desc_p, {p_desc_hi};"),
-            format!("mov.u64 %rd_desc_v, {v_desc_hi};"),
-            "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_desc_p, %rd_desc_p, %rd_tmp;".into(),
-            "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_desc_v, %rd_desc_v, %rd_tmp;".into(),
-            format!(
-                "@%p_issue tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_o], %rd_desc_p, %rd_desc_v, %r_idesc_pv, {pv_acc_pred};"
-            ),
         ]);
+        emit_smem_desc_addr(&mut body, "%rd_desc_p", &format!("{p_desc_hi}"), "%r_step_a", "%rd_tmp");
+        emit_smem_desc_addr(&mut body, "%rd_desc_v", &format!("{v_desc_hi}"), "%r_step_b", "%rd_tmp");
+        body.push(format!(
+            "@%p_issue tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_o], %rd_desc_p, %rd_desc_v, %r_idesc_pv, {pv_acc_pred};"
+        ));
     }
     body.push("setp.lt.u32 %p_first_kv, %r_tid, 0;".into());
     body.extend([
@@ -2205,18 +2208,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.extend([
             format!("add.u32 %r_step_a, %r_q_addr, {q_step_off};"),
             format!("add.u32 %r_step_b, %r_k_addr, {k_step_off};"),
-            format!("mov.u64 %rd_dq, {desc_base};"),
-            "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_dq, %rd_dq, %rd_tmp;".into(),
-            format!("mov.u64 %rd_dk, {desc_base};"),
-            "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_dk, %rd_dk, %rd_tmp;".into(),
-            format!(
-                "wgmma.mma_async.sync.aligned.m64n{wgmma_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{s_reg_list}}}, %rd_dq, %rd_dk, {tail}"
-            ),
         ]);
+        emit_smem_desc_addr(&mut body, "%rd_dq", &format!("{desc_base}"), "%r_step_a", "%rd_tmp");
+        emit_smem_desc_addr(&mut body, "%rd_dk", &format!("{desc_base}"), "%r_step_b", "%rd_tmp");
+        body.push(format!(
+            "wgmma.mma_async.sync.aligned.m64n{wgmma_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{s_reg_list}}}, %rd_dq, %rd_dk, {tail}"
+        ));
     }
     body.extend([
         "wgmma.commit_group.sync.aligned;".into(),
@@ -2228,20 +2225,15 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     for step in 0..pv_steps {
         let p_base = step * 4;
         let v_step_off = step * v_wk_bytes;
-        body.extend([
-            format!("add.u32 %r_step_b, %r_v_addr, {v_step_off};"),
-            format!("mov.u64 %rd_dk, {desc_v_base};"),
-            "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-            "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-            "or.b64 %rd_dk, %rd_dk, %rd_tmp;".into(),
-            format!(
-                "wgmma.mma_async.sync.aligned.m64n{o_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{o_reg_list}}}, {{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}, %rd_dk, 1, 1, 1, 1;",
-                p_base,
-                p_base + 1,
-                p_base + 2,
-                p_base + 3,
-            ),
-        ]);
+        body.push(format!("add.u32 %r_step_b, %r_v_addr, {v_step_off};"));
+        emit_smem_desc_addr(&mut body, "%rd_dk", &format!("{desc_v_base}"), "%r_step_b", "%rd_tmp");
+        body.push(format!(
+            "wgmma.mma_async.sync.aligned.m64n{o_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{o_reg_list}}}, {{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}, %rd_dk, 1, 1, 1, 1;",
+            p_base,
+            p_base + 1,
+            p_base + 2,
+            p_base + 3,
+        ));
     }
     body.extend([
         "wgmma.commit_group.sync.aligned;".into(),
@@ -3193,6 +3185,1130 @@ mod tests {
         bwd_clustered.direction = AttentionDirection::BackwardDkvDq;
         bwd_clustered.cluster_ctas = 2;
         assert!(emit_attention_ptx(&bwd_clustered).is_err());
+    }
+
+    #[test]
+    fn stage4_attention_planner_decode_paged_split_merge_and_qsa_emit_cleanly() {
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let b300 = AttentionHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let dec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 1,
+            seq_kv: 8192,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 192, // MLA asymmetric D_qk != D_v
+            value_dim: 128,
+            page_size: 16,
+            mask: AttentionMask::SlidingWindow { window_size: 4096 },
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: true,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let p_dec = derive_attention_plan(dec_req, b300).unwrap();
+        assert_eq!(p_dec.gqa_ratio, 8);
+        assert!(p_dec.gqa_packed_q);
+        assert!(p_dec.kv_splits >= 8);
+        assert_eq!(p_dec.page_size, 16);
+
+        // Unaligned page size must reject cleanly.
+        assert_eq!(
+            validate_paged_kv_alignment(24, 32).unwrap_err(),
+            AttentionPlanError::InvalidPageAlignment
+        );
+        // Invalid GQA ratio and u16 overflow must reject cleanly.
+        assert_eq!(
+            derive_attention_gqa_ratio(30, 8).unwrap_err(),
+            AttentionPlanError::InvalidGqaRatio
+        );
+        assert_eq!(
+            derive_attention_gqa_ratio(65536, 8).unwrap_err(),
+            AttentionPlanError::InvalidGqaRatio
+        );
+        // Unsupported overrides and feature/kind mismatches must reject instead of silently dropping.
+        assert_eq!(
+            derive_attention_plan(AttentionPlanRequest { has_doc_ids: true, ..dec_req }, b300).unwrap_err(),
+            AttentionPlanError::TileUnsupportedOnFamily
+        );
+        assert_eq!(
+            derive_attention_plan(AttentionPlanRequest { requested_stages: 2, ..dec_req }, b300).unwrap_err(),
+            AttentionPlanError::TileUnsupportedOnFamily
+        );
+        assert_eq!(
+            derive_attention_plan(
+                AttentionPlanRequest { kind: AttentionScheduleKind::QsaForward, page_size: 16, ..dec_req },
+                b300
+            )
+            .unwrap_err(),
+            AttentionPlanError::InvalidPageAlignment
+        );
+        assert_eq!(
+            derive_attention_plan(
+                AttentionPlanRequest { kind: AttentionScheduleKind::QsaForward, page_size: 0, requested_splits: 2, ..dec_req },
+                b300
+            )
+            .unwrap_err(),
+            AttentionPlanError::InvalidSplitCount
+        );
+        // Prefill backward TMEM overflow (`256*2 + 256 = 768 > 512`) must reject rather than clamp.
+        assert_eq!(
+            derive_attention_plan(
+                AttentionPlanRequest {
+                    kind: AttentionScheduleKind::PrefillBackward,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 256,
+                    seq_kv: 256,
+                    num_q_heads: 8,
+                    num_kv_heads: 4,
+                    head_dim: 256,
+                    value_dim: 256,
+                    page_size: 0,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 64,
+                    requested_block_kv: 128,
+                    requested_stages: 2,
+                    requested_splits: 0,
+                },
+                b300,
+            )
+            .unwrap_err(),
+            AttentionPlanError::TmemBudgetExceeded
+        );
+        // IO/request dtype mismatch must reject cleanly.
+        assert_eq!(
+            emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F16,
+                req: dec_req, // req.dtype is Bf16
+            })
+            .unwrap_err(),
+            AttentionPlanError::UnsupportedDTypeOnTarget
+        );
+
+        // Exact planner-to-emitter parity across ALL 4 NVIDIA families for Prefill Forward/Backward,
+        // Decode Split/Merge, and QSA Forward/Backward.
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let pdl = !matches!(sm, TargetSm::Sm80);
+            let hw = AttentionHardwareFacts::for_sm(sm).unwrap();
+            for (kind, dir) in [
+                (AttentionScheduleKind::PrefillForward, AttentionDirection::Forward),
+                (AttentionScheduleKind::PrefillBackward, AttentionDirection::BackwardDkvDq),
+            ] {
+                let pre_req = AttentionPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 256,
+                    seq_kv: 256,
+                    num_q_heads: 8,
+                    num_kv_heads: 4,
+                    head_dim: 64,
+                    value_dim: 64,
+                    page_size: 0,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                };
+                let pre_plan = derive_attention_plan(pre_req, hw).unwrap();
+                let pre_gen = emit_attention_ptx(&AttentionCodegenSpec {
+                    symbol: format!("rime_pre_{}_{}", kind.tag(), sm.ptx_arch_name().unwrap()),
+                    target_sm: sm,
+                    direction: dir,
+                    dtype: pre_req.dtype,
+                    block_q: pre_plan.block_q,
+                    block_kv: pre_plan.block_kv,
+                    head_dim: pre_plan.head_dim,
+                    stages: pre_plan.stages,
+                    cluster_ctas: pre_plan.cluster_ctas,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: pre_plan.uses_cta_group_2,
+                    uses_pdl: pre_req.uses_pdl,
+                    mask: pre_req.mask,
+                    softcap: pre_req.softcap,
+                    gqa_ratio: pre_plan.gqa_ratio,
+                    swizzle: pre_plan.swizzle,
+                })
+                .unwrap();
+                assert_eq!(pre_gen.smem_bytes, pre_plan.smem_bytes);
+                assert_eq!(pre_gen.tmem_columns, pre_plan.tmem_columns);
+                assert_eq!(pre_gen.threads_per_block, pre_plan.threads_per_block);
+            }
+            let split_req = AttentionPlanRequest { uses_pdl: pdl, ..dec_req };
+            let split_plan = derive_attention_plan(split_req, hw).unwrap();
+            let split_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: split_req,
+            })
+            .unwrap();
+            assert_eq!(split_k.smem_bytes, split_plan.smem_bytes);
+            assert_eq!(
+                split_k.formal_abi.arg_specs[0].dims[2],
+                crate::codegen::abi::DimConstraint::Fixed(32)
+            );
+            assert_eq!(
+                split_k.formal_abi.ret_specs[0].dims[0],
+                crate::codegen::abi::DimConstraint::MulDivArgDim { arg: 0, dim: 0, mul: 32, div: 1 }
+            );
+
+            let merge_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeMerge,
+                uses_pdl: pdl,
+                ..dec_req
+            };
+            let merge_plan = derive_attention_plan(merge_req, hw).unwrap();
+            let merge_k = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: merge_req,
+            })
+            .unwrap();
+            assert_eq!(merge_k.smem_bytes, merge_plan.smem_bytes);
+            assert_eq!(
+                merge_k.formal_abi.arg_specs[0].dims[3],
+                crate::codegen::abi::DimConstraint::Fixed(128)
+            );
+
+            let qsa_fwd_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaForward,
+                seq_q: 1024,
+                seq_kv: 1024,
+                page_size: 0,
+                has_doc_ids: true,
+                uses_pdl: pdl,
+                ..dec_req
+            };
+            let qsa_fwd_plan = derive_attention_plan(qsa_fwd_req, hw).unwrap();
+            let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: qsa_fwd_req,
+            })
+            .unwrap();
+            assert_eq!(qsa_fwd.smem_bytes, qsa_fwd_plan.smem_bytes);
+            assert_eq!(
+                qsa_fwd.formal_abi.arg_specs[0].dims[3],
+                crate::codegen::abi::DimConstraint::Fixed(192)
+            );
+
+            let qsa_bwd_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                seq_q: 1024,
+                seq_kv: 1024,
+                page_size: 0,
+                has_doc_ids: true,
+                uses_pdl: pdl,
+                ..dec_req
+            };
+            let qsa_bwd_plan = derive_attention_plan(qsa_bwd_req, hw).unwrap();
+            let qsa_bwd = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: qsa_bwd_req,
+            })
+            .unwrap();
+            assert_eq!(qsa_bwd.smem_bytes, qsa_bwd_plan.smem_bytes);
+            assert_eq!(
+                qsa_bwd.formal_abi.arg_specs[2].dims[3],
+                crate::codegen::abi::DimConstraint::Fixed(128)
+            );
+            // QSA backward must require exact in-place aliases for atomic dK, dV, and d_sinks.
+            assert_eq!(qsa_bwd.formal_abi.allowed_aliases.len(), 3);
+            assert!(qsa_bwd.formal_abi.allowed_aliases.iter().all(|a| a.required));
+        }
+
+        // Distinct masks, head dims, KV heads, and accurate modes must produce distinct symbols.
+        let sym_a = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: dec_req,
+        })
+        .unwrap()
+        .module
+        .kernels[0]
+        .name
+        .clone();
+        let sym_b = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest { mask: AttentionMask::Causal, ..dec_req },
+        })
+        .unwrap()
+        .module
+        .kernels[0]
+        .name
+        .clone();
+        let sym_c = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest { accurate: true, ..dec_req },
+        })
+        .unwrap()
+        .module
+        .kernels[0]
+        .name
+        .clone();
+        assert_ne!(sym_a, sym_b);
+        assert_ne!(sym_a, sym_c);
+
+        // CUDA grid-legality for large B=1024, Hq=64, Sq=Skv=8, D=64 across QSA and Decode.
+        let big_qsa_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::QsaForward,
+            dtype: MmaDType::Bf16,
+            batch: 1024,
+            seq_q: 8,
+            seq_kv: 8,
+            num_q_heads: 64,
+            num_kv_heads: 64,
+            head_dim: 64,
+            value_dim: 64,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let big_qsa = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: big_qsa_req,
+        })
+        .unwrap();
+        // Grid = (Sq=8, B=1024, Hq=64) -> every axis within CUDA limits (grid.y/z <= 65535).
+        assert_eq!(
+            big_qsa.formal_abi.grid_rules,
+            [
+                crate::codegen::abi::GridDimRule::EqArgDim { arg: 0, dim: 1 },
+                crate::codegen::abi::GridDimRule::EqArgDim { arg: 0, dim: 0 },
+                crate::codegen::abi::GridDimRule::Fixed(64),
+            ]
+        );
+        let big_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                ..big_qsa_req
+            },
+        })
+        .unwrap();
+        // Grid = (B*Hkv=65536, splits=1, Sq=8) -> large product lives on grid.x (<= 2^31 - 1).
+        assert_eq!(
+            big_dec.formal_abi.grid_rules,
+            [
+                crate::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 1, mul: 64 },
+                crate::codegen::abi::GridDimRule::Fixed(1),
+                crate::codegen::abi::GridDimRule::EqArgDim { arg: 0, dim: 1 },
+            ]
+        );
+
+        // Absorbed MLA `Dqk=576 (512+64), Dv=512` on sm_103a (no artificial 512 cap).
+        let mla576_dec = derive_attention_plan(
+            AttentionPlanRequest { head_dim: 576, value_dim: 512, ..dec_req },
+            b300,
+        )
+        .unwrap();
+        assert_eq!(mla576_dec.smem_bytes, 4480);
+        let mla576_qsab = derive_attention_plan(
+            AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                head_dim: 576,
+                value_dim: 512,
+                page_size: 0,
+                ..dec_req
+            },
+            b300,
+        )
+        .unwrap();
+        assert_eq!(mla576_qsab.smem_bytes, 6784);
+
+        // Auto prefill tile/stage selection on tight-SMEM sm_89 (L4, 99 KiB) for D=192 BF16:
+        // auto picks (64, 32, 2) = 74752 B; explicit block_kv=64 auto-falls back to stages=1;
+        // explicit (64, 64, 2) rejects SmemBudgetExceeded without silently overriding.
+        let l4 = AttentionHardwareFacts::for_sm(TargetSm::Sm89).unwrap();
+        let l4_base = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 256,
+            seq_kv: 256,
+            num_q_heads: 8,
+            num_kv_heads: 4,
+            head_dim: 192,
+            value_dim: 192,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let l4_auto = derive_attention_plan(l4_base, l4).unwrap();
+        assert_eq!((l4_auto.block_q, l4_auto.block_kv, l4_auto.stages), (64, 32, 2));
+        assert_eq!(l4_auto.smem_bytes, 74_752);
+        let l4_emitted = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "rime_l4_d192_auto".into(),
+            target_sm: TargetSm::Sm89,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: l4_auto.block_q,
+            block_kv: l4_auto.block_kv,
+            head_dim: l4_auto.head_dim,
+            stages: l4_auto.stages,
+            cluster_ctas: l4_auto.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: l4_auto.uses_cta_group_2,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: l4_auto.gqa_ratio,
+            swizzle: l4_auto.swizzle,
+        })
+        .unwrap();
+        assert_eq!(l4_emitted.smem_bytes, l4_auto.smem_bytes);
+        let l4_pin_kv = derive_attention_plan(
+            AttentionPlanRequest { requested_block_kv: 64, ..l4_base },
+            l4,
+        )
+        .unwrap();
+        assert_eq!((l4_pin_kv.block_q, l4_pin_kv.block_kv, l4_pin_kv.stages), (64, 64, 1));
+        assert_eq!(
+            derive_attention_plan(
+                AttentionPlanRequest { requested_block_kv: 64, requested_stages: 2, ..l4_base },
+                l4,
+            )
+            .unwrap_err(),
+            AttentionPlanError::SmemBudgetExceeded
+        );
+
+        // Default-mode softcap (`accurate=false`) must emit zero `div.rn.f32`, and prefill
+        // backward softcap must use the shared `4*e/(1+e)^2` derivative (no `1 - tanh^2`).
+        let fast_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest { accurate: false, softcap: true, ..dec_req },
+        })
+        .unwrap();
+        assert!(!fast_dec.ptx_text.contains("div.rn.f32"), "fast default decode must avoid div.rn.f32");
+        let fast_qsab = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                page_size: 0,
+                accurate: false,
+                softcap: true,
+                ..dec_req
+            },
+        })
+        .unwrap();
+        assert!(!fast_qsab.ptx_text.contains("div.rn.f32"), "fast default QSA bwd must avoid div.rn.f32");
+        let bwd_cap = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "rime_bwd_softcap_sech2".into(),
+            target_sm: TargetSm::Sm100a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+        })
+        .unwrap();
+        assert!(bwd_cap.ptx_text.contains("0fc038aa3b") && !bwd_cap.ptx_text.contains("sub.f32 %f_dcap, 0f3F800000"));
+    }
+
+    /// End-to-end multi-thread PTX behavioral witness for FlashDecoding Split-KV + Merge
+    /// (GQA 2:1, paged KV with shuffled pages + invalid `-1` sentinel page, sliding window,
+    /// softcap, learned attention sinks, asymmetric MLA `Dqk=16, Dv=8`, and empty-row zero-NaN)
+    /// plus QSA Forward + Backward (`doc_ids` isolation, sinks + `d_sinks`, softcap, MLA) vs f64.
+    #[test]
+    fn behavioral_witness_flash_decode_paged_split_merge_and_qsa_fwd_bwd_vs_f64() {
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes,
+        };
+
+        let log2e = std::f64::consts::LOG2_E;
+
+        // 1. FlashDecoding Split-KV + Merge (F32 accurate, GQA 2:1, Sq=2 exercising nonzero ctaid.z,
+        // paged KV page_size=4, MLA 16/8).
+        let batch = 2usize;
+        let sq = 2usize;
+        let hq = 2usize;
+        let hkv = 1usize;
+        let dqk = 16usize;
+        let dv = 8usize;
+        let page_size = 4usize;
+        let num_pages = 2usize;
+        let max_pages = 3usize;
+        let splits = 2usize;
+        let cap = 20.0f64;
+        let scale = (dqk as f64).sqrt().recip();
+        let scale_log2e = (scale * log2e) as f32;
+
+        let dec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeSplitKv,
+            dtype: MmaDType::Tf32,
+            batch: batch as u32,
+            seq_q: sq as u32,
+            seq_kv: (page_size * num_pages) as u32,
+            num_q_heads: hq as u32,
+            num_kv_heads: hkv as u32,
+            head_dim: dqk as u32,
+            value_dim: dv as u32,
+            page_size: page_size as u32,
+            mask: AttentionMask::SlidingWindow { window_size: 6 },
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: false,
+            accurate: true,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 4,
+            requested_stages: 0,
+            requested_splits: splits as u32,
+        };
+        let split_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: dec_req,
+        })
+        .unwrap();
+        let merge_k = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeMerge,
+                ..dec_req
+            },
+        })
+        .unwrap();
+
+        let q: Vec<f32> = (0..batch * sq * hq * dqk)
+            .map(|i| ((i as f32) * 0.23).sin() * 0.7)
+            .collect();
+        let k_pages: Vec<f32> = (0..num_pages * page_size * hkv * dqk)
+            .map(|i| ((i as f32) * 0.31 + 0.1).cos() * 0.6)
+            .collect();
+        let v_pages: Vec<f32> = (0..num_pages * page_size * hkv * dv)
+            .map(|i| ((i as f32) * 0.41 - 0.3).sin() * 0.9)
+            .collect();
+        // Batch 0 has kv_len=10 (qi=0 -> qpos=9 window [3..9), qi=1 -> qpos=10 window [4..10);
+        // positions 8..10 hit sentinel page `-1` and MUST be skipped safely without OOB!);
+        // Batch 1 has kv_len=0 (sink-only).
+        let kv_lens = vec![10i32, 0i32];
+        let page_table = vec![
+            1i32, 0, -1, // batch 0: page 0 -> phys 1, page 1 -> phys 0, page 2 -> invalid sentinel
+            0, 99, -5,   // batch 1: unused
+        ];
+        let sinks = vec![0.4f32, -0.3f32];
+
+        let split_res = run_ptx_grid_3d(
+            &split_k.ptx_text,
+            [(batch * hkv) as u32, splits as u32, sq as u32],
+            split_k.threads_per_block,
+            split_k.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_kv_lens", ParamVal::Buf(3)),
+                ("p_page_table", ParamVal::Buf(4)),
+                ("p_sinks", ParamVal::Buf(5)),
+                ("p_po", ParamVal::Buf(6)),
+                ("p_plse", ParamVal::Buf(7)),
+                ("p_batch", ParamVal::U32(batch as u32)),
+                ("p_seq_q", ParamVal::U32(sq as u32)),
+                ("p_kv_stride", ParamVal::U32(page_size as u32)),
+                ("p_max_pages", ParamVal::U32(max_pages as u32)),
+                ("p_num_pages", ParamVal::U32(num_pages as u32)),
+                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                ("p_softcap", ParamVal::F32(cap as f32)),
+            ],
+            vec![
+                f32_bytes(&q),
+                f32_bytes(&k_pages),
+                f32_bytes(&v_pages),
+                s32_bytes(&kv_lens),
+                s32_bytes(&page_table),
+                f32_bytes(&sinks),
+                vec![0u8; batch * hq * sq * splits * dv * 4],
+                vec![0u8; batch * hq * sq * splits * 4],
+            ],
+        );
+
+        let merge_res = run_ptx_grid(
+            &merge_k.ptx_text,
+            [(batch * hq) as u32, sq as u32],
+            merge_k.threads_per_block,
+            merge_k.smem_bytes,
+            &[
+                ("p_po", ParamVal::Buf(0)),
+                ("p_plse", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_lse", ParamVal::Buf(3)),
+                ("p_bh", ParamVal::U32((batch * hq) as u32)),
+                ("p_seq_q", ParamVal::U32(sq as u32)),
+            ],
+            vec![
+                split_res.buffers[6].clone(),
+                split_res.buffers[7].clone(),
+                vec![0u8; batch * hq * sq * dv * 4],
+                vec![0u8; batch * hq * sq * 4],
+            ],
+        );
+        let dec_out = read_f32s(&merge_res.buffers[2]);
+        let dec_lse = read_f32s(&merge_res.buffers[3]);
+
+        for b in 0..batch {
+            for (h, &sink) in sinks.iter().enumerate().take(hq) {
+                let bh = b * hq + h;
+                for qi in 0..sq {
+                    let q_row = (b * sq + qi) * hq + h;
+                    let out_row = bh * sq + qi;
+                    let mut logits = vec![sink as f64];
+                    let mut vs: Vec<Vec<f64>> = vec![vec![0.0; dv]];
+                    if b == 0 {
+                        let qpos = 10usize - (sq - 1 - qi);
+                        let klo = qpos.saturating_sub(6);
+                        for pos in klo..qpos.min(8) {
+                            let pg = page_table[pos / page_size] as usize;
+                            let off = pos % page_size;
+                            let kv_row = pg * page_size + off;
+                            let mut dot = 0.0f64;
+                            for d in 0..dqk {
+                                dot += (q[q_row * dqk + d] as f64) * (k_pages[kv_row * dqk + d] as f64);
+                            }
+                            let s = cap * ((dot * scale) / cap).tanh();
+                            logits.push(s);
+                            vs.push((0..dv).map(|d| v_pages[kv_row * dv + d] as f64).collect());
+                        }
+                    }
+                    let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+                    let sum: f64 = exps.iter().sum();
+                    let ref_lse = (m + sum.ln()) * log2e;
+                    assert!(
+                        ((dec_lse[out_row] as f64) - ref_lse).abs() < 2e-4,
+                        "decode b={b} h={h} qi={qi} lse={}, ref={ref_lse}",
+                        dec_lse[out_row]
+                    );
+                    for d in 0..dv {
+                        let ref_o: f64 = exps
+                            .iter()
+                            .zip(&vs)
+                            .map(|(&e, v)| (e / sum) * v[d])
+                            .sum();
+                        let got = dec_out[out_row * dv + d] as f64;
+                        assert!(
+                            (got - ref_o).abs() < 2e-4,
+                            "decode b={b} h={h} qi={qi} d={d} out={got}, ref={ref_o}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. QSA Forward + Backward (`batch=2, hq=2` exercising nonzero ctaid.y and ctaid.z,
+        // packed doc_ids, sinks + `d_sinks`, softcap, causal mask, GQA 2:1, asymmetric MLA 16/8).
+        let q_batch = 2usize;
+        let s_len = 4usize;
+        let qsa_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::QsaForward,
+            dtype: MmaDType::Tf32,
+            batch: q_batch as u32,
+            seq_q: s_len as u32,
+            seq_kv: s_len as u32,
+            num_q_heads: hq as u32,
+            num_kv_heads: hkv as u32,
+            head_dim: dqk as u32,
+            value_dim: dv as u32,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: true,
+            accurate: true,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: qsa_req,
+        })
+        .unwrap();
+        let qsa_bwd = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                ..qsa_req
+            },
+        })
+        .unwrap();
+
+        let qq: Vec<f32> = (0..q_batch * s_len * hq * dqk)
+            .map(|i| ((i as f32) * 0.27).sin() * 0.6)
+            .collect();
+        let kk: Vec<f32> = (0..q_batch * s_len * hkv * dqk)
+            .map(|i| ((i as f32) * 0.33 + 0.1).cos() * 0.6)
+            .collect();
+        let vv: Vec<f32> = (0..q_batch * s_len * hkv * dv)
+            .map(|i| ((i as f32) * 0.19 - 0.2).sin() * 0.8)
+            .collect();
+        let d_o: Vec<f32> = (0..q_batch * s_len * hq * dv)
+            .map(|i| ((i as f32) * 0.43 + 0.3).cos() * 0.5)
+            .collect();
+        let doc_ids = vec![0i32, 0, 1, 1, 2, 2, 2, 3];
+        let q_sinks = vec![0.35f32, -0.25f32];
+        let qcap = 15.0f64;
+
+        let fwd_res = run_ptx_grid_3d(
+            &qsa_fwd.ptx_text,
+            [s_len as u32, q_batch as u32, hq as u32],
+            qsa_fwd.threads_per_block,
+            qsa_fwd.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_sinks", ParamVal::Buf(3)),
+                ("p_q_doc", ParamVal::Buf(4)),
+                ("p_k_doc", ParamVal::Buf(5)),
+                ("p_out", ParamVal::Buf(6)),
+                ("p_lse", ParamVal::Buf(7)),
+                ("p_batch", ParamVal::U32(q_batch as u32)),
+                ("p_seq_q", ParamVal::U32(s_len as u32)),
+                ("p_seq_kv", ParamVal::U32(s_len as u32)),
+                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                ("p_softcap", ParamVal::F32(qcap as f32)),
+            ],
+            vec![
+                f32_bytes(&qq),
+                f32_bytes(&kk),
+                f32_bytes(&vv),
+                f32_bytes(&q_sinks),
+                s32_bytes(&doc_ids),
+                s32_bytes(&doc_ids),
+                vec![0u8; q_batch * s_len * hq * dv * 4],
+                vec![0u8; q_batch * hq * s_len * 4],
+            ],
+        );
+
+        let bwd_res = run_ptx_grid_3d(
+            &qsa_bwd.ptx_text,
+            [s_len as u32, q_batch as u32, hq as u32],
+            qsa_bwd.threads_per_block,
+            qsa_bwd.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_o", ParamVal::Buf(3)),
+                ("p_do", ParamVal::Buf(4)),
+                ("p_lse", ParamVal::Buf(5)),
+                ("p_sinks", ParamVal::Buf(6)),
+                ("p_q_doc", ParamVal::Buf(7)),
+                ("p_k_doc", ParamVal::Buf(8)),
+                ("p_dq", ParamVal::Buf(9)),
+                ("p_dk", ParamVal::Buf(10)),
+                ("p_dv", ParamVal::Buf(11)),
+                ("p_dsinks", ParamVal::Buf(12)),
+                ("p_batch", ParamVal::U32(q_batch as u32)),
+                ("p_seq_q", ParamVal::U32(s_len as u32)),
+                ("p_seq_kv", ParamVal::U32(s_len as u32)),
+                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                ("p_softcap", ParamVal::F32(qcap as f32)),
+            ],
+            vec![
+                f32_bytes(&qq),
+                f32_bytes(&kk),
+                f32_bytes(&vv),
+                fwd_res.buffers[6].clone(),
+                f32_bytes(&d_o),
+                fwd_res.buffers[7].clone(),
+                f32_bytes(&q_sinks),
+                s32_bytes(&doc_ids),
+                s32_bytes(&doc_ids),
+                vec![0u8; q_batch * s_len * hq * dqk * 4],
+                vec![0u8; q_batch * s_len * hkv * dqk * 4],
+                vec![0u8; q_batch * s_len * hkv * dv * 4],
+                vec![0u8; hq * 4],
+            ],
+        );
+
+        let qsa_loss_f64 = |qf: &[f64], kf: &[f64], vf: &[f64], sf: &[f64]| -> (Vec<f64>, f64) {
+            let mut out = vec![0.0f64; q_batch * s_len * hq * dv];
+            let mut loss = 0.0f64;
+            for b in 0..q_batch {
+                for qi in 0..s_len {
+                    for (h, &sink) in sf.iter().enumerate().take(hq) {
+                        let mut logits = vec![sink];
+                        let mut ks = Vec::new();
+                        let q_row = (b * s_len + qi) * hq + h;
+                        for ki in 0..=qi {
+                            if doc_ids[b * s_len + ki] == doc_ids[b * s_len + qi] {
+                                let kv_row = b * s_len + ki;
+                                let mut dot = 0.0f64;
+                                for d in 0..dqk {
+                                    dot += qf[q_row * dqk + d] * kf[kv_row * dqk + d];
+                                }
+                                logits.push(qcap * ((dot * scale) / qcap).tanh());
+                                ks.push(kv_row);
+                            }
+                        }
+                        let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+                        let sum: f64 = exps.iter().sum();
+                        for d in 0..dv {
+                            let mut acc = 0.0f64;
+                            for (idx, &kv_row) in ks.iter().enumerate() {
+                                acc += (exps[idx + 1] / sum) * vf[kv_row * dv + d];
+                            }
+                            let o_idx = q_row * dv + d;
+                            out[o_idx] = acc;
+                            loss += acc * (d_o[o_idx] as f64);
+                        }
+                    }
+                }
+            }
+            (out, loss)
+        };
+
+        let qf: Vec<f64> = qq.iter().map(|&x| x as f64).collect();
+        let kf: Vec<f64> = kk.iter().map(|&x| x as f64).collect();
+        let vf: Vec<f64> = vv.iter().map(|&x| x as f64).collect();
+        let sf: Vec<f64> = q_sinks.iter().map(|&x| x as f64).collect();
+        let (ref_o, _) = qsa_loss_f64(&qf, &kf, &vf, &sf);
+        let got_o = read_f32s(&fwd_res.buffers[6]);
+        for (i, (&g, &r)) in got_o.iter().zip(&ref_o).enumerate() {
+            assert!(((g as f64) - r).abs() < 2e-4, "QSA fwd O[{i}]={g}, ref={r}");
+        }
+
+        let got_dq = read_f32s(&bwd_res.buffers[9]);
+        let got_dk = read_f32s(&bwd_res.buffers[10]);
+        let got_dv = read_f32s(&bwd_res.buffers[11]);
+        let got_ds = read_f32s(&bwd_res.buffers[12]);
+        let eps = 1e-6f64;
+        for h in 0..hq {
+            let mut sp = sf.clone();
+            let mut sm = sf.clone();
+            sp[h] += eps;
+            sm[h] -= eps;
+            let fd = (qsa_loss_f64(&qf, &kf, &vf, &sp).1 - qsa_loss_f64(&qf, &kf, &vf, &sm).1) / (2.0 * eps);
+            assert!(((got_ds[h] as f64) - fd).abs() < 5e-4, "QSA d_sinks[{h}]={}, fd={fd}", got_ds[h]);
+        }
+        for i in [0usize, 17, 133, 240] {
+            let mut qp = qf.clone();
+            let mut qm = qf.clone();
+            qp[i] += eps;
+            qm[i] -= eps;
+            let fd = (qsa_loss_f64(&qp, &kf, &vf, &sf).1 - qsa_loss_f64(&qm, &kf, &vf, &sf).1) / (2.0 * eps);
+            assert!(((got_dq[i] as f64) - fd).abs() < 5e-4, "QSA dQ[{i}]={}, fd={fd}", got_dq[i]);
+        }
+        for i in [0usize, 15, 78, 127] {
+            let mut kp = kf.clone();
+            let mut km = kf.clone();
+            kp[i] += eps;
+            km[i] -= eps;
+            let fd = (qsa_loss_f64(&qf, &kp, &vf, &sf).1 - qsa_loss_f64(&qf, &km, &vf, &sf).1) / (2.0 * eps);
+            assert!(((got_dk[i] as f64) - fd).abs() < 5e-4, "QSA dK[{i}]={}, fd={fd}", got_dk[i]);
+        }
+        for i in [0usize, 7, 39, 63] {
+            let mut vp = vf.clone();
+            let mut vm = vf.clone();
+            vp[i] += eps;
+            vm[i] -= eps;
+            let fd = (qsa_loss_f64(&qf, &kf, &vp, &sf).1 - qsa_loss_f64(&qf, &kf, &vm, &sf).1) / (2.0 * eps);
+            assert!(((got_dv[i] as f64) - fd).abs() < 5e-4, "QSA dV[{i}]={}, fd={fd}", got_dv[i]);
+        }
+
+        // 3. Large-magnitude negative & positive softcap (|z| ≈ 8..50) + SlidingWindow Sq > Skv
+        // exercised in BOTH fast default (`accurate=false`, zero `div.rn.f32`) AND `accurate=true`.
+        let sw_sq = 6usize;
+        let sw_skv = 4usize;
+        let sw_win = 2u32;
+        let sw_d = 4usize;
+        let sw_cap = 0.5f64;
+        let sw_scale = 1.0f64; // large raw scores -> |z| ≈ 8..50
+        let sw_scale_log2e = (sw_scale * log2e) as f32;
+        for accurate in [false, true] {
+            let sw_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaForward,
+                dtype: MmaDType::Tf32,
+                batch: 1,
+                seq_q: sw_sq as u32,
+                seq_kv: sw_skv as u32,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: sw_d as u32,
+                value_dim: sw_d as u32,
+                page_size: 0,
+                mask: AttentionMask::SlidingWindow { window_size: sw_win },
+                softcap: true,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let sw_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: sw_req,
+            })
+            .unwrap();
+            let sw_bwd = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: AttentionPlanRequest { kind: AttentionScheduleKind::QsaBackward, ..sw_req },
+            })
+            .unwrap();
+            if !accurate {
+                // Verify QSA backward rejects non-aliased dK/dV and accepts exact in-place aliases.
+                use crate::codegen::abi::validate_runtime_buffer_aliases;
+                use crate::codegen::tma::{BufferContract, BufferDType};
+                let mk_c = |dims: [u64; 4], rank: u8| BufferContract {
+                    dtype: BufferDType::F32,
+                    rank,
+                    dims,
+                };
+                let q_c = mk_c([1, sw_sq as u64, 1, sw_d as u64], 4);
+                let k_c = mk_c([1, sw_skv as u64, 1, sw_d as u64], 4);
+                let lse_c = mk_c([1, 1, sw_sq as u64, 1], 3);
+                let arg_cs = vec![q_c, k_c, k_c, q_c, q_c, lse_c, k_c, k_c];
+                let ret_cs = vec![q_c, k_c, k_c];
+                let arg_addrs = vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000];
+                let bad_ret_addrs = vec![0x9000, 0xA000, 0xB000];
+                assert!(
+                    validate_runtime_buffer_aliases(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &bad_ret_addrs, &ret_cs).is_err(),
+                    "QSA backward must reject unaliased dK/dV"
+                );
+                let ok_ret_addrs = vec![0x9000, 0x7000, 0x8000];
+                validate_runtime_buffer_aliases(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &ok_ret_addrs, &ret_cs).unwrap();
+            }
+            let sw_q: Vec<f32> = vec![
+                -5.0, -5.0, -5.0, -5.0,
+                 2.0,  0.0,  0.0,  0.0,
+                -2.0,  1.0,  0.0,  0.0,
+                 2.0,  2.0,  0.0,  0.0,
+                 1.0,  1.0,  1.0,  1.0,
+                 3.0,  3.0,  3.0,  3.0,
+            ];
+            let sw_k: Vec<f32> = vec![
+                 1.25, 1.25, 1.25, 1.25,
+                 2.0,  0.5,  0.0,  0.0,
+                 1.5, -1.0,  0.5,  0.0,
+                 1.0,  1.0,  1.0,  1.0,
+            ];
+            let sw_v: Vec<f32> = (0..sw_skv * sw_d)
+                .map(|i| ((i as f32) * 0.5 + 0.2).sin())
+                .collect();
+            let sw_do: Vec<f32> = (0..sw_sq * sw_d)
+                .map(|i| ((i as f32) * 0.3 - 0.1).cos())
+                .collect();
+            let sw_fwd_res = run_ptx_grid_3d(
+                &sw_fwd.ptx_text,
+                [sw_sq as u32, 1, 1],
+                sw_fwd.threads_per_block,
+                sw_fwd.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_lse", ParamVal::Buf(4)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(sw_sq as u32)),
+                    ("p_seq_kv", ParamVal::U32(sw_skv as u32)),
+                    ("p_scale_log2e", ParamVal::F32(sw_scale_log2e)),
+                    ("p_softcap", ParamVal::F32(sw_cap as f32)),
+                ],
+                vec![
+                    f32_bytes(&sw_q),
+                    f32_bytes(&sw_k),
+                    f32_bytes(&sw_v),
+                    vec![0u8; sw_sq * sw_d * 4],
+                    vec![0u8; sw_sq * 4],
+                ],
+            );
+            let sw_bwd_res = run_ptx_grid_3d(
+                &sw_bwd.ptx_text,
+                [sw_sq as u32, 1, 1],
+                sw_bwd.threads_per_block,
+                sw_bwd.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_o", ParamVal::Buf(3)),
+                    ("p_do", ParamVal::Buf(4)),
+                    ("p_lse", ParamVal::Buf(5)),
+                    ("p_dq", ParamVal::Buf(6)),
+                    ("p_dk", ParamVal::Buf(7)),
+                    ("p_dv", ParamVal::Buf(8)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(sw_sq as u32)),
+                    ("p_seq_kv", ParamVal::U32(sw_skv as u32)),
+                    ("p_scale_log2e", ParamVal::F32(sw_scale_log2e)),
+                    ("p_softcap", ParamVal::F32(sw_cap as f32)),
+                ],
+                vec![
+                    f32_bytes(&sw_q),
+                    f32_bytes(&sw_k),
+                    f32_bytes(&sw_v),
+                    sw_fwd_res.buffers[3].clone(),
+                    f32_bytes(&sw_do),
+                    sw_fwd_res.buffers[4].clone(),
+                    vec![0u8; sw_sq * sw_d * 4],
+                    vec![0u8; sw_skv * sw_d * 4],
+                    vec![0u8; sw_skv * sw_d * 4],
+                ],
+            );
+            let sw_got_o = read_f32s(&sw_fwd_res.buffers[3]);
+            let sw_got_lse = read_f32s(&sw_fwd_res.buffers[4]);
+            let sw_got_dq = read_f32s(&sw_bwd_res.buffers[6]);
+            assert!(sw_got_lse[0].is_finite(), "z=-50 softcap must not overflow (accurate={accurate}): {}", sw_got_lse[0]);
+            for d in 0..sw_d {
+                assert!((sw_got_o[d] - sw_v[d]).abs() < 1e-5);
+                assert!(
+                    (sw_got_o[4 * sw_d + d] - sw_v[3 * sw_d + d]).abs() < 1e-5,
+                    "Sq>Skv sliding window row 4 must attend only to k=3: got {}, v3={}",
+                    sw_got_o[4 * sw_d + d],
+                    sw_v[3 * sw_d + d]
+                );
+            }
+            assert!(sw_got_lse[5].is_infinite() && sw_got_lse[5].is_sign_negative());
+            for d in 0..sw_d {
+                assert_eq!(sw_got_o[5 * sw_d + d], 0.0);
+                assert_eq!(sw_got_dq[5 * sw_d + d], 0.0);
+            }
+            let sw_loss = |qf: &[f64]| -> f64 {
+                let mut loss = 0.0f64;
+                for qi in 0..sw_sq {
+                    let q_hi = qi + 1;
+                    let klo = q_hi.saturating_sub(sw_win as usize);
+                    let khi = sw_skv.min(q_hi);
+                    if klo >= khi {
+                        continue;
+                    }
+                    let mut logits = Vec::new();
+                    for ki in klo..khi {
+                        let mut dot = 0.0f64;
+                        for d in 0..sw_d {
+                            dot += qf[qi * sw_d + d] * (sw_k[ki * sw_d + d] as f64);
+                        }
+                        logits.push(sw_cap * (dot * sw_scale / sw_cap).tanh());
+                    }
+                    let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+                    let sum: f64 = exps.iter().sum();
+                    for d in 0..sw_d {
+                        let mut acc = 0.0f64;
+                        for (idx, ki) in (klo..khi).enumerate() {
+                            acc += (exps[idx] / sum) * (sw_v[ki * sw_d + d] as f64);
+                        }
+                        loss += acc * (sw_do[qi * sw_d + d] as f64);
+                    }
+                }
+                loss
+            };
+            let sw_qf: Vec<f64> = sw_q.iter().map(|&x| x as f64).collect();
+            for i in 12..16usize {
+                let mut qp = sw_qf.clone();
+                let mut qm = sw_qf.clone();
+                qp[i] += eps;
+                qm[i] -= eps;
+                let fd = (sw_loss(&qp) - sw_loss(&qm)) / (2.0 * eps);
+                let rel = ((sw_got_dq[i] as f64) - fd).abs() / fd.abs().max(1e-9);
+                assert!(
+                    rel < 1e-2,
+                    "large-|z| sech^2(8) (accurate={accurate}) dQ[{i}]={}, fd={fd} (rel={rel})",
+                    sw_got_dq[i]
+                );
+            }
+        }
+
+        // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output.
+        let mut nan_po = vec![0.0f32; batch * hq * sq * splits * dv];
+        for d in 0..dv {
+            nan_po[d] = 2.5 + (d as f32);
+            nan_po[dv + d] = f32::NAN; // split 1 empty
+        }
+        let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
+        nan_plse[0] = 1.0;
+        let nan_mrg = run_ptx_grid(
+            &merge_k.ptx_text,
+            [(batch * hq) as u32, sq as u32],
+            merge_k.threads_per_block,
+            merge_k.smem_bytes,
+            &[
+                ("p_po", ParamVal::Buf(0)),
+                ("p_plse", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_lse", ParamVal::Buf(3)),
+                ("p_bh", ParamVal::U32((batch * hq) as u32)),
+                ("p_seq_q", ParamVal::U32(sq as u32)),
+            ],
+            vec![
+                f32_bytes(&nan_po),
+                f32_bytes(&nan_plse),
+                vec![0u8; batch * hq * sq * dv * 4],
+                vec![0u8; batch * hq * sq * 4],
+            ],
+        );
+        let nan_out = read_f32s(&nan_mrg.buffers[2]);
+        for (d, &val) in nan_out.iter().enumerate().take(dv) {
+            assert!((val - (2.5 + d as f32)).abs() < 1e-5, "NaN leaked from empty split: {val}");
+        }
     }
 }
 

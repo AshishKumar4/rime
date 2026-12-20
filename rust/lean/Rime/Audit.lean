@@ -20,6 +20,7 @@ import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
 import Rime.Ptx.Rows
 import Rime.Ptx.Gemm
+import Rime.Ptx.Attention
 import Rime.Ptx.Tma
 import Rime.Schedule.Plan
 import Rime.Schedule.Protocol
@@ -769,6 +770,18 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan,
     proof := `Rime.Ptx.derive_gemm_plan_sound
     domain := "every GemmPlanRequest and GemmHardwareFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada" },
+  { entry := `rime_ptx.codegen.attention.plan.derive_attention_gqa_ratio,
+    proof := `Rime.Ptx.derive_attention_gqa_ratio_spec
+    domain := "every num_q_heads and num_kv_heads: panic-free exact positive GQA divisibility" },
+  { entry := `rime_ptx.codegen.attention.plan.validate_paged_kv_alignment,
+    proof := `Rime.Ptx.validate_paged_kv_alignment_spec
+    domain := "every page_size and block_kv: panic-free exact paged-KV divisibility alignment" },
+  { entry := `rime_ptx.codegen.attention.plan.derive_decode_kv_splits,
+    proof := `Rime.Ptx.derive_decode_kv_splits_spec
+    domain := "every batch, num_kv_heads, seq_kv, block_kv, multiprocessors and requested_splits: panic-free FlashDecoding split count in [1,64]" },
+  { entry := `rime_ptx.codegen.attention.plan.derive_attention_plan,
+    proof := `Rime.Ptx.derive_attention_plan_sound
+    domain := "every AttentionPlanRequest and AttentionHardwareFacts: panic-free end-to-end AttentionPlanOk across DecodeSplitKv, DecodeMerge, QSA and Prefill" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"
