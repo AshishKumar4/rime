@@ -59,8 +59,13 @@ def _run_release(
         capture_output=True,
         text=True,
         env=env,
-        check=check,
+        check=False,
     )
+    if check and res.returncode != 0:
+        raise AssertionError(
+            f"release.py {' '.join(args)} failed (exit {res.returncode}):\n"
+            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
     out: dict[str, str] = {}
     for line in res.stdout.splitlines():
         if "=" in line:
@@ -513,8 +518,13 @@ def _run_export(*args: str, check: bool = True) -> tuple[int, dict[str, str]]:
         [sys.executable, str(EXPORT_SCRIPT), *args],
         capture_output=True,
         text=True,
-        check=check,
+        check=False,
     )
+    if check and res.returncode != 0:
+        raise AssertionError(
+            f"export_standalone.py {' '.join(args)} failed (exit {res.returncode}):\n"
+            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
     kv = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
     return res.returncode, kv
 
@@ -712,7 +722,11 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
             sys.executable, str(exported_release), "wheel", "--repo-root", str(dest),
             "--out-dir", str(wheel_out_dir),
         ],
-        capture_output=True, text=True, env=build_env, check=True,
+        capture_output=True, text=True, env=build_env, check=False,
+    )
+    assert w_res.returncode == 0, (
+        f"exported wheel build failed (exit {w_res.returncode}):\n"
+        f"stdout:\n{w_res.stdout}\nstderr:\n{w_res.stderr}"
     )
     if sys.platform == "linux":
         assert (fresh_home / "src" / "rust" / "crates" / "rime-py" / "src" / "lib.rs").is_file()
@@ -737,7 +751,11 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
                 sys.executable, str(exported_release), "xla-archive", "--repo-root", str(dest),
                 "--out-dir", str(tmp_path / "exp-xla"), "--smoke-link",
             ],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=False,
+        )
+        assert a_res.returncode == 0, (
+            f"exported xla-archive failed (exit {a_res.returncode}):\n"
+            f"stdout:\n{a_res.stdout}\nstderr:\n{a_res.stderr}"
         )
         a_kv = dict(line.split("=", 1) for line in a_res.stdout.splitlines() if "=" in line)
         assert Path(a_kv["archive"]).is_file() and a_kv["sri"].startswith("sha256-")

@@ -1349,6 +1349,7 @@ mod tests {
 
         // Simulate a fresh read-only consumer opening an unchanged cache directory.
         clear();
+        #[cfg(unix)]
         let sub_a = dir_a.join("rime_images");
         #[cfg(unix)]
         {
