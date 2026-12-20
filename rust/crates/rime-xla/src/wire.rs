@@ -268,11 +268,16 @@ pub struct CompileKernelRequest {
     pub scratch_dir: Option<String>,
 }
 
-/// Ordered buffer pointer binding passed to `xla::gpu::CustomKernelThunk`.
+/// Ordered argument binding passed to `xla::gpu::CustomKernelThunk` via `se::KernelArgsPackingSpec`:
+/// either a device buffer relocation (`Operand`/`Result`) or a typed scalar immediate (`Scalar*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BufferBinding {
+pub enum KernelArgBinding {
     Operand(u32),
     Result(u32),
+    ScalarU32(u32),
+    ScalarU64(u64),
+    ScalarF32Bits(u32),
+    ScalarF64Bits(u64),
 }
 
 /// Compiled device code payload emitted for `xla::gpu::CustomKernelThunk`.
@@ -299,7 +304,7 @@ pub struct CompileKernelResponse {
     pub block_dims: [u32; 3],
     pub cluster_dims: [u32; 3],
     pub shared_memory_bytes: u32,
-    pub buffer_arg_bindings: Vec<BufferBinding>,
+    pub arg_bindings: Vec<KernelArgBinding>,
     pub zeroed_output_indices: Vec<u32>,
     pub use_pdl: bool,
     /// `Some(metrics)` for assembled CUBIN payloads; `None` for PTX-only compilation.
@@ -1057,20 +1062,36 @@ impl CompileKernelResponse {
         w.write_u32(self.shared_memory_bytes);
 
         let bind_count = check_count(
-            self.buffer_arg_bindings.len(),
+            self.arg_bindings.len(),
             MAX_TENSORS,
-            "buffer_arg_bindings",
+            "arg_bindings",
         )?;
         w.write_u32(bind_count);
-        for binding in &self.buffer_arg_bindings {
+        for binding in &self.arg_bindings {
             match *binding {
-                BufferBinding::Operand(idx) => {
+                KernelArgBinding::Operand(idx) => {
                     w.write_u8(0);
                     w.write_u32(idx);
                 }
-                BufferBinding::Result(idx) => {
+                KernelArgBinding::Result(idx) => {
                     w.write_u8(1);
                     w.write_u32(idx);
+                }
+                KernelArgBinding::ScalarU32(val) => {
+                    w.write_u8(2);
+                    w.write_u32(val);
+                }
+                KernelArgBinding::ScalarU64(val) => {
+                    w.write_u8(3);
+                    w.write_u64(val);
+                }
+                KernelArgBinding::ScalarF32Bits(bits) => {
+                    w.write_u8(4);
+                    w.write_u32(bits);
+                }
+                KernelArgBinding::ScalarF64Bits(bits) => {
+                    w.write_u8(5);
+                    w.write_u64(bits);
                 }
             }
         }
@@ -1116,19 +1137,23 @@ impl CompileKernelResponse {
         let cluster_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
         let shared_memory_bytes = r.read_u32()?;
 
-        let bind_count = r.read_bounded_count(MAX_TENSORS, 5, "buffer_arg_bindings")?;
-        let mut buffer_arg_bindings = Vec::with_capacity(bind_count);
+        let bind_count = r.read_bounded_count(MAX_TENSORS, 5, "arg_bindings")?;
+        let mut arg_bindings = Vec::with_capacity(bind_count);
         for _ in 0..bind_count {
             let binding = match r.read_u8()? {
-                0 => BufferBinding::Operand(r.read_u32()?),
-                1 => BufferBinding::Result(r.read_u32()?),
+                0 => KernelArgBinding::Operand(r.read_u32()?),
+                1 => KernelArgBinding::Result(r.read_u32()?),
+                2 => KernelArgBinding::ScalarU32(r.read_u32()?),
+                3 => KernelArgBinding::ScalarU64(r.read_u64()?),
+                4 => KernelArgBinding::ScalarF32Bits(r.read_u32()?),
+                5 => KernelArgBinding::ScalarF64Bits(r.read_u64()?),
                 other => {
                     return Err(XlaError::Wire(format!(
-                        "unknown BufferBinding tag {other}"
+                        "unknown KernelArgBinding tag {other}"
                     )));
                 }
             };
-            buffer_arg_bindings.push(binding);
+            arg_bindings.push(binding);
         }
 
         let zero_count = r.read_bounded_count(MAX_TENSORS, 4, "zeroed_output_indices")?;
@@ -1155,7 +1180,7 @@ impl CompileKernelResponse {
             block_dims,
             cluster_dims,
             shared_memory_bytes,
-            buffer_arg_bindings,
+            arg_bindings,
             zeroed_output_indices,
             use_pdl,
             metrics,

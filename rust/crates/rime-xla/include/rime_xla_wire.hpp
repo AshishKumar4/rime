@@ -104,14 +104,18 @@ struct CompileKernelRequest {
   std::optional<std::string> scratch_dir;
 };
 
-enum class BufferBindingKind : uint8_t {
+enum class KernelArgBindingKind : uint8_t {
   kOperand = 0,
   kResult = 1,
+  kScalarU32 = 2,
+  kScalarU64 = 3,
+  kScalarF32Bits = 4,
+  kScalarF64Bits = 5,
 };
 
-struct BufferBinding {
-  BufferBindingKind kind = BufferBindingKind::kOperand;
-  uint32_t index = 0;
+struct KernelArgBinding {
+  KernelArgBindingKind kind = KernelArgBindingKind::kOperand;
+  uint64_t value = 0;
 };
 
 enum class PayloadKind : uint8_t {
@@ -133,7 +137,7 @@ struct CompileKernelResponse {
   std::array<uint32_t, 3> block_dims{};
   std::array<uint32_t, 3> cluster_dims{};
   uint32_t shared_memory_bytes = 0;
-  std::vector<BufferBinding> buffer_arg_bindings;
+  std::vector<KernelArgBinding> arg_bindings;
   std::vector<uint32_t> zeroed_output_indices;
   bool use_pdl = false;
   std::optional<KernelMetrics> metrics;
@@ -626,19 +630,22 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
 
   size_t bind_count = 0;
   if (!r.ReadBoundedCount(kMaxTensors, 5, bind_count, err)) return false;
-  out.buffer_arg_bindings.clear();
-  out.buffer_arg_bindings.reserve(bind_count);
+  out.arg_bindings.clear();
+  out.arg_bindings.reserve(bind_count);
   for (size_t i = 0; i < bind_count; ++i) {
     uint8_t kind = 0;
-    uint32_t idx = 0;
     if (!r.ReadU8(kind, err)) return false;
-    if (!r.ReadU32(idx, err)) return false;
-    if (kind == 0) {
-      out.buffer_arg_bindings.push_back({BufferBindingKind::kOperand, idx});
-    } else if (kind == 1) {
-      out.buffer_arg_bindings.push_back({BufferBindingKind::kResult, idx});
+    if (kind == 0 || kind == 1 || kind == 2 || kind == 4) {
+      uint32_t v32 = 0;
+      if (!r.ReadU32(v32, err)) return false;
+      out.arg_bindings.push_back(
+          {static_cast<KernelArgBindingKind>(kind), static_cast<uint64_t>(v32)});
+    } else if (kind == 3 || kind == 5) {
+      uint64_t v64 = 0;
+      if (!r.ReadU64(v64, err)) return false;
+      out.arg_bindings.push_back({static_cast<KernelArgBindingKind>(kind), v64});
     } else {
-      err = "unknown BufferBinding tag";
+      err = "unknown KernelArgBinding tag";
       return false;
     }
   }

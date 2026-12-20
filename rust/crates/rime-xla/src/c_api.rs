@@ -148,7 +148,7 @@ mod tests {
     use super::*;
     use crate::plan::COMPOSITE_GEMM_BF16_LEAF;
     use crate::wire::{
-        ArchSuffix, AttrValue, BufferBinding, CompileKernelResponse, CompiledKernelPayload,
+        ArchSuffix, AttrValue, CompileKernelResponse, CompiledKernelPayload, KernelArgBinding,
         DeviceTarget, Dtype, OutputAlias, RegionPlanResponse, TensorDesc,
     };
     use crate::RIME_XLA_CUSTOM_CALL_TARGET;
@@ -299,11 +299,11 @@ mod tests {
         assert_eq!(kresp.shared_memory_bytes, 1024);
         assert_eq!(kresp.metrics, None);
         assert_eq!(
-            kresp.buffer_arg_bindings,
+            kresp.arg_bindings,
             vec![
-                BufferBinding::Operand(0),
-                BufferBinding::Operand(1),
-                BufferBinding::Result(0),
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Operand(1),
+                KernelArgBinding::Result(0),
             ]
         );
         let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {

@@ -20,10 +20,11 @@ use crate::plan::{
     COMPOSITE_GEMM_BF16_LEAF, check_bf16_matrix_byte_bounds, driver_ptx_supports_target,
     supports_bf16_gemm_leaf, validated_gemm_leaf_grid_dims,
 };
+use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
 use crate::XlaError;
 use crate::wire::{
-    AccumulateMode, BufferBinding, CompileKernelRequest, CompileKernelResponse,
-    CompiledKernelPayload, Dtype, KernelMetrics, KernelPlan, OutputAlias, TensorDesc,
+    AccumulateMode, CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload, Dtype,
+    KernelArgBinding, KernelMetrics, KernelPlan, OutputAlias, TensorDesc,
 };
 
 /// Validated physical layouts for finalized BF16 GEMM operands `A` and `B`.
@@ -183,6 +184,9 @@ pub const fn derive_gemm_leaf_meta(
 
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
+    if req.backend_config.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
+        return compile_rows_kernel(req);
+    }
     let target_sm = req.target.to_target_sm().ok_or_else(|| {
         XlaError::Verification(format!(
             "unsupported CUDA target sm_{}.{} ({:?})",
@@ -271,14 +275,58 @@ fn compile_gemm_bf16_leaf(
     let entry_symbol = format!("rime_gemm_bf16_xla_{}", &symbol_hex[..16]);
 
     let ptx = emit_gemm_bf16_leaf_specialized_ptx(target_sm, &entry_symbol, meta)?;
+    let (payload, metrics) = assemble_or_wrap_ptx(ptx, target_sm, &entry_symbol, req)?;
 
-    let (payload, metrics) = match (&req.ptxas_path, &req.scratch_dir) {
-        (None, _) => (CompiledKernelPayload::Ptx(ptx), None),
-        (Some(_), None) => {
-            return Err(XlaError::Verification(
-                "ptxas_path requires an explicit scratch_dir".into(),
-            ));
-        }
+    let block_dims = [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1];
+    let cluster_dims = [0, 0, 0];
+    let shared_memory_bytes = GEMM_LEAF_SMEM_BYTES;
+    let arg_bindings = vec![
+        KernelArgBinding::Operand(0),
+        KernelArgBinding::Operand(1),
+        KernelArgBinding::Result(0),
+    ];
+    let zeroed_output_indices = Vec::new();
+    let use_pdl = false;
+
+    let kernel_digest = compute_kernel_digest(
+        target_sm,
+        &entry_symbol,
+        &payload,
+        grid_dims,
+        block_dims,
+        cluster_dims,
+        shared_memory_bytes,
+        &arg_bindings,
+        &zeroed_output_indices,
+        use_pdl,
+    );
+
+    Ok(CompileKernelResponse {
+        kernel_digest,
+        entry_symbol,
+        payload,
+        grid_dims,
+        block_dims,
+        cluster_dims,
+        shared_memory_bytes,
+        arg_bindings,
+        zeroed_output_indices,
+        use_pdl,
+        metrics,
+    })
+}
+
+pub(crate) fn assemble_or_wrap_ptx(
+    ptx: String,
+    target_sm: TargetSm,
+    entry_symbol: &str,
+    req: &CompileKernelRequest,
+) -> Result<(CompiledKernelPayload, Option<KernelMetrics>), XlaError> {
+    match (&req.ptxas_path, &req.scratch_dir) {
+        (None, _) => Ok((CompiledKernelPayload::Ptx(ptx), None)),
+        (Some(_), None) => Err(XlaError::Verification(
+            "ptxas_path requires an explicit scratch_dir".into(),
+        )),
         (Some(ptxas_path), Some(scratch_dir)) => {
             let assembled = assemble_ptx(
                 &ptx,
@@ -314,53 +362,15 @@ fn compile_gemm_bf16_leaf(
                     kinfo.frame_bytes
                 )));
             }
-            (
+            Ok((
                 CompiledKernelPayload::Cubin(assembled.cubin),
                 Some(KernelMetrics {
                     registers: kinfo.registers,
                     frame_bytes: kinfo.frame_bytes,
                 }),
-            )
+            ))
         }
-    };
-
-    let block_dims = [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1];
-    let cluster_dims = [0, 0, 0];
-    let shared_memory_bytes = GEMM_LEAF_SMEM_BYTES;
-    let buffer_arg_bindings = vec![
-        BufferBinding::Operand(0),
-        BufferBinding::Operand(1),
-        BufferBinding::Result(0),
-    ];
-    let zeroed_output_indices = Vec::new();
-    let use_pdl = false;
-
-    let kernel_digest = compute_kernel_digest(
-        target_sm,
-        &entry_symbol,
-        &payload,
-        grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        &buffer_arg_bindings,
-        &zeroed_output_indices,
-        use_pdl,
-    );
-
-    Ok(CompileKernelResponse {
-        kernel_digest,
-        entry_symbol,
-        payload,
-        grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        buffer_arg_bindings,
-        zeroed_output_indices,
-        use_pdl,
-        metrics,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -479,7 +489,7 @@ fn gemm_symbol_digest(target_sm: TargetSm, meta: GemmLeafMeta) -> [u8; 32] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_kernel_digest(
+pub(crate) fn compute_kernel_digest(
     target_sm: TargetSm,
     entry_symbol: &str,
     payload: &CompiledKernelPayload,
@@ -487,11 +497,11 @@ fn compute_kernel_digest(
     block_dims: [u32; 3],
     cluster_dims: [u32; 3],
     shared_memory_bytes: u32,
-    buffer_arg_bindings: &[BufferBinding],
+    arg_bindings: &[KernelArgBinding],
     zeroed_output_indices: &[u32],
     use_pdl: bool,
 ) -> [u8; 32] {
-    let mut dw = DigestWriter::new(b"rime.xla.kernel.v1");
+    let mut dw = DigestWriter::new(b"rime.xla.kernel.v2");
     dw.write_u16(target_sm.as_u16());
     dw.write_str(entry_symbol);
     match payload {
@@ -514,16 +524,32 @@ fn compute_kernel_digest(
         dw.write_u32(d);
     }
     dw.write_u32(shared_memory_bytes);
-    dw.write_u32(buffer_arg_bindings.len() as u32);
-    for b in buffer_arg_bindings {
+    dw.write_u32(arg_bindings.len() as u32);
+    for b in arg_bindings {
         match *b {
-            BufferBinding::Operand(i) => {
+            KernelArgBinding::Operand(i) => {
                 dw.write_u8(0);
                 dw.write_u32(i);
             }
-            BufferBinding::Result(i) => {
+            KernelArgBinding::Result(i) => {
                 dw.write_u8(1);
                 dw.write_u32(i);
+            }
+            KernelArgBinding::ScalarU32(v) => {
+                dw.write_u8(2);
+                dw.write_u32(v);
+            }
+            KernelArgBinding::ScalarU64(v) => {
+                dw.write_u8(3);
+                dw.write_u64(v);
+            }
+            KernelArgBinding::ScalarF32Bits(v) => {
+                dw.write_u8(4);
+                dw.write_u32(v);
+            }
+            KernelArgBinding::ScalarF64Bits(v) => {
+                dw.write_u8(5);
+                dw.write_u64(v);
             }
         }
     }
