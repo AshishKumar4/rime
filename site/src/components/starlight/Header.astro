@@ -64,22 +64,37 @@ const nav = [
 		align-items: center;
 	}
 	.sections a {
-		padding: 0.3rem 0.65rem;
-		border-radius: 0.375rem;
-		font-size: 0.875rem;
-		font-weight: 500;
 		color: var(--sl-color-gray-2);
 		text-decoration: none;
-		transition: color 140ms ease, background-color 140ms ease;
+		font-size: 0.875rem;
+		font-weight: 500;
+		padding: 0.35rem 0.6rem;
+		border-radius: 0.4rem;
+		white-space: nowrap;
 	}
 	.sections a:hover,
 	.sections a[aria-current='true'] {
 		color: var(--sl-color-white);
-		background-color: var(--rime-surface-raised);
+		background: var(--sl-color-gray-6);
 	}
 	.right-group,
 	.social-icons {
-		gap: 0.75rem;
+		gap: 1rem;
 		align-items: center;
+	}
+	.social-icons::after {
+		content: '';
+		height: 2rem;
+		border-inline-end: 1px solid var(--sl-color-gray-5);
+	}
+	@media (min-width: 50rem) {
+		.header {
+			display: grid;
+			grid-template-columns: auto 1fr auto;
+			align-content: center;
+		}
+		.header > :nth-child(2) {
+			justify-content: flex-end;
+		}
 	}
 </style>

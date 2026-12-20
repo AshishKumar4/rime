@@ -156,3 +156,25 @@ h1#_top {
 	font-weight: 600;
 	border-bottom-color: var(--sl-color-gray-4);
 }
+
+.header {
+	border-bottom: 1px solid var(--rime-rule);
+}
+
+header.header {
+	backdrop-filter: saturate(140%) blur(10px);
+	background: color-mix(in srgb, var(--sl-color-bg-nav) 88%, transparent);
+}
+
+.site-title img {
+	height: 1.6rem;
+	width: auto;
+}
+
+.site-title {
+	font-family: var(--rime-font-display);
+	font-weight: 640;
+	font-size: 1.3rem;
+	letter-spacing: -0.03em;
+	color: var(--sl-color-white);
+}
