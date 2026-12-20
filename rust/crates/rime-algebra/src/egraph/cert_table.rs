@@ -1874,14 +1874,15 @@ mod tests {
             check_cert(&stmt, &cert, table).map_err(|rej| rej.fault)
         };
 
-        // (a) Same-origin binding: `stepped(neg(s)) -> neg(stepped(s))` MUST succeed.
+        // (a) Same-origin binding: `stepped(neg(s)) -> neg(stepped(s))` MUST succeed at `Exact`
+        //     (`rs_phase_distribute`).
         let ok = run_claim(
             n_step_neg_s,
             n_neg_step_s,
             bind_row(n_sum, n_neg_s, n_step_neg_s, n_step_s, n_neg_step_s),
         )
         .expect("same-origin stepped(neg(s)) -> neg(stepped(s)) must pass check_cert");
-        assert_eq!(ok, vec![Level::Reorders]);
+        assert_eq!(ok, vec![Level::Exact]);
 
         // (b) RHS distinct-role substitution: `stepped(neg(s)) -> neg(stepped(m))` MUST be rejected.
         assert_eq!(

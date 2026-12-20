@@ -420,8 +420,10 @@ theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz nnz whole 
       cases p
       case IntegerPow =>
         by_cases hj : j.val = 0
-        · simp [respectsReals, hj, usize_eq_iff]
-        · simp [respectsReals, hj, usize_eq_iff]
+        · try rw [if_pos' (usize_eq_iff.mpr hj)]
+          simp [respectsReals, hj]
+        · try rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
+          simp [respectsReals, hj]
       all_goals simp [respectsReals]
     all_goals simp [respectsReals]
 
@@ -4026,7 +4028,7 @@ theorem div_reorders_of_no_neg_zero {stmt : Statement} {t : RuleTable} (M : Mode
     · exact Or.inr ⟨true, false, true, false, fun _ => hreal, (fun h => by cases h),
         fun _ => ⟨hnnzl, hnnzr⟩, (fun h => by cases h), rfl⟩
     · exact Or.inl (M.refl p)
-    · simp at hj
+    · simp at hj; omega
   · intro op hop' hph
     rw [hop] at hop'
     cases hop'

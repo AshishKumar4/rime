@@ -4441,10 +4441,11 @@ mod tests {
         let (_, stepped_sel_e) = sess
             .intern_node(CtorId::TermStepped, &[TypedArg::Term(sel)])
             .unwrap();
+        let mut cur2 = 0u32;
         let _ = saturate_ruleset(
             &mut sess.egraph,
             &derive["rs_phase_distribute"],
-            &mut cur,
+            &mut cur2,
             usize::MAX,
             usize::MAX,
             &mut buf,
