@@ -184,6 +184,8 @@ pub enum DimConstraint {
     EqArgDim { arg: u8, dim: u8 },
     DivArgDim { arg: u8, dim: u8, div: u16 },
     MulDivArgDim { arg: u8, dim: u8, mul: u16, div: u16 },
+    EqRetDim { ret: u8, dim: u8 },
+    AtLeast(u32),
 }
 
 /// Formal contract on one operand or result buffer.
@@ -212,6 +214,7 @@ pub enum GridDimRule {
     Fixed(u32),
     EqArgDim { arg: u8, dim: u8 },
     CeilDivArgDim { arg: u8, dim: u8, div: u32, mul: u32 },
+    EqRetDim { ret: u8, dim: u8 },
 }
 
 /// Explicit buffer aliasing permission between operand `arg_index` and result `ret_index`.
@@ -384,6 +387,11 @@ impl FormalKernelAbi {
                             return Err("DimConstraint::MulDivArgDim out of range".into());
                         }
                     }
+                    DimConstraint::EqRetDim { ret, dim } => {
+                        if ret >= n_rets || dim >= 4 {
+                            return Err("DimConstraint::EqRetDim out of range".into());
+                        }
+                    }
                     DimConstraint::MultipleOf(m) | DimConstraint::LogicalMultipleOf(m) => {
                         if m == 0 {
                             return Err("DimConstraint multiple divisor must be > 0".into());
@@ -392,6 +400,11 @@ impl FormalKernelAbi {
                     DimConstraint::Fixed(c) | DimConstraint::LogicalFixed(c) => {
                         if c == 0 {
                             return Err("DimConstraint fixed extent must be > 0".into());
+                        }
+                    }
+                    DimConstraint::AtLeast(min) => {
+                        if min == 0 {
+                            return Err("DimConstraint minimum extent must be > 0".into());
                         }
                     }
                     DimConstraint::AnyPos => {}
@@ -418,6 +431,11 @@ impl FormalKernelAbi {
                 GridDimRule::CeilDivArgDim { arg, dim, div, mul } => {
                     if arg >= n_args || dim >= 4 || div == 0 || mul == 0 {
                         return Err("GridDimRule::CeilDivArgDim out of range".into());
+                    }
+                }
+                GridDimRule::EqRetDim { ret, dim } => {
+                    if ret >= n_rets || dim >= 4 {
+                        return Err("GridDimRule::EqRetDim out of range".into());
                     }
                 }
             }
@@ -462,6 +480,15 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
             out.push(dim);
             out.extend_from_slice(&mul.to_le_bytes());
             out.extend_from_slice(&div.to_le_bytes());
+        }
+        DimConstraint::EqRetDim { ret, dim } => {
+            out.push(8);
+            out.push(ret);
+            out.push(dim);
+        }
+        DimConstraint::AtLeast(min) => {
+            out.push(9);
+            out.extend_from_slice(&min.to_le_bytes());
         }
     }
 }
@@ -516,6 +543,11 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                 out.push(dim);
                 out.extend_from_slice(&div.to_le_bytes());
                 out.extend_from_slice(&mul.to_le_bytes());
+            }
+            GridDimRule::EqRetDim { ret, dim } => {
+                out.push(3);
+                out.push(ret);
+                out.push(dim);
             }
         }
     }
@@ -653,6 +685,11 @@ impl<'a> AbiCursor<'a> {
                 mul: self.read_u16()?,
                 div: self.read_u16()?,
             }),
+            8 => Ok(DimConstraint::EqRetDim {
+                ret: self.read_u8()?,
+                dim: self.read_u8()?,
+            }),
+            9 => Ok(DimConstraint::AtLeast(self.read_u32()?)),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
     }
@@ -723,6 +760,10 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
                 dim: cur.read_u8()?,
                 div: cur.read_u32()?,
                 mul: cur.read_u32()?,
+            },
+            3 => GridDimRule::EqRetDim {
+                ret: cur.read_u8()?,
+                dim: cur.read_u8()?,
             },
             tag => return Err(format!("unknown GridDimRule tag {tag}")),
         };
@@ -1027,6 +1068,7 @@ fn check_buffer_against_spec(
     contract: &BufferContract,
     spec: &FormalBufferSpec,
     arg_contracts: &[BufferContract],
+    ret_contracts: &[BufferContract],
     subbyte_fp4: bool,
 ) -> Result<(), String> {
     if (spec.dtype_mask & dtype_bit(contract.dtype)) == 0 {
@@ -1143,6 +1185,27 @@ fn check_buffer_against_spec(
                             ));
                         }
                     }
+                    DimConstraint::EqRetDim { ret, dim } => {
+                        let r = &ret_contracts[ret as usize];
+                        if dim >= r.rank {
+                            return Err(format!(
+                                "{label} dim[{d}] references missing ret[{ret}].dim[{dim}]"
+                            ));
+                        }
+                        let expected = r.dims[dim as usize];
+                        if val != expected {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} != ret[{ret}].dim[{dim}]={expected}"
+                            ));
+                        }
+                    }
+                    DimConstraint::AtLeast(min) => {
+                        if val < u64::from(min) {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} < required minimum {min}"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1209,6 +1272,7 @@ pub fn validate_stage4_launch_against_abi(
             c,
             spec,
             arg_contracts,
+            ret_contracts,
             abi.subbyte_fp4,
         )?;
     }
@@ -1218,6 +1282,7 @@ pub fn validate_stage4_launch_against_abi(
             c,
             spec,
             arg_contracts,
+            ret_contracts,
             abi.subbyte_fp4,
         )?;
     }
@@ -1233,6 +1298,7 @@ pub fn validate_stage4_launch_against_abi(
                     .checked_mul(u64::from(mul))
                     .ok_or_else(|| format!("grid[{axis}] overflow"))?
             }
+            GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
         };
         if u64::from(got) != expected {
             return Err(format!(

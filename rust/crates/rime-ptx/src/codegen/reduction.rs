@@ -15,6 +15,10 @@ use crate::codegen::ir::{
     PtxRegDecl, PtxType, align_up, audit_kernel_ir,
 };
 use crate::codegen::legalize::{IsaLegalityError, IsaRequest, legalize_nvidia_request};
+use crate::codegen::rows::primitives::{
+    ReduceOp as BlockReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32 as emit_load_to_f32,
+    emit_scalar_store_from_f32 as emit_store_from_f32,
+};
 
 /// Reduction algorithm family handled by the shared row/block reduction emitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,134 +167,6 @@ pub const fn validate_reduction_spec(
             warps_per_block: warps,
             smem_bytes,
         })
-    }
-}
-
-fn emit_load_to_f32(body: &mut Vec<String>, dst_f32: &str, ptr_u64: &str, io_dtype: ReductionIoDType) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.push(format!("ld.global.f32 {dst_f32}, [{ptr_u64}];"));
-        }
-        ReductionIoDType::Bf16 => {
-            body.push(format!("ld.global.u16 %uh0, [{ptr_u64}];"));
-            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
-            body.push("shl.b32 %r_cvt, %r_cvt, 16;".into());
-            body.push(format!("mov.b32 {dst_f32}, %r_cvt;"));
-        }
-        ReductionIoDType::F16 => {
-            body.push(format!("ld.global.b16 %h0, [{ptr_u64}];"));
-            body.push(format!("cvt.f32.f16 {dst_f32}, %h0;"));
-        }
-    }
-}
-
-fn emit_store_from_f32(
-    body: &mut Vec<String>,
-    ptr_u64: &str,
-    src_f32: &str,
-    io_dtype: ReductionIoDType,
-) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.push(format!("st.global.f32 [{ptr_u64}], {src_f32};"));
-        }
-        ReductionIoDType::Bf16 => {
-            body.push(format!("cvt.rn.bf16.f32 %h0, {src_f32};"));
-            body.push(format!("st.global.b16 [{ptr_u64}], %h0;"));
-        }
-        ReductionIoDType::F16 => {
-            body.push(format!("cvt.rn.f16.f32 %h0, {src_f32};"));
-            body.push(format!("st.global.b16 [{ptr_u64}], %h0;"));
-        }
-    }
-}
-
-/// Reduction operator + neutral identity for block-wide f32 warp-butterfly + SMEM reduction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockReduceOp {
-    Sum,
-    Max,
-    MaxNonNeg,
-}
-
-impl BlockReduceOp {
-    const fn inst(self) -> &'static str {
-        match self {
-            Self::Sum => "add.f32",
-            Self::Max | Self::MaxNonNeg => "max.f32",
-        }
-    }
-
-    const fn identity_hex(self) -> &'static str {
-        match self {
-            Self::Sum | Self::MaxNonNeg => "0f00000000",
-            Self::Max => "0fff800000",
-        }
-    }
-}
-
-/// Emits warp-butterfly (`shfl.sync.bfly.b32`) + shared-memory cross-warp reduction of `val_reg`
-/// into `out_reg` (broadcast to every thread in the CTA via SMEM slot `slot_offset`).
-fn emit_block_reduce_f32(
-    body: &mut Vec<String>,
-    val_reg: &str,
-    out_reg: &str,
-    op: BlockReduceOp,
-    warps: u32,
-    slot_offset: u32,
-    tag: &str,
-) {
-    let op_inst = op.inst();
-    let identity_hex = op.identity_hex();
-    body.push(format!("mov.f32 {out_reg}, {val_reg};"));
-    for delta in [16u32, 8, 4, 2, 1] {
-        body.push(format!("mov.b32 %b_shfl_in, {out_reg};"));
-        body.push(format!(
-            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-        ));
-        body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-        body.push(format!("{op_inst} {out_reg}, {out_reg}, %f_shfl;"));
-    }
-    if warps > 1 {
-        body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
-        body.push(format!("@!%p_lane0 bra L_{tag}_skip_smem_store;"));
-        body.push(format!("mad.lo.u32 %r_soff, %r_warp, 4, {slot_offset};"));
-        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push(format!("st.shared.f32 [%r_saddr], {out_reg};"));
-        body.push(format!("L_{tag}_skip_smem_store:"));
-        body.push("bar.sync 0;".into());
-
-        // Warp 0 reduces all `warps` partial values and writes final scalar to slot 0.
-        body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-        body.push(format!("@!%p_w0 bra L_{tag}_after_w0;"));
-        body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
-        body.push(format!("mov.f32 %f_wacc, {identity_hex};"));
-        body.push(format!("@!%p_inw bra L_{tag}_skip_wload;"));
-        body.push(format!("mad.lo.u32 %r_soff, %r_lane, 4, {slot_offset};"));
-        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_wacc, [%r_saddr];".into());
-        body.push(format!("L_{tag}_skip_wload:"));
-        let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
-        for delta in [16u32, 8, 4, 2, 1] {
-            if delta < warp_pow2 {
-                body.push("mov.b32 %b_shfl_in, %f_wacc;".into());
-                body.push(format!(
-                    "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-                ));
-                body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-                body.push(format!("{op_inst} %f_wacc, %f_wacc, %f_shfl;"));
-            }
-        }
-        body.push(format!("@!%p_lane0 bra L_{tag}_after_w0;"));
-        body.push(format!("add.u32 %r_saddr, %r_smem_base, {slot_offset};"));
-        body.push("st.shared.f32 [%r_saddr], %f_wacc;".into());
-        body.push(format!("L_{tag}_after_w0:"));
-        body.push("bar.sync 0;".into());
-        body.push(format!("add.u32 %r_saddr, %r_smem_base, {slot_offset};"));
-        body.push(format!("ld.shared.f32 {out_reg}, [%r_saddr];"));
-        // Prevent WAR hazards when a subsequent block reduction (e.g. dynamic FP8 absmax)
-        // reuses the same SMEM scratch slot before slower warps finish reading `out_reg`.
-        body.push("bar.sync 0;".into());
     }
 }
 

@@ -2265,6 +2265,140 @@ def codegen_emit_reduction_ptx(
     threads_per_block: int = 256,
     row_width_hint: int = 4096,
 ) -> GeneratedKernelDict: ...
+class RowLaunchPlanDict(TypedDict):
+    threads_per_block: int
+    warps_per_block: int
+    vec_elems: int
+    reduce_scratch_bytes: int
+    stage_smem_bytes: int
+    total_smem_bytes: int
+    min_cta_per_sm: int
+    cache_tier: str
+    persistent_ctas: int | None
+
+def codegen_plan_row_launch(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    width_hint: int = 2560,
+    staged_rows_count: int = 1,
+    gated: bool = False,
+    threads_per_block: int = 0,
+    rows: int = 0,
+    weight_period: int = 1,
+) -> RowLaunchPlanDict: ...
+def codegen_emit_row_norm_ptx(
+    target_sm: str,
+    kind: str = "rmsnorm",
+    io_dtype: str = "bf16",
+    backward: bool = False,
+    residual: str = "none",
+    gate_form: str = "none",
+    gate_activation: str = "silu",
+    epilogue: str = "plain",
+    has_weight: bool = True,
+    has_bias: bool = False,
+    weight_offset: bool = False,
+    after_cast: bool = False,
+    inverse_rounded: bool = False,
+    weight_first: bool = False,
+    weight_period: int = 1,
+    inject_group_size: int = 1,
+    has_stream_cotangent: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2560,
+) -> GeneratedKernelDict: ...
+def codegen_emit_swiglu_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    packed: bool = False,
+    backward: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 4096,
+) -> GeneratedKernelDict: ...
+def codegen_emit_mhc_collapsed_norm_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    streams: int = 4,
+    has_weight: bool = True,
+    weight_offset: bool = False,
+    after_cast: bool = False,
+    backward: bool = False,
+    has_read_cotangent: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2560,
+) -> GeneratedKernelDict: ...
+def codegen_emit_mhc_stream_mix_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    kind: str = "memory_blend",
+    streams: int = 4,
+    backward: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2560,
+) -> GeneratedKernelDict: ...
+def codegen_emit_sinkhorn_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    dim: int = 4,
+    iters: int = 20,
+    backward: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+) -> GeneratedKernelDict: ...
+def codegen_emit_mixed_sources_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    kind: str = "anchored",
+    sources: int = 4,
+    scaled: bool = True,
+    has_known: bool = False,
+    has_valid: bool = False,
+    shifted: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2560,
+) -> GeneratedKernelDict: ...
+def codegen_emit_block_quantize_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    format: str = "mxfp8",
+    transpose: bool = False,
+    tiled_scales: bool = False,
+    fused_gated_swiglu: bool = False,
+    keep_activation: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 128,
+) -> GeneratedKernelDict: ...
+def codegen_emit_router_ptx(
+    target_sm: str,
+    top_k: int = 8,
+    renormalize: bool = True,
+    emit_counts: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 128,
+) -> GeneratedKernelDict: ...
+def codegen_emit_gather_row_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    kind: str = "gather_sum",
+    routes: int = 8,
+    has_weights: bool = True,
+    has_initial: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 128,
+    row_width_hint: int = 2560,
+) -> GeneratedKernelDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,

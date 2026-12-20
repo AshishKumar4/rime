@@ -1,0 +1,645 @@
+//! Shared low-level PTX primitives for the Stage 4 `rows` family and `reduction.rs`.
+//!
+//! Single source of truth for 128-bit vectorized loads/stores (`v4.u32` / `v4.f32`), scalar
+//! non-power-of-2 tail loads/stores, exact cast-site rounding, fast-vs-accurate activations,
+//! warp/half-warp/CTA reductions, Blackwell 128×4 scale-tile addressing, and kernel finalization.
+
+use rime_facts::TargetSm;
+
+use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
+use crate::codegen::ir::{
+    GeneratedKernel, KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxRegDecl,
+    audit_kernel_ir,
+};
+use crate::codegen::legalize::{IsaLegalityError, IsaRequest, legalize_nvidia_request};
+use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::rows::plan::{GateActivation, RowSpecError};
+use crate::codegen::tma::BufferDType;
+
+/// Maps `ReductionIoDType` to canonical ABI `BufferDType`.
+pub const fn io_to_buffer_dtype(io: ReductionIoDType) -> BufferDType {
+    match io {
+        ReductionIoDType::F32 => BufferDType::F32,
+        ReductionIoDType::Bf16 => BufferDType::Bf16,
+        ReductionIoDType::F16 => BufferDType::F16,
+    }
+}
+
+/// Scalar load from global memory (`ptr_u64`) into `dst_f32` (uses `%uh0`, `%h0`, `%r_cvt`).
+pub fn emit_scalar_load_to_f32(
+    body: &mut Vec<String>,
+    dst_f32: &str,
+    ptr_u64: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("ld.global.f32 {dst_f32}, [{ptr_u64}];"));
+        }
+        ReductionIoDType::Bf16 => {
+            body.push(format!("ld.global.u16 %uh0, [{ptr_u64}];"));
+            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+            body.push("shl.b32 %r_cvt, %r_cvt, 16;".into());
+            body.push(format!("mov.b32 {dst_f32}, %r_cvt;"));
+        }
+        ReductionIoDType::F16 => {
+            body.push(format!("ld.global.b16 %h0, [{ptr_u64}];"));
+            body.push(format!("cvt.f32.f16 {dst_f32}, %h0;"));
+        }
+    }
+}
+
+/// Scalar store from `src_f32` to global memory (`ptr_u64`) (uses `%h0`).
+pub fn emit_scalar_store_from_f32(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    src_f32: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("st.global.f32 [{ptr_u64}], {src_f32};"));
+        }
+        ReductionIoDType::Bf16 => {
+            body.push(format!("cvt.rn.bf16.f32 %h0, {src_f32};"));
+            body.push(format!("st.global.b16 [{ptr_u64}], %h0;"));
+        }
+        ReductionIoDType::F16 => {
+            body.push(format!("cvt.rn.f16.f32 %h0, {src_f32};"));
+            body.push(format!("st.global.b16 [{ptr_u64}], %h0;"));
+        }
+    }
+}
+
+/// Scalar load from shared memory (`saddr_u32`) into `dst_f32`.
+pub fn emit_smem_scalar_load_to_f32(
+    body: &mut Vec<String>,
+    dst_f32: &str,
+    saddr_u32: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("ld.shared.f32 {dst_f32}, [{saddr_u32}];"));
+        }
+        ReductionIoDType::Bf16 => {
+            body.push(format!("ld.shared.u16 %uh0, [{saddr_u32}];"));
+            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+            body.push("shl.b32 %r_cvt, %r_cvt, 16;".into());
+            body.push(format!("mov.b32 {dst_f32}, %r_cvt;"));
+        }
+        ReductionIoDType::F16 => {
+            body.push(format!("ld.shared.b16 %h0, [{saddr_u32}];"));
+            body.push(format!("cvt.f32.f16 {dst_f32}, %h0;"));
+        }
+    }
+}
+
+/// Scalar store from `src_f32` to shared memory (`saddr_u32`).
+pub fn emit_smem_scalar_store_from_f32(
+    body: &mut Vec<String>,
+    saddr_u32: &str,
+    src_f32: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("st.shared.f32 [{saddr_u32}], {src_f32};"));
+        }
+        ReductionIoDType::Bf16 => {
+            body.push(format!("cvt.rn.bf16.f32 %h0, {src_f32};"));
+            body.push(format!("st.shared.b16 [{saddr_u32}], %h0;"));
+        }
+        ReductionIoDType::F16 => {
+            body.push(format!("cvt.rn.f16.f32 %h0, {src_f32};"));
+            body.push(format!("st.shared.b16 [{saddr_u32}], %h0;"));
+        }
+    }
+}
+
+fn emit_unpack_4xb32_to_8xf32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    let words = ["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"];
+    for (i, &w) in words.iter().enumerate() {
+        let lo = dsts[i * 2];
+        let hi = dsts[i * 2 + 1];
+        match io_dtype {
+            ReductionIoDType::Bf16 => {
+                body.push(format!("shl.b32 %b_cvt, {w}, 16;"));
+                body.push(format!("mov.b32 {lo}, %b_cvt;"));
+                body.push(format!("and.b32 %b_cvt, {w}, 0xffff0000;"));
+                body.push(format!("mov.b32 {hi}, %b_cvt;"));
+            }
+            ReductionIoDType::F16 => {
+                body.push(format!("mov.b32 {{%h0, %h1}}, {w};"));
+                body.push(format!("cvt.f32.f16 {lo}, %h0;"));
+                body.push(format!("cvt.f32.f16 {hi}, %h1;"));
+            }
+            ReductionIoDType::F32 => unreachable!(),
+        }
+    }
+}
+
+fn emit_pack_8xf32_to_4xb32(body: &mut Vec<String>, srcs: &[&str], io_dtype: ReductionIoDType) {
+    let words = ["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"];
+    for (i, &w) in words.iter().enumerate() {
+        let lo = srcs[i * 2];
+        let hi = srcs[i * 2 + 1];
+        match io_dtype {
+            ReductionIoDType::Bf16 => {
+                body.push(format!("cvt.rn.bf16.f32 %h0, {lo};"));
+                body.push(format!("cvt.rn.bf16.f32 %h1, {hi};"));
+                body.push(format!("mov.b32 {w}, {{%h0, %h1}};"));
+            }
+            ReductionIoDType::F16 => {
+                body.push(format!("cvt.rn.f16.f32 %h0, {lo};"));
+                body.push(format!("cvt.rn.f16.f32 %h1, {hi};"));
+                body.push(format!("mov.b32 {w}, {{%h0, %h1}};"));
+            }
+            ReductionIoDType::F32 => unreachable!(),
+        }
+    }
+}
+
+/// 128-bit coalesced global load into `4` (F32) or `8` (BF16/FP16) f32 registers.
+/// Caller must ensure `ptr_u64` is 16-byte aligned.
+pub fn emit_v4_global_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    ptr_u64: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "ld.global.v4.f32 {{{}, {}, {}, {}}}, [{ptr_u64}];",
+                dsts[0], dsts[1], dsts[2], dsts[3]
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            body.push(format!(
+                "ld.global.v4.b32 {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}}, [{ptr_u64}];"
+            ));
+            emit_unpack_4xb32_to_8xf32(body, dsts, io_dtype);
+        }
+    }
+}
+
+/// 128-bit coalesced global store from `4` (F32) or `8` (BF16/FP16) f32 registers.
+/// Caller must ensure `ptr_u64` is 16-byte aligned.
+pub fn emit_v4_global_store_from_f32(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "st.global.v4.f32 [{ptr_u64}], {{{}, {}, {}, {}}};",
+                srcs[0], srcs[1], srcs[2], srcs[3]
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            emit_pack_8xf32_to_4xb32(body, srcs, io_dtype);
+            body.push(format!(
+                "st.global.v4.b32 [{ptr_u64}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
+            ));
+        }
+    }
+}
+
+/// 128-bit shared-memory load into `4` (F32) or `8` (BF16/FP16) f32 registers.
+pub fn emit_v4_smem_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    saddr_u32: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{saddr_u32}];",
+                dsts[0], dsts[1], dsts[2], dsts[3]
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            body.push(format!(
+                "ld.shared.v4.b32 {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}}, [{saddr_u32}];"
+            ));
+            emit_unpack_4xb32_to_8xf32(body, dsts, io_dtype);
+        }
+    }
+}
+
+/// 128-bit shared-memory store from `4` (F32) or `8` (BF16/FP16) f32 registers.
+pub fn emit_v4_smem_store_from_f32(
+    body: &mut Vec<String>,
+    saddr_u32: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "st.shared.v4.f32 [{saddr_u32}], {{{}, {}, {}, {}}};",
+                srcs[0], srcs[1], srcs[2], srcs[3]
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            emit_pack_8xf32_to_4xb32(body, srcs, io_dtype);
+            body.push(format!(
+                "st.shared.v4.b32 [{saddr_u32}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
+            ));
+        }
+    }
+}
+
+/// Rounds `reg_f32` in place to `io_dtype` and widens back to `f32` (exact cast-site semantics).
+pub fn emit_round_to_io_f32(body: &mut Vec<String>, reg_f32: &str, io_dtype: ReductionIoDType) {
+    match io_dtype {
+        ReductionIoDType::F32 => {}
+        ReductionIoDType::Bf16 => {
+            body.push(format!("cvt.rn.bf16.f32 %h0, {reg_f32};"));
+            body.push("mov.b16 %uh0, %h0;".into());
+            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+            body.push("shl.b32 %r_cvt, %r_cvt, 16;".into());
+            body.push(format!("mov.b32 {reg_f32}, %r_cvt;"));
+        }
+        ReductionIoDType::F16 => {
+            body.push(format!("cvt.rn.f16.f32 %h0, {reg_f32};"));
+            body.push(format!("cvt.f32.f16 {reg_f32}, %h0;"));
+        }
+    }
+}
+
+/// Emits `sigmoid(x)` or `silu(x)` into `act_out` and optionally its derivative into `slope_out`.
+/// Uses `%f_sig_tmp`, `%f_one_m_sig`, `%p_sig_zero` as scratch; guards `x <= -88.0` -> `0.0` (no NaN at `-inf`).
+pub fn emit_gate_act_f32(
+    body: &mut Vec<String>,
+    x_reg: &str,
+    act_out: &str,
+    slope_out: Option<&str>,
+    act: GateActivation,
+    accurate: bool,
+) {
+    body.push(format!("setp.le.f32 %p_sig_zero, {x_reg}, 0fc2b00000;"));
+    body.push(format!("neg.f32 %f_sig_tmp, {x_reg};"));
+    body.push("mul.f32 %f_sig_tmp, %f_sig_tmp, 0f3fb8aa3b;".into()); // log2(e)
+    if accurate {
+        body.push("ex2.approx.f32 %f_sig_tmp, %f_sig_tmp;".into());
+        body.push("add.f32 %f_sig_tmp, %f_sig_tmp, 0f3f800000;".into());
+        body.push("div.rn.f32 %f_sig_tmp, 0f3f800000, %f_sig_tmp;".into());
+    } else {
+        body.push("ex2.approx.ftz.f32 %f_sig_tmp, %f_sig_tmp;".into());
+        body.push("add.f32 %f_sig_tmp, %f_sig_tmp, 0f3f800000;".into());
+        body.push("rcp.approx.ftz.f32 %f_sig_tmp, %f_sig_tmp;".into());
+    }
+    body.push("selp.f32 %f_sig_tmp, 0f00000000, %f_sig_tmp, %p_sig_zero;".into());
+    match act {
+        GateActivation::Sigmoid => {
+            body.push(format!("mov.f32 {act_out}, %f_sig_tmp;"));
+            if let Some(s_out) = slope_out {
+                if accurate {
+                    // Accurate `s(x) * s(-x)` avoids catastrophic `1 - s(x) == 0` cancellation for `x >= 16`.
+                    body.push(format!("setp.ge.f32 %p_sig_zero, {x_reg}, 0f42b00000;"));
+                    body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, 0f3fb8aa3b;"));
+                    body.push("ex2.approx.f32 %f_one_m_sig, %f_one_m_sig;".into());
+                    body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
+                    body.push("div.rn.f32 %f_one_m_sig, 0f3f800000, %f_one_m_sig;".into());
+                    body.push("selp.f32 %f_one_m_sig, 0f00000000, %f_one_m_sig, %p_sig_zero;".into());
+                    body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
+                } else {
+                    body.push("sub.f32 %f_one_m_sig, 0f3f800000, %f_sig_tmp;".into());
+                    body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
+                }
+            }
+        }
+        GateActivation::Silu => {
+            body.push(format!("mul.f32 {act_out}, {x_reg}, %f_sig_tmp;"));
+            body.push(format!(
+                "selp.f32 {act_out}, 0f00000000, {act_out}, %p_sig_zero;"
+            ));
+            if let Some(s_out) = slope_out {
+                if accurate {
+                    // Accurate `s(x) * (1 + x * s(-x))` with `x >= 88` guard preventing `inf * 0` NaN.
+                    body.push(format!("setp.ge.f32 %p_sig_zero, {x_reg}, 0f42b00000;"));
+                    body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, 0f3fb8aa3b;"));
+                    body.push("ex2.approx.f32 %f_one_m_sig, %f_one_m_sig;".into());
+                    body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
+                    body.push("div.rn.f32 %f_one_m_sig, 0f3f800000, %f_one_m_sig;".into());
+                    body.push("selp.f32 %f_one_m_sig, 0f00000000, %f_one_m_sig, %p_sig_zero;".into());
+                    body.push(format!("mul.f32 %f_one_m_sig, {x_reg}, %f_one_m_sig;"));
+                    body.push("selp.f32 %f_one_m_sig, 0f00000000, %f_one_m_sig, %p_sig_zero;".into());
+                    body.push("add.f32 %f_one_m_sig, %f_one_m_sig, 0f3f800000;".into());
+                    body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
+                    body.push(format!("setp.le.f32 %p_sig_zero, {x_reg}, 0fc2b00000;"));
+                    body.push(format!(
+                        "selp.f32 {s_out}, 0f00000000, {s_out}, %p_sig_zero;"
+                    ));
+                } else {
+                    body.push("sub.f32 %f_one_m_sig, 0f3f800000, %f_sig_tmp;".into());
+                    body.push(format!(
+                        "fma.rn.f32 %f_one_m_sig, {x_reg}, %f_one_m_sig, 0f3f800000;"
+                    ));
+                    body.push(format!("mul.f32 {s_out}, %f_sig_tmp, %f_one_m_sig;"));
+                    body.push(format!(
+                        "selp.f32 {s_out}, 0f00000000, {s_out}, %p_sig_zero;"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Reduction operator + neutral identity for warp/block f32 reductions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceOp {
+    Sum,
+    Max,
+    MaxNonNeg,
+}
+
+impl ReduceOp {
+    pub const fn inst(self) -> &'static str {
+        match self {
+            Self::Sum => "add.f32",
+            Self::Max | Self::MaxNonNeg => "max.f32",
+        }
+    }
+
+    pub const fn identity_hex(self) -> &'static str {
+        match self {
+            Self::Sum | Self::MaxNonNeg => "0f00000000",
+            Self::Max => "0fff800000",
+        }
+    }
+}
+
+/// Emits 32-lane warp-butterfly reduction (`shfl.sync.bfly.b32`) of `val_reg` into `out_reg`.
+pub fn emit_warp_reduce_f32(
+    body: &mut Vec<String>,
+    val_reg: &str,
+    out_reg: &str,
+    op: ReduceOp,
+) {
+    let inst = op.inst();
+    if out_reg != val_reg {
+        body.push(format!("mov.f32 {out_reg}, {val_reg};"));
+    }
+    for delta in [16u32, 8, 4, 2, 1] {
+        body.push(format!("mov.b32 %b_shfl_in, {out_reg};"));
+        body.push(format!(
+            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+        ));
+        body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
+        body.push(format!("{inst} {out_reg}, {out_reg}, %f_shfl;"));
+    }
+}
+
+/// Emits unsigned 32-bit max reduction across 32 lanes (`deltas = 16..1`) or 16 lanes (`deltas = 8..1`).
+/// Used by OCP MXFP8 (32-element block) and Blackwell NVFP4 (16-element block) to preserve NaN bit-order.
+pub fn emit_subwarp_max_u32(
+    body: &mut Vec<String>,
+    val_reg: &str,
+    out_reg: &str,
+    half_warp: bool,
+) {
+    if out_reg != val_reg {
+        body.push(format!("mov.u32 {out_reg}, {val_reg};"));
+    }
+    let deltas: &[u32] = if half_warp {
+        &[8, 4, 2, 1]
+    } else {
+        &[16, 8, 4, 2, 1]
+    };
+    for &delta in deltas {
+        body.push(format!("mov.b32 %b_shfl_in, {out_reg};"));
+        body.push(format!(
+            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+        ));
+        body.push("mov.b32 %r_shfl_u, %b_shfl_out;".into());
+        body.push(format!("max.u32 {out_reg}, {out_reg}, %r_shfl_u;"));
+    }
+}
+
+/// Emits warp-butterfly + shared-memory cross-warp reduction of `val_reg` into `out_reg`
+/// (broadcast to every thread in the CTA via `smem_base + slot_offset`), with WAR-safe barrier.
+pub fn emit_block_reduce_f32(
+    body: &mut Vec<String>,
+    val_reg: &str,
+    out_reg: &str,
+    op: ReduceOp,
+    warps: u32,
+    slot_offset: u32,
+    tag: &str,
+) {
+    let op_inst = op.inst();
+    let identity_hex = op.identity_hex();
+    emit_warp_reduce_f32(body, val_reg, out_reg, op);
+    if warps > 1 {
+        body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
+        body.push(format!("@!%p_lane0 bra L_{tag}_skip_sstore;"));
+        body.push(format!("mad.lo.u32 %r_soff, %r_warp, 4, {slot_offset};"));
+        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.push(format!("st.shared.f32 [%r_saddr], {out_reg};"));
+        body.push(format!("L_{tag}_skip_sstore:"));
+        body.push("bar.sync 0;".into());
+
+        body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
+        body.push(format!("@!%p_w0 bra L_{tag}_after_w0;"));
+        body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
+        body.push(format!("mov.f32 %f_wacc, {identity_hex};"));
+        body.push(format!("@!%p_inw bra L_{tag}_skip_wload;"));
+        body.push(format!("mad.lo.u32 %r_soff, %r_lane, 4, {slot_offset};"));
+        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.push("ld.shared.f32 %f_wacc, [%r_saddr];".into());
+        body.push(format!("L_{tag}_skip_wload:"));
+        let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
+        for delta in [16u32, 8, 4, 2, 1] {
+            if delta < warp_pow2 {
+                body.push("mov.b32 %b_shfl_in, %f_wacc;".into());
+                body.push(format!(
+                    "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+                ));
+                body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
+                body.push(format!("{op_inst} %f_wacc, %f_wacc, %f_shfl;"));
+            }
+        }
+        body.push(format!("@!%p_lane0 bra L_{tag}_after_w0;"));
+        body.push(format!("add.u32 %r_saddr, %r_smem_base, {slot_offset};"));
+        body.push("st.shared.f32 [%r_saddr], %f_wacc;".into());
+        body.push(format!("L_{tag}_after_w0:"));
+        body.push("bar.sync 0;".into());
+        body.push(format!("add.u32 %r_saddr, %r_smem_base, {slot_offset};"));
+        body.push(format!("ld.shared.f32 {out_reg}, [%r_saddr];"));
+        body.push("bar.sync 0;".into());
+    } else {
+        // `shfl.sync` carries no SMEM ordering; emit `bar.warp.sync` so cross-lane SMEM
+        // ownership changes (e.g. v4 staging -> scalar cvar/FP8 pass) are ordered on Volta+.
+        body.push("bar.warp.sync 0xffffffff;".into());
+    }
+}
+
+/// Emits Blackwell 128×4 block-scale tile byte offset (`mosaic_sm100.scale_tile_place`):
+/// `tile = (row >> 7) * (scales >> 2) + (scale >> 2)`
+/// `dst_row = (tile << 5) + (row & 31)`
+/// `dst_col = (((row >> 5) & 3) << 2) + (scale & 3)`
+/// `dst_u64 = (dst_row << 4) + dst_col`
+/// Uses `%r_st0..%r_st3` as scratch registers.
+pub fn emit_scale_tile_byte_offset(
+    body: &mut Vec<String>,
+    dst_u64: &str,
+    row_u32: &str,
+    scale_u32: &str,
+    scales_u32: &str,
+) {
+    body.push(format!("shr.u32 %r_st0, {row_u32}, 7;"));
+    body.push(format!("shr.u32 %r_st1, {scales_u32}, 2;"));
+    body.push(format!("shr.u32 %r_st2, {scale_u32}, 2;"));
+    body.push("mad.lo.u32 %r_st0, %r_st0, %r_st1, %r_st2;".into()); // tile
+    body.push("shl.b32 %r_st0, %r_st0, 5;".into()); // tile * 32
+    body.push(format!("and.b32 %r_st1, {row_u32}, 31;")); // row % 32
+    body.push("add.u32 %r_st0, %r_st0, %r_st1;".into()); // dst_row
+    body.push(format!("shr.u32 %r_st1, {row_u32}, 5;"));
+    body.push("and.b32 %r_st1, %r_st1, 3;".into());
+    body.push("shl.b32 %r_st1, %r_st1, 2;".into()); // ((row / 32) % 4) * 4
+    body.push(format!("and.b32 %r_st2, {scale_u32}, 3;")); // scale % 4
+    body.push("add.u32 %r_st1, %r_st1, %r_st2;".into()); // dst_col
+    body.push("cvt.u64.u32 %rd_st_tmp, %r_st0;".into());
+    body.push("shl.b64 %rd_st_tmp, %rd_st_tmp, 4;".into());
+    body.push(format!("cvt.u64.u32 {dst_u64}, %r_st1;"));
+    body.push(format!("add.u64 {dst_u64}, %rd_st_tmp, {dst_u64};"));
+}
+
+/// Normalizes compound PTX body items (inline `L_...:` labels and `;`-separated statements)
+/// into one label or one instruction per line so `audit_kernel_ir` checks every label, branch
+/// target, register, and directive uniformly.
+fn normalize_ptx_body(body: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(body.len());
+    for raw_item in body {
+        for raw_line in raw_item.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                out.push(trimmed.to_string());
+                continue;
+            }
+            let mut rest = trimmed.split("//").next().unwrap_or("").trim();
+            while !rest.is_empty() {
+                let bytes = rest.as_bytes();
+                if !bytes[0].is_ascii_digit()
+                    && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_' || bytes[0] == b'$')
+                {
+                    let mut end = 1usize;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'_'
+                            || bytes[end] == b'$')
+                    {
+                        end += 1;
+                    }
+                    if end < bytes.len()
+                        && bytes[end] == b':'
+                        && bytes.get(end + 1) != Some(&b':')
+                    {
+                        out.push(rest[..=end].to_string());
+                        rest = rest[end + 1..].trim_start();
+                        continue;
+                    }
+                }
+                if let Some(semi) = rest.find(';') {
+                    let stmt = rest[..=semi].trim();
+                    if !stmt.is_empty() {
+                        out.push(stmt.to_string());
+                    }
+                    rest = rest[semi + 1..].trim_start();
+                } else {
+                    out.push(rest.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Shared finalizer for every Stage 4 `rows` kernel: legalizes ISA request against `rime-facts`,
+/// audits structured PTX IR (`audit_kernel_ir`), emits text, and cross-checks `.visible .entry`
+/// against `formal_abi` (`verify_ptx_header_matches_abi`).
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_row_kernel(
+    target_sm: TargetSm,
+    io_dtype: ReductionIoDType,
+    smem_bytes: u32,
+    threads_per_block: u32,
+    min_cta_per_sm: u32,
+    uses_pdl: bool,
+    kernel_name: String,
+    params: Vec<PtxParam>,
+    extern_shared_sym: Option<String>,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+    mut formal_abi: FormalKernelAbi,
+) -> Result<GeneratedKernel, RowSpecError> {
+    let body = normalize_ptx_body(body);
+    let legalize_req = IsaRequest {
+        target_sm,
+        mma_dtype: io_dtype.to_mma_dtype(),
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes,
+        tmem_columns: 0,
+        threads_per_block,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl,
+    };
+    let plan = legalize_nvidia_request(legalize_req).map_err(RowSpecError::Legalize)?;
+    let kernel = PtxKernel {
+        name: kernel_name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads_per_block, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(min_cta_per_sm),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym,
+        reg_decls,
+        body,
+    };
+    audit_kernel_ir(&kernel).map_err(|_| RowSpecError::AuditFailed)?;
+    let module = PtxModule {
+        ptx_version: plan.ptx_version,
+        target_sm,
+        kernels: vec![kernel],
+    };
+    let ptx_text = module
+        .emit_text()
+        .map_err(|_| RowSpecError::Legalize(IsaLegalityError::NotCudaTarget))?;
+    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
+        .map_err(|_| RowSpecError::AuditFailed)?;
+    Ok(GeneratedKernel {
+        plan,
+        smem_bytes,
+        tmem_columns: 0,
+        threads_per_block,
+        uses_tma: false,
+        formal_abi,
+        module,
+        ptx_text,
+    })
+}

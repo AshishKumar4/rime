@@ -2361,14 +2361,24 @@ def codegen.legalize.legalize_nvidia_request_with_facts
       codegen.legalize.LegalizedIsaPlan (core.convert.FromSame
       codegen.legalize.IsaLegalityError) residual
 
+/-- [rime_ptx::codegen::reduction::{rime_ptx::codegen::reduction::ReductionIoDType}::element_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 67:4-72:5
+    Visibility: public -/
+def codegen.reduction.ReductionIoDType.element_bytes
+  (self : codegen.reduction.ReductionIoDType) : Result Std.U32 := do
+  match self with
+  | codegen.reduction.ReductionIoDType.F32 => ok 4#u32
+  | codegen.reduction.ReductionIoDType.Bf16 => ok 2#u32
+  | codegen.reduction.ReductionIoDType.F16 => ok 2#u32
+
 /-- [rime_ptx::codegen::reduction::supports_fp8_cvt]:
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 129:0-131:1 -/
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 133:0-135:1 -/
 def codegen.reduction.supports_fp8_cvt
   (sm : rime_facts.TargetSm) : Result Bool := do
   codegen.legalize.dtype_supported_on sm codegen.ir.MmaDType.F8E4M3
 
 /-- [rime_ptx::codegen::reduction::validate_reduction_spec]:
-    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 134:0-167:1
+    Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 138:0-171:1
     Visibility: public -/
 def codegen.reduction.validate_reduction_spec
   (spec : codegen.reduction.ReductionSpec) :
@@ -2829,6 +2839,2635 @@ def codegen.reduction.validate_reduction_spec
     else
       ok (core.result.Result.Err
         codegen.reduction.ReductionSpecError.ThreadsNotWarpMultiple)
+
+/-- [rime_ptx::codegen::rows::plan::ROW_UNGATED_TWO_WARP_MAX_COLS]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 17:0-17:52
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.ROW_UNGATED_TWO_WARP_MAX_COLS : Std.U32 := 2560#u32
+
+/-- [rime_ptx::codegen::rows::plan::ROW_CONTROL_REGISTERS]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 19:0-19:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.ROW_CONTROL_REGISTERS : Std.U32 := 48#u32
+
+/-- [rime_ptx::codegen::rows::plan::SINKHORN_WORKING_MATRICES]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 21:0-21:45
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.SINKHORN_WORKING_MATRICES : Std.U32 := 5#u32
+
+/-- [rime_ptx::codegen::rows::plan::MAX_FUSED_STREAMS]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 23:0-23:38
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.MAX_FUSED_STREAMS : Std.U32 := 16#u32
+
+/-- [rime_ptx::codegen::rows::plan::MAX_SINKHORN_DIM]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 25:0-25:36
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.MAX_SINKHORN_DIM : Std.U32 := 8#u32
+
+/-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::GateForm}::is_gated]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 187:4-189:5
+    Visibility: public -/
+def codegen.rows.plan.GateForm.is_gated
+  (self : codegen.rows.plan.GateForm) : Result Bool := do
+  let b ←
+    match self with
+    | codegen.rows.plan.GateForm.None => ok true
+    | codegen.rows.plan.GateForm.GateAfter => ok false
+    | codegen.rows.plan.GateForm.GateAfterRounded => ok false
+    | codegen.rows.plan.GateForm.GateFirst => ok false
+    | codegen.rows.plan.GateForm.GateFirstRounded => ok false
+  ok (¬ b)
+
+/-- [rime_ptx::codegen::rows::plan::{rime_ptx::codegen::rows::plan::GateForm}::is_gate_first]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 191:4-193:5
+    Visibility: public -/
+def codegen.rows.plan.GateForm.is_gate_first
+  (self : codegen.rows.plan.GateForm) : Result Bool := do
+  match self with
+  | codegen.rows.plan.GateForm.None => ok false
+  | codegen.rows.plan.GateForm.GateAfter => ok false
+  | codegen.rows.plan.GateForm.GateAfterRounded => ok false
+  | codegen.rows.plan.GateForm.GateFirst => ok true
+  | codegen.rows.plan.GateForm.GateFirstRounded => ok true
+
+/-- [rime_ptx::codegen::rows::plan::derive_row_warps]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 437:0-476:1
+    Visibility: public -/
+def codegen.rows.plan.derive_row_warps
+  (width_hint : Std.U32) (gated : Bool) (requested_threads : Std.U32)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result Std.U32 codegen.rows.plan.RowSpecError)
+  := do
+  if requested_threads > 0#u32
+  then
+    let b ← core.num.U32.is_multiple_of requested_threads 32#u32
+    if b
+    then
+      if requested_threads > facts.max_threads_per_block
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.ThreadsExceedHardwareLimit)
+      else
+        if requested_threads > 1024#u32
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.ThreadsExceedHardwareLimit)
+        else let i ← requested_threads / 32#u32
+             ok (core.result.Result.Ok i)
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.ThreadsNotWarpMultiple)
+  else
+    let desired_warps ←
+      if gated
+      then
+        if width_hint > 0#u32
+        then if width_hint <= 128#u32
+             then ok 2#u32
+             else ok 4#u32
+        else ok 4#u32
+      else
+        if width_hint > 0#u32
+        then
+          if width_hint <= 128#u32
+          then ok 1#u32
+          else
+            if width_hint > 0#u32
+            then
+              if width_hint <= codegen.rows.plan.ROW_UNGATED_TWO_WARP_MAX_COLS
+              then ok 2#u32
+              else ok 8#u32
+            else ok 8#u32
+        else
+          if width_hint > 0#u32
+          then
+            if width_hint <= codegen.rows.plan.ROW_UNGATED_TWO_WARP_MAX_COLS
+            then ok 2#u32
+            else ok 8#u32
+          else ok 8#u32
+    let max_warps ← facts.max_threads_per_block / 32#u32
+    if max_warps = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.ThreadsExceedHardwareLimit)
+    else
+      if desired_warps <= max_warps
+      then ok (core.result.Result.Ok desired_warps)
+      else ok (core.result.Result.Ok max_warps)
+
+/-- [rime_ptx::codegen::rows::plan::derive_row_launch_plan]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 486:0-539:1
+    Visibility: public -/
+def codegen.rows.plan.derive_row_launch_plan
+  (io_dtype : codegen.reduction.ReductionIoDType) (width_hint : Std.U32)
+  (staged_rows_count : Std.U32) (gated : Bool) (requested_threads : Std.U32)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  let r ←
+    codegen.rows.plan.derive_row_warps width_hint gated requested_threads facts
+  match r with
+  | core.result.Result.Ok w =>
+    let threads ← w * 32#u32
+    let elem_bytes ←
+      codegen.reduction.ReductionIoDType.element_bytes io_dtype
+    let vec_elems ← 16#u32 / elem_bytes
+    let i ← w * 8#u32
+    let reduce_scratch ← codegen.ir.align_up i 128#u32
+    if reduce_scratch > facts.max_smem_bytes
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+    else
+      let avail_stage ← facts.max_smem_bytes - reduce_scratch
+      let (stage_smem_bytes, cache_tier) ←
+        if width_hint = 0#u32
+        then ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
+        else
+          if staged_rows_count = 0#u32
+          then ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
+          else
+            do
+            let i1 ← lift (UScalar.cast .U64 width_hint)
+            let i2 ← lift (UScalar.cast .U64 elem_bytes)
+            let single_row_bytes ← i1 * i2
+            let i3 ← lift (UScalar.cast .U64 staged_rows_count)
+            let o ← lift (U64.checked_mul single_row_bytes i3)
+            match o with
+            | none => ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
+            | some row_bytes_u64 =>
+              let i4 ← lift (UScalar.cast .U64 avail_stage)
+              if row_bytes_u64 <= i4
+              then
+                let i5 ← lift (UScalar.cast .U32 row_bytes_u64)
+                let o1 ← codegen.ir.checked_align_up i5 128#u32
+                match o1 with
+                | none => ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
+                | some aligned =>
+                  if aligned <= avail_stage
+                  then
+                    ok (aligned, codegen.rows.plan.RowCacheTier.SmemStaged
+                      aligned)
+                  else ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
+              else ok (0#u32, codegen.rows.plan.RowCacheTier.Streaming)
+      let total_smem_bytes ← reduce_scratch + stage_smem_bytes
+      let i1 ← facts.max_smem_bytes / 2#u32
+      if threads <= 512#u32
+      then
+        let i2 ← threads * 2#u32
+        if i2 <= facts.resident_threads
+        then
+          if total_smem_bytes <= i1
+          then
+            ok (core.result.Result.Ok
+              {
+                threads_per_block := threads,
+                warps_per_block := w,
+                vec_elems,
+                reduce_scratch_bytes := reduce_scratch,
+                stage_smem_bytes,
+                total_smem_bytes,
+                min_cta_per_sm := 2#u32,
+                cache_tier
+              })
+          else
+            ok (core.result.Result.Ok
+              {
+                threads_per_block := threads,
+                warps_per_block := w,
+                vec_elems,
+                reduce_scratch_bytes := reduce_scratch,
+                stage_smem_bytes,
+                total_smem_bytes,
+                min_cta_per_sm := 1#u32,
+                cache_tier
+              })
+        else
+          ok (core.result.Result.Ok
+            {
+              threads_per_block := threads,
+              warps_per_block := w,
+              vec_elems,
+              reduce_scratch_bytes := reduce_scratch,
+              stage_smem_bytes,
+              total_smem_bytes,
+              min_cta_per_sm := 1#u32,
+              cache_tier
+            })
+      else
+        ok (core.result.Result.Ok
+          {
+            threads_per_block := threads,
+            warps_per_block := w,
+            vec_elems,
+            reduce_scratch_bytes := reduce_scratch,
+            stage_smem_bytes,
+            total_smem_bytes,
+            min_cta_per_sm := 1#u32,
+            cache_tier
+          })
+  | core.result.Result.Err e => ok (core.result.Result.Err e)
+
+/-- [rime_ptx::codegen::rows::plan::derive_persistent_ctas]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 543:0-578:1
+    Visibility: public -/
+def codegen.rows.plan.derive_persistent_ctas
+  (rows : Std.U32) (warps : Std.U32) (period : Std.U32)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result Std.U32 codegen.rows.plan.RowSpecError)
+  := do
+  if rows = 0#u32
+  then ok (core.result.Result.Err codegen.rows.plan.RowSpecError.ZeroRows)
+  else
+    if period = 0#u32
+    then ok (core.result.Result.Err codegen.rows.plan.RowSpecError.ZeroPeriod)
+    else
+      if warps = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidThreadsPerBlock)
+      else
+        if warps > 32#u32
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidThreadsPerBlock)
+        else
+          let by_warps ← 8#u32 / warps
+          let per_sm ← if by_warps > 2#u32
+                         then ok by_warps
+                         else ok 2#u32
+          let i ← lift (UScalar.cast .U64 facts.multiprocessors)
+          let i1 ← lift (UScalar.cast .U64 per_sm)
+          let total_slots ← i * i1
+          let i2 ← lift (UScalar.cast .U64 period)
+          let cap_groups_u64 ← total_slots / i2
+          let cap_groups ←
+            if cap_groups_u64 = 0#u64
+            then ok 1#u64
+            else ok cap_groups_u64
+          let i3 ← lift (UScalar.cast .U64 rows)
+          let i4 ← i3 - 1#u64
+          let i5 ← lift (UScalar.cast .U64 period)
+          let i6 ← i4 / i5
+          let row_groups ← i6 + 1#u64
+          let groups ←
+            if row_groups < cap_groups
+            then ok row_groups
+            else ok cap_groups
+          let i7 ← lift (UScalar.cast .U64 period)
+          let o ← lift (U64.checked_mul groups i7)
+          match o with
+          | none =>
+            ok (core.result.Result.Err codegen.rows.plan.RowSpecError.ZeroRows)
+          | some ctas =>
+            if ctas > 0#u64
+            then
+              let i8 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+              if ctas <= i8
+              then
+                let i9 ← lift (UScalar.cast .U32 ctas)
+                ok (core.result.Result.Ok i9)
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.ZeroRows)
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.ZeroRows)
+
+/-- [rime_ptx::codegen::rows::plan::derive_sinkhorn_plan]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 602:0-672:1
+    Visibility: public -/
+def codegen.rows.plan.derive_sinkhorn_plan
+  (dim : Std.U32) (iters : Std.U32) (backward : Bool) (warps : Std.U32)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.SinkhornPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if dim = 0#u32
+  then
+    ok (core.result.Result.Err
+      codegen.rows.plan.RowSpecError.InvalidSinkhornDim)
+  else
+    if dim > codegen.rows.plan.MAX_SINKHORN_DIM
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidSinkhornDim)
+    else
+      if iters = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidSinkhornIters)
+      else
+        if warps = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidThreadsPerBlock)
+        else
+          if warps > 32#u32
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidThreadsPerBlock)
+          else
+            let threads ← warps * 32#u32
+            if threads > facts.max_threads_per_block
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.ThreadsExceedHardwareLimit)
+            else
+              if threads > 1024#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.ThreadsExceedHardwareLimit)
+              else
+                let by_block ← facts.block_registers / threads
+                let per_thread_regs ←
+                  if facts.thread_registers < by_block
+                  then ok facts.thread_registers
+                  else ok by_block
+                if per_thread_regs < codegen.rows.plan.ROW_CONTROL_REGISTERS
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.SinkhornRegistersExceeded)
+                else
+                  let hh ← dim * dim
+                  let base_floats ←
+                    if backward
+                    then
+                      do
+                      let i ←
+                        codegen.rows.plan.SINKHORN_WORKING_MATRICES * hh
+                      let i1 ← 2#u32 * dim
+                      i + i1
+                    else ok hh
+                  let i ← threads * base_floats
+                  let base_smem ← i * 4#u32
+                  if base_smem > facts.max_smem_bytes
+                  then
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                  else
+                    let (kept_checkpoints, checkpoint_every) ←
+                      if backward
+                      then
+                        if iters = 1#u32
+                        then ok (0#u32, 1#u32)
+                        else
+                          do
+                          let rounds ← iters - 1#u32
+                          let i1 ← threads * hh
+                          let per_ckpt_smem ← i1 * 4#u32
+                          let avail_ckpt_smem ←
+                            facts.max_smem_bytes - base_smem
+                          let max_kept ← avail_ckpt_smem / per_ckpt_smem
+                          let used_kept ←
+                            if max_kept < rounds
+                            then ok max_kept
+                            else ok rounds
+                          if used_kept = 0#u32
+                          then ok (0#u32, rounds)
+                          else
+                            let i2 ← lift (UScalar.cast .U64 rounds)
+                            let i3 ← i2 - 1#u64
+                            let i4 ← lift (UScalar.cast .U64 used_kept)
+                            let i5 ← i3 / i4
+                            let stride ← i5 + 1#u64
+                            let i6 ← lift (UScalar.cast .U64 rounds)
+                            let i7 ← i6 - 1#u64
+                            let i8 ← i7 / stride
+                            let actual_kept ← i8 + 1#u64
+                            let i9 ← lift (UScalar.cast .U32 actual_kept)
+                            let i10 ← lift (UScalar.cast .U32 stride)
+                            ok (i9, i10)
+                      else ok (0#u32, 1#u32)
+                    let i1 ← kept_checkpoints * hh
+                    let per_thread_floats ← base_floats + i1
+                    let i2 ← threads * per_thread_floats
+                    let smem_bytes ← i2 * 4#u32
+                    let i3 ← facts.max_smem_bytes / 2#u32
+                    let fits_two ←
+                      if smem_bytes <= i3
+                      then
+                        if threads <= 512#u32
+                        then
+                          do
+                          let i4 ← threads * 2#u32
+                          ok (i4 <= facts.resident_threads)
+                        else ok false
+                      else ok false
+                    if fits_two
+                    then
+                      ok (core.result.Result.Ok
+                        {
+                          threads_per_block := threads,
+                          warps_per_block := warps,
+                          kept_checkpoints,
+                          checkpoint_every,
+                          per_thread_floats,
+                          smem_bytes,
+                          min_cta_per_sm := 2#u32
+                        })
+                    else
+                      ok (core.result.Result.Ok
+                        {
+                          threads_per_block := threads,
+                          warps_per_block := warps,
+                          kept_checkpoints,
+                          checkpoint_every,
+                          per_thread_floats,
+                          smem_bytes,
+                          min_cta_per_sm := 1#u32
+                        })
+
+/-- [rime_ptx::codegen::rows::plan::norm_stage_rows_count]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 674:0-680:1 -/
+def codegen.rows.plan.norm_stage_rows_count
+  (gate_form : codegen.rows.plan.GateForm)
+  (io_dtype : codegen.reduction.ReductionIoDType) :
+  Result Std.U32
+  := do
+  let b ← codegen.rows.plan.GateForm.is_gate_first gate_form
+  if b
+  then
+    let b1 ←
+      match io_dtype with
+      | codegen.reduction.ReductionIoDType.F32 => ok true
+      | codegen.reduction.ReductionIoDType.Bf16 => ok false
+      | codegen.reduction.ReductionIoDType.F16 => ok false
+    if b1
+    then ok 1#u32
+    else ok 2#u32
+  else ok 1#u32
+
+/-- [rime_ptx::codegen::rows::plan::validate_row_norm_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 683:0-712:1
+    Visibility: public -/
+def codegen.rows.plan.validate_row_norm_spec
+  (spec : codegen.rows.plan.RowNormSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.weight_period = 0#u32
+      then
+        ok (core.result.Result.Err codegen.rows.plan.RowSpecError.ZeroPeriod)
+      else
+        if spec.has_bias
+        then
+          let (rnk, b) ←
+            match spec.kind with
+            | codegen.rows.plan.RowNormKind.RmsNorm =>
+              ok (codegen.rows.plan.RowNormKind.RmsNorm, false)
+            | codegen.rows.plan.RowNormKind.LayerNorm =>
+              ok (codegen.rows.plan.RowNormKind.LayerNorm, true)
+          if b
+          then
+            let b1 ← codegen.rows.plan.GateForm.is_gated spec.gate_form
+            if b1
+            then
+              let b2 ←
+                match rnk with
+                | codegen.rows.plan.RowNormKind.RmsNorm => ok true
+                | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+              if b2
+              then
+                let b3 ←
+                  match spec.residual with
+                  | codegen.rows.plan.ResidualMode.None => ok false
+                  | codegen.rows.plan.ResidualMode.Add => ok false
+                  | codegen.rows.plan.ResidualMode.Injected => ok true
+                if b3
+                then
+                  if spec.inject_group_size = 0#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+                  else
+                    let b4 ←
+                      match spec.epilogue with
+                      | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                      | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                        ok true
+                    if b4
+                    then
+                      if facts.supports_fp8
+                      then
+                        let staged_rows ←
+                          codegen.rows.plan.norm_stage_rows_count
+                            spec.gate_form spec.io_dtype
+                        codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                          spec.row_width_hint staged_rows b1
+                          spec.threads_per_block facts
+                      else
+                        ok (core.result.Result.Err
+                          codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                    else
+                      let staged_rows ←
+                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                          spec.io_dtype
+                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                        spec.row_width_hint staged_rows b1
+                        spec.threads_per_block facts
+                else
+                  let b4 ←
+                    match spec.epilogue with
+                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                      ok true
+                  if b4
+                  then
+                    if facts.supports_fp8
+                    then
+                      let staged_rows ←
+                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                          spec.io_dtype
+                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                        spec.row_width_hint staged_rows b1
+                        spec.threads_per_block facts
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                  else
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b1 spec.threads_per_block
+                      facts
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
+            else
+              let b2 ←
+                match spec.residual with
+                | codegen.rows.plan.ResidualMode.None => ok false
+                | codegen.rows.plan.ResidualMode.Add => ok false
+                | codegen.rows.plan.ResidualMode.Injected => ok true
+              if b2
+              then
+                if spec.inject_group_size = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+                else
+                  let b3 ←
+                    match spec.epilogue with
+                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                      ok true
+                  if b3
+                  then
+                    if facts.supports_fp8
+                    then
+                      let staged_rows ←
+                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                          spec.io_dtype
+                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                        spec.row_width_hint staged_rows b1
+                        spec.threads_per_block facts
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                  else
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b1 spec.threads_per_block
+                      facts
+              else
+                let b3 ←
+                  match spec.epilogue with
+                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                    ok true
+                if b3
+                then
+                  if facts.supports_fp8
+                  then
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b1 spec.threads_per_block
+                      facts
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                else
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b1 spec.threads_per_block
+                    facts
+          else
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.BiasRequiresLayerNorm)
+        else
+          let b ← codegen.rows.plan.GateForm.is_gated spec.gate_form
+          if b
+          then
+            let b1 ←
+              match spec.kind with
+              | codegen.rows.plan.RowNormKind.RmsNorm => ok true
+              | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+            if b1
+            then
+              let b2 ←
+                match spec.residual with
+                | codegen.rows.plan.ResidualMode.None => ok false
+                | codegen.rows.plan.ResidualMode.Add => ok false
+                | codegen.rows.plan.ResidualMode.Injected => ok true
+              if b2
+              then
+                if spec.inject_group_size = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+                else
+                  let b3 ←
+                    match spec.epilogue with
+                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                      ok true
+                  if b3
+                  then
+                    if facts.supports_fp8
+                    then
+                      let staged_rows ←
+                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                          spec.io_dtype
+                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                        spec.row_width_hint staged_rows b
+                        spec.threads_per_block facts
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                  else
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b spec.threads_per_block
+                      facts
+              else
+                let b3 ←
+                  match spec.epilogue with
+                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                    ok true
+                if b3
+                then
+                  if facts.supports_fp8
+                  then
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b spec.threads_per_block
+                      facts
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                else
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b spec.threads_per_block
+                    facts
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
+          else
+            let b1 ←
+              match spec.residual with
+              | codegen.rows.plan.ResidualMode.None => ok false
+              | codegen.rows.plan.ResidualMode.Add => ok false
+              | codegen.rows.plan.ResidualMode.Injected => ok true
+            if b1
+            then
+              if spec.inject_group_size = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+              else
+                let b2 ←
+                  match spec.epilogue with
+                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                    ok true
+                if b2
+                then
+                  if facts.supports_fp8
+                  then
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b spec.threads_per_block
+                      facts
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                else
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b spec.threads_per_block
+                    facts
+            else
+              let b2 ←
+                match spec.epilogue with
+                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                  ok true
+              if b2
+              then
+                if facts.supports_fp8
+                then
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b spec.threads_per_block
+                    facts
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+              else
+                let staged_rows ←
+                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                    spec.io_dtype
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                  spec.row_width_hint staged_rows b spec.threads_per_block
+                  facts
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.weight_period = 0#u32
+    then ok (core.result.Result.Err codegen.rows.plan.RowSpecError.ZeroPeriod)
+    else
+      if spec.has_bias
+      then
+        let (rnk, b) ←
+          match spec.kind with
+          | codegen.rows.plan.RowNormKind.RmsNorm =>
+            ok (codegen.rows.plan.RowNormKind.RmsNorm, false)
+          | codegen.rows.plan.RowNormKind.LayerNorm =>
+            ok (codegen.rows.plan.RowNormKind.LayerNorm, true)
+        if b
+        then
+          let b1 ← codegen.rows.plan.GateForm.is_gated spec.gate_form
+          if b1
+          then
+            let b2 ←
+              match rnk with
+              | codegen.rows.plan.RowNormKind.RmsNorm => ok true
+              | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+            if b2
+            then
+              let b3 ←
+                match spec.residual with
+                | codegen.rows.plan.ResidualMode.None => ok false
+                | codegen.rows.plan.ResidualMode.Add => ok false
+                | codegen.rows.plan.ResidualMode.Injected => ok true
+              if b3
+              then
+                if spec.inject_group_size = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+                else
+                  let b4 ←
+                    match spec.epilogue with
+                    | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                    | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                      ok true
+                  if b4
+                  then
+                    if facts.supports_fp8
+                    then
+                      let staged_rows ←
+                        codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                          spec.io_dtype
+                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                        spec.row_width_hint staged_rows b1
+                        spec.threads_per_block facts
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                  else
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b1 spec.threads_per_block
+                      facts
+              else
+                let b4 ←
+                  match spec.epilogue with
+                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                    ok true
+                if b4
+                then
+                  if facts.supports_fp8
+                  then
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b1 spec.threads_per_block
+                      facts
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                else
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b1 spec.threads_per_block
+                    facts
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
+          else
+            let b2 ←
+              match spec.residual with
+              | codegen.rows.plan.ResidualMode.None => ok false
+              | codegen.rows.plan.ResidualMode.Add => ok false
+              | codegen.rows.plan.ResidualMode.Injected => ok true
+            if b2
+            then
+              if spec.inject_group_size = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+              else
+                let b3 ←
+                  match spec.epilogue with
+                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                    ok true
+                if b3
+                then
+                  if facts.supports_fp8
+                  then
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b1 spec.threads_per_block
+                      facts
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                else
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b1 spec.threads_per_block
+                    facts
+            else
+              let b3 ←
+                match spec.epilogue with
+                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                  ok true
+              if b3
+              then
+                if facts.supports_fp8
+                then
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b1 spec.threads_per_block
+                    facts
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+              else
+                let staged_rows ←
+                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                    spec.io_dtype
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                  spec.row_width_hint staged_rows b1 spec.threads_per_block
+                  facts
+        else
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.BiasRequiresLayerNorm)
+      else
+        let b ← codegen.rows.plan.GateForm.is_gated spec.gate_form
+        if b
+        then
+          let b1 ←
+            match spec.kind with
+            | codegen.rows.plan.RowNormKind.RmsNorm => ok true
+            | codegen.rows.plan.RowNormKind.LayerNorm => ok false
+          if b1
+          then
+            let b2 ←
+              match spec.residual with
+              | codegen.rows.plan.ResidualMode.None => ok false
+              | codegen.rows.plan.ResidualMode.Add => ok false
+              | codegen.rows.plan.ResidualMode.Injected => ok true
+            if b2
+            then
+              if spec.inject_group_size = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+              else
+                let b3 ←
+                  match spec.epilogue with
+                  | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                  | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                    ok true
+                if b3
+                then
+                  if facts.supports_fp8
+                  then
+                    let staged_rows ←
+                      codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                        spec.io_dtype
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                      spec.row_width_hint staged_rows b spec.threads_per_block
+                      facts
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+                else
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b spec.threads_per_block
+                    facts
+            else
+              let b3 ←
+                match spec.epilogue with
+                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                  ok true
+              if b3
+              then
+                if facts.supports_fp8
+                then
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b spec.threads_per_block
+                    facts
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+              else
+                let staged_rows ←
+                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                    spec.io_dtype
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                  spec.row_width_hint staged_rows b spec.threads_per_block
+                  facts
+          else
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
+        else
+          let b1 ←
+            match spec.residual with
+            | codegen.rows.plan.ResidualMode.None => ok false
+            | codegen.rows.plan.ResidualMode.Add => ok false
+            | codegen.rows.plan.ResidualMode.Injected => ok true
+          if b1
+          then
+            if spec.inject_group_size = 0#u32
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+            else
+              let b2 ←
+                match spec.epilogue with
+                | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+                | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 =>
+                  ok true
+              if b2
+              then
+                if facts.supports_fp8
+                then
+                  let staged_rows ←
+                    codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                      spec.io_dtype
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                    spec.row_width_hint staged_rows b spec.threads_per_block
+                    facts
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+              else
+                let staged_rows ←
+                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                    spec.io_dtype
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                  spec.row_width_hint staged_rows b spec.threads_per_block
+                  facts
+          else
+            let b2 ←
+              match spec.epilogue with
+              | codegen.rows.plan.RowNormEpilogue.Plain => ok false
+              | codegen.rows.plan.RowNormEpilogue.RowQuantizeFp8E4M3 => ok true
+            if b2
+            then
+              if facts.supports_fp8
+              then
+                let staged_rows ←
+                  codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                    spec.io_dtype
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                  spec.row_width_hint staged_rows b spec.threads_per_block
+                  facts
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+            else
+              let staged_rows ←
+                codegen.rows.plan.norm_stage_rows_count spec.gate_form
+                  spec.io_dtype
+              codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                spec.row_width_hint staged_rows b spec.threads_per_block facts
+
+/-- [rime_ptx::codegen::rows::plan::validate_swiglu_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 715:0-729:1
+    Visibility: public -/
+def codegen.rows.plan.validate_swiglu_spec
+  (spec : codegen.rows.plan.SwigluSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      let requested ←
+        if spec.threads_per_block = 0#u32
+        then ok 128#u32
+        else ok spec.threads_per_block
+      codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+        spec.row_width_hint 0#u32 false requested facts
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    let requested ←
+      if spec.threads_per_block = 0#u32
+      then ok 128#u32
+      else ok spec.threads_per_block
+    codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint
+      0#u32 false requested facts
+
+/-- [rime_ptx::codegen::rows::plan::validate_mhc_collapsed_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 732:0-751:1
+    Visibility: public -/
+def codegen.rows.plan.validate_mhc_collapsed_spec
+  (spec : codegen.rows.plan.MhcCollapsedNormSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.streams = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidStreamCount)
+      else
+        if spec.streams > codegen.rows.plan.MAX_FUSED_STREAMS
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidStreamCount)
+        else
+          codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+            spec.row_width_hint 1#u32 false spec.threads_per_block facts
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.streams = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidStreamCount)
+    else
+      if spec.streams > codegen.rows.plan.MAX_FUSED_STREAMS
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidStreamCount)
+      else
+        codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+          spec.row_width_hint 1#u32 false spec.threads_per_block facts
+
+/-- [rime_ptx::codegen::rows::plan::validate_mhc_stream_mix_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 754:0-770:1
+    Visibility: public -/
+def codegen.rows.plan.validate_mhc_stream_mix_spec
+  (spec : codegen.rows.plan.MhcStreamMixSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.streams = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidStreamCount)
+      else
+        if spec.streams > codegen.rows.plan.MAX_FUSED_STREAMS
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidStreamCount)
+        else
+          let requested ←
+            if spec.threads_per_block = 0#u32
+            then ok 128#u32
+            else ok spec.threads_per_block
+          codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+            spec.row_width_hint 0#u32 false requested facts
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.streams = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidStreamCount)
+    else
+      if spec.streams > codegen.rows.plan.MAX_FUSED_STREAMS
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidStreamCount)
+      else
+        let requested ←
+          if spec.threads_per_block = 0#u32
+          then ok 128#u32
+          else ok spec.threads_per_block
+        codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+          spec.row_width_hint 0#u32 false requested facts
+
+/-- [rime_ptx::codegen::rows::plan::validate_sinkhorn_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 773:0-799:1
+    Visibility: public -/
+def codegen.rows.plan.validate_sinkhorn_spec
+  (spec : codegen.rows.plan.SinkhornSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.SinkhornPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.dim = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidSinkhornDim)
+      else
+        if spec.dim > codegen.rows.plan.MAX_SINKHORN_DIM
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidSinkhornDim)
+        else
+          if spec.iters = 0#u32
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidSinkhornIters)
+          else
+            if spec.threads_per_block > 0#u32
+            then
+              let r ←
+                codegen.rows.plan.derive_row_warps 0#u32 false
+                  spec.threads_per_block facts
+              match r with
+              | core.result.Result.Ok w =>
+                codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                  spec.backward w facts
+              | core.result.Result.Err e => ok (core.result.Result.Err e)
+            else
+              let r ←
+                codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                  spec.backward 4#u32 facts
+              match r with
+              | core.result.Result.Ok _ => ok r
+              | core.result.Result.Err _ =>
+                let r1 ←
+                  codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                    spec.backward 2#u32 facts
+                match r1 with
+                | core.result.Result.Ok _ => ok r1
+                | core.result.Result.Err _ =>
+                  codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                    spec.backward 1#u32 facts
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.dim = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidSinkhornDim)
+    else
+      if spec.dim > codegen.rows.plan.MAX_SINKHORN_DIM
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidSinkhornDim)
+      else
+        if spec.iters = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidSinkhornIters)
+        else
+          if spec.threads_per_block > 0#u32
+          then
+            let r ←
+              codegen.rows.plan.derive_row_warps 0#u32 false
+                spec.threads_per_block facts
+            match r with
+            | core.result.Result.Ok w =>
+              codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                spec.backward w facts
+            | core.result.Result.Err e => ok (core.result.Result.Err e)
+          else
+            let r ←
+              codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                spec.backward 4#u32 facts
+            match r with
+            | core.result.Result.Ok _ => ok r
+            | core.result.Result.Err _ =>
+              let r1 ←
+                codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                  spec.backward 2#u32 facts
+              match r1 with
+              | core.result.Result.Ok _ => ok r1
+              | core.result.Result.Err _ =>
+                codegen.rows.plan.derive_sinkhorn_plan spec.dim spec.iters
+                  spec.backward 1#u32 facts
+
+/-- [rime_ptx::codegen::rows::plan::validate_mixed_sources_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 802:0-835:1
+    Visibility: public -/
+def codegen.rows.plan.validate_mixed_sources_spec
+  (spec : codegen.rows.plan.MixedSourcesSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.sources = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidStreamCount)
+      else
+        if spec.sources > codegen.rows.plan.MAX_FUSED_STREAMS
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidStreamCount)
+        else
+          let r ←
+            codegen.rows.plan.derive_row_launch_plan spec.io_dtype 0#u32 0#u32
+              false spec.threads_per_block facts
+          match r with
+          | core.result.Result.Ok p =>
+            let i ← spec.sources * 2#u32
+            let i1 ← i * 4#u32
+            let extra ← codegen.ir.align_up i1 128#u32
+            let total ← p.reduce_scratch_bytes + extra
+            if total > facts.max_smem_bytes
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+            else
+              ok (core.result.Result.Ok
+                { p with stage_smem_bytes := extra, total_smem_bytes := total })
+          | core.result.Result.Err _ => ok r
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.sources = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidStreamCount)
+    else
+      if spec.sources > codegen.rows.plan.MAX_FUSED_STREAMS
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidStreamCount)
+      else
+        let r ←
+          codegen.rows.plan.derive_row_launch_plan spec.io_dtype 0#u32 0#u32
+            false spec.threads_per_block facts
+        match r with
+        | core.result.Result.Ok p =>
+          let i ← spec.sources * 2#u32
+          let i1 ← i * 4#u32
+          let extra ← codegen.ir.align_up i1 128#u32
+          let total ← p.reduce_scratch_bytes + extra
+          if total > facts.max_smem_bytes
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+          else
+            ok (core.result.Result.Ok
+              { p with stage_smem_bytes := extra, total_smem_bytes := total })
+        | core.result.Result.Err _ => ok r
+
+/-- [rime_ptx::codegen::rows::plan::validate_block_quant_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 838:0-865:1
+    Visibility: public -/
+def codegen.rows.plan.validate_block_quant_spec
+  (spec : codegen.rows.plan.BlockQuantizeSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result Std.U32 codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      let (bqf, b) ←
+        match spec.format with
+        | codegen.rows.plan.BlockQuantFormat.MxFp8 =>
+          ok (codegen.rows.plan.BlockQuantFormat.MxFp8, true)
+        | codegen.rows.plan.BlockQuantFormat.NvFp4 =>
+          ok (codegen.rows.plan.BlockQuantFormat.NvFp4, false)
+      if b
+      then
+        if facts.supports_fp8
+        then
+          let b1 ←
+            match bqf with
+            | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
+            | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
+          if b1
+          then
+            if facts.supports_fp4
+            then
+              if spec.keep_activation
+              then
+                if spec.fused_gated_swiglu
+                then
+                  if spec.fused_gated_swiglu
+                  then
+                    if spec.transpose
+                    then
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                    else
+                      let b2 ←
+                        match bqf with
+                        | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                        | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                      if b2
+                      then
+                        let requested ←
+                          if spec.threads_per_block = 0#u32
+                          then ok 128#u32
+                          else ok spec.threads_per_block
+                        let r ←
+                          codegen.rows.plan.derive_row_warps 0#u32 false
+                            requested facts
+                        match r with
+                        | core.result.Result.Ok w =>
+                          let i ← w * 32#u32
+                          ok (core.result.Result.Ok i)
+                        | core.result.Result.Err _ => ok r
+                      else
+                        ok (core.result.Result.Err
+                          codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                  else
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                if spec.fused_gated_swiglu
+                then
+                  if spec.transpose
+                  then
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                  else
+                    let b2 ←
+                      match bqf with
+                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                    if b2
+                    then
+                      let requested ←
+                        if spec.threads_per_block = 0#u32
+                        then ok 128#u32
+                        else ok spec.threads_per_block
+                      let r ←
+                        codegen.rows.plan.derive_row_warps 0#u32 false
+                          requested facts
+                      match r with
+                      | core.result.Result.Ok w =>
+                        let i ← w * 32#u32
+                        ok (core.result.Result.Ok i)
+                      | core.result.Result.Err _ => ok r
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
+          else
+            if spec.keep_activation
+            then
+              if spec.fused_gated_swiglu
+              then
+                if spec.fused_gated_swiglu
+                then
+                  if spec.transpose
+                  then
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                  else
+                    let b2 ←
+                      match bqf with
+                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                    if b2
+                    then
+                      let requested ←
+                        if spec.threads_per_block = 0#u32
+                        then ok 128#u32
+                        else ok spec.threads_per_block
+                      let r ←
+                        codegen.rows.plan.derive_row_warps 0#u32 false
+                          requested facts
+                      match r with
+                      | core.result.Result.Ok w =>
+                        let i ← w * 32#u32
+                        ok (core.result.Result.Ok i)
+                      | core.result.Result.Err _ => ok r
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              if spec.fused_gated_swiglu
+              then
+                if spec.transpose
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let b2 ←
+                    match bqf with
+                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                  if b2
+                  then
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+        else
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+      else
+        let b1 ←
+          match bqf with
+          | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
+          | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
+        if b1
+        then
+          if facts.supports_fp4
+          then
+            if spec.keep_activation
+            then
+              if spec.fused_gated_swiglu
+              then
+                if spec.fused_gated_swiglu
+                then
+                  if spec.transpose
+                  then
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                  else
+                    let b2 ←
+                      match bqf with
+                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                    if b2
+                    then
+                      let requested ←
+                        if spec.threads_per_block = 0#u32
+                        then ok 128#u32
+                        else ok spec.threads_per_block
+                      let r ←
+                        codegen.rows.plan.derive_row_warps 0#u32 false
+                          requested facts
+                      match r with
+                      | core.result.Result.Ok w =>
+                        let i ← w * 32#u32
+                        ok (core.result.Result.Ok i)
+                      | core.result.Result.Err _ => ok r
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              if spec.fused_gated_swiglu
+              then
+                if spec.transpose
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let b2 ←
+                    match bqf with
+                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                  if b2
+                  then
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+          else
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
+        else
+          if spec.keep_activation
+          then
+            if spec.fused_gated_swiglu
+            then
+              if spec.fused_gated_swiglu
+              then
+                if spec.transpose
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let b2 ←
+                    match bqf with
+                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                  if b2
+                  then
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else
+            if spec.fused_gated_swiglu
+            then
+              if spec.transpose
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let b2 ←
+                  match bqf with
+                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                if b2
+                then
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              let requested ←
+                if spec.threads_per_block = 0#u32
+                then ok 128#u32
+                else ok spec.threads_per_block
+              let r ←
+                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
+              match r with
+              | core.result.Result.Ok w =>
+                let i ← w * 32#u32
+                ok (core.result.Result.Ok i)
+              | core.result.Result.Err _ => ok r
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    let (bqf, b) ←
+      match spec.format with
+      | codegen.rows.plan.BlockQuantFormat.MxFp8 =>
+        ok (codegen.rows.plan.BlockQuantFormat.MxFp8, true)
+      | codegen.rows.plan.BlockQuantFormat.NvFp4 =>
+        ok (codegen.rows.plan.BlockQuantFormat.NvFp4, false)
+    if b
+    then
+      if facts.supports_fp8
+      then
+        let b1 ←
+          match bqf with
+          | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
+          | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
+        if b1
+        then
+          if facts.supports_fp4
+          then
+            if spec.keep_activation
+            then
+              if spec.fused_gated_swiglu
+              then
+                if spec.fused_gated_swiglu
+                then
+                  if spec.transpose
+                  then
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                  else
+                    let b2 ←
+                      match bqf with
+                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                    if b2
+                    then
+                      let requested ←
+                        if spec.threads_per_block = 0#u32
+                        then ok 128#u32
+                        else ok spec.threads_per_block
+                      let r ←
+                        codegen.rows.plan.derive_row_warps 0#u32 false
+                          requested facts
+                      match r with
+                      | core.result.Result.Ok w =>
+                        let i ← w * 32#u32
+                        ok (core.result.Result.Ok i)
+                      | core.result.Result.Err _ => ok r
+                    else
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              if spec.fused_gated_swiglu
+              then
+                if spec.transpose
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let b2 ←
+                    match bqf with
+                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                  if b2
+                  then
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+          else
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
+        else
+          if spec.keep_activation
+          then
+            if spec.fused_gated_swiglu
+            then
+              if spec.fused_gated_swiglu
+              then
+                if spec.transpose
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let b2 ←
+                    match bqf with
+                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                  if b2
+                  then
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else
+            if spec.fused_gated_swiglu
+            then
+              if spec.transpose
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let b2 ←
+                  match bqf with
+                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                if b2
+                then
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              let requested ←
+                if spec.threads_per_block = 0#u32
+                then ok 128#u32
+                else ok spec.threads_per_block
+              let r ←
+                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
+              match r with
+              | core.result.Result.Ok w =>
+                let i ← w * 32#u32
+                ok (core.result.Result.Ok i)
+              | core.result.Result.Err _ => ok r
+      else
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+    else
+      let b1 ←
+        match bqf with
+        | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
+        | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
+      if b1
+      then
+        if facts.supports_fp4
+        then
+          if spec.keep_activation
+          then
+            if spec.fused_gated_swiglu
+            then
+              if spec.fused_gated_swiglu
+              then
+                if spec.transpose
+                then
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+                else
+                  let b2 ←
+                    match bqf with
+                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                  if b2
+                  then
+                    let requested ←
+                      if spec.threads_per_block = 0#u32
+                      then ok 128#u32
+                      else ok spec.threads_per_block
+                    let r ←
+                      codegen.rows.plan.derive_row_warps 0#u32 false requested
+                        facts
+                    match r with
+                    | core.result.Result.Ok w =>
+                      let i ← w * 32#u32
+                      ok (core.result.Result.Ok i)
+                    | core.result.Result.Err _ => ok r
+                  else
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+            else
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else
+            if spec.fused_gated_swiglu
+            then
+              if spec.transpose
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let b2 ←
+                  match bqf with
+                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                if b2
+                then
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              let requested ←
+                if spec.threads_per_block = 0#u32
+                then ok 128#u32
+                else ok spec.threads_per_block
+              let r ←
+                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
+              match r with
+              | core.result.Result.Ok w =>
+                let i ← w * 32#u32
+                ok (core.result.Result.Ok i)
+              | core.result.Result.Err _ => ok r
+        else
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
+      else
+        if spec.keep_activation
+        then
+          if spec.fused_gated_swiglu
+          then
+            if spec.fused_gated_swiglu
+            then
+              if spec.transpose
+              then
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+              else
+                let b2 ←
+                  match bqf with
+                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+                if b2
+                then
+                  let requested ←
+                    if spec.threads_per_block = 0#u32
+                    then ok 128#u32
+                    else ok spec.threads_per_block
+                  let r ←
+                    codegen.rows.plan.derive_row_warps 0#u32 false requested
+                      facts
+                  match r with
+                  | core.result.Result.Ok w =>
+                    let i ← w * 32#u32
+                    ok (core.result.Result.Ok i)
+                  | core.result.Result.Err _ => ok r
+                else
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              let requested ←
+                if spec.threads_per_block = 0#u32
+                then ok 128#u32
+                else ok spec.threads_per_block
+              let r ←
+                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
+              match r with
+              | core.result.Result.Ok w =>
+                let i ← w * 32#u32
+                ok (core.result.Result.Ok i)
+              | core.result.Result.Err _ => ok r
+          else
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+        else
+          if spec.fused_gated_swiglu
+          then
+            if spec.transpose
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              let b2 ←
+                match bqf with
+                | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
+                | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
+              if b2
+              then
+                let requested ←
+                  if spec.threads_per_block = 0#u32
+                  then ok 128#u32
+                  else ok spec.threads_per_block
+                let r ←
+                  codegen.rows.plan.derive_row_warps 0#u32 false requested
+                    facts
+                match r with
+                | core.result.Result.Ok w =>
+                  let i ← w * 32#u32
+                  ok (core.result.Result.Ok i)
+                | core.result.Result.Err _ => ok r
+              else
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else
+            let requested ←
+              if spec.threads_per_block = 0#u32
+              then ok 128#u32
+              else ok spec.threads_per_block
+            let r ←
+              codegen.rows.plan.derive_row_warps 0#u32 false requested facts
+            match r with
+            | core.result.Result.Ok w =>
+              let i ← w * 32#u32
+              ok (core.result.Result.Ok i)
+            | core.result.Result.Err _ => ok r
+
+/-- [rime_ptx::codegen::rows::plan::validate_router_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 868:0-906:1
+    Visibility: public -/
+def codegen.rows.plan.validate_router_spec
+  (spec : codegen.rows.plan.RouterSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.top_k = 0#u32
+      then
+        ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InvalidTopK)
+      else
+        if spec.top_k > 64#u32
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidTopK)
+        else
+          let requested ←
+            if spec.threads_per_block = 0#u32
+            then ok 128#u32
+            else ok spec.threads_per_block
+          let r ←
+            codegen.rows.plan.derive_row_launch_plan
+              codegen.reduction.ReductionIoDType.F32 0#u32 0#u32 false
+              requested facts
+          match r with
+          | core.result.Result.Ok p =>
+            let i ← p.warps_per_block * 8#u32
+            let i1 ← spec.top_k * 8#u32
+            let i2 ← i + i1
+            let extra ← codegen.ir.align_up i2 128#u32
+            let total ← p.reduce_scratch_bytes + extra
+            if total > facts.max_smem_bytes
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+            else
+              ok (core.result.Result.Ok
+                { p with stage_smem_bytes := extra, total_smem_bytes := total })
+          | core.result.Result.Err _ => ok r
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.top_k = 0#u32
+    then ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InvalidTopK)
+    else
+      if spec.top_k > 64#u32
+      then
+        ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InvalidTopK)
+      else
+        let requested ←
+          if spec.threads_per_block = 0#u32
+          then ok 128#u32
+          else ok spec.threads_per_block
+        let r ←
+          codegen.rows.plan.derive_row_launch_plan
+            codegen.reduction.ReductionIoDType.F32 0#u32 0#u32 false requested
+            facts
+        match r with
+        | core.result.Result.Ok p =>
+          let i ← p.warps_per_block * 8#u32
+          let i1 ← spec.top_k * 8#u32
+          let i2 ← i + i1
+          let extra ← codegen.ir.align_up i2 128#u32
+          let total ← p.reduce_scratch_bytes + extra
+          if total > facts.max_smem_bytes
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+          else
+            ok (core.result.Result.Ok
+              { p with stage_smem_bytes := extra, total_smem_bytes := total })
+        | core.result.Result.Err _ => ok r
+
+/-- [rime_ptx::codegen::rows::plan::validate_gather_row_spec]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 910:0-973:1
+    Visibility: public -/
+def codegen.rows.plan.validate_gather_row_spec
+  (spec : codegen.rows.plan.GatherRowSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if spec.uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if spec.routes = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidRouteCount)
+      else
+        let b ←
+          match spec.kind with
+          | codegen.rows.plan.GatherRowKind.GatherSum => ok false
+          | codegen.rows.plan.GatherRowKind.GatherDot => ok true
+        if b
+        then
+          if spec.has_weights
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else
+            if spec.has_initial
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+            else
+              let requested ←
+                if spec.threads_per_block = 0#u32
+                then ok 128#u32
+                else ok spec.threads_per_block
+              let r ←
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                  spec.row_width_hint 0#u32 false requested facts
+              match r with
+              | core.result.Result.Ok p =>
+                let o ← lift (U32.checked_mul spec.routes 4#u32)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                | some v =>
+                  let o1 ← codegen.ir.checked_align_up v 16#u32
+                  match o1 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                  | some v1 =>
+                    let wgt_bytes ←
+                      if spec.has_weights
+                      then ok v
+                      else ok 0#u32
+                    let o2 ← lift (U32.checked_add v1 wgt_bytes)
+                    match o2 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                    | some v2 =>
+                      let o3 ← codegen.ir.checked_align_up v2 128#u32
+                      match o3 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                      | some v3 =>
+                        let o4 ←
+                          lift (U32.checked_add p.reduce_scratch_bytes v3)
+                        match o4 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                        | some v4 =>
+                          if v4 > facts.max_smem_bytes
+                          then
+                            ok (core.result.Result.Err
+                              codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                          else
+                            let i ← facts.max_smem_bytes / 2#u32
+                            let fits_two ←
+                              if v4 <= i
+                              then
+                                if p.threads_per_block <= 512#u32
+                                then
+                                  do
+                                  let i1 ← p.threads_per_block * 2#u32
+                                  ok (i1 <= facts.resident_threads)
+                                else ok false
+                              else ok false
+                            if fits_two
+                            then
+                              ok (core.result.Result.Ok
+                                {
+                                  p
+                                    with
+                                    stage_smem_bytes := v3,
+                                    total_smem_bytes := v4,
+                                    min_cta_per_sm := 2#u32
+                                })
+                            else
+                              ok (core.result.Result.Ok
+                                {
+                                  p
+                                    with
+                                    stage_smem_bytes := v3,
+                                    total_smem_bytes := v4,
+                                    min_cta_per_sm := 1#u32
+                                })
+              | core.result.Result.Err _ => ok r
+        else
+          let requested ←
+            if spec.threads_per_block = 0#u32
+            then ok 128#u32
+            else ok spec.threads_per_block
+          let r ←
+            codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+              spec.row_width_hint 0#u32 false requested facts
+          match r with
+          | core.result.Result.Ok p =>
+            let o ← lift (U32.checked_mul spec.routes 4#u32)
+            match o with
+            | none =>
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+            | some v =>
+              let o1 ← codegen.ir.checked_align_up v 16#u32
+              match o1 with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+              | some v1 =>
+                let wgt_bytes ← if spec.has_weights
+                                  then ok v
+                                  else ok 0#u32
+                let o2 ← lift (U32.checked_add v1 wgt_bytes)
+                match o2 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                | some v2 =>
+                  let o3 ← codegen.ir.checked_align_up v2 128#u32
+                  match o3 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                  | some v3 =>
+                    let o4 ← lift (U32.checked_add p.reduce_scratch_bytes v3)
+                    match o4 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                    | some v4 =>
+                      if v4 > facts.max_smem_bytes
+                      then
+                        ok (core.result.Result.Err
+                          codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                      else
+                        let i ← facts.max_smem_bytes / 2#u32
+                        let fits_two ←
+                          if v4 <= i
+                          then
+                            if p.threads_per_block <= 512#u32
+                            then
+                              do
+                              let i1 ← p.threads_per_block * 2#u32
+                              ok (i1 <= facts.resident_threads)
+                            else ok false
+                          else ok false
+                        if fits_two
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              p
+                                with
+                                stage_smem_bytes := v3,
+                                total_smem_bytes := v4,
+                                min_cta_per_sm := 2#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              p
+                                with
+                                stage_smem_bytes := v3,
+                                total_smem_bytes := v4,
+                                min_cta_per_sm := 1#u32
+                            })
+          | core.result.Result.Err _ => ok r
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if spec.routes = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidRouteCount)
+    else
+      let b ←
+        match spec.kind with
+        | codegen.rows.plan.GatherRowKind.GatherSum => ok false
+        | codegen.rows.plan.GatherRowKind.GatherDot => ok true
+      if b
+      then
+        if spec.has_weights
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+        else
+          if spec.has_initial
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else
+            let requested ←
+              if spec.threads_per_block = 0#u32
+              then ok 128#u32
+              else ok spec.threads_per_block
+            let r ←
+              codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+                spec.row_width_hint 0#u32 false requested facts
+            match r with
+            | core.result.Result.Ok p =>
+              let o ← lift (U32.checked_mul spec.routes 4#u32)
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+              | some v =>
+                let o1 ← codegen.ir.checked_align_up v 16#u32
+                match o1 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                | some v1 =>
+                  let wgt_bytes ← if spec.has_weights
+                                    then ok v
+                                    else ok 0#u32
+                  let o2 ← lift (U32.checked_add v1 wgt_bytes)
+                  match o2 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                  | some v2 =>
+                    let o3 ← codegen.ir.checked_align_up v2 128#u32
+                    match o3 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                    | some v3 =>
+                      let o4 ←
+                        lift (U32.checked_add p.reduce_scratch_bytes v3)
+                      match o4 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                      | some v4 =>
+                        if v4 > facts.max_smem_bytes
+                        then
+                          ok (core.result.Result.Err
+                            codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                        else
+                          let i ← facts.max_smem_bytes / 2#u32
+                          let fits_two ←
+                            if v4 <= i
+                            then
+                              if p.threads_per_block <= 512#u32
+                              then
+                                do
+                                let i1 ← p.threads_per_block * 2#u32
+                                ok (i1 <= facts.resident_threads)
+                              else ok false
+                            else ok false
+                          if fits_two
+                          then
+                            ok (core.result.Result.Ok
+                              {
+                                p
+                                  with
+                                  stage_smem_bytes := v3,
+                                  total_smem_bytes := v4,
+                                  min_cta_per_sm := 2#u32
+                              })
+                          else
+                            ok (core.result.Result.Ok
+                              {
+                                p
+                                  with
+                                  stage_smem_bytes := v3,
+                                  total_smem_bytes := v4,
+                                  min_cta_per_sm := 1#u32
+                              })
+            | core.result.Result.Err _ => ok r
+      else
+        let requested ←
+          if spec.threads_per_block = 0#u32
+          then ok 128#u32
+          else ok spec.threads_per_block
+        let r ←
+          codegen.rows.plan.derive_row_launch_plan spec.io_dtype
+            spec.row_width_hint 0#u32 false requested facts
+        match r with
+        | core.result.Result.Ok p =>
+          let o ← lift (U32.checked_mul spec.routes 4#u32)
+          match o with
+          | none =>
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+          | some v =>
+            let o1 ← codegen.ir.checked_align_up v 16#u32
+            match o1 with
+            | none =>
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+            | some v1 =>
+              let wgt_bytes ← if spec.has_weights
+                                then ok v
+                                else ok 0#u32
+              let o2 ← lift (U32.checked_add v1 wgt_bytes)
+              match o2 with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+              | some v2 =>
+                let o3 ← codegen.ir.checked_align_up v2 128#u32
+                match o3 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                | some v3 =>
+                  let o4 ← lift (U32.checked_add p.reduce_scratch_bytes v3)
+                  match o4 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                  | some v4 =>
+                    if v4 > facts.max_smem_bytes
+                    then
+                      ok (core.result.Result.Err
+                        codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+                    else
+                      let i ← facts.max_smem_bytes / 2#u32
+                      let fits_two ←
+                        if v4 <= i
+                        then
+                          if p.threads_per_block <= 512#u32
+                          then
+                            do
+                            let i1 ← p.threads_per_block * 2#u32
+                            ok (i1 <= facts.resident_threads)
+                          else ok false
+                        else ok false
+                      if fits_two
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            p
+                              with
+                              stage_smem_bytes := v3,
+                              total_smem_bytes := v4,
+                              min_cta_per_sm := 2#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            p
+                              with
+                              stage_smem_bytes := v3,
+                              total_smem_bytes := v4,
+                              min_cta_per_sm := 1#u32
+                          })
+        | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::tma::TMA_MAX_RANK]
     Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 17:0-17:34

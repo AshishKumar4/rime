@@ -18,6 +18,7 @@ import Rime.Canon.Reaches
 import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
+import Rime.Ptx.Rows
 import Rime.Ptx.Tma
 import Rime.Schedule.Plan
 import Rime.Schedule.Protocol
@@ -704,6 +705,45 @@ def guarantees : List Guarantee := [
     proof := `Rime.Ptx.validate_reduction_spec_sound
     domain := "every ReductionSpec: panic-free; accepted layout has warp-aligned threads in [32,1024], 128B-aligned SMEM, legal weight/bias/epilogue and SM89+ FP8 support"
     runs := [`rime_ptx.codegen.legalize.dtype_supported_on] },
+  { entry := `rime_ptx.codegen.rows.plan.derive_row_warps,
+    proof := `Rime.Ptx.derive_row_warps_spec
+    domain := "every width_hint, gated, requested_threads and RowHardwareFacts: panic-free warp count in [1,32] respecting hardware limits and ROW_SHARE=40 sizing" },
+  { entry := `rime_ptx.codegen.rows.plan.derive_row_launch_plan,
+    proof := `Rime.Ptx.derive_row_launch_plan_spec
+    domain := "every io_dtype, width_hint, staged_rows_count, gated, requested_threads and RowHardwareFacts: panic-free RowPlanOk with 128B-aligned SMEM <= max_smem_bytes and zero static width cap" },
+  { entry := `rime_ptx.codegen.rows.plan.derive_persistent_ctas,
+    proof := `Rime.Ptx.derive_persistent_ctas_spec
+    domain := "every rows, warps, period and RowHardwareFacts: panic-free positive period-divisible persistent CTA count bounded by ceil(rows/period)*period" },
+  { entry := `rime_ptx.codegen.rows.plan.derive_sinkhorn_plan,
+    proof := `Rime.Ptx.derive_sinkhorn_plan_spec
+    domain := "every dim, iters, backward, warps and RowHardwareFacts: panic-free exact SMEM-backed workspace (5*h^2+2*h+kept*h^2 backward, h^2 forward), 128B-aligned smem_bytes <= max_smem_bytes, scalar register feasibility and complete checkpoint coverage over all iters-1 backward rounds" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_row_norm_spec,
+    proof := `Rime.Ptx.validate_row_norm_spec_sound
+    domain := "every RowNormSpec and RowHardwareFacts: panic-free certification of PDL, period, bias, gate, injected-group, FP8 epilogue and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_swiglu_spec,
+    proof := `Rime.Ptx.validate_swiglu_spec_sound
+    domain := "every SwigluSpec and RowHardwareFacts: panic-free certification of PDL and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_mhc_collapsed_spec,
+    proof := `Rime.Ptx.validate_mhc_collapsed_spec_sound
+    domain := "every MhcCollapsedNormSpec and RowHardwareFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_mhc_stream_mix_spec,
+    proof := `Rime.Ptx.validate_mhc_stream_mix_spec_sound
+    domain := "every MhcStreamMixSpec and RowHardwareFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_sinkhorn_spec,
+    proof := `Rime.Ptx.validate_sinkhorn_spec_sound
+    domain := "every SinkhornSpec and RowHardwareFacts: panic-free certification of PDL, dim in [1,8], iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_mixed_sources_spec,
+    proof := `Rime.Ptx.validate_mixed_sources_spec_sound
+    domain := "every MixedSourcesSpec and RowHardwareFacts: panic-free certification of PDL, sources in [1,16], 128B-aligned extra SMEM and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_block_quant_spec,
+    proof := `Rime.Ptx.validate_block_quant_spec_sound
+    domain := "every BlockQuantizeSpec and RowHardwareFacts: panic-free certification of PDL, FP8/FP4 hardware support, fused SwiGLU/keep-activation legality and warp-aligned threads" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_router_spec,
+    proof := `Rime.Ptx.validate_router_spec_sound
+    domain := "every RouterSpec and RowHardwareFacts: panic-free certification of PDL, top_k in [1,64], 128B-aligned extra SMEM and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_gather_row_spec,
+    proof := `Rime.Ptx.validate_gather_row_spec_sound
+    domain := "every GatherRowSpec and RowHardwareFacts: panic-free certification of PDL, routes >= 1, SMEM-derived route/weight table fit <= max_smem_bytes, GatherDot legality and RowPlanOk" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

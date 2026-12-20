@@ -19,6 +19,15 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
+use rime_ptx::codegen::rows::{
+    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
+    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
+    RouterSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind,
+    SwigluLayout, SwigluSpec, emit_block_quantize_ptx, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
+    emit_router_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
+    emit_swiglu_ptx,
+};
 use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
 
 fn resolve_ptxas() -> Option<PathBuf> {
@@ -54,6 +63,17 @@ fn ptxas_supports_target(version: (u32, u32, u32), sm: TargetSm) -> bool {
         TargetSm::Sm100a | TargetSm::Sm120a => version >= (12, 8, 0),
         TargetSm::Sm90a => version >= (12, 0, 0),
         _ => true,
+    }
+}
+
+fn require_blackwell_targets_if_enforced(version: (u32, u32, u32)) {
+    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
+        assert!(
+            ptxas_supports_target(version, TargetSm::Sm100a)
+                && ptxas_supports_target(version, TargetSm::Sm103a),
+            "DEW_REQUIRE_PTXAS=1 requires ptxas >= 12.9 supporting sm_100a and sm_103a; got {:?}",
+            version
+        );
     }
 }
 
@@ -156,6 +176,7 @@ fn ptxas_certifies_reduction_across_all_nvidia_sms_zero_spills() {
         return;
     };
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
     let scratch = scratch_root();
     let mut failures = Vec::new();
 
@@ -289,6 +310,7 @@ fn ptxas_certifies_gemm_across_all_nvidia_sms_zero_spills() {
         return;
     };
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
     let scratch = scratch_root();
     let mut failures = Vec::new();
 
@@ -489,6 +511,7 @@ fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
         return;
     };
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
     let scratch = scratch_root();
     let mut failures = Vec::new();
 
@@ -615,6 +638,7 @@ fn ptxas_certifies_recurrence_all_stages_across_all_nvidia_sms_zero_spills() {
         return;
     };
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
     let scratch = scratch_root();
     let mut failures = Vec::new();
 
@@ -669,4 +693,354 @@ fn ptxas_certifies_recurrence_all_stages_across_all_nvidia_sms_zero_spills() {
         }
     }
     assert!(failures.is_empty(), "recurrence ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let pdl = matches!(
+            sm,
+            TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+        );
+        // 1. Unified RowNorm Fwd + Bwd (stream RMSNorm @ non-pow2 2560, gated RMSNorm, LayerNorm+injected).
+        let stream_rms = RowNormSpec {
+            target_sm: sm,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Add,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: true,
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 0,
+            row_width_hint: 2560,
+        };
+        for (tag, g) in [
+            ("rows_stream_rmsnorm_fwd_2560", emit_row_norm_fwd_ptx(stream_rms).unwrap()),
+            ("rows_stream_rmsnorm_bwd_2560", emit_row_norm_bwd_ptx(stream_rms).unwrap()),
+        ] {
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        let gated_rms = RowNormSpec {
+            gate_form: GateForm::GateAfterRounded,
+            residual: ResidualMode::None,
+            has_stream_cotangent: false,
+            row_width_hint: 128,
+            ..stream_rms
+        };
+        for (tag, g) in [
+            ("rows_gated_rmsnorm_fwd", emit_row_norm_fwd_ptx(gated_rms).unwrap()),
+            ("rows_gated_rmsnorm_bwd", emit_row_norm_bwd_ptx(gated_rms).unwrap()),
+        ] {
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        let ln_inj = RowNormSpec {
+            kind: RowNormKind::LayerNorm,
+            io_dtype: ReductionIoDType::F32,
+            residual: ResidualMode::Injected,
+            has_bias: true,
+            weight_period: 4,
+            inject_group_size: 4,
+            accurate: true,
+            row_width_hint: 3072,
+            ..stream_rms
+        };
+        for (tag, g) in [
+            ("rows_layernorm_inj_fwd_3072", emit_row_norm_fwd_ptx(ln_inj).unwrap()),
+            ("rows_layernorm_inj_bwd_3072", emit_row_norm_bwd_ptx(ln_inj).unwrap()),
+        ] {
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        // 2. SwiGLU packed Fwd + Bwd (fast & accurate).
+        for (tag, backward, accurate) in [
+            ("rows_swiglu_packed_fwd", false, false),
+            ("rows_swiglu_packed_bwd_acc", true, true),
+        ] {
+            let g = emit_swiglu_ptx(SwigluSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                layout: SwigluLayout::Packed,
+                backward,
+                accurate,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 5120,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        // 3. LoopRes+/mHC collapsed RMSNorm + StreamMix + Sinkhorn + MixedSources.
+        for (tag, backward) in [
+            ("rows_mhc_collapsed_fwd", false),
+            ("rows_mhc_collapsed_bwd", true),
+        ] {
+            let g = emit_mhc_collapsed_norm_ptx(MhcCollapsedNormSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                streams: 4,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                backward,
+                has_read_cotangent: backward,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2560,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        for (tag, backward) in [
+            ("rows_memblend_fwd", false),
+            ("rows_memblend_bwd", true),
+        ] {
+            let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MemoryBlend,
+                streams: 4,
+                backward,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2560,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        for (tag, dim, backward) in [
+            ("rows_sinkhorn_h4_i20_fwd", 4u32, false),
+            ("rows_sinkhorn_h4_i20_bwd", 4u32, true),
+            ("rows_sinkhorn_h8_i20_bwd", 8u32, true),
+        ] {
+            let g = emit_sinkhorn_ptx(SinkhornSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                dim,
+                iters: 20,
+                backward,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+            })
+            .unwrap();
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+
+        // Single-warp accurate LayerNorm + FP8 row norm + GateFirst BF16 (SMEM ordering & FP32 staging).
+        let ln_1w = emit_row_norm_fwd_ptx(RowNormSpec {
+            target_sm: sm,
+            kind: RowNormKind::LayerNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Sigmoid,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: true,
+            weight_offset: false,
+            after_cast: true,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: pdl,
+            threads_per_block: 32,
+            row_width_hint: 128,
+        })
+        .unwrap();
+        check_clean_cubin("rows_ln_1warp_acc", &ln_1w.ptx_text, sm, &ln_1w.module.kernels[0].name, &ptxas, &scratch, &mut failures);
+
+        let gf_rms = emit_row_norm_fwd_ptx(RowNormSpec {
+            target_sm: sm,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::GateFirst,
+            gate_activation: GateActivation::Sigmoid,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: pdl,
+            threads_per_block: 64,
+            row_width_hint: 128,
+        })
+        .unwrap();
+        check_clean_cubin("rows_rms_gate_first_fp32_stage", &gf_rms.ptx_text, sm, &gf_rms.module.kernels[0].name, &ptxas, &scratch, &mut failures);
+
+        let ms = emit_mixed_sources_ptx(MixedSourcesSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            kind: MixedSourcesKind::Anchored,
+            sources: 4,
+            scaled: true,
+            has_known: true,
+            has_valid: true,
+            shifted: true,
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 0,
+            row_width_hint: 2560,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rows_mixed_sources_anchored",
+            &ms.ptx_text,
+            sm,
+            &ms.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        // 4. Router + GatherSum + GatherDot.
+        let rt = emit_router_ptx(RouterSpec {
+            target_sm: sm,
+            top_k: 8,
+            renormalize: true,
+            emit_counts: true,
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rows_router_top8",
+            &rt.ptx_text,
+            sm,
+            &rt.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+        for (tag, kind, routes, hw, hi, tpb) in [
+            ("rows_gather_sum_k8", GatherRowKind::GatherSum, 8u32, true, true, 128u32),
+            ("rows_gather_dot_k8", GatherRowKind::GatherDot, 8u32, false, false, 128u32),
+            ("rows_gather_sum_k64_1w", GatherRowKind::GatherSum, 64u32, true, false, 32u32),
+        ] {
+            let g = emit_gather_row_ptx(GatherRowSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                kind,
+                routes,
+                has_weights: hw,
+                has_initial: hi,
+                uses_pdl: pdl,
+                threads_per_block: tpb,
+                row_width_hint: 2560,
+            })
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &g.ptx_text,
+                sm,
+                &g.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        // 5. Block-scaled quantization: MXFP8 on sm_89+, NVFP4 on sm_100a/sm_103a/sm_120a.
+        if !matches!(sm, TargetSm::Sm80) {
+            let mx = emit_block_quantize_ptx(BlockQuantizeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::MxFp8,
+                transpose: false,
+                tiled_scales: true,
+                fused_gated_swiglu: true,
+                keep_activation: true,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 128,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "rows_mxfp8_gated_tiled",
+                &mx.ptx_text,
+                sm,
+                &mx.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
+            let fp4 = emit_block_quantize_ptx(BlockQuantizeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::NvFp4,
+                transpose: true,
+                tiled_scales: true,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 128,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "rows_nvfp4_transposed_tiled",
+                &fp4.ptx_text,
+                sm,
+                &fp4.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "rows family ptxas failures:\n{}", failures.join("\n"));
 }

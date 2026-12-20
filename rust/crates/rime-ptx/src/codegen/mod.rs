@@ -9,4 +9,5 @@ pub mod ir;
 pub mod legalize;
 pub mod recurrence;
 pub mod reduction;
+pub mod rows;
 pub mod tma;

@@ -465,3 +465,173 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
             == gen["ptx_blake3"]
         )
+
+
+def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
+    # Hardware-derived warp sizing (`ROW_SHARE = 40`): 2 warps at 2560, 8 warps at 4096.
+    p2560 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, rows=12288)
+    assert p2560["warps_per_block"] == 2 and p2560["vec_elems"] == 8
+    assert p2560["cache_tier"] == "smem_staged" and p2560["persistent_ctas"] is not None
+    p4096 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=4096)
+    assert p4096["warps_per_block"] == 8
+
+    # Router ABI rejects E < K and accepts E >= K; Gather routes=64 composes with K=64 router
+    # and binds source_rows (`p_src_rows`) directly to `rows.shape[0]`.
+    rt = rime.codegen_emit_router_ptx("sm_100a", top_k=2, renormalize=True, emit_counts=True)
+    with pytest.raises(ValueError):
+        rime.codegen_validate_stage4_launch(
+            rt["abi_spec"],
+            [
+                {"kind": "device_arg", "index": 0},
+                {"kind": "device_ret", "index": 0},
+                {"kind": "device_ret", "index": 1},
+                {"kind": "device_ret", "index": 2},
+                {"kind": "device_ret", "index": 3},
+                {"kind": "u32", "value": 1},
+                {"kind": "u32", "value": 1},
+            ],
+            "sm_100a",
+            [{"dtype": "f32", "dims": [1, 1]}],
+            [
+                {"dtype": "f32", "dims": [1, 2]},
+                {"dtype": "s32", "dims": [1, 2]},
+                {"dtype": "f32", "dims": [1, 1]},
+                {"dtype": "s32", "dims": [1]},
+            ],
+            (1, 1, 1),
+            rt["required_block"],
+            rt["required_cluster"],
+            rt["smem_bytes"],
+            [],
+        )
+    rime.codegen_validate_stage4_launch(
+        rt["abi_spec"],
+        [
+            {"kind": "device_arg", "index": 0},
+            {"kind": "device_ret", "index": 0},
+            {"kind": "device_ret", "index": 1},
+            {"kind": "device_ret", "index": 2},
+            {"kind": "device_ret", "index": 3},
+            {"kind": "u32", "value": 1},
+            {"kind": "u32", "value": 2},
+        ],
+        "sm_100a",
+        [{"dtype": "f32", "dims": [1, 2]}],
+        [
+            {"dtype": "f32", "dims": [1, 2]},
+            {"dtype": "s32", "dims": [1, 2]},
+            {"dtype": "f32", "dims": [1, 2]},
+            {"dtype": "s32", "dims": [2]},
+        ],
+        (1, 1, 1),
+        rt["required_block"],
+        rt["required_cluster"],
+        rt["smem_bytes"],
+        [],
+    )
+
+    g64 = rime.codegen_emit_gather_row_ptx(
+        "sm_100a", kind="gather_sum", routes=64, has_weights=True, has_initial=False, threads_per_block=32
+    )
+    rime.codegen_validate_stage4_launch(
+        g64["abi_spec"],
+        [
+            {"kind": "device_arg", "index": 0},
+            {"kind": "device_arg", "index": 1},
+            {"kind": "device_arg", "index": 2},
+            {"kind": "device_ret", "index": 0},
+            {"kind": "u32", "value": 128},
+            {"kind": "u32", "value": 4},
+            {"kind": "u32", "value": 256},
+        ],
+        "sm_100a",
+        [
+            {"dtype": "bf16", "dims": [128, 256]},
+            {"dtype": "s32", "dims": [4, 64]},
+            {"dtype": "f32", "dims": [4, 64]},
+        ],
+        [{"dtype": "bf16", "dims": [4, 256]}],
+        (4, 1, 1),
+        g64["required_block"],
+        g64["required_cluster"],
+        g64["smem_bytes"],
+        [],
+    )
+    with pytest.raises(ValueError):
+        rime.codegen_validate_stage4_launch(
+            g64["abi_spec"],
+            [
+                {"kind": "device_arg", "index": 0},
+                {"kind": "device_arg", "index": 1},
+                {"kind": "device_arg", "index": 2},
+                {"kind": "device_ret", "index": 0},
+                {"kind": "u32", "value": 999},  # mismatched source_rows != arg[0].dim[0]
+                {"kind": "u32", "value": 4},
+                {"kind": "u32", "value": 256},
+            ],
+            "sm_100a",
+            [
+                {"dtype": "bf16", "dims": [128, 256]},
+                {"dtype": "s32", "dims": [4, 64]},
+                {"dtype": "f32", "dims": [4, 64]},
+            ],
+            [{"dtype": "bf16", "dims": [4, 256]}],
+            (4, 1, 1),
+            g64["required_block"],
+            g64["required_cluster"],
+            g64["smem_bytes"],
+            [],
+        )
+
+    # Sinkhorn H=8 I=20 B200 128 threads fits in SMEM cleanly with checkpointing,
+    # and default `threads_per_block=0` auto-selects 64 threads on sm_120a (101,376 B SMEM)
+    # while explicit pin `threads_per_block=128` on sm_120a still rejects cleanly.
+    sk8 = rime.codegen_emit_sinkhorn_ptx("sm_100a", dim=8, iters=20, backward=True, threads_per_block=128)
+    assert sk8["smem_bytes"] <= 232_448 and sk8["required_block"] == (128, 1, 1)
+    sk8_sm120 = rime.codegen_emit_sinkhorn_ptx("sm_120a", dim=8, backward=True)
+    assert sk8_sm120["required_block"] == (64, 1, 1) and sk8_sm120["smem_bytes"] == 86_016
+    assert (
+        rime.codegen_validate_generated_ptx(
+            sk8_sm120["ptx_text"], sk8_sm120["symbol"], sk8_sm120["abi_spec"]
+        )[0]
+        == sk8_sm120["ptx_blake3"]
+    )
+    with pytest.raises(ValueError):
+        rime.codegen_emit_sinkhorn_ptx("sm_120a", dim=8, backward=True, threads_per_block=128)
+
+    # Gate-first BF16 stages FP32 (`2x` IO bytes) so staged and streaming agree bit-for-bit.
+    gf_staged = rime.codegen_emit_row_norm_ptx(
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+    )
+    gf_stream = rime.codegen_emit_row_norm_ptx(
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=0
+    )
+    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 128 * 4
+
+    # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
+    for gen in (
+        rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", residual="add", weight_offset=True, row_width_hint=2560, uses_pdl=True),
+        rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
+        rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
+        rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
+        rime.codegen_emit_mhc_collapsed_norm_ptx("sm_103a", streams=4, backward=False),
+        rime.codegen_emit_mhc_collapsed_norm_ptx("sm_103a", streams=4, backward=True, has_read_cotangent=True),
+        rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="memory_blend", streams=4, backward=False),
+        rime.codegen_emit_mhc_stream_mix_ptx("sm_100a", kind="mhc_residual_mix", streams=4, backward=True),
+        rime.codegen_emit_sinkhorn_ptx("sm_100a", dim=4, iters=20, backward=False),
+        rime.codegen_emit_sinkhorn_ptx("sm_100a", dim=4, iters=20, backward=True),
+        rime.codegen_emit_mixed_sources_ptx("sm_103a", kind="anchored", sources=4, has_known=True, has_valid=True, shifted=True),
+        rime.codegen_emit_block_quantize_ptx("sm_100a", format="mxfp8", tiled_scales=True, fused_gated_swiglu=True, keep_activation=True),
+        rime.codegen_emit_block_quantize_ptx("sm_100a", format="nvfp4", transpose=True, tiled_scales=True),
+        rime.codegen_emit_router_ptx("sm_100a", top_k=64, renormalize=True, emit_counts=False),
+        rime.codegen_emit_gather_row_ptx("sm_100a", kind="gather_dot", routes=64, has_weights=False, has_initial=False),
+    ):
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )
+
+    # NVFP4 block quantize MUST reject Hopper sm_90a cleanly.
+    with pytest.raises(ValueError):
+        rime.codegen_emit_block_quantize_ptx("sm_90a", format="nvfp4")
+

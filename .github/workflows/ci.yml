@@ -142,6 +142,7 @@ jobs:
       - name: Set up Python 3.12 packaging environment
         shell: bash
         env:
+          MATRIX_NAME: ${{ matrix.name }}
           IS_LINUX: ${{ matrix.is_linux }}
           IS_UNIX: ${{ matrix.is_unix }}
           MACOSX_TARGET: ${{ matrix.macosx_target }}
@@ -155,14 +156,20 @@ jobs:
           else
             py="$venv_dir/Scripts/python.exe"
           fi
-          if [ "$IS_LINUX" = "true" ]; then
+          if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
+            uv pip install --python "$py" packaging pytest \
+              auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0 \
+              nvidia-cuda-nvcc-cu12==12.9.86
+          elif [ "$IS_LINUX" = "true" ]; then
             uv pip install --python "$py" packaging pytest \
               auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0
           else
             uv pip install --python "$py" packaging pytest
           fi
           "$py" - <<'PY'
+          import importlib.util
           import os
+          import subprocess
           import sys
           from pathlib import Path
 
@@ -176,6 +183,16 @@ jobs:
               mac_target = os.environ.get("MACOSX_TARGET", "").strip()
               if mac_target:
                   env_f.write(f"MACOSX_DEPLOYMENT_TARGET={mac_target}\n")
+              if os.environ.get("MATRIX_NAME") == "linux-x86_64":
+                  spec = importlib.util.find_spec("nvidia.cuda_nvcc")
+                  assert spec is not None and spec.submodule_search_locations, (
+                      "nvidia-cuda-nvcc-cu12 not found in linux-x86_64 CI venv"
+                  )
+                  ptxas = Path(os.path.abspath(next(iter(spec.submodule_search_locations)))) / "bin" / "ptxas"
+                  assert ptxas.is_file(), f"ptxas binary missing at {ptxas}"
+                  subprocess.run([str(ptxas), "--version"], check=True)
+                  env_f.write(f"DEW_PTXAS={ptxas}\n")
+                  env_f.write("DEW_REQUIRE_PTXAS=1\n")
 
           path_entries = [str(venv_bin)]
           if os.environ.get("IS_LINUX") == "true":
@@ -204,12 +221,16 @@ jobs:
       - name: Clippy and Rust workspace tests
         shell: bash
         env:
+          MATRIX_NAME: ${{ matrix.name }}
           IS_LINUX: ${{ matrix.is_linux }}
         run: |
           set -euo pipefail
           if [ "$IS_LINUX" = "true" ]; then
             sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
             sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked
+            if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
+              sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --test ptxas_codegen_cert --release --locked -- --nocapture
+            fi
           else
             cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
             cargo test --manifest-path rust/Cargo.toml --workspace --release --locked

@@ -26,6 +26,16 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
+use rime_ptx::codegen::rows::{
+    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
+    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
+    RouterSpec, RowCacheTier, RowHardwareFacts, RowNormEpilogue, RowNormKind, RowNormSpec,
+    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, derive_persistent_ctas,
+    derive_row_launch_plan, emit_block_quantize_ptx, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
+    emit_router_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
+    emit_swiglu_ptx,
+};
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaDataType, TmaInterleave, TmaL2Promotion,
     TmaOobFill, TmaSwizzle, TmaTiledSpec, derive_tma_2d_plan_with_swizzle,
@@ -816,11 +826,559 @@ fn codegen_validate_stage4_launch(
     .map_err(val_err)
 }
 
+fn parse_io_dtype(s: &str) -> PyResult<ReductionIoDType> {
+    match s {
+        "f32" | "float32" => Ok(ReductionIoDType::F32),
+        "bf16" | "bfloat16" => Ok(ReductionIoDType::Bf16),
+        "f16" | "float16" => Ok(ReductionIoDType::F16),
+        other => Err(val_err(format!("unknown ReductionIoDType {other:?}"))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    width_hint=2560,
+    staged_rows_count=1,
+    gated=false,
+    threads_per_block=0,
+    rows=0,
+    weight_period=1,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_row_launch<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    width_hint: u32,
+    staged_rows_count: u32,
+    gated: bool,
+    threads_per_block: u32,
+    rows: u32,
+    weight_period: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let dt = parse_io_dtype(io_dtype)?;
+    let facts = RowHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let plan = derive_row_launch_plan(
+        dt,
+        width_hint,
+        staged_rows_count,
+        gated,
+        threads_per_block,
+        facts,
+    )
+    .map_err(|e| val_err(format!("row plan rejected: {e:?}")))?;
+    let persistent_ctas = if rows > 0 {
+        Some(
+            derive_persistent_ctas(rows, plan.warps_per_block, weight_period, facts)
+                .map_err(|e| val_err(format!("persistent CTA sizing rejected: {e:?}")))?,
+        )
+    } else {
+        None
+    };
+    let d = PyDict::new(py);
+    d.set_item("threads_per_block", plan.threads_per_block)?;
+    d.set_item("warps_per_block", plan.warps_per_block)?;
+    d.set_item("vec_elems", plan.vec_elems)?;
+    d.set_item("reduce_scratch_bytes", plan.reduce_scratch_bytes)?;
+    d.set_item("stage_smem_bytes", plan.stage_smem_bytes)?;
+    d.set_item("total_smem_bytes", plan.total_smem_bytes)?;
+    d.set_item("min_cta_per_sm", plan.min_cta_per_sm)?;
+    d.set_item(
+        "cache_tier",
+        match plan.cache_tier {
+            RowCacheTier::SmemStaged { .. } => "smem_staged",
+            RowCacheTier::Streaming => "streaming",
+        },
+    )?;
+    d.set_item("persistent_ctas", persistent_ctas)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    kind="rmsnorm",
+    io_dtype="bf16",
+    backward=false,
+    residual="none",
+    gate_form="none",
+    gate_activation="silu",
+    epilogue="plain",
+    has_weight=true,
+    has_bias=false,
+    weight_offset=false,
+    after_cast=false,
+    inverse_rounded=false,
+    weight_first=false,
+    weight_period=1,
+    inject_group_size=1,
+    has_stream_cotangent=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2560,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_row_norm_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    kind: &str,
+    io_dtype: &str,
+    backward: bool,
+    residual: &str,
+    gate_form: &str,
+    gate_activation: &str,
+    epilogue: &str,
+    has_weight: bool,
+    has_bias: bool,
+    weight_offset: bool,
+    after_cast: bool,
+    inverse_rounded: bool,
+    weight_first: bool,
+    weight_period: u32,
+    inject_group_size: u32,
+    has_stream_cotangent: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rk = match kind {
+        "rmsnorm" => RowNormKind::RmsNorm,
+        "layernorm" => RowNormKind::LayerNorm,
+        other => return Err(val_err(format!("unknown RowNormKind {other:?}"))),
+    };
+    let res = match residual {
+        "none" => ResidualMode::None,
+        "add" | "stream" => ResidualMode::Add,
+        "injected" | "inject" => ResidualMode::Injected,
+        other => return Err(val_err(format!("unknown ResidualMode {other:?}"))),
+    };
+    let gf = match gate_form {
+        "none" => GateForm::None,
+        "gate_after" | "gate after" => GateForm::GateAfter,
+        "gate_after_rounded" | "gate after, rounded" => GateForm::GateAfterRounded,
+        "gate_first" | "gate first" => GateForm::GateFirst,
+        "gate_first_rounded" | "gate first, rounded" => GateForm::GateFirstRounded,
+        other => return Err(val_err(format!("unknown GateForm {other:?}"))),
+    };
+    let ga = match gate_activation {
+        "silu" => GateActivation::Silu,
+        "sigmoid" => GateActivation::Sigmoid,
+        other => return Err(val_err(format!("unknown GateActivation {other:?}"))),
+    };
+    let epi = match epilogue {
+        "plain" => RowNormEpilogue::Plain,
+        "fp8_e4m3" | "row_quantize_fp8_e4m3" => RowNormEpilogue::RowQuantizeFp8E4M3,
+        other => return Err(val_err(format!("unknown RowNormEpilogue {other:?}"))),
+    };
+    let spec = RowNormSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        kind: rk,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        residual: res,
+        gate_form: gf,
+        gate_activation: ga,
+        epilogue: epi,
+        has_weight,
+        has_bias,
+        weight_offset,
+        after_cast,
+        inverse_rounded,
+        weight_first,
+        weight_period,
+        inject_group_size,
+        has_stream_cotangent,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = if backward {
+        emit_row_norm_bwd_ptx(spec)
+    } else {
+        emit_row_norm_fwd_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("row norm codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    packed=false,
+    backward=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=4096,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_swiglu_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    packed: bool,
+    backward: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = SwigluSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        layout: if packed {
+            SwigluLayout::Packed
+        } else {
+            SwigluLayout::Apart
+        },
+        backward,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_swiglu_ptx(spec)
+        .map_err(|err| val_err(format!("swiglu codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    streams=4,
+    has_weight=true,
+    weight_offset=false,
+    after_cast=false,
+    backward=false,
+    has_read_cotangent=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2560,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    streams: u32,
+    has_weight: bool,
+    weight_offset: bool,
+    after_cast: bool,
+    backward: bool,
+    has_read_cotangent: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = MhcCollapsedNormSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        streams,
+        has_weight,
+        weight_offset,
+        after_cast,
+        backward,
+        has_read_cotangent,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_mhc_collapsed_norm_ptx(spec)
+        .map_err(|err| val_err(format!("mhc collapsed norm codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    kind="memory_blend",
+    streams=4,
+    backward=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2560,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_mhc_stream_mix_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    kind: &str,
+    streams: u32,
+    backward: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mk = match kind {
+        "memory_blend" => StreamMixKind::MemoryBlend,
+        "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
+        other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
+    };
+    let spec = MhcStreamMixSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        kind: mk,
+        streams,
+        backward,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_mhc_stream_mix_ptx(spec)
+        .map_err(|err| val_err(format!("mhc stream mix codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    dim=4,
+    iters=20,
+    backward=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_sinkhorn_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    dim: u32,
+    iters: u32,
+    backward: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = SinkhornSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        dim,
+        iters,
+        backward,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+    };
+    let generated = emit_sinkhorn_ptx(spec)
+        .map_err(|err| val_err(format!("sinkhorn codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    kind="anchored",
+    sources=4,
+    scaled=true,
+    has_known=false,
+    has_valid=false,
+    shifted=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2560,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_mixed_sources_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    kind: &str,
+    sources: u32,
+    scaled: bool,
+    has_known: bool,
+    has_valid: bool,
+    shifted: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mk = match kind {
+        "anchored" => MixedSourcesKind::Anchored,
+        "mixture" => MixedSourcesKind::Mixture,
+        other => return Err(val_err(format!("unknown MixedSourcesKind {other:?}"))),
+    };
+    let spec = MixedSourcesSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        kind: mk,
+        sources,
+        scaled,
+        has_known,
+        has_valid,
+        shifted,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_mixed_sources_ptx(spec)
+        .map_err(|err| val_err(format!("mixed sources codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    format="mxfp8",
+    transpose=false,
+    tiled_scales=false,
+    fused_gated_swiglu=false,
+    keep_activation=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=128,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_block_quantize_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    format: &str,
+    transpose: bool,
+    tiled_scales: bool,
+    fused_gated_swiglu: bool,
+    keep_activation: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fmt = match format {
+        "mxfp8" => BlockQuantFormat::MxFp8,
+        "nvfp4" => BlockQuantFormat::NvFp4,
+        other => return Err(val_err(format!("unknown BlockQuantFormat {other:?}"))),
+    };
+    let spec = BlockQuantizeSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        format: fmt,
+        transpose,
+        tiled_scales,
+        fused_gated_swiglu,
+        keep_activation,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+    };
+    let generated = emit_block_quantize_ptx(spec)
+        .map_err(|err| val_err(format!("block quantize codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    top_k=8,
+    renormalize=true,
+    emit_counts=false,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=128,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_router_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    top_k: u32,
+    renormalize: bool,
+    emit_counts: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = RouterSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        top_k,
+        renormalize,
+        emit_counts,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+    };
+    let generated = emit_router_ptx(spec)
+        .map_err(|err| val_err(format!("router codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    kind="gather_sum",
+    routes=8,
+    has_weights=true,
+    has_initial=false,
+    uses_pdl=false,
+    threads_per_block=128,
+    row_width_hint=2560,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_gather_row_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    kind: &str,
+    routes: u32,
+    has_weights: bool,
+    has_initial: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let gk = match kind {
+        "gather_sum" => GatherRowKind::GatherSum,
+        "gather_dot" => GatherRowKind::GatherDot,
+        other => return Err(val_err(format!("unknown GatherRowKind {other:?}"))),
+    };
+    let spec = GatherRowSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        kind: gk,
+        routes,
+        has_weights,
+        has_initial,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_gather_row_ptx(spec)
+        .map_err(|err| val_err(format!("gather row codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_row_norm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_swiglu_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_mhc_collapsed_norm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_mhc_stream_mix_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_sinkhorn_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_mixed_sources_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_block_quantize_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_router_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_gather_row_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_derive_tma_2d, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_derive_tma_3d, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_legalize_nvidia, m)?)?;

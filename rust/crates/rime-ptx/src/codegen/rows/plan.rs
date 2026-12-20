@@ -1,0 +1,973 @@
+//! Aeneas-extractable pure-safe hardware planning and spec certification for the Stage 4 `rows`
+//! kernel family (`#![forbid(unsafe_code)]`, zero heap, zero closures, zero `f64`).
+//!
+//! Derives warp counts (`ROW_SHARE = 40` ungated sizing), single-load SMEM staging budgets,
+//! persistent backward partial-row CTA counts, Sinkhorn register checkpoint intervals, and ISA
+//! legality directly from `RowHardwareFacts` (sourced from `rime-facts`). Zero static width caps.
+
+use rime_facts::TargetSm;
+use rime_facts::catalog::target_by_generation;
+
+use crate::codegen::ir::{MmaDType, align_up, checked_align_up};
+use crate::codegen::legalize::{IsaLegalityError, dtype_supported_on, isa_family_for};
+use crate::codegen::reduction::ReductionIoDType;
+
+/// Maximum per-thread elements for 2-warp ungated row walks (`ROW_SHARE = 40`:
+/// 2 warps × 32 lanes × 40 = 2560 elements, switching to 8 warps above 2560).
+pub const ROW_UNGATED_TWO_WARP_MAX_COLS: u32 = 2560;
+/// Reserved per-thread scalar control registers for SMEM-backed Sinkhorn kernels.
+pub const ROW_CONTROL_REGISTERS: u32 = 48;
+/// Working matrices held per thread in SMEM during Sinkhorn backward beside kept checkpoint states.
+pub const SINKHORN_WORKING_MATRICES: u32 = 5;
+/// Maximum stream/lane count supported for fused in-register mHC / Sinkhorn / LoopRes+ kernels.
+pub const MAX_FUSED_STREAMS: u32 = 16;
+/// Maximum Sinkhorn square matrix dimension (`H <= 8` -> 64 elements/matrix).
+pub const MAX_SINKHORN_DIM: u32 = 8;
+
+/// Plain `Copy` hardware envelope extracted once from `rime-facts::catalog::TargetSpec`,
+/// keeping the certifying planner 100% Aeneas-extractable while preserving `rime-facts` as the
+/// single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowHardwareFacts {
+    pub max_smem_bytes: u32,
+    pub max_threads_per_block: u32,
+    pub resident_threads: u32,
+    pub thread_registers: u32,
+    pub block_registers: u32,
+    pub multiprocessors: u32,
+    pub supports_pdl: bool,
+    pub supports_fp8: bool,
+    pub supports_fp4: bool,
+}
+
+impl RowHardwareFacts {
+    /// Resolves `sm` from `rime-facts`' single catalog (no duplicated SMEM/register tables).
+    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
+        let _ = isa_family_for(sm)?;
+        let gen_name = match sm {
+            TargetSm::Sm80 => "sm80",
+            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
+            TargetSm::Sm89 => "sm89",
+            TargetSm::Sm90a => "sm90",
+            TargetSm::Sm100a => "sm100",
+            TargetSm::Sm103a => "sm103",
+            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
+            _ => return Err(IsaLegalityError::NotCudaTarget),
+        };
+        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
+        let arch = spec.architecture();
+        let max_smem_bytes = spec.shared_budget().clamp(0, u32::MAX as i64) as u32;
+        let (max_threads_per_block, resident_threads, thread_registers, block_registers) =
+            match arch.multiprocessor {
+                Some(mp) => (
+                    mp.block_threads.clamp(32, 1024) as u32,
+                    mp.resident_threads.max(mp.block_threads).clamp(32, 4096) as u32,
+                    mp.thread_registers.clamp(32, 255) as u32,
+                    mp.block_registers.clamp(1024, 65536) as u32,
+                ),
+                None => (1024, 1536, 255, 65536),
+            };
+        let multiprocessors = spec.multiprocessors.map_or(1, |n| n.get()).clamp(1, 4096);
+        Ok(Self {
+            max_smem_bytes,
+            max_threads_per_block,
+            resident_threads,
+            thread_registers,
+            block_registers,
+            multiprocessors,
+            supports_pdl: arch.legality.dependent_launch,
+            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
+            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
+        })
+    }
+}
+
+/// Single-load row caching tier derived from hardware SMEM budget and row width hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCacheTier {
+    /// Multi-pass row staged in shared memory so GMEM is read once per row.
+    SmemStaged { stage_bytes: u32 },
+    /// Arbitrary width streaming path (128-bit vectorized bulk + scalar tail, zero width cap).
+    Streaming,
+}
+
+/// Certified launch & memory plan for one `rows` family kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLaunchPlan {
+    pub threads_per_block: u32,
+    pub warps_per_block: u32,
+    /// Vectorized 128-bit load element count (`8` for BF16/FP16, `4` for FP32).
+    pub vec_elems: u32,
+    /// Cross-warp reduction scratch bytes (`align_up(warps * 8, 128)`).
+    pub reduce_scratch_bytes: u32,
+    /// Dynamic shared-memory row staging bytes (`0` when `Streaming`, else 128B-aligned).
+    pub stage_smem_bytes: u32,
+    /// Total dynamic shared memory requested (`reduce_scratch_bytes + stage_smem_bytes`).
+    pub total_smem_bytes: u32,
+    /// Occupancy-safe `.minnctapersm` directive (`1` or `2`, never forcing register spills).
+    pub min_cta_per_sm: u32,
+    pub cache_tier: RowCacheTier,
+}
+
+/// Pure stack-only validation error for all Stage 4 `rows` kernels (Aeneas-clean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSpecError {
+    InvalidThreadsPerBlock,
+    ThreadsNotWarpMultiple,
+    ThreadsExceedHardwareLimit,
+    SmemBudgetInsufficient,
+    PdlUnsupportedOnTarget,
+    Fp8UnsupportedOnTarget,
+    Fp4UnsupportedOnTarget,
+    WeightRequiresNorm,
+    BiasRequiresLayerNorm,
+    GateRequiresRmsNorm,
+    InjectedRequiresAddOrStream,
+    ZeroPeriod,
+    ZeroRows,
+    InvalidStreamCount,
+    InvalidSinkhornDim,
+    InvalidSinkhornIters,
+    SinkhornRegistersExceeded,
+    InvalidTopK,
+    InvalidRouteCount,
+    InvalidBlockQuantConfig,
+    Legalize(IsaLegalityError),
+    AuditFailed,
+}
+
+/// Norm algorithm variant in the unified Stage 4 `rows` norm family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowNormKind {
+    RmsNorm,
+    LayerNorm,
+}
+
+impl RowNormKind {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::RmsNorm => "rmsnorm",
+            Self::LayerNorm => "layernorm",
+        }
+    }
+}
+
+/// Residual seam fusion mode on `RowNormSpec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResidualMode {
+    /// Plain norm (`y = norm(x)`).
+    None,
+    /// Pre-norm residual seam (`stream = round(x + branch)`, `y = norm(stream)`).
+    Add,
+    /// Grouped mHC injected residual seam (`stream = round(x + round(inject * branch))`, `y = norm(stream)`).
+    Injected,
+}
+
+impl ResidualMode {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "nores",
+            Self::Add => "stream",
+            Self::Injected => "inject",
+        }
+    }
+}
+
+/// Gated RMSNorm form covering all 4 production variants (`gate_after` / `gate_first`, `rounded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateForm {
+    None,
+    GateAfter,
+    GateAfterRounded,
+    GateFirst,
+    GateFirstRounded,
+}
+
+impl GateForm {
+    pub const fn is_gated(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn is_gate_first(self) -> bool {
+        matches!(self, Self::GateFirst | Self::GateFirstRounded)
+    }
+
+    pub const fn is_rounded(self) -> bool {
+        matches!(self, Self::GateAfterRounded | Self::GateFirstRounded)
+    }
+
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "nogate",
+            Self::GateAfter => "ga",
+            Self::GateAfterRounded => "gar",
+            Self::GateFirst => "gf",
+            Self::GateFirstRounded => "gfr",
+        }
+    }
+}
+
+/// Activation applied to the gate in gated RMSNorm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateActivation {
+    Silu,
+    Sigmoid,
+}
+
+impl GateActivation {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Silu => "silu",
+            Self::Sigmoid => "sig",
+        }
+    }
+}
+
+/// Optional fused epilogue on forward row norm output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowNormEpilogue {
+    Plain,
+    RowQuantizeFp8E4M3,
+}
+
+impl RowNormEpilogue {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::RowQuantizeFp8E4M3 => "fp8q",
+        }
+    }
+}
+
+/// Complete specification for a unified Stage 4 forward or backward row norm kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowNormSpec {
+    pub target_sm: TargetSm,
+    pub kind: RowNormKind,
+    pub io_dtype: ReductionIoDType,
+    pub residual: ResidualMode,
+    pub gate_form: GateForm,
+    pub gate_activation: GateActivation,
+    pub epilogue: RowNormEpilogue,
+    pub has_weight: bool,
+    pub has_bias: bool,
+    /// `true` adds `+1.0` to stored weight (Gemma/Qwen offset RMSNorm).
+    pub weight_offset: bool,
+    /// `true` rounds normalized activations to `io_dtype` before multiplying by weight.
+    pub after_cast: bool,
+    /// `true` rounds inverse RMS to `io_dtype` before multiplying by `x`.
+    pub inverse_rounded: bool,
+    /// `true` associates `(inv * weight) * x` instead of `(x * inv) * weight`.
+    pub weight_first: bool,
+    /// Weight row period (`1` for shared `[D]` weight, `> 1` for periodic `[period, D]` QK/stream weight).
+    pub weight_period: u32,
+    /// For `ResidualMode::Injected`, how many consecutive stream rows share one branch row (`>= 1`).
+    pub inject_group_size: u32,
+    /// For backward only: whether `ds` (residual stream cotangent) is added into `dx` in one pass.
+    pub has_stream_cotangent: bool,
+    /// `true` emits IEEE-exact divisions/sqrts (`Accurate`); `false` uses fast hardware approximates.
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    /// `0` auto-derives optimal warp count from `ROW_SHARE=40` and hardware facts; nonzero pins threads.
+    pub threads_per_block: u32,
+    /// Expected row width used strictly for sizing warps and SMEM staging (never a hard runtime cap).
+    pub row_width_hint: u32,
+}
+
+/// SwiGLU layout (separate `gate`/`up` or zero-copy in-place packed `[..., 2, H]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwigluLayout {
+    Apart,
+    Packed,
+}
+
+/// Complete specification for a Stage 4 SwiGLU forward or backward kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SwigluSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub layout: SwigluLayout,
+    pub backward: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Complete specification for LoopRes+/mHC collapsed-stream RMSNorm (forward or backward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MhcCollapsedNormSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub streams: u32,
+    pub has_weight: bool,
+    pub weight_offset: bool,
+    pub after_cast: bool,
+    pub backward: bool,
+    pub has_read_cotangent: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Stream mixing formula for multi-stream hyper-connections / cross-pass memory blend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamMixKind {
+    /// `out_i = (1 - rate_i) * sum_j M_ij * lane_j + rate_i * branch` (cross-pass memory blend).
+    MemoryBlend,
+    /// `out_i = sum_j M_ij * lane_j + rate_i * branch` (mHC hyper-connection residual write).
+    MhcResidualMix,
+}
+
+/// Complete specification for fused multi-stream mixing / memory blend (forward or backward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MhcStreamMixSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub kind: StreamMixKind,
+    pub streams: u32,
+    pub backward: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Complete specification for fused register-resident softmax + Sinkhorn kernel (forward or backward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SinkhornSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub dim: u32,
+    pub iters: u32,
+    pub backward: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+}
+
+/// LoopRes+ depth-read formula (`anchored` vs `mixture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MixedSourcesKind {
+    Anchored,
+    Mixture,
+}
+
+/// Complete specification for fused LoopRes+ multi-source depth read kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MixedSourcesSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub kind: MixedSourcesKind,
+    pub sources: u32,
+    pub scaled: bool,
+    pub has_known: bool,
+    pub has_valid: bool,
+    pub shifted: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Block-scaled quantization format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockQuantFormat {
+    /// OCP MXFP8: 32-element blocks, E8M0 scale byte, E4M3FN code bytes.
+    MxFp8,
+    /// Blackwell NVFP4: 16-element blocks, E4M3FN scale byte, packed 2×E2M1 code bytes.
+    NvFp4,
+}
+
+/// Complete specification for warp-native block-scaled quantization (row-major, transposed,
+/// optional Blackwell 128×4 tiled scales, optional fused gated SwiGLU + kept activation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockQuantizeSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub format: BlockQuantFormat,
+    pub transpose: bool,
+    pub tiled_scales: bool,
+    /// Reads `[rows, 2 * width]` gate+up in place, applies SwiGLU, and quantizes (MXFP8 row-major).
+    pub fused_gated_swiglu: bool,
+    /// With `fused_gated_swiglu`, also writes unquantized activation `[rows, width]` in `io_dtype`.
+    pub keep_activation: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+}
+
+/// Complete specification for fused MoE Softmax + Top-K router kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouterSpec {
+    pub target_sm: TargetSm,
+    pub top_k: u32,
+    pub renormalize: bool,
+    pub emit_counts: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+}
+
+/// Operation kind for zero-atomic routed gather kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GatherRowKind {
+    /// `out[t, d] = (init[t, d] +) sum_k rows[table[t, k], d] * weights[t, k]`.
+    GatherSum,
+    /// `out[t, k] = sum_d rows[table[t, k], d] * against[t, d]`.
+    GatherDot,
+}
+
+/// Complete specification for zero-atomic routed gather-combine / gather-dot kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GatherRowSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub kind: GatherRowKind,
+    pub routes: u32,
+    pub has_weights: bool,
+    pub has_initial: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Pure Aeneas-extractable warp selector implementing Dew's measured `ROW_SHARE = 40` policy
+/// while strictly enforcing hardware thread/warp bounds.
+pub const fn derive_row_warps(
+    width_hint: u32,
+    gated: bool,
+    requested_threads: u32,
+    facts: RowHardwareFacts,
+) -> Result<u32, RowSpecError> {
+    if requested_threads > 0 {
+        if !requested_threads.is_multiple_of(32) {
+            Err(RowSpecError::ThreadsNotWarpMultiple)
+        } else if requested_threads > facts.max_threads_per_block || requested_threads > 1024 {
+            Err(RowSpecError::ThreadsExceedHardwareLimit)
+        } else {
+            Ok(requested_threads / 32)
+        }
+    } else {
+        let desired_warps = if gated {
+            if width_hint > 0 && width_hint <= 128 {
+                2u32
+            } else {
+                4u32
+            }
+        } else if width_hint > 0 && width_hint <= 128 {
+            1u32
+        } else if width_hint > 0 && width_hint <= ROW_UNGATED_TWO_WARP_MAX_COLS {
+            // Measured optimum: 2 warps (64 threads) up to 2560 cols (`ROW_SHARE = 40`).
+            2u32
+        } else {
+            // Measured optimum: 8 warps (256 threads) for 4096+ wide rows.
+            8u32
+        };
+        let max_warps = facts.max_threads_per_block / 32;
+        if max_warps == 0 {
+            Err(RowSpecError::ThreadsExceedHardwareLimit)
+        } else if desired_warps <= max_warps {
+            Ok(desired_warps)
+        } else {
+            Ok(max_warps)
+        }
+    }
+}
+
+/// Pure Aeneas-extractable launch & SMEM staging planner for all `rows` kernels.
+///
+/// Guarantees:
+/// - `threads_per_block ∈ [32, min(1024, facts.max_threads_per_block)]` and warp-aligned
+/// - `vec_elems == 16 / elem_bytes` (`8` for BF16/FP16, `4` for FP32)
+/// - `reduce_scratch_bytes`, `stage_smem_bytes`, and `total_smem_bytes` are 128B-aligned
+/// - `total_smem_bytes <= facts.max_smem_bytes` (never exceeds hardware SMEM budget; falls back
+///   seamlessly to `RowCacheTier::Streaming` for arbitrarily wide rows — zero static width cap!)
+pub const fn derive_row_launch_plan(
+    io_dtype: ReductionIoDType,
+    width_hint: u32,
+    staged_rows_count: u32,
+    gated: bool,
+    requested_threads: u32,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    let warps = match derive_row_warps(width_hint, gated, requested_threads, facts) {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    let threads = warps * 32;
+    let elem_bytes = io_dtype.element_bytes();
+    let vec_elems = 16 / elem_bytes;
+    let reduce_scratch = align_up(warps * 8, 128);
+    if reduce_scratch > facts.max_smem_bytes {
+        return Err(RowSpecError::SmemBudgetInsufficient);
+    }
+    let avail_stage = facts.max_smem_bytes - reduce_scratch;
+    let (stage_smem_bytes, cache_tier) = if width_hint == 0 || staged_rows_count == 0 {
+        (0u32, RowCacheTier::Streaming)
+    } else {
+        let single_row_bytes = (width_hint as u64) * (elem_bytes as u64);
+        match single_row_bytes.checked_mul(staged_rows_count as u64) {
+            Some(row_bytes_u64) if row_bytes_u64 <= (avail_stage as u64) => {
+                match checked_align_up(row_bytes_u64 as u32, 128) {
+                    Some(aligned) if aligned <= avail_stage => {
+                        (aligned, RowCacheTier::SmemStaged { stage_bytes: aligned })
+                    }
+                    _ => (0u32, RowCacheTier::Streaming),
+                }
+            }
+            _ => (0u32, RowCacheTier::Streaming),
+        }
+    };
+    let total_smem_bytes = reduce_scratch + stage_smem_bytes;
+    let fits_two_smem = total_smem_bytes <= facts.max_smem_bytes / 2;
+    let min_cta_per_sm = if threads <= 512 && threads * 2 <= facts.resident_threads && fits_two_smem {
+        2u32
+    } else {
+        1u32
+    };
+    Ok(RowLaunchPlan {
+        threads_per_block: threads,
+        warps_per_block: warps,
+        vec_elems,
+        reduce_scratch_bytes: reduce_scratch,
+        stage_smem_bytes,
+        total_smem_bytes,
+        min_cta_per_sm,
+        cache_tier,
+    })
+}
+
+/// Pure Aeneas-extractable persistent CTA count for backward weight-gradient partial reduction
+/// (`_resident` heuristic: `min(ceil(rows / period), max(1, sm_count * max(2, 8 / warps) / period)) * period`).
+pub const fn derive_persistent_ctas(
+    rows: u32,
+    warps: u32,
+    period: u32,
+    facts: RowHardwareFacts,
+) -> Result<u32, RowSpecError> {
+    if rows == 0 {
+        Err(RowSpecError::ZeroRows)
+    } else if period == 0 {
+        Err(RowSpecError::ZeroPeriod)
+    } else if warps == 0 || warps > 32 {
+        Err(RowSpecError::InvalidThreadsPerBlock)
+    } else {
+        let per_sm = {
+            let by_warps = 8 / warps;
+            if by_warps > 2 { by_warps } else { 2 }
+        };
+        let total_slots = (facts.multiprocessors as u64) * (per_sm as u64);
+        let cap_groups_u64 = total_slots / (period as u64);
+        let cap_groups = if cap_groups_u64 == 0 {
+            1u64
+        } else {
+            cap_groups_u64
+        };
+        let row_groups = ((rows as u64) - 1) / (period as u64) + 1;
+        let groups = if row_groups < cap_groups {
+            row_groups
+        } else {
+            cap_groups
+        };
+        match groups.checked_mul(period as u64) {
+            Some(ctas) if ctas > 0 && ctas <= u32::MAX as u64 => Ok(ctas as u32),
+            _ => Err(RowSpecError::ZeroRows),
+        }
+    }
+}
+
+/// Certified SMEM-backed launch and checkpoint plan for Sinkhorn forward/backward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SinkhornPlan {
+    pub threads_per_block: u32,
+    pub warps_per_block: u32,
+    /// Number of checkpoint matrices kept per thread in SMEM (`0` on forward / `iters == 1` / tight SMEM).
+    pub kept_checkpoints: u32,
+    /// Rounds between saved checkpoints (`1` on forward or full checkpointing).
+    pub checkpoint_every: u32,
+    /// Total f32 workspace elements per thread in SMEM (`hh` forward; `5*hh + 2*h + kept*hh` backward).
+    pub per_thread_floats: u32,
+    /// Exact 128B-aligned dynamic SMEM bytes (`threads_per_block * per_thread_floats * 4 <= max_smem_bytes`).
+    pub smem_bytes: u32,
+    /// Occupancy-safe `.minnctapersm` (`1` or `2`).
+    pub min_cta_per_sm: u32,
+}
+
+/// Pure Aeneas-extractable SMEM workspace and checkpoint planner for Sinkhorn forward/backward.
+///
+/// Certifies exact per-thread SMEM workspace (`5*h*h + 2*h + kept*h*h` floats backward, `h*h` forward),
+/// exact 128B-aligned CTA SMEM `<= facts.max_smem_bytes`, constant scalar register feasibility, and
+/// complete checkpoint coverage across all `iters - 1` backward rounds.
+pub const fn derive_sinkhorn_plan(
+    dim: u32,
+    iters: u32,
+    backward: bool,
+    warps: u32,
+    facts: RowHardwareFacts,
+) -> Result<SinkhornPlan, RowSpecError> {
+    if dim == 0 || dim > MAX_SINKHORN_DIM {
+        return Err(RowSpecError::InvalidSinkhornDim);
+    }
+    if iters == 0 {
+        return Err(RowSpecError::InvalidSinkhornIters);
+    }
+    if warps == 0 || warps > 32 {
+        return Err(RowSpecError::InvalidThreadsPerBlock);
+    }
+    let threads = warps * 32;
+    if threads > facts.max_threads_per_block || threads > 1024 {
+        return Err(RowSpecError::ThreadsExceedHardwareLimit);
+    }
+    let by_block = facts.block_registers / threads;
+    let per_thread_regs = if facts.thread_registers < by_block {
+        facts.thread_registers
+    } else {
+        by_block
+    };
+    if per_thread_regs < ROW_CONTROL_REGISTERS {
+        return Err(RowSpecError::SinkhornRegistersExceeded);
+    }
+    let hh = dim * dim;
+    let base_floats = if backward {
+        SINKHORN_WORKING_MATRICES * hh + 2 * dim
+    } else {
+        hh
+    };
+    let base_smem = threads * base_floats * 4;
+    if base_smem > facts.max_smem_bytes {
+        return Err(RowSpecError::SmemBudgetInsufficient);
+    }
+    let (kept_checkpoints, checkpoint_every) = if !backward || iters == 1 {
+        (0u32, 1u32)
+    } else {
+        let rounds = iters - 1;
+        let per_ckpt_smem = threads * hh * 4;
+        let avail_ckpt_smem = facts.max_smem_bytes - base_smem;
+        let max_kept = avail_ckpt_smem / per_ckpt_smem;
+        let used_kept = if max_kept < rounds { max_kept } else { rounds };
+        if used_kept == 0 {
+            (0u32, rounds)
+        } else {
+            let stride = ((rounds as u64) - 1) / (used_kept as u64) + 1;
+            let actual_kept = ((rounds as u64) - 1) / stride + 1;
+            (actual_kept as u32, stride as u32)
+        }
+    };
+    let per_thread_floats = base_floats + kept_checkpoints * hh;
+    let smem_bytes = threads * per_thread_floats * 4;
+    let fits_two = smem_bytes <= facts.max_smem_bytes / 2
+        && threads <= 512
+        && threads * 2 <= facts.resident_threads;
+    let min_cta_per_sm = if fits_two { 2u32 } else { 1u32 };
+    Ok(SinkhornPlan {
+        threads_per_block: threads,
+        warps_per_block: warps,
+        kept_checkpoints,
+        checkpoint_every,
+        per_thread_floats,
+        smem_bytes,
+        min_cta_per_sm,
+    })
+}
+
+const fn norm_stage_rows_count(gate_form: GateForm, io_dtype: ReductionIoDType) -> u32 {
+    if gate_form.is_gate_first() && !matches!(io_dtype, ReductionIoDType::F32) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Certifies `RowNormSpec` against `facts` and derives its exact launch & SMEM plan (Aeneas-clean).
+pub const fn validate_row_norm_spec(
+    spec: RowNormSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.weight_period == 0 {
+        Err(RowSpecError::ZeroPeriod)
+    } else if spec.has_bias && !matches!(spec.kind, RowNormKind::LayerNorm) {
+        Err(RowSpecError::BiasRequiresLayerNorm)
+    } else if spec.gate_form.is_gated() && !matches!(spec.kind, RowNormKind::RmsNorm) {
+        Err(RowSpecError::GateRequiresRmsNorm)
+    } else if matches!(spec.residual, ResidualMode::Injected) && spec.inject_group_size == 0 {
+        Err(RowSpecError::InjectedRequiresAddOrStream)
+    } else if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) && !facts.supports_fp8 {
+        Err(RowSpecError::Fp8UnsupportedOnTarget)
+    } else {
+        // Gate-first stages unrounded FP32 (`2 * io_elem_bytes` for BF16/FP16) so staged and
+        // streaming passes agree bit-for-bit; other norms stage 1 IO-dtype row.
+        let staged_rows = norm_stage_rows_count(spec.gate_form, spec.io_dtype);
+        derive_row_launch_plan(
+            spec.io_dtype,
+            spec.row_width_hint,
+            staged_rows,
+            spec.gate_form.is_gated(),
+            spec.threads_per_block,
+            facts,
+        )
+    }
+}
+
+/// Certifies `SwigluSpec` against `facts` and derives its exact launch plan (Aeneas-clean).
+pub const fn validate_swiglu_spec(
+    spec: SwigluSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            128
+        } else {
+            spec.threads_per_block
+        };
+        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+    }
+}
+
+/// Certifies `MhcCollapsedNormSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_mhc_collapsed_spec(
+    spec: MhcCollapsedNormSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.streams == 0 || spec.streams > MAX_FUSED_STREAMS {
+        Err(RowSpecError::InvalidStreamCount)
+    } else {
+        // Stage the collapsed row (1 row width) in SMEM so Pass 2 avoids recomputing the collapse.
+        derive_row_launch_plan(
+            spec.io_dtype,
+            spec.row_width_hint,
+            1,
+            false,
+            spec.threads_per_block,
+            facts,
+        )
+    }
+}
+
+/// Certifies `MhcStreamMixSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_mhc_stream_mix_spec(
+    spec: MhcStreamMixSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.streams == 0 || spec.streams > MAX_FUSED_STREAMS {
+        Err(RowSpecError::InvalidStreamCount)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            128
+        } else {
+            spec.threads_per_block
+        };
+        derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+    }
+}
+
+/// Certifies `SinkhornSpec` against `facts` and derives its complete SMEM workspace and checkpoint plan.
+pub const fn validate_sinkhorn_spec(
+    spec: SinkhornSpec,
+    facts: RowHardwareFacts,
+) -> Result<SinkhornPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.dim == 0 || spec.dim > MAX_SINKHORN_DIM {
+        Err(RowSpecError::InvalidSinkhornDim)
+    } else if spec.iters == 0 {
+        Err(RowSpecError::InvalidSinkhornIters)
+    } else if spec.threads_per_block > 0 {
+        let warps = match derive_row_warps(0, false, spec.threads_per_block, facts) {
+            Ok(w) => w,
+            Err(e) => return Err(e),
+        };
+        derive_sinkhorn_plan(spec.dim, spec.iters, spec.backward, warps, facts)
+    } else {
+        // Auto-select highest warp count in {4, 2, 1} whose SMEM workspace fits `facts.max_smem_bytes`.
+        match derive_sinkhorn_plan(spec.dim, spec.iters, spec.backward, 4, facts) {
+            Ok(p) => Ok(p),
+            Err(_) => match derive_sinkhorn_plan(spec.dim, spec.iters, spec.backward, 2, facts) {
+                Ok(p) => Ok(p),
+                Err(_) => derive_sinkhorn_plan(spec.dim, spec.iters, spec.backward, 1, facts),
+            },
+        }
+    }
+}
+
+/// Certifies `MixedSourcesSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_mixed_sources_spec(
+    spec: MixedSourcesSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.sources == 0 || spec.sources > MAX_FUSED_STREAMS {
+        Err(RowSpecError::InvalidStreamCount)
+    } else {
+        // Reserve 2 * sources * 4 bytes (squares + dots) in addition to warp scratch via base plan.
+        let plan = match derive_row_launch_plan(
+            spec.io_dtype,
+            0,
+            0,
+            false,
+            spec.threads_per_block,
+            facts,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let extra = align_up(spec.sources * 2 * 4, 128);
+        let total = plan.reduce_scratch_bytes + extra;
+        if total > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else {
+            Ok(RowLaunchPlan {
+                stage_smem_bytes: extra,
+                total_smem_bytes: total,
+                ..plan
+            })
+        }
+    }
+}
+
+/// Certifies `BlockQuantizeSpec` against `facts` and derives `threads_per_block` (Aeneas-clean).
+pub const fn validate_block_quant_spec(
+    spec: BlockQuantizeSpec,
+    facts: RowHardwareFacts,
+) -> Result<u32, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if matches!(spec.format, BlockQuantFormat::MxFp8) && !facts.supports_fp8 {
+        Err(RowSpecError::Fp8UnsupportedOnTarget)
+    } else if matches!(spec.format, BlockQuantFormat::NvFp4) && !facts.supports_fp4 {
+        Err(RowSpecError::Fp4UnsupportedOnTarget)
+    } else if (spec.keep_activation && !spec.fused_gated_swiglu)
+        || (spec.fused_gated_swiglu
+            && (spec.transpose || !matches!(spec.format, BlockQuantFormat::MxFp8)))
+    {
+        Err(RowSpecError::InvalidBlockQuantConfig)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            128
+        } else {
+            spec.threads_per_block
+        };
+        let warps = match derive_row_warps(0, false, requested, facts) {
+            Ok(w) => w,
+            Err(e) => return Err(e),
+        };
+        Ok(warps * 32)
+    }
+}
+
+/// Certifies `RouterSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_router_spec(
+    spec: RouterSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.top_k == 0 || spec.top_k > 64 {
+        Err(RowSpecError::InvalidTopK)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            128
+        } else {
+            spec.threads_per_block
+        };
+        let plan = match derive_row_launch_plan(
+            ReductionIoDType::F32,
+            0,
+            0,
+            false,
+            requested,
+            facts,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        // Reserve 2 * warps * 4 bytes (value + index) + top_k * 8 bytes (chosen expert + logit).
+        let extra = align_up(plan.warps_per_block * 8 + spec.top_k * 8, 128);
+        let total = plan.reduce_scratch_bytes + extra;
+        if total > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else {
+            Ok(RowLaunchPlan {
+                stage_smem_bytes: extra,
+                total_smem_bytes: total,
+                ..plan
+            })
+        }
+    }
+}
+
+/// Certifies `GatherRowSpec` against `facts` and derives its SMEM-bounded launch plan (Aeneas-clean).
+/// Route capacity is derived directly from `facts.max_smem_bytes` (zero artificial 32-route cap).
+pub const fn validate_gather_row_spec(
+    spec: GatherRowSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if spec.routes == 0 {
+        Err(RowSpecError::InvalidRouteCount)
+    } else if matches!(spec.kind, GatherRowKind::GatherDot) && (spec.has_weights || spec.has_initial)
+    {
+        Err(RowSpecError::InvalidBlockQuantConfig)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            128
+        } else {
+            spec.threads_per_block
+        };
+        let plan = match derive_row_launch_plan(
+            spec.io_dtype,
+            spec.row_width_hint,
+            0,
+            false,
+            requested,
+            facts,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let raw_tbl = match spec.routes.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let tbl_aligned = match checked_align_up(raw_tbl, 16) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let wgt_bytes = if spec.has_weights { raw_tbl } else { 0u32 };
+        let raw_extra = match tbl_aligned.checked_add(wgt_bytes) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let extra = match checked_align_up(raw_extra, 128) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let total = match plan.reduce_scratch_bytes.checked_add(extra) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        if total > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else {
+            let fits_two = total <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads;
+            Ok(RowLaunchPlan {
+                stage_smem_bytes: extra,
+                total_smem_bytes: total,
+                min_cta_per_sm: if fits_two { 2 } else { 1 },
+                ..plan
+            })
+        }
+    }
+}
