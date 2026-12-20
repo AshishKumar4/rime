@@ -406,21 +406,21 @@ theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz nnz whole 
       case Div =>
         by_cases hj : j.val = 1
         · rw [if_neg' (by simp [usize_eq_iff, hj])]
-          first | simp [respectsReals] | simp [respectsReals, hj]
+          first | (simp [respectsReals]; done) | simp [respectsReals, hj]
         · rw [if_pos' (by simpa [usize_eq_iff] using hj)]
-          first | simp [respectsReals] | simp [respectsReals, hj]
+          first | (simp [respectsReals]; done) | simp [respectsReals, hj]
       case Pow =>
         by_cases hj : j.val = 1
         · rw [if_pos' (usize_eq_iff.mpr hj)]
-          first | simp [respectsReals] | simp [respectsReals, hj]
+          first | (simp [respectsReals]; done) | simp [respectsReals, hj]
         · rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
-          first | simp [respectsReals] | simp [respectsReals, hj]
+          first | (simp [respectsReals]; done) | simp [respectsReals, hj]
       all_goals simp [respectsReals]
     case TermUnary p =>
       cases p
       case IntegerPow =>
         first
-        | simp [respectsReals]
+        | (simp [respectsReals]; done)
         | (by_cases hj : j.val = 0
            · rw [if_pos' (usize_eq_iff.mpr hj)]
              simp [respectsReals, hj]
