@@ -428,6 +428,20 @@ class Reader {
     return true;
   }
 
+  bool ReadU64(uint64_t& out, std::string& err) {
+    if (Remaining() < 8) {
+      err = "unexpected EOF reading u64";
+      return false;
+    }
+    uint64_t val = 0;
+    for (int i = 0; i < 8; ++i) {
+      val |= static_cast<uint64_t>(data_[pos_ + static_cast<size_t>(i)]) << (8 * i);
+    }
+    pos_ += 8;
+    out = val;
+    return true;
+  }
+
   bool ReadFixed32(std::array<uint8_t, 32>& out, std::string& err) {
     if (Remaining() < 32) {
       err = "unexpected EOF reading 32-byte digest";

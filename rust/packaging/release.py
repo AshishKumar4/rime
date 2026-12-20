@@ -93,6 +93,28 @@ int main() {
   rime::xla_wire::CompileKernelResponse kresp;
   assert(rime::xla_wire::CompileKernel(creq, kresp, err) == RIME_XLA_STATUS_OK);
   assert(!kresp.entry_symbol.empty() && !kresp.payload_bytes.empty());
+
+  rime::xla_wire::RegionPlanRequest rows_req;
+  rows_req.composite_name = "rime.swiglu";
+  rows_req.composite_version = 1;
+  rows_req.target = req.target;
+  rows_req.operands = {{rime::xla_wire::Dtype::kBf16, {64, 256}, {1, 0}}};
+  rows_req.results = {{rime::xla_wire::Dtype::kBf16, {64, 128}, {1, 0}}};
+  rows_req.attrs = {{"layout", std::string("packed")}};
+  rime::xla_wire::RegionPlanResponse rows_plan;
+  assert(rime::xla_wire::PlanRegion(rows_req, rows_plan, err) == RIME_XLA_STATUS_OK);
+  rime::xla_wire::CompileKernelRequest rows_creq;
+  rows_creq.backend_config = rows_plan.backend_config;
+  rows_creq.target = rows_req.target;
+  rows_creq.operands = rows_req.operands;
+  rows_creq.results = rows_req.results;
+  rime::xla_wire::CompileKernelResponse rows_kresp;
+  assert(rime::xla_wire::CompileKernel(rows_creq, rows_kresp, err) == RIME_XLA_STATUS_OK);
+  assert(rows_kresp.arg_bindings.size() == 4);
+  assert(rows_kresp.arg_bindings[2].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(rows_kresp.arg_bindings[2].value == 64);
+  assert(rows_kresp.arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(rows_kresp.arg_bindings[3].value == 128);
   std::cout << "RIME_XLA_SMOKE_OK:" << kresp.entry_symbol << "\n";
   return 0;
 }
