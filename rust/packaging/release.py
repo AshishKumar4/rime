@@ -115,6 +115,31 @@ int main() {
   assert(rows_kresp.arg_bindings[2].value == 64);
   assert(rows_kresp.arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
   assert(rows_kresp.arg_bindings[3].value == 128);
+
+  rime::xla_wire::RegionPlanRequest bq_req;
+  bq_req.composite_name = "rime.block_quantize";
+  bq_req.composite_version = 1;
+  bq_req.target = req.target;
+  bq_req.operands = {{rime::xla_wire::Dtype::kBf16, {128, 256}, {1, 0}}};
+  bq_req.results = {
+      {rime::xla_wire::Dtype::kF8E4M3Fn, {128, 256}, {1, 0}},
+      {rime::xla_wire::Dtype::kU8, {128, 8}, {1, 0}},
+  };
+  bq_req.attrs = {{"format", std::string("mxfp8")}};
+  rime::xla_wire::RegionPlanResponse bq_plan;
+  assert(rime::xla_wire::PlanRegion(bq_req, bq_plan, err) == RIME_XLA_STATUS_OK);
+  rime::xla_wire::CompileKernelRequest bq_creq;
+  bq_creq.backend_config = bq_plan.backend_config;
+  bq_creq.target = bq_req.target;
+  bq_creq.operands = bq_req.operands;
+  bq_creq.results = bq_req.results;
+  rime::xla_wire::CompileKernelResponse bq_kresp;
+  assert(rime::xla_wire::CompileKernel(bq_creq, bq_kresp, err) == RIME_XLA_STATUS_OK);
+  assert(bq_kresp.arg_bindings.size() == 5);
+  assert(bq_kresp.arg_bindings[3].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(bq_kresp.arg_bindings[3].value == 128);
+  assert(bq_kresp.arg_bindings[4].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
+  assert(bq_kresp.arg_bindings[4].value == 256);
   std::cout << "RIME_XLA_SMOKE_OK:" << kresp.entry_symbol << "\n";
   return 0;
 }

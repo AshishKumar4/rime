@@ -24,6 +24,14 @@ use crate::codegen::tma::BufferDType;
 /// Supports row-major, transposed, Blackwell 128×4 tiled scales, and fused gated SwiGLU+MXFP8.
 pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_block_quantize_ptx_with_facts(spec, facts)
+}
+
+/// Like [`emit_block_quantize_ptx`], using caller-supplied target [`RowHardwareFacts`].
+pub fn emit_block_quantize_ptx_with_facts(
+    spec: BlockQuantizeSpec,
+    facts: RowHardwareFacts,
+) -> Result<GeneratedKernel, RowSpecError> {
     let threads = validate_block_quant_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
     let elem_bytes = spec.io_dtype.element_bytes();

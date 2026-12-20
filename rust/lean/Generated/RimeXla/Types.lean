@@ -96,9 +96,9 @@ inductive compile.GemmContractFault where
 | UnsupportedLayoutCin : compile.GemmContractFault
 
 /-- [rime_xla::wire::Dtype]
-    Source: 'crates/rime-xla/src/wire.rs', lines 96:0-108:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 96:0-109:1
     Visibility: public -/
-@[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11]]
+@[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11,12]]
 inductive wire.Dtype where
 | Bf16 : wire.Dtype
 | F16 : wire.Dtype
@@ -111,9 +111,10 @@ inductive wire.Dtype where
 | S64 : wire.Dtype
 | U64 : wire.Dtype
 | Pred : wire.Dtype
+| U8 : wire.Dtype
 
 /-- [rime_xla::wire::TensorDesc]
-    Source: 'crates/rime-xla/src/wire.rs', lines 167:0-172:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 169:0-174:1
     Visibility: public -/
 structure wire.TensorDesc where
   dtype : wire.Dtype
@@ -121,7 +122,7 @@ structure wire.TensorDesc where
   minor_to_major : alloc.vec.Vec Std.U32
 
 /-- [rime_xla::wire::AccumulateMode]
-    Source: 'crates/rime-xla/src/wire.rs', lines 220:0-224:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 222:0-226:1
     Visibility: public -/
 @[rime_discriminant u8]
 inductive wire.AccumulateMode where
@@ -130,7 +131,7 @@ inductive wire.AccumulateMode where
 | ResidualBf16 : wire.AccumulateMode
 
 /-- [rime_xla::wire::OutputAlias]
-    Source: 'crates/rime-xla/src/wire.rs', lines 198:0-201:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 200:0-203:1
     Visibility: public -/
 structure wire.OutputAlias where
   result_index : Std.U32
@@ -168,7 +169,7 @@ structure wire.DeviceTarget where
   driver_ptx_minor : Std.U16
 
 /-- [rime_xla::wire::KernelPlan]
-    Source: 'crates/rime-xla/src/wire.rs', lines 247:0-256:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 249:0-258:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive wire.KernelPlan where
@@ -182,7 +183,7 @@ inductive wire.KernelPlan where
   wire.KernelPlan
 
 /-- [rime_xla::wire::KernelPlanDecodeError]
-    Source: 'crates/rime-xla/src/wire.rs', lines 857:0-864:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 859:0-866:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive wire.KernelPlanDecodeError where

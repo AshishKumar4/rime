@@ -181,6 +181,7 @@ def compile.tensor_matches_bf16_2d
   | wire.Dtype.S64 => ok false
   | wire.Dtype.U64 => ok false
   | wire.Dtype.Pred => ok false
+  | wire.Dtype.U8 => ok false
 
 /-- [rime_xla::compile::validate_finalized_gemm_contract]:
     Source: 'crates/rime-xla/src/compile.rs', lines 80:0-149:1
@@ -616,7 +617,7 @@ def wire.DeviceTarget.to_target_sm
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::Dtype}::from_u8_opt]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 111:4-126:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 112:4-128:5
     Visibility: public -/
 def wire.Dtype.from_u8_opt (tag : Std.U8) : Result (Option wire.Dtype) := do
   match tag with
@@ -631,10 +632,11 @@ def wire.Dtype.from_u8_opt (tag : Std.U8) : Result (Option wire.Dtype) := do
   | 9#uscalar => ok (some wire.Dtype.S64)
   | 10#uscalar => ok (some wire.Dtype.U64)
   | 11#uscalar => ok (some wire.Dtype.Pred)
+  | 12#uscalar => ok (some wire.Dtype.U8)
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::Dtype}::byte_width]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 132:4-139:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 134:4-141:5
     Visibility: public -/
 def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   match self with
@@ -649,9 +651,10 @@ def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   | wire.Dtype.S64 => ok 8#usize
   | wire.Dtype.U64 => ok 8#usize
   | wire.Dtype.Pred => ok 1#usize
+  | wire.Dtype.U8 => ok 1#usize
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 149:4-163:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 151:4-165:1
     Visibility: public -/
 @[rust_loop_body]
 def wire.is_valid_minor_to_major_loop.body
@@ -678,7 +681,7 @@ def wire.is_valid_minor_to_major_loop.body
   else ok (done true)
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 149:4-163:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 151:4-165:1
     Visibility: public -/
 @[rust_loop]
 def wire.is_valid_minor_to_major_loop
@@ -692,7 +695,7 @@ def wire.is_valid_minor_to_major_loop
     (seen, i)
 
 /-- [rime_xla::wire::is_valid_minor_to_major]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 143:0-163:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 145:0-165:1
     Visibility: public -/
 def wire.is_valid_minor_to_major
   (rank : Std.Usize) (minor_to_major : Slice Std.U32) : Result Bool := do
@@ -705,7 +708,7 @@ def wire.is_valid_minor_to_major
     else wire.is_valid_minor_to_major_loop rank minor_to_major 0#u32 0#usize
 
 /-- [rime_xla::wire::{rime_xla::wire::AccumulateMode}::to_u8]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 227:4-233:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 229:4-235:5
     Visibility: public -/
 def wire.AccumulateMode.to_u8
   (self : wire.AccumulateMode) : Result Std.U8 := do
@@ -715,7 +718,7 @@ def wire.AccumulateMode.to_u8
   | wire.AccumulateMode.ResidualBf16 => ok 2#u8
 
 /-- [rime_xla::wire::{rime_xla::wire::AccumulateMode}::from_u8]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 235:4-242:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 237:4-244:5
     Visibility: public -/
 def wire.AccumulateMode.from_u8
   (tag : Std.U8) : Result (Option wire.AccumulateMode) := do
@@ -726,13 +729,13 @@ def wire.AccumulateMode.from_u8
   | _ => ok none
 
 /-- [rime_xla::wire::KERNEL_PLAN_GEMM_LEAF_BYTES]
-    Source: 'crates/rime-xla/src/wire.rs', lines 853:0-853:50
+    Source: 'crates/rime-xla/src/wire.rs', lines 855:0-855:50
     Visibility: public -/
 @[global_simps, irreducible]
 def wire.KERNEL_PLAN_GEMM_LEAF_BYTES : Std.Usize := 36#usize
 
 /-- [rime_xla::wire::put_u32_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 866:0-872:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 868:0-874:1 -/
 def wire.put_u32_le
   (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U32) :
   Result (Slice Std.U8)
@@ -751,7 +754,7 @@ def wire.put_u32_le
   Slice.update dst3 i6 i5
 
 /-- [rime_xla::wire::put_u64_le]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 877:4-880:5 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 879:4-882:5 -/
 @[rust_loop_body]
 def wire.put_u64_le_loop.body
   (off : Std.Usize) (b : Array Std.U8 8#usize) (dst : Slice Std.U8)
@@ -768,7 +771,7 @@ def wire.put_u64_le_loop.body
   else ok (done dst)
 
 /-- [rime_xla::wire::put_u64_le]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 877:4-880:5 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 879:4-882:5 -/
 @[rust_loop]
 def wire.put_u64_le_loop
   (dst : Slice Std.U8) (off : Std.Usize) (b : Array Std.U8 8#usize)
@@ -780,7 +783,7 @@ def wire.put_u64_le_loop
     (dst, i)
 
 /-- [rime_xla::wire::put_u64_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 874:0-881:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 876:0-883:1 -/
 def wire.put_u64_le
   (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64) :
   Result (Slice Std.U8)
@@ -789,7 +792,7 @@ def wire.put_u64_le
   wire.put_u64_le_loop dst off b 0#usize
 
 /-- [rime_xla::wire::get_u32_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 883:0-885:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 885:0-887:1 -/
 def wire.get_u32_le
   (src : Slice Std.U8) (off : Std.Usize) : Result Std.U32 := do
   let i ← Slice.index_usize src off
@@ -802,7 +805,7 @@ def wire.get_u32_le
   ok (core.num.U32.from_le_bytes (Array.make 4#usize [ i, i2, i4, i6 ]))
 
 /-- [rime_xla::wire::get_u64_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 887:0-898:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 889:0-900:1 -/
 def wire.get_u64_le
   (src : Slice Std.U8) (off : Std.Usize) : Result Std.U64 := do
   let i ← Slice.index_usize src off
@@ -824,7 +827,7 @@ def wire.get_u64_le
     (Array.make 8#usize [ i, i2, i4, i6, i8, i10, i12, i14 ]))
 
 /-- [rime_xla::wire::parse_wire_bool]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 900:0-906:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 902:0-908:1 -/
 def wire.parse_wire_bool
   (b : Std.U8) :
   Result (core.result.Result Bool wire.KernelPlanDecodeError)
@@ -835,7 +838,7 @@ def wire.parse_wire_bool
   | _ => ok (core.result.Result.Err (wire.KernelPlanDecodeError.InvalidBool b))
 
 /-- [rime_xla::wire::{rime_xla::wire::KernelPlan}::encode_fixed]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 910:4-933:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 912:4-935:5
     Visibility: public -/
 def wire.KernelPlan.encode_fixed
   (self : wire.KernelPlan) : Result (Array Std.U8 36#usize) := do
@@ -871,7 +874,7 @@ def wire.KernelPlan.encode_fixed
   Array.update out8 35#usize i2
 
 /-- [rime_xla::wire::{rime_xla::wire::KernelPlan}::decode_checked]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 936:4-975:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 938:4-977:5
     Visibility: public -/
 def wire.KernelPlan.decode_checked
   (bytes : Slice Std.U8) :

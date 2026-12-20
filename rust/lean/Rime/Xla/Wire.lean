@@ -36,7 +36,7 @@ theorem arch_suffix_from_u8_opt_spec (tag : Std.U8) :
 /-- Exact discriminant roundtrip for `Dtype`. -/
 theorem dtype_from_u8_opt_spec (tag : Std.U8) :
     wire.Dtype.from_u8_opt tag ⦃ r =>
-      (r.isSome ↔ 1 ≤ tag.val ∧ tag.val ≤ 11) ∧
+      (r.isSome ↔ 1 ≤ tag.val ∧ tag.val ≤ 12) ∧
       ∀ d, r = some d → (UScalar.cast .U8 (wire.Dtype.read_discriminant d)) = tag ⦄ := by
   unfold wire.Dtype.from_u8_opt
   have _ : (1#8#uscalar : Std.U8).val = 1 := by decide
@@ -50,11 +50,12 @@ theorem dtype_from_u8_opt_spec (tag : Std.U8) :
   have _ : (9#8#uscalar : Std.U8).val = 9 := by decide
   have _ : (10#8#uscalar : Std.U8).val = 10 := by decide
   have _ : (11#8#uscalar : Std.U8).val = 11 := by decide
+  have _ : (12#8#uscalar : Std.U8).val = 12 := by decide
   split <;> simp_all [WP.spec_ok, wire.Dtype.read_discriminant, UScalar.cast]; omega
 
 /-- Exact byte width of each `Dtype`. -/
 def dtypeWidth : wire.Dtype → ℕ
-  | .F8E4M3Fn | .F8E5M2 | .Pred => 1
+  | .F8E4M3Fn | .F8E5M2 | .Pred | .U8 => 1
   | .Bf16 | .F16 => 2
   | .F32 | .S32 | .U32 => 4
   | .F64 | .S64 | .U64 => 8

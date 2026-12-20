@@ -44,8 +44,8 @@ pub use pointwise::{
     emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx, emit_swiglu_ptx_with_facts,
 };
 pub use quantize::{
-    emit_block_quantize_ptx, emit_gather_row_ptx, emit_gather_row_ptx_with_facts, emit_router_ptx,
-    emit_router_ptx_with_facts,
+    emit_block_quantize_ptx, emit_block_quantize_ptx_with_facts, emit_gather_row_ptx,
+    emit_gather_row_ptx_with_facts, emit_router_ptx, emit_router_ptx_with_facts,
 };
 
 #[cfg(test)]

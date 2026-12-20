@@ -3,10 +3,10 @@
 //!
 //! Routes `stablehlo.composite` calls (`rime.row_norm_fwd`, `rime.row_norm_bwd`, `rime.swiglu`,
 //! `rime.mhc_collapsed_norm`, `rime.mhc_stream_mix`, `rime.sinkhorn`, `rime.mixed_sources`,
-//! `rime.router`, `rime.gather_row`) through `rime-ptx`'s hardware-derived `rows` emitters and
-//! certifies every operand, result, scalar parameter, alias, and launch geometry against the
-//! emitted [`FormalKernelAbi`] via [`validate_stage4_launch_against_abi`] before returning a
-//! [`CompileKernelResponse`] for `xla::gpu::CustomKernelThunk`.
+//! `rime.block_quantize`, `rime.router`, `rime.gather_row`) through `rime-ptx`'s hardware-derived
+//! `rows` emitters and certifies every operand, result, scalar parameter, alias, and launch
+//! geometry against the emitted [`FormalKernelAbi`] via [`validate_stage4_launch_against_abi`]
+//! before returning a [`CompileKernelResponse`] for `xla::gpu::CustomKernelThunk`.
 
 #![forbid(unsafe_code)]
 
@@ -20,9 +20,10 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
-    MixedSourcesKind, MixedSourcesSpec, ResidualMode, RouterSpec, RowHardwareFacts, RowNormEpilogue,
-    RowNormKind, RowNormSpec, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
+    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
+    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
+    RouterSpec, RowHardwareFacts, RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError,
+    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, emit_block_quantize_ptx_with_facts,
     emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_facts,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_facts,
     emit_router_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_facts,
@@ -49,6 +50,7 @@ pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
 pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
 pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
 pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
+pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
 pub const COMPOSITE_ROUTER: &str = "rime.router";
 pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
 
@@ -63,6 +65,7 @@ pub fn is_rows_composite(composite_name: &str) -> bool {
             | COMPOSITE_MHC_STREAM_MIX
             | COMPOSITE_SINKHORN
             | COMPOSITE_MIXED_SOURCES
+            | COMPOSITE_BLOCK_QUANTIZE
             | COMPOSITE_ROUTER
             | COMPOSITE_GATHER_ROW
     )
@@ -94,6 +97,10 @@ pub enum Stage4RowsPlan {
         spec: MixedSourcesSpec,
         eps_bits: u32,
     },
+    BlockQuantize {
+        spec: BlockQuantizeSpec,
+        tensor_scale_bits: Option<u32>,
+    },
     Router {
         spec: RouterSpec,
     },
@@ -112,6 +119,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { .. } => COMPOSITE_MHC_STREAM_MIX,
             Self::Sinkhorn { .. } => COMPOSITE_SINKHORN,
             Self::MixedSources { .. } => COMPOSITE_MIXED_SOURCES,
+            Self::BlockQuantize { .. } => COMPOSITE_BLOCK_QUANTIZE,
             Self::Router { .. } => COMPOSITE_ROUTER,
             Self::GatherRow { .. } => COMPOSITE_GATHER_ROW,
         }
@@ -125,6 +133,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => spec.target_sm,
             Self::Sinkhorn { spec, .. } => spec.target_sm,
             Self::MixedSources { spec, .. } => spec.target_sm,
+            Self::BlockQuantize { spec, .. } => spec.target_sm,
             Self::Router { spec } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
         }
@@ -138,12 +147,13 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => spec.uses_pdl,
             Self::Sinkhorn { spec, .. } => spec.uses_pdl,
             Self::MixedSources { spec, .. } => spec.uses_pdl,
+            Self::BlockQuantize { spec, .. } => spec.uses_pdl,
             Self::Router { spec } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
         }
     }
 
-    pub const fn eps_bits(self) -> Option<u32> {
+    pub const fn scalar_f32_bits(self) -> Option<u32> {
         match self {
             Self::RowNorm {
                 backward: false,
@@ -156,6 +166,9 @@ impl Stage4RowsPlan {
             }
             | Self::Sinkhorn { eps_bits, .. }
             | Self::MixedSources { eps_bits, .. } => Some(eps_bits),
+            Self::BlockQuantize {
+                tensor_scale_bits, ..
+            } => tensor_scale_bits,
             _ => None,
         }
     }
@@ -177,6 +190,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(spec, facts),
             Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(spec, facts),
             Self::MixedSources { spec, .. } => emit_mixed_sources_ptx_with_facts(spec, facts),
+            Self::BlockQuantize { spec, .. } => emit_block_quantize_ptx_with_facts(spec, facts),
             Self::Router { spec } => emit_router_ptx_with_facts(spec, facts),
             Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(spec, facts),
         }
@@ -337,6 +351,32 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, spec.routes);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+            }
+            Self::BlockQuantize {
+                spec,
+                tensor_scale_bits,
+            } => {
+                out.push(9);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(match spec.format {
+                    BlockQuantFormat::MxFp8 => 0,
+                    BlockQuantFormat::NvFp4 => 1,
+                });
+                let flags: u8 = u8::from(spec.transpose)
+                    | (u8::from(spec.tiled_scales) << 1)
+                    | (u8::from(spec.fused_gated_swiglu) << 2)
+                    | (u8::from(spec.keep_activation) << 3)
+                    | (u8::from(spec.accurate) << 4)
+                    | (u8::from(spec.uses_pdl) << 5);
+                out.push(flags);
+                push_u32(&mut out, spec.threads_per_block);
+                match tensor_scale_bits {
+                    Some(bits) => {
+                        out.push(1);
+                        push_u32(&mut out, bits);
+                    }
+                    None => out.push(0),
+                }
             }
         }
         out
@@ -604,6 +644,51 @@ impl Stage4RowsPlan {
                     },
                 }
             }
+            9 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let format = match cur.read_u8()? {
+                    0 => BlockQuantFormat::MxFp8,
+                    1 => BlockQuantFormat::NvFp4,
+                    v => return Err(XlaError::Wire(format!("unknown BlockQuantFormat {v}"))),
+                };
+                let flags = cur.read_u8()?;
+                if (flags >> 6) != 0 {
+                    return Err(XlaError::Wire(format!("unknown BlockQuantize flags {flags:#x}")));
+                }
+                let threads_per_block = cur.read_u32()?;
+                let has_tscale = cur.read_bool()?;
+                if has_tscale != matches!(format, BlockQuantFormat::NvFp4) {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize tensor_scale presence disagrees with format".into(),
+                    ));
+                }
+                let tensor_scale_bits = if has_tscale {
+                    let bits = cur.read_u32()?;
+                    if !f32::from_bits(bits).is_finite() {
+                        return Err(XlaError::Wire(
+                            "BlockQuantize tensor_scale must be finite f32".into(),
+                        ));
+                    }
+                    Some(bits)
+                } else {
+                    None
+                };
+                Self::BlockQuantize {
+                    spec: BlockQuantizeSpec {
+                        target_sm,
+                        io_dtype,
+                        format,
+                        transpose: (flags & 1) != 0,
+                        tiled_scales: (flags & (1 << 1)) != 0,
+                        fused_gated_swiglu: (flags & (1 << 2)) != 0,
+                        keep_activation: (flags & (1 << 3)) != 0,
+                        accurate: (flags & (1 << 4)) != 0,
+                        uses_pdl: (flags & (1 << 5)) != 0,
+                        threads_per_block,
+                    },
+                    tensor_scale_bits,
+                }
+            }
             v => return Err(XlaError::Wire(format!("unknown Stage4RowsPlan tag {v}"))),
         };
         cur.finish()?;
@@ -707,6 +792,7 @@ fn wire_dtype_to_buffer_dtype(dt: Dtype) -> Result<BufferDType, XlaError> {
         Dtype::U32 => Ok(BufferDType::U32),
         Dtype::S64 => Ok(BufferDType::S64),
         Dtype::U64 => Ok(BufferDType::U64),
+        Dtype::U8 => Ok(BufferDType::U8),
         Dtype::Pred => Err(XlaError::Verification(
             "PRED buffer dtype unsupported in Stage 4 FormalKernelAbi".into(),
         )),
@@ -839,8 +925,23 @@ impl<'a> AttrMap<'a> {
     fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
         match self.entries.remove(key) {
             None => Ok(default),
-            Some(AttrValue::F64(v)) if v.is_finite() => Ok(*v as f32),
+            Some(AttrValue::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Ok(*v as f32),
             Some(AttrValue::I64(v)) => Ok(*v as f32),
+            Some(_) => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be finite float"),
+            }),
+        }
+    }
+
+    fn take_req_f32(&mut self, key: &str) -> Result<f32, XlaError> {
+        match self.entries.remove(key) {
+            Some(AttrValue::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Ok(*v as f32),
+            Some(AttrValue::I64(v)) => Ok(*v as f32),
+            None => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("missing required float attribute {key:?}"),
+            }),
             Some(_) => Err(XlaError::InvalidContract {
                 composite: self.composite.into(),
                 detail: format!("attribute {key:?} must be finite float"),
@@ -1142,6 +1243,35 @@ fn build_rows_plan(
                 eps_bits: eps.to_bits(),
             }
         }
+        COMPOSITE_BLOCK_QUANTIZE => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for block_quantize".into()));
+            };
+            let format = match attrs.take_req_str("format")? {
+                "mxfp8" => BlockQuantFormat::MxFp8,
+                "nvfp4" => BlockQuantFormat::NvFp4,
+                other => return Ok(Err(format!("unsupported block_quantize format {other:?}"))),
+            };
+            let tensor_scale_bits = match format {
+                BlockQuantFormat::MxFp8 => None,
+                BlockQuantFormat::NvFp4 => Some(attrs.take_req_f32("tensor_scale")?.to_bits()),
+            };
+            Stage4RowsPlan::BlockQuantize {
+                spec: BlockQuantizeSpec {
+                    target_sm,
+                    io_dtype,
+                    format,
+                    transpose: attrs.take_bool("transpose", false)?,
+                    tiled_scales: attrs.take_bool("tiled_scales", false)?,
+                    fused_gated_swiglu: attrs.take_bool("fused_gated_swiglu", false)?,
+                    keep_activation: attrs.take_bool("keep_activation", false)?,
+                    accurate: attrs.take_bool("accurate", false)?,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+                tensor_scale_bits,
+            }
+        }
         COMPOSITE_ROUTER => Stage4RowsPlan::Router {
             spec: RouterSpec {
                 target_sm,
@@ -1192,7 +1322,7 @@ fn evaluate_formal_abi_launch(
     operands: &[TensorDesc],
     results: &[TensorDesc],
     output_aliases: &[OutputAlias],
-    eps_bits: Option<u32>,
+    scalar_f32_bits: Option<u32>,
     require_finalized_layout: bool,
 ) -> Result<([u32; 3], Vec<KernelArgBinding>), XlaError> {
     let abi = &generated.formal_abi;
@@ -1242,7 +1372,7 @@ fn evaluate_formal_abi_launch(
 
     let mut abi_bindings = Vec::with_capacity(abi.param_roles.len());
     let mut wire_bindings = Vec::with_capacity(abi.param_roles.len());
-    let mut eps_remaining = eps_bits;
+    let mut f32_remaining = scalar_f32_bits;
     for (role, rule) in abi.param_roles.iter().zip(&abi.scalar_rules) {
         match *role {
             FormalParamRole::DeviceArg(idx) => {
@@ -1267,8 +1397,8 @@ fn evaluate_formal_abi_launch(
                 wire_bindings.push(KernelArgBinding::ScalarU64(val));
             }
             FormalParamRole::ScalarF32 => {
-                let bits = eps_remaining.take().ok_or_else(|| {
-                    XlaError::Verification("missing required f32 scalar parameter (eps)".into())
+                let bits = f32_remaining.take().ok_or_else(|| {
+                    XlaError::Verification("missing required f32 scalar parameter".into())
                 })?;
                 abi_bindings.push(KernelParamBinding::ScalarF32Bits(bits));
                 wire_bindings.push(KernelArgBinding::ScalarF32Bits(bits));
@@ -1409,7 +1539,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         &req.operands,
         &req.results,
         &[],
-        plan.eps_bits(),
+        plan.scalar_f32_bits(),
         false,
     ) {
         return Ok(PlanOutcome::Declined(format!("Stage 4 rows ABI contract declined: {err}")));
@@ -1536,7 +1666,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         &req.operands,
         &req.results,
         &req.output_aliases,
-        plan.eps_bits(),
+        plan.scalar_f32_bits(),
         true,
     )?;
 
@@ -1974,5 +2104,146 @@ mod tests {
         })
         .unwrap();
         assert_ne!(k_blend.entry_symbol, k_res.entry_symbol);
+    }
+
+    #[test]
+    fn stage4_block_quantize_mxfp8_nvfp4_and_validation() {
+        let b300 = b300_target();
+        // 1. MXFP8 row-major BF16 [128, 256] -> codes F8E4M3Fn [128, 256] + scales U8 [128, 8].
+        let mx_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 256], false)],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[128, 256], false),
+                tensor(Dtype::U8, &[128, 8], false),
+            ],
+            attrs: vec![("format".into(), AttrValue::Str("mxfp8".into()))],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(mx_plan) = plan_region(&mx_req).unwrap() else {
+            panic!("expected MXFP8 block_quantize accepted");
+        };
+        let mx_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: mx_plan.backend_config,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 256], true)],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[128, 256], true),
+                tensor(Dtype::U8, &[128, 8], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(mx_compiled.arg_bindings.len(), 5);
+        assert_eq!(mx_compiled.arg_bindings[3], KernelArgBinding::ScalarU32(128));
+        assert_eq!(mx_compiled.arg_bindings[4], KernelArgBinding::ScalarU32(256));
+
+        // 2. MXFP8 fused gated SwiGLU + kept activation + Blackwell 128×4 tiled scales.
+        let fused_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 512], false)],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[128, 256], false),
+                tensor(Dtype::U8, &[1, 2, 32, 16], false),
+                tensor(Dtype::Bf16, &[128, 256], false),
+            ],
+            attrs: vec![
+                ("format".into(), AttrValue::Str("mxfp8".into())),
+                ("tiled_scales".into(), AttrValue::Bool(true)),
+                ("fused_gated_swiglu".into(), AttrValue::Bool(true)),
+                ("keep_activation".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(fused_plan) = plan_region(&fused_req).unwrap() else {
+            panic!("expected fused gated MXFP8 tiled block_quantize accepted");
+        };
+        let fused_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: fused_plan.backend_config,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 512], true)],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[128, 256], true),
+                tensor(Dtype::U8, &[1, 2, 32, 16], true),
+                tensor(Dtype::Bf16, &[128, 256], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(fused_compiled.arg_bindings.len(), 6);
+        assert_eq!(fused_compiled.arg_bindings[4], KernelArgBinding::ScalarU32(128));
+        assert_eq!(fused_compiled.arg_bindings[5], KernelArgBinding::ScalarU32(256));
+
+        // 3. NVFP4 Blackwell sm_103a with explicit tensor_scale bound as ScalarF32Bits.
+        let tscale: f32 = 0.25;
+        let fp4_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 256], false)],
+            results: vec![
+                tensor(Dtype::U8, &[128, 128], false),
+                tensor(Dtype::F8E4M3Fn, &[128, 16], false),
+            ],
+            attrs: vec![
+                ("format".into(), AttrValue::Str("nvfp4".into())),
+                ("tensor_scale".into(), AttrValue::F64(f64::from(tscale))),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(fp4_plan) = plan_region(&fp4_req).unwrap() else {
+            panic!("expected NVFP4 block_quantize accepted on B300");
+        };
+        let fp4_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: fp4_plan.backend_config,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 256], true)],
+            results: vec![
+                tensor(Dtype::U8, &[128, 128], true),
+                tensor(Dtype::F8E4M3Fn, &[128, 16], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(fp4_compiled.arg_bindings.len(), 6);
+        assert_eq!(
+            fp4_compiled.arg_bindings[5],
+            KernelArgBinding::ScalarF32Bits(tscale.to_bits())
+        );
+
+        // 4. Rejections: missing format, missing tensor_scale on nvfp4, unexpected tensor_scale on
+        //    mxfp8, and nvfp4 on Hopper sm_90a.
+        let mut no_fmt = mx_req.clone();
+        no_fmt.attrs.clear();
+        assert!(matches!(plan_region(&no_fmt), Err(XlaError::InvalidContract { .. })));
+
+        let mut no_tscale = fp4_req.clone();
+        no_tscale.attrs = vec![("format".into(), AttrValue::Str("nvfp4".into()))];
+        assert!(matches!(plan_region(&no_tscale), Err(XlaError::InvalidContract { .. })));
+
+        let mut bad_mx = mx_req;
+        bad_mx.attrs.push(("tensor_scale".into(), AttrValue::F64(1.0)));
+        assert!(matches!(plan_region(&bad_mx), Ok(PlanOutcome::Declined(_))));
+
+        let mut hopper_fp4 = fp4_req;
+        hopper_fp4.target = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 6,
+            ..b300
+        };
+        assert!(matches!(plan_region(&hopper_fp4), Ok(PlanOutcome::Declined(_))));
     }
 }

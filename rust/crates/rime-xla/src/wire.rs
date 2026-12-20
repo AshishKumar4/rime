@@ -105,6 +105,7 @@ pub enum Dtype {
     S64 = 9,
     U64 = 10,
     Pred = 11,
+    U8 = 12,
 }
 
 impl Dtype {
@@ -121,6 +122,7 @@ impl Dtype {
             9 => Some(Self::S64),
             10 => Some(Self::U64),
             11 => Some(Self::Pred),
+            12 => Some(Self::U8),
             _ => None,
         }
     }
@@ -131,7 +133,7 @@ impl Dtype {
 
     pub const fn byte_width(self) -> usize {
         match self {
-            Self::F8E4M3Fn | Self::F8E5M2 | Self::Pred => 1,
+            Self::F8E4M3Fn | Self::F8E5M2 | Self::Pred | Self::U8 => 1,
             Self::Bf16 | Self::F16 => 2,
             Self::F32 | Self::S32 | Self::U32 => 4,
             Self::F64 | Self::S64 | Self::U64 => 8,
