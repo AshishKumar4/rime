@@ -1112,9 +1112,9 @@ impl<'a> CertEmitter<'a> {
         }
     }
 
-    fn child_origin_for<'b>(
+    fn child_origin_for(
         &self,
-        orig: Option<&'b NodeOrigin>,
+        orig: Option<&NodeOrigin>,
         child_idx: usize,
     ) -> Option<NodeOrigin> {
         match orig {
@@ -4546,20 +4546,20 @@ mod tests {
         sess.set_fact(
             FuncId::Dtype,
             &[TypedArg::Term(exp_x)],
-            TypedArg::Str("float32".into()),
+            &TypedArg::Str("float32".into()),
         )
         .unwrap();
         sess.add_rel(RelId::Summed, &[TypedArg::Term(num_src)])
             .unwrap();
         sess.add_rel(RelId::LocalOf, &[TypedArg::Term(num_src)])
             .unwrap();
-        sess.set_fact(FuncId::Slot, &[TypedArg::Term(num_src)], TypedArg::Int(0))
+        sess.set_fact(FuncId::Slot, &[TypedArg::Term(num_src)], &TypedArg::Int(0))
             .unwrap();
         sess.add_rel(RelId::Summed, &[TypedArg::Term(total)])
             .unwrap();
         sess.add_rel(RelId::LocalOf, &[TypedArg::Term(total)])
             .unwrap();
-        sess.set_fact(FuncId::Slot, &[TypedArg::Term(total)], TypedArg::Int(1))
+        sess.set_fact(FuncId::Slot, &[TypedArg::Term(total)], &TypedArg::Int(1))
             .unwrap();
 
         let (st0, _) = sess

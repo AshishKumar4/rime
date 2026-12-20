@@ -397,32 +397,33 @@ theorem u16_usize (d : Std.U16) : (UScalar.cast .Usize d).val = d.val := by
 theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz nnz whole : Bool) :
     respects_reals op j real nz nnz whole ⦃ b => b = respectsReals op j.val real nz nnz whole ⦄ := by
   unfold respects_reals
-  cases op
-  case TermBinary p =>
-    cases p
-    case Div =>
-      by_cases hj : j.val = 1
-      · cases nz <;> cases real <;> cases nnz <;>
-          simp [respectsReals, hj, usize_eq_iff]
-      · cases nz <;> cases real <;> cases nnz <;>
-          simp [respectsReals, hj, usize_eq_iff]
-    case Pow =>
-      by_cases hj : j.val = 1
-      · cases nz <;> cases real <;> cases nnz <;>
-          simp [respectsReals, hj, usize_eq_iff]
-      · cases nz <;> cases real <;> cases nnz <;>
-          simp [respectsReals, hj, usize_eq_iff]
-    all_goals cases nz <;> cases real <;> cases nnz <;> simp [respectsReals]
-  case TermUnary p =>
-    cases p
-    case IntegerPow =>
-      by_cases hj : j.val = 0
-      · cases nz <;> cases real <;> cases nnz <;> cases whole <;>
-          simp [respectsReals, hj, usize_eq_iff]
-      · cases nz <;> cases real <;> cases nnz <;> cases whole <;>
-          simp [respectsReals, hj, usize_eq_iff]
-    all_goals cases nz <;> cases real <;> cases nnz <;> simp [respectsReals]
-  all_goals cases nz <;> cases real <;> cases nnz <;> simp [respectsReals]
+  cases nz <;> cases real <;> cases nnz
+  all_goals
+    simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+    cases op
+    case TermBinary p =>
+      cases p
+      case Div =>
+        by_cases hj : j.val = 1
+        · rw [if_neg' (by simp [usize_eq_iff, hj])]
+          simp [respectsReals, hj]
+        · rw [if_pos' (by simpa [usize_eq_iff] using hj)]
+          simp [respectsReals, hj]
+      case Pow =>
+        by_cases hj : j.val = 1
+        · rw [if_pos' (usize_eq_iff.mpr hj)]
+          simp [respectsReals, hj]
+        · rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
+          simp [respectsReals, hj]
+      all_goals simp [respectsReals]
+    case TermUnary p =>
+      cases p
+      case IntegerPow =>
+        by_cases hj : j.val = 0
+        · simp [respectsReals, hj, usize_eq_iff]
+        · simp [respectsReals, hj, usize_eq_iff]
+      all_goals simp [respectsReals]
+    all_goals simp [respectsReals]
 
 /-- `real_ty(sorting, t)` is `realTy`. -/
 theorem real_ty_spec (sorting : Sorting) (nt : NodeType) :
@@ -644,31 +645,17 @@ theorem lifts_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : R
       (nnz = true → (∃ k₁, t.no_neg_zero.val[k₁]! = true ∧ M.holds k₁ [left.val]) ∧
         (∃ k₂, t.no_neg_zero.val[k₂]! = true ∧ M.holds k₂ [right.val])) ∧
       respectsReals op j.val real nz nnz whole = true ⦄ := by
-  unfold lifts
-  step with respects_reals_spec as ⟨b, hb⟩
-  by_cases hbt : b = true
-  · rw [if_pos' hbt, WP.spec_ok]
-    exact fun _ => ⟨false, false, (fun h => by cases h), (fun h => by cases h),
-      by rw [← hb]; exact hbt⟩
-  rw [if_neg' hbt]
-  apply WP.spec_bind (Pₘ := fun b2 => b2 = true → ∃ nz nnz,
+  have hnnz_branch :
+      (do
+        let b3 ← respects_reals op j real false true whole
+        if b3 then
+          let b4 ← no_neg_zero_at t rp i left
+          if b4 then no_neg_zero_at t rp i right else ok false
+        else ok false) ⦃ b => b = true → ∃ nz nnz,
       (nz = true → ∃ k, t.nonzero.val[k]! = true ∧ M.holds k [left.val]) ∧
       (nnz = true → (∃ k₁, t.no_neg_zero.val[k₁]! = true ∧ M.holds k₁ [left.val]) ∧
         (∃ k₂, t.no_neg_zero.val[k₂]! = true ∧ M.holds k₂ [right.val])) ∧
-      respectsReals op j.val real nz nnz whole = true)
-  · step with respects_reals_spec as ⟨b1, hb1⟩
-    by_cases hb1t : b1 = true
-    · rw [if_pos' hb1t]
-      apply WP.spec_mono (nonzero_at_spec M rp i left hi hv)
-      exact fun b4 h4 hb4 => ⟨true, false, fun _ => h4 hb4, (fun h => by cases h),
-        by rw [← hb1]; exact hb1t⟩
-    · rw [if_neg' hb1t, WP.spec_ok]
-      intro h; cases h
-  · intro b2 hb2
-    by_cases hb2t : b2 = true
-    · rw [if_pos' hb2t, WP.spec_ok]
-      exact fun _ => hb2 hb2t
-    rw [if_neg' hb2t]
+      respectsReals op j.val real nz nnz whole = true ⦄ := by
     step with respects_reals_spec as ⟨b3, hb3⟩
     by_cases hb3t : b3 = true
     · rw [if_pos' hb3t]
@@ -682,6 +669,25 @@ theorem lifts_spec {stmt : Statement} {t : RuleTable} (M : Model stmt t) (rp : R
         intro h; cases h
     · rw [if_neg' hb3t, WP.spec_ok]
       intro h; cases h
+  unfold lifts
+  step with respects_reals_spec as ⟨b, hb⟩
+  by_cases hbt : b = true
+  · rw [if_pos' hbt, WP.spec_ok]
+    exact fun _ => ⟨false, false, (fun h => by cases h), (fun h => by cases h),
+      by rw [← hb]; exact hbt⟩
+  rw [if_neg' hbt]
+  step with respects_reals_spec as ⟨b1, hb1⟩
+  by_cases hb1t : b1 = true
+  · rw [if_pos' hb1t]
+    step with nonzero_at_spec M rp i left hi hv as ⟨b2, hb2⟩
+    by_cases hb2t : b2 = true
+    · rw [if_pos' hb2t, WP.spec_ok]
+      exact fun _ => ⟨true, false, fun _ => hb2 hb2t, (fun h => by cases h),
+        by rw [← hb1]; exact hb1t⟩
+    · rw [if_neg' hb2t]
+      exact hnnz_branch
+  · rw [if_neg' hb1t]
+    exact hnnz_branch
 
 /-- `cong_level`'s loop: unless it failed, the children before `j` agree at the level so far, and
 each one agrees bit for bit, lifts through `op` for its dtypes and facts, or leaves the level
