@@ -7,10 +7,15 @@
 //!   degraded held-out regret in cross-validation).
 //! - Trains a deterministic SplitMix64 bootstrap ensemble of L2-regularized histogram regression
 //!   trees (best-first up to `max_leaf_nodes`, capped `max_depth`, `min_samples_leaf`) over
-//!   centered log-residuals `ln(observed / physics) - layer1_bias`.
+//!   centered log-residuals `ln(observed / physics) - layer1_bias`, optionally combining the L2
+//!   anchor with within-group pairwise LambdaMART ranking gradients and group-intact bootstrap OOB
+//!   calibration when observations carry workload group ids.
 //! - Calibrates out-of-bag residual spread with split-conformal 80%/95% widening and clips member
 //!   predictions within `[min_target - 0.5, max_target + 0.5]` so unseen configurations cannot blow
-//!   up. Activated strictly inside calibrated `(sku, family)` cells with `>= min_cell_rows` rows.
+//!   up. Activated strictly inside calibrated `(sku, family)` cells with `>= min_cell_rows` rows
+//!   and at least one learned feature split.
+
+use std::collections::BTreeMap;
 
 use crate::FactsError;
 use crate::bounds::{BoundsError, RatedResource, SkuBounds, SplitMix64, sample_variance};
@@ -378,6 +383,12 @@ pub struct GbdtConfig {
     pub max_bins: usize,
     pub min_cell_rows: u64,
     pub seed: u64,
+    /// Relative weight of the within-group pairwise LambdaMART ranking loss alongside the L2
+    /// log-residual anchor (`0.0` = pure L2 squared error; `> 0.0` optimizes within-group ordering
+    /// whenever observations carry multi-row groups).
+    pub ranking_weight: f64,
+    /// Logistic slope `sigma > 0` for within-group pairwise LambdaMART log-runtime margins.
+    pub ranking_sigma: f64,
 }
 
 impl Default for GbdtConfig {
@@ -393,6 +404,8 @@ impl Default for GbdtConfig {
             max_bins: 64,
             min_cell_rows: 8,
             seed: 0,
+            ranking_weight: 1.0,
+            ranking_sigma: 4.0,
         }
     }
 }
@@ -404,12 +417,17 @@ impl GbdtConfig {
             || self.max_leaf_nodes < 2
             || self.max_depth == 0
             || self.min_samples_leaf == 0
+            || self.min_cell_rows == 0
             || !(2..=255).contains(&self.max_bins)
             || !self.learning_rate.is_finite()
             || self.learning_rate <= 0.0
             || self.learning_rate > 1.0
             || !self.l2_regularization.is_finite()
             || self.l2_regularization < 0.0
+            || !self.ranking_weight.is_finite()
+            || self.ranking_weight < 0.0
+            || !self.ranking_sigma.is_finite()
+            || self.ranking_sigma <= 0.0
         {
             return Err(BoundsError::InvalidModel(
                 "invalid GBDT hyperparameters".into(),
@@ -508,6 +526,16 @@ impl RegressionTree {
         Err(BoundsError::InvalidModel(why))
     }
 
+    /// Whether the root node is an internal feature split rather than a constant leaf.
+    #[inline]
+    pub fn has_split(&self) -> bool {
+        if self.nodes.is_empty() {
+            false
+        } else {
+            self.nodes[0].left != 0
+        }
+    }
+
     /// The leaf `features` reach from the root: at each internal node, its left child where the
     /// node's feature is at most its value, else its right. Defined for a tree without `fault` and
     /// at least `feature_dim` features.
@@ -544,6 +572,18 @@ impl GbdtMember {
             tree.validate(feature_dim)?;
         }
         Ok(())
+    }
+
+    /// Whether at least one tree in this member contains an internal feature split.
+    pub fn has_learned_split(&self) -> bool {
+        let mut i = 0;
+        while i < self.trees.len() {
+            if self.trees[i].has_split() {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// The base score plus each tree's leaf, summed in order (by index, so the sum extracts with its
@@ -632,6 +672,7 @@ struct ActiveLeaf {
     rows: Vec<usize>,
     sum_g: f64,
     sum_h: f64,
+    sum_w: u64,
     best_split: Option<(usize, usize, f64, f64)>,
 }
 
@@ -647,15 +688,21 @@ fn find_best_split(
     data: &BinnedDataset,
     leaf: &ActiveLeaf,
     grads: &[f64],
+    hessians: &[f64],
     weights: &[u32],
     cfg: &GbdtConfig,
 ) -> Option<(usize, usize, f64, f64)> {
-    if leaf.depth >= cfg.max_depth || leaf.rows.len() < 4 {
+    let min_distinct = cfg.min_samples_leaf.min(2);
+    if leaf.depth >= cfg.max_depth || leaf.rows.len() < 2 * min_distinct {
         return None;
     }
     let lambda = cfg.l2_regularization;
-    let parent_score = (leaf.sum_g * leaf.sum_g) / (leaf.sum_h + lambda);
-    let min_h = cfg.min_samples_leaf as f64;
+    let parent_denom = leaf.sum_h + lambda;
+    if !parent_denom.is_finite() || parent_denom <= 0.0 {
+        return None;
+    }
+    let parent_score = (leaf.sum_g * leaf.sum_g) / parent_denom;
+    let min_w = cfg.min_samples_leaf as u64;
     let mut best: Option<(usize, usize, f64, f64)> = None;
 
     for f in 0..data.dim {
@@ -665,25 +712,35 @@ fn find_best_split(
         }
         let mut hist_g = [0.0f64; 256];
         let mut hist_h = [0.0f64; 256];
+        let mut hist_w = [0u64; 256];
         let mut hist_u = [0usize; 256];
         for &r in &leaf.rows {
             let b = usize::from(data.bins[r * data.dim + f]);
-            let w = f64::from(weights[r]);
-            hist_g[b] += w * grads[r];
-            hist_h[b] += w;
+            let w = weights[r];
+            let wf = f64::from(w);
+            hist_g[b] += wf * grads[r];
+            hist_h[b] += wf * hessians[r];
+            hist_w[b] += u64::from(w);
             hist_u[b] += 1;
         }
         let mut left_g = 0.0f64;
         let mut left_h = 0.0f64;
+        let mut left_w = 0u64;
         let mut left_u = 0usize;
         let total_u = leaf.rows.len();
         for (b, &cut) in cuts.iter().enumerate() {
             left_g += hist_g[b];
             left_h += hist_h[b];
+            left_w += hist_w[b];
             left_u += hist_u[b];
-            let right_h = leaf.sum_h - left_h;
+            let right_w = leaf.sum_w - left_w;
             let right_u = total_u - left_u;
-            if left_h < min_h || right_h < min_h || left_u < 2 || right_u < 2 {
+            if left_w < min_w || right_w < min_w || left_u < min_distinct || right_u < min_distinct
+            {
+                continue;
+            }
+            let right_h = leaf.sum_h - left_h;
+            if left_h <= 0.0 || right_h <= 0.0 {
                 continue;
             }
             let right_g = leaf.sum_g - left_g;
@@ -691,7 +748,7 @@ fn find_best_split(
                 * ((left_g * left_g) / (left_h + lambda)
                     + (right_g * right_g) / (right_h + lambda)
                     - parent_score);
-            if gain > 1e-12 && best.is_none_or(|(_, _, _, bg)| gain > bg) {
+            if gain.is_finite() && gain > 1e-12 && best.is_none_or(|(_, _, _, bg)| gain > bg) {
                 best = Some((f, b, cut, gain));
             }
         }
@@ -702,22 +759,33 @@ fn find_best_split(
 fn fit_one_tree(
     data: &BinnedDataset,
     grads: &[f64],
+    hessians: &[f64],
     weights: &[u32],
     in_bag_rows: &[usize],
     cfg: &GbdtConfig,
 ) -> Option<RegressionTree> {
     let mut root_g = 0.0f64;
     let mut root_h = 0.0f64;
+    let mut root_w = 0u64;
     for &r in in_bag_rows {
-        let w = f64::from(weights[r]);
-        root_g += w * grads[r];
-        root_h += w;
+        let w = weights[r];
+        let wf = f64::from(w);
+        root_g += wf * grads[r];
+        root_h += wf * hessians[r];
+        root_w += u64::from(w);
     }
-    if root_h <= 0.0 {
+    if root_w == 0 || !root_h.is_finite() || root_h <= 0.0 {
         return None;
     }
     let lambda = cfg.l2_regularization;
-    let leaf_val = |g: f64, h: f64| -cfg.learning_rate * g / (h + lambda);
+    let leaf_val = |g: f64, h: f64| {
+        let denom = h + lambda;
+        if denom.is_finite() && denom > 0.0 && g.is_finite() {
+            -cfg.learning_rate * g / denom
+        } else {
+            0.0
+        }
+    };
 
     let mut nodes = vec![TreeNode {
         feature: 0,
@@ -731,9 +799,10 @@ fn fit_one_tree(
         rows: in_bag_rows.to_vec(),
         sum_g: root_g,
         sum_h: root_h,
+        sum_w: root_w,
         best_split: None,
     };
-    root_leaf.best_split = find_best_split(data, &root_leaf, grads, weights, cfg);
+    root_leaf.best_split = find_best_split(data, &root_leaf, grads, hessians, weights, cfg);
     let mut leaves = vec![root_leaf];
 
     let mut did_split = false;
@@ -759,20 +828,23 @@ fn fit_one_tree(
         let leaf = leaves.swap_remove(split.leaf_pos);
         let mut left_rows = Vec::new();
         let mut right_rows = Vec::new();
-        let mut lg = 0.0f64;
-        let mut lh = 0.0f64;
+        let (mut lg, mut lh, mut lw) = (0.0f64, 0.0f64, 0u64);
+        let (mut rg, mut rh, mut rw) = (0.0f64, 0.0f64, 0u64);
         for r in leaf.rows {
+            let w = weights[r];
+            let wf = f64::from(w);
             if usize::from(data.bins[r * data.dim + split.feature]) <= split.bin {
-                let w = f64::from(weights[r]);
-                lg += w * grads[r];
-                lh += w;
+                lg += wf * grads[r];
+                lh += wf * hessians[r];
+                lw += u64::from(w);
                 left_rows.push(r);
             } else {
+                rg += wf * grads[r];
+                rh += wf * hessians[r];
+                rw += u64::from(w);
                 right_rows.push(r);
             }
         }
-        let rg = leaf.sum_g - lg;
-        let rh = leaf.sum_h - lh;
         let left_idx = nodes.len();
         let right_idx = left_idx + 1;
         nodes[leaf.node_idx] = TreeNode {
@@ -799,18 +871,20 @@ fn fit_one_tree(
             rows: left_rows,
             sum_g: lg,
             sum_h: lh,
+            sum_w: lw,
             best_split: None,
         };
-        left_leaf.best_split = find_best_split(data, &left_leaf, grads, weights, cfg);
+        left_leaf.best_split = find_best_split(data, &left_leaf, grads, hessians, weights, cfg);
         let mut right_leaf = ActiveLeaf {
             node_idx: right_idx,
             depth: leaf.depth + 1,
             rows: right_rows,
             sum_g: rg,
             sum_h: rh,
+            sum_w: rw,
             best_split: None,
         };
-        right_leaf.best_split = find_best_split(data, &right_leaf, grads, weights, cfg);
+        right_leaf.best_split = find_best_split(data, &right_leaf, grads, hessians, weights, cfg);
         leaves.push(left_leaf);
         leaves.push(right_leaf);
     }
@@ -819,6 +893,185 @@ fn fit_one_tree(
         return None;
     }
     Some(RegressionTree { nodes })
+}
+
+#[inline]
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let e = (-x).exp();
+        1.0 / (1.0 + e)
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+struct ActiveRankGroup {
+    rows: Vec<usize>,
+    true_z: Vec<f64>,
+    gains: Vec<f64>,
+    discounts: Vec<f64>,
+    w_ratios: Vec<f64>,
+    idcg: f64,
+}
+
+#[derive(Default)]
+struct RankScratch {
+    pred_z: Vec<f64>,
+    order: Vec<usize>,
+    rank_of: Vec<usize>,
+    grp_g: Vec<f64>,
+    grp_h: Vec<f64>,
+}
+
+fn build_active_rank_groups(
+    buckets: &[Vec<usize>],
+    targets: &[f64],
+    base_offsets: Option<&[f64]>,
+    weights: &[u32],
+) -> Vec<ActiveRankGroup> {
+    let mut groups = Vec::new();
+    for bucket in buckets {
+        if bucket.len() < 2 {
+            continue;
+        }
+        let mut pairs: Vec<(usize, f64)> = bucket
+            .iter()
+            .copied()
+            .filter(|&r| weights[r] > 0)
+            .map(|r| (r, base_offsets.map_or(0.0, |o| o[r]) + targets[r]))
+            .collect();
+        if pairs.len() < 2 {
+            continue;
+        }
+        pairs.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let z_min = pairs[0].1;
+        let z_max = pairs[pairs.len() - 1].1;
+        if z_max <= z_min {
+            continue;
+        }
+        let m = pairs.len();
+        let mut rows = Vec::with_capacity(m);
+        let mut true_z = Vec::with_capacity(m);
+        let mut gains = Vec::with_capacity(m);
+        let mut discounts = Vec::with_capacity(m);
+        let mut idcg = 0.0f64;
+        let mut sum_w = 0.0f64;
+        for (pos, &(r, z)) in pairs.iter().enumerate() {
+            rows.push(r);
+            true_z.push(z);
+            let gain = (-(z - z_min)).exp();
+            let discount = 1.0 / ((pos as f64) + 2.0).log2();
+            gains.push(gain);
+            discounts.push(discount);
+            idcg += gain * discount;
+            sum_w += f64::from(weights[r]);
+        }
+        let mean_w = sum_w / (m as f64);
+        let w_ratios = rows
+            .iter()
+            .map(|&r| f64::from(weights[r]) / mean_w)
+            .collect();
+        groups.push(ActiveRankGroup {
+            rows,
+            true_z,
+            gains,
+            discounts,
+            w_ratios,
+            idcg: idcg.max(1.0),
+        });
+    }
+    groups
+}
+
+impl RankScratch {
+    /// Adds within-group pairwise LambdaMART gradients and diagonal Hessians on top of the L2
+    /// anchor.
+    ///
+    /// Lower true log-runtime `z = offset + target` is faster (better). Weighted ranking gradients
+    /// sum to zero inside every group (`sum_i w_i * g_rank[i] == 0`) so pairwise ranking reorders
+    /// within groups without shifting absolute group calibration.
+    fn accumulate_lambdamart(
+        &mut self,
+        active_groups: &[ActiveRankGroup],
+        preds: &[f64],
+        base_offsets: Option<&[f64]>,
+        cfg: &GbdtConfig,
+        grads: &mut [f64],
+        hessians: &mut [f64],
+    ) {
+        let sigma = cfg.ranking_sigma;
+        let ranking_weight = cfg.ranking_weight;
+        for group in active_groups {
+            let m = group.rows.len();
+            self.pred_z.clear();
+            self.order.clear();
+            for (pos, &r) in group.rows.iter().enumerate() {
+                self.pred_z
+                    .push(base_offsets.map_or(0.0, |o| o[r]) + preds[r]);
+                self.order.push(pos);
+            }
+            // Sort fastest-predicted first; break prediction ties pessimistically (slower true
+            // runtime placed ahead of faster true runtime) so tied initial scores get immediate
+            // gradient signal.
+            let pred_z = &self.pred_z;
+            let true_z = &group.true_z;
+            self.order.sort_by(|&a, &b| {
+                pred_z[a]
+                    .total_cmp(&pred_z[b])
+                    .then_with(|| true_z[b].total_cmp(&true_z[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+            self.rank_of.resize(m, 0);
+            for (rank, &pos) in self.order.iter().enumerate() {
+                self.rank_of[pos] = rank;
+            }
+            self.grp_g.clear();
+            self.grp_g.resize(m, 0.0);
+            self.grp_h.clear();
+            self.grp_h.resize(m, 0.0);
+
+            let mut raw_sum = 0.0f64;
+            for a in 0..m {
+                let z_a = group.true_z[a];
+                let gain_a = group.gains[a];
+                let disc_a = group.discounts[self.rank_of[a]];
+                let p_a = self.pred_z[a];
+                let wr_a = group.w_ratios[a];
+                for b in (a + 1)..m {
+                    if z_a >= group.true_z[b] {
+                        continue;
+                    }
+                    let dg = gain_a - group.gains[b];
+                    let dd = (disc_a - group.discounts[self.rank_of[b]]).abs();
+                    let delta_ndcg = (dg * dd) / group.idcg;
+                    if delta_ndcg <= 0.0 {
+                        continue;
+                    }
+                    raw_sum += delta_ndcg;
+                    let rho = sigmoid(sigma * (p_a - self.pred_z[b]));
+                    let g_pair = delta_ndcg * sigma * rho;
+                    let h_pair = delta_ndcg * sigma * sigma * rho * (1.0 - rho);
+                    let wr_b = group.w_ratios[b];
+                    self.grp_g[a] += wr_b * g_pair;
+                    self.grp_g[b] -= wr_a * g_pair;
+                    self.grp_h[a] += wr_b * h_pair;
+                    self.grp_h[b] += wr_a * h_pair;
+                }
+            }
+            if raw_sum > 0.0 {
+                // Scale NDCG (O(1) per group) by group size `m` so `ranking_weight = 1.0` matches
+                // the per-row L2 sum (O(m) per group), while capping average per-row pair weight
+                // at `ranking_weight` on extreme-spread groups.
+                let scale = (ranking_weight * (m as f64)) / 1.0f64.max(2.0 * raw_sum);
+                for pos in 0..m {
+                    let r = group.rows[pos];
+                    grads[r] += scale * self.grp_g[pos];
+                    hessians[r] += scale * self.grp_h[pos];
+                }
+            }
+        }
+    }
 }
 
 fn sorted_abs_quantile(vals: &[f64], q: f64) -> f64 {
@@ -835,6 +1088,11 @@ fn sorted_abs_quantile(vals: &[f64], q: f64) -> f64 {
 }
 
 impl GbdtEnsemble {
+    /// Whether at least one ensemble member contains a tree with an internal feature split.
+    pub fn has_learned_splits(&self) -> bool {
+        self.members.iter().any(GbdtMember::has_learned_split)
+    }
+
     /// Validates an explicit/deserialized `GbdtEnsemble`.
     pub fn from_parts(
         feature_dim: usize,
@@ -869,16 +1127,34 @@ impl GbdtEnsemble {
     }
 
     /// Fits a deterministic bootstrap ensemble of L2-regularized histogram regression trees with
-    /// split-conformal OOB spread calibration.
-    pub fn fit(
+    /// optional within-group pairwise LambdaMART ranking loss, group-intact bootstrap resampling
+    /// (when at least 4 distinct buckets and a multi-row group exist), and split-conformal OOB
+    /// spread calibration.
+    pub fn fit_grouped(
         features: &[Vec<f64>],
         targets: &[f64],
+        base_offsets: Option<&[f64]>,
+        groups: Option<&[Option<usize>]>,
         cfg: &GbdtConfig,
     ) -> Result<Self, BoundsError> {
         cfg.validate()?;
         if features.is_empty() || features.len() != targets.len() {
             return Err(BoundsError::InvalidModel(
                 "GBDT fit requires non-empty aligned features and targets".into(),
+            ));
+        }
+        if let Some(offsets) = base_offsets
+            && (offsets.len() != features.len() || offsets.iter().any(|v| !v.is_finite()))
+        {
+            return Err(BoundsError::InvalidModel(
+                "GBDT base_offsets must be finite and aligned with features".into(),
+            ));
+        }
+        if let Some(grps) = groups
+            && grps.len() != features.len()
+        {
+            return Err(BoundsError::InvalidModel(
+                "GBDT groups must be aligned with features".into(),
             ));
         }
         let dim = features[0].len();
@@ -899,20 +1175,57 @@ impl GbdtEnsemble {
             max_t = max_t.max(t);
         }
 
+        // Partition rows into deterministic first-appearance buckets (one bucket per distinct
+        // `Some(g)` group; one singleton bucket per `None` row) so arbitrary numeric group IDs
+        // cannot affect bootstrap draws or training.
+        let mut buckets: Vec<Vec<usize>> = Vec::new();
+        let mut has_multi_row_group = false;
+        if let Some(grps) = groups {
+            let mut group_to_bucket: BTreeMap<usize, usize> = BTreeMap::new();
+            for (r, &g_opt) in grps.iter().enumerate() {
+                match g_opt {
+                    Some(g) => {
+                        if let Some(&b_idx) = group_to_bucket.get(&g) {
+                            buckets[b_idx].push(r);
+                            has_multi_row_group = true;
+                        } else {
+                            let b_idx = buckets.len();
+                            group_to_bucket.insert(g, b_idx);
+                            buckets.push(vec![r]);
+                        }
+                    }
+                    None => buckets.push(vec![r]),
+                }
+            }
+        }
+        let use_group_bootstrap = has_multi_row_group && buckets.len() >= 4;
+        let use_ranking = has_multi_row_group && cfg.ranking_weight > 0.0;
+
         let data = BinnedDataset::build(features, cfg.max_bins);
         let n = data.n;
         let mut members = Vec::with_capacity(cfg.num_members);
         let mut oob_residuals = Vec::new();
         let mut in_sample_residuals = Vec::new();
+        let mut rank_scratch = RankScratch::default();
 
         for m in 0..cfg.num_members {
             let mut rng = SplitMix64::new(
                 cfg.seed ^ (m as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
             );
             let mut weights = vec![0u32; n];
-            for _ in 0..n {
-                let idx = (rng.next_u64() as usize) % n;
-                weights[idx] += 1;
+            if use_group_bootstrap {
+                let k = buckets.len();
+                for _ in 0..k {
+                    let b_idx = (rng.next_u64() as usize) % k;
+                    for &r in &buckets[b_idx] {
+                        weights[r] += 1;
+                    }
+                }
+            } else {
+                for _ in 0..n {
+                    let idx = (rng.next_u64() as usize) % n;
+                    weights[idx] += 1;
+                }
             }
             let in_bag: Vec<usize> = (0..n).filter(|&i| weights[i] > 0).collect();
             let mut sum_y = 0.0f64;
@@ -925,13 +1238,31 @@ impl GbdtEnsemble {
             let base_score = if sum_w > 0.0 { sum_y / sum_w } else { 0.0 };
             let mut preds = vec![base_score; n];
             let mut grads = vec![0.0f64; n];
+            let mut hessians = vec![1.0f64; n];
+            let active_groups = if use_ranking {
+                build_active_rank_groups(&buckets, targets, base_offsets, &weights)
+            } else {
+                Vec::new()
+            };
             let mut trees = Vec::new();
 
             for _ in 0..cfg.max_trees {
                 for &i in &in_bag {
                     grads[i] = preds[i] - targets[i];
+                    hessians[i] = 1.0;
                 }
-                let Some(tree) = fit_one_tree(&data, &grads, &weights, &in_bag, cfg) else {
+                if !active_groups.is_empty() {
+                    rank_scratch.accumulate_lambdamart(
+                        &active_groups,
+                        &preds,
+                        base_offsets,
+                        cfg,
+                        &mut grads,
+                        &mut hessians,
+                    );
+                }
+                let Some(tree) = fit_one_tree(&data, &grads, &hessians, &weights, &in_bag, cfg)
+                else {
                     break;
                 };
                 for i in 0..n {
@@ -974,6 +1305,16 @@ impl GbdtEnsemble {
         let oob_var = (raw_sigma * conformal_scale).powi(2);
 
         Self::from_parts(dim, oob_var, min_t, max_t, members)
+    }
+
+    /// Fits a deterministic bootstrap ensemble of L2-regularized histogram regression trees with
+    /// split-conformal OOB spread calibration.
+    pub fn fit(
+        features: &[Vec<f64>],
+        targets: &[f64],
+        cfg: &GbdtConfig,
+    ) -> Result<Self, BoundsError> {
+        Self::fit_grouped(features, targets, None, None, cfg)
     }
 
     /// Evaluates clipped ensemble mean and predictive log-variance `(mean, epistemic_var + oob_var)`.
@@ -1335,5 +1676,273 @@ mod tests {
         let extreme = vec![1.0e6f64; RESIDUAL_FEATURE_COUNT];
         let (ext_mu, _) = ens1.predict_mean_and_var(&extreme).unwrap();
         assert!(ext_mu >= ens1.min_target - 0.5 && ext_mu <= ens1.max_target + 0.5);
+    }
+
+    #[test]
+    fn has_split_and_learned_split_guards_distinguish_constant_and_split_ensembles() {
+        let leaf_only = RegressionTree {
+            nodes: vec![TreeNode {
+                feature: 0,
+                left: 0,
+                right: 0,
+                value: 0.25,
+            }],
+        };
+        let split_tree = RegressionTree {
+            nodes: vec![
+                TreeNode { feature: 0, left: 1, right: 2, value: 0.5 },
+                TreeNode { feature: 0, left: 0, right: 0, value: -0.2 },
+                TreeNode { feature: 0, left: 0, right: 0, value: 0.3 },
+            ],
+        };
+        assert!(!RegressionTree { nodes: vec![] }.has_split());
+        assert!(!leaf_only.has_split());
+        assert!(split_tree.has_split());
+
+        let empty_member = GbdtMember { base_score: 0.1, trees: vec![] };
+        let leaf_member = GbdtMember { base_score: 0.1, trees: vec![leaf_only] };
+        let split_member = GbdtMember { base_score: 0.1, trees: vec![split_tree] };
+        assert!(!empty_member.has_learned_split());
+        assert!(!leaf_member.has_learned_split());
+        assert!(split_member.has_learned_split());
+
+        let const_ens = GbdtEnsemble::from_parts(2, 0.0, -1.0, 1.0, vec![empty_member, leaf_member]).unwrap();
+        assert!(!const_ens.has_learned_splits());
+
+        // With n = 8 rows and min_samples_leaf = 8, pair fast/slow targets INSIDE each group so
+        // ranking_weight = 50.0 generates large ranking Hessians (>> 8.0), proving min_samples_leaf
+        // is enforced on true sample counts (`sum_w`) rather than Hessians (`sum_h`).
+        let mut features = Vec::new();
+        let mut targets = Vec::new();
+        let mut groups = Vec::new();
+        for i in 0..8 {
+            let is_high = i % 2 == 1;
+            let mut row = vec![0.0f64; 4];
+            row[0] = if is_high { 0.9 } else { 0.1 };
+            features.push(row);
+            targets.push(if is_high { 0.6 } else { -0.4 });
+            groups.push(Some(i / 2));
+        }
+        let tight_cfg = GbdtConfig {
+            min_samples_leaf: 8,
+            ranking_weight: 50.0,
+            ranking_sigma: 2.0,
+            ..GbdtConfig::default()
+        };
+        // Verify ranking Hessians truly exceed min_samples_leaf on these mixed groups.
+        let check_buckets = vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]];
+        let check_w = [1u32; 8];
+        let active_check = build_active_rank_groups(&check_buckets, &targets, None, &check_w);
+        assert_eq!(active_check.len(), 4);
+        let mut chk_g = [0.0f64; 8];
+        let mut chk_h = [1.0f64; 8];
+        let mut chk_scratch = RankScratch::default();
+        chk_scratch.accumulate_lambdamart(
+            &active_check,
+            &[0.1; 8],
+            None,
+            &tight_cfg,
+            &mut chk_g,
+            &mut chk_h,
+        );
+        assert!(
+            chk_h.iter().all(|&h| h > 8.0),
+            "expected large ranking Hessians (>8.0) so sum_h would bypass min_samples_leaf=8, got {chk_h:?}"
+        );
+        let tight_ens =
+            GbdtEnsemble::fit_grouped(&features, &targets, None, Some(&groups), &tight_cfg)
+                .unwrap();
+        assert!(
+            !tight_ens.has_learned_splits(),
+            "min_samples_leaf=8 on 8 rows must never learn splits even with large ranking Hessians"
+        );
+
+        // Explicit min_samples_leaf=1 vs 2 behavior on an 8-row outlier dataset (7 fast low-pressure
+        // tiles + 1 spilling high-pressure outlier tile): min_samples_leaf=1 splits off the outlier,
+        // while min_samples_leaf=2 requires >= 2 distinct rows per child and refuses the 1-row leaf.
+        let mut outlier_f = Vec::new();
+        let mut outlier_y = Vec::new();
+        for i in 0..8 {
+            let mut row = vec![0.0f64; 4];
+            let is_outlier = i == 7;
+            row[0] = if is_outlier { 0.95 } else { 0.15 };
+            outlier_f.push(row);
+            outlier_y.push(if is_outlier { 0.75 } else { -0.10 });
+        }
+        let cfg_leaf1 = GbdtConfig {
+            min_samples_leaf: 1,
+            num_members: 16,
+            max_trees: 40,
+            seed: 3,
+            ..GbdtConfig::default()
+        };
+        let cfg_leaf2 = GbdtConfig {
+            min_samples_leaf: 2,
+            ..cfg_leaf1
+        };
+        let ens_leaf1 = GbdtEnsemble::fit(&outlier_f, &outlier_y, &cfg_leaf1).unwrap();
+        let ens_leaf2 = GbdtEnsemble::fit(&outlier_f, &outlier_y, &cfg_leaf2).unwrap();
+        assert!(
+            ens_leaf1.has_learned_splits(),
+            "min_samples_leaf=1 must honor single-row outlier split"
+        );
+        let (low_mu, _) = ens_leaf1.predict_mean_and_var(&[0.15, 0.0, 0.0, 0.0]).unwrap();
+        let (out_mu, _) = ens_leaf1.predict_mean_and_var(&[0.95, 0.0, 0.0, 0.0]).unwrap();
+        assert!(
+            out_mu > 0.20 && low_mu < 0.0 && out_mu > low_mu + 0.25,
+            "min_samples_leaf=1 must separate outlier ({out_mu}) from low-pressure ({low_mu})"
+        );
+        assert!(
+            !ens_leaf2.has_learned_splits(),
+            "min_samples_leaf=2 must not isolate a single distinct outlier row"
+        );
+        let (low_mu2, _) = ens_leaf2.predict_mean_and_var(&[0.15, 0.0, 0.0, 0.0]).unwrap();
+        let (out_mu2, _) = ens_leaf2.predict_mean_and_var(&[0.95, 0.0, 0.0, 0.0]).unwrap();
+        assert!(
+            (out_mu2 - low_mu2).abs() < 1e-12,
+            "min_samples_leaf=2 constant ensemble must not separate outlier ({out_mu2}) vs low ({low_mu2})"
+        );
+    }
+
+    #[test]
+    fn lambdamart_gradients_are_zero_sum_and_grouped_fit_improves_within_group_ranking() {
+        // 1. Direct gradient invariants: weighted ranking gradients sum to zero even with unequal
+        //    bootstrap weights, push faster candidate down (positive grad) and slower up, and
+        //    break tied initial predictions pessimistically.
+        let buckets = vec![vec![0, 1, 2]];
+        let targets = [0.0, 0.25, 0.70];
+        let offsets = [-10.0, -10.0, -10.0];
+        let weights = [3u32, 1u32, 2u32];
+        let active = build_active_rank_groups(&buckets, &targets, Some(&offsets), &weights);
+        assert_eq!(active.len(), 1);
+        let cfg = GbdtConfig {
+            ranking_weight: 2.0,
+            ranking_sigma: 2.0,
+            ..GbdtConfig::default()
+        };
+        let mut grads = [0.0f64; 3];
+        let mut hessians = [1.0f64; 3];
+        let mut scratch = RankScratch::default();
+        // All tied initial predictions: true fastest (0) must get positive grad, true slowest (2) negative.
+        scratch.accumulate_lambdamart(
+            &active,
+            &[0.1, 0.1, 0.1],
+            Some(&offsets),
+            &cfg,
+            &mut grads,
+            &mut hessians,
+        );
+        let weighted_sum: f64 = (0..3).map(|i| f64::from(weights[i]) * grads[i]).sum();
+        assert!(weighted_sum.abs() < 1e-12, "weighted_sum={weighted_sum}");
+        assert!(grads[0] > 0.0, "fastest candidate must get positive grad, got {}", grads[0]);
+        assert!(grads[2] < 0.0, "slowest candidate must get negative grad, got {}", grads[2]);
+        assert!(hessians.iter().all(|&h| h.is_finite() && h >= 1.0));
+
+        // 2. End-to-end grouped ranking with non-uniform base_offsets:
+        //    Within every workload group, candidate 0 looks slightly slower in raw physics
+        //    (offset = 0.08) but has low pressure (f0 = 0.1, true residual = -0.05 -> z = 0.03),
+        //    while candidate 1 looks fastest in raw physics (offset = 0.0) but spills registers
+        //    (f0 = 0.9, true residual = +0.25 -> z = 0.25). Candidates 2..5 are already clearly
+        //    slower and correctly ordered by physics (offsets 1.2..3.6), yet carry large L2
+        //    residuals driven by f1: under a tight tree budget, pure L2 spends splits on the slow
+        //    tail (f1), while LambdaMART focuses on the misordered top pair (f0).
+        let mut features = Vec::new();
+        let mut targets_g = Vec::new();
+        let mut offsets_g = Vec::new();
+        let mut groups_g = Vec::new();
+        let mut groups_reindexed = Vec::new();
+        for g in 0..16usize {
+            let group_shift = ((g % 4) as f64 - 1.5) * 0.2;
+            let specs = [
+                // (f0: top-pair pressure, f1: slow-tail L2 noise, offset, true_resid)
+                (0.10, 0.0, 0.08 + group_shift, -0.05),
+                (0.90, 0.0, 0.00 + group_shift, 0.25),
+                (0.50, 0.1, 1.20 + group_shift, -0.45),
+                (0.50, 0.9, 2.00 + group_shift, 0.55),
+                (0.50, 0.2, 2.80 + group_shift, -0.40),
+                (0.50, 0.8, 3.60 + group_shift, 0.50),
+            ];
+            for (f0, f1, off, resid) in specs {
+                features.push(vec![f0, f1]);
+                offsets_g.push(off);
+                targets_g.push(resid);
+                groups_g.push(Some(g));
+                groups_reindexed.push(Some(g * 17 + 100));
+            }
+        }
+        let l2_cfg = GbdtConfig {
+            num_members: 8,
+            max_trees: 3,
+            learning_rate: 0.15,
+            max_leaf_nodes: 2,
+            max_depth: 1,
+            min_samples_leaf: 4,
+            ranking_weight: 0.0,
+            seed: 42,
+            ..GbdtConfig::default()
+        };
+        let rank_cfg = GbdtConfig {
+            ranking_weight: 6.0,
+            ranking_sigma: 3.0,
+            ..l2_cfg
+        };
+        let ens_l2 = GbdtEnsemble::fit_grouped(
+            &features,
+            &targets_g,
+            Some(&offsets_g),
+            Some(&groups_g),
+            &l2_cfg,
+        )
+        .unwrap();
+        let ens_rank = GbdtEnsemble::fit_grouped(
+            &features,
+            &targets_g,
+            Some(&offsets_g),
+            Some(&groups_g),
+            &rank_cfg,
+        )
+        .unwrap();
+        let ens_rank_reindexed = GbdtEnsemble::fit_grouped(
+            &features,
+            &targets_g,
+            Some(&offsets_g),
+            Some(&groups_reindexed),
+            &rank_cfg,
+        )
+        .unwrap();
+        // Arbitrary numeric group labels must yield the exact same deterministic ensemble.
+        assert_eq!(ens_rank, ens_rank_reindexed);
+        assert!(ens_rank.has_learned_splits());
+
+        // Evaluate unseen group ordering between true fastest (f0=0.10, off=0.08) and
+        // physics-favored spilling candidate (f0=0.90, off=0.00).
+        let (l2_fast, _) = ens_l2.predict_mean_and_var(&[0.10, 0.0]).unwrap();
+        let (l2_spill, _) = ens_l2.predict_mean_and_var(&[0.90, 0.0]).unwrap();
+        let (rk_fast, _) = ens_rank.predict_mean_and_var(&[0.10, 0.0]).unwrap();
+        let (rk_spill, _) = ens_rank.predict_mean_and_var(&[0.90, 0.0]).unwrap();
+        let l2_margin = (0.00 + l2_spill) - (0.08 + l2_fast);
+        let rk_margin = (0.00 + rk_spill) - (0.08 + rk_fast);
+        assert!(
+            rk_margin > 0.0 && rk_margin > l2_margin,
+            "LambdaMART must flip the spilling candidate behind true fastest: rk_margin={rk_margin}, l2_margin={l2_margin}"
+        );
+
+        // Validation guards on invalid ranking config and mismatched offsets/groups.
+        let bad_weight = GbdtConfig {
+            ranking_weight: -0.1,
+            ..GbdtConfig::default()
+        };
+        assert!(GbdtEnsemble::fit(&features, &targets_g, &bad_weight).is_err());
+        let bad_sigma = GbdtConfig {
+            ranking_sigma: 0.0,
+            ..GbdtConfig::default()
+        };
+        assert!(GbdtEnsemble::fit(&features, &targets_g, &bad_sigma).is_err());
+        assert!(
+            GbdtEnsemble::fit_grouped(&features, &targets_g, Some(&[0.0]), None, &l2_cfg).is_err()
+        );
+        assert!(
+            GbdtEnsemble::fit_grouped(&features, &targets_g, None, Some(&[None]), &l2_cfg).is_err()
+        );
     }
 }

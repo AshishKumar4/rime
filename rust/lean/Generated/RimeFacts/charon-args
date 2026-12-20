@@ -96,7 +96,9 @@
 --start-from=rime_facts::op_work::DtypeInfo::lossless_in
 --start-from=rime_facts::op_work::DtypeInfo::round_trips_in
 --start-from=rime_facts::gbdt::RegressionTree::fault
+--start-from=rime_facts::gbdt::RegressionTree::has_split
 --start-from=rime_facts::gbdt::RegressionTree::predict
+--start-from=rime_facts::gbdt::GbdtMember::has_learned_split
 --start-from=rime_facts::gbdt::GbdtMember::predict
 --opaque=rime_facts::catalog::_::_
 --include=rime_facts::catalog::_::below

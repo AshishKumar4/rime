@@ -271,9 +271,16 @@ def guarantees : List Guarantee := [
     domain := "every tree and feature width: no fault only where the root exists and every node \
       is finite, a leaf names no right child, and an internal node reads a feature below the width \
       and names children after it and before the end" },
+  { entry := `rime_facts.gbdt.RegressionTree.has_split, proof := `Rime.Facts.tree_has_split_spec
+    domain := "every tree: terminates without panicking and returns true iff the root exists and \
+      is an internal split" },
   { entry := `rime_facts.gbdt.RegressionTree.predict, proof := `Rime.Facts.tree_predict_spec
     domain := "every tree without a fault over d features, and at least d features: no node or \
       feature indexed out of range, termination, and a leaf's finite value" },
+  { entry := `rime_facts.gbdt.GbdtMember.has_learned_split,
+    proof := `Rime.Facts.member_has_learned_split_spec
+    domain := "every member: terminates without panicking and returns true iff at least one tree \
+      has an internal root split" },
   { entry := `rime_facts.gbdt.GbdtMember.predict, proof := `Rime.Facts.member_predict_spec
     domain := "every member with a finite base score and trees without a fault over d features, \
       and at least d features: nothing indexed out of range, termination, and a sum that is not \

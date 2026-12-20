@@ -655,6 +655,7 @@ class ResidualCalibrator:
     min_log_residual: float
     max_log_residual: float
     has_gbdt: bool
+    has_learned_splits: bool
     feature_dim: int | None
     min_gbdt_cell_rows: int
     feature_cell_counts: dict[tuple[str, str], int]
@@ -682,7 +683,8 @@ class ResidualCalibrator:
         observations: Sequence[
             tuple[str, str, float, float]
             | tuple[str, str, float, float, Sequence[float] | None]
-            | tuple[str, str, float, float, Sequence[float] | None, bool]
+            | tuple[str, str, float, float, Sequence[float] | None, bool | None]
+            | tuple[str, str, float, float, Sequence[float] | None, bool | None, str | None]
         ],
         prior_weight: float = 1.0,
         family_shrinkage: float = 3.0,
@@ -699,6 +701,8 @@ class ResidualCalibrator:
         gbdt_l2: float = 1.0,
         gbdt_max_bins: int = 64,
         gbdt_seed: int = 0,
+        gbdt_ranking_weight: float = 1.0,
+        gbdt_ranking_sigma: float = 4.0,
     ) -> ResidualCalibrator: ...
     def gbdt_active_for(
         self,

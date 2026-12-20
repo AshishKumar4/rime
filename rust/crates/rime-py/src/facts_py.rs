@@ -1894,14 +1894,14 @@ fn parse_residual_observations(
     let mut parsed = Vec::new();
     for item in observations.try_iter()? {
         let item = item?;
-        let mut elems = Vec::with_capacity(6);
+        let mut elems = Vec::with_capacity(7);
         for field in item.try_iter()? {
             elems.push(field?);
         }
         let len = elems.len();
-        if !(4..=6).contains(&len) {
+        if !(4..=7).contains(&len) {
             return Err(PyValueError::new_err(format!(
-                "each observation must be a 4-tuple (sku, family, physics_s, observed_s), 5-tuple with features, or 6-tuple with base_is_rime; got length {len}"
+                "each observation must be a 4-tuple (sku, family, physics_s, observed_s), 5-tuple with features, 6-tuple with base_is_rime, or 7-tuple with group_id; got length {len}"
             )));
         }
         let sku: String = elems[0].extract()?;
@@ -1913,9 +1913,13 @@ fn parse_residual_observations(
         } else {
             None
         };
-        let base_is_rime: bool = if len == 6 {
-            let explicit: bool = elems[5].extract()?;
-            if let Some(ref f) = features {
+        let explicit_rime: Option<bool> = if len >= 6 {
+            elems[5].extract()?
+        } else {
+            None
+        };
+        let base_is_rime: bool = match (explicit_rime, features.as_ref()) {
+            (Some(explicit), Some(f)) => {
                 let feat_rime = gbdt::features_indicate_rime_base(f).map_err(val_err)?;
                 if explicit != feat_rime {
                     return Err(PyValueError::new_err(format!(
@@ -1923,12 +1927,16 @@ fn parse_residual_observations(
                         f[gbdt::RIME_PRICED_FEATURE_IDX]
                     )));
                 }
+                explicit
             }
-            explicit
-        } else if let Some(ref f) = features {
-            gbdt::features_indicate_rime_base(f).map_err(val_err)?
+            (Some(explicit), None) => explicit,
+            (None, Some(f)) => gbdt::features_indicate_rime_base(f).map_err(val_err)?,
+            (None, None) => false,
+        };
+        let group_id: Option<String> = if len == 7 {
+            elems[6].extract()?
         } else {
-            false
+            None
         };
         parsed.push(ResidualObservation {
             sku,
@@ -1937,6 +1945,7 @@ fn parse_residual_observations(
             observed_seconds,
             features,
             base_is_rime,
+            group_id,
         });
     }
     Ok(parsed)
@@ -2031,7 +2040,9 @@ impl PyResidualCalibrator {
         gbdt_min_samples_leaf=8,
         gbdt_l2=1.0,
         gbdt_max_bins=64,
-        gbdt_seed=0
+        gbdt_seed=0,
+        gbdt_ranking_weight=1.0,
+        gbdt_ranking_sigma=4.0
     ))]
     fn fit(
         observations: &Bound<'_, PyAny>,
@@ -2050,6 +2061,8 @@ impl PyResidualCalibrator {
         gbdt_l2: f64,
         gbdt_max_bins: usize,
         gbdt_seed: u64,
+        gbdt_ranking_weight: f64,
+        gbdt_ranking_sigma: f64,
     ) -> PyResult<Self> {
         let parsed = parse_residual_observations(observations)?;
         let cfg = GbdtConfig {
@@ -2063,6 +2076,8 @@ impl PyResidualCalibrator {
             max_bins: gbdt_max_bins,
             min_cell_rows: min_gbdt_cell_rows,
             seed: gbdt_seed,
+            ranking_weight: gbdt_ranking_weight,
+            ranking_sigma: gbdt_ranking_sigma,
         };
         let inner = ResidualCalibrator::fit_with_gbdt(
             &parsed,
@@ -2082,12 +2097,13 @@ impl PyResidualCalibrator {
     #[getter] fn global_count(&self) -> u64 { self.inner.global_count }
     #[getter] fn min_log_residual(&self) -> f64 { self.inner.min_log_residual }
     #[getter] fn max_log_residual(&self) -> f64 { self.inner.max_log_residual }
-    #[getter] fn has_gbdt(&self) -> bool { self.inner.gbdt.is_some() }
-    #[getter] fn feature_dim(&self) -> Option<usize> { self.inner.gbdt.as_ref().map(|g| g.feature_dim) }
-    #[getter] fn min_gbdt_cell_rows(&self) -> u64 { self.inner.min_gbdt_cell_rows }
+    #[getter] fn has_gbdt(&self) -> bool { self.inner.gbdt().is_some() }
+    #[getter] fn has_learned_splits(&self) -> bool { self.inner.has_learned_gbdt() }
+    #[getter] fn feature_dim(&self) -> Option<usize> { self.inner.gbdt().map(|g| g.feature_dim) }
+    #[getter] fn min_gbdt_cell_rows(&self) -> u64 { self.inner.min_gbdt_cell_rows() }
     #[getter]
     fn feature_cell_counts(&self) -> BTreeMap<(String, String), u64> {
-        self.inner.feature_cell_counts.clone()
+        self.inner.feature_cell_counts().clone()
     }
     #[getter]
     fn sku_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
@@ -2205,7 +2221,7 @@ impl PyResidualCalibrator {
             .collect();
         let fcounts: Vec<(String, String, u64)> = self
             .inner
-            .feature_cell_counts
+            .feature_cell_counts()
             .iter()
             .map(|((s, f), &cnt)| (s.clone(), f.clone(), cnt))
             .collect();
@@ -2213,8 +2229,8 @@ impl PyResidualCalibrator {
         d.set_item("family_cells", fams)?;
         d.set_item("pair_cells", pairs)?;
         d.set_item("feature_cell_counts", fcounts)?;
-        d.set_item("min_gbdt_cell_rows", self.inner.min_gbdt_cell_rows)?;
-        match &self.inner.gbdt {
+        d.set_item("min_gbdt_cell_rows", self.inner.min_gbdt_cell_rows())?;
+        match self.inner.gbdt() {
             Some(g) => d.set_item("gbdt", gbdt_to_pydict(py, g)?)?,
             None => d.set_item("gbdt", py.None())?,
         }
@@ -2335,11 +2351,11 @@ impl PyResidualCalibrator {
             .collect();
         let fcounts: Vec<(String, String, u64)> = self
             .inner
-            .feature_cell_counts
+            .feature_cell_counts()
             .iter()
             .map(|((s, f), &cnt)| (s.clone(), f.clone(), cnt))
             .collect();
-        let gbdt_py: Py<PyAny> = match &self.inner.gbdt {
+        let gbdt_py: Py<PyAny> = match self.inner.gbdt() {
             Some(g) => gbdt_to_pydict(py, g)?.into_any().unbind(),
             None => py.None(),
         };
@@ -2353,7 +2369,7 @@ impl PyResidualCalibrator {
             fams,
             pairs,
             fcounts,
-            self.inner.min_gbdt_cell_rows,
+            self.inner.min_gbdt_cell_rows(),
             gbdt_py,
         );
         (cls, args).into_pyobject(py)

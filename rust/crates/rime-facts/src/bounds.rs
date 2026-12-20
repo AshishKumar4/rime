@@ -5,7 +5,7 @@
 //! duplicating SKU constants. Rational rate arithmetic uses exact `u128` GCD reduction so
 //! `ExactRate::per_second` preserves `units * (clock_mhz * 1_000_000) == units_per_sec * cycles`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -662,7 +662,7 @@ impl ResidualEstimate {
 }
 
 /// One labeled timing observation `(sku, family, physics_seconds, observed_seconds, features,
-/// base_is_rime)` used to fit `ResidualCalibrator::fit`.
+/// base_is_rime, group_id)` used to fit `ResidualCalibrator::fit`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidualObservation {
     pub sku: String,
@@ -674,6 +674,9 @@ pub struct ResidualObservation {
     /// lean-only fallback (`false`). Layer 2 GBDT counts and trains strictly on `base_is_rime`
     /// feature-bearing rows; lean-only observations stay in Layer 1.
     pub base_is_rime: bool,
+    /// Optional workload/shape group identifier for within-group pairwise LambdaMART ranking loss
+    /// and group-intact bootstrap OOB calibration (scoped by `(sku, family, group_id)`).
+    pub group_id: Option<String>,
 }
 
 /// Shrunk log-residual mean, calibrated variance, and observation count for one hierarchy cell.
@@ -716,9 +719,10 @@ pub struct ResidualCalibrator {
     pub sku_cells: BTreeMap<String, ResidualCell>,
     pub family_cells: BTreeMap<String, ResidualCell>,
     pub pair_cells: BTreeMap<(String, String), ResidualCell>,
-    pub feature_cell_counts: BTreeMap<(String, String), u64>,
-    pub min_gbdt_cell_rows: u64,
-    pub gbdt: Option<GbdtEnsemble>,
+    feature_cell_counts: BTreeMap<(String, String), u64>,
+    min_gbdt_cell_rows: u64,
+    gbdt: Option<GbdtEnsemble>,
+    eligible_gbdt_cells: BTreeMap<String, BTreeSet<String>>,
     backoff: BackoffVariances,
 }
 
@@ -804,6 +808,7 @@ impl ResidualCalibrator {
             feature_cell_counts: BTreeMap::new(),
             min_gbdt_cell_rows: GbdtConfig::default().min_cell_rows,
             gbdt: None,
+            eligible_gbdt_cells: BTreeMap::new(),
             backoff: BackoffVariances::default(),
         }
     }
@@ -870,6 +875,21 @@ impl ResidualCalibrator {
                 ensemble.members.clone(),
             )?;
         }
+        // Normalize splitless (feature-blind) ensembles once at construction so both fresh fits
+        // and restored legacy bundles drop them cleanly, and precompute the eligible cell index so
+        // `gbdt_active_for` never scans all cells or walks trees.
+        let gbdt = gbdt.filter(GbdtEnsemble::has_learned_splits);
+        let mut eligible_gbdt_cells: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if gbdt.is_some() {
+            for ((sku, fam), &cnt) in &feature_cell_counts {
+                if cnt >= min_gbdt_cell_rows {
+                    eligible_gbdt_cells
+                        .entry(sku.clone())
+                        .or_default()
+                        .insert(fam.clone());
+                }
+            }
+        }
         let backoff = compute_backoff_variances(global_bias, &sku_cells, &family_cells, &pair_cells);
         Ok(Self {
             global_bias,
@@ -883,8 +903,45 @@ impl ResidualCalibrator {
             feature_cell_counts,
             min_gbdt_cell_rows,
             gbdt,
+            eligible_gbdt_cells,
             backoff,
         })
+    }
+
+    /// Immutable view of the validated, split-normalized Layer 2 GBDT ensemble.
+    #[inline]
+    pub fn gbdt(&self) -> Option<&GbdtEnsemble> {
+        self.gbdt.as_ref()
+    }
+
+    /// Immutable view of per-`(sku, family)` Rime-priced feature observation counts.
+    #[inline]
+    pub fn feature_cell_counts(&self) -> &BTreeMap<(String, String), u64> {
+        &self.feature_cell_counts
+    }
+
+    /// Minimum Rime-priced feature observations required in a `(sku, family)` cell to activate
+    /// Layer 2 GBDT.
+    #[inline]
+    pub fn min_gbdt_cell_rows(&self) -> u64 {
+        self.min_gbdt_cell_rows
+    }
+
+    /// Returns a copy with `gbdt` replaced through full validation and splitless normalization.
+    pub fn with_gbdt(&self, gbdt: Option<GbdtEnsemble>) -> Result<Self, BoundsError> {
+        Self::from_cells_with_gbdt(
+            self.global_bias,
+            self.global_var,
+            self.global_count,
+            self.min_log_residual,
+            self.max_log_residual,
+            self.sku_cells.clone(),
+            self.family_cells.clone(),
+            self.pair_cells.clone(),
+            self.feature_cell_counts.clone(),
+            self.min_gbdt_cell_rows,
+            gbdt,
+        )
     }
 
     /// Constructs a validated Layer 1 hierarchical calibrator from explicit fitted cells.
@@ -963,6 +1020,13 @@ impl ResidualCalibrator {
             {
                 return Err(BoundsError::InvalidModel(format!(
                     "observation {idx} must have strictly positive finite timings"
+                )));
+            }
+            if let Some(ref gid) = obs.group_id
+                && gid.is_empty()
+            {
+                return Err(BoundsError::InvalidModel(format!(
+                    "observation {idx} group_id must be non-empty"
                 )));
             }
             if let Some(ref feats) = obs.features {
@@ -1051,6 +1115,10 @@ impl ResidualCalibrator {
         let gbdt = if has_eligible_cell {
             let mut feat_rows = Vec::new();
             let mut deltas = Vec::new();
+            let mut base_offsets = Vec::new();
+            let mut group_ids = Vec::new();
+            let mut group_map: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+            let mut has_any_group = false;
             for (obs, &r) in observations.iter().zip(all_r.iter()) {
                 if obs.base_is_rime
                     && let Some(ref feats) = obs.features
@@ -1060,10 +1128,29 @@ impl ResidualCalibrator {
                         .map_or(global_bias, |c| c.bias);
                     feat_rows.push(feats.clone());
                     deltas.push(r - cell_bias);
+                    base_offsets.push(obs.physics_seconds.ln() + cell_bias);
+                    let gid = obs.group_id.as_ref().map(|g| {
+                        has_any_group = true;
+                        let next_id = group_map.len();
+                        *group_map
+                            .entry((obs.sku.clone(), obs.family.clone(), g.clone()))
+                            .or_insert(next_id)
+                    });
+                    group_ids.push(gid);
                 }
             }
             if feat_rows.len() as u64 >= gbdt_config.min_cell_rows {
-                Some(GbdtEnsemble::fit(&feat_rows, &deltas, gbdt_config)?)
+                Some(GbdtEnsemble::fit_grouped(
+                    &feat_rows,
+                    &deltas,
+                    Some(&base_offsets),
+                    if has_any_group {
+                        Some(&group_ids)
+                    } else {
+                        None
+                    },
+                    gbdt_config,
+                )?)
             } else {
                 None
             }
@@ -1107,18 +1194,22 @@ impl ResidualCalibrator {
         )
     }
 
-    /// Returns whether Layer 2 GBDT activates for `(sku, family)`.
+    /// Returns whether this calibrator holds a Layer 2 GBDT ensemble with at least one learned
+    /// feature split (enforced as a construction invariant in `from_cells_with_gbdt`).
+    #[inline]
+    pub fn has_learned_gbdt(&self) -> bool {
+        self.gbdt.is_some()
+    }
+
+    /// Returns whether Layer 2 GBDT activates for `(sku, family)` via the precomputed eligible
+    /// cell index (zero allocation, zero tree walk, zero full-map scan).
     pub fn gbdt_active_for(&self, sku: Option<&str>, family: Option<&str>) -> bool {
-        if self.gbdt.is_none() {
-            return false;
-        }
         let (Some(s), Some(f)) = (sku, family) else {
             return false;
         };
-        self.feature_cell_counts
-            .iter()
-            .find(|((ks, kf), _)| ks.as_str() == s && kf.as_str() == f)
-            .is_some_and(|(_, &cnt)| cnt >= self.min_gbdt_cell_rows)
+        self.eligible_gbdt_cells
+            .get(s)
+            .is_some_and(|fams| fams.contains(f))
     }
 
     /// Evaluates calibrated `(mu_seconds, sigma_seconds)` for a physics runtime estimate, optional
@@ -1483,6 +1574,7 @@ mod tests {
                 observed_seconds: 1.24e-4,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             },
             ResidualObservation {
                 sku: "b200".into(),
@@ -1491,6 +1583,7 @@ mod tests {
                 observed_seconds: 2.50e-4,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             },
             ResidualObservation {
                 sku: "b200".into(),
@@ -1499,6 +1592,7 @@ mod tests {
                 observed_seconds: 4.92e-4,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             },
             ResidualObservation {
                 sku: "gh200".into(),
@@ -1507,6 +1601,7 @@ mod tests {
                 observed_seconds: 0.76e-4,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             },
             ResidualObservation {
                 sku: "gh200".into(),
@@ -1515,6 +1610,7 @@ mod tests {
                 observed_seconds: 1.54e-4,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             },
             ResidualObservation {
                 sku: "b200".into(),
@@ -1523,6 +1619,7 @@ mod tests {
                 observed_seconds: 1.45e-4,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             },
         ];
         let cal = ResidualCalibrator::fit(&obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
@@ -1554,6 +1651,7 @@ mod tests {
                 observed_seconds: 2.0,
                 features: None,
                 base_is_rime: false,
+                group_id: None,
             }],
             1.0,
             3.0,
@@ -1613,6 +1711,7 @@ mod tests {
                 observed_seconds: 1.0e-4 * mult,
                 features: Some(f),
                 base_is_rime: true,
+                group_id: None,
             });
         }
         // Sparse cell (< 8 Rime-priced rows) on ("b200", "recurrence").
@@ -1627,6 +1726,7 @@ mod tests {
                 observed_seconds: 1.2e-4,
                 features: Some(f),
                 base_is_rime: true,
+                group_id: None,
             });
         }
         // Cell with >= 8 feature-bearing rows that are ALL lean-only fallbacks (`base_is_rime = false`,
@@ -1641,6 +1741,7 @@ mod tests {
                 observed_seconds: if i >= 5 { 1.7e-4 } else { 0.9e-4 },
                 features: Some(f),
                 base_is_rime: false,
+                group_id: None,
             });
         }
         let gated_cal = ResidualCalibrator::fit(&feat_obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
@@ -1702,6 +1803,7 @@ mod tests {
             observed_seconds: 1.2e-4,
             features: Some(fallback_high_f),
             base_is_rime: true,
+            group_id: None,
         }];
         assert!(ResidualCalibrator::fit(&bad_obs, 1.0, 3.0, 3.0, 5.0, 4.0).is_err());
 
@@ -1777,5 +1879,185 @@ mod tests {
             matches!(bad_restore, Err(BoundsError::InvalidModel(_))),
             "ResidualCalibrator restore must reject non-23-feature GBDT ensembles"
         );
+
+        // Exactly 8 feature rows (paired fast/slow INSIDE every group so ranking Hessians are
+        // non-trivial) with default min_samples_leaf=8 cannot learn any split:
+        // fit_with_gbdt must drop the 0-split ensemble and keep gbdt_active_for == false.
+        let eight_rows: Vec<ResidualObservation> = (0..8)
+            .map(|i| {
+                let is_high = i % 2 == 1;
+                let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+                f[13] = if is_high { 0.92 } else { 0.15 };
+                f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
+                ResidualObservation {
+                    sku: "b200".into(),
+                    family: "gemm".into(),
+                    physics_seconds: 1.0e-4,
+                    observed_seconds: if is_high { 1.65e-4 } else { 0.85e-4 },
+                    features: Some(f),
+                    base_is_rime: true,
+                    group_id: Some(format!("shape_{}", i / 2)),
+                }
+            })
+            .collect();
+        let eight_default = ResidualCalibrator::fit(&eight_rows, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
+        assert!(eight_default.gbdt().is_none());
+        assert!(!eight_default.has_learned_gbdt());
+        assert!(!eight_default.gbdt_active_for(Some("b200"), Some("gemm")));
+        assert_eq!(
+            eight_default
+                .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f), true)
+                .unwrap(),
+            eight_default.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap(),
+        );
+        // Same 8 rows with min_samples_leaf=2 DO learn real splits and activate Layer 2.
+        let leaf2_cfg = GbdtConfig {
+            min_samples_leaf: 2,
+            ..GbdtConfig::default()
+        };
+        let eight_split = ResidualCalibrator::fit_with_gbdt(
+            &eight_rows,
+            1.0,
+            3.0,
+            3.0,
+            5.0,
+            4.0,
+            &leaf2_cfg,
+        )
+        .unwrap();
+        assert!(eight_split.has_learned_gbdt());
+        assert!(eight_split.gbdt_active_for(Some("b200"), Some("gemm")));
+
+        // Public ResidualCalibrator::fit_with_gbdt + predict_with_features end-to-end ranking flip:
+        // non-uniform physics_seconds inside each group with slow-tail L2 noise on feature 10.
+        // With tight tree budget, ranking_weight=0 spends splits on the slow tail and misorders
+        // the top pair, while ranking_weight=6.0 flips public calibrated ordering to the true winner.
+        let mut ranked_obs = Vec::new();
+        for g in 0..16usize {
+            let scale = ((g % 4) as f64 - 1.5) * 0.2;
+            let specs: [(f64, f64, f64, f64); 6] = [
+                (0.10, 0.0, 0.08 + scale, -0.05),
+                (0.90, 0.0, 0.00 + scale, 0.25),
+                (0.50, 0.1, 1.20 + scale, -0.45),
+                (0.50, 0.9, 2.00 + scale, 0.55),
+                (0.50, 0.2, 2.80 + scale, -0.40),
+                (0.50, 0.8, 3.60 + scale, 0.50),
+            ];
+            for (f13, f10, log_phys, resid) in specs {
+                let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+                f[13] = f13;
+                f[10] = f10;
+                f[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
+                let phys_s = 1.0e-4 * log_phys.exp();
+                let obs_s = phys_s * resid.exp();
+                ranked_obs.push(ResidualObservation {
+                    sku: "b200".into(),
+                    family: "gemm".into(),
+                    physics_seconds: phys_s,
+                    observed_seconds: obs_s,
+                    features: Some(f),
+                    base_is_rime: true,
+                    group_id: Some(format!("gemm_shape_{g}")),
+                });
+            }
+        }
+        let l2_rank_cfg = GbdtConfig {
+            num_members: 8,
+            max_trees: 3,
+            learning_rate: 0.15,
+            max_leaf_nodes: 2,
+            max_depth: 1,
+            min_samples_leaf: 4,
+            ranking_weight: 0.0,
+            seed: 42,
+            ..GbdtConfig::default()
+        };
+        let lm_rank_cfg = GbdtConfig {
+            ranking_weight: 6.0,
+            ranking_sigma: 3.0,
+            ..l2_rank_cfg
+        };
+        let cal_l2 =
+            ResidualCalibrator::fit_with_gbdt(&ranked_obs, 1.0, 3.0, 3.0, 5.0, 4.0, &l2_rank_cfg)
+                .unwrap();
+        let cal_lm =
+            ResidualCalibrator::fit_with_gbdt(&ranked_obs, 1.0, 3.0, 3.0, 5.0, 4.0, &lm_rank_cfg)
+                .unwrap();
+        let mut q_fast = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+        q_fast[13] = 0.10;
+        q_fast[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
+        let mut q_spill = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+        q_spill[13] = 0.90;
+        q_spill[crate::gbdt::RIME_PRICED_FEATURE_IDX] = 1.0;
+        let phys_fast = 1.0e-4 * (0.08f64).exp();
+        let phys_spill = 1.0e-4;
+        let l2_est_fast = cal_l2
+            .predict_with_features(phys_fast, Some("b200"), Some("gemm"), Some(&q_fast), true)
+            .unwrap();
+        let l2_est_spill = cal_l2
+            .predict_with_features(phys_spill, Some("b200"), Some("gemm"), Some(&q_spill), true)
+            .unwrap();
+        let lm_est_fast = cal_lm
+            .predict_with_features(phys_fast, Some("b200"), Some("gemm"), Some(&q_fast), true)
+            .unwrap();
+        let lm_est_spill = cal_lm
+            .predict_with_features(phys_spill, Some("b200"), Some("gemm"), Some(&q_spill), true)
+            .unwrap();
+        assert!(
+            l2_est_spill.mu_seconds < l2_est_fast.mu_seconds,
+            "pure L2 baseline under tight budget should misorder spilling candidate first: spill={} fast={}",
+            l2_est_spill.mu_seconds,
+            l2_est_fast.mu_seconds
+        );
+        assert!(
+            lm_est_fast.mu_seconds < lm_est_spill.mu_seconds,
+            "LambdaMART must flip public ResidualCalibrator ordering to true fastest: fast={} spill={}",
+            lm_est_fast.mu_seconds,
+            lm_est_spill.mu_seconds
+        );
+
+        // Replacing via `with_gbdt` with a 0-split 23-feature GBDT normalizes cleanly to None
+        // and updates `eligible_gbdt_cells` atomically.
+        let zero_split_gbdt = GbdtEnsemble::from_parts(
+            crate::gbdt::RESIDUAL_FEATURE_COUNT,
+            0.01,
+            -1.0,
+            1.0,
+            vec![
+                crate::gbdt::GbdtMember {
+                    base_score: 0.25,
+                    trees: vec![],
+                },
+                crate::gbdt::GbdtMember {
+                    base_score: 0.25,
+                    trees: vec![crate::gbdt::RegressionTree {
+                        nodes: vec![crate::gbdt::TreeNode {
+                            feature: 0,
+                            left: 0,
+                            right: 0,
+                            value: 0.05,
+                        }],
+                    }],
+                },
+            ],
+        )
+        .unwrap();
+        let legacy_zero_split = gated_cal.with_gbdt(Some(zero_split_gbdt)).unwrap();
+        assert!(legacy_zero_split.gbdt().is_none());
+        assert!(!legacy_zero_split.has_learned_gbdt());
+        assert!(!legacy_zero_split.gbdt_active_for(Some("b200"), Some("gemm")));
+        assert_eq!(
+            legacy_zero_split
+                .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f), true)
+                .unwrap(),
+            legacy_zero_split
+                .predict(1.0e-4, Some("b200"), Some("gemm"))
+                .unwrap(),
+        );
+
+        // Empty group_id is rejected loudly.
+        let mut empty_gid = eight_rows[0].clone();
+        empty_gid.group_id = Some(String::new());
+        assert!(ResidualCalibrator::fit(&[empty_gid], 1.0, 3.0, 3.0, 5.0, 4.0).is_err());
     }
 }

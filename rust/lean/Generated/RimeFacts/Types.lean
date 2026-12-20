@@ -237,7 +237,7 @@ structure exact.ExactSum where
   terms : Std.U64
 
 /-- [rime_facts::gbdt::TreeNode]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 427:0-432:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 445:0-450:1
     Visibility: public -/
 structure gbdt.TreeNode where
   feature : Std.U16
@@ -246,13 +246,13 @@ structure gbdt.TreeNode where
   value : F64
 
 /-- [rime_facts::gbdt::RegressionTree]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 436:0-438:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 454:0-456:1
     Visibility: public -/
 structure gbdt.RegressionTree where
   nodes : alloc.vec.Vec gbdt.TreeNode
 
 /-- [rime_facts::gbdt::TreeFault]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 442:0-452:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 460:0-470:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive gbdt.TreeFault where
@@ -262,7 +262,7 @@ inductive gbdt.TreeFault where
 | Child : gbdt.TreeFault
 
 /-- [rime_facts::gbdt::GbdtMember]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 531:0-534:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 559:0-562:1
     Visibility: public -/
 structure gbdt.GbdtMember where
   base_score : F64

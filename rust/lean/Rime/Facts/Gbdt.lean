@@ -236,4 +236,81 @@ theorem member_predict_spec (m : gbdt.GbdtMember) (d : ℕ) (features : Slice F6
   exact member_predict_loop_spec m.trees d features ht hd m.base_score hbaseN 0#usize
     (by simp)
 
+/-- `RegressionTree::has_split`: terminates without panicking on any tree and returns `true` iff
+the tree is non-empty and its root node is an internal split (`left ≠ 0`). -/
+theorem tree_has_split_spec (t : gbdt.RegressionTree) :
+    gbdt.RegressionTree.has_split t ⦃ b =>
+      b = true ↔ 0 < t.nodes.length ∧ (t.nodes.val[0]!).left.val ≠ 0 ⦄ := by
+  unfold gbdt.RegressionTree.has_split
+  step with alloc.vec.Vec.is_empty.spec as ⟨e, he⟩
+  have hnl : t.nodes.length = t.nodes.val.length := rfl
+  by_cases hem : t.nodes.length = 0
+  · rw [if_pos' (by rw [he]; simpa using hem)]
+    simp [WP.spec_ok, hem]
+  · rw [if_neg' (by rw [he]; simpa using hem)]
+    step with alloc.vec.Vec.index_usize_spec as ⟨tn, htn⟩
+    have ht0 : t.nodes.val[0]! = tn := by
+      rw [getElem!_pos t.nodes.val 0 (by omega), htn]
+    simp only [ht0, bne_iff_ne, ne_eq]
+    constructor
+    · intro hne
+      refine ⟨by omega, fun h0 => hne (scalar_eq_of_val (by simp [h0]))⟩
+    · rintro ⟨_, h0⟩ heq
+      exact h0 (by simpa using congrArg UScalar.val heq)
+
+/-- `GbdtMember::has_learned_split`'s loop: checks every tree from `i` onward without panicking
+and returns `true` iff some tree at or after `i` has an internal root split. -/
+theorem member_has_learned_split_loop_spec (m : gbdt.GbdtMember) (i : Std.Usize)
+    (hi : i.val ≤ m.trees.length) :
+    gbdt.GbdtMember.has_learned_split_loop m i ⦃ b =>
+      b = true ↔ ∃ k, i.val ≤ k ∧ k < m.trees.length ∧
+        0 < (m.trees.val[k]!).nodes.length ∧ ((m.trees.val[k]!).nodes.val[0]!).left.val ≠ 0 ⦄ := by
+  unfold gbdt.GbdtMember.has_learned_split_loop
+  have hlen : (alloc.vec.Vec.len m.trees).val = m.trees.length := alloc.vec.Vec.len_val m.trees
+  apply loop.spec_decr_nat (fun (j : Std.Usize) => m.trees.length - j.val)
+    (fun j => i.val ≤ j.val ∧ j.val ≤ m.trees.length ∧
+      ∀ k, i.val ≤ k → k < j.val →
+        ¬(0 < (m.trees.val[k]!).nodes.length ∧ ((m.trees.val[k]!).nodes.val[0]!).left.val ≠ 0))
+  · intro j ⟨hij, hj, hprev⟩
+    unfold gbdt.GbdtMember.has_learned_split_loop.body
+    by_cases hlt : j.val < m.trees.length
+    swap
+    · rw [if_neg' (by scalar_tac), WP.spec_ok]
+      simp only [Bool.false_eq_true, false_iff, not_exists, not_and]
+      intro k hki hkl hpos hne
+      exact hprev k hki (by omega) ⟨hpos, hne⟩
+    rw [if_pos' (by scalar_tac)]
+    step with alloc.vec.Vec.index_usize_spec as ⟨rt, hrt⟩
+    have hrk : m.trees.val[j.val]! = rt := by
+      rw [getElem!_pos m.trees.val j.val (by scalar_tac), hrt]
+    step with tree_has_split_spec rt as ⟨b, hb⟩
+    cases b with
+    | true =>
+      simp only [↓reduceIte, WP.spec_ok, true_iff]
+      obtain ⟨hpos, hne⟩ := hb.mp rfl
+      exact ⟨j.val, hij, hlt, hrk ▸ hpos, hrk ▸ hne⟩
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      step as ⟨j1, hj1⟩
+      refine ⟨by omega, by omega, fun k hki hkj => ?_, by omega⟩
+      by_cases hkeq : k = j.val
+      · subst hkeq
+        rw [hrk]
+        intro hsplit
+        have := hb.mpr hsplit
+        cases this
+      · exact hprev k hki (by omega)
+  · exact ⟨le_refl _, hi, fun k h1 h2 => by omega⟩
+
+/-- `GbdtMember::has_learned_split`: terminates without panicking on any member and returns
+`true` iff at least one tree in the member has an internal root split. -/
+theorem member_has_learned_split_spec (m : gbdt.GbdtMember) :
+    gbdt.GbdtMember.has_learned_split m ⦃ b =>
+      b = true ↔ ∃ k < m.trees.length,
+        0 < (m.trees.val[k]!).nodes.length ∧ ((m.trees.val[k]!).nodes.val[0]!).left.val ≠ 0 ⦄ := by
+  unfold gbdt.GbdtMember.has_learned_split
+  apply WP.spec_mono (member_has_learned_split_loop_spec m 0#usize (by simp))
+  intro b hb
+  simpa using hb
+
 end Rime.Facts
