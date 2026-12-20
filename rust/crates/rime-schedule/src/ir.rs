@@ -1,0 +1,580 @@
+//! Strictly backend-agnostic typed kernel schedule IR and `IsaLegalizer` / `BackendEmitter` traits.
+//!
+//! Design invariants:
+//! - One shared role-, address-space-, phase-, and scope-typed event vocabulary across GEMM,
+//!   Attention, Recurrence, and Reduction — NOT one generic mainloop.
+//! - Mechanically derives `operand_dims` and `output_dims` directly from typed `TensorView`s on
+//!   every schedule so no kernel variant can omit buffer dimension provenance.
+//! - Every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`, `Backward`, `Hooked`) is represented
+//!   in this IR and MUST pass `verify::verify_schedule` before emission (zero side-door launches).
+
+use rime_facts::TargetSm;
+use thiserror::Error;
+
+pub type BufferId = u32;
+pub type RoleId = u32;
+pub type BarrierId = u32;
+pub type RingId = u32;
+pub type TmemAllocId = u32;
+
+/// Architectural memory hierarchy space (portable across NVIDIA GPUs, TPU VMEM, and future targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemorySpace {
+    Gmem,
+    Smem,
+    Tmem,
+    Vmem,
+    Reg,
+}
+
+/// Element scalar dtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScalarDType {
+    Bf16,
+    F16,
+    F32,
+    F64,
+    F8E4M3,
+    F8E5M2,
+    F4E2M1,
+    I32,
+    U32,
+    Bool,
+}
+
+impl ScalarDType {
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::F4E2M1 => 4,
+            Self::F8E4M3 | Self::F8E5M2 | Self::Bool => 8,
+            Self::Bf16 | Self::F16 => 16,
+            Self::F32 | Self::I32 | Self::U32 => 32,
+            Self::F64 => 64,
+        }
+    }
+
+    pub const fn checked_byte_size_of(self, elements: u64) -> Option<u64> {
+        match elements.checked_mul(self.bits() as u64) {
+            Some(total_bits) => Some(total_bits.div_ceil(8)),
+            None => None,
+        }
+    }
+
+    pub const fn byte_size_of(self, elements: u64) -> u64 {
+        elements.saturating_mul(self.bits() as u64).div_ceil(8)
+    }
+}
+
+/// Synchronization / memory ordering scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scope {
+    Warp,
+    Warpgroup,
+    Cta,
+    Cluster,
+    Device,
+}
+
+/// Kernel family (each keeps its own specialized mainloop over the shared event vocabulary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelFamily {
+    Gemm,
+    Attention,
+    Recurrence,
+    Reduction,
+}
+
+/// Explicit launch variant tag so NO variant bypasses static verification or spill certification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LaunchVariant {
+    Main,
+    Rewalk,
+    ScaledRescue,
+    Backward,
+    Hooked,
+}
+
+/// Strictly separated numerics mode (fast by default, opt-in accurate strictly isolated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrecisionMode {
+    FastDefault,
+    Accurate,
+}
+
+/// Execution role inside a warp-specialized or uniform CTA/cluster kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoleKind {
+    Uniform,
+    Producer,
+    Consumer,
+    Epilogue,
+    Collective,
+}
+
+/// Role specification inside a kernel schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleSpec {
+    pub id: RoleId,
+    pub kind: RoleKind,
+    pub threads: u32,
+    /// Optional target register ceiling per thread (checked against target legality; CUBIN authoritative).
+    pub reg_target: Option<u32>,
+}
+
+/// Swizzle / tiling mode on a staged tensor view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwizzleMode {
+    None,
+    Bytes32,
+    Bytes64,
+    Bytes128,
+}
+
+/// Typed tensor view owning shape, named dimensions, canonical major-to-minor axis order,
+/// memory space, and swizzle mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorView {
+    pub id: BufferId,
+    pub dtype: ScalarDType,
+    pub shape: Vec<u64>,
+    pub dim_names: Vec<String>,
+    /// Canonical major-to-minor layout order (e.g. `[0, 1]` = row-major, `[1, 0]` = col-major).
+    pub major_to_minor: Vec<u32>,
+    pub space: MemorySpace,
+    pub swizzle: SwizzleMode,
+    pub is_output: bool,
+    /// Optional donated input buffer ID aliased to this output.
+    pub aliased_input: Option<BufferId>,
+}
+
+impl TensorView {
+    pub fn rank(&self) -> usize {
+        self.shape.len()
+    }
+
+    pub fn checked_elements(&self) -> Option<u64> {
+        let mut prod: Option<u64> = Some(1u64);
+        let mut i = 0usize;
+        while prod.is_some() && i < self.shape.len() {
+            prod = match prod {
+                Some(p) => p.checked_mul(self.shape[i]),
+                None => None,
+            };
+            i += 1;
+        }
+        prod
+    }
+
+    pub fn elements(&self) -> u64 {
+        let mut prod = 1u64;
+        let mut i = 0usize;
+        while i < self.shape.len() {
+            prod = prod.saturating_mul(self.shape[i]);
+            i += 1;
+        }
+        prod
+    }
+
+    pub fn checked_bytes(&self) -> Option<u64> {
+        self.dtype.checked_byte_size_of(self.checked_elements()?)
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.dtype.byte_size_of(self.elements())
+    }
+
+    /// XLA HLO minor-to-major axis order (exact reverse of canonical `major_to_minor`).
+    pub fn xla_minor_to_major(&self) -> Vec<u32> {
+        let mut rev = self.major_to_minor.clone();
+        rev.reverse();
+        rev
+    }
+}
+
+/// Multi-stage producer/consumer ring descriptor (SMEM or VMEM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingSpec {
+    pub id: RingId,
+    pub space: MemorySpace,
+    pub stages: u32,
+    pub bytes_per_stage: u64,
+    pub full_barrier: BarrierId,
+    pub empty_barrier: BarrierId,
+    pub producer_role: RoleId,
+    pub consumer_role: RoleId,
+}
+
+/// Collective barrier descriptor (mbarrier / named barrier / DMA sync).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarrierSpec {
+    pub id: BarrierId,
+    pub scope: Scope,
+    pub expected_arrivals: u32,
+    pub track_tx_bytes: bool,
+}
+
+/// Remat / backward gradient synchronization kind (`kernel-templates.md:500`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GradientBarrierKind {
+    GradientsFormed,
+    TangentsFormed,
+    CotangentArrived,
+}
+
+/// Backend-agnostic schedule operation in topological/program order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleOp {
+    /// Initializes a barrier with its expected arrival count.
+    BarrierInit {
+        barrier: BarrierId,
+        role: RoleId,
+    },
+    /// Arrives on a barrier (optionally carrying async transaction bytes).
+    BarrierArrive {
+        barrier: BarrierId,
+        role: RoleId,
+        scope: Scope,
+        slot: u32,
+        tx_bytes: u64,
+        /// Whether this arrive drains a masked/tail participant cleanly.
+        masked_drain: bool,
+    },
+    /// Waits on a barrier for a specific phase parity (`0` or `1`).
+    BarrierWait {
+        barrier: BarrierId,
+        role: RoleId,
+        scope: Scope,
+        slot: u32,
+        phase: u8,
+    },
+    /// Async copy (e.g. TMA / `cp.async` / DMA) into a staged ring slot or buffer.
+    AsyncCopy {
+        src: BufferId,
+        dst: BufferId,
+        ring: Option<RingId>,
+        slot: u32,
+        bytes: u64,
+        role: RoleId,
+        multicast_mask: u16,
+    },
+    /// Generic (non-async) write to shared/on-chip memory requiring a proxy fence before async reads.
+    GenericStore {
+        dst: BufferId,
+        space: MemorySpace,
+        role: RoleId,
+    },
+    /// Explicit async proxy fence (`fence.proxy.async.shared::cta` on Hopper/Blackwell).
+    ProxyFence {
+        space: MemorySpace,
+        scope: Scope,
+        role: RoleId,
+    },
+    /// Acquires a ring slot for producer fill or consumer read.
+    RingAcquire {
+        ring: RingId,
+        slot: u32,
+        phase: u8,
+        for_producer: bool,
+        role: RoleId,
+    },
+    /// Releases a ring slot back to the peer role.
+    RingRelease {
+        ring: RingId,
+        slot: u32,
+        for_producer: bool,
+        role: RoleId,
+    },
+    /// Allocates tensor memory columns (`tcgen05.alloc` on Blackwell; invalid on non-TMEM targets).
+    TmemAlloc {
+        alloc_id: TmemAllocId,
+        columns: u32,
+        cta_group: u8,
+        role: RoleId,
+    },
+    /// Peer CTA arrival/release before 2-CTA TMEM deallocation.
+    ClusterPeerRelease {
+        alloc_id: TmemAllocId,
+        scope: Scope,
+        role: RoleId,
+    },
+    /// Deallocates tensor memory columns (must match `TmemAlloc` columns & cta_group).
+    TmemDealloc {
+        alloc_id: TmemAllocId,
+        columns: u32,
+        cta_group: u8,
+        role: RoleId,
+    },
+    /// Matrix product (`wgmma` / `tcgen05.mma` / `mma.sync` / MXU).
+    Product {
+        lhs: BufferId,
+        rhs: BufferId,
+        acc: BufferId,
+        m: u32,
+        n: u32,
+        k: u32,
+        cta_group: u8,
+        role: RoleId,
+    },
+    /// Tile/row reduction.
+    Reduce {
+        src: BufferId,
+        dst: BufferId,
+        axis: u32,
+        role: RoleId,
+    },
+    /// Ordered chunked recurrence / triangular solve step.
+    ScanStep {
+        state: BufferId,
+        input: BufferId,
+        output: BufferId,
+        role: RoleId,
+    },
+    /// Elementwise compute (optionally flagged as accurate-only subnormal lift or fast-flushing).
+    Elementwise {
+        inputs: Vec<BufferId>,
+        output: BufferId,
+        role: RoleId,
+        /// True for opt-in accurate-only subnormal lift (forbidden in `FastDefault`).
+        accurate_subnormal_lift: bool,
+        /// True for fast-flushing approximation (forbidden in `Accurate`).
+        fast_flush_approx: bool,
+    },
+    /// Explicit gradient-formed / remat synchronization barrier.
+    RematBarrier {
+        kind: GradientBarrierKind,
+        buffer: BufferId,
+        role: RoleId,
+    },
+    /// Marks entry into a masked/predicated execution region (e.g. boundary/causal tile).
+    MaskedStart {
+        role: RoleId,
+    },
+    /// Marks exit from a masked/predicated execution region.
+    MaskedEnd {
+        role: RoleId,
+    },
+    /// Counted or dynamic loop markers.
+    LoopStart {
+        trip_count_hint: u64,
+        role: RoleId,
+    },
+    LoopEnd {
+        role: RoleId,
+    },
+}
+
+impl ScheduleOp {
+    /// Returns the executing `RoleId` that owns this schedule operation.
+    #[inline]
+    pub const fn role(&self) -> RoleId {
+        match self {
+            Self::BarrierInit { role, .. }
+            | Self::BarrierArrive { role, .. }
+            | Self::BarrierWait { role, .. }
+            | Self::AsyncCopy { role, .. }
+            | Self::GenericStore { role, .. }
+            | Self::ProxyFence { role, .. }
+            | Self::RingAcquire { role, .. }
+            | Self::RingRelease { role, .. }
+            | Self::TmemAlloc { role, .. }
+            | Self::ClusterPeerRelease { role, .. }
+            | Self::TmemDealloc { role, .. }
+            | Self::Product { role, .. }
+            | Self::Reduce { role, .. }
+            | Self::ScanStep { role, .. }
+            | Self::Elementwise { role, .. }
+            | Self::RematBarrier { role, .. }
+            | Self::MaskedStart { role }
+            | Self::MaskedEnd { role }
+            | Self::LoopStart { role, .. }
+            | Self::LoopEnd { role } => *role,
+        }
+    }
+}
+
+/// Mechanically derived dimension provenance attached to every emitted launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedDims {
+    pub operand_dims: Vec<Vec<String>>,
+    pub output_dims: Vec<Vec<String>>,
+}
+
+/// Complete backend-agnostic typed kernel schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelSchedule {
+    pub name: String,
+    pub family: KernelFamily,
+    pub variant: LaunchVariant,
+    pub precision: PrecisionMode,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub cluster: [u32; 3],
+    pub cta_group: u8,
+    pub roles: Vec<RoleSpec>,
+    pub views: Vec<TensorView>,
+    pub barriers: Vec<BarrierSpec>,
+    pub rings: Vec<RingSpec>,
+    pub ops: Vec<ScheduleOp>,
+    /// True if this schedule produces backward/remat gradients consumed by a subsequent stage.
+    pub requires_gradient_barrier: bool,
+}
+
+impl KernelSchedule {
+    /// Mechanically derives `operand_dims` and `output_dims` directly from typed `TensorView`s.
+    /// Impossible for any kernel variant to omit or drift from its typed views.
+    pub fn derive_dims(&self) -> DerivedDims {
+        let mut operand_dims = Vec::new();
+        let mut output_dims = Vec::new();
+        let mut i = 0usize;
+        while i < self.views.len() {
+            let v = &self.views[i];
+            if v.space == MemorySpace::Gmem {
+                if v.is_output {
+                    output_dims.push(v.dim_names.clone());
+                } else {
+                    operand_dims.push(v.dim_names.clone());
+                }
+            }
+            i += 1;
+        }
+        DerivedDims {
+            operand_dims,
+            output_dims,
+        }
+    }
+
+    /// Checked total static + ring SMEM bytes requested by this schedule (`None` on overflow).
+    pub fn checked_total_smem_bytes(&self) -> Option<u64> {
+        let mut total: Option<u64> = Some(0u64);
+        let mut ri = 0usize;
+        while total.is_some() && ri < self.rings.len() {
+            if self.rings[ri].space == MemorySpace::Smem {
+                let ring_bytes = self.rings[ri]
+                    .bytes_per_stage
+                    .checked_mul(self.rings[ri].stages as u64);
+                total = match (total, ring_bytes) {
+                    (Some(t), Some(rb)) => t.checked_add(rb),
+                    _ => None,
+                };
+            }
+            ri += 1;
+        }
+        let mut vi = 0usize;
+        while total.is_some() && vi < self.views.len() {
+            if self.views[vi].space == MemorySpace::Smem {
+                let v_bytes = self.views[vi].checked_bytes();
+                total = match (total, v_bytes) {
+                    (Some(t), Some(vb)) => t.checked_add(vb),
+                    _ => None,
+                };
+            }
+            vi += 1;
+        }
+        total
+    }
+
+    /// Total static + ring SMEM bytes requested by this schedule.
+    pub fn total_smem_bytes(&self) -> u64 {
+        self.checked_total_smem_bytes().unwrap_or(u64::MAX)
+    }
+}
+
+/// Hardware legality capabilities supplied by an `IsaLegalizer` (derived from `rime-facts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetCapabilities {
+    pub max_smem_bytes: u64,
+    pub max_tmem_columns: u32,
+    pub max_cluster_ctas: u32,
+    pub max_threads_per_block: u32,
+    pub max_regs_per_thread: u32,
+    pub max_sm_registers: u64,
+    pub register_step: u32,
+    pub supports_tma: bool,
+    pub supports_cta_group_2: bool,
+}
+
+impl TargetCapabilities {
+    /// Derives hardware legality capabilities directly from `rime-facts` `TargetSpec`
+    /// (single source of truth; portable cluster limit read directly from `IsaLegality`).
+    pub fn from_target_spec(spec: &rime_facts::catalog::TargetSpec) -> Self {
+        let arch = spec.architecture();
+        let max_smem_bytes = spec.shared_budget().max(0) as u64;
+        let max_tmem_columns = arch
+            .legality
+            .tmem_columns
+            .unwrap_or(0)
+            .clamp(0, u32::MAX as i64) as u32;
+        let supports_tma = arch.legality.tma;
+        let supports_cta_group_2 = max_tmem_columns > 0 && arch.legality.cluster >= 2;
+        let max_cluster_ctas = arch
+            .legality
+            .portable_max_cluster_ctas
+            .clamp(1, u32::MAX as i64) as u32;
+        let max_regs_per_thread = arch
+            .multiprocessor
+            .map_or(255, |mp| mp.thread_registers.clamp(1, 255) as u32);
+        let max_threads_per_block = arch
+            .multiprocessor
+            .map_or(1024, |mp| mp.block_threads.clamp(1, 1024) as u32);
+        let max_sm_registers = arch
+            .multiprocessor
+            .map_or(65_536, |mp| mp.registers.max(0) as u64);
+        let register_step = arch
+            .multiprocessor
+            .map_or(8, |mp| {
+                mp.raises()
+                    .map(|r| r.step.clamp(1, u32::MAX as i64) as u32)
+                    .unwrap_or_else(|_| mp.register_step.clamp(1, u32::MAX as i64) as u32)
+            });
+        Self {
+            max_smem_bytes,
+            max_tmem_columns,
+            max_cluster_ctas,
+            max_threads_per_block,
+            max_regs_per_thread,
+            max_sm_registers,
+            register_step,
+            supports_tma,
+            supports_cta_group_2,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ScheduleError {
+    #[error("static schedule verification failed: {0}")]
+    Verification(String),
+    #[error("ISA legalization failed for {target}: {reason}")]
+    Legalization { target: String, reason: String },
+    #[error("backend emission failed: {0}")]
+    Emission(String),
+}
+
+/// Legalized schedule artifact ready for a backend emitter.
+#[derive(Debug, Clone)]
+pub struct LegalizedSchedule {
+    pub schedule: KernelSchedule,
+    pub derived_dims: DerivedDims,
+    pub target_name: String,
+    pub estimated_regs_per_thread: u32,
+    pub smem_bytes: u64,
+    pub tmem_columns: u32,
+}
+
+/// Backend-agnostic ISA legalizer trait.
+///
+/// Family legalizers (`sm_100a`/`sm_103a`, `sm_90a`, `sm_120a`, `sm_80`/`sm_86`/`sm_89`, TPU VMEM)
+/// implement this trait; ONLY legalizers know ISA specifics.
+pub trait IsaLegalizer {
+    fn target_name(&self) -> &str;
+    fn target_sm(&self) -> Option<TargetSm>;
+    fn capabilities(&self) -> TargetCapabilities;
+    fn legalize(&self, schedule: &KernelSchedule) -> Result<LegalizedSchedule, ScheduleError>;
+}
+
+/// Backend-agnostic kernel code emitter trait (NVIDIA PTX, TPU Mosaic, future AMD/ROCm).
+pub trait BackendEmitter {
+    type Output;
+    fn backend_name(&self) -> &str;
+    fn emit(&self, legalized: &LegalizedSchedule) -> Result<Self::Output, ScheduleError>;
+}

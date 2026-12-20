@@ -26,7 +26,16 @@ use crate::ffi_abi::{
     self, GemmAbiError, GemmBufferCheckInput, GemmBufferSlicePlan, RecordActionKind,
 };
 use crate::registry;
+use crate::tma_encode::EncodedKernelArgs;
 use crate::xla_c_api::*;
+use rime_ptx::codegen::abi::{
+    FormalKernelAbi, decode_formal_abi, validate_runtime_buffer_aliases,
+    validate_stage4_launch_against_abi,
+};
+use rime_ptx::codegen::tma::{
+    BufferContract, BufferDType, KernelParamBinding, decode_buffer_contracts,
+    decode_param_bindings,
+};
 use crate::xla_struct_size;
 
 // Compile-time constant parity assertions pinning `ffi_abi` to `rime_ptx::leaf`, `xla_c_api`,
@@ -108,10 +117,20 @@ pub fn probe_snapshot() -> ExtensionProbeSnapshot {
 }
 
 /// Per-call-site executable state owned by XLA and freed via `site_state_deleter`.
+type BufferContracts = (Box<[BufferContract]>, Box<[BufferContract]>);
+
 struct SiteState {
     desc: LaunchDescriptor,
     launch_dims: XLA_FFI_LaunchDims,
     image: Arc<ImageEntry>,
+    /// Optional unified Stage 4 `.param` bindings (`rime_param_bindings` attr); when `None`,
+    /// uses the legacy Stage 1 4-arg `rime_gemm_bf16_leaf` layout.
+    param_bindings: Option<Box<[KernelParamBinding]>>,
+    /// Typed operand/result buffer contracts (`rime_buffer_contracts` attr), mandatory whenever
+    /// `param_bindings` is present and reconciled against every live XLA buffer before launch.
+    buffer_contracts: Option<BufferContracts>,
+    /// Authenticated formal kernel ABI decoded from `image.record.abi_spec` at `INSTANTIATE`.
+    formal_abi: Option<FormalKernelAbi>,
     /// Executable-owned kernel handle returned by XLA `KernelRegistry::register_kernel`.
     xla_kernel: AtomicPtr<XLA_FFI_Kernel>,
 }
@@ -258,8 +277,14 @@ unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> b
     false
 }
 
-/// Extracts `rime_launch_desc` attribute (supports UTF-8 hex STRING or U8 ARRAY).
-unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<LaunchDescriptor, String> {
+/// Extracts a binary XLA FFI attribute (UTF-8 hex `STRING` or `U8` `ARRAY`) by name using
+/// Verus-verified raw slice bounds (`ffi_abi::read_raw_byte_slice`).
+unsafe fn parse_bytes_attr(
+    frame: *mut XLA_FFI_CallFrame,
+    attr_name: &str,
+    max_raw_bytes: usize,
+    max_hex_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
     let attrs = unsafe { &(*frame).attrs };
     if attrs.size < 0 {
         return Err(format!("negative FFI attribute count {}", attrs.size));
@@ -267,7 +292,9 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
     let count = usize::try_from(attrs.size)
         .map_err(|_| format!("FFI attribute count {} exceeds usize", attrs.size))?;
     if count > 0 && (attrs.names.is_null() || attrs.types.is_null() || attrs.attrs.is_null()) {
-        return Err("null FFI attribute table pointer with non-zero count".into());
+        return Err(format!(
+            "null XLA FFI attribute table pointer while reading `{attr_name}`"
+        ));
     }
     for i in 0..count {
         let name_span = unsafe { *attrs.names.add(i) };
@@ -283,13 +310,13 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
             )
         }
         .map_err(|e| format!("invalid FFI attribute name span at index {i}: {e}"))?;
-        if name_slice != b"rime_launch_desc" {
+        if name_slice != attr_name.as_bytes() {
             continue;
         }
         let attr_type = unsafe { *attrs.types.add(i) };
         let val_ptr = unsafe { *attrs.attrs.add(i) };
         if val_ptr.is_null() {
-            return Err("rime_launch_desc attribute value pointer is null".into());
+            return Err(format!("null value pointer for FFI attribute `{attr_name}`"));
         }
         if attr_type == XLA_FFI_ATTR_STRING {
             let span = val_ptr as *const XLA_FFI_ByteSpan;
@@ -297,35 +324,116 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
                 ffi_abi::read_raw_byte_slice(
                     (*span).ptr.cast::<u8>(),
                     (*span).len,
-                    ffi_abi::launch_desc_max_hex_bytes(),
+                    max_hex_bytes,
                     core::marker::PhantomData,
                 )
             }
-            .map_err(|e| format!("invalid rime_launch_desc string span: {e}"))?;
+            .map_err(|e| format!("invalid `{attr_name}` string span: {e}"))?;
             let hex = std::str::from_utf8(raw)
-                .map_err(|_| "rime_launch_desc attribute is not valid UTF-8".to_string())?;
-            return LaunchDescriptor::decode_hex(hex).map_err(|e| e.to_string());
+                .map_err(|_| format!("{attr_name} attribute is not valid UTF-8"))?;
+            let decoded = crate::bundle::decode_hex_slice(hex.as_bytes())
+                .map_err(|e| format!("{attr_name}: {e}"))?;
+            return Ok(Some(decoded));
         }
         if attr_type == XLA_FFI_ATTR_ARRAY {
             let arr = val_ptr as *const XLA_FFI_Array;
             let dtype = unsafe { (*arr).dtype };
             if dtype != XLA_FFI_DTYPE_U8 {
-                return Err(format!("rime_launch_desc array has dtype {dtype}, expected U8"));
+                return Err(format!(
+                    "{attr_name} array has dtype {dtype}, expected U8"
+                ));
             }
             let raw = unsafe {
                 ffi_abi::read_raw_byte_slice(
-                    (*arr).data as *const u8,
+                    (*arr).data.cast::<u8>(),
                     (*arr).size,
-                    ffi_abi::launch_desc_max_raw_bytes(),
+                    max_raw_bytes,
                     core::marker::PhantomData,
                 )
             }
-            .map_err(|e| format!("invalid rime_launch_desc byte array: {e}"))?;
-            return LaunchDescriptor::decode_bytes(raw).map_err(|e| e.to_string());
+            .map_err(|e| format!("invalid `{attr_name}` byte array: {e}"))?;
+            return Ok(Some(raw.to_vec()));
         }
-        return Err(format!("rime_launch_desc has unsupported attr type {attr_type}"));
+        return Err(format!("{attr_name} has unsupported attr type {attr_type}"));
     }
-    Err("missing required FFI attribute `rime_launch_desc`".into())
+    Ok(None)
+}
+
+const MAX_STAGE4_ATTR_RAW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STAGE4_ATTR_HEX_BYTES: usize = MAX_STAGE4_ATTR_RAW_BYTES * 2;
+
+/// Extracts `rime_launch_desc` attribute (supports UTF-8 hex STRING or U8 ARRAY).
+unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<LaunchDescriptor, String> {
+    let raw = unsafe {
+        parse_bytes_attr(
+            frame,
+            "rime_launch_desc",
+            ffi_abi::launch_desc_max_raw_bytes(),
+            ffi_abi::launch_desc_max_hex_bytes(),
+        )
+    }?
+    .ok_or_else(|| "missing required FFI attribute `rime_launch_desc`".to_string())?;
+    LaunchDescriptor::decode_bytes(&raw).map_err(|e| e.to_string())
+}
+
+/// Extracts optional `rime_param_bindings` attribute (UTF-8 hex STRING or U8 ARRAY).
+unsafe fn parse_param_bindings_attr(
+    frame: *mut XLA_FFI_CallFrame,
+) -> Result<Option<Box<[KernelParamBinding]>>, String> {
+    let Some(raw) = (unsafe {
+        parse_bytes_attr(
+            frame,
+            "rime_param_bindings",
+            MAX_STAGE4_ATTR_RAW_BYTES,
+            MAX_STAGE4_ATTR_HEX_BYTES,
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let bindings = decode_param_bindings(&raw)
+        .map_err(|e| format!("invalid rime_param_bindings wire format: {e:?}"))?;
+    Ok(Some(bindings.into_boxed_slice()))
+}
+
+/// Extracts optional `rime_buffer_contracts` attribute (UTF-8 hex STRING or U8 ARRAY).
+unsafe fn parse_buffer_contracts_attr(
+    frame: *mut XLA_FFI_CallFrame,
+) -> Result<Option<BufferContracts>, String> {
+    let Some(raw) = (unsafe {
+        parse_bytes_attr(
+            frame,
+            "rime_buffer_contracts",
+            MAX_STAGE4_ATTR_RAW_BYTES,
+            MAX_STAGE4_ATTR_HEX_BYTES,
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let (args, rets) = decode_buffer_contracts(&raw)
+        .map_err(|e| format!("invalid rime_buffer_contracts wire format: {e:?}"))?;
+    Ok(Some((args.into_boxed_slice(), rets.into_boxed_slice())))
+}
+
+#[inline]
+const fn buffer_dtype_matches_xla(contract: BufferDType, xla_dtype: i32) -> bool {
+    matches!(
+        (contract, xla_dtype),
+        (BufferDType::Bf16, XLA_FFI_DTYPE_BF16)
+            | (BufferDType::F16, XLA_FFI_DTYPE_F16)
+            | (BufferDType::F32, XLA_FFI_DTYPE_F32)
+            | (BufferDType::F64, XLA_FFI_DTYPE_F64)
+            | (BufferDType::F8E4M3Fn, XLA_FFI_DTYPE_F8E4M3FN)
+            | (BufferDType::F8E5M2, XLA_FFI_DTYPE_F8E5M2)
+            | (BufferDType::U8, XLA_FFI_DTYPE_U8)
+            | (BufferDType::U16, XLA_FFI_DTYPE_U16)
+            | (BufferDType::S32, XLA_FFI_DTYPE_S32)
+            | (BufferDType::U32, XLA_FFI_DTYPE_U32)
+            | (BufferDType::S64, XLA_FFI_DTYPE_S64)
+            | (BufferDType::U64, XLA_FFI_DTYPE_U64)
+            | (BufferDType::F4E2M1Fn, XLA_FFI_DTYPE_F4E2M1FN)
+    )
 }
 
 /// Common `INSTANTIATE` stage shared by both CUDA and CPU ABI handlers.
@@ -336,45 +444,22 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         Ok(d) => d,
         Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
     };
+    let param_bindings = match unsafe { parse_param_bindings_attr(frame) } {
+        Ok(b) => b,
+        Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
+    };
+    let buffer_contracts = match unsafe { parse_buffer_contracts_attr(frame) } {
+        Ok(c) => c,
+        Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
+    };
 
-    if desc.entry_symbol != GEMM_BF16_LEAF_SYMBOL {
-        let msg = format!(
-            "unsupported leaf entry symbol {:?}: handler requires {:?}",
-            desc.entry_symbol, GEMM_BF16_LEAF_SYMBOL
-        );
-        return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
-    }
-    if let Err(err) = ffi_abi::validate_gemm_descriptor_arity_and_flags(
-        desc.flags,
-        desc.expected_args as usize,
-        desc.expected_rets as usize,
-    ) {
-        let msg = format!(
-            "invalid GEMM descriptor flags={:#x} or arity ({}, {}): {err:?}",
-            desc.flags, desc.expected_args, desc.expected_rets
-        );
-        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
-    }
-    if desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
-        let msg = format!(
-            "unsupported leaf block {:?}: handler requires [{GEMM_LEAF_TILE}, {GEMM_LEAF_TILE}, 1]",
-            desc.block
-        );
-        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
-    }
-    if desc.smem_bytes < GEMM_LEAF_SMEM_BYTES {
-        let msg = format!(
-            "insufficient leaf shared memory {} B (requires at least {GEMM_LEAF_SMEM_BYTES} B)",
-            desc.smem_bytes
-        );
-        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
-    }
     let launch_dims = match validate_launch_dims(&desc) {
         Ok(dims) => dims,
         Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
     };
 
-    // Resolve immutable registry entry verified at install/load, then verify descriptor binding.
+    // Resolve immutable registry entry verified at install/load, then verify descriptor binding
+    // and formal kernel ABI before accepting the call site.
     let image = match registry::get_verified(&desc.image_digest) {
         Ok(img) => img,
         Err(err) => return unsafe { make_error(api, XLA_FFI_ERR_NOT_FOUND, &err.to_string()) },
@@ -403,6 +488,112 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         };
     }
 
+    let formal_abi = if let Some(ref bindings) = param_bindings {
+        let Some((ref arg_contracts, ref ret_contracts)) = buffer_contracts else {
+            return unsafe {
+                make_error(
+                    api,
+                    XLA_FFI_ERR_INVALID_ARGUMENT,
+                    "Stage 4 rime_param_bindings requires typed rime_buffer_contracts attribute",
+                )
+            };
+        };
+        if arg_contracts.len() != desc.expected_args as usize
+            || ret_contracts.len() != desc.expected_rets as usize
+        {
+            let msg = format!(
+                "buffer contract arity ({}, {}) != launch descriptor ({}, {})",
+                arg_contracts.len(),
+                ret_contracts.len(),
+                desc.expected_args,
+                desc.expected_rets,
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+        }
+        if image.record.smem_bytes != desc.smem_bytes {
+            let msg = format!(
+                "smem_bytes mismatch: descriptor expects {} B, verified image record has {} B",
+                desc.smem_bytes, image.record.smem_bytes
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
+        }
+        if image.record.abi_spec.is_empty() {
+            return unsafe {
+                make_error(
+                    api,
+                    XLA_FFI_ERR_FAILED_PRECONDITION,
+                    "Stage 4 launch requires an authenticated FormalKernelAbi on the verified image record",
+                )
+            };
+        }
+        let abi = match decode_formal_abi(&image.record.abi_spec) {
+            Ok(a) => a,
+            Err(msg) => {
+                return unsafe {
+                    make_error(
+                        api,
+                        XLA_FFI_ERR_FAILED_PRECONDITION,
+                        &format!("invalid FormalKernelAbi on verified image: {msg}"),
+                    )
+                };
+            }
+        };
+        let norm_cluster = if desc.cluster == [0, 0, 0] {
+            [1, 1, 1]
+        } else {
+            desc.cluster
+        };
+        if let Err(msg) = validate_stage4_launch_against_abi(
+            &abi,
+            bindings,
+            desc.target_sm,
+            arg_contracts,
+            ret_contracts,
+            desc.grid,
+            desc.block,
+            norm_cluster,
+            desc.smem_bytes,
+            None,
+        ) {
+            return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+        }
+        Some(abi)
+    } else {
+        if desc.entry_symbol != GEMM_BF16_LEAF_SYMBOL {
+            let msg = format!(
+                "unsupported leaf entry symbol {:?}: handler requires {:?}",
+                desc.entry_symbol, GEMM_BF16_LEAF_SYMBOL
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
+        }
+        if let Err(err) = ffi_abi::validate_gemm_descriptor_arity_and_flags(
+            desc.flags,
+            desc.expected_args as usize,
+            desc.expected_rets as usize,
+        ) {
+            let msg = format!(
+                "invalid GEMM descriptor flags={:#x} or arity ({}, {}): {err:?}",
+                desc.flags, desc.expected_args, desc.expected_rets
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+        }
+        if desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
+            let msg = format!(
+                "unsupported leaf block {:?}: handler requires [{GEMM_LEAF_TILE}, {GEMM_LEAF_TILE}, 1]",
+                desc.block
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+        }
+        if desc.smem_bytes < GEMM_LEAF_SMEM_BYTES {
+            let msg = format!(
+                "insufficient leaf shared memory {} B (requires at least {GEMM_LEAF_SMEM_BYTES} B)",
+                desc.smem_bytes
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+        }
+        None
+    };
+
     let mut type_id = match unsafe { ensure_state_type_id(api) } {
         Ok(tid) => tid,
         Err(err) => return err,
@@ -415,6 +606,9 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         desc,
         launch_dims,
         image,
+        param_bindings,
+        buffer_contracts,
+        formal_abi,
         xla_kernel: AtomicPtr::new(ptr::null_mut()),
     }));
 
@@ -691,6 +885,215 @@ unsafe fn extract_gemm_buffers_and_meta(
     Ok((buf_a.data, buf_b.data, buf_c.data, meta, plan))
 }
 
+unsafe fn validate_xla_buffer_against_contract(
+    buf_ptr: *const XLA_FFI_Buffer,
+    contract: &BufferContract,
+    kind: &str,
+    index: usize,
+) -> Result<*mut c_void, String> {
+    if buf_ptr.is_null() {
+        return Err(format!("null XLA FFI {kind} buffer pointer at index {index}"));
+    }
+    let buf = unsafe { &*buf_ptr };
+    if !buffer_dtype_matches_xla(contract.dtype, buf.dtype) {
+        return Err(format!(
+            "XLA FFI {kind}[{index}] dtype mismatch: runtime XLA dtype {}, contract expects {:?}",
+            buf.dtype, contract.dtype
+        ));
+    }
+    if buf.rank != contract.rank as i64 {
+        return Err(format!(
+            "XLA FFI {kind}[{index}] rank mismatch: runtime rank {}, contract expects {}",
+            buf.rank, contract.rank
+        ));
+    }
+    let rank = contract.rank as usize;
+    if rank > 0 {
+        if buf.dims.is_null() {
+            return Err(format!("null XLA FFI {kind}[{index}] dims pointer for rank {rank}"));
+        }
+        let dims = unsafe { std::slice::from_raw_parts(buf.dims, rank) };
+        for (d, &actual) in dims.iter().enumerate() {
+            let expected = contract.dims[d];
+            if actual < 0 || actual as u64 != expected {
+                return Err(format!(
+                    "XLA FFI {kind}[{index}] dim[{d}] mismatch: runtime {actual}, contract expects {expected}"
+                ));
+            }
+        }
+    }
+    let byte_len = contract
+        .checked_byte_len()
+        .ok_or_else(|| format!("XLA FFI {kind}[{index}] contract byte length overflow"))?;
+    if byte_len > 0 && buf.data.is_null() {
+        return Err(format!(
+            "null XLA FFI {kind}[{index}] data pointer for non-empty buffer ({byte_len} B)"
+        ));
+    }
+    Ok(buf.data)
+}
+
+unsafe fn extract_validated_buffer_ptrs(
+    frame: *mut XLA_FFI_CallFrame,
+    state: &SiteState,
+    arg_contracts: &[BufferContract],
+    ret_contracts: &[BufferContract],
+) -> Result<(Vec<*mut c_void>, Vec<*mut c_void>), String> {
+    let args = unsafe { &(*frame).args };
+    let rets = unsafe { &(*frame).rets };
+    let n_args = args.size.max(0) as usize;
+    let n_rets = rets.size.max(0) as usize;
+    let expected_args = state.desc.expected_args as usize;
+    let expected_rets = state.desc.expected_rets as usize;
+    if n_args != expected_args
+        || n_rets != expected_rets
+        || arg_contracts.len() != expected_args
+        || ret_contracts.len() != expected_rets
+    {
+        return Err(format!(
+            "buffer arity mismatch: got ({n_args} args, {n_rets} rets), expected ({expected_args}, {expected_rets})"
+        ));
+    }
+    if n_args > 0 && args.args.is_null() {
+        return Err("null XLA FFI args table pointer".into());
+    }
+    if n_rets > 0 && rets.rets.is_null() {
+        return Err("null XLA FFI rets table pointer".into());
+    }
+    let mut arg_ptrs = Vec::with_capacity(n_args);
+    for (i, contract) in arg_contracts.iter().enumerate() {
+        let buf_ptr = unsafe { *args.args.add(i) } as *const XLA_FFI_Buffer;
+        arg_ptrs.push(unsafe {
+            validate_xla_buffer_against_contract(buf_ptr, contract, "arg", i)
+        }?);
+    }
+    let mut ret_ptrs = Vec::with_capacity(n_rets);
+    for (i, contract) in ret_contracts.iter().enumerate() {
+        let buf_ptr = unsafe { *rets.rets.add(i) } as *const XLA_FFI_Buffer;
+        ret_ptrs.push(unsafe {
+            validate_xla_buffer_against_contract(buf_ptr, contract, "ret", i)
+        }?);
+    }
+    Ok((arg_ptrs, ret_ptrs))
+}
+
+/// Owned launch-argument backing storage keeping host-value pointers (128B TMA descriptors or
+/// inline `GemmLeafMeta`) valid and aligned across `EXECUTE` and `RECORD` (`CREATE` / `UPDATE`).
+enum OwnedLaunchArgs {
+    Stage4(EncodedKernelArgs),
+    LegacyLeaf {
+        ptr_a: *const c_void,
+        ptr_b: *const c_void,
+        ptr_c: *const c_void,
+        meta: GemmLeafMeta,
+    },
+}
+
+/// Zero-clone lifetime-bound `XLA_FFI_KernelArg` table tied to `OwnedLaunchArgs` so host-value
+/// pointers (`RawTensorMap`, scalars, `GemmLeafMeta`) cannot outlive their owning storage.
+enum BorrowedLaunchArgs<'a> {
+    Stage4(crate::tma_encode::BorrowedKernelArgs<'a>),
+    LegacyLeaf {
+        args: [XLA_FFI_KernelArg; 4],
+        _owner: std::marker::PhantomData<&'a OwnedLaunchArgs>,
+    },
+}
+
+impl BorrowedLaunchArgs<'_> {
+    #[inline]
+    fn as_ptr(&self) -> *const XLA_FFI_KernelArg {
+        match self {
+            Self::Stage4(k) => k.as_ptr(),
+            Self::LegacyLeaf { args, .. } => args.as_ptr(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Stage4(k) => k.len(),
+            Self::LegacyLeaf { args, .. } => args.len(),
+        }
+    }
+}
+
+impl OwnedLaunchArgs {
+    unsafe fn build(
+        frame: *mut XLA_FFI_CallFrame,
+        state: &SiteState,
+    ) -> Result<Self, String> {
+        if let Some(ref bindings) = state.param_bindings {
+            let Some((ref arg_contracts, ref ret_contracts)) = state.buffer_contracts else {
+                return Err("missing Stage 4 buffer contracts in SiteState".into());
+            };
+            let (arg_ptrs, ret_ptrs) = unsafe {
+                extract_validated_buffer_ptrs(frame, state, arg_contracts, ret_contracts)
+            }?;
+            if let Some(ref abi) = state.formal_abi {
+                let arg_addrs: Vec<usize> = arg_ptrs.iter().map(|&p| p as usize).collect();
+                let ret_addrs: Vec<usize> = ret_ptrs.iter().map(|&p| p as usize).collect();
+                validate_runtime_buffer_aliases(
+                    abi,
+                    &arg_addrs,
+                    arg_contracts,
+                    &ret_addrs,
+                    ret_contracts,
+                )?;
+            }
+            let encoded = unsafe {
+                EncodedKernelArgs::encode(bindings, state.desc.target_sm, &arg_ptrs, &ret_ptrs)
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(Self::Stage4(encoded))
+        } else {
+            let (ptr_a, ptr_b, ptr_c, meta, _plan) =
+                unsafe { extract_gemm_buffers_and_meta(frame, state) }?;
+            Ok(Self::LegacyLeaf {
+                ptr_a: ptr_a as *const c_void,
+                ptr_b: ptr_b as *const c_void,
+                ptr_c: ptr_c as *const c_void,
+                meta,
+            })
+        }
+    }
+
+    fn as_kernel_args(&self) -> BorrowedLaunchArgs<'_> {
+        match self {
+            Self::Stage4(enc) => BorrowedLaunchArgs::Stage4(enc.kernel_args()),
+            Self::LegacyLeaf {
+                ptr_a,
+                ptr_b,
+                ptr_c,
+                meta,
+            } => BorrowedLaunchArgs::LegacyLeaf {
+                args: [
+                    XLA_FFI_KernelArg {
+                        arg_address: *ptr_a,
+                        size: 0,
+                        arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
+                    },
+                    XLA_FFI_KernelArg {
+                        arg_address: *ptr_b,
+                        size: 0,
+                        arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
+                    },
+                    XLA_FFI_KernelArg {
+                        arg_address: *ptr_c,
+                        size: 0,
+                        arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
+                    },
+                    XLA_FFI_KernelArg {
+                        arg_address: (meta as *const GemmLeafMeta) as *const c_void,
+                        size: std::mem::size_of::<GemmLeafMeta>() as i64,
+                        arg_type: XLA_FFI_KERNEL_ARG_HOST_VALUE,
+                    },
+                ],
+                _owner: std::marker::PhantomData,
+            },
+        }
+    }
+}
+
 /// CUDA XLA FFI v0.5 handler bundle (`INSTANTIATE`, `PREPARE`, `INITIALIZE`, `EXECUTE`, `RECORD`).
 ///
 /// # Safety
@@ -823,11 +1226,10 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                     )
                 };
             }
-            let (ptr_a, ptr_b, ptr_c, meta, _plan) =
-                match unsafe { extract_gemm_buffers_and_meta(frame, state) } {
-                    Ok(v) => v,
-                    Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
-                };
+            let owned_args = match unsafe { OwnedLaunchArgs::build(frame, state) } {
+                Ok(v) => v,
+                Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
+            };
 
             let ext_ptr = match unsafe {
                 find_extension(
@@ -862,31 +1264,10 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                 };
             };
 
-            let kargs_arr = [
-                XLA_FFI_KernelArg {
-                    arg_address: ptr_a as *const c_void,
-                    size: 0,
-                    arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
-                },
-                XLA_FFI_KernelArg {
-                    arg_address: ptr_b as *const c_void,
-                    size: 0,
-                    arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
-                },
-                XLA_FFI_KernelArg {
-                    arg_address: ptr_c as *const c_void,
-                    size: 0,
-                    arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
-                },
-                XLA_FFI_KernelArg {
-                    arg_address: (&meta as *const GemmLeafMeta) as *const c_void,
-                    size: std::mem::size_of::<GemmLeafMeta>() as i64,
-                    arg_type: XLA_FFI_KERNEL_ARG_HOST_VALUE,
-                },
-            ];
+            let kargs_vec = owned_args.as_kernel_args();
             let kargs = XLA_FFI_KernelArgs {
-                args: kargs_arr.as_ptr(),
-                num_args: kargs_arr.len() as i64,
+                args: kargs_vec.as_ptr(),
+                num_args: kargs_vec.len() as i64,
             };
             let params = XLA_FFI_KernelLaunchParams {
                 struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
@@ -920,11 +1301,10 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                     )
                 };
             }
-            let (ptr_a, ptr_b, ptr_c, meta, _plan) =
-                match unsafe { extract_gemm_buffers_and_meta(frame, state) } {
-                    Ok(v) => v,
-                    Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
-                };
+            let owned_args = match unsafe { OwnedLaunchArgs::build(frame, state) } {
+                Ok(v) => v,
+                Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
+            };
             let ext_ptr = match unsafe {
                 find_extension(
                     frame,
@@ -961,31 +1341,10 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
             let rctx = unsafe { (*rframe).record_ctx };
             let action = unsafe { (*rframe).action };
 
-            let kargs_arr = [
-                XLA_FFI_KernelArg {
-                    arg_address: ptr_a as *const c_void,
-                    size: 0,
-                    arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
-                },
-                XLA_FFI_KernelArg {
-                    arg_address: ptr_b as *const c_void,
-                    size: 0,
-                    arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
-                },
-                XLA_FFI_KernelArg {
-                    arg_address: ptr_c as *const c_void,
-                    size: 0,
-                    arg_type: XLA_FFI_KERNEL_ARG_DEVICE_PTR,
-                },
-                XLA_FFI_KernelArg {
-                    arg_address: (&meta as *const GemmLeafMeta) as *const c_void,
-                    size: std::mem::size_of::<GemmLeafMeta>() as i64,
-                    arg_type: XLA_FFI_KERNEL_ARG_HOST_VALUE,
-                },
-            ];
+            let kargs_vec = owned_args.as_kernel_args();
             let kargs = XLA_FFI_KernelArgs {
-                args: kargs_arr.as_ptr(),
-                num_args: kargs_arr.len() as i64,
+                args: kargs_vec.as_ptr(),
+                num_args: kargs_vec.len() as i64,
             };
 
             match ffi_abi::validate_record_action(action) {
@@ -1279,6 +1638,9 @@ mod tests {
             desc,
             launch_dims,
             image,
+            param_bindings: None,
+            buffer_contracts: None,
+            formal_abi: None,
             xla_kernel: AtomicPtr::new(ptr::null_mut()),
         }
     }
@@ -1490,6 +1852,211 @@ mod tests {
                 "must reject illegal CUDA grid {bad_grid:?}"
             );
         }
+    }
+
+    #[test]
+    fn stage4_buffer_contract_reconciliation_rejects_dtype_extent_null_and_tma_overrun() {
+        use rime_ptx::codegen::tma::{
+            TmaDataType, derive_tma_2d_plan, encode_buffer_contracts,
+        };
+
+        let mut dummy = 0u32;
+        let ptr_ok = (&mut dummy as *mut u32).cast::<c_void>();
+        let mut dims_ok = [256i64];
+        let buf_bf16 = XLA_FFI_Buffer {
+            struct_size: std::mem::size_of::<XLA_FFI_Buffer>(),
+            extension_start: ptr::null_mut(),
+            dtype: XLA_FFI_DTYPE_BF16,
+            data: ptr_ok,
+            rank: 1,
+            dims: dims_ok.as_mut_ptr(),
+        };
+        let contract = BufferContract {
+            dtype: BufferDType::Bf16,
+            rank: 1,
+            dims: [256, 0, 0, 0],
+        };
+        assert!(unsafe { validate_xla_buffer_against_contract(&buf_bf16, &contract, "arg", 1) }.is_ok());
+
+        // FP32 weight passed where BF16 is contracted MUST fail.
+        let buf_f32 = XLA_FFI_Buffer { dtype: XLA_FFI_DTYPE_F32, ..buf_bf16 };
+        assert!(unsafe { validate_xla_buffer_against_contract(&buf_f32, &contract, "arg", 1) }.is_err());
+
+        // Short 1D extent (128 vs 256) MUST fail.
+        let mut dims_short = [128i64];
+        let buf_short = XLA_FFI_Buffer { dims: dims_short.as_mut_ptr(), ..buf_bf16 };
+        assert!(unsafe { validate_xla_buffer_against_contract(&buf_short, &contract, "arg", 1) }.is_err());
+
+        // Null data pointer on non-empty buffer MUST fail.
+        let buf_null = XLA_FFI_Buffer { data: ptr::null_mut(), ..buf_bf16 };
+        assert!(unsafe { validate_xla_buffer_against_contract(&buf_null, &contract, "arg", 1) }.is_err());
+
+        // Buffer contract wire roundtrip + TMA span overrun rejection.
+        let tma_spec = derive_tma_2d_plan(128, 64, true, 64, 64, TmaDataType::BFloat16, TargetSm::Sm100a)
+            .unwrap()
+            .spec;
+        let small_buf = BufferContract {
+            dtype: BufferDType::Bf16,
+            rank: 2,
+            dims: [64, 64, 0, 0],
+        };
+        let full_buf = BufferContract {
+            dtype: BufferDType::Bf16,
+            rank: 2,
+            dims: [128, 64, 0, 0],
+        };
+        let wire = encode_buffer_contracts(&[full_buf], &[full_buf]).unwrap();
+        let (dec_a, dec_r) = decode_buffer_contracts(&wire).unwrap();
+        assert_eq!(dec_a, vec![full_buf]);
+        assert_eq!(dec_r, vec![full_buf]);
+        let bindings = [KernelParamBinding::TmaInput { arg_index: 0, spec: tma_spec }];
+        assert!(rime_ptx::codegen::tma::reconcile_bindings_with_contracts(&bindings, TargetSm::Sm100a, &[full_buf], &[]).is_ok());
+        assert!(rime_ptx::codegen::tma::reconcile_bindings_with_contracts(&bindings, TargetSm::Sm100a, &[small_buf], &[]).is_err());
+        let wrong_dtype = BufferContract { dtype: BufferDType::F32, ..full_buf };
+        assert!(rime_ptx::codegen::tma::reconcile_bindings_with_contracts(&bindings, TargetSm::Sm100a, &[wrong_dtype], &[]).is_err());
+
+        // FormalKernelAbi rejects binding RMSNorm `p_out` to `DeviceArg(0)`, wrong weight dtype,
+        // short weight, wrong block geometry, and disallowed runtime aliasing.
+        let red_spec = rime_ptx::codegen::reduction::ReductionSpec {
+            target_sm: TargetSm::Sm100a,
+            kind: rime_ptx::codegen::reduction::ReductionKind::RmsNorm,
+            io_dtype: rime_ptx::codegen::reduction::ReductionIoDType::Bf16,
+            epilogue: rime_ptx::codegen::reduction::ReductionEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            has_residual: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 256,
+            row_width_hint: 256,
+        };
+        let red_gen = rime_ptx::codegen::reduction::emit_reduction_kernel(red_spec).unwrap();
+        let abi_bytes = rime_ptx::codegen::abi::encode_formal_abi(&red_gen.formal_abi).unwrap();
+        let abi = decode_formal_abi(&abi_bytes).unwrap();
+        assert_eq!(abi, red_gen.formal_abi);
+        let x_c = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [32, 256, 0, 0] };
+        let w_c = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0] };
+        let good_bindings = [
+            KernelParamBinding::DeviceArg(0),
+            KernelParamBinding::DeviceRet(0),
+            KernelParamBinding::DeviceArg(1),
+            KernelParamBinding::ScalarU32(32),
+            KernelParamBinding::ScalarU32(256),
+            KernelParamBinding::ScalarF32Bits(1e-6f32.to_bits()),
+        ];
+        assert!(validate_stage4_launch_against_abi(
+            &abi,
+            &good_bindings,
+            TargetSm::Sm100a,
+            &[x_c, w_c],
+            &[x_c],
+            [32, 1, 1],
+            [256, 1, 1],
+            [1, 1, 1],
+            red_gen.smem_bytes,
+            Some(&[]),
+        ).is_ok());
+
+        // Remapping `p_out` to `DeviceArg(0)` MUST be rejected (both roles & unwritten ret[0]).
+        let mut bad_remap = good_bindings;
+        bad_remap[1] = KernelParamBinding::DeviceArg(0);
+        assert!(validate_stage4_launch_against_abi(
+            &abi,
+            &bad_remap,
+            TargetSm::Sm100a,
+            &[x_c, w_c],
+            &[x_c],
+            [32, 1, 1],
+            [256, 1, 1],
+            [1, 1, 1],
+            red_gen.smem_bytes,
+            Some(&[]),
+        ).is_err());
+
+        // FP32 weight, short weight, wrong block, and disallowed runtime alias MUST be rejected.
+        let w_f32 = BufferContract { dtype: BufferDType::F32, ..w_c };
+        assert!(validate_stage4_launch_against_abi(
+            &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_f32], &[x_c],
+            [32, 1, 1], [256, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
+        ).is_err());
+        let w_short = BufferContract { dims: [128, 0, 0, 0], ..w_c };
+        assert!(validate_stage4_launch_against_abi(
+            &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_short], &[x_c],
+            [32, 1, 1], [256, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
+        ).is_err());
+        assert!(validate_stage4_launch_against_abi(
+            &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_c], &[x_c],
+            [32, 1, 1], [128, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
+        ).is_err());
+        assert!(validate_runtime_buffer_aliases(&abi, &[0x10000, 0x20000], &[x_c, w_c], &[0x10000], &[x_c]).is_err());
+        assert!(validate_runtime_buffer_aliases(&abi, &[0x10000, 0x20000], &[x_c, w_c], &[0x30000], &[x_c]).is_ok());
+
+        // Packed FP4 U8[128, 64] represents 128 logical K values (64 B row stride, k_tiles=2):
+        // partial 32 B stride (`global_dim=[64,128]`) MUST be rejected; 64 B stride accepted.
+        let fp4_spec = rime_ptx::codegen::gemm::GemmCodegenSpec {
+            symbol: "test_fp4_gemm".into(),
+            target_sm: TargetSm::Sm100a,
+            dtype: rime_ptx::codegen::ir::MmaDType::NvFp4,
+            tile_m: 128,
+            tile_n: 64,
+            tile_k: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            swizzle: rime_ptx::codegen::ir::SwizzleMode::B32,
+        };
+        let fp4_gen = rime_ptx::codegen::gemm::emit_gemm_ptx(&fp4_spec).unwrap();
+        let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0] };
+        let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0] };
+        let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0] };
+        let tma_a_buggy = derive_tma_2d_plan(128, 64, true, 128, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let tma_b_buggy = derive_tma_2d_plan(64, 64, true, 64, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let buggy_bindings = [
+            KernelParamBinding::TmaInput { arg_index: 0, spec: tma_a_buggy },
+            KernelParamBinding::TmaInput { arg_index: 1, spec: tma_b_buggy },
+            KernelParamBinding::DeviceRet(0),
+            KernelParamBinding::ScalarU32(1),
+            KernelParamBinding::ScalarU32(64),
+        ];
+        assert!(validate_stage4_launch_against_abi(
+            &fp4_gen.formal_abi, &buggy_bindings, TargetSm::Sm100a,
+            &[a_packed, b_packed], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            fp4_gen.smem_bytes, Some(&[]),
+        ).is_err());
+        let tma_a_ok = derive_tma_2d_plan(128, 128, true, 128, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let tma_b_ok = derive_tma_2d_plan(64, 128, true, 64, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        assert_eq!(tma_a_ok.global_stride_bytes[0], 64);
+        assert_eq!(tma_b_ok.global_stride_bytes[0], 64);
+        let ok_bindings = [
+            KernelParamBinding::TmaInput { arg_index: 0, spec: tma_a_ok },
+            KernelParamBinding::TmaInput { arg_index: 1, spec: tma_b_ok },
+            KernelParamBinding::DeviceRet(0),
+            KernelParamBinding::ScalarU32(2),
+            KernelParamBinding::ScalarU32(64),
+        ];
+        assert!(validate_stage4_launch_against_abi(
+            &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
+            &[a_packed, b_packed], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            fp4_gen.smem_bytes, Some(&[]),
+        ).is_ok());
+        // Native F4E2M1Fn[128, 128] (1 logical elem/entry) matches the same 64 B stride TMA;
+        // native F4E2M1Fn[128, 64] does NOT match 128 logical K and MUST be rejected.
+        let a_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 128, 0, 0] };
+        let b_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 128, 0, 0] };
+        assert!(validate_stage4_launch_against_abi(
+            &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
+            &[a_native_ok, b_native_ok], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            fp4_gen.smem_bytes, Some(&[]),
+        ).is_ok());
+        let a_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 64, 0, 0] };
+        let b_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 64, 0, 0] };
+        assert!(validate_stage4_launch_against_abi(
+            &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
+            &[a_native_short, b_native_short], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            fp4_gen.smem_bytes, Some(&[]),
+        ).is_err());
     }
 
     #[test]

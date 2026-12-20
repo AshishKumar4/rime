@@ -265,6 +265,7 @@ dependencies = [
  "blake3",
  "rime-facts",
  "rime-fs",
+ "rime-schedule",
  "thiserror",
 ]
 
@@ -280,6 +281,15 @@ dependencies = [
  "rime-ffi",
  "rime-highs",
  "rime-ptx",
+ "rime-schedule",
+]
+
+[[package]]
+name = "rime-schedule"
+version = "0.1.2"
+dependencies = [
+ "rime-facts",
+ "thiserror",
 ]
 
 [[package]]

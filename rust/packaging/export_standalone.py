@@ -43,6 +43,7 @@ _SINGLE_FILE_MAP: tuple[tuple[str, str], ...] = (
     ("tests/test_highs_archive.py", "tests/test_highs_archive.py"),
     ("tests/test_rime_packaging.py", "tests/test_rime_packaging.py"),
     ("tests/test_smt_audit.py", "tests/test_smt_audit.py"),
+    ("tests/test_stage34_codegen.py", "tests/test_stage34_codegen.py"),
 )
 
 _RIME_TOOLS: tuple[str, ...] = (
@@ -84,6 +85,7 @@ _REQUIRED_EXPORTED_PATHS: tuple[str, ...] = (
     "tests/test_highs_archive.py",
     "tests/test_rime_packaging.py",
     "tests/test_smt_audit.py",
+    "tests/test_stage34_codegen.py",
     *(f"tools/{name}" for name in _RIME_TOOLS),
 )
 

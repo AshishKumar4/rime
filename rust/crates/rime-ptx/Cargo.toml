@@ -9,6 +9,7 @@ authors.workspace = true
 blake3.workspace = true
 rime-facts = { path = "../rime-facts" }
 rime-fs = { path = "../rime-fs" }
+rime-schedule = { path = "../rime-schedule" }
 thiserror.workspace = true
 
 [lints]

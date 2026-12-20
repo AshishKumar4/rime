@@ -6,6 +6,7 @@ members = [
     "crates/rime-fs",
     "crates/rime-algebra",
     "crates/rime-highs",
+    "crates/rime-schedule",
     "crates/rime-ptx",
     "crates/rime-ffi",
     "crates/rime-xla",

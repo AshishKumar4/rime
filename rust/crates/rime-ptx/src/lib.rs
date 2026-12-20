@@ -4,7 +4,9 @@
 //! and Windows x86-64.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(charon, feature(register_tool), register_tool(charon))]
 
+pub mod codegen;
 pub mod cubin;
 pub mod leaf;
 pub mod ptxas;

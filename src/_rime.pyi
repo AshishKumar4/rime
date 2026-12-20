@@ -201,6 +201,10 @@ class BundleEntryDict(TypedDict):
     frame_bytes: int
     uses_pdl: bool
     required_features: int
+    abi_spec: bytes
+    param_signature: list[str]
+    required_block: tuple[int, int, int]
+    required_cluster: tuple[int, int, int]
 
 class RegisterRaises:
     lowest: int
@@ -937,6 +941,7 @@ def install_verified_image(
     frame_bytes: int = 0,
     uses_pdl: bool = False,
     required_features: int = 0,
+    abi_spec: bytes | None = None,
 ) -> str: ...
 def encode_launch_descriptor(
     image_digest_hex: str,
@@ -1997,3 +2002,326 @@ def sharding_simplify_singleton_gather(
     index_sharding: ShardingSpecDict | None = None,
     bounds_mode: str = "unknown",
 ) -> SingletonGatherRewriteDict | None: ...
+
+# Stage 3 (`rime-schedule`) bindings
+class ScheduleVerifyPlanDict(TypedDict):
+    smem_bytes: int
+    peak_tmem_columns: int
+    num_outputs: int
+    num_operands: int
+    remat_barriers_seen: int
+    estimated_regs_per_thread: int
+    threads_per_block: int
+    resident_blocks_per_sm: int
+    wave_size: int
+    operand_dims: list[list[str]]
+    output_dims: list[list[str]]
+    launch_seconds: float | None
+
+class DerivedTileDict(TypedDict):
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    stages: int
+    smem_bytes: int
+
+class ProtocolCheckDict(TypedDict):
+    ring_states: int
+    tmem_2cta_states: int
+    masked_drain_states: int
+    gradient_remat_states: int
+    multi_consumer_inflight_states: int
+
+def schedule_verify_and_plan(
+    schedule: Mapping[str, object],
+    target: object,
+    per_program_work: object | None = None,
+    serial_consumers: int | None = None,
+    serial_ahead: float = 0.0,
+) -> ScheduleVerifyPlanDict: ...
+def schedule_derive_fitting_tile(
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    stages: int,
+    elem_bytes: int,
+    min_tile: int,
+    target: object,
+) -> DerivedTileDict | None: ...
+def schedule_model_check_protocols(
+    stages: int,
+    total_tiles: int,
+    consumers: int = 2,
+    in_flight: int | None = None,
+    masked_tile_mask: int = 0b0101,
+) -> ProtocolCheckDict: ...
+def schedule_role_registers(
+    target: object,
+    weights: Sequence[float],
+    programs: int = 1,
+    floor: int | None = None,
+) -> list[int]: ...
+def schedule_role_split_holds(
+    target: object,
+    weights: Sequence[float],
+    programs: int = 1,
+    floor: int | None = None,
+) -> bool: ...
+def schedule_raised_registers(
+    target: object,
+    consumers: int,
+    programs: int = 1,
+    producer: int | None = None,
+    joined: Sequence[tuple[float, int]] = ...,
+) -> int: ...
+def schedule_entry_registers(target: object, warpgroups: int, programs: int = 1) -> int: ...
+def schedule_thread_share(target: object, threads: int, programs: int = 1) -> int: ...
+def schedule_thread_programs(target: object, threads: int, registers: int) -> int: ...
+def schedule_raise_ceiling(target: object) -> int: ...
+def schedule_stated_producer(
+    target: object,
+    registers: int | None,
+    warpgroups: int,
+    consumers: int,
+    programs: int = 1,
+) -> int | None: ...
+def schedule_moves_registers(
+    target: object,
+    registers: int | None,
+    warpgroups: int,
+    consumers: int,
+    programs: int = 1,
+    needs: Sequence[int] = ...,
+) -> bool: ...
+def schedule_program_shared(block: int, programs: int, reserved_shared: int = 1024) -> int: ...
+def schedule_shared_programs(
+    most: int, shared: int, block: int, reserved_shared: int = 1024
+) -> int: ...
+def schedule_snake_band(
+    multiprocessors: int,
+    rows: int,
+    columns: int,
+    column_tiles: int,
+    row_tiles: int,
+    grouped: bool = False,
+    cluster: int = 1,
+) -> int: ...
+def schedule_copied_rows(columns: int, elem_bytes: int) -> int: ...
+def schedule_halved_blocks(width: int, unit: int) -> list[int]: ...
+def schedule_tmem_alloc_ncols(columns: int) -> int: ...
+def schedule_widest_swizzle_bytes(columns: int, elem_bits: int) -> int: ...
+def schedule_allocated_smem(sizes: Sequence[int]) -> int: ...
+def schedule_peak_registers(
+    carried_words: float, phase_words: Sequence[float], overhead: int
+) -> int: ...
+def schedule_live_registers_tiles(
+    carried: Sequence[tuple[int, int, int]],
+    phases: Sequence[Sequence[tuple[int, int, int]]],
+    overhead: int,
+) -> int: ...
+def schedule_dq_strip_width(
+    adds_through_shared: bool, operands_in_registers: bool, width: int, elem_bits: int
+) -> int: ...
+def schedule_register_programs(
+    target: object,
+    budgets_registers: bool,
+    groups: int,
+    consumers: int,
+    register_step: int,
+    need: int,
+    producer_regs: int,
+    joined: Sequence[tuple[float, int]],
+    caps_by_residency: Sequence[int],
+    producer_arg: int | None = None,
+    joined_needs: Sequence[int] = ...,
+    moves: bool | None = None,
+) -> int: ...
+def schedule_register_allocation(
+    registers: int,
+    consumers: int,
+    producer: int,
+    step: int,
+    joined: Sequence[tuple[float, int]] = ...,
+) -> int: ...
+def schedule_address_registers(tiles: Sequence[tuple[int, int, int]]) -> int: ...
+def schedule_producers_stepped(
+    target: object,
+    current_cap: int | None,
+    top: int,
+    stated_cap: int | None = None,
+) -> int | None: ...
+def schedule_select_launch_plan(
+    target: object,
+    block_shared: int,
+    reserved_shared: int,
+    warpgroups: int,
+    has_separate_producer: bool,
+    budgets_registers: bool,
+    entry_floor: int,
+    most_programs: int,
+    floor_stages: int,
+    stage_shared_bytes: Sequence[int],
+    fixed_programs: int | None = None,
+) -> tuple[int, int, int] | None: ...
+def schedule_swizzle_columns(elem_bits: int, swizzle: int) -> int: ...
+def schedule_swizzle_for(elem_bits: int, contractions: Sequence[int]) -> int: ...
+def schedule_staged_address(row: int, column_bytes: int, row_bytes: int, swizzle: int) -> int: ...
+def schedule_wavefronts(addresses: Sequence[int], width: int) -> int: ...
+def schedule_fragment_swizzle(rows: int, columns: int, itemsize: int) -> int: ...
+
+# Stage 4 (`rime-ptx::codegen`) bindings
+class GeneratedKernelDict(TypedDict):
+    symbol: str
+    family: str
+    ptx_version: tuple[int, int]
+    cta_group_size: int
+    max_smem_bytes: int
+    max_tmem_columns: int
+    smem_bytes: int
+    tmem_columns: int
+    threads_per_block: int
+    uses_tma: bool
+    param_signature: list[str]
+    abi_spec: bytes
+    required_block: tuple[int, int, int]
+    required_cluster: tuple[int, int, int]
+    ptx_text: str
+    ptx_blake3: str
+
+class TmaPlanDict(TypedDict):
+    rank: int
+    dtype: str
+    global_dim: list[int]
+    global_stride_bytes: list[int]
+    box_dim: list[int]
+    element_stride: list[int]
+    inner_subtiles: int
+    swizzle: str
+
+class LegalizedIsaDict(TypedDict):
+    family: str
+    ptx_version: tuple[int, int]
+    cta_group_size: int
+    max_smem_bytes: int
+    max_tmem_columns: int
+
+def codegen_emit_gemm_ptx(
+    symbol: str,
+    target_sm: str,
+    dtype: str = "bf16",
+    tile_m: int = 128,
+    tile_n: int = 128,
+    tile_k: int = 64,
+    stages: int = 3,
+    cluster_ctas: int = 1,
+    allow_nonportable_cluster: bool = False,
+    uses_cta_group_2: bool = False,
+    uses_pdl: bool = False,
+    swizzle: str = "b128",
+) -> GeneratedKernelDict: ...
+def codegen_emit_attention_ptx(
+    symbol: str,
+    target_sm: str,
+    direction: str = "forward",
+    dtype: str = "bf16",
+    block_q: int = 128,
+    block_kv: int = 64,
+    head_dim: int = 128,
+    stages: int = 2,
+    cluster_ctas: int = 1,
+    allow_nonportable_cluster: bool = False,
+    uses_cta_group_2: bool = False,
+    uses_pdl: bool = False,
+    mask: str = "causal",
+    window_size: int = 0,
+    softcap: bool = False,
+    gqa_ratio: int = 1,
+    swizzle: str = "b128",
+) -> GeneratedKernelDict: ...
+def codegen_emit_recurrence_ptx(
+    symbol: str,
+    target_sm: str,
+    stage: str = "inter_chunk_state",
+    decay: str = "per_head",
+    delta_rule: bool = True,
+    dtype: str = "bf16",
+    chunk_size: int = 64,
+    key_dim: int = 64,
+    value_block: int = 64,
+    stages: int = 2,
+    uses_pdl: bool = False,
+    swizzle: str = "b128",
+) -> GeneratedKernelDict: ...
+def codegen_emit_reduction_ptx(
+    target_sm: str,
+    kind: str = "rmsnorm",
+    io_dtype: str = "bf16",
+    epilogue: str = "plain",
+    has_weight: bool = True,
+    has_bias: bool = False,
+    has_residual: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 256,
+    row_width_hint: int = 4096,
+) -> GeneratedKernelDict: ...
+def codegen_derive_tma_2d(
+    rows: int,
+    cols: int,
+    row_major: bool,
+    tile_rows: int,
+    tile_cols: int,
+    dtype: str,
+    target_sm: str,
+    swizzle: str | None = None,
+) -> TmaPlanDict: ...
+def codegen_derive_tma_3d(
+    batch_heads: int,
+    seq: int,
+    dim: int,
+    tile_seq: int,
+    tile_dim: int,
+    dtype: str,
+    target_sm: str,
+    swizzle: str | None = None,
+) -> TmaPlanDict: ...
+def codegen_legalize_nvidia(
+    target_sm: str,
+    mma_dtype: str,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    stages: int,
+    smem_bytes: int,
+    tmem_columns: int,
+    threads_per_block: int,
+    cluster_ctas: int = 1,
+    allow_nonportable_cluster: bool = False,
+    uses_tma: bool = False,
+    uses_mma: bool = True,
+    uses_cta_group_2: bool = False,
+    uses_clc: bool = False,
+    uses_pdl: bool = False,
+) -> LegalizedIsaDict: ...
+def codegen_encode_param_bindings(bindings: Sequence[Mapping[str, object]]) -> str: ...
+def codegen_encode_buffer_contracts(
+    args: Sequence[Mapping[str, object]],
+    rets: Sequence[Mapping[str, object]],
+) -> str: ...
+def codegen_validate_generated_ptx(
+    ptx_text: str,
+    symbol: str,
+    abi_spec: bytes,
+) -> tuple[str, list[str], tuple[int, int, int], tuple[int, int, int], int]: ...
+def codegen_validate_stage4_launch(
+    abi_spec: bytes,
+    bindings: Sequence[Mapping[str, object]],
+    target_sm: str,
+    args: Sequence[Mapping[str, object]],
+    rets: Sequence[Mapping[str, object]],
+    grid: tuple[int, int, int],
+    block: tuple[int, int, int],
+    cluster: tuple[int, int, int],
+    smem_bytes: int,
+    aliases: Sequence[tuple[int, int]] | None = None,
+) -> None: ...

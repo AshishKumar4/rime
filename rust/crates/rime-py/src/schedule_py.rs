@@ -1,0 +1,862 @@
+//! PyO3 `abi3-py312` bindings for `rime-schedule` (Stage 3):
+//! - Strictly backend-agnostic typed `KernelSchedule` builder + Aeneas-clean `verify_schedule`
+//! - Resource budget / register liveness estimate + derived-limit tile splitter + `rime-facts` pricing
+//! - Exhaustive pure-Rust async-protocol model checkers (ring wrap/phase, 2-CTA TMEM, masked drain, remat)
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
+use rime_facts::catalog::Multiprocessor;
+use rime_facts::work::Serial;
+use rime_schedule::ir::{
+    BarrierSpec, GradientBarrierKind, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
+    PrecisionMode, RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope, SwizzleMode,
+    TargetCapabilities, TensorView,
+};
+use rime_schedule::plan::{
+    address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
+    dq_strip_width, entry_registers, halved_blocks, live_registers_tiles, moves_registers,
+    peak_registers, plan_resources, price_schedule_launch, producers_stepped, program_shared,
+    raise_ceiling, raised_registers, register_allocation, register_programs, role_registers,
+    role_split_holds, select_launch_plan, shared_programs, snake_band, staged_address,
+    stated_producer, swizzle_columns, swizzle_for, thread_programs, thread_share, wavefronts,
+    widest_swizzle_bytes, fragment_swizzle,
+};
+use rime_schedule::protocol::{
+    model_check_2cta_tmem_protocol, model_check_gradient_remat_barrier,
+    model_check_masked_participant_drain, model_check_multi_consumer_inflight_ring,
+    model_check_ring_protocol,
+};
+use rime_schedule::verify::verify_schedule;
+
+use crate::facts_py::{PyWork, extract_target};
+
+fn val_err(msg: impl ToString) -> PyErr {
+    PyValueError::new_err(msg.to_string())
+}
+
+fn extract_mp(target: &Bound<'_, PyAny>) -> PyResult<Multiprocessor> {
+    extract_target(target)?
+        .priced
+        .spec()
+        .architecture()
+        .multiprocessor
+        .ok_or_else(|| val_err("target has no GPU multiprocessor model"))
+}
+
+fn parse_space(s: &str) -> PyResult<MemorySpace> {
+    match s {
+        "gmem" => Ok(MemorySpace::Gmem),
+        "smem" => Ok(MemorySpace::Smem),
+        "tmem" => Ok(MemorySpace::Tmem),
+        "vmem" => Ok(MemorySpace::Vmem),
+        "reg" => Ok(MemorySpace::Reg),
+        other => Err(val_err(format!("unknown MemorySpace {other:?}"))),
+    }
+}
+
+fn parse_dtype(s: &str) -> PyResult<ScalarDType> {
+    match s {
+        "bf16" | "bfloat16" => Ok(ScalarDType::Bf16),
+        "f16" | "float16" => Ok(ScalarDType::F16),
+        "f32" | "float32" => Ok(ScalarDType::F32),
+        "f64" | "float64" => Ok(ScalarDType::F64),
+        "f8e4m3" | "float8_e4m3fn" => Ok(ScalarDType::F8E4M3),
+        "f8e5m2" | "float8_e5m2" => Ok(ScalarDType::F8E5M2),
+        "f4e2m1" | "float4_e2m1fn" => Ok(ScalarDType::F4E2M1),
+        "i32" | "int32" => Ok(ScalarDType::I32),
+        "u32" | "uint32" => Ok(ScalarDType::U32),
+        "bool" => Ok(ScalarDType::Bool),
+        other => Err(val_err(format!("unknown ScalarDType {other:?}"))),
+    }
+}
+
+fn parse_scope(s: &str) -> PyResult<Scope> {
+    match s {
+        "warp" => Ok(Scope::Warp),
+        "warpgroup" => Ok(Scope::Warpgroup),
+        "cta" => Ok(Scope::Cta),
+        "cluster" => Ok(Scope::Cluster),
+        "device" => Ok(Scope::Device),
+        other => Err(val_err(format!("unknown Scope {other:?}"))),
+    }
+}
+
+fn parse_family(s: &str) -> PyResult<KernelFamily> {
+    match s {
+        "gemm" => Ok(KernelFamily::Gemm),
+        "attention" => Ok(KernelFamily::Attention),
+        "recurrence" => Ok(KernelFamily::Recurrence),
+        "reduction" => Ok(KernelFamily::Reduction),
+        other => Err(val_err(format!("unknown KernelFamily {other:?}"))),
+    }
+}
+
+fn parse_variant(s: &str) -> PyResult<LaunchVariant> {
+    match s {
+        "main" => Ok(LaunchVariant::Main),
+        "rewalk" => Ok(LaunchVariant::Rewalk),
+        "scaled_rescue" => Ok(LaunchVariant::ScaledRescue),
+        "backward" => Ok(LaunchVariant::Backward),
+        "hooked" => Ok(LaunchVariant::Hooked),
+        other => Err(val_err(format!("unknown LaunchVariant {other:?}"))),
+    }
+}
+
+fn parse_precision(s: &str) -> PyResult<PrecisionMode> {
+    match s {
+        "fast_default" | "fast" => Ok(PrecisionMode::FastDefault),
+        "accurate" => Ok(PrecisionMode::Accurate),
+        other => Err(val_err(format!("unknown PrecisionMode {other:?}"))),
+    }
+}
+
+fn parse_role_kind(s: &str) -> PyResult<RoleKind> {
+    match s {
+        "uniform" => Ok(RoleKind::Uniform),
+        "producer" => Ok(RoleKind::Producer),
+        "consumer" => Ok(RoleKind::Consumer),
+        "epilogue" => Ok(RoleKind::Epilogue),
+        "collective" => Ok(RoleKind::Collective),
+        other => Err(val_err(format!("unknown RoleKind {other:?}"))),
+    }
+}
+
+fn parse_swizzle(s: &str) -> PyResult<SwizzleMode> {
+    match s {
+        "none" => Ok(SwizzleMode::None),
+        "b32" | "32" => Ok(SwizzleMode::Bytes32),
+        "b64" | "64" => Ok(SwizzleMode::Bytes64),
+        "b128" | "128" => Ok(SwizzleMode::Bytes128),
+        other => Err(val_err(format!("unknown SwizzleMode {other:?}"))),
+    }
+}
+
+fn parse_grad_barrier(s: &str) -> PyResult<GradientBarrierKind> {
+    match s {
+        "gradients_formed" => Ok(GradientBarrierKind::GradientsFormed),
+        "tangents_formed" => Ok(GradientBarrierKind::TangentsFormed),
+        "cotangent_arrived" => Ok(GradientBarrierKind::CotangentArrived),
+        other => Err(val_err(format!("unknown GradientBarrierKind {other:?}"))),
+    }
+}
+
+fn req<'py>(d: &Bound<'py, PyDict>, field: &str) -> PyResult<Bound<'py, PyAny>> {
+    d.get_item(field)?
+        .ok_or_else(|| val_err(format!("schedule dict missing required field {field:?}")))
+}
+
+fn opt_or<'py, T: FromPyObject<'py>>(
+    d: &Bound<'py, PyDict>,
+    field: &str,
+    default: T,
+) -> PyResult<T> {
+    match d.get_item(field)? {
+        Some(v) if !v.is_none() => v.extract(),
+        _ => Ok(default),
+    }
+}
+
+fn parse_op(obj: &Bound<'_, PyDict>) -> PyResult<ScheduleOp> {
+    let kind: String = req(obj, "op")?.extract()?;
+    match kind.as_str() {
+        "barrier_init" => Ok(ScheduleOp::BarrierInit {
+            barrier: req(obj, "barrier")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "barrier_arrive" => Ok(ScheduleOp::BarrierArrive {
+            barrier: req(obj, "barrier")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+            scope: parse_scope(&req(obj, "scope")?.extract::<String>()?)?,
+            slot: opt_or(obj, "slot", 0)?,
+            tx_bytes: opt_or(obj, "tx_bytes", 0)?,
+            masked_drain: opt_or(obj, "masked_drain", false)?,
+        }),
+        "barrier_wait" => Ok(ScheduleOp::BarrierWait {
+            barrier: req(obj, "barrier")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+            scope: parse_scope(&req(obj, "scope")?.extract::<String>()?)?,
+            slot: opt_or(obj, "slot", 0)?,
+            phase: req(obj, "phase")?.extract()?,
+        }),
+        "async_copy" => Ok(ScheduleOp::AsyncCopy {
+            src: req(obj, "src")?.extract()?,
+            dst: req(obj, "dst")?.extract()?,
+            ring: opt_or(obj, "ring", None)?,
+            slot: opt_or(obj, "slot", 0)?,
+            bytes: req(obj, "bytes")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+            multicast_mask: opt_or(obj, "multicast_mask", 0)?,
+        }),
+        "generic_store" => Ok(ScheduleOp::GenericStore {
+            dst: req(obj, "dst")?.extract()?,
+            space: parse_space(&req(obj, "space")?.extract::<String>()?)?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "proxy_fence" => Ok(ScheduleOp::ProxyFence {
+            space: parse_space(&req(obj, "space")?.extract::<String>()?)?,
+            scope: parse_scope(&req(obj, "scope")?.extract::<String>()?)?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "ring_acquire" => Ok(ScheduleOp::RingAcquire {
+            ring: req(obj, "ring")?.extract()?,
+            slot: req(obj, "slot")?.extract()?,
+            phase: req(obj, "phase")?.extract()?,
+            for_producer: req(obj, "for_producer")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "ring_release" => Ok(ScheduleOp::RingRelease {
+            ring: req(obj, "ring")?.extract()?,
+            slot: req(obj, "slot")?.extract()?,
+            for_producer: req(obj, "for_producer")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "tmem_alloc" => Ok(ScheduleOp::TmemAlloc {
+            alloc_id: req(obj, "alloc_id")?.extract()?,
+            columns: req(obj, "columns")?.extract()?,
+            cta_group: req(obj, "cta_group")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "cluster_peer_release" => Ok(ScheduleOp::ClusterPeerRelease {
+            alloc_id: req(obj, "alloc_id")?.extract()?,
+            scope: parse_scope(&req(obj, "scope")?.extract::<String>()?)?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "tmem_dealloc" => Ok(ScheduleOp::TmemDealloc {
+            alloc_id: req(obj, "alloc_id")?.extract()?,
+            columns: req(obj, "columns")?.extract()?,
+            cta_group: req(obj, "cta_group")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "product" => Ok(ScheduleOp::Product {
+            lhs: req(obj, "lhs")?.extract()?,
+            rhs: req(obj, "rhs")?.extract()?,
+            acc: req(obj, "acc")?.extract()?,
+            m: req(obj, "m")?.extract()?,
+            n: req(obj, "n")?.extract()?,
+            k: req(obj, "k")?.extract()?,
+            cta_group: opt_or(obj, "cta_group", 1)?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "reduce" => Ok(ScheduleOp::Reduce {
+            src: req(obj, "src")?.extract()?,
+            dst: req(obj, "dst")?.extract()?,
+            axis: req(obj, "axis")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "scan_step" => Ok(ScheduleOp::ScanStep {
+            state: req(obj, "state")?.extract()?,
+            input: req(obj, "input")?.extract()?,
+            output: req(obj, "output")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "elementwise" => Ok(ScheduleOp::Elementwise {
+            inputs: req(obj, "inputs")?.extract()?,
+            output: req(obj, "output")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+            accurate_subnormal_lift: opt_or(obj, "accurate_subnormal_lift", false)?,
+            fast_flush_approx: opt_or(obj, "fast_flush_approx", false)?,
+        }),
+        "remat_barrier" => Ok(ScheduleOp::RematBarrier {
+            kind: parse_grad_barrier(&req(obj, "kind")?.extract::<String>()?)?,
+            buffer: req(obj, "buffer")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "masked_start" => Ok(ScheduleOp::MaskedStart {
+            role: req(obj, "role")?.extract()?,
+        }),
+        "masked_end" => Ok(ScheduleOp::MaskedEnd {
+            role: req(obj, "role")?.extract()?,
+        }),
+        "loop_start" => Ok(ScheduleOp::LoopStart {
+            trip_count_hint: req(obj, "trip_count_hint")?.extract()?,
+            role: req(obj, "role")?.extract()?,
+        }),
+        "loop_end" => Ok(ScheduleOp::LoopEnd {
+            role: req(obj, "role")?.extract()?,
+        }),
+        other => Err(val_err(format!("unknown ScheduleOp {other:?}"))),
+    }
+}
+
+fn parse_schedule(d: &Bound<'_, PyDict>) -> PyResult<KernelSchedule> {
+    let mut roles = Vec::new();
+    if let Some(list) = d.get_item("roles")?.filter(|v| !v.is_none()) {
+        for item in list.downcast::<PyList>()?.iter() {
+            let rd = item.downcast::<PyDict>()?;
+            roles.push(RoleSpec {
+                id: req(rd, "id")?.extract()?,
+                kind: parse_role_kind(&req(rd, "kind")?.extract::<String>()?)?,
+                threads: req(rd, "threads")?.extract()?,
+                reg_target: opt_or(rd, "reg_target", None)?,
+            });
+        }
+    }
+    let mut views = Vec::new();
+    for item in req(d, "views")?.downcast::<PyList>()?.iter() {
+        let vd = item.downcast::<PyDict>()?;
+        let swizzle_str: String = opt_or(vd, "swizzle", "none".to_string())?;
+        views.push(TensorView {
+            id: req(vd, "id")?.extract()?,
+            dtype: parse_dtype(&req(vd, "dtype")?.extract::<String>()?)?,
+            shape: req(vd, "shape")?.extract()?,
+            dim_names: req(vd, "dim_names")?.extract()?,
+            major_to_minor: req(vd, "major_to_minor")?.extract()?,
+            space: parse_space(&req(vd, "space")?.extract::<String>()?)?,
+            swizzle: parse_swizzle(&swizzle_str)?,
+            is_output: opt_or(vd, "is_output", false)?,
+            aliased_input: opt_or(vd, "aliased_input", None)?,
+        });
+    }
+    let mut barriers = Vec::new();
+    if let Some(list) = d.get_item("barriers")?.filter(|v| !v.is_none()) {
+        for item in list.downcast::<PyList>()?.iter() {
+            let bd = item.downcast::<PyDict>()?;
+            barriers.push(BarrierSpec {
+                id: req(bd, "id")?.extract()?,
+                scope: parse_scope(&req(bd, "scope")?.extract::<String>()?)?,
+                expected_arrivals: req(bd, "expected_arrivals")?.extract()?,
+                track_tx_bytes: opt_or(bd, "track_tx_bytes", false)?,
+            });
+        }
+    }
+    let mut rings = Vec::new();
+    if let Some(list) = d.get_item("rings")?.filter(|v| !v.is_none()) {
+        for item in list.downcast::<PyList>()?.iter() {
+            let rd = item.downcast::<PyDict>()?;
+            rings.push(RingSpec {
+                id: req(rd, "id")?.extract()?,
+                space: parse_space(&req(rd, "space")?.extract::<String>()?)?,
+                stages: req(rd, "stages")?.extract()?,
+                bytes_per_stage: req(rd, "bytes_per_stage")?.extract()?,
+                full_barrier: req(rd, "full_barrier")?.extract()?,
+                empty_barrier: req(rd, "empty_barrier")?.extract()?,
+                producer_role: req(rd, "producer_role")?.extract()?,
+                consumer_role: req(rd, "consumer_role")?.extract()?,
+            });
+        }
+    }
+    let mut ops = Vec::new();
+    if let Some(list) = d.get_item("ops")?.filter(|v| !v.is_none()) {
+        for item in list.downcast::<PyList>()?.iter() {
+            ops.push(parse_op(item.downcast::<PyDict>()?)?);
+        }
+    }
+    Ok(KernelSchedule {
+        name: req(d, "name")?.extract()?,
+        family: parse_family(&req(d, "family")?.extract::<String>()?)?,
+        variant: parse_variant(&req(d, "variant")?.extract::<String>()?)?,
+        precision: parse_precision(&req(d, "precision")?.extract::<String>()?)?,
+        grid: req(d, "grid")?.extract()?,
+        block: req(d, "block")?.extract()?,
+        cluster: opt_or(d, "cluster", [1, 1, 1])?,
+        cta_group: opt_or(d, "cta_group", 1)?,
+        roles,
+        views,
+        barriers,
+        rings,
+        ops,
+        requires_gradient_barrier: opt_or(d, "requires_gradient_barrier", false)?,
+    })
+}
+
+/// Verifies `schedule` against `target`'s `TargetCapabilities` using the Aeneas-clean certifying
+/// core, derives `operand_dims`/`output_dims` mechanically, and computes resource occupancy budget.
+#[pyfunction]
+#[pyo3(signature = (schedule, target, per_program_work=None, serial_consumers=None, serial_ahead=0.0))]
+fn schedule_verify_and_plan<'py>(
+    py: Python<'py>,
+    schedule: &Bound<'_, PyDict>,
+    target: &Bound<'_, PyAny>,
+    per_program_work: Option<PyRef<'_, PyWork>>,
+    serial_consumers: Option<i64>,
+    serial_ahead: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sched = parse_schedule(schedule)?;
+    let handle = extract_target(target)?;
+    let spec = handle.priced.spec();
+    let caps = TargetCapabilities::from_target_spec(spec);
+    let report = verify_schedule(&sched, caps)
+        .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?;
+    let budget = plan_resources(&sched, spec, report.peak_tmem_columns);
+    let dims = sched.derive_dims();
+    let serial = match serial_consumers {
+        Some(c) => {
+            if c <= 0 {
+                return Err(val_err("serial_consumers must be >= 1"));
+            }
+            if !serial_ahead.is_finite() || serial_ahead < 0.0 {
+                return Err(val_err("serial_ahead must be finite and non-negative"));
+            }
+            Some(Serial {
+                consumers: c,
+                ahead: serial_ahead,
+            })
+        }
+        None => None,
+    };
+    let seconds = per_program_work
+        .map(|w| price_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial));
+
+    let out = PyDict::new(py);
+    out.set_item("smem_bytes", report.smem_bytes)?;
+    out.set_item("peak_tmem_columns", report.peak_tmem_columns)?;
+    out.set_item("num_outputs", report.num_outputs)?;
+    out.set_item("num_operands", report.num_operands)?;
+    out.set_item("remat_barriers_seen", report.remat_barriers_seen)?;
+    out.set_item("estimated_regs_per_thread", budget.estimated_regs_per_thread)?;
+    out.set_item("threads_per_block", budget.threads_per_block)?;
+    out.set_item("resident_blocks_per_sm", budget.resident_blocks_per_sm)?;
+    out.set_item("wave_size", budget.wave_size)?;
+    out.set_item("operand_dims", dims.operand_dims)?;
+    out.set_item("output_dims", dims.output_dims)?;
+    out.set_item("launch_seconds", seconds)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (tile_m, tile_n, tile_k, stages, elem_bytes, min_tile, target))]
+fn schedule_derive_fitting_tile<'py>(
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    stages: u32,
+    elem_bytes: u64,
+    min_tile: u32,
+    target: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let py = target.py();
+    let handle = extract_target(target)?;
+    let caps = TargetCapabilities::from_target_spec(handle.priced.spec());
+    match derive_fitting_tile(tile_m, tile_n, tile_k, stages, elem_bytes, min_tile, caps) {
+        Some(t) => {
+            let d = PyDict::new(py);
+            d.set_item("tile_m", t.tile_m)?;
+            d.set_item("tile_n", t.tile_n)?;
+            d.set_item("tile_k", t.tile_k)?;
+            d.set_item("stages", t.stages)?;
+            d.set_item("smem_bytes", t.smem_bytes)?;
+            Ok(Some(d))
+        }
+        None => Ok(None),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (stages, total_tiles, consumers=2, in_flight=None, masked_tile_mask=0b0101))]
+fn schedule_model_check_protocols<'py>(
+    py: Python<'py>,
+    stages: u8,
+    total_tiles: u8,
+    consumers: u8,
+    in_flight: Option<u8>,
+    masked_tile_mask: u8,
+) -> PyResult<Bound<'py, PyDict>> {
+    let eff_in_flight = in_flight.unwrap_or_else(|| stages.saturating_sub(1).min(1));
+    let ring = model_check_ring_protocol(stages, total_tiles).map_err(val_err)?;
+    let tmem = model_check_2cta_tmem_protocol().map_err(val_err)?;
+    let masked = model_check_masked_participant_drain(stages, total_tiles, masked_tile_mask)
+        .map_err(val_err)?;
+    let remat = model_check_gradient_remat_barrier(stages, total_tiles).map_err(val_err)?;
+    let multi = model_check_multi_consumer_inflight_ring(
+        stages,
+        consumers,
+        eff_in_flight,
+        total_tiles,
+    )
+    .map_err(val_err)?;
+    let out = PyDict::new(py);
+    out.set_item("ring_states", ring)?;
+    out.set_item("tmem_2cta_states", tmem)?;
+    out.set_item("masked_drain_states", masked)?;
+    out.set_item("gradient_remat_states", remat)?;
+    out.set_item("multi_consumer_inflight_states", multi)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, weights, programs=1, floor=None))]
+fn schedule_role_registers(
+    target: &Bound<'_, PyAny>,
+    weights: Vec<f64>,
+    programs: u32,
+    floor: Option<u32>,
+) -> PyResult<Vec<u32>> {
+    let mp = extract_mp(target)?;
+    role_registers(&mp, &weights, programs, floor).map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, weights, programs=1, floor=None))]
+fn schedule_role_split_holds(
+    target: &Bound<'_, PyAny>,
+    weights: Vec<f64>,
+    programs: u32,
+    floor: Option<u32>,
+) -> PyResult<bool> {
+    let mp = extract_mp(target)?;
+    Ok(role_split_holds(&mp, &weights, programs, floor))
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, consumers, programs=1, producer=None, joined=vec![]))]
+fn schedule_raised_registers(
+    target: &Bound<'_, PyAny>,
+    consumers: usize,
+    programs: u32,
+    producer: Option<u32>,
+    joined: Vec<(f64, usize)>,
+) -> PyResult<u32> {
+    let mp = extract_mp(target)?;
+    raised_registers(&mp, consumers, programs, producer, &joined).map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, warpgroups, programs=1))]
+fn schedule_entry_registers(
+    target: &Bound<'_, PyAny>,
+    warpgroups: u32,
+    programs: u32,
+) -> PyResult<u32> {
+    let mp = extract_mp(target)?;
+    Ok(entry_registers(&mp, warpgroups, programs))
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, threads, programs=1))]
+fn schedule_thread_share(
+    target: &Bound<'_, PyAny>,
+    threads: u32,
+    programs: u32,
+) -> PyResult<u32> {
+    let mp = extract_mp(target)?;
+    Ok(thread_share(&mp, threads, programs))
+}
+
+#[pyfunction]
+fn schedule_thread_programs(
+    target: &Bound<'_, PyAny>,
+    threads: u32,
+    registers: u32,
+) -> PyResult<u32> {
+    let mp = extract_mp(target)?;
+    Ok(thread_programs(&mp, threads, registers))
+}
+
+#[pyfunction]
+fn schedule_raise_ceiling(target: &Bound<'_, PyAny>) -> PyResult<u32> {
+    let mp = extract_mp(target)?;
+    raise_ceiling(&mp).map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, registers, warpgroups, consumers, programs=1))]
+fn schedule_stated_producer(
+    target: &Bound<'_, PyAny>,
+    registers: Option<u32>,
+    warpgroups: u32,
+    consumers: usize,
+    programs: u32,
+) -> PyResult<Option<u32>> {
+    let mp = extract_mp(target)?;
+    stated_producer(&mp, registers, warpgroups, consumers, programs).map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, registers, warpgroups, consumers, programs=1, needs=vec![]))]
+fn schedule_moves_registers(
+    target: &Bound<'_, PyAny>,
+    registers: Option<u32>,
+    warpgroups: u32,
+    consumers: u32,
+    programs: u32,
+    needs: Vec<u32>,
+) -> PyResult<bool> {
+    let mp = extract_mp(target)?;
+    Ok(moves_registers(&mp, registers, warpgroups, consumers, programs, &needs))
+}
+
+#[pyfunction]
+#[pyo3(signature = (block, programs, reserved_shared=1024))]
+fn schedule_program_shared(block: u64, programs: u32, reserved_shared: u64) -> u64 {
+    program_shared(block, programs, reserved_shared)
+}
+
+#[pyfunction]
+#[pyo3(signature = (most, shared, block, reserved_shared=1024))]
+fn schedule_shared_programs(most: u32, shared: u64, block: u64, reserved_shared: u64) -> u32 {
+    shared_programs(most, shared, block, reserved_shared)
+}
+
+#[pyfunction]
+#[pyo3(signature = (multiprocessors, rows, columns, column_tiles, row_tiles, grouped=false, cluster=1))]
+fn schedule_snake_band(
+    multiprocessors: u32,
+    rows: u32,
+    columns: u32,
+    column_tiles: u32,
+    row_tiles: u32,
+    grouped: bool,
+    cluster: u32,
+) -> u32 {
+    snake_band(
+        multiprocessors,
+        rows,
+        columns,
+        column_tiles,
+        row_tiles,
+        grouped,
+        cluster,
+    )
+}
+
+#[pyfunction]
+fn schedule_copied_rows(columns: u32, elem_bytes: u32) -> u32 {
+    copied_rows(columns, elem_bytes)
+}
+
+#[pyfunction]
+fn schedule_halved_blocks(width: u32, unit: u32) -> Vec<u32> {
+    halved_blocks(width, unit)
+}
+
+#[pyfunction]
+fn schedule_tmem_alloc_ncols(columns: u32) -> PyResult<u32> {
+    checked_tmem_alloc_ncols(columns).map_err(val_err)
+}
+
+#[pyfunction]
+fn schedule_widest_swizzle_bytes(columns: u32, elem_bits: u32) -> u32 {
+    widest_swizzle_bytes(columns, elem_bits)
+}
+
+#[pyfunction]
+fn schedule_allocated_smem(sizes: Vec<u64>) -> u64 {
+    allocated_smem(&sizes)
+}
+
+#[pyfunction]
+fn schedule_peak_registers(
+    carried_words: f64,
+    phase_words: Vec<f64>,
+    overhead: u32,
+) -> PyResult<u32> {
+    if !carried_words.is_finite() || carried_words < 0.0 {
+        return Err(val_err("carried_words must be finite and non-negative"));
+    }
+    if phase_words.iter().any(|&w| !w.is_finite() || w < 0.0) {
+        return Err(val_err("phase_words entries must be finite and non-negative"));
+    }
+    Ok(peak_registers(carried_words, &phase_words, overhead))
+}
+
+#[pyfunction]
+#[pyo3(signature = (registers, consumers, producer, step, joined=vec![]))]
+fn schedule_register_allocation(
+    registers: u32,
+    consumers: u32,
+    producer: u32,
+    step: u32,
+    joined: Vec<(f64, u32)>,
+) -> PyResult<u64> {
+    if joined.iter().any(|&(w, _)| !w.is_finite() || w < 0.0) {
+        return Err(val_err("joined register weights must be finite and non-negative"));
+    }
+    Ok(register_allocation(registers, consumers, producer, step, &joined))
+}
+
+#[pyfunction]
+fn schedule_address_registers(tiles: Vec<(usize, u32, u32)>) -> u32 {
+    address_registers(&tiles)
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, current_cap, top, stated_cap=None))]
+fn schedule_producers_stepped(
+    target: &Bound<'_, PyAny>,
+    current_cap: Option<u32>,
+    top: u32,
+    stated_cap: Option<u32>,
+) -> PyResult<Option<u32>> {
+    let mp = extract_mp(target)?;
+    producers_stepped(&mp, current_cap, top, stated_cap).map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target,
+    block_shared,
+    reserved_shared,
+    warpgroups,
+    has_separate_producer,
+    budgets_registers,
+    entry_floor,
+    most_programs,
+    floor_stages,
+    stage_shared_bytes,
+    fixed_programs=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn schedule_select_launch_plan(
+    target: &Bound<'_, PyAny>,
+    block_shared: u64,
+    reserved_shared: u64,
+    warpgroups: u32,
+    has_separate_producer: bool,
+    budgets_registers: bool,
+    entry_floor: u32,
+    most_programs: u32,
+    floor_stages: u32,
+    stage_shared_bytes: Vec<u64>,
+    fixed_programs: Option<u32>,
+) -> PyResult<Option<(u32, u32, u64)>> {
+    let mp = extract_mp(target)?;
+    Ok(select_launch_plan(
+        &mp,
+        block_shared,
+        reserved_shared,
+        warpgroups,
+        has_separate_producer,
+        budgets_registers,
+        entry_floor,
+        most_programs,
+        fixed_programs,
+        floor_stages,
+        &stage_shared_bytes,
+    )
+    .map(|p| (p.stages, p.programs, p.shared_bytes)))
+}
+
+#[pyfunction]
+fn schedule_live_registers_tiles(
+    carried: Vec<(u32, u32, u32)>,
+    phases: Vec<Vec<(u32, u32, u32)>>,
+    overhead: u32,
+) -> u32 {
+    live_registers_tiles(&carried, &phases, overhead)
+}
+
+#[pyfunction]
+fn schedule_dq_strip_width(
+    adds_through_shared: bool,
+    operands_in_registers: bool,
+    width: u32,
+    elem_bits: u32,
+) -> u32 {
+    dq_strip_width(adds_through_shared, operands_in_registers, width, elem_bits)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target,
+    budgets_registers,
+    groups,
+    consumers,
+    register_step,
+    need,
+    producer_regs,
+    joined,
+    caps_by_residency,
+    producer_arg=None,
+    joined_needs=vec![],
+    moves=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn schedule_register_programs(
+    target: &Bound<'_, PyAny>,
+    budgets_registers: bool,
+    groups: u32,
+    consumers: u32,
+    register_step: u32,
+    need: u32,
+    producer_regs: u32,
+    joined: Vec<(f64, u32)>,
+    caps_by_residency: Vec<u32>,
+    producer_arg: Option<u32>,
+    joined_needs: Vec<u32>,
+    moves: Option<bool>,
+) -> PyResult<u32> {
+    if joined.iter().any(|&(w, _)| !w.is_finite() || w < 0.0) {
+        return Err(val_err(
+            "joined register weights must be finite and non-negative",
+        ));
+    }
+    let mp = extract_mp(target)?;
+    Ok(register_programs(
+        &mp,
+        budgets_registers,
+        groups,
+        consumers,
+        register_step,
+        need,
+        producer_regs,
+        producer_arg,
+        &joined,
+        &joined_needs,
+        moves,
+        &caps_by_residency,
+    ))
+}
+
+#[pyfunction]
+fn schedule_swizzle_columns(elem_bits: u32, swizzle: u32) -> u32 {
+    swizzle_columns(elem_bits, swizzle)
+}
+
+#[pyfunction]
+fn schedule_swizzle_for(elem_bits: u32, contractions: Vec<u32>) -> u32 {
+    swizzle_for(elem_bits, &contractions)
+}
+
+#[pyfunction]
+fn schedule_staged_address(row: u64, column_bytes: u64, row_bytes: u64, swizzle: u64) -> PyResult<u64> {
+    staged_address(row, column_bytes, row_bytes, swizzle).map_err(val_err)
+}
+
+#[pyfunction]
+fn schedule_wavefronts(addresses: Vec<u64>, width: u64) -> PyResult<u32> {
+    wavefronts(&addresses, width).map_err(val_err)
+}
+
+#[pyfunction]
+fn schedule_fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> PyResult<u32> {
+    fragment_swizzle(rows, columns, itemsize).map_err(val_err)
+}
+
+pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(schedule_verify_and_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_derive_fitting_tile, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_model_check_protocols, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_role_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_role_split_holds, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_raised_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_entry_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_thread_share, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_thread_programs, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_raise_ceiling, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_stated_producer, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_moves_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_program_shared, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_shared_programs, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_snake_band, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_copied_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_halved_blocks, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_tmem_alloc_ncols, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_widest_swizzle_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_allocated_smem, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_peak_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_live_registers_tiles, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_dq_strip_width, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_register_programs, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_register_allocation, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_address_registers, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_producers_stepped, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_select_launch_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_swizzle_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_swizzle_for, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_staged_address, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_wavefronts, m)?)?;
+    m.add_function(wrap_pyfunction!(schedule_fragment_swizzle, m)?)?;
+    Ok(())
+}

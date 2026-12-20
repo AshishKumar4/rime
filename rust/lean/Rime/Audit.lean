@@ -15,6 +15,13 @@ import Rime.Canon.Hex
 import Rime.Canon.Schema
 import Rime.Canon.Reach
 import Rime.Canon.Reaches
+import Rime.Ptx.Ir
+import Rime.Ptx.Legalize
+import Rime.Ptx.Reduction
+import Rime.Ptx.Tma
+import Rime.Schedule.Plan
+import Rime.Schedule.Protocol
+import Rime.Schedule.Verify
 import Rime.Xla.Wire
 import Rime.Xla.Plan
 import Rime.Xla.Compile
@@ -72,12 +79,14 @@ structure Guarantee where
   trusts : List Name := []
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
-def extracted : List Name := [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeXla, `Rime.Models.Std]
+def extracted : List Name :=
+  [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
   [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
-    `RimeCanon.TypesExternal, `RimeXla.FunsExternal, `Rime.Models.Std]
+    `RimeCanon.TypesExternal, `RimeSchedule.FunsExternal, `RimePtx.FunsExternal,
+    `RimeXla.FunsExternal, `Rime.Models.Std]
 
 /-- Lean's own axioms: the only ones a guarantee may rest on. -/
 def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -658,6 +667,149 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.work.mode_work_field, proof := `Rime.Facts.mode_work_field_spec
     domain := "every mode"
     trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] },
+  -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
+  { entry := `rime_ptx.codegen.ir.encode_smem_matrix_desc,
+    proof := `Rime.Ptx.encode_smem_matrix_desc_spec
+    domain := "every SMEM start, lbo, sbo, base offset and swizzle: disjoint 64-bit Hopper wgmma fields with version bit 46 clear" },
+  { entry := `rime_ptx.codegen.ir.encode_tcgen05_smem_desc,
+    proof := `Rime.Ptx.encode_tcgen05_smem_desc_spec
+    domain := "every SMEM start, lbo, sbo, base offset and swizzle: disjoint 64-bit Blackwell tcgen05 fields with version bit 46 set" },
+  { entry := `rime_ptx.codegen.ir.encode_tcgen05_idesc_major,
+    proof := `Rime.Ptx.encode_tcgen05_idesc_major_spec
+    domain := "every MmaDType, tile_m, tile_n and major flags: disjoint 32-bit Blackwell instruction descriptor fields" },
+  { entry := `rime_ptx.codegen.ir.hopper_setmaxnreg_budgets,
+    proof := `Rime.Ptx.hopper_setmaxnreg_budgets_spec
+    domain := "every total_wgs and prod_wgs: 8-aligned [24,40]x[24,232] budgets fitting Hopper's 65,536-register CTA pool" },
+  { entry := `rime_ptx.codegen.ir.checked_align_up,
+    proof := `Rime.Ptx.checked_align_up_spec
+    domain := "every val and align: exact least aligned power-of-two multiple, none on non-pow2 or u32 overflow" },
+  { entry := `rime_ptx.codegen.ir.is_valid_ptx_symbol,
+    proof := `Rime.Ptx.is_valid_ptx_symbol_spec
+    domain := "every string: exact NVIDIA PTX ISA §4.4 identifier decision procedure"
+    trusts := [`core.str.Str.as_bytes, `core.num.U8.is_ascii_alphabetic,
+      `core.num.U8.is_ascii_alphanumeric] },
+  { entry := `rime_ptx.codegen.legalize.isa_family_for,
+    proof := `Rime.Ptx.isa_family_for_spec
+    domain := "every TargetSm: exact NVIDIA ISA family without silently promoting non-arch-accelerated SM90+/SM100+/SM120+" },
+  { entry := `rime_ptx.codegen.legalize.dtype_supported_on,
+    proof := `Rime.Ptx.dtype_supported_on_spec
+    domain := "every TargetSm and MmaDType: exact NVIDIA hardware tensor-core dtype legality"
+    runs := [`rime_ptx.codegen.legalize.isa_family_for] },
+  { entry := `rime_ptx.codegen.legalize.legalize_nvidia_request_with_facts,
+    proof := `Rime.Ptx.legalize_nvidia_request_with_facts_sound
+    domain := "every IsaRequest and NvidiaTargetFacts: panic-free; every accepted LegalizedIsaPlan satisfies SM, thread, SMEM, TMEM, TMA, PDL, CLC, cluster, 2-CTA, dtype and MMA tile invariants"
+    runs := [`rime_ptx.codegen.legalize.isa_family_for,
+      `rime_ptx.codegen.legalize.dtype_supported_on] },
+  { entry := `rime_ptx.codegen.reduction.validate_reduction_spec,
+    proof := `Rime.Ptx.validate_reduction_spec_sound
+    domain := "every ReductionSpec: panic-free; accepted layout has warp-aligned threads in [32,1024], 128B-aligned SMEM, legal weight/bias/epilogue and SM89+ FP8 support"
+    runs := [`rime_ptx.codegen.legalize.dtype_supported_on] },
+  { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
+    proof := `Rime.Ptx.validate_tma_tiled_spec_sound
+    domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"
+    runs := [`rime_ptx.codegen.tma.target_supports_tma] },
+  { entry := `rime_ptx.codegen.tma.TmaTiledSpec.encode_wire,
+    proof := `Rime.Ptx.tma_encode_wire_spec
+    domain := "every TmaTiledSpec: panic-free canonical 136-byte little-endian frame" },
+  { entry := `rime_ptx.codegen.tma.TmaTiledSpec.decode_wire,
+    proof := `Rime.Ptx.tma_decode_wire_spec
+    domain := "every byte slice: panic-free; rejects wrong length, invalid discriminants and non-canonical unused slots" },
+  { entry := `rime_ptx.codegen.tma.TmaTiledSpec.decode_wire,
+    proof := `Rime.Ptx.tma_wire_roundtrip
+    domain := "every canonical TmaTiledSpec: decode_wire (encode_wire spec) = Ok spec"
+    runs := [`rime_ptx.codegen.tma.TmaTiledSpec.encode_wire] },
+  { entry := `rime_ptx.codegen.tma.encode_param_bindings,
+    proof := `Rime.Ptx.encode_param_bindings_spec
+    domain := "every KernelParamBinding slice fitting in usize: rejects >65535 bindings and emits exact canonical byte length" },
+  { entry := `rime_ptx.codegen.tma.decode_param_bindings,
+    proof := `Rime.Ptx.decode_param_bindings_spec
+    domain := "every byte slice: panic-free; rejects truncation, unknown tags and trailing bytes, with exact frame length on Ok" },
+  { entry := `rime_ptx.codegen.tma.decode_param_bindings,
+    proof := `Rime.Ptx.param_bindings_wire_roundtrip
+    domain := "every canonical KernelParamBinding slice fitting in u16 count and usize bytes: decode_param_bindings (encode_param_bindings bs) = Ok bs with exact count, tags, order and payloads"
+    runs := [`rime_ptx.codegen.tma.encode_param_bindings] },
+  { entry := `rime_ptx.codegen.tma.decode_param_bindings,
+    proof := `Rime.Ptx.decode_param_bindings_rejects_invalid_first_tag
+    domain := "every non-empty binding frame whose first binding tag is >= 8: decode_param_bindings returns Err (UnknownBindingTag tag)" },
+  -- Stage 3 schedule planning, static verifier, and unbounded Rule 4 GPU async protocol LTS (`rime-schedule`).
+  { entry := `rime_schedule.plan.checked_tmem_alloc_ncols,
+    proof := `Rime.Schedule.checked_tmem_alloc_ncols_spec
+    domain := "every columns: u32: exact smallest power of two >= max(32, columns) or 0, Err iff > 2^31"
+    trusts := [`core.num.U32.checked_next_power_of_two] },
+  { entry := `rime_schedule.plan.tmem_alloc_ncols,
+    proof := `Rime.Schedule.tmem_alloc_ncols_spec
+    domain := "every columns: u32: panic-free power of two in [32, 2^31] or 0"
+    trusts := [`core.num.U32.checked_next_power_of_two] },
+  { entry := `rime_schedule.plan.widest_swizzle_bytes,
+    proof := `Rime.Schedule.widest_swizzle_bytes_spec
+    domain := "every columns and elem_bits: panic-free maximal TMA swizzle width in {16,32,64,128}"
+    trusts := [`core.num.U64.saturating_mul] },
+  { entry := `rime_schedule.plan.program_shared,
+    proof := `Rime.Schedule.program_shared_spec
+    domain := "every block, programs and reserved_shared: panic-free exact per-CTA SMEM allowance" },
+  { entry := `rime_schedule.plan.shared_programs,
+    proof := `Rime.Schedule.shared_programs_spec
+    domain := "every most, shared, block and reserved_shared: panic-free exact resident CTA count <= most" },
+  { entry := `rime_schedule.plan.shared_programs,
+    proof := `Rime.Schedule.program_shared_galois
+    domain := "every 1 <= p <= most and SMEM budgets: exact Galois adjunction between program_shared and shared_programs"
+    runs := [`rime_schedule.plan.program_shared] },
+  { entry := `rime_schedule.plan.live_registers_tiles,
+    proof := `Rime.Schedule.live_registers_tiles_spec
+    domain := "every carried tiles, phases and overhead: panic-free register estimate >= overhead"
+    trusts := [`core.num.U128.saturating_mul] },
+  { entry := `rime_schedule.plan.peak_live_register_words,
+    proof := `Rime.Schedule.peak_live_register_words_spec
+    domain := "every interval arrays and baseline: panic-free peak register-word count >= baseline" },
+  { entry := `rime_schedule.plan.derive_fitting_tile,
+    proof := `Rime.Schedule.derive_fitting_tile_spec
+    domain := "every tile, stages, elem_bytes, min_tile and capabilities: unbounded termination, panic-free, and exact SMEM fit <= max_smem_bytes" },
+  { entry := `rime_schedule.plan.staged_address,
+    proof := `Rime.Schedule.staged_address_spec
+    domain := "every row, column_bytes, row_bytes and swizzle: panic-free exact TMA Swizzle<B,4,3> XOR address" },
+  { entry := `rime_schedule.plan.staged_address,
+    proof := `Rime.Schedule.staged_address_injective
+    domain := "every two byte coordinates within row_bytes: TMA XOR swizzle is an involution and collision-free (injective)" },
+  { entry := `rime_schedule.plan.wavefronts,
+    proof := `Rime.Schedule.wavefronts_spec
+    domain := "every address slice (len + 32 <= usize::MAX) and width: panic-free bank-conflict pass count" },
+  { entry := `rime_schedule.protocol.hardware_phase_bit,
+    proof := `Rime.Schedule.hardware_phase_bit_spec
+    domain := "every logical epoch: u64: exact 1-bit mbarrier parity epoch % 2" },
+  { entry := `rime_schedule.protocol.RingLtsConfig.validate,
+    proof := `Rime.Schedule.ring_lts_config_validate_spec
+    domain := "every RingLtsConfig: panic-free exact configuration legality" },
+  { entry := `rime_schedule.protocol.RingLtsState.initial,
+    proof := `Rime.Schedule.ring_lts_state_initial_spec
+    domain := "every RingLtsConfig: panic-free; Ok state establishes unbounded ReachableInv" },
+  { entry := `rime_schedule.protocol.is_terminal,
+    proof := `Rime.Schedule.is_terminal_spec
+    domain := "every RingLtsState: panic-free exact clean termination predicate" },
+  { entry := `rime_schedule.protocol.step_ring_lts,
+    proof := `Rime.Schedule.step_ring_lts_preserves_inv
+    domain := "every reachable state and ProtocolAction: panic-free preservation of ReachableInv (empty_epoch <= full_epoch <= empty_epoch + 1, 1-bit parity losslessness, exact multi-consumer arrivals, zero slot races, TMEM lifecycle)" },
+  { entry := `rime_schedule.protocol.next_enabled_action,
+    proof := `Rime.Schedule.next_enabled_action_progress
+    domain := "every reachable non-terminal state and next_masked bit: unbounded constructive deadlock-freedom producing an action accepted by step_ring_lts preserving ReachableInv"
+    runs := [`rime_schedule.protocol.is_terminal, `rime_schedule.protocol.step_ring_lts] },
+  { entry := `rime_schedule.protocol.verify_protocol_trace,
+    proof := `Rime.Schedule.verify_protocol_trace_sound
+    domain := "every RingLtsConfig and ProtocolAction trace: panic-free; Ok ends in a reachable terminal state"
+    runs := [`rime_schedule.protocol.is_terminal] },
+  { entry := `rime_schedule.verify.verify_schedule,
+    proof := `Rime.Schedule.verify_schedule_sound
+    domain := "every KernelSchedule and TargetCapabilities: Ok report certifies valid geometry, SMEM & peak TMEM bounds, positive outputs, gradient remat barrier, ValidBarriers, ValidRings, exact per-slot arrival/tx/phase/wait-before-consume BarrierTraceOk & BarrierSlotBounds, and ExitBarrierClean (balanced scopes, zero pending arrivals/tx, zero unreleased slots, zero leaked TMEM)"
+    trusts := [`core.num.U64.saturating_mul,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1,
+      `core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+      `core.option.Option.Insts.CoreOpsTry_traitTry.branch.match_1,
+      `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual,
+      `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual.match_1,
+      `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual.match_3,
+      `alloc.string.String.is_empty,
+      `alloc.vec.Vec.pop,
+      `alloc.vec.Vec.truncate] },
   -- Stage 5 in-process XLA:GPU static library (`rime-xla`) and shared BF16 GEMM grid derivation:
   { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
     proof := `Rime.Xla.arch_suffix_from_u8_opt_spec

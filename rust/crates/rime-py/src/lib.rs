@@ -4,10 +4,12 @@
 mod algebra_proofs_py;
 mod algebra_py;
 mod canon_py;
+mod codegen_py;
 mod facts_py;
 mod native_algebra_py;
 mod online_cal_py;
 mod remat_py;
+mod schedule_py;
 mod sharding_py;
 
 use std::ffi::c_void;
@@ -379,7 +381,7 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
 /// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0))]
+#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0, abi_spec=None))]
 fn install_verified_image(
     cubin: &[u8],
     recipe_key_hex: &str,
@@ -390,9 +392,10 @@ fn install_verified_image(
     frame_bytes: u32,
     uses_pdl: bool,
     required_features: u32,
+    abi_spec: Option<&[u8]>,
 ) -> PyResult<String> {
     let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
-    let entry = ImageEntry::new(
+    let entry = ImageEntry::new_with_abi(
         cubin.to_vec(),
         parse_hash32(recipe_key_hex)?,
         sm,
@@ -402,6 +405,7 @@ fn install_verified_image(
         required_features,
         reg_count,
         frame_bytes,
+        abi_spec.map_or_else(Vec::new, <[u8]>::to_vec),
     );
     let installed = registry::install_entry(entry).map_err(val_err)?;
     Ok(to_hex(&installed))
@@ -522,6 +526,23 @@ fn launch_record_to_py_dict<'py>(
     ed.set_item("frame_bytes", record.frame_bytes)?;
     ed.set_item("uses_pdl", record.uses_pdl)?;
     ed.set_item("required_features", record.required_features)?;
+    ed.set_item("abi_spec", PyBytes::new(py, &record.abi_spec))?;
+    if !record.abi_spec.is_empty() {
+        let abi = rime_ptx::codegen::abi::decode_formal_abi(&record.abi_spec).map_err(val_err)?;
+        ed.set_item("param_signature", abi.param_signature())?;
+        ed.set_item(
+            "required_block",
+            (abi.required_block[0], abi.required_block[1], abi.required_block[2]),
+        )?;
+        ed.set_item(
+            "required_cluster",
+            (abi.required_cluster[0], abi.required_cluster[1], abi.required_cluster[2]),
+        )?;
+    } else {
+        ed.set_item("param_signature", Vec::<String>::new())?;
+        ed.set_item("required_block", (0u32, 0u32, 0u32))?;
+        ed.set_item("required_cluster", (0u32, 0u32, 0u32))?;
+    }
     Ok(ed)
 }
 
@@ -718,5 +739,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     native_algebra_py::register_native_algebra(m)?;
     remat_py::register_remat(m)?;
     sharding_py::register_sharding(m)?;
+    schedule_py::register_schedule(m)?;
+    codegen_py::register_codegen(m)?;
     Ok(())
 }

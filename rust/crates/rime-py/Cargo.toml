@@ -23,6 +23,7 @@ rime-facts = { path = "../rime-facts" }
 rime-ffi = { path = "../rime-ffi" }
 rime-highs = { path = "../rime-highs" }
 rime-ptx = { path = "../rime-ptx" }
+rime-schedule = { path = "../rime-schedule" }
 pyo3.workspace = true
 
 [build-dependencies]

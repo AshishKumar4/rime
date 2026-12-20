@@ -1,0 +1,672 @@
+//! Real offline `ptxas` + ELF64 `.nv.info` zero-spill certification across ALL Stage 4 PTX
+//! codegen families (`reduction`, `gemm`, `attention` fwd & bwd, `recurrence`) and ALL supported
+//! NVIDIA GPU architectures (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`).
+//!
+//! Resolves `ptxas` strictly from `DEW_PTXAS` or `PATH` (zero hardcoded fleet paths). When
+//! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
+
+use std::path::{Path, PathBuf};
+
+use rime_facts::TargetSm;
+use rime_ptx::codegen::attention::{
+    AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
+};
+use rime_ptx::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
+use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
+use rime_ptx::codegen::recurrence::{
+    DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
+};
+use rime_ptx::codegen::reduction::{
+    ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
+};
+use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
+
+fn resolve_ptxas() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("DEW_PTXAS")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        assert!(
+            path.is_file(),
+            "DEW_PTXAS points to non-existent binary: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        let exe = if cfg!(windows) { "ptxas.exe" } else { "ptxas" };
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join(exe);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
+        panic!("DEW_REQUIRE_PTXAS=1 set, but no ptxas binary found in DEW_PTXAS or PATH");
+    }
+    None
+}
+
+fn ptxas_supports_target(version: (u32, u32, u32), sm: TargetSm) -> bool {
+    match sm {
+        TargetSm::Sm103a | TargetSm::Sm121a => version >= (12, 9, 0),
+        TargetSm::Sm100a | TargetSm::Sm120a => version >= (12, 8, 0),
+        TargetSm::Sm90a => version >= (12, 0, 0),
+        _ => true,
+    }
+}
+
+fn scratch_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("DEW_PTXAS_SCRATCH")
+        && !dir.is_empty()
+    {
+        let p = PathBuf::from(dir);
+        std::fs::create_dir_all(&p).expect("create DEW_PTXAS_SCRATCH");
+        return p;
+    }
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&p).expect("create CARGO_TARGET_TMPDIR");
+    p
+}
+
+fn check_clean_cubin(
+    label: &str,
+    ptx: &str,
+    sm: TargetSm,
+    expected_symbol: &str,
+    ptxas: &Path,
+    scratch: &Path,
+    failures: &mut Vec<String>,
+) {
+    let assembled = match assemble_ptx(ptx, sm, ptxas, scratch, &[]) {
+        Ok(a) => a,
+        Err(err) => {
+            let short = err.to_string();
+            let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
+            eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
+            failures.push(format!("{label} ({sm}): {first_lines}"));
+            return;
+        }
+    };
+    if !assembled.info.is_executable() {
+        failures.push(format!(
+            "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
+            assembled.info.elf_type
+        ));
+        return;
+    }
+    let Some(entry) = assembled
+        .info
+        .kernels
+        .iter()
+        .find(|k| k.name == expected_symbol)
+    else {
+        failures.push(format!(
+            "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
+            assembled.info.kernels
+        ));
+        return;
+    };
+    if !entry.is_kernel_entry || !entry.has_text {
+        failures.push(format!(
+            "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
+        ));
+        return;
+    }
+    if !entry.has_regcount || entry.registers == 0 {
+        failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
+        return;
+    }
+    if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
+        let msg = format!(
+            "{label} ({sm}): register spill frame_bytes={} min_stack_bytes={} (regs={}) notes={:?}",
+            entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
+        );
+        eprintln!("[PTXAS SPILL] {msg}");
+        failures.push(msg);
+        return;
+    }
+    let bad_notes: Vec<_> = assembled
+        .notes
+        .iter()
+        .filter(|n| n.code == "C7507")
+        .collect();
+    if !bad_notes.is_empty() {
+        failures.push(format!(
+            "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
+        ));
+        return;
+    }
+    eprintln!(
+        "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
+        label,
+        sm,
+        entry.name,
+        entry.registers,
+        entry.frame_bytes,
+        entry.static_smem_bytes,
+        assembled.notes.len()
+    );
+}
+
+#[test]
+fn ptxas_certifies_reduction_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm86,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let pdl = matches!(
+            sm,
+            TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+        );
+        let specs = [
+            (
+                "rmsnorm_bf16_fast",
+                ReductionSpec {
+                    target_sm: sm,
+                    kind: ReductionKind::RmsNorm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    epilogue: ReductionEpilogue::Plain,
+                    has_weight: true,
+                    has_bias: false,
+                    has_residual: true,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 256,
+                    row_width_hint: 4096,
+                },
+            ),
+            (
+                "rmsnorm_bf16_silu_gate",
+                ReductionSpec {
+                    target_sm: sm,
+                    kind: ReductionKind::RmsNorm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    epilogue: ReductionEpilogue::SiluGate,
+                    has_weight: true,
+                    has_bias: false,
+                    has_residual: false,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 256,
+                    row_width_hint: 4096,
+                },
+            ),
+            (
+                "layernorm_f32_accurate",
+                ReductionSpec {
+                    target_sm: sm,
+                    kind: ReductionKind::LayerNorm,
+                    io_dtype: ReductionIoDType::F32,
+                    epilogue: ReductionEpilogue::Plain,
+                    has_weight: true,
+                    has_bias: true,
+                    has_residual: true,
+                    accurate: true,
+                    uses_pdl: false,
+                    threads_per_block: 256,
+                    row_width_hint: 4096,
+                },
+            ),
+            (
+                "softmax_bf16_fast",
+                ReductionSpec {
+                    target_sm: sm,
+                    kind: ReductionKind::RowSoftmax,
+                    io_dtype: ReductionIoDType::Bf16,
+                    epilogue: ReductionEpilogue::Plain,
+                    has_weight: false,
+                    has_bias: false,
+                    has_residual: false,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 128,
+                    row_width_hint: 1024,
+                },
+            ),
+        ];
+        for (tag, spec) in specs {
+            let generated = emit_reduction_kernel(spec).expect("emit reduction");
+            let sym = &generated.module.kernels[0].name;
+            check_clean_cubin(tag, &generated.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+        }
+        if matches!(
+            sm,
+            TargetSm::Sm89
+                | TargetSm::Sm90a
+                | TargetSm::Sm100a
+                | TargetSm::Sm103a
+                | TargetSm::Sm120a
+        ) {
+            let fp8 = emit_reduction_kernel(ReductionSpec {
+                target_sm: sm,
+                kind: ReductionKind::RmsNorm,
+                io_dtype: ReductionIoDType::Bf16,
+                epilogue: ReductionEpilogue::RowQuantizeFp8E4M3,
+                has_weight: true,
+                has_bias: false,
+                has_residual: false,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 256,
+                row_width_hint: 4096,
+            })
+            .expect("emit fp8 rmsnorm");
+            let sym = &fp8.module.kernels[0].name;
+            check_clean_cubin(
+                "rmsnorm_bf16_fp8_quant",
+                &fp8.ptx_text,
+                sm,
+                sym,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "reduction ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_certifies_gemm_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    let cases = [
+        (
+            "gemm_bf16_sm80",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_sm80".into(),
+                target_sm: TargetSm::Sm80,
+                dtype: MmaDType::Bf16,
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            },
+        ),
+        (
+            "gemm_bf16_sm89",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_sm89".into(),
+                target_sm: TargetSm::Sm89,
+                dtype: MmaDType::Bf16,
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            },
+        ),
+        (
+            "gemm_bf16_sm90a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_sm90a".into(),
+                target_sm: TargetSm::Sm90a,
+                dtype: MmaDType::Bf16,
+                tile_m: 128,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 3,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                swizzle: SwizzleMode::B128,
+            },
+        ),
+        (
+            "gemm_fp8_sm90a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_fp8_sm90a".into(),
+                target_sm: TargetSm::Sm90a,
+                dtype: MmaDType::F8E4M3,
+                tile_m: 128,
+                tile_n: 128,
+                tile_k: 128,
+                stages: 3,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                swizzle: SwizzleMode::B128,
+            },
+        ),
+        (
+            "gemm_bf16_1cta_sm100a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_1cta_sm100a".into(),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m: 128,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 3,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                swizzle: SwizzleMode::B128,
+            },
+        ),
+        (
+            "gemm_bf16_2cta_sm100a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_2cta_sm100a".into(),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m: 256,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 3,
+                cluster_ctas: 2,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: true,
+                uses_pdl: true,
+                swizzle: SwizzleMode::B128,
+            },
+        ),
+        (
+            "gemm_nvfp4_sm100a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_nvfp4_sm100a".into(),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::NvFp4,
+                tile_m: 128,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 3,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                swizzle: SwizzleMode::B32,
+            },
+        ),
+        (
+            "gemm_bf16_2cta_sm103a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_2cta_sm103a".into(),
+                target_sm: TargetSm::Sm103a,
+                dtype: MmaDType::Bf16,
+                tile_m: 256,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 3,
+                cluster_ctas: 2,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: true,
+                uses_pdl: true,
+                swizzle: SwizzleMode::B128,
+            },
+        ),
+        (
+            "gemm_mxfp4_sm103a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_mxfp4_sm103a".into(),
+                target_sm: TargetSm::Sm103a,
+                dtype: MmaDType::MxFp4,
+                tile_m: 128,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 3,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                swizzle: SwizzleMode::B32,
+            },
+        ),
+        (
+            "gemm_bf16_sm120a",
+            GemmCodegenSpec {
+                symbol: "rime_gemm_bf16_sm120a".into(),
+                target_sm: TargetSm::Sm120a,
+                dtype: MmaDType::Bf16,
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            },
+        ),
+    ];
+
+    for (label, spec) in cases {
+        if !ptxas_supports_target(fp.version, spec.target_sm) {
+            continue;
+        }
+        let generated = emit_gemm_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(
+            label,
+            &generated.ptx_text,
+            spec.target_sm,
+            &spec.symbol,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+    assert!(failures.is_empty(), "gemm ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    let fwd_cases = [
+        ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
+        ("attn_fwd_sm90a", TargetSm::Sm90a, 64, 64, 128, 2, 1, false, SwizzleMode::B128),
+        ("attn_fwd_1cta_sm100a", TargetSm::Sm100a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
+        ("attn_fwd_2cta_sm100a", TargetSm::Sm100a, 256, 64, 128, 2, 2, true, SwizzleMode::B128),
+        ("attn_fwd_1cta_sm103a", TargetSm::Sm103a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
+        ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
+    ];
+    for (label, sm, bq, bkv, hd, stages, cluster, g2, swz) in fwd_cases {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: bq,
+            block_kv: bkv,
+            head_dim: hd,
+            stages,
+            cluster_ctas: cluster,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: g2,
+            uses_pdl: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a),
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 4,
+            swizzle: swz,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(
+            label,
+            &generated.ptx_text,
+            sm,
+            &spec.symbol,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+
+    if ptxas_supports_target(fp.version, TargetSm::Sm100a) {
+        let fp8_bkv16 = AttentionCodegenSpec {
+            symbol: "rime_attn_fwd_fp8_bkv16_sm100a".into(),
+            target_sm: TargetSm::Sm100a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::F8E4M3,
+            block_q: 128,
+            block_kv: 16,
+            head_dim: 128,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: true,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+        };
+        let generated = emit_attention_ptx(&fp8_bkv16)
+            .unwrap_or_else(|e| panic!("emit attn_fwd_fp8_bkv16_sm100a: {e}"));
+        check_clean_cubin(
+            "attn_fwd_fp8_bkv16_sm100a",
+            &generated.ptx_text,
+            TargetSm::Sm100a,
+            &fp8_bkv16.symbol,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+
+    let bwd_cases = [
+        ("attn_bwd_sm80", TargetSm::Sm80, 64, 64, 64, SwizzleMode::None),
+        ("attn_bwd_sm90a", TargetSm::Sm90a, 64, 64, 64, SwizzleMode::B128),
+        ("attn_bwd_sm100a", TargetSm::Sm100a, 128, 64, 128, SwizzleMode::B128),
+        ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
+        ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
+    ];
+    for (label, sm, bq, bkv, hd, swz) in bwd_cases {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: bq,
+            block_kv: bkv,
+            head_dim: hd,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 4,
+            swizzle: swz,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(
+            label,
+            &generated.ptx_text,
+            sm,
+            &spec.symbol,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+    assert!(failures.is_empty(), "attention ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_certifies_recurrence_all_stages_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let swz = if matches!(sm, TargetSm::Sm80) {
+            SwizzleMode::None
+        } else {
+            SwizzleMode::B128
+        };
+        for (stage_tag, stage, decay, dt) in [
+            ("intra_pkd_bf16", RecurrenceStage::IntraChunkSolve, DecayKind::PerKeyDim, MmaDType::Bf16),
+            ("intra_pkd_f16", RecurrenceStage::IntraChunkSolve, DecayKind::PerKeyDim, MmaDType::F16),
+            ("intra_ph_bf16", RecurrenceStage::IntraChunkSolve, DecayKind::PerHead, MmaDType::Bf16),
+            ("inter", RecurrenceStage::InterChunkState, DecayKind::PerHead, MmaDType::Bf16),
+            ("out", RecurrenceStage::ChunkOutput, DecayKind::PerHead, MmaDType::Bf16),
+            ("out_pkd", RecurrenceStage::ChunkOutput, DecayKind::PerKeyDim, MmaDType::Bf16),
+        ] {
+            let label = format!("rec_{stage_tag}_{}", sm.ptx_arch_name().unwrap());
+            let spec = RecurrenceCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: sm,
+                stage,
+                decay,
+                delta_rule: true,
+                dtype: dt,
+                chunk_size: 64,
+                key_dim: 64,
+                value_block: 64,
+                stages: 2,
+                uses_pdl: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a),
+                swizzle: swz,
+            };
+            let generated = emit_recurrence_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(
+                &label,
+                &generated.ptx_text,
+                sm,
+                &spec.symbol,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "recurrence ptxas failures:\n{}", failures.join("\n"));
+}

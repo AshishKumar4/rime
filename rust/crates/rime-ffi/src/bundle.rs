@@ -21,9 +21,9 @@ use rime_facts::TargetSm;
 
 use crate::FfiError;
 
-/// Provisional bundle wire schema version (bumped to 3 for separated deduplicated CUBIN binaries
-/// and launch-record identities; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
-pub const BUNDLE_SCHEMA_VERSION: u32 = 3;
+/// Provisional bundle wire schema version (bumped to 4 to authenticate Stage 4 `FormalKernelAbi`
+/// metadata inside `LaunchRecord`, `RIMEREC1`, and `KernelBundle`).
+pub const BUNDLE_SCHEMA_VERSION: u32 = 4;
 /// Provisional launch descriptor ABI version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
 /// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
 pub const LAUNCH_ABI_VERSION: u32 = 2;
@@ -63,6 +63,9 @@ pub struct LaunchRecord {
     pub required_features: u32,
     pub reg_count: u32,
     pub frame_bytes: u32,
+    /// Optional canonical `FormalKernelAbi` wire bytes (`RABI` v1) bound to Stage 4 kernels
+    /// (empty for legacy Stage 1 BF16 leaf records). Authenticated into `image_digest`.
+    pub abi_spec: Vec<u8>,
 }
 
 /// One verified launch record paired with its shared deduplicated CUBIN binary (`Arc<[u8]>`).
@@ -88,6 +91,7 @@ fn encode_record_metadata_into(
     reg_count: u32,
     frame_bytes: u32,
     entry_symbol: &str,
+    abi_spec: &[u8],
 ) {
     out.extend_from_slice(cubin_digest);
     out.extend_from_slice(recipe_key);
@@ -99,10 +103,12 @@ fn encode_record_metadata_into(
     out.extend_from_slice(&reg_count.to_le_bytes());
     out.extend_from_slice(&frame_bytes.to_le_bytes());
     write_len_bytes(out, entry_symbol.as_bytes());
+    write_len_bytes(out, abi_spec);
 }
 
 /// Computes the canonical launch-record identity committing to `cubin_digest` and every launch
-/// metadata field so distinct symbols or recipes sharing one CUBIN never collide.
+/// metadata field (including `abi_spec`) so distinct symbols, ABIs, or recipes sharing one CUBIN
+/// never collide.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_record_digest(
     cubin_digest: &[u8; 32],
@@ -114,8 +120,9 @@ pub fn compute_record_digest(
     reg_count: u32,
     frame_bytes: u32,
     entry_symbol: &str,
+    abi_spec: &[u8],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(92 + entry_symbol.len());
+    let mut buf = Vec::with_capacity(100 + entry_symbol.len() + abi_spec.len());
     encode_record_metadata_into(
         &mut buf,
         cubin_digest,
@@ -127,6 +134,7 @@ pub fn compute_record_digest(
         reg_count,
         frame_bytes,
         entry_symbol,
+        abi_spec,
     );
     blake3_domain(LAUNCH_RECORD_DOMAIN, &buf)
 }
@@ -249,6 +257,7 @@ struct LaunchRecordFrame<'a> {
     required_features: u32,
     reg_count: u32,
     frame_bytes: u32,
+    abi_spec: &'a [u8],
 }
 
 impl<'a> LaunchRecordFrame<'a> {
@@ -268,6 +277,7 @@ impl<'a> LaunchRecordFrame<'a> {
         if !is_valid_ptx_symbol(entry_symbol) {
             return Err(WireDecodeError::InvalidBundlePtxSymbol);
         }
+        let abi_spec = cur.read_len_bytes()?;
 
         Ok(Self {
             image_digest,
@@ -280,6 +290,7 @@ impl<'a> LaunchRecordFrame<'a> {
             required_features,
             reg_count,
             frame_bytes,
+            abi_spec,
         })
     }
 
@@ -303,6 +314,7 @@ impl<'a> LaunchRecordFrame<'a> {
             required_features: self.required_features,
             reg_count: self.reg_count,
             frame_bytes: self.frame_bytes,
+            abi_spec: self.abi_spec.to_vec(),
         }
     }
 }
@@ -310,12 +322,11 @@ impl<'a> LaunchRecordFrame<'a> {
 /// Minimum serialized bytes of one `CubinFrame` (32-byte digest + 8-byte length prefix).
 const MIN_CUBIN_FRAME_BYTES: usize = 32 + 8;
 /// Minimum serialized bytes of one `LaunchRecordFrame` (3×32-byte digests + 2B SM + 2B flags +
-/// 4×4B u32 metadata + 8-byte symbol length prefix + >=1-byte non-empty PTX symbol).
-const MIN_LAUNCH_RECORD_FRAME_BYTES: usize = 32 + 32 + 32 + 2 + 2 + 16 + 8 + 1;
+/// 4×4B u32 metadata + 8-byte symbol length prefix + >=1-byte non-empty PTX symbol + 8-byte abi_spec len).
+const MIN_LAUNCH_RECORD_FRAME_BYTES: usize = 32 + 32 + 32 + 2 + 2 + 16 + 8 + 1 + 8;
 
 impl LaunchRecord {
-    /// Constructs a `LaunchRecord` computing its canonical `image_digest` over `cubin_digest`
-    /// and all launch metadata.
+    /// Constructs a `LaunchRecord` with empty `abi_spec` (legacy Stage 1 leaf path).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cubin_digest: [u8; 32],
@@ -328,6 +339,35 @@ impl LaunchRecord {
         reg_count: u32,
         frame_bytes: u32,
     ) -> Self {
+        Self::new_with_abi(
+            cubin_digest,
+            recipe_key,
+            target_sm,
+            entry_symbol,
+            smem_bytes,
+            uses_pdl,
+            required_features,
+            reg_count,
+            frame_bytes,
+            Vec::new(),
+        )
+    }
+
+    /// Constructs a `LaunchRecord` computing its canonical `image_digest` over `cubin_digest`,
+    /// all launch metadata, and authenticated `abi_spec`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_abi(
+        cubin_digest: [u8; 32],
+        recipe_key: [u8; 32],
+        target_sm: TargetSm,
+        entry_symbol: String,
+        smem_bytes: u32,
+        uses_pdl: bool,
+        required_features: u32,
+        reg_count: u32,
+        frame_bytes: u32,
+        abi_spec: Vec<u8>,
+    ) -> Self {
         let image_digest = compute_record_digest(
             &cubin_digest,
             &recipe_key,
@@ -338,6 +378,7 @@ impl LaunchRecord {
             reg_count,
             frame_bytes,
             &entry_symbol,
+            &abi_spec,
         );
         Self {
             image_digest,
@@ -350,6 +391,7 @@ impl LaunchRecord {
             required_features,
             reg_count,
             frame_bytes,
+            abi_spec,
         }
     }
 
@@ -367,16 +409,29 @@ impl LaunchRecord {
             self.reg_count,
             self.frame_bytes,
             &self.entry_symbol,
+            &self.abi_spec,
         );
     }
 
-    /// Verifies that `self.entry_symbol` is a valid PTX symbol and `self.image_digest` matches
-    /// the canonical domain-separated BLAKE3 digest over `self.cubin_digest` and all metadata.
+    /// Verifies that `self.entry_symbol` is a valid PTX symbol, `self.abi_spec` (when non-empty)
+    /// decodes to a valid `FormalKernelAbi` matching `self.smem_bytes`, and `self.image_digest`
+    /// matches the canonical domain-separated BLAKE3 digest over `self.cubin_digest` and metadata.
     pub fn verify_record_digest(&self) -> Result<(), FfiError> {
         if !is_valid_ptx_symbol(self.entry_symbol.as_bytes()) {
             return Err(FfiError::InvalidBundle(Cow::Borrowed(
                 "invalid PTX entry symbol",
             )));
+        }
+        if !self.abi_spec.is_empty() {
+            let abi = rime_ptx::codegen::abi::decode_formal_abi(&self.abi_spec).map_err(|msg| {
+                FfiError::InvalidBundle(Cow::Owned(format!("invalid FormalKernelAbi: {msg}")))
+            })?;
+            if abi.smem_bytes != self.smem_bytes {
+                return Err(FfiError::InvalidBundle(Cow::Owned(format!(
+                    "LaunchRecord smem_bytes ({}) != FormalKernelAbi smem_bytes ({})",
+                    self.smem_bytes, abi.smem_bytes
+                ))));
+            }
         }
         let computed = compute_record_digest(
             &self.cubin_digest,
@@ -388,6 +443,7 @@ impl LaunchRecord {
             self.reg_count,
             self.frame_bytes,
             &self.entry_symbol,
+            &self.abi_spec,
         );
         if computed != self.image_digest {
             return Err(FfiError::DigestMismatch {
@@ -456,9 +512,38 @@ impl ImageEntry {
         reg_count: u32,
         frame_bytes: u32,
     ) -> Self {
+        Self::new_with_abi(
+            cubin,
+            recipe_key,
+            target_sm,
+            entry_symbol,
+            smem_bytes,
+            uses_pdl,
+            required_features,
+            reg_count,
+            frame_bytes,
+            Vec::new(),
+        )
+    }
+
+    /// Constructs an `ImageEntry` binding an authenticated Stage 4 `FormalKernelAbi` byte payload
+    /// into `record.abi_spec` and `record.image_digest`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_abi(
+        cubin: impl Into<Arc<[u8]>>,
+        recipe_key: [u8; 32],
+        target_sm: TargetSm,
+        entry_symbol: String,
+        smem_bytes: u32,
+        uses_pdl: bool,
+        required_features: u32,
+        reg_count: u32,
+        frame_bytes: u32,
+        abi_spec: Vec<u8>,
+    ) -> Self {
         let cubin: Arc<[u8]> = cubin.into();
         let cubin_digest = *blake3::hash(&cubin).as_bytes();
-        let record = LaunchRecord::new(
+        let record = LaunchRecord::new_with_abi(
             cubin_digest,
             recipe_key,
             target_sm,
@@ -468,6 +553,7 @@ impl ImageEntry {
             required_features,
             reg_count,
             frame_bytes,
+            abi_spec,
         );
         Self { record, cubin }
     }
@@ -972,17 +1058,7 @@ impl LaunchDescriptor {
     }
 
     pub fn decode_hex_bytes(b: &[u8]) -> Result<Self, FfiError> {
-        if !b.len().is_multiple_of(2) {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
-                "odd hex length",
-            )));
-        }
-        let mut bytes = Vec::with_capacity(b.len() / 2);
-        for i in (0..b.len()).step_by(2) {
-            let hi = nibble(b[i])?;
-            let lo = nibble(b[i + 1])?;
-            bytes.push((hi << 4) | lo);
-        }
+        let bytes = decode_hex_slice(b)?;
         Self::decode_bytes(&bytes)
     }
 
@@ -1104,6 +1180,21 @@ pub fn parse_digest_hex(hex: &str) -> Result<[u8; 32], FfiError> {
 fn write_len_bytes(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
     out.extend_from_slice(data);
+}
+
+pub(crate) fn decode_hex_slice(b: &[u8]) -> Result<Vec<u8>, FfiError> {
+    if !b.len().is_multiple_of(2) {
+        return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+            "odd hex length",
+        )));
+    }
+    let mut bytes = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        let hi = nibble(b[i])?;
+        let lo = nibble(b[i + 1])?;
+        bytes.push((hi << 4) | lo);
+    }
+    Ok(bytes)
 }
 
 fn nibble(b: u8) -> Result<u8, FfiError> {
