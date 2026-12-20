@@ -28,6 +28,7 @@ use rime_ptx::codegen::rows::{
     emit_sinkhorn_ptx, emit_swiglu_ptx,
 };
 use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
+use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
 use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
 use crate::plan::{PlanOutcome, driver_ptx_supports_target};
@@ -177,6 +178,48 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, .. } => emit_mixed_sources_ptx(spec),
             Self::Router { spec } => emit_router_ptx(spec),
             Self::GatherRow { spec } => emit_gather_row_ptx(spec),
+        }
+    }
+
+    fn autosize_candidates_for_smem(self) -> Vec<Self> {
+        match self {
+            Self::RowNorm {
+                mut spec,
+                backward,
+                eps_bits,
+            } if spec.row_width_hint > 0 => {
+                spec.row_width_hint = 0;
+                vec![Self::RowNorm {
+                    spec,
+                    backward,
+                    eps_bits,
+                }]
+            }
+            Self::MhcCollapsedNorm { mut spec, eps_bits } if spec.row_width_hint > 0 => {
+                spec.row_width_hint = 0;
+                vec![Self::MhcCollapsedNorm { spec, eps_bits }]
+            }
+            Self::MhcStreamMix { mut spec } if spec.row_width_hint > 0 => {
+                spec.row_width_hint = 0;
+                vec![Self::MhcStreamMix { spec }]
+            }
+            Self::MixedSources { mut spec, eps_bits } if spec.row_width_hint > 0 => {
+                spec.row_width_hint = 0;
+                vec![Self::MixedSources { spec, eps_bits }]
+            }
+            Self::GatherRow { mut spec } if spec.row_width_hint > 0 => {
+                spec.row_width_hint = 0;
+                vec![Self::GatherRow { spec }]
+            }
+            Self::Sinkhorn { spec, eps_bits } if spec.threads_per_block == 0 => [64u32, 32u32]
+                .into_iter()
+                .map(|t| {
+                    let mut s = spec;
+                    s.threads_per_block = t;
+                    Self::Sinkhorn { spec: s, eps_bits }
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -724,6 +767,41 @@ fn is_row_major(rank: usize, layout: &[u32]) -> bool {
     layout.len() == rank && layout.iter().enumerate().all(|(i, &ax)| ax as usize == rank - 1 - i)
 }
 
+fn driver_ptx_supports_version(
+    driver_major: u16,
+    driver_minor: u16,
+    req_major: u32,
+    req_minor: u32,
+) -> bool {
+    if driver_major == 0 && driver_minor == 0 {
+        return true;
+    }
+    (u32::from(driver_major), u32::from(driver_minor)) >= (req_major, req_minor)
+}
+
+fn check_tensor_byte_span(desc: &TensorDesc) -> Result<(), XlaError> {
+    let mut bytes = desc.dtype.byte_width() as u64;
+    for &d in &desc.dims {
+        if d == 0 {
+            return Err(XlaError::Verification(
+                "Stage 4 rows requires strictly positive tensor extents".into(),
+            ));
+        }
+        bytes = bytes.checked_mul(d).ok_or_else(|| {
+            XlaError::Verification(format!(
+                "Stage 4 rows tensor byte size overflow for dims {:?}",
+                desc.dims
+            ))
+        })?;
+    }
+    if bytes > i64::MAX as u64 {
+        return Err(XlaError::Verification(format!(
+            "Stage 4 rows tensor byte span {bytes} exceeds i64::MAX"
+        )));
+    }
+    Ok(())
+}
+
 fn tensor_to_buffer_contract(desc: &TensorDesc, require_layout: bool) -> Result<BufferContract, XlaError> {
     if desc.dims.is_empty() || desc.dims.len() > 4 {
         return Err(XlaError::Verification(format!(
@@ -731,6 +809,7 @@ fn tensor_to_buffer_contract(desc: &TensorDesc, require_layout: bool) -> Result<
             desc.dims.len()
         )));
     }
+    check_tensor_byte_span(desc)?;
     if require_layout && !is_row_major(desc.dims.len(), &desc.minor_to_major) {
         return Err(XlaError::UnsupportedLayout(format!(
             "Stage 4 rows requires contiguous row-major layout {:?}, got {:?}",
@@ -806,6 +885,51 @@ impl<'a> AttrMap<'a> {
         }
     }
 
+    fn take_req_bool(&mut self, key: &str) -> Result<bool, XlaError> {
+        match self.entries.remove(key) {
+            Some(AttrValue::Bool(v)) => Ok(*v),
+            None => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("missing required boolean attribute {key:?}"),
+            }),
+            Some(_) => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be boolean"),
+            }),
+        }
+    }
+
+    fn take_req_u32(&mut self, key: &str) -> Result<u32, XlaError> {
+        match self.entries.remove(key) {
+            Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} value {v} out of u32 range"),
+            }),
+            None => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("missing required integer attribute {key:?}"),
+            }),
+            Some(_) => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be integer"),
+            }),
+        }
+    }
+
+    fn take_req_str(&mut self, key: &str) -> Result<&'a str, XlaError> {
+        match self.entries.remove(key) {
+            Some(AttrValue::Str(s)) => Ok(s.as_str()),
+            None => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("missing required string attribute {key:?}"),
+            }),
+            Some(_) => Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: format!("attribute {key:?} must be string"),
+            }),
+        }
+    }
+
     fn take_str(&mut self, key: &str) -> Result<Option<&'a str>, XlaError> {
         match self.entries.remove(key) {
             None => Ok(None),
@@ -855,7 +979,7 @@ fn build_rows_plan(
                 return Ok(Err("unsupported operand 0 dtype for row_norm".into()));
             };
             let backward = req.composite_name == COMPOSITE_ROW_NORM_BWD;
-            let kind = match attrs.take_str("kind")?.unwrap_or("rmsnorm") {
+            let kind = match attrs.take_req_str("kind")? {
                 "rmsnorm" => RowNormKind::RmsNorm,
                 "layernorm" => RowNormKind::LayerNorm,
                 other => return Ok(Err(format!("unsupported row_norm kind {other:?}"))),
@@ -918,11 +1042,12 @@ fn build_rows_plan(
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for swiglu".into()));
             };
-            let layout = match attrs.take_str("layout")?.unwrap_or("apart") {
+            let layout = match attrs.take_req_str("layout")? {
                 "apart" => SwigluLayout::Apart,
                 "packed" => SwigluLayout::Packed,
                 other => return Ok(Err(format!("unsupported swiglu layout {other:?}"))),
             };
+            let backward = attrs.take_req_bool("backward")?;
             let div = if matches!(layout, SwigluLayout::Packed) { 2 } else { 1 };
             let hint = width_hint_from(&req.operands, div, attrs.take_u32("row_width_hint", 0)?);
             Stage4RowsPlan::Swiglu {
@@ -930,7 +1055,7 @@ fn build_rows_plan(
                     target_sm,
                     io_dtype,
                     layout,
-                    backward: attrs.take_bool("backward", false)?,
+                    backward,
                     accurate: attrs.take_bool("accurate", false)?,
                     uses_pdl,
                     threads_per_block: threads,
@@ -942,7 +1067,8 @@ fn build_rows_plan(
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for mhc_collapsed_norm".into()));
             };
-            let streams = attrs.take_u32("streams", 4)?;
+            let streams = attrs.take_req_u32("streams")?;
+            let backward = attrs.take_req_bool("backward")?;
             let hint = width_hint_from(
                 &req.operands,
                 u64::from(streams.max(1)),
@@ -955,7 +1081,7 @@ fn build_rows_plan(
                 has_weight: attrs.take_bool("has_weight", true)?,
                 weight_offset: attrs.take_bool("weight_offset", false)?,
                 after_cast: attrs.take_bool("after_cast", false)?,
-                backward: attrs.take_bool("backward", false)?,
+                backward,
                 has_read_cotangent: attrs.take_bool("has_read_cotangent", false)?,
                 accurate: attrs.take_bool("accurate", false)?,
                 uses_pdl,
@@ -972,12 +1098,13 @@ fn build_rows_plan(
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for mhc_stream_mix".into()));
             };
-            let kind = match attrs.take_str("kind")?.unwrap_or("mhc_residual_mix") {
+            let kind = match attrs.take_req_str("kind")? {
                 "memory_blend" => StreamMixKind::MemoryBlend,
-                "mhc_residual_mix" => StreamMixKind::MhcResidualMix,
+                "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
                 other => return Ok(Err(format!("unsupported mhc_stream_mix kind {other:?}"))),
             };
-            let streams = attrs.take_u32("streams", 4)?;
+            let streams = attrs.take_req_u32("streams")?;
+            let backward = attrs.take_req_bool("backward")?;
             let hint = width_hint_from(
                 &req.operands,
                 u64::from(streams.max(1)),
@@ -989,7 +1116,7 @@ fn build_rows_plan(
                     io_dtype,
                     kind,
                     streams,
-                    backward: attrs.take_bool("backward", false)?,
+                    backward,
                     uses_pdl,
                     threads_per_block: threads,
                     row_width_hint: hint,
@@ -1003,9 +1130,9 @@ fn build_rows_plan(
             let spec = SinkhornSpec {
                 target_sm,
                 io_dtype,
-                dim: attrs.take_u32("dim", 4)?,
-                iters: attrs.take_u32("iters", 20)?,
-                backward: attrs.take_bool("backward", false)?,
+                dim: attrs.take_req_u32("dim")?,
+                iters: attrs.take_req_u32("iters")?,
+                backward: attrs.take_req_bool("backward")?,
                 accurate: attrs.take_bool("accurate", false)?,
                 uses_pdl,
                 threads_per_block: threads,
@@ -1020,12 +1147,13 @@ fn build_rows_plan(
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for mixed_sources".into()));
             };
-            let kind = match attrs.take_str("kind")?.unwrap_or("anchored") {
+            let kind = match attrs.take_req_str("kind")? {
                 "anchored" => MixedSourcesKind::Anchored,
                 "mixture" => MixedSourcesKind::Mixture,
                 other => return Ok(Err(format!("unsupported mixed_sources kind {other:?}"))),
             };
-            let sources = attrs.take_u32("sources", 2)?;
+            let sources = attrs.take_req_u32("sources")?;
+            let scaled = attrs.take_req_bool("scaled")?;
             let hint = width_hint_from(
                 &req.operands,
                 u64::from(sources.max(1)),
@@ -1036,7 +1164,7 @@ fn build_rows_plan(
                 io_dtype,
                 kind,
                 sources,
-                scaled: attrs.take_bool("scaled", false)?,
+                scaled,
                 has_known: attrs.take_bool("has_known", false)?,
                 has_valid: attrs.take_bool("has_valid", false)?,
                 shifted: attrs.take_bool("shifted", false)?,
@@ -1054,8 +1182,8 @@ fn build_rows_plan(
         COMPOSITE_ROUTER => Stage4RowsPlan::Router {
             spec: RouterSpec {
                 target_sm,
-                top_k: attrs.take_u32("top_k", 2)?,
-                renormalize: attrs.take_bool("renormalize", true)?,
+                top_k: attrs.take_req_u32("top_k")?,
+                renormalize: attrs.take_req_bool("renormalize")?,
                 emit_counts: attrs.take_bool("emit_counts", false)?,
                 accurate: attrs.take_bool("accurate", false)?,
                 uses_pdl,
@@ -1066,18 +1194,19 @@ fn build_rows_plan(
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for gather_row".into()));
             };
-            let kind = match attrs.take_str("kind")?.unwrap_or("gather_sum") {
+            let kind = match attrs.take_req_str("kind")? {
                 "gather_sum" => GatherRowKind::GatherSum,
                 "gather_dot" => GatherRowKind::GatherDot,
                 other => return Ok(Err(format!("unsupported gather_row kind {other:?}"))),
             };
+            let routes = attrs.take_req_u32("routes")?;
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
             Stage4RowsPlan::GatherRow {
                 spec: GatherRowSpec {
                     target_sm,
                     io_dtype,
                     kind,
-                    routes: attrs.take_u32("routes", 2)?,
+                    routes,
                     has_weights: attrs.take_bool("has_weights", true)?,
                     has_initial: attrs.take_bool("has_initial", false)?,
                     uses_pdl,
@@ -1123,6 +1252,7 @@ fn evaluate_formal_abi_launch(
         )));
     }
 
+    let grid_caps = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
     let mut grid = [1u32; 3];
     for (axis, rule) in abi.grid_rules.iter().enumerate() {
         let dim_u64 = match *rule {
@@ -1135,9 +1265,16 @@ fn evaluate_formal_abi_launch(
                 .ok_or_else(|| XlaError::Verification(format!("grid[{axis}] overflow")))?,
             GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
         };
-        grid[axis] = u32::try_from(dim_u64).map_err(|_| {
+        let val = u32::try_from(dim_u64).map_err(|_| {
             XlaError::Verification(format!("grid[{axis}]={dim_u64} exceeds u32 CUDA grid limit"))
         })?;
+        if val == 0 || val > grid_caps[axis] {
+            return Err(XlaError::Verification(format!(
+                "grid[{axis}]={val} outside CUDA hardware range [1, {}]",
+                grid_caps[axis]
+            )));
+        }
+        grid[axis] = val;
     }
 
     let mut abi_bindings = Vec::with_capacity(abi.param_roles.len());
@@ -1267,14 +1404,44 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         )));
     }
 
-    let plan = match build_rows_plan(req, target_sm)? {
+    let mut plan = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let generated = match plan.emit_kernel() {
+    let mut generated = match plan.emit_kernel() {
         Ok(g) => g,
         Err(err) => return Ok(PlanOutcome::Declined(format!("Stage 4 rows spec rejected: {err:?}"))),
     };
+    let smem_limit = req.target.smem_per_block_optin;
+    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
+        for cand_plan in plan.autosize_candidates_for_smem() {
+            if let Ok(cand_gen) = cand_plan.emit_kernel()
+                && cand_gen.formal_abi.smem_bytes <= smem_limit
+            {
+                plan = cand_plan;
+                generated = cand_gen;
+                break;
+            }
+        }
+    }
+    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
+        return Ok(PlanOutcome::Declined(format!(
+            "Stage 4 rows kernel SMEM {} B exceeds target smem_per_block_optin {} B",
+            generated.formal_abi.smem_bytes, smem_limit
+        )));
+    }
+    let (ptx_maj, ptx_min) = generated.module.ptx_version;
+    if !driver_ptx_supports_version(
+        req.target.driver_ptx_major,
+        req.target.driver_ptx_minor,
+        ptx_maj,
+        ptx_min,
+    ) {
+        return Ok(PlanOutcome::Declined(format!(
+            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
+        )));
+    }
     // Certify full FormalKernelAbi contracts eagerly at plan time so XLA never lowers a composite
     // whose operand/result shapes or dtypes would fail after LayoutAssignment.
     if let Err(err) = evaluate_formal_abi_launch(
@@ -1360,6 +1527,27 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
             plan.composite_name()
         ))
     })?;
+    let smem_limit = req.target.smem_per_block_optin;
+    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
+        return Err(XlaError::Verification(format!(
+            "Stage 4 rows kernel SMEM {} B exceeds target smem_per_block_optin {} B",
+            generated.formal_abi.smem_bytes, smem_limit
+        )));
+    }
+    let (ptx_maj, ptx_min) = generated.module.ptx_version;
+    if req.ptxas_path.is_none()
+        && !driver_ptx_supports_version(
+            req.target.driver_ptx_major,
+            req.target.driver_ptx_minor,
+            ptx_maj,
+            ptx_min,
+        )
+    {
+        return Err(XlaError::Verification(format!(
+            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
+        )));
+    }
     let entry_symbol = generated
         .module
         .kernels
@@ -1517,7 +1705,7 @@ mod tests {
             COMPOSITE_SWIGLU,
             vec![tensor(Dtype::Bf16, &[256, 4096], false)],
             vec![tensor(Dtype::Bf16, &[256, 2048], false)],
-            vec![("layout", AttrValue::Str("packed".into()))],
+            vec![("layout", AttrValue::Str("packed".into())), ("backward", AttrValue::Bool(false))],
         );
         assert!(swiglu.entry_symbol.starts_with("rime_rows_swiglu_packed_fwd_bf16"));
         assert_eq!(
@@ -1535,7 +1723,12 @@ mod tests {
             COMPOSITE_SINKHORN,
             vec![tensor(Dtype::F32, &[64, 16], false)],
             vec![tensor(Dtype::F32, &[64, 16], false)],
-            vec![("dim", AttrValue::I64(4)), ("iters", AttrValue::I64(20)), ("eps", AttrValue::F64(1e-5))],
+            vec![
+                ("dim", AttrValue::I64(4)),
+                ("iters", AttrValue::I64(20)),
+                ("backward", AttrValue::Bool(false)),
+                ("eps", AttrValue::F64(1e-5)),
+            ],
         );
         assert!(sinkhorn.entry_symbol.contains("sinkhorn"));
         assert!(sinkhorn.arg_bindings.contains(&KernelArgBinding::ScalarU32(64)));
@@ -1571,7 +1764,10 @@ mod tests {
             target,
             operands: vec![tensor(Dtype::Bf16, &[32, 128], false)],
             results: vec![tensor(Dtype::Bf16, &[32, 64], false)],
-            attrs: vec![("layout".into(), AttrValue::Str("packed".into()))],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("packed".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
@@ -1606,5 +1802,182 @@ mod tests {
             scratch_dir: None,
         };
         assert!(matches!(compile_kernel(&bad_target), Err(XlaError::Verification(_))));
+    }
+
+    #[test]
+    fn stage4_rows_enforces_emitted_ptx_version_smem_limit_grid_cap_and_explicit_semantic_attrs() {
+        // 1. P0 witness: sm_90a with driver PTX 8.4 cannot JIT emitted `.version 8.6` PTX, while
+        //    unconstrained AOT `(0, 0)` and driver `(8, 6)` succeed.
+        let mut sm90a_84 = b300_target();
+        sm90a_84.sm_major = 9;
+        sm90a_84.sm_minor = 0;
+        sm90a_84.driver_ptx_major = 8;
+        sm90a_84.driver_ptx_minor = 4;
+        let swiglu_req = |t: DeviceTarget| RegionPlanRequest {
+            composite_name: COMPOSITE_SWIGLU.into(),
+            composite_version: 1,
+            target: t,
+            operands: vec![tensor(Dtype::Bf16, &[64, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[64, 128], false)],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("packed".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&swiglu_req(sm90a_84)), Ok(PlanOutcome::Declined(_))));
+        let mut sm90a_aot = sm90a_84;
+        sm90a_aot.driver_ptx_major = 0;
+        sm90a_aot.driver_ptx_minor = 0;
+        let PlanOutcome::Accepted(aot_plan) = plan_region(&swiglu_req(sm90a_aot)).unwrap() else {
+            panic!("expected unconstrained AOT sm_90a swiglu to be accepted");
+        };
+        let bad_compile_ptx = CompileKernelRequest {
+            backend_config: aot_plan.backend_config.clone(),
+            target: sm90a_84,
+            operands: vec![tensor(Dtype::Bf16, &[64, 256], true)],
+            results: vec![tensor(Dtype::Bf16, &[64, 128], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        };
+        assert!(matches!(compile_kernel(&bad_compile_ptx), Err(XlaError::Verification(_))));
+        let ok_aot_compile = CompileKernelRequest {
+            target: sm90a_aot,
+            ..bad_compile_ptx
+        };
+        assert!(compile_kernel(&ok_aot_compile).is_ok());
+
+        // 2. P0 witness: B300 Sinkhorn backward dim=8, iters=20 with tight smem_per_block_optin=163840
+        //    is declined at plan_region and rejected at compile_kernel (emitted 204800 B > 163840 B),
+        //    while wide RowNorm autosizes to streaming when smem_per_block_optin is tight.
+        let mut tight_b300 = b300_target();
+        tight_b300.smem_per_block_optin = 163_840;
+        let sink_req = |t: DeviceTarget| RegionPlanRequest {
+            composite_name: COMPOSITE_SINKHORN.into(),
+            composite_version: 1,
+            target: t,
+            operands: vec![tensor(Dtype::F32, &[64, 64], false), tensor(Dtype::F32, &[64, 64], false)],
+            results: vec![tensor(Dtype::F32, &[64, 64], false)],
+            attrs: vec![
+                ("dim".into(), AttrValue::I64(8)),
+                ("iters".into(), AttrValue::I64(20)),
+                ("backward".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&sink_req(tight_b300)), Ok(PlanOutcome::Declined(_))));
+        let PlanOutcome::Accepted(full_sink_plan) = plan_region(&sink_req(b300_target())).unwrap() else {
+            panic!("expected full B300 sinkhorn backward to be accepted");
+        };
+        let tight_sink_compile = CompileKernelRequest {
+            backend_config: full_sink_plan.backend_config,
+            target: tight_b300,
+            operands: vec![tensor(Dtype::F32, &[64, 64], true), tensor(Dtype::F32, &[64, 64], true)],
+            results: vec![tensor(Dtype::F32, &[64, 64], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        };
+        assert!(matches!(compile_kernel(&tight_sink_compile), Err(XlaError::Verification(_))));
+
+        // Wide BF16 RMSNorm (width=16384 -> 32768 B staged) autosizes to streaming under 8192 B optin SMEM.
+        let mut tiny_smem = b300_target();
+        tiny_smem.smem_per_block_optin = 8192;
+        let norm_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_NORM_FWD.into(),
+            composite_version: 1,
+            target: tiny_smem,
+            operands: vec![tensor(Dtype::Bf16, &[32, 16384], false), tensor(Dtype::Bf16, &[16384], false)],
+            results: vec![tensor(Dtype::Bf16, &[32, 16384], false), tensor(Dtype::F32, &[32], false)],
+            attrs: vec![("kind".into(), AttrValue::Str("rmsnorm".into()))],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(norm_plan) = plan_region(&norm_req).unwrap() else {
+            panic!("expected wide RMSNorm to autosize to streaming under tight SMEM");
+        };
+        let norm_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: norm_plan.backend_config,
+            target: tiny_smem,
+            operands: vec![tensor(Dtype::Bf16, &[32, 16384], true), tensor(Dtype::Bf16, &[16384], true)],
+            results: vec![tensor(Dtype::Bf16, &[32, 16384], true), tensor(Dtype::F32, &[32], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert!(norm_compiled.shared_memory_bytes <= 8192);
+
+        // 3. P0 witness: grid_x = 2^31 exceeds CUDA_MAX_GRID_X (2^31 - 1) and is declined.
+        let huge_grid_req = RegionPlanRequest {
+            composite_name: COMPOSITE_SWIGLU.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: vec![tensor(Dtype::Bf16, &[2_147_483_648, 2], false)],
+            results: vec![tensor(Dtype::Bf16, &[2_147_483_648, 1], false)],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("packed".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&huge_grid_req), Ok(PlanOutcome::Declined(_))));
+
+        // 4. P1 witness: omitting semantic attrs (`kind`, `scaled`) fails with InvalidContract rather
+        //    than silently selecting divergent math vs `codegen_py.rs`.
+        let mix_ops = |with_layout: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[16, 256], with_layout),
+                tensor(Dtype::F32, &[16, 16], with_layout),
+                tensor(Dtype::F32, &[16, 4], with_layout),
+                tensor(Dtype::Bf16, &[16, 64], with_layout),
+            ]
+        };
+        let omit_mix_kind = RegionPlanRequest {
+            composite_name: COMPOSITE_MHC_STREAM_MIX.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: mix_ops(false),
+            results: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            attrs: vec![("streams".into(), AttrValue::I64(4)), ("backward".into(), AttrValue::Bool(false))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&omit_mix_kind), Err(XlaError::InvalidContract { .. })));
+
+        // Explicit `kind="memory_blend"` vs `kind="mhc_residual_mix"` produce distinct compiled symbols.
+        let mut blend_req = omit_mix_kind.clone();
+        blend_req.attrs.push(("kind".into(), AttrValue::Str("memory_blend".into())));
+        let mut res_req = omit_mix_kind;
+        res_req.attrs.push(("kind".into(), AttrValue::Str("mhc_residual_mix".into())));
+        let PlanOutcome::Accepted(p_blend) = plan_region(&blend_req).unwrap() else {
+            panic!("expected memory_blend accepted");
+        };
+        let PlanOutcome::Accepted(p_res) = plan_region(&res_req).unwrap() else {
+            panic!("expected mhc_residual_mix accepted");
+        };
+        assert_ne!(p_blend.plan_digest, p_res.plan_digest);
+        let fin_ops = mix_ops(true);
+        let fin_rets = vec![tensor(Dtype::Bf16, &[16, 256], true)];
+        let k_blend = compile_kernel(&CompileKernelRequest {
+            backend_config: p_blend.backend_config,
+            target: b300_target(),
+            operands: fin_ops.clone(),
+            results: fin_rets.clone(),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        let k_res = compile_kernel(&CompileKernelRequest {
+            backend_config: p_res.backend_config,
+            target: b300_target(),
+            operands: fin_ops,
+            results: fin_rets,
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_ne!(k_blend.entry_symbol, k_res.entry_symbol);
     }
 }

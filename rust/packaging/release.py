@@ -100,7 +100,7 @@ int main() {
   rows_req.target = req.target;
   rows_req.operands = {{rime::xla_wire::Dtype::kBf16, {64, 256}, {1, 0}}};
   rows_req.results = {{rime::xla_wire::Dtype::kBf16, {64, 128}, {1, 0}}};
-  rows_req.attrs = {{"layout", std::string("packed")}};
+  rows_req.attrs = {{"layout", std::string("packed")}, {"backward", false}};
   rime::xla_wire::RegionPlanResponse rows_plan;
   assert(rime::xla_wire::PlanRegion(rows_req, rows_plan, err) == RIME_XLA_STATUS_OK);
   rime::xla_wire::CompileKernelRequest rows_creq;
