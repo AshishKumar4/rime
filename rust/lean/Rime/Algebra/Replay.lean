@@ -422,9 +422,11 @@ theorem respects_reals_spec (op : CheckedOp) (j : Std.Usize) (real nz nnz whole 
         first
         | (simp [respectsReals]; done)
         | (by_cases hj : j.val = 0
-           · rw [if_pos' (usize_eq_iff.mpr hj)]
+           · have hj' : j = 0#usize := usize_eq_iff.mpr hj
+             rw [if_pos' hj']
              simp [respectsReals, hj]
-           · rw [if_neg' (fun h => hj (usize_eq_iff.mp h))]
+           · have hj' : ¬ j = 0#usize := fun h => hj (usize_eq_iff.mp h)
+             rw [if_neg' hj']
              simp [respectsReals, hj])
       all_goals simp [respectsReals]
     all_goals simp [respectsReals]
