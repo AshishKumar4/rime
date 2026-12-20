@@ -11,19 +11,44 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rime_ptx::leaf::{
-    FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
-    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
+    FLAG_ACCUMULATE_BF16_ROUNDED, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B,
+    GEMM_BF16_LEAF_SYMBOL, GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
 };
 
-use crate::bundle::{ImageEntry, LaunchDescriptor};
+use crate::bundle::{ImageEntry, LAUNCH_CHECKSUM_BYTES, LAUNCH_HEADER_BYTES, LaunchDescriptor};
+use crate::ffi_abi::{
+    self, GemmAbiError, GemmBufferCheckInput, GemmBufferSlicePlan, RecordActionKind,
+};
 use crate::registry;
 use crate::xla_c_api::*;
 use crate::xla_struct_size;
+
+// Compile-time constant parity assertions pinning `ffi_abi` to `rime_ptx::leaf`, `xla_c_api`,
+// and `bundle`.
+const _: () = {
+    assert!(ffi_abi::cuda_max_grid_x() == rime_ptx::leaf::CUDA_MAX_GRID_X);
+    assert!(ffi_abi::cuda_max_grid_y() == rime_ptx::leaf::CUDA_MAX_GRID_Y);
+    assert!(ffi_abi::cuda_max_grid_z() == rime_ptx::leaf::CUDA_MAX_GRID_Z);
+    assert!(ffi_abi::flag_accumulate_inplace() == FLAG_ACCUMULATE_INPLACE);
+    assert!(ffi_abi::flag_transpose_a() == FLAG_TRANSPOSE_A);
+    assert!(ffi_abi::flag_transpose_b() == FLAG_TRANSPOSE_B);
+    assert!(
+        ffi_abi::runtime_allowed_flags()
+            == (FLAG_ACCUMULATE_INPLACE | FLAG_TRANSPOSE_A | FLAG_TRANSPOSE_B)
+    );
+    assert!((FLAG_ACCUMULATE_BF16_ROUNDED & ffi_abi::runtime_allowed_flags()) == 0);
+    assert!(ffi_abi::xla_ffi_dtype_bf16() == XLA_FFI_DTYPE_BF16);
+    assert!(ffi_abi::xla_ffi_record_action_create() == XLA_FFI_RECORD_ACTION_CREATE);
+    assert!(ffi_abi::xla_ffi_record_action_update() == XLA_FFI_RECORD_ACTION_UPDATE);
+    assert!(ffi_abi::launch_header_bytes() == LAUNCH_HEADER_BYTES);
+    assert!(ffi_abi::launch_checksum_bytes() == LAUNCH_CHECKSUM_BYTES);
+};
 
 pub const CUDA_TARGET_NAME: &str = "rime_kernel_launch";
 pub const CPU_ABI_TARGET_NAME: &str = "rime_cpu_abi_handler";
@@ -91,47 +116,38 @@ struct SiteState {
     xla_kernel: AtomicPtr<XLA_FFI_Kernel>,
 }
 
-/// Validates a `LaunchDescriptor` via the single shared [`LaunchDescriptor::validate_geometry`]
-/// boundary and packs it into `XLA_FFI_LaunchDims`, collapsing trivial `1x1x1` clusters to
-/// `(0, 0, 0)`.
+/// Validates a `LaunchDescriptor` via the single Verus-verified
+/// [`ffi_abi::validate_and_pack_launch_dims`] boundary and packs it into `XLA_FFI_LaunchDims`,
+/// collapsing trivial `1x1x1` clusters to `(0, 0, 0)`.
 fn validate_launch_dims(desc: &LaunchDescriptor) -> Result<XLA_FFI_LaunchDims, String> {
-    desc.validate_geometry().map_err(|e| e.to_string())?;
-    let [gx, gy, gz] = desc.grid;
-    let [bx, by, bz] = desc.block;
-    let [cx, cy, cz] = desc.cluster;
-    let to_i32 = |v: u32, label: &str| -> Result<i32, String> {
-        i32::try_from(v).map_err(|_| format!("launch dimension {label}={v} exceeds i32::MAX"))
-    };
-    let cluster = if (cx == 0 && cy == 0 && cz == 0) || (cx == 1 && cy == 1 && cz == 1) {
-        XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
-    } else {
-        XLA_FFI_Dim3 {
-            x: to_i32(cx, "cluster.x")?,
-            y: to_i32(cy, "cluster.y")?,
-            z: to_i32(cz, "cluster.z")?,
-        }
-    };
+    let packed = desc
+        .validate_and_pack_geometry()
+        .map_err(|e| e.to_string())?;
     Ok(XLA_FFI_LaunchDims {
         grid: XLA_FFI_Dim3 {
-            x: to_i32(gx, "grid.x")?,
-            y: to_i32(gy, "grid.y")?,
-            z: to_i32(gz, "grid.z")?,
+            x: packed.grid[0],
+            y: packed.grid[1],
+            z: packed.grid[2],
         },
         block: XLA_FFI_Dim3 {
-            x: to_i32(bx, "block.x")?,
-            y: to_i32(by, "block.y")?,
-            z: to_i32(bz, "block.z")?,
+            x: packed.block[0],
+            y: packed.block[1],
+            z: packed.block[2],
         },
-        cluster,
+        cluster: XLA_FFI_Dim3 {
+            x: packed.cluster[0],
+            y: packed.cluster[1],
+            z: packed.cluster[2],
+        },
     })
 }
 
 unsafe extern "C" fn site_state_deleter(ptr: *mut c_void) {
     if !ptr.is_null() {
         // SAFETY: `ptr` was allocated by `Box::into_raw(Box::new(SiteState { ... }))` in `INSTANTIATE`.
-        unsafe {
-            drop(Box::from_raw(ptr as *mut SiteState));
-        }
+        let _ = ffi_abi::catch_unwind_draining(ptr, |p| unsafe {
+            drop(Box::from_raw(p as *mut SiteState));
+        });
     }
 }
 
@@ -187,21 +203,29 @@ unsafe fn ensure_state_type_id(api: *const XLA_FFI_Api) -> Result<XLA_FFI_TypeId
     Ok(type_id)
 }
 
-unsafe fn make_error(api: *const XLA_FFI_Api, code: i32, msg: &str) -> *mut XLA_FFI_Error {
+unsafe fn make_static_error(
+    api: *const XLA_FFI_Api,
+    code: i32,
+    msg: &std::ffi::CStr,
+) -> *mut XLA_FFI_Error {
     if api.is_null() {
         return ptr::null_mut();
     }
     let Some(create_fn) = (unsafe { (*api).error_create }) else {
         return ptr::null_mut();
     };
-    let cmsg = CString::new(msg).unwrap_or_else(|_| CString::new("rime-ffi error").unwrap());
     let mut args = XLA_FFI_Error_Create_Args {
         struct_size: xla_struct_size!(XLA_FFI_Error_Create_Args, errc),
         extension_start: ptr::null_mut(),
-        message: cmsg.as_ptr(),
+        message: msg.as_ptr(),
         errc: code,
     };
     unsafe { create_fn(&mut args) }
+}
+
+unsafe fn make_error(api: *const XLA_FFI_Api, code: i32, msg: &str) -> *mut XLA_FFI_Error {
+    let cmsg = CString::new(msg).unwrap_or_else(|_| CString::new("rime-ffi error").unwrap());
+    unsafe { make_static_error(api, code, cmsg.as_c_str()) }
 }
 
 /// Checks for `XLA_FFI_Extension_Metadata` probe and populates handler metadata if present.
@@ -237,19 +261,47 @@ unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> b
 /// Extracts `rime_launch_desc` attribute (supports UTF-8 hex STRING or U8 ARRAY).
 unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<LaunchDescriptor, String> {
     let attrs = unsafe { &(*frame).attrs };
-    let count = attrs.size.max(0) as usize;
+    if attrs.size < 0 {
+        return Err(format!("negative FFI attribute count {}", attrs.size));
+    }
+    let count = usize::try_from(attrs.size)
+        .map_err(|_| format!("FFI attribute count {} exceeds usize", attrs.size))?;
+    if count > 0 && (attrs.names.is_null() || attrs.types.is_null() || attrs.attrs.is_null()) {
+        return Err("null FFI attribute table pointer with non-zero count".into());
+    }
     for i in 0..count {
         let name_span = unsafe { *attrs.names.add(i) };
-        let name_slice =
-            unsafe { std::slice::from_raw_parts((*name_span).ptr as *const u8, (*name_span).len) };
+        if name_span.is_null() {
+            return Err(format!("null FFI attribute name span at index {i}"));
+        }
+        let name_slice = unsafe {
+            ffi_abi::read_raw_byte_slice(
+                (*name_span).ptr as *const u8,
+                (*name_span).len,
+                isize::MAX as usize,
+                core::marker::PhantomData,
+            )
+        }
+        .map_err(|e| format!("invalid FFI attribute name span at index {i}: {e}"))?;
         if name_slice != b"rime_launch_desc" {
             continue;
         }
         let attr_type = unsafe { *attrs.types.add(i) };
         let val_ptr = unsafe { *attrs.attrs.add(i) };
+        if val_ptr.is_null() {
+            return Err("rime_launch_desc attribute value pointer is null".into());
+        }
         if attr_type == XLA_FFI_ATTR_STRING {
             let span = val_ptr as *const XLA_FFI_ByteSpan;
-            let raw = unsafe { std::slice::from_raw_parts((*span).ptr as *const u8, (*span).len) };
+            let raw = unsafe {
+                ffi_abi::read_raw_byte_slice(
+                    (*span).ptr as *const u8,
+                    (*span).len,
+                    ffi_abi::launch_desc_max_hex_bytes(),
+                    core::marker::PhantomData,
+                )
+            }
+            .map_err(|e| format!("invalid rime_launch_desc string span: {e}"))?;
             let hex = std::str::from_utf8(raw)
                 .map_err(|_| "rime_launch_desc attribute is not valid UTF-8".to_string())?;
             return LaunchDescriptor::decode_hex(hex).map_err(|e| e.to_string());
@@ -260,7 +312,15 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
             if dtype != XLA_FFI_DTYPE_U8 {
                 return Err(format!("rime_launch_desc array has dtype {dtype}, expected U8"));
             }
-            let raw = unsafe { std::slice::from_raw_parts((*arr).data as *const u8, (*arr).size) };
+            let raw = unsafe {
+                ffi_abi::read_raw_byte_slice(
+                    (*arr).data as *const u8,
+                    (*arr).size,
+                    ffi_abi::launch_desc_max_raw_bytes(),
+                    core::marker::PhantomData,
+                )
+            }
+            .map_err(|e| format!("invalid rime_launch_desc byte array: {e}"))?;
             return LaunchDescriptor::decode_bytes(raw).map_err(|e| e.to_string());
         }
         return Err(format!("rime_launch_desc has unsupported attr type {attr_type}"));
@@ -283,6 +343,17 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
             desc.entry_symbol, GEMM_BF16_LEAF_SYMBOL
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
+    }
+    if let Err(err) = ffi_abi::validate_gemm_descriptor_arity_and_flags(
+        desc.flags,
+        desc.expected_args as usize,
+        desc.expected_rets as usize,
+    ) {
+        let msg = format!(
+            "invalid GEMM descriptor flags={:#x} or arity ({}, {}): {err:?}",
+            desc.flags, desc.expected_args, desc.expected_rets
+        );
+        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
     }
     if desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
         let msg = format!(
@@ -438,7 +509,14 @@ unsafe fn find_extension(
         return Ok(None);
     }
     let id = unsafe { (*args.extension).id };
-    if id.major_version != expected_major || id.minor_version != expected_minor {
+    if ffi_abi::check_extension_version(
+        id.major_version,
+        id.minor_version,
+        expected_major,
+        expected_minor,
+    )
+    .is_err()
+    {
         let msg = format!(
             "XLA FFI extension {ext_type} version mismatch: runtime has {}.{}, Dew requires exact {}.{}",
             id.major_version, id.minor_version, expected_major, expected_minor
@@ -448,97 +526,169 @@ unsafe fn find_extension(
     Ok(Some(args.extension))
 }
 
+unsafe fn read_rank2_buffer_dims(buf: &XLA_FFI_Buffer, label: &str) -> Result<[i64; 2], String> {
+    if buf.rank != 2 {
+        return Err(format!("GEMM leaf requires rank-2 buffer {label}, got rank {}", buf.rank));
+    }
+    if buf.dims.is_null() {
+        return Err(format!("GEMM buffer {label} has null dims pointer"));
+    }
+    let dims = unsafe { std::slice::from_raw_parts(buf.dims, 2) };
+    Ok([dims[0], dims[1]])
+}
+
 unsafe fn extract_gemm_buffers_and_meta(
     frame: *mut XLA_FFI_CallFrame,
     state: &SiteState,
-) -> Result<(*mut c_void, *mut c_void, *mut c_void, GemmLeafMeta), String> {
+) -> Result<(*mut c_void, *mut c_void, *mut c_void, GemmLeafMeta, GemmBufferSlicePlan), String> {
     let args = unsafe { &(*frame).args };
     let rets = unsafe { &(*frame).rets };
-    let n_args = args.size.max(0) as usize;
-    let n_rets = rets.size.max(0) as usize;
-    let donate = (state.desc.flags & FLAG_ACCUMULATE_INPLACE) != 0;
+    if args.size < 0 || rets.size < 0 {
+        return Err(format!("negative buffer arity ({}, {})", args.size, rets.size));
+    }
+    let n_args = usize::try_from(args.size).map_err(|_| "args.size exceeds usize".to_owned())?;
+    let n_rets = usize::try_from(rets.size).map_err(|_| "rets.size exceeds usize".to_owned())?;
     let expected_args = state.desc.expected_args as usize;
     let expected_rets = state.desc.expected_rets as usize;
 
-    if n_args != expected_args || n_rets != expected_rets {
+    let required_args = ffi_abi::validate_gemm_descriptor_arity_and_flags(
+        state.desc.flags,
+        expected_args,
+        expected_rets,
+    )
+    .map_err(|err| {
+        format!(
+            "invalid GEMM descriptor flags={:#x} or expected arity ({expected_args}, {expected_rets}): {err:?}",
+            state.desc.flags
+        )
+    })?;
+    if n_args != required_args || n_rets != 1 {
         return Err(format!(
-            "buffer arity mismatch: got ({n_args} args, {n_rets} rets), expected ({expected_args}, {expected_rets})"
+            "buffer arity mismatch: got ({n_args} args, {n_rets} rets), expected ({required_args}, 1)"
         ));
     }
-    if expected_args < 2 || expected_rets != 1 {
-        return Err("GEMM leaf requires at least 2 input buffers and 1 output buffer".into());
+    let donate = (state.desc.flags & FLAG_ACCUMULATE_INPLACE) != 0;
+    if args.args.is_null() || rets.rets.is_null() || args.types.is_null() || rets.types.is_null() {
+        return Err("null XLA FFI args/rets table pointer".into());
+    }
+    for i in 0..n_args {
+        if unsafe { *args.types.add(i) } != XLA_FFI_ARG_BUFFER {
+            return Err(format!("FFI arg[{i}] is not a buffer"));
+        }
+    }
+    if unsafe { *rets.types.add(0) } != XLA_FFI_RET_BUFFER {
+        return Err("FFI ret[0] is not a buffer".into());
     }
 
-    let buf_a = unsafe { &*(*args.args.add(0) as *const XLA_FFI_Buffer) };
-    let buf_b = unsafe { &*(*args.args.add(1) as *const XLA_FFI_Buffer) };
-    let buf_c = unsafe { &*(*rets.rets.add(0) as *const XLA_FFI_Buffer) };
+    let buf_a_ptr = unsafe { *args.args.add(0) as *const XLA_FFI_Buffer };
+    let buf_b_ptr = unsafe { *args.args.add(1) as *const XLA_FFI_Buffer };
+    let buf_c_ptr = unsafe { *rets.rets.add(0) as *const XLA_FFI_Buffer };
+    if buf_a_ptr.is_null() || buf_b_ptr.is_null() || buf_c_ptr.is_null() {
+        return Err("null XLA_FFI_Buffer pointer for GEMM operand/result".into());
+    }
+    let buf_a = unsafe { &*buf_a_ptr };
+    let buf_b = unsafe { &*buf_b_ptr };
+    let buf_c = unsafe { &*buf_c_ptr };
 
-    if buf_a.dtype != XLA_FFI_DTYPE_BF16
-        || buf_b.dtype != XLA_FFI_DTYPE_BF16
-        || buf_c.dtype != XLA_FFI_DTYPE_BF16
-    {
-        return Err(format!(
+    let a_dims = unsafe { read_rank2_buffer_dims(buf_a, "A") }?;
+    let b_dims = unsafe { read_rank2_buffer_dims(buf_b, "B") }?;
+    let c_dims = unsafe { read_rank2_buffer_dims(buf_c, "C") }?;
+
+    let (c_in_present, c_in_dtype, c_in_rank, c_in_dims, c_in_data_matches_c_out) = if donate {
+        let buf_c_in_ptr = unsafe { *args.args.add(2) as *const XLA_FFI_Buffer };
+        if buf_c_in_ptr.is_null() {
+            return Err("null XLA_FFI_Buffer pointer for donated C operand".into());
+        }
+        let buf_c_in = unsafe { &*buf_c_in_ptr };
+        let dims = unsafe { read_rank2_buffer_dims(buf_c_in, "C_in") }?;
+        (
+            true,
+            buf_c_in.dtype,
+            buf_c_in.rank,
+            dims,
+            buf_c_in.data == buf_c.data,
+        )
+    } else {
+        (false, 0, 0, [0, 0], false)
+    };
+
+    let check_in = GemmBufferCheckInput {
+        n_args,
+        n_rets,
+        expected_args,
+        expected_rets,
+        flags: state.desc.flags,
+        a_dtype: buf_a.dtype,
+        b_dtype: buf_b.dtype,
+        c_dtype: buf_c.dtype,
+        a_rank: buf_a.rank,
+        b_rank: buf_b.rank,
+        c_rank: buf_c.rank,
+        a_dims,
+        b_dims,
+        c_dims,
+        c_in_present,
+        c_in_dtype,
+        c_in_rank,
+        c_in_dims,
+        c_in_data_matches_c_out,
+    };
+    let geom = ffi_abi::validate_gemm_geometry(&check_in).map_err(|err| match err {
+        GemmAbiError::UnsupportedFlags => {
+            format!("unsupported GEMM runtime flags {:#x}", state.desc.flags)
+        }
+        GemmAbiError::ArityMismatch => {
+            format!("invalid GEMM buffer arity ({n_args}, {n_rets})")
+        }
+        GemmAbiError::InvalidDtype => format!(
             "GEMM leaf requires BF16 buffers, got dtypes ({}, {}, {})",
             buf_a.dtype, buf_b.dtype, buf_c.dtype
-        ));
-    }
-    if buf_a.rank != 2 || buf_b.rank != 2 || buf_c.rank != 2 {
-        return Err("GEMM leaf requires rank-2 buffers".into());
-    }
-
-    let a_dims = unsafe { std::slice::from_raw_parts(buf_a.dims, 2) };
-    let b_dims = unsafe { std::slice::from_raw_parts(buf_b.dims, 2) };
-    let c_dims = unsafe { std::slice::from_raw_parts(buf_c.dims, 2) };
-
-    let parse_dim = |v: i64, label: &str| -> Result<u64, String> {
-        u64::try_from(v).map_err(|_| format!("negative GEMM dimension {label}={v}"))
-    };
-    let a_m = parse_dim(a_dims[0], "A[0]")?;
-    let a_k = parse_dim(a_dims[1], "A[1]")?;
-    let b_k = parse_dim(b_dims[0], "B[0]")?;
-    let b_n = parse_dim(b_dims[1], "B[1]")?;
-    let m = parse_dim(c_dims[0], "C[0]")?;
-    let n = parse_dim(c_dims[1], "C[1]")?;
-    let k = a_k;
-
-    if a_m != m || b_k != k || b_n != n {
-        return Err(format!(
+        ),
+        GemmAbiError::InvalidRank => "GEMM leaf requires rank-2 buffers".into(),
+        GemmAbiError::NegativeDim => format!(
+            "negative GEMM dimension in A={a_dims:?}, B={b_dims:?}, C={c_dims:?}"
+        ),
+        GemmAbiError::ShapeMismatch => format!(
             "GEMM shape mismatch: A={a_dims:?}, B={b_dims:?}, C={c_dims:?}"
-        ));
-    }
+        ),
+        GemmAbiError::MissingDonatedOperand => {
+            "in-place accumulate flag set without donated C operand".into()
+        }
+        GemmAbiError::DonatedMetadataMismatch => {
+            "donated C operand dtype/rank/dims mismatch output C".into()
+        }
+        GemmAbiError::DonatedNotAliased => {
+            "donated in-place output buffer is not aliased by XLA".into()
+        }
+        _ => format!("invalid GEMM ABI geometry: {err:?}"),
+    })?;
+
+    // Shared verified nonempty-pointer, 2-byte alignment, byte-span, and A/B-vs-C disjointness
+    // check enforced before BOTH CUDA (EXECUTE/RECORD) and CPU execution.
+    let plan = ffi_abi::validate_gemm_buffer_slices(
+        &geom,
+        buf_a.data as usize,
+        buf_b.data as usize,
+        buf_c.data as usize,
+    )
+    .map_err(|err| format!("invalid GEMM buffer pointers/slices: {err:?}"))?;
 
     if donate {
-        if n_args < 3 {
-            return Err("in-place accumulate flag set without donated C operand".into());
-        }
-        let buf_c_in = unsafe { &*(*args.args.add(2) as *const XLA_FFI_Buffer) };
-        if buf_c_in.data != buf_c.data {
-            return Err(format!(
-                "donated in-place output buffer is not aliased by XLA (in={:p}, out={:p})",
-                buf_c_in.data, buf_c.data
-            ));
-        }
         DONATED_ALIAS_CALLS.fetch_add(1, Ordering::Relaxed);
     }
 
-    let trans_a = (state.desc.flags & FLAG_TRANSPOSE_A) != 0;
-    let trans_b = (state.desc.flags & FLAG_TRANSPOSE_B) != 0;
-    let lda = if trans_a { m } else { k };
-    let ldb = if trans_b { k } else { n };
-    let ldc = n;
-
     let meta = GemmLeafMeta {
-        m,
-        n,
-        k,
-        lda,
-        ldb,
-        ldc,
-        flags: state.desc.flags,
+        m: geom.m,
+        n: geom.n,
+        k: geom.k,
+        lda: geom.lda,
+        ldb: geom.ldb,
+        ldc: geom.ldc,
+        flags: geom.flags,
         _pad: [0; 3],
     };
 
-    Ok((buf_a.data, buf_b.data, buf_c.data, meta))
+    Ok((buf_a.data, buf_b.data, buf_c.data, meta, plan))
 }
 
 /// CUDA XLA FFI v0.5 handler bundle (`INSTANTIATE`, `PREPARE`, `INITIALIZE`, `EXECUTE`, `RECORD`).
@@ -547,6 +697,19 @@ unsafe fn extract_gemm_buffers_and_meta(
 /// `frame` must be a valid, non-null `XLA_FFI_CallFrame` constructed by XLA FFI v0.5 whose
 /// `api`, arguments, results, attributes, and execution context obey the XLA FFI ABI contract.
 pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+    if frame.is_null() {
+        return ptr::null_mut();
+    }
+    match ffi_abi::catch_unwind_draining(frame, |f| unsafe { rime_cuda_handler_inner(f) }) {
+        Ok(err) => err,
+        Err(_) => {
+            let api = unsafe { (*frame).api };
+            unsafe { make_static_error(api, XLA_FFI_ERR_INTERNAL, c"internal panic in rime_cuda_handler") }
+        }
+    }
+}
+
+unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits =
         XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE | XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
     if unsafe { handle_metadata_probe(frame, traits) } {
@@ -588,6 +751,11 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
 
             KERNEL_REGISTRY_FOUND.store(true, Ordering::Relaxed);
             let reg_api = unsafe { (*ext_ptr).api };
+            if reg_api.is_null() {
+                return unsafe {
+                    make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::api is null")
+                };
+            }
             let Some(reg_fn) = (unsafe { (*reg_api).register_kernel }) else {
                 return unsafe {
                     make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::register_kernel is null")
@@ -655,7 +823,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                     )
                 };
             }
-            let (ptr_a, ptr_b, ptr_c, meta) =
+            let (ptr_a, ptr_b, ptr_c, meta, _plan) =
                 match unsafe { extract_gemm_buffers_and_meta(frame, state) } {
                     Ok(v) => v,
                     Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
@@ -683,6 +851,11 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
             };
 
             let reg_api = unsafe { (*ext_ptr).api };
+            if reg_api.is_null() {
+                return unsafe {
+                    make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::api is null")
+                };
+            }
             let Some(launch_fn) = (unsafe { (*reg_api).launch_kernel }) else {
                 return unsafe {
                     make_error(api, XLA_FFI_ERR_INTERNAL, "KernelRegistry::launch_kernel is null")
@@ -747,7 +920,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                     )
                 };
             }
-            let (ptr_a, ptr_b, ptr_c, meta) =
+            let (ptr_a, ptr_b, ptr_c, meta, _plan) =
                 match unsafe { extract_gemm_buffers_and_meta(frame, state) } {
                     Ok(v) => v,
                     Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
@@ -774,7 +947,17 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
             };
             RECORD_FOUND.store(true, Ordering::Relaxed);
             let rframe = unsafe { (*ext_ptr).record_frame };
+            if rframe.is_null() {
+                return unsafe {
+                    make_error(api, XLA_FFI_ERR_INTERNAL, "RecordExtension::record_frame is null")
+                };
+            }
             let rapi = unsafe { (*rframe).api };
+            if rapi.is_null() {
+                return unsafe {
+                    make_error(api, XLA_FFI_ERR_INTERNAL, "RecordFrame::api is null")
+                };
+            }
             let rctx = unsafe { (*rframe).record_ctx };
             let action = unsafe { (*rframe).action };
 
@@ -805,87 +988,119 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 num_args: kargs_arr.len() as i64,
             };
 
-            if action == XLA_FFI_RECORD_ACTION_CREATE {
-                RECORD_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
-                let Some(create_fn) = (unsafe { (*rapi).create_launch }) else {
-                    return unsafe {
-                        make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::create_launch is null")
+            match ffi_abi::validate_record_action(action) {
+                Ok(RecordActionKind::Create) => {
+                    RECORD_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    let Some(create_fn) = (unsafe { (*rapi).create_launch }) else {
+                        return unsafe {
+                            make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::create_launch is null")
+                        };
                     };
-                };
-                let commands = unsafe { (*rframe).commands };
-                let num_commands = unsafe { (*rframe).num_commands };
-                let max_commands = unsafe { (*rframe).max_commands };
-                if commands.is_null() || num_commands.is_null() {
-                    return unsafe {
-                        make_error(api, XLA_FFI_ERR_INTERNAL, "RecordFrame command storage is null")
+                    let commands = unsafe { (*rframe).commands };
+                    let num_commands = unsafe { (*rframe).num_commands };
+                    let max_commands = unsafe { (*rframe).max_commands };
+                    let current_count = if num_commands.is_null() {
+                        -1
+                    } else {
+                        unsafe { *num_commands }
                     };
-                }
-                let current_count = unsafe { *num_commands };
-                if current_count < 0 || current_count >= max_commands {
-                    return unsafe {
-                        make_error(
-                            api,
-                            XLA_FFI_ERR_INTERNAL,
-                            "RecordFrame command capacity exhausted before create_launch",
-                        )
+                    let Ok((slot_idx, next_count)) = ffi_abi::validate_record_create_slot(
+                        !commands.is_null(),
+                        !num_commands.is_null(),
+                        current_count,
+                        max_commands,
+                        std::mem::size_of::<*const XLA_FFI_Command>(),
+                    ) else {
+                        return unsafe {
+                            make_error(
+                                api,
+                                XLA_FFI_ERR_INTERNAL,
+                                "RecordFrame command storage missing or invalid single-command state before create_launch",
+                            )
+                        };
                     };
-                }
-                let rk = XLA_FFI_RecordKernel {
-                    struct_size: xla_struct_size!(XLA_FFI_RecordKernel, kernel),
-                    extension_start: ptr::null_mut(),
-                    kernel,
-                };
-                let params = XLA_FFI_KernelLaunchParams {
-                    struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
-                    extension_start: ptr::null_mut(),
-                    launch_dims: state.launch_dims,
-                    shared_mem_bytes: state.desc.smem_bytes,
-                    args: &kargs,
-                };
-                let mut out_cmd: *const XLA_FFI_Command = ptr::null();
-                let err = unsafe { create_fn(rctx, &rk, &params, ptr::null(), 0, &mut out_cmd) };
-                if !err.is_null() {
-                    return err;
-                }
-                if out_cmd.is_null() {
-                    return unsafe {
-                        make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::create_launch returned null command")
+                    let rk = XLA_FFI_RecordKernel {
+                        struct_size: xla_struct_size!(XLA_FFI_RecordKernel, kernel),
+                        extension_start: ptr::null_mut(),
+                        kernel,
                     };
-                }
-                unsafe {
-                    *commands.add(current_count as usize) = out_cmd;
-                    *num_commands = current_count + 1;
-                }
-                ptr::null_mut()
-            } else {
-                RECORD_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
-                let Some(update_fn) = (unsafe { (*rapi).update_launch }) else {
-                    return unsafe {
-                        make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::update_launch is null")
+                    let params = XLA_FFI_KernelLaunchParams {
+                        struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
+                        extension_start: ptr::null_mut(),
+                        launch_dims: state.launch_dims,
+                        shared_mem_bytes: state.desc.smem_bytes,
+                        args: &kargs,
                     };
-                };
-                let commands = unsafe { (*rframe).commands };
-                let num_commands = unsafe { (*rframe).num_commands };
-                if commands.is_null() || num_commands.is_null() || unsafe { *num_commands } < 1 {
-                    return unsafe {
-                        make_error(
-                            api,
-                            XLA_FFI_ERR_FAILED_PRECONDITION,
-                            "RecordAction_Update called without prior recorded command in RecordFrame",
-                        )
-                    };
+                    let mut out_cmd: *const XLA_FFI_Command = ptr::null();
+                    let err =
+                        unsafe { create_fn(rctx, &rk, &params, ptr::null(), 0, &mut out_cmd) };
+                    if !err.is_null() {
+                        return err;
+                    }
+                    if out_cmd.is_null() {
+                        return unsafe {
+                            make_error(
+                                api,
+                                XLA_FFI_ERR_INTERNAL,
+                                "RecordApi::create_launch returned null command",
+                            )
+                        };
+                    }
+                    unsafe {
+                        *commands.add(slot_idx) = out_cmd;
+                        *num_commands = next_count;
+                    }
+                    ptr::null_mut()
                 }
-                let cmd = unsafe { *commands.add(0) };
-                if cmd.is_null() {
-                    return unsafe {
-                        make_error(
-                            api,
-                            XLA_FFI_ERR_FAILED_PRECONDITION,
-                            "RecordAction_Update found null recorded command[0]",
-                        )
+                Ok(RecordActionKind::Update) => {
+                    RECORD_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    let Some(update_fn) = (unsafe { (*rapi).update_launch }) else {
+                        return unsafe {
+                            make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::update_launch is null")
+                        };
                     };
+                    let commands = unsafe { (*rframe).commands };
+                    let num_commands = unsafe { (*rframe).num_commands };
+                    let max_commands = unsafe { (*rframe).max_commands };
+                    let current_count = if num_commands.is_null() {
+                        0
+                    } else {
+                        unsafe { *num_commands }
+                    };
+                    let Ok(slot_idx) = ffi_abi::validate_record_update_slot(
+                        !commands.is_null(),
+                        !num_commands.is_null(),
+                        current_count,
+                        max_commands,
+                        std::mem::size_of::<*const XLA_FFI_Command>(),
+                    ) else {
+                        return unsafe {
+                            make_error(
+                                api,
+                                XLA_FFI_ERR_FAILED_PRECONDITION,
+                                "RecordAction_Update requires exactly one prior recorded command in RecordFrame",
+                            )
+                        };
+                    };
+                    let cmd = unsafe { *commands.add(slot_idx) };
+                    if cmd.is_null() {
+                        return unsafe {
+                            make_error(
+                                api,
+                                XLA_FFI_ERR_FAILED_PRECONDITION,
+                                "RecordAction_Update found null recorded command[0]",
+                            )
+                        };
+                    }
+                    unsafe { update_fn(rctx, cmd, &kargs) }
                 }
-                unsafe { update_fn(rctx, cmd, &kargs) }
+                Err(_) => unsafe {
+                    make_error(
+                        api,
+                        XLA_FFI_ERR_UNIMPLEMENTED,
+                        &format!("unexpected XLA FFI RecordAction {action}"),
+                    )
+                },
             }
         }
         other => unsafe {
@@ -909,6 +1124,21 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
 pub unsafe extern "C" fn rime_cpu_abi_handler(
     frame: *mut XLA_FFI_CallFrame,
 ) -> *mut XLA_FFI_Error {
+    if frame.is_null() {
+        return ptr::null_mut();
+    }
+    match ffi_abi::catch_unwind_draining(frame, |f| unsafe { rime_cpu_abi_handler_inner(f) }) {
+        Ok(err) => err,
+        Err(_) => {
+            let api = unsafe { (*frame).api };
+            unsafe {
+                make_static_error(api, XLA_FFI_ERR_INTERNAL, c"internal panic in rime_cpu_abi_handler")
+            }
+        }
+    }
+}
+
+unsafe fn rime_cpu_abi_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits = XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
     if unsafe { handle_metadata_probe(frame, traits) } {
         return ptr::null_mut();
@@ -926,69 +1156,54 @@ pub unsafe extern "C" fn rime_cpu_abi_handler(
                 Ok(s) => s,
                 Err(err) => return err,
             };
-            let (ptr_a, ptr_b, ptr_c, meta) =
+            let (ptr_a, ptr_b, ptr_c, meta, plan) =
                 match unsafe { extract_gemm_buffers_and_meta(frame, state) } {
                     Ok(v) => v,
                     Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
                 };
 
-            let m = match usize::try_from(meta.m) {
-                Ok(v) => v,
-                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "M exceeds usize") },
-            };
-            let n = match usize::try_from(meta.n) {
-                Ok(v) => v,
-                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "N exceeds usize") },
-            };
-            let k = match usize::try_from(meta.k) {
-                Ok(v) => v,
-                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "K exceeds usize") },
-            };
-            let lda = match usize::try_from(meta.lda) {
-                Ok(v) => v,
-                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "lda exceeds usize") },
-            };
-            let ldb = match usize::try_from(meta.ldb) {
-                Ok(v) => v,
-                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "ldb exceeds usize") },
-            };
-            let ldc = match usize::try_from(meta.ldc) {
-                Ok(v) => v,
-                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "ldc exceeds usize") },
-            };
-            let (Some(a_len), Some(b_len), Some(c_len)) =
-                (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
-            else {
-                return unsafe {
-                    make_error(
-                        api,
-                        XLA_FFI_ERR_INVALID_ARGUMENT,
-                        "GEMM buffer element count overflows usize",
-                    )
-                };
-            };
             let trans_a = (meta.flags & FLAG_TRANSPOSE_A) != 0;
             let trans_b = (meta.flags & FLAG_TRANSPOSE_B) != 0;
             let accumulate = (meta.flags & FLAG_ACCUMULATE_INPLACE) != 0;
 
-            // SAFETY: XLA guarantees valid, properly aligned CPU buffers matching validated dims.
-            let a = unsafe { std::slice::from_raw_parts(ptr_a as *const u16, a_len) };
-            let b = unsafe { std::slice::from_raw_parts(ptr_b as *const u16, b_len) };
-            let c = unsafe { std::slice::from_raw_parts_mut(ptr_c as *mut u16, c_len) };
+            // SAFETY: `plan` proved non-nullness + 2-byte alignment + `<= isize::MAX` byte length
+            // for every non-empty buffer and strict byte-range disjointness between writable `C`
+            // and inputs `A`/`B`. Non-donated XLA result buffers may be uninitialized, so `C` is
+            // viewed as `&mut [MaybeUninit<u16>]` and only read via `assume_init` on verified
+            // donation (`accumulate`). Empty buffers use `&[]`/`&mut []` to avoid null-slice UB.
+            let a = if plan.a_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(ptr_a as *const u16, plan.a_len) }
+            };
+            let b = if plan.b_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(ptr_b as *const u16, plan.b_len) }
+            };
+            let c: &mut [MaybeUninit<u16>] = if plan.c_len == 0 {
+                &mut []
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts_mut(ptr_c as *mut MaybeUninit<u16>, plan.c_len)
+                }
+            };
 
-            for row in 0..m {
-                for col in 0..n {
+            for row in 0..plan.m {
+                for col in 0..plan.n {
                     let mut acc = 0.0f32;
-                    for kk in 0..k {
-                        let a_idx = if trans_a { kk * lda + row } else { row * lda + kk };
-                        let b_idx = if trans_b { col * ldb + kk } else { kk * ldb + col };
+                    for kk in 0..plan.k {
+                        let a_idx = ffi_abi::gemm_a_index(row, kk, plan.m, plan.k, trans_a);
+                        let b_idx = ffi_abi::gemm_b_index(kk, col, plan.k, plan.n, trans_b);
                         acc += bf16_to_f32(a[a_idx]) * bf16_to_f32(b[b_idx]);
                     }
-                    let c_idx = row * ldc + col;
+                    let c_idx = ffi_abi::gemm_c_index(row, col, plan.m, plan.n);
                     if accumulate {
-                        acc += bf16_to_f32(c[c_idx]);
+                        // SAFETY: Verified in-place donation (`FLAG_ACCUMULATE_INPLACE` with
+                        // `buf_c_in.data == buf_c.data`) guarantees `C` was passed initialized.
+                        acc += bf16_to_f32(unsafe { c[c_idx].assume_init() });
                     }
-                    c[c_idx] = f32_to_bf16_rn(acc);
+                    c[c_idx].write(f32_to_bf16_rn(acc));
                 }
             }
             ptr::null_mut()
@@ -1082,16 +1297,17 @@ mod tests {
     #[test]
     fn extract_gemm_meta_preserves_64bit_k_at_u32_max_and_2_pow_32_without_truncation() {
         let state = sample_site_state([1, 1, 1], 0);
-        let mut dummy_a = 0u16;
-        let mut dummy_b = 0u16;
-        let mut dummy_c = 0u16;
+        // Synthetic non-overlapping 64-bit GPU device addresses (256 TiB apart, never dereferenced).
+        let dev_a = ptr::without_provenance_mut::<c_void>(0x0001_0000_0000_0000);
+        let dev_b = ptr::without_provenance_mut::<c_void>(0x0002_0000_0000_0000);
+        let dev_c = ptr::without_provenance_mut::<c_void>(0x0003_0000_0000_0000);
         for k_dim in [i64::from(u32::MAX), 1i64 << 32, (1i64 << 32) + 7] {
             let mut a_dims = [1i64, k_dim];
             let mut b_dims = [k_dim, 1i64];
             let mut c_dims = [1i64, 1i64];
-            let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
-            let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
-            let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+            let mut ba = make_buffer(dev_a, &mut a_dims);
+            let mut bb = make_buffer(dev_b, &mut b_dims);
+            let mut bc = make_buffer(dev_c, &mut c_dims);
             let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
             let mut arg_ptrs = [
                 (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
@@ -1129,7 +1345,7 @@ mod tests {
                 },
                 future: ptr::null_mut(),
             };
-            let (_, _, _, meta) =
+            let (_, _, _, meta, _) =
                 unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.unwrap();
             assert_eq!(meta.m, 1);
             assert_eq!(meta.n, 1);
@@ -1143,9 +1359,9 @@ mod tests {
         let mut a_dims = [1i64, 1i64 << 32];
         let mut b_dims = [0i64, 1i64];
         let mut c_dims = [1i64, 1i64];
-        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
-        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
-        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+        let mut ba = make_buffer(dev_a, &mut a_dims);
+        let mut bb = make_buffer(dev_b, &mut b_dims);
+        let mut bc = make_buffer(dev_c, &mut c_dims);
         let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
         let mut arg_ptrs = [
             (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
@@ -1197,15 +1413,15 @@ mod tests {
         assert_eq!(dims.grid.y, 65_535);
         assert_eq!(dims.grid.z, 1);
 
-        let mut dummy_a = 0u16;
-        let mut dummy_b = 0u16;
-        let mut dummy_c = 0u16;
+        let dev_a = ptr::without_provenance_mut::<c_void>(0x0001_0000_0000_0000);
+        let dev_b = ptr::without_provenance_mut::<c_void>(0x0002_0000_0000_0000);
+        let dev_c = ptr::without_provenance_mut::<c_void>(0x0003_0000_0000_0000);
         let mut a_dims = [1_048_561i64, 1i64];
         let mut b_dims = [1i64, 1i64];
         let mut c_dims = [1_048_561i64, 1i64];
-        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
-        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
-        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+        let mut ba = make_buffer(dev_a, &mut a_dims);
+        let mut bb = make_buffer(dev_b, &mut b_dims);
+        let mut bc = make_buffer(dev_c, &mut c_dims);
         let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
         let mut arg_ptrs = [
             (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
@@ -1243,7 +1459,7 @@ mod tests {
             },
             future: ptr::null_mut(),
         };
-        let (_, _, _, meta) =
+        let (_, _, _, meta, _) =
             unsafe { extract_gemm_buffers_and_meta(&mut frame, &skinny_state) }.unwrap();
         assert_eq!(meta.m, 1_048_561);
         assert_eq!(meta.n, 1);
@@ -1274,5 +1490,359 @@ mod tests {
                 "must reject illegal CUDA grid {bad_grid:?}"
             );
         }
+    }
+
+    #[test]
+    fn ffi_abi_guards_null_frames_aliases_donated_metadata_record_actions_and_drop_chains() {
+        // Null CallFrame returns null cleanly without dereferencing.
+        assert!(unsafe { rime_cuda_handler(ptr::null_mut()) }.is_null());
+        assert!(unsafe { rime_cpu_abi_handler(ptr::null_mut()) }.is_null());
+
+        // Donated C operand with wrong dtype/dims or non-aliased pointer is rejected.
+        let mut donate_state = sample_site_state([1, 1, 1], FLAG_ACCUMULATE_INPLACE);
+        donate_state.desc.expected_args = 3;
+        let mut a_buf = [0u16; 4];
+        let mut b_buf = [0u16; 4];
+        let mut c_buf = [0u16; 4];
+        let mut a_dims = [2i64, 2];
+        let mut b_dims = [2i64, 2];
+        let mut c_dims = [2i64, 2];
+        let mut bad_c_in_dims = [2i64, 3];
+        let mut ba = make_buffer(a_buf.as_mut_ptr().cast(), &mut a_dims);
+        let mut bb = make_buffer(b_buf.as_mut_ptr().cast(), &mut b_dims);
+        let mut bc = make_buffer(c_buf.as_mut_ptr().cast(), &mut c_dims);
+        let mut bc_in_bad = make_buffer(c_buf.as_mut_ptr().cast(), &mut bad_c_in_dims);
+        let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut arg_ptrs = [
+            (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bc_in_bad as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_types = [XLA_FFI_RET_BUFFER];
+        let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        let mut frame = XLA_FFI_CallFrame {
+            struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+            extension_start: ptr::null_mut(),
+            api: ptr::null(),
+            ctx: ptr::null_mut(),
+            stage: XLA_FFI_STAGE_EXECUTE,
+            args: XLA_FFI_Args {
+                struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                extension_start: ptr::null_mut(),
+                size: 3,
+                types: arg_types.as_mut_ptr(),
+                args: arg_ptrs.as_mut_ptr(),
+            },
+            rets: XLA_FFI_Rets {
+                struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                extension_start: ptr::null_mut(),
+                size: 1,
+                types: ret_types.as_mut_ptr(),
+                rets: ret_ptrs.as_mut_ptr(),
+            },
+            attrs: XLA_FFI_Attrs {
+                struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                names: ptr::null_mut(),
+                attrs: ptr::null_mut(),
+            },
+            future: ptr::null_mut(),
+        };
+        assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &donate_state) }.is_err());
+
+        // Donated 0x0 C_in with a null dims pointer must be rejected, not defaulted to [0, 0].
+        let mut za_dims = [0i64, 0];
+        let mut zb_dims = [0i64, 0];
+        let mut zc_dims = [0i64, 0];
+        let mut ba_z = make_buffer(ptr::null_mut(), &mut za_dims);
+        let mut bb_z = make_buffer(ptr::null_mut(), &mut zb_dims);
+        let mut bc_z = make_buffer(ptr::null_mut(), &mut zc_dims);
+        let mut bc_in_null_dims = XLA_FFI_Buffer {
+            struct_size: std::mem::size_of::<XLA_FFI_Buffer>(),
+            extension_start: ptr::null_mut(),
+            dtype: XLA_FFI_DTYPE_BF16,
+            data: ptr::null_mut(),
+            rank: 2,
+            dims: ptr::null_mut(),
+        };
+        let mut z_arg_ptrs = [
+            (&mut ba_z as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb_z as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bc_in_null_dims as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut z_ret_ptrs = [(&mut bc_z as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        frame.args.args = z_arg_ptrs.as_mut_ptr();
+        frame.rets.rets = z_ret_ptrs.as_mut_ptr();
+        assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &donate_state) }.is_err());
+
+        // Shared CUDA+CPU buffer extractor rejects aliased A==C, partial overlap, null nonempty,
+        // extra operands, and specialized-only/unknown flags.
+        let base_state = sample_site_state([1, 1, 1], 0);
+        let mut sq_a_dims = [2i64, 2];
+        let mut sq_a_null_dims = [2i64, 2];
+        let mut sq_b_dims = [2i64, 2];
+        let mut sq_c1_dims = [2i64, 2];
+        let mut sq_c2_dims = [2i64, 2];
+        let mut sq_c3_dims = [2i64, 2];
+        let a_raw = a_buf.as_mut_ptr();
+        let mut ba_alias = make_buffer(a_raw.cast(), &mut sq_a_dims);
+        let mut bb_ok = make_buffer(b_buf.as_mut_ptr().cast(), &mut sq_b_dims);
+        let bc_alias_exact = make_buffer(a_raw.cast(), &mut sq_c1_dims);
+        let bc_alias_partial = make_buffer(unsafe { a_raw.add(1) }.cast(), &mut sq_c2_dims);
+        let ba_null = make_buffer(ptr::null_mut(), &mut sq_a_null_dims);
+        let mut bc_ok = make_buffer(c_buf.as_mut_ptr().cast(), &mut sq_c3_dims);
+
+        let mut two_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut two_rets = [XLA_FFI_RET_BUFFER];
+        for (a_p, b_p, c_p) in [
+            (&ba_alias, &bb_ok, &bc_alias_exact),
+            (&ba_alias, &bb_ok, &bc_alias_partial),
+            (&ba_null, &bb_ok, &bc_ok),
+        ] {
+            let mut ap = [
+                (a_p as *const XLA_FFI_Buffer).cast_mut().cast::<c_void>(),
+                (b_p as *const XLA_FFI_Buffer).cast_mut().cast::<c_void>(),
+            ];
+            let mut rp = [(c_p as *const XLA_FFI_Buffer).cast_mut().cast::<c_void>()];
+            frame.args.size = 2;
+            frame.args.types = two_types.as_mut_ptr();
+            frame.args.args = ap.as_mut_ptr();
+            frame.rets.size = 1;
+            frame.rets.types = two_rets.as_mut_ptr();
+            frame.rets.rets = rp.as_mut_ptr();
+            assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &base_state) }.is_err());
+        }
+
+        // Extra operands (3 args without accumulate, 4 args with accumulate) and specialized-only
+        // or unknown flags are rejected by exact flag-derived arity validation.
+        assert_eq!(
+            ffi_abi::validate_gemm_descriptor_arity_and_flags(0, 3, 1),
+            Err(GemmAbiError::ArityMismatch)
+        );
+        assert_eq!(
+            ffi_abi::validate_gemm_descriptor_arity_and_flags(FLAG_ACCUMULATE_INPLACE, 4, 1),
+            Err(GemmAbiError::ArityMismatch)
+        );
+        assert_eq!(
+            ffi_abi::validate_gemm_descriptor_arity_and_flags(
+                FLAG_ACCUMULATE_INPLACE | FLAG_ACCUMULATE_BF16_ROUNDED,
+                3,
+                1
+            ),
+            Err(GemmAbiError::UnsupportedFlags)
+        );
+        assert_eq!(
+            ffi_abi::validate_gemm_descriptor_arity_and_flags(1 << 12, 2, 1),
+            Err(GemmAbiError::UnsupportedFlags)
+        );
+        let mut extra_arg_state = sample_site_state([1, 1, 1], 0);
+        extra_arg_state.desc.expected_args = 3;
+        let mut three_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut three_ap = [
+            (&mut ba_alias as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb_ok as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bc_ok as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut one_rp = [(&mut bc_ok as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        frame.args.size = 3;
+        frame.args.types = three_types.as_mut_ptr();
+        frame.args.args = three_ap.as_mut_ptr();
+        frame.rets.size = 1;
+        frame.rets.types = two_rets.as_mut_ptr();
+        frame.rets.rets = one_rp.as_mut_ptr();
+        assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &extra_arg_state) }.is_err());
+
+        // Single-command RECORD lifecycle: CREATE requires count==0, UPDATE requires count==1.
+        let cmd_sz = std::mem::size_of::<*const XLA_FFI_Command>();
+        assert_eq!(ffi_abi::validate_record_action(99), Err(ffi_abi::RecordAbiError));
+        assert_eq!(
+            ffi_abi::validate_record_create_slot(true, true, 0, 2, cmd_sz),
+            Ok((0, 1))
+        );
+        assert_eq!(
+            ffi_abi::validate_record_create_slot(true, true, 1, 2, cmd_sz),
+            Err(ffi_abi::RecordAbiError)
+        );
+        assert_eq!(
+            ffi_abi::validate_record_update_slot(true, true, 1, 2, cmd_sz),
+            Ok(0)
+        );
+        assert_eq!(
+            ffi_abi::validate_record_update_slot(true, true, 2, 2, cmd_sz),
+            Err(ffi_abi::RecordAbiError)
+        );
+        assert_eq!(
+            ffi_abi::validate_record_update_slot(true, true, 0, 2, cmd_sz),
+            Err(ffi_abi::RecordAbiError)
+        );
+
+        // Finite panic-on-drop chain drains completely with zero memory leaks under Miri.
+        struct DropChain(usize);
+        impl Drop for DropChain {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    let next = self.0 - 1;
+                    std::panic::panic_any(DropChain(next));
+                }
+            }
+        }
+        let caught: Result<(), ffi_abi::UnwindCaught> = ffi_abi::catch_unwind_draining((), |()| {
+            std::panic::panic_any(DropChain(10));
+        });
+        assert_eq!(caught, Err(ffi_abi::UnwindCaught));
+    }
+
+    #[test]
+    fn cpu_abi_handler_executes_uninitialized_k0_and_k2_results_and_donated_accumulate() {
+        unsafe extern "C" fn mock_type_register(
+            args: *mut XLA_FFI_Type_Register_Args,
+        ) -> *mut XLA_FFI_Error {
+            unsafe { (*(*args).type_id).type_id = 42 };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn mock_state_get(
+            args: *mut XLA_FFI_State_Get_Args,
+        ) -> *mut XLA_FFI_Error {
+            unsafe { (*args).state = (*args).ctx.cast::<c_void>() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn mock_error_create(
+            _args: *mut XLA_FFI_Error_Create_Args,
+        ) -> *mut XLA_FFI_Error {
+            ptr::without_provenance_mut(1)
+        }
+
+        let api = XLA_FFI_Api {
+            struct_size: std::mem::size_of::<XLA_FFI_Api>(),
+            extension_start: ptr::null_mut(),
+            api_version: XLA_FFI_Api_Version {
+                struct_size: std::mem::size_of::<XLA_FFI_Api_Version>(),
+                extension_start: ptr::null_mut(),
+                major_version: XLA_FFI_API_MAJOR,
+                minor_version: XLA_FFI_API_MINOR,
+            },
+            internal_api: ptr::null(),
+            error_create: Some(mock_error_create),
+            error_get_details: None,
+            error_destroy: None,
+            handler_register: None,
+            stream_get: None,
+            type_register: Some(mock_type_register),
+            invoke_context_get: None,
+            state_set: None,
+            state_get: Some(mock_state_get),
+            device_memory_allocate: None,
+            device_memory_free: None,
+            thread_pool_schedule: None,
+            thread_pool_num_threads: None,
+            future_create: None,
+            future_set_available: None,
+            future_set_error: None,
+            run_id_get: None,
+            device_ordinal_get: None,
+            invoke_context_find_extension: None,
+            custom_options_get: None,
+        };
+
+        // 1. Non-donated nonempty UNINITIALIZED C with K=0 and null A/B executes with zero UB.
+        let mut state_plain = sample_site_state([1, 1, 1], 0);
+        let mut c_uninit_k0: [MaybeUninit<u16>; 4] = [MaybeUninit::uninit(); 4];
+        let mut a_k0_dims = [2i64, 0];
+        let mut b_k0_dims = [0i64, 2];
+        let mut c_k0_dims = [2i64, 2];
+        let mut ba = make_buffer(ptr::null_mut(), &mut a_k0_dims);
+        let mut bb = make_buffer(ptr::null_mut(), &mut b_k0_dims);
+        let mut bc = make_buffer(c_uninit_k0.as_mut_ptr().cast(), &mut c_k0_dims);
+        let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut arg_ptrs = [
+            (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_types = [XLA_FFI_RET_BUFFER];
+        let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        let mut frame = XLA_FFI_CallFrame {
+            struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+            extension_start: ptr::null_mut(),
+            api: &api,
+            ctx: (&mut state_plain as *mut SiteState).cast(),
+            stage: XLA_FFI_STAGE_EXECUTE,
+            args: XLA_FFI_Args {
+                struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                extension_start: ptr::null_mut(),
+                size: 2,
+                types: arg_types.as_mut_ptr(),
+                args: arg_ptrs.as_mut_ptr(),
+            },
+            rets: XLA_FFI_Rets {
+                struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                extension_start: ptr::null_mut(),
+                size: 1,
+                types: ret_types.as_mut_ptr(),
+                rets: ret_ptrs.as_mut_ptr(),
+            },
+            attrs: XLA_FFI_Attrs {
+                struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                names: ptr::null_mut(),
+                attrs: ptr::null_mut(),
+            },
+            future: ptr::null_mut(),
+        };
+        assert!(unsafe { rime_cpu_abi_handler(&mut frame) }.is_null());
+        for slot in &c_uninit_k0 {
+            assert_eq!(bf16_to_f32(unsafe { slot.assume_init() }), 0.0);
+        }
+
+        // 2. Non-donated nonempty UNINITIALIZED C with K=2 computes exact A @ B.
+        let mut a_vals = [1.0f32, 2.0, 3.0, 4.0].map(f32_to_bf16_rn);
+        let mut b_vals = [5.0f32, 6.0, 7.0, 8.0].map(f32_to_bf16_rn);
+        let mut c_uninit_k2: [MaybeUninit<u16>; 4] = [MaybeUninit::uninit(); 4];
+        let mut a_k2_dims = [2i64, 2];
+        let mut b_k2_dims = [2i64, 2];
+        let mut c_k2_dims = [2i64, 2];
+        let mut ba2 = make_buffer(a_vals.as_mut_ptr().cast(), &mut a_k2_dims);
+        let mut bb2 = make_buffer(b_vals.as_mut_ptr().cast(), &mut b_k2_dims);
+        let mut bc2 = make_buffer(c_uninit_k2.as_mut_ptr().cast(), &mut c_k2_dims);
+        let mut arg_ptrs2 = [
+            (&mut ba2 as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb2 as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_ptrs2 = [(&mut bc2 as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        frame.args.args = arg_ptrs2.as_mut_ptr();
+        frame.rets.rets = ret_ptrs2.as_mut_ptr();
+        assert!(unsafe { rime_cpu_abi_handler(&mut frame) }.is_null());
+        let got_k2: Vec<f32> = c_uninit_k2
+            .iter()
+            .map(|s| bf16_to_f32(unsafe { s.assume_init() }))
+            .collect();
+        assert_eq!(got_k2, vec![19.0, 22.0, 43.0, 50.0]);
+
+        // 3. Donated initialized C accumulates in-place (`A @ B + C`).
+        let mut state_donate = sample_site_state([1, 1, 1], FLAG_ACCUMULATE_INPLACE);
+        state_donate.desc.expected_args = 3;
+        let mut c_init = [1.0f32, 2.0, 3.0, 4.0].map(f32_to_bf16_rn);
+        let mut c_in_dims = [2i64, 2];
+        let mut c_out_dims = [2i64, 2];
+        let mut bc_in = make_buffer(c_init.as_mut_ptr().cast(), &mut c_in_dims);
+        let mut bc_out = make_buffer(c_init.as_mut_ptr().cast(), &mut c_out_dims);
+        let mut arg_types3 = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut arg_ptrs3 = [
+            (&mut ba2 as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb2 as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bc_in as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_ptrs3 = [(&mut bc_out as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        frame.ctx = (&mut state_donate as *mut SiteState).cast();
+        frame.args.size = 3;
+        frame.args.types = arg_types3.as_mut_ptr();
+        frame.args.args = arg_ptrs3.as_mut_ptr();
+        frame.rets.rets = ret_ptrs3.as_mut_ptr();
+        assert!(unsafe { rime_cpu_abi_handler(&mut frame) }.is_null());
+        let got_acc: Vec<f32> = c_init.iter().copied().map(bf16_to_f32).collect();
+        assert_eq!(got_acc, vec![20.0, 24.0, 46.0, 54.0]);
     }
 }

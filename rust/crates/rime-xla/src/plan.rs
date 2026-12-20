@@ -57,13 +57,12 @@ fn plan_gemm_bf16_leaf(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError>
             "target {target_sm} does not support bf16 GEMM leaf (requires sm_80+)"
         )));
     }
-    if let Some((min_maj, min_min)) = target_sm.min_ptx_isa()
-        && (req.target.driver_ptx_major != 0 || req.target.driver_ptx_minor != 0)
-        && (
-            u32::from(req.target.driver_ptx_major),
-            u32::from(req.target.driver_ptx_minor),
-        ) < (min_maj, min_min)
-    {
+    if !driver_ptx_supports_target(
+        target_sm,
+        req.target.driver_ptx_major,
+        req.target.driver_ptx_minor,
+    ) {
+        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
         return Ok(PlanOutcome::Declined(format!(
             "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
             req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
@@ -275,13 +274,73 @@ fn plan_gemm_bf16_leaf(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError>
     }))
 }
 
-pub(crate) fn validated_gemm_leaf_grid_dims(m: u64, n: u64) -> Result<[u32; 3], String> {
-    if m == 0 || n == 0 {
-        return Err(format!(
-            "bf16 GEMM leaf requires non-empty output dimensions (got M={m}, N={n})"
-        ));
+/// Checks whether the reported driver PTX ISA meets `target`'s minimum requirement.
+/// `(0, 0)` represents an unconstrained AOT compilation without a live driver probe.
+pub const fn driver_ptx_supports_target(
+    target: TargetSm,
+    driver_ptx_major: u16,
+    driver_ptx_minor: u16,
+) -> bool {
+    if driver_ptx_major == 0 && driver_ptx_minor == 0 {
+        return true;
     }
-    Ok(rime_ptx::leaf::gemm_leaf_grid_dims(m, n))
+    match target.min_ptx_isa() {
+        None => true,
+        Some((min_maj, min_min)) => {
+            let dmaj = driver_ptx_major as u32;
+            let dmin = driver_ptx_minor as u32;
+            dmaj > min_maj || (dmaj == min_maj && dmin >= min_min)
+        }
+    }
+}
+
+/// Pure checked grid derivation for non-empty `(m, n)` BF16 GEMM outputs.
+pub const fn validated_gemm_leaf_grid_dims_opt(m: u64, n: u64) -> Option<[u32; 3]> {
+    if m == 0 || n == 0 {
+        return None;
+    }
+    Some(rime_ptx::leaf::gemm_leaf_grid_dims(m, n))
+}
+
+pub(crate) fn validated_gemm_leaf_grid_dims(m: u64, n: u64) -> Result<[u32; 3], String> {
+    validated_gemm_leaf_grid_dims_opt(m, n).ok_or_else(|| {
+        format!("bf16 GEMM leaf requires non-empty output dimensions (got M={m}, N={n})")
+    })
+}
+
+/// Returns `true` iff a `rows x cols` BF16 matrix fits in `u64` bytes (`rows * cols * 2 <= u64::MAX`).
+pub const fn bf16_tensor_bytes_fit(rows: u64, cols: u64) -> bool {
+    match rows.checked_mul(cols) {
+        Some(elems) => elems.checked_mul(2).is_some(),
+        None => false,
+    }
+}
+
+/// Identifies the first BF16 GEMM operand whose byte size (`rows * cols * 2`) overflows `u64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bf16MatrixOverflow {
+    MatrixA,
+    MatrixB,
+    MatrixC,
+}
+
+/// Returns `None` iff all three BF16 GEMM operands `A(m,k)`, `B(k,n)`, `C(m,n)` fit in `u64`
+/// bytes; otherwise returns the first overflowing operand.
+pub const fn first_bf16_matrix_byte_overflow(
+    m: u64,
+    n: u64,
+    k: u64,
+) -> Option<Bf16MatrixOverflow> {
+    if !bf16_tensor_bytes_fit(m, k) {
+        return Some(Bf16MatrixOverflow::MatrixA);
+    }
+    if !bf16_tensor_bytes_fit(k, n) {
+        return Some(Bf16MatrixOverflow::MatrixB);
+    }
+    if !bf16_tensor_bytes_fit(m, n) {
+        return Some(Bf16MatrixOverflow::MatrixC);
+    }
+    None
 }
 
 pub(crate) fn check_bf16_matrix_byte_bounds(
@@ -290,22 +349,21 @@ pub(crate) fn check_bf16_matrix_byte_bounds(
     k: u64,
     composite: &str,
 ) -> Result<(), XlaError> {
-    for (label, rows, cols) in [("A", m, k), ("B", k, n), ("C", m, n)] {
-        if rows
-            .checked_mul(cols)
-            .and_then(|elems| elems.checked_mul(2))
-            .is_none()
-        {
-            return Err(XlaError::InvalidContract {
-                composite: composite.to_string(),
-                detail: format!("bf16 operand {label} ({rows}x{cols}) byte size overflows u64"),
-            });
-        }
-    }
-    Ok(())
+    let Some(which) = first_bf16_matrix_byte_overflow(m, n, k) else {
+        return Ok(());
+    };
+    let (label, rows, cols) = match which {
+        Bf16MatrixOverflow::MatrixA => ("A", m, k),
+        Bf16MatrixOverflow::MatrixB => ("B", k, n),
+        Bf16MatrixOverflow::MatrixC => ("C", m, n),
+    };
+    Err(XlaError::InvalidContract {
+        composite: composite.to_string(),
+        detail: format!("bf16 operand {label} ({rows}x{cols}) byte size overflows u64"),
+    })
 }
 
-pub(crate) const fn supports_bf16_gemm_leaf(target: TargetSm) -> bool {
+pub const fn supports_bf16_gemm_leaf(target: TargetSm) -> bool {
     matches!(
         target,
         TargetSm::Sm80

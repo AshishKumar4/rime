@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-labelledby="title description">
   <title id="title">Rime, a formally verified GPU compiler</title>
-  <desc id="description">Typed e-graphs, exact MILP extraction, verified GPU schedules, and native PTX code generation backed by Lean 4 proofs.</desc>
+  <desc id="description">Typed e-graphs, exact MILP extraction, verified GPU schedules, and native PTX code generation backed by Lean 4 and Verus proofs.</desc>
   <defs>
     <linearGradient id="rime-crystal" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#a5f3fc"/>
@@ -24,7 +24,6 @@
     <circle cx="824" cy="288" r="3.5" fill="#2a5172" stroke="none"/>
   </g>
   <g transform="translate(292 48)">
-    <!-- Faceted crystalline hexagon mark -->
     <g transform="translate(52 58)">
       <polygon points="0,-42 36,-21 36,21 0,42 -36,21 -36,-21" fill="url(#rime-crystal)"/>
       <polygon points="0,-42 36,-21 0,0 -36,-21" fill="url(#rime-facet)"/>
@@ -36,8 +35,8 @@
   </g>
   <g font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" text-anchor="middle">
     <text x="480" y="216" font-size="29" font-weight="600" fill="#edf7fc">Formally verified GPU compiler</text>
-    <text x="480" y="260" font-size="22" fill="#9bc2db">E-graphs · Exact MILP · Native PTX · Lean 4</text>
+    <text x="480" y="260" font-size="22" fill="#9bc2db">E-graphs · Exact MILP · Native PTX · Lean 4 &amp; Verus</text>
     <path d="M270 296H690" stroke="#1f3b54"/>
-    <text x="480" y="325" font-size="16" letter-spacing="1.4" fill="#9bc2db">SAFE RUST / AENEAS LEAN 4 / ZERO SORRY</text>
+    <text x="480" y="325" font-size="16" letter-spacing="1.4" fill="#9bc2db">SAFE RUST / LEAN 4 + VERUS / ZERO SORRY</text>
   </g>
 </svg>

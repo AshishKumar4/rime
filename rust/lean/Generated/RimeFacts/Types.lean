@@ -154,7 +154,7 @@ structure catalog.Clocked where
 /-- [rime_facts::UnitKind]
     Source: 'crates/rime-facts/src/lib.rs', lines 321:0-334:1
     Visibility: public -/
-@[discriminant isize]
+@[rime_discriminant isize]
 inductive UnitKind where
 | Count : UnitKind
 | Bytes : UnitKind
@@ -172,7 +172,7 @@ inductive UnitKind where
 /-- [rime_facts::ProvenanceKind]
     Source: 'crates/rime-facts/src/lib.rs', lines 274:0-281:1
     Visibility: public -/
-@[discriminant isize]
+@[rime_discriminant isize]
 inductive ProvenanceKind where
 | Documented : ProvenanceKind
 | Encoded : ProvenanceKind
@@ -236,10 +236,42 @@ structure exact.ExactSum where
   non_finite : F64
   terms : Std.U64
 
+/-- [rime_facts::gbdt::TreeNode]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 427:0-432:1
+    Visibility: public -/
+structure gbdt.TreeNode where
+  feature : Std.U16
+  left : Std.U16
+  right : Std.U16
+  value : F64
+
+/-- [rime_facts::gbdt::RegressionTree]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 436:0-438:1
+    Visibility: public -/
+structure gbdt.RegressionTree where
+  nodes : alloc.vec.Vec gbdt.TreeNode
+
+/-- [rime_facts::gbdt::TreeFault]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 442:0-452:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive gbdt.TreeFault where
+| Empty : gbdt.TreeFault
+| NonFinite : gbdt.TreeFault
+| LeafRight : gbdt.TreeFault
+| Child : gbdt.TreeFault
+
+/-- [rime_facts::gbdt::GbdtMember]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 531:0-534:1
+    Visibility: public -/
+structure gbdt.GbdtMember where
+  base_score : F64
+  trees : alloc.vec.Vec gbdt.RegressionTree
+
 /-- [rime_facts::TargetSm]
     Source: 'crates/rime-facts/src/lib.rs', lines 25:0-50:1
     Visibility: public -/
-@[discriminant u16 [75,80,86,87,89,90,901,100,1001,103,1031,110,1101,120,1201,121,1211,2002,2003,2004,2005,2006,2007,2008]]
+@[rime_discriminant u16 [75,80,86,87,89,90,901,100,1001,103,1031,110,1101,120,1201,121,1211,2002,2003,2004,2005,2006,2007,2008]]
 inductive TargetSm where
 | Sm75 : TargetSm
 | Sm80 : TargetSm
@@ -269,7 +301,7 @@ inductive TargetSm where
 /-- [rime_facts::FactsError]
     Source: 'crates/rime-facts/src/lib.rs', lines 53:0-77:1
     Visibility: public -/
-@[discriminant isize]
+@[rime_discriminant isize]
 inductive FactsError where
 | UnknownTarget : String → FactsError
 | NotCudaTarget : TargetSm → FactsError
@@ -541,7 +573,7 @@ structure work.WalkSchedule where
 /-- [rime_facts::work::KernelFormsKind]
     Source: 'crates/rime-facts/src/work.rs', lines 1990:0-1994:1
     Visibility: public -/
-@[discriminant isize]
+@[rime_discriminant isize]
 inductive work.KernelFormsKind where
 | None : work.KernelFormsKind
 | Approximate : work.KernelFormsKind

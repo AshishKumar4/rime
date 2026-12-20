@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-labelledby="title description">
+  <title id="title">Rime, a formally verified GPU compiler</title>
+  <desc id="description">Typed e-graphs, exact MILP extraction, verified GPU schedules, and native PTX code generation backed by Lean 4 and Verus proofs.</desc>
+  <defs>
+    <linearGradient id="rime-crystal-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.55" stop-color="#0284c7"/>
+      <stop offset="1" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="rime-facet-l" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#bae6fd" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#0284c7" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="358" rx="24" fill="#f4f9fd" stroke="#cde2f2"/>
+  <g fill="none" stroke="#d4e6f5" stroke-width="1.5" aria-hidden="true">
+    <path d="M-30 226L92 154L188 154L276 70L348 -18"/>
+    <path d="M-30 250L102 174L200 174L292 86L368 -18"/>
+    <path d="M640 378L722 288L824 288L910 198L990 128"/>
+    <path d="M664 378L740 306L838 306L924 218L990 156"/>
+    <circle cx="188" cy="154" r="3.5" fill="#b4d4ec" stroke="none"/>
+    <circle cx="276" cy="70" r="3.5" fill="#b4d4ec" stroke="none"/>
+    <circle cx="722" cy="288" r="3.5" fill="#b4d4ec" stroke="none"/>
+    <circle cx="824" cy="288" r="3.5" fill="#b4d4ec" stroke="none"/>
+  </g>
+  <g transform="translate(292 48)">
+    <g transform="translate(52 58)">
+      <polygon points="0,-42 36,-21 36,21 0,42 -36,21 -36,-21" fill="url(#rime-crystal-l)"/>
+      <polygon points="0,-42 36,-21 0,0 -36,-21" fill="url(#rime-facet-l)"/>
+      <path d="M0,-42 V42 M-36,-21 L36,21 M36,-21 L-36,21" stroke="#f4f9fd" stroke-width="2.6" stroke-linecap="round"/>
+      <polygon points="0,-16 14,-8 14,8 0,16 -14,8 -14,-8" fill="#f4f9fd"/>
+      <polygon points="0,-9 8,-4.5 8,4.5 0,9 -8,4.5 -8,-4.5" fill="#0284c7"/>
+    </g>
+    <text x="112" y="86" font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="86" font-weight="700" letter-spacing="-2.5" fill="#0f2940">rime</text>
+  </g>
+  <g font-family="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" text-anchor="middle">
+    <text x="480" y="216" font-size="29" font-weight="600" fill="#0f2940">Formally verified GPU compiler</text>
+    <text x="480" y="260" font-size="22" fill="#3a6482">E-graphs · Exact MILP · Native PTX · Lean 4 &amp; Verus</text>
+    <path d="M270 296H690" stroke="#cde2f2"/>
+    <text x="480" y="325" font-size="16" letter-spacing="1.4" fill="#3a6482">SAFE RUST / LEAN 4 + VERUS / ZERO SORRY</text>
+  </g>
+</svg>

@@ -9,6 +9,10 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 use crate::FsError;
+use crate::fs_abi::{
+    UnixEntryKind, classify_unix_stat_mode, compute_temp_create_mode,
+    validate_unix_component_bytes,
+};
 
 pub(crate) struct PinnedDir {
     file: std::fs::File,
@@ -19,12 +23,22 @@ pub(crate) struct PreservedMeta {
 }
 
 #[cfg(target_os = "macos")]
-fn mode_to_openat_arg(mode: libc::mode_t) -> libc::c_uint {
+fn mode_to_u32(mode: libc::mode_t) -> u32 {
     u32::from(mode)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn mode_to_openat_arg(mode: libc::mode_t) -> libc::c_uint {
+fn mode_to_u32(mode: libc::mode_t) -> u32 {
+    mode
+}
+
+#[cfg(target_os = "macos")]
+fn u32_to_mode(mode: u32) -> libc::mode_t {
+    mode as u16
+}
+
+#[cfg(not(target_os = "macos"))]
+fn u32_to_mode(mode: u32) -> libc::mode_t {
     mode
 }
 
@@ -41,7 +55,7 @@ impl TempFile {
 
 fn c_component(name: &OsStr) -> Result<CString, FsError> {
     let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+    if !validate_unix_component_bytes(bytes) {
         return Err(FsError::Refused("entry name is not a single component".into()));
     }
     CString::new(bytes).map_err(|_| FsError::Refused("entry name contains NUL".into()))
@@ -302,20 +316,22 @@ impl PinnedDir {
         }
         // SAFETY: `fstatat` returned 0 and initialized `st`.
         let st = unsafe { st.assume_init() };
-        let kind = st.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFLNK {
-            return Err(FsError::Refused(
+        match classify_unix_stat_mode(
+            mode_to_u32(st.st_mode),
+            mode_to_u32(libc::S_IFMT),
+            mode_to_u32(libc::S_IFLNK),
+            mode_to_u32(libc::S_IFREG),
+        ) {
+            UnixEntryKind::Symlink => Err(FsError::Refused(
                 "entry destination is a symbolic link".into(),
-            ));
-        }
-        if kind != libc::S_IFREG {
-            return Err(FsError::Refused(
+            )),
+            UnixEntryKind::NonRegular => Err(FsError::Refused(
                 "entry destination is not a regular file".into(),
-            ));
+            )),
+            UnixEntryKind::Regular(mode) => Ok(Some(PreservedMeta {
+                mode: u32_to_mode(mode),
+            })),
         }
-        Ok(Some(PreservedMeta {
-            mode: st.st_mode & 0o777,
-        }))
     }
 
     pub(crate) fn create_exclusive_temp(
@@ -326,10 +342,8 @@ impl PinnedDir {
         let c_name = c_component(name)?;
         // Never briefly loosen group/other bits on restricted files while ensuring the fresh
         // temp inode is writable until `fchmod` applies the exact destination mode.
-        let create_mode: libc::c_uint = match preserved {
-            Some(meta) => mode_to_openat_arg((meta.mode & 0o777) | 0o200),
-            None => 0o666,
-        };
+        let create_mode: libc::c_uint =
+            compute_temp_create_mode(preserved.map(|meta| mode_to_u32(meta.mode)));
         // SAFETY: `self.file` is an open directory fd and `c_name` is a valid C string.
         let raw_fd = unsafe {
             libc::openat(

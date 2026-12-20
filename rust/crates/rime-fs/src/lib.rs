@@ -15,8 +15,21 @@ compile_error!(
 
 #[cfg(any(windows, test))]
 mod dacl;
+mod fs_abi;
 #[cfg(unix)]
 mod unix;
+
+const _: () = {
+    assert!(fs_abi::sd_revision() == fs_abi::SECURITY_DESCRIPTOR_REVISION);
+    assert!(fs_abi::se_dacl_present() == fs_abi::SE_DACL_PRESENT);
+    assert!(fs_abi::se_dacl_auto_inherit_req() == fs_abi::SE_DACL_AUTO_INHERIT_REQ);
+    assert!(fs_abi::se_dacl_auto_inherited() == fs_abi::SE_DACL_AUTO_INHERITED);
+    assert!(fs_abi::se_dacl_protected() == fs_abi::SE_DACL_PROTECTED);
+    assert!(fs_abi::se_dacl_policy_control_mask() == fs_abi::SE_DACL_POLICY_CONTROL_MASK);
+    assert!(fs_abi::se_self_relative() == fs_abi::SE_SELF_RELATIVE);
+    assert!(fs_abi::ace_flag_inherited_ace() == fs_abi::ACE_FLAG_INHERITED_ACE);
+    assert!(fs_abi::max_read_initial_cap() == fs_abi::MAX_READ_INITIAL_CAP);
+};
 #[cfg(windows)]
 mod windows;
 #[cfg(test)]
@@ -157,11 +170,7 @@ pub struct PrivateTempDir {
 impl PrivateTempDir {
     /// Atomically creates a new private temporary directory inside `scratch_root`.
     pub fn new_in(scratch_root: &Path, prefix: &str) -> Result<Self, FsError> {
-        if prefix.is_empty()
-            || !prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !fs_abi::validate_temp_dir_prefix(prefix.as_bytes()) {
             return Err(FsError::Refused(
                 "temporary directory prefix must be non-empty ASCII [A-Za-z0-9_-]".into(),
             ));
@@ -211,17 +220,16 @@ pub fn read_regular_file(
     if !open_meta.is_file() {
         return Err(FsError::Refused("entry path is not a regular file".into()));
     }
+    let Some(plan) = fs_abi::plan_bounded_read(open_meta.len(), max_bytes) else {
+        let limit = max_bytes.unwrap_or(0);
+        return Err(FsError::Refused(format!(
+            "entry exceeds maximum size ({} > {limit} bytes)",
+            open_meta.len()
+        )));
+    };
+    let mut raw = Vec::with_capacity(plan.initial_cap);
     if let Some(limit) = max_bytes {
-        let limit_u64 = limit as u64;
-        if open_meta.len() > limit_u64 {
-            return Err(FsError::Refused(format!(
-                "entry exceeds maximum size ({} > {limit} bytes)",
-                open_meta.len()
-            )));
-        }
-        let initial_cap = usize::try_from(open_meta.len().min(64 * 1024)).unwrap_or(0);
-        let mut raw = Vec::with_capacity(initial_cap);
-        file.take(limit_u64.saturating_add(1))
+        file.take(plan.read_cap)
             .read_to_end(&mut raw)
             .map_err(|err| FsError::Io(err.to_string()))?;
         if raw.len() > limit {
@@ -232,8 +240,6 @@ pub fn read_regular_file(
         }
         Ok(raw)
     } else {
-        let initial_cap = usize::try_from(open_meta.len().min(64 * 1024)).unwrap_or(0);
-        let mut raw = Vec::with_capacity(initial_cap);
         file.read_to_end(&mut raw)
             .map_err(|err| FsError::Io(err.to_string()))?;
         Ok(raw)
@@ -251,7 +257,7 @@ fn file_matches_bytes_ref(file: &mut std::fs::File, expected: &[u8]) -> Result<b
     let mut buf = [0u8; 16 * 1024];
     let mut offset = 0usize;
     while offset < expected.len() {
-        let want = (expected.len() - offset).min(buf.len());
+        let want = fs_abi::next_compare_chunk(offset, expected.len(), buf.len());
         let n = file
             .read(&mut buf[..want])
             .map_err(|err| FsError::Io(err.to_string()))?;

@@ -1,86 +1,18 @@
 //! Narrow, panic-free `extern "C"` ABI exported by `librime_xla.a`.
 //!
-//! Matches `include/rime_xla.h` verbatim. Every symbol catches Rust panics at the ABI boundary,
-//! zeroes out-parameters on entry, validates raw pointers before creating slices, and transfers
-//! buffer ownership explicitly through [`rime_xla_free_buf`].
+//! Matches `include/rime_xla.h` verbatim. Every symbol routes through the Verus-verified
+//! [`crate::c_api_abi`] boundary, which catches panics before unwinding across FFI, zeroes
+//! out-parameters on entry, rejects null or aliased output buffers, validates raw request slices,
+//! and transfers buffer ownership explicitly through [`rime_xla_free_buf`].
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr;
-use std::slice;
-
+pub use crate::c_api_abi::{RimeXlaBuf, RimeXlaStatus};
+use crate::c_api_abi::{DispatchOutcome, RimeXlaErrorStatus, dispatch_c_api, free_buf_core};
 use crate::compile::compile_kernel;
 use crate::plan::{PlanOutcome, plan_region};
-use crate::wire::{CompileKernelRequest, RegionPlanRequest};
+use crate::wire::{CompileKernelRequest, MAX_WIRE_BYTES, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
-/// Status codes returned across the C ABI (matching `enum RimeXlaStatus` in `rime_xla.h`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub enum RimeXlaStatus {
-    Ok = 0,
-    Declined = 1,
-    InvalidInput = 2,
-    CompileFailed = 3,
-    InternalPanic = 4,
-}
-
-/// Owned byte buffer returned across the C ABI (matching `struct RimeXlaBuf` in `rime_xla.h`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct RimeXlaBuf {
-    pub ptr: *mut u8,
-    pub len: usize,
-    pub cap: usize,
-}
-
-impl RimeXlaBuf {
-    pub const fn empty() -> Self {
-        Self {
-            ptr: ptr::null_mut(),
-            len: 0,
-            cap: 0,
-        }
-    }
-}
-
-fn alloc_buf(mut data: Vec<u8>) -> RimeXlaBuf {
-    data.shrink_to_fit();
-    if data.is_empty() {
-        return RimeXlaBuf::empty();
-    }
-    let ptr = data.as_mut_ptr();
-    let len = data.len();
-    let cap = data.capacity();
-    std::mem::forget(data);
-    RimeXlaBuf { ptr, len, cap }
-}
-
-unsafe fn write_err(out_err: *mut RimeXlaBuf, msg: &str) {
-    if !out_err.is_null() {
-        // SAFETY: Caller guarantees `out_err`, when non-null, is a valid writable `RimeXlaBuf`.
-        unsafe {
-            *out_err = alloc_buf(msg.as_bytes().to_vec());
-        }
-    }
-}
-
-unsafe fn read_req_slice<'a>(
-    req_ptr: *const u8,
-    req_len: usize,
-) -> Result<&'a [u8], &'static str> {
-    if req_len == 0 {
-        return Ok(&[]);
-    }
-    if req_len > crate::wire::MAX_WIRE_BYTES {
-        return Err("req_len exceeds MAX_WIRE_BYTES");
-    }
-    if req_ptr.is_null() {
-        return Err("req_ptr is null with non-zero req_len");
-    }
-    // SAFETY: `req_len <= MAX_WIRE_BYTES <= isize::MAX` and caller guarantees `req_ptr` points to
-    // `req_len` readable bytes for this call.
-    Ok(unsafe { slice::from_raw_parts(req_ptr, req_len) })
-}
+const _: () = assert!(MAX_WIRE_BYTES <= isize::MAX as usize);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rime_xla_abi_version() -> u32 {
@@ -91,9 +23,10 @@ pub extern "C" fn rime_xla_abi_version() -> u32 {
 ///
 /// # Safety
 /// - `out_plan` must be non-null and point to a valid writable [`RimeXlaBuf`].
-/// - `out_err`, if non-null, must point to a valid writable [`RimeXlaBuf`].
-/// - If `req_len > 0`, `req_ptr` must be valid for reads of `req_len` bytes for the duration of
-///   the call.
+/// - `out_err`, if non-null, must point to a valid writable [`RimeXlaBuf`] whose byte range does
+///   not overlap `out_plan`.
+/// - If `req_len > 0`, `[req_ptr, req_ptr + req_len)` must be valid for reads for the duration of
+///   the call and disjoint from `out_plan` and `out_err`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rime_xla_plan_region(
     req_ptr: *const u8,
@@ -101,70 +34,39 @@ pub unsafe extern "C" fn rime_xla_plan_region(
     out_plan: *mut RimeXlaBuf,
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
-    if !out_err.is_null() {
-        // SAFETY: Caller contract for non-null `out_err`.
-        unsafe {
-            *out_err = RimeXlaBuf::empty();
-        }
-    }
-    if out_plan.is_null() {
-        // SAFETY: `out_err` checked above.
-        unsafe { write_err(out_err, "out_plan is null") };
-        return RimeXlaStatus::InvalidInput as i32;
-    }
-    // SAFETY: `out_plan` checked non-null.
+    // SAFETY: Caller meets the C ABI safety contract documented above.
     unsafe {
-        *out_plan = RimeXlaBuf::empty();
-    }
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller contract for `req_ptr`/`req_len`.
-        let req_bytes = match unsafe { read_req_slice(req_ptr, req_len) } {
-            Ok(bytes) => bytes,
-            Err(msg) => {
-                unsafe { write_err(out_err, msg) };
-                return RimeXlaStatus::InvalidInput;
-            }
-        };
-        let req = match RegionPlanRequest::decode(req_bytes) {
-            Ok(r) => r,
-            Err(err) => {
-                unsafe { write_err(out_err, &err.to_string()) };
-                return RimeXlaStatus::InvalidInput;
-            }
-        };
-        match plan_region(&req) {
-            Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
-                Ok(encoded) => {
-                    // SAFETY: `out_plan` verified non-null above.
-                    unsafe {
-                        *out_plan = alloc_buf(encoded);
+        dispatch_c_api(
+            req_ptr,
+            req_len,
+            MAX_WIRE_BYTES,
+            out_plan,
+            out_err,
+            "out_plan is null",
+            "internal panic inside rime_xla_plan_region",
+            |req_bytes| {
+                let req = match RegionPlanRequest::decode(req_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return DispatchOutcome::Error(
+                            RimeXlaErrorStatus::InvalidInput,
+                            err.to_string(),
+                        );
                     }
-                    RimeXlaStatus::Ok
-                }
-                Err(err) => {
-                    unsafe { write_err(out_err, &err.to_string()) };
-                    RimeXlaStatus::CompileFailed
+                };
+                match plan_region(&req) {
+                    Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
+                        Ok(encoded) => DispatchOutcome::Ok(encoded),
+                        Err(err) => DispatchOutcome::Error(
+                            RimeXlaErrorStatus::CompileFailed,
+                            err.to_string(),
+                        ),
+                    },
+                    Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
+                    Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
                 }
             },
-            Ok(PlanOutcome::Declined(reason)) => {
-                unsafe { write_err(out_err, &reason) };
-                RimeXlaStatus::Declined
-            }
-            Err(err) => {
-                unsafe { write_err(out_err, &err.to_string()) };
-                status_for_error(&err)
-            }
-        }
-    }));
-
-    match result {
-        Ok(status) => status as i32,
-        Err(_) => {
-            // SAFETY: `out_err` checked for null inside `write_err`.
-            unsafe { write_err(out_err, "internal panic inside rime_xla_plan_region") };
-            RimeXlaStatus::InternalPanic as i32
-        }
+        )
     }
 }
 
@@ -172,9 +74,10 @@ pub unsafe extern "C" fn rime_xla_plan_region(
 ///
 /// # Safety
 /// - `out_kernel` must be non-null and point to a valid writable [`RimeXlaBuf`].
-/// - `out_err`, if non-null, must point to a valid writable [`RimeXlaBuf`].
-/// - If `req_len > 0`, `req_ptr` must be valid for reads of `req_len` bytes for the duration of
-///   the call.
+/// - `out_err`, if non-null, must point to a valid writable [`RimeXlaBuf`] whose byte range does
+///   not overlap `out_kernel`.
+/// - If `req_len > 0`, `[req_ptr, req_ptr + req_len)` must be valid for reads for the duration of
+///   the call and disjoint from `out_kernel` and `out_err`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rime_xla_compile_kernel(
     req_ptr: *const u8,
@@ -182,66 +85,38 @@ pub unsafe extern "C" fn rime_xla_compile_kernel(
     out_kernel: *mut RimeXlaBuf,
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
-    if !out_err.is_null() {
-        // SAFETY: Caller contract for non-null `out_err`.
-        unsafe {
-            *out_err = RimeXlaBuf::empty();
-        }
-    }
-    if out_kernel.is_null() {
-        // SAFETY: `out_err` checked above.
-        unsafe { write_err(out_err, "out_kernel is null") };
-        return RimeXlaStatus::InvalidInput as i32;
-    }
-    // SAFETY: `out_kernel` checked non-null.
+    // SAFETY: Caller meets the C ABI safety contract documented above.
     unsafe {
-        *out_kernel = RimeXlaBuf::empty();
-    }
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: Caller contract for `req_ptr`/`req_len`.
-        let req_bytes = match unsafe { read_req_slice(req_ptr, req_len) } {
-            Ok(bytes) => bytes,
-            Err(msg) => {
-                unsafe { write_err(out_err, msg) };
-                return RimeXlaStatus::InvalidInput;
-            }
-        };
-        let req = match CompileKernelRequest::decode(req_bytes) {
-            Ok(r) => r,
-            Err(err) => {
-                unsafe { write_err(out_err, &err.to_string()) };
-                return RimeXlaStatus::InvalidInput;
-            }
-        };
-        match compile_kernel(&req) {
-            Ok(resp) => match resp.encode() {
-                Ok(encoded) => {
-                    // SAFETY: `out_kernel` verified non-null above.
-                    unsafe {
-                        *out_kernel = alloc_buf(encoded);
+        dispatch_c_api(
+            req_ptr,
+            req_len,
+            MAX_WIRE_BYTES,
+            out_kernel,
+            out_err,
+            "out_kernel is null",
+            "internal panic inside rime_xla_compile_kernel",
+            |req_bytes| {
+                let req = match CompileKernelRequest::decode(req_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return DispatchOutcome::Error(
+                            RimeXlaErrorStatus::InvalidInput,
+                            err.to_string(),
+                        );
                     }
-                    RimeXlaStatus::Ok
-                }
-                Err(err) => {
-                    unsafe { write_err(out_err, &err.to_string()) };
-                    RimeXlaStatus::CompileFailed
+                };
+                match compile_kernel(&req) {
+                    Ok(resp) => match resp.encode() {
+                        Ok(encoded) => DispatchOutcome::Ok(encoded),
+                        Err(err) => DispatchOutcome::Error(
+                            RimeXlaErrorStatus::CompileFailed,
+                            err.to_string(),
+                        ),
+                    },
+                    Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
                 }
             },
-            Err(err) => {
-                unsafe { write_err(out_err, &err.to_string()) };
-                status_for_error(&err)
-            }
-        }
-    }));
-
-    match result {
-        Ok(status) => status as i32,
-        Err(_) => {
-            // SAFETY: `out_err` checked for null inside `write_err`.
-            unsafe { write_err(out_err, "internal panic inside rime_xla_compile_kernel") };
-            RimeXlaStatus::InternalPanic as i32
-        }
+        )
     }
 }
 
@@ -252,26 +127,24 @@ pub unsafe extern "C" fn rime_xla_compile_kernel(
 /// [`RimeXlaBuf`] previously returned by `librime_xla.a` and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rime_xla_free_buf(buf: RimeXlaBuf) {
-    if buf.ptr.is_null() || buf.cap == 0 {
-        return;
-    }
-    if buf.len <= buf.cap {
-        // SAFETY: `buf` came from `alloc_buf`, which leaked a `Vec<u8>` with `(ptr, len, cap)`.
-        drop(unsafe { Vec::from_raw_parts(buf.ptr, buf.len, buf.cap) });
-    }
+    // SAFETY: Caller meets the buffer ownership contract documented above.
+    unsafe { free_buf_core(buf) };
 }
 
-fn status_for_error(err: &XlaError) -> RimeXlaStatus {
+fn status_for_error(err: &XlaError) -> RimeXlaErrorStatus {
     match err {
         XlaError::Wire(_) | XlaError::InvalidContract { .. } | XlaError::UnsupportedLayout(_) => {
-            RimeXlaStatus::InvalidInput
+            RimeXlaErrorStatus::InvalidInput
         }
-        XlaError::Ptx(_) | XlaError::Verification(_) => RimeXlaStatus::CompileFailed,
+        XlaError::Ptx(_) | XlaError::Verification(_) => RimeXlaErrorStatus::CompileFailed,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+    use std::slice;
+
     use super::*;
     use crate::plan::COMPOSITE_GEMM_BF16_LEAF;
     use crate::wire::{
@@ -557,5 +430,92 @@ mod tests {
         assert_eq!(st_corrupt, RimeXlaStatus::InvalidInput as i32);
         assert!(take_buf_bytes(out_plan).is_empty());
         assert!(!take_buf_bytes(out_err).is_empty());
+
+        // Aliased out-parameters (`out_res == out_err`) must be rejected with the single buffer
+        // zeroed so freeing either handle is a safe no-op (Miri-checked).
+        let mut aliased = RimeXlaBuf::empty();
+        // SAFETY: Deliberately testing aliased out-parameter rejection.
+        let st_alias_plan = unsafe {
+            rime_xla_plan_region(
+                declined_req.as_ptr(),
+                declined_req.len(),
+                &mut aliased,
+                &mut aliased,
+            )
+        };
+        assert_eq!(st_alias_plan, RimeXlaStatus::InvalidInput as i32);
+        assert_eq!(aliased, RimeXlaBuf::empty());
+        // SAFETY: Deliberately testing aliased out-parameter rejection on compile path.
+        let st_alias_compile = unsafe {
+            rime_xla_compile_kernel(
+                corrupt.as_ptr(),
+                corrupt.len(),
+                &mut aliased,
+                &mut aliased,
+            )
+        };
+        assert_eq!(st_alias_compile, RimeXlaStatus::InvalidInput as i32);
+        assert_eq!(aliased, RimeXlaBuf::empty());
+
+        // Zero-length input with non-null dangling pointer must never dereference `req_ptr`,
+        // and null `out_kernel` / `out_err` paths must remain Miri-clean.
+        let dangling = ptr::NonNull::<u8>::dangling().as_ptr();
+        // SAFETY: `req_len == 0` must not read `dangling`.
+        let st_zero = unsafe { rime_xla_compile_kernel(dangling, 0, &mut out_plan, &mut out_err) };
+        assert_eq!(st_zero, RimeXlaStatus::InvalidInput as i32);
+        assert!(take_buf_bytes(out_plan).is_empty());
+        assert!(!take_buf_bytes(out_err).is_empty());
+        // SAFETY: Deliberately testing null `out_kernel` with null `out_err`.
+        let st_null_k =
+            unsafe { rime_xla_compile_kernel(ptr::null(), 0, ptr::null_mut(), ptr::null_mut()) };
+        assert_eq!(st_null_k, RimeXlaStatus::InvalidInput as i32);
+
+        // Handler panic must be caught at the C ABI seam, leaving `out_res` empty and writing
+        // the diagnostic to `out_err` (Miri-checked).
+        let mut panic_res = RimeXlaBuf::empty();
+        let mut panic_err = RimeXlaBuf::empty();
+        let st_panic = unsafe {
+            dispatch_c_api(
+                ptr::null(),
+                0,
+                MAX_WIRE_BYTES,
+                &mut panic_res,
+                &mut panic_err,
+                "out_res is null",
+                "caught test panic",
+                |_| panic!("simulated panic across FFI"),
+            )
+        };
+        assert_eq!(st_panic, RimeXlaStatus::InternalPanic as i32);
+        assert!(take_buf_bytes(panic_res).is_empty());
+        assert_eq!(take_buf_bytes(panic_err), b"caught test panic");
+
+        // Even a finite chain of panic payloads whose Drop panics (exceeding any small fixed cap)
+        // must drain cleanly without leaking or unwinding across FFI (Miri-checked).
+        struct DropChain(u8);
+        impl Drop for DropChain {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    std::panic::panic_any(DropChain(self.0 - 1));
+                }
+            }
+        }
+        let mut bomb_res = RimeXlaBuf::empty();
+        let mut bomb_err = RimeXlaBuf::empty();
+        let st_bomb = unsafe {
+            dispatch_c_api(
+                ptr::null(),
+                0,
+                MAX_WIRE_BYTES,
+                &mut bomb_res,
+                &mut bomb_err,
+                "out_res is null",
+                "caught chained drop panic",
+                |_| std::panic::panic_any(DropChain(10)),
+            )
+        };
+        assert_eq!(st_bomb, RimeXlaStatus::InternalPanic as i32);
+        assert!(take_buf_bytes(bomb_res).is_empty());
+        assert_eq!(take_buf_bytes(bomb_err), b"caught chained drop panic");
     }
 }

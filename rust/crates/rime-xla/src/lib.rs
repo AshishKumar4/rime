@@ -8,6 +8,7 @@
 //! - Zero Python or CUDA driver linkage: builds identically on Linux, macOS, and Windows.
 
 pub mod c_api;
+mod c_api_abi;
 pub mod compile;
 pub mod plan;
 pub mod wire;

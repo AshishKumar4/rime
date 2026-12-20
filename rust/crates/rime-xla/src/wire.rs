@@ -12,6 +12,7 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 pub const MAGIC_PLAN_REQ: &[u8; 4] = b"RXPL";
 pub const MAGIC_PLAN_RESP: &[u8; 4] = b"RXPR";
 pub const MAGIC_KERNEL_PLAN: &[u8; 4] = b"RXKP";
+const MAGIC_KERNEL_PLAN_LE: u32 = u32::from_le_bytes(*MAGIC_KERNEL_PLAN);
 pub const MAGIC_COMPILE_REQ: &[u8; 4] = b"RXCK";
 pub const MAGIC_COMPILE_RESP: &[u8; 4] = b"RXKR";
 
@@ -33,12 +34,17 @@ pub enum ArchSuffix {
 }
 
 impl ArchSuffix {
-    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+    pub const fn from_u8_opt(tag: u8) -> Option<Self> {
         match tag {
-            0 => Ok(Self::Base),
-            1 => Ok(Self::Accelerated),
-            other => Err(XlaError::Wire(format!("unknown ArchSuffix tag {other}"))),
+            0 => Some(Self::Base),
+            1 => Some(Self::Accelerated),
+            _ => None,
         }
+    }
+
+    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+        Self::from_u8_opt(tag)
+            .ok_or_else(|| XlaError::Wire(format!("unknown ArchSuffix tag {tag}")))
     }
 }
 
@@ -102,21 +108,25 @@ pub enum Dtype {
 }
 
 impl Dtype {
-    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+    pub const fn from_u8_opt(tag: u8) -> Option<Self> {
         match tag {
-            1 => Ok(Self::Bf16),
-            2 => Ok(Self::F16),
-            3 => Ok(Self::F32),
-            4 => Ok(Self::F64),
-            5 => Ok(Self::F8E4M3Fn),
-            6 => Ok(Self::F8E5M2),
-            7 => Ok(Self::S32),
-            8 => Ok(Self::U32),
-            9 => Ok(Self::S64),
-            10 => Ok(Self::U64),
-            11 => Ok(Self::Pred),
-            other => Err(XlaError::Wire(format!("unknown Dtype tag {other}"))),
+            1 => Some(Self::Bf16),
+            2 => Some(Self::F16),
+            3 => Some(Self::F32),
+            4 => Some(Self::F64),
+            5 => Some(Self::F8E4M3Fn),
+            6 => Some(Self::F8E5M2),
+            7 => Some(Self::S32),
+            8 => Some(Self::U32),
+            9 => Some(Self::S64),
+            10 => Some(Self::U64),
+            11 => Some(Self::Pred),
+            _ => None,
         }
+    }
+
+    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+        Self::from_u8_opt(tag).ok_or_else(|| XlaError::Wire(format!("unknown Dtype tag {tag}")))
     }
 
     pub const fn byte_width(self) -> usize {
@@ -135,16 +145,19 @@ pub fn is_valid_minor_to_major(rank: usize, minor_to_major: &[u32]) -> bool {
         return false;
     }
     let mut seen: u32 = 0;
-    for &axis in minor_to_major {
+    let mut i = 0usize;
+    while i < minor_to_major.len() {
+        let axis = minor_to_major[i];
         let idx = axis as usize;
         if idx >= rank {
             return false;
         }
-        let bit = 1u32 << idx;
+        let bit = 1u32 << axis;
         if (seen & bit) != 0 {
             return false;
         }
         seen |= bit;
+        i += 1;
     }
     true
 }
@@ -211,6 +224,14 @@ pub enum AccumulateMode {
 }
 
 impl AccumulateMode {
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::InplaceFp32 => 1,
+            Self::ResidualBf16 => 2,
+        }
+    }
+
     pub const fn from_u8(tag: u8) -> Option<Self> {
         match tag {
             0 => Some(Self::None),
@@ -307,7 +328,7 @@ fn validate_layout_field(
         )));
     }
     if layout.is_empty() {
-        if allow_empty {
+        if allow_empty || expected_rank == Some(0) {
             return Ok(());
         }
         return Err(XlaError::Wire(format!(
@@ -328,16 +349,6 @@ fn validate_layout_field(
         )));
     }
     Ok(())
-}
-
-fn validate_tensor_desc(t: &TensorDesc, allow_empty_layout: bool) -> Result<(), XlaError> {
-    let _ = check_count(t.dims.len(), MAX_TENSOR_RANK, "tensor rank")?;
-    validate_layout_field(
-        &t.minor_to_major,
-        allow_empty_layout,
-        Some(t.dims.len()),
-        "tensor layout",
-    )
 }
 
 struct WireWriter {
@@ -421,8 +432,13 @@ impl WireWriter {
         self.write_u16(target.driver_ptx_minor);
     }
 
-    fn write_layout(&mut self, layout: &[u32], allow_empty: bool) -> Result<(), XlaError> {
-        validate_layout_field(layout, allow_empty, None, "layout")?;
+    fn write_layout(
+        &mut self,
+        layout: &[u32],
+        allow_empty: bool,
+        expected_rank: Option<usize>,
+    ) -> Result<(), XlaError> {
+        validate_layout_field(layout, allow_empty, expected_rank, "layout")?;
         let len = check_count(layout.len(), MAX_TENSOR_RANK, "layout")?;
         self.write_u32(len);
         for &axis in layout {
@@ -440,13 +456,13 @@ impl WireWriter {
         let count = check_count(tensors.len(), MAX_TENSORS, label)?;
         self.write_u32(count);
         for t in tensors {
-            validate_tensor_desc(t, allow_empty_layout)?;
+            let rank = check_count(t.dims.len(), MAX_TENSOR_RANK, "tensor rank")?;
             self.write_u8(t.dtype as u8);
-            self.write_u32(t.dims.len() as u32);
+            self.write_u32(rank);
             for &d in &t.dims {
                 self.write_u64(d);
             }
-            self.write_layout(&t.minor_to_major, allow_empty_layout)?;
+            self.write_layout(&t.minor_to_major, allow_empty_layout, Some(t.dims.len()))?;
         }
         Ok(())
     }
@@ -629,13 +645,17 @@ impl<'a> WireReader<'a> {
         })
     }
 
-    fn read_layout(&mut self, allow_empty: bool) -> Result<Vec<u32>, XlaError> {
+    fn read_layout(
+        &mut self,
+        allow_empty: bool,
+        expected_rank: Option<usize>,
+    ) -> Result<Vec<u32>, XlaError> {
         let len = self.read_bounded_count(MAX_TENSOR_RANK, 4, "layout")?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.read_u32()?);
         }
-        validate_layout_field(&out, allow_empty, None, "layout")?;
+        validate_layout_field(&out, allow_empty, expected_rank, "layout")?;
         Ok(out)
     }
 
@@ -646,14 +666,27 @@ impl<'a> WireReader<'a> {
         for _ in 0..rank {
             dims.push(self.read_u64()?);
         }
-        let minor_to_major = self.read_layout(allow_empty_layout)?;
-        let desc = TensorDesc {
+        let minor_to_major = self.read_layout(allow_empty_layout, Some(dims.len()))?;
+        Ok(TensorDesc {
             dtype,
             dims,
             minor_to_major,
-        };
-        validate_tensor_desc(&desc, allow_empty_layout)?;
-        Ok(desc)
+        })
+    }
+
+    fn read_tensors(
+        &mut self,
+        allow_empty_layout: bool,
+        label: &'static str,
+    ) -> Result<Vec<TensorDesc>, XlaError> {
+        // Minimum wire footprint of a TensorDesc is 9 bytes (1 dtype + 4 rank + 4 layout len,
+        // for a rank-0 scalar tensor).
+        let count = self.read_bounded_count(MAX_TENSORS, 9, label)?;
+        let mut tensors = Vec::with_capacity(count);
+        for _ in 0..count {
+            tensors.push(self.read_tensor_desc(allow_empty_layout)?);
+        }
+        Ok(tensors)
     }
 
     fn read_aliases(&mut self) -> Result<Vec<OutputAlias>, XlaError> {
@@ -721,17 +754,8 @@ impl RegionPlanRequest {
         let target = r.read_device_target()?;
         let has_inplace_accumulator = r.read_bool()?;
 
-        let op_count = r.read_bounded_count(MAX_TENSORS, 9, "operands")?;
-        let mut operands = Vec::with_capacity(op_count);
-        for _ in 0..op_count {
-            operands.push(r.read_tensor_desc(true)?);
-        }
-
-        let res_count = r.read_bounded_count(MAX_TENSORS, 9, "results")?;
-        let mut results = Vec::with_capacity(res_count);
-        for _ in 0..res_count {
-            results.push(r.read_tensor_desc(true)?);
-        }
+        let operands = r.read_tensors(true, "operands")?;
+        let results = r.read_tensors(true, "results")?;
 
         let attr_count = r.read_bounded_count(MAX_ATTRS, 6, "attrs")?;
         let mut attrs = Vec::with_capacity(attr_count);
@@ -778,7 +802,7 @@ impl RegionPlanResponse {
             let count = check_count(layouts.len(), MAX_TENSORS, "layout list")?;
             w.write_u32(count);
             for layout in layouts {
-                w.write_layout(layout, true)?;
+                w.write_layout(layout, true, None)?;
             }
             Ok(())
         };
@@ -797,13 +821,13 @@ impl RegionPlanResponse {
         let op_count = r.read_bounded_count(MAX_TENSORS, 4, "operand_layouts")?;
         let mut operand_layouts = Vec::with_capacity(op_count);
         for _ in 0..op_count {
-            operand_layouts.push(r.read_layout(true)?);
+            operand_layouts.push(r.read_layout(true, None)?);
         }
 
         let res_count = r.read_bounded_count(MAX_TENSORS, 4, "result_layouts")?;
         let mut result_layouts = Vec::with_capacity(res_count);
         for _ in 0..res_count {
-            result_layouts.push(r.read_layout(true)?);
+            result_layouts.push(r.read_layout(true, None)?);
         }
 
         let output_aliases = r.read_aliases()?;
@@ -834,12 +858,54 @@ pub enum KernelPlanDecodeError {
     TrailingBytes,
 }
 
+fn put_u32_le(dst: &mut [u8], off: usize, v: u32) {
+    let b = v.to_le_bytes();
+    dst[off] = b[0];
+    dst[off + 1] = b[1];
+    dst[off + 2] = b[2];
+    dst[off + 3] = b[3];
+}
+
+fn put_u64_le(dst: &mut [u8], off: usize, v: u64) {
+    let b = v.to_le_bytes();
+    let mut i = 0usize;
+    while i < 8 {
+        dst[off + i] = b[i];
+        i += 1;
+    }
+}
+
+fn get_u32_le(src: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+fn get_u64_le(src: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        src[off],
+        src[off + 1],
+        src[off + 2],
+        src[off + 3],
+        src[off + 4],
+        src[off + 5],
+        src[off + 6],
+        src[off + 7],
+    ])
+}
+
+const fn parse_wire_bool(b: u8) -> Result<bool, KernelPlanDecodeError> {
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(KernelPlanDecodeError::InvalidBool(other)),
+    }
+}
+
 impl KernelPlan {
     /// Zero-allocation canonical wire encoding of a [`KernelPlan`].
     pub fn encode_fixed(&self) -> [u8; KERNEL_PLAN_GEMM_LEAF_BYTES] {
         let mut out = [0u8; KERNEL_PLAN_GEMM_LEAF_BYTES];
-        out[0..4].copy_from_slice(MAGIC_KERNEL_PLAN);
-        out[4..8].copy_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+        put_u32_le(&mut out, 0, MAGIC_KERNEL_PLAN_LE);
+        put_u32_le(&mut out, 4, RIME_XLA_ABI_VERSION);
         match *self {
             Self::GemmBf16Leaf {
                 m,
@@ -850,34 +916,29 @@ impl KernelPlan {
                 accumulate,
             } => {
                 out[8] = 1;
-                out[9..17].copy_from_slice(&m.to_le_bytes());
-                out[17..25].copy_from_slice(&n.to_le_bytes());
-                out[25..33].copy_from_slice(&k.to_le_bytes());
-                out[33] = u8::from(transpose_a);
-                out[34] = u8::from(transpose_b);
-                out[35] = accumulate as u8;
+                put_u64_le(&mut out, 9, m);
+                put_u64_le(&mut out, 17, n);
+                put_u64_le(&mut out, 25, k);
+                out[33] = if transpose_a { 1 } else { 0 };
+                out[34] = if transpose_b { 1 } else { 0 };
+                out[35] = accumulate.to_u8();
             }
         }
         out
     }
 
-    /// Zero-allocation canonical wire decoder shared by production `decode` and Kani proofs.
+    /// Zero-allocation canonical wire decoder shared by production `decode`, Kani, and Lean proofs.
     pub fn decode_checked(bytes: &[u8]) -> Result<Self, KernelPlanDecodeError> {
         if bytes.len() < 9 {
             return Err(KernelPlanDecodeError::Truncated);
         }
-        if &bytes[0..4] != MAGIC_KERNEL_PLAN {
+        if get_u32_le(bytes, 0) != MAGIC_KERNEL_PLAN_LE {
             return Err(KernelPlanDecodeError::BadMagic);
         }
-        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let ver = get_u32_le(bytes, 4);
         if ver != RIME_XLA_ABI_VERSION {
             return Err(KernelPlanDecodeError::UnsupportedVersion(ver));
         }
-        let parse_bool = |b: u8| match b {
-            0 => Ok(false),
-            1 => Ok(true),
-            other => Err(KernelPlanDecodeError::InvalidBool(other)),
-        };
         match bytes[8] {
             1 => {
                 if bytes.len() < KERNEL_PLAN_GEMM_LEAF_BYTES {
@@ -886,22 +947,15 @@ impl KernelPlan {
                 if bytes.len() > KERNEL_PLAN_GEMM_LEAF_BYTES {
                     return Err(KernelPlanDecodeError::TrailingBytes);
                 }
-                let m = u64::from_le_bytes([
-                    bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-                    bytes[16],
-                ]);
-                let n = u64::from_le_bytes([
-                    bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-                    bytes[24],
-                ]);
-                let k = u64::from_le_bytes([
-                    bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-                    bytes[32],
-                ]);
-                let transpose_a = parse_bool(bytes[33])?;
-                let transpose_b = parse_bool(bytes[34])?;
-                let accumulate = AccumulateMode::from_u8(bytes[35])
-                    .ok_or(KernelPlanDecodeError::UnknownTag(bytes[35]))?;
+                let m = get_u64_le(bytes, 9);
+                let n = get_u64_le(bytes, 17);
+                let k = get_u64_le(bytes, 25);
+                let transpose_a = parse_wire_bool(bytes[33])?;
+                let transpose_b = parse_wire_bool(bytes[34])?;
+                let accumulate = match AccumulateMode::from_u8(bytes[35]) {
+                    Some(mode) => mode,
+                    None => return Err(KernelPlanDecodeError::UnknownTag(bytes[35])),
+                };
                 Ok(Self::GemmBf16Leaf {
                     m,
                     n,
@@ -957,17 +1011,8 @@ impl CompileKernelRequest {
         let backend_config = r.read_bytes(MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
         let target = r.read_device_target()?;
 
-        let op_count = r.read_bounded_count(MAX_TENSORS, 13, "operands")?;
-        let mut operands = Vec::with_capacity(op_count);
-        for _ in 0..op_count {
-            operands.push(r.read_tensor_desc(false)?);
-        }
-
-        let res_count = r.read_bounded_count(MAX_TENSORS, 13, "results")?;
-        let mut results = Vec::with_capacity(res_count);
-        for _ in 0..res_count {
-            results.push(r.read_tensor_desc(false)?);
-        }
+        let operands = r.read_tensors(false, "operands")?;
+        let results = r.read_tensors(false, "results")?;
 
         let output_aliases = r.read_aliases()?;
         let ptxas_path = r.read_opt_str("ptxas_path")?;
@@ -1179,6 +1224,42 @@ mod tests {
             backend_config: Vec::new(),
         };
         assert!(bad_resp.encode().is_err());
+
+        // Rank-0 finalized scalar tensors occupy 9 bytes each (1 dtype + 4 rank + 4 layout len)
+        // and must roundtrip in `CompileKernelRequest` without over-demanding bytes on either
+        // operands (5x1) or results (1x2).
+        let scalar = TensorDesc {
+            dtype: Dtype::F32,
+            dims: Vec::new(),
+            minor_to_major: Vec::new(),
+        };
+        let plan_bytes = KernelPlan::GemmBf16Leaf {
+            m: 16,
+            n: 16,
+            k: 16,
+            transpose_a: false,
+            transpose_b: false,
+            accumulate: AccumulateMode::None,
+        }
+        .encode()
+        .unwrap();
+        for (n_ops, n_res) in [(1, 2), (5, 1)] {
+            let scalar_req = CompileKernelRequest {
+                backend_config: plan_bytes.clone(),
+                target,
+                operands: vec![scalar.clone(); n_ops],
+                results: vec![scalar.clone(); n_res],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let encoded_scalar = scalar_req
+                .encode()
+                .expect("rank-0 finalized tensors must encode");
+            let decoded_scalar = CompileKernelRequest::decode(&encoded_scalar)
+                .expect("rank-0 finalized tensors must decode");
+            assert_eq!(decoded_scalar, scalar_req);
+        }
     }
 }
 
@@ -1216,7 +1297,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     fn kani_kernel_plan_roundtrip_bijective() {
         let acc_tag: u8 = kani::any();
         kani::assume(acc_tag <= 2);

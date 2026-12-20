@@ -1,5 +1,6 @@
 module
 public import Aeneas
+public import Rime.Discriminant
 public import Mathlib.Data.Int.Log
 public import Mathlib.Data.Rat.Floor
 @[expose] public section

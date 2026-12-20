@@ -5,6 +5,7 @@ import Rime.Facts.Pricing
 import Rime.Facts.Agree
 import Rime.Facts.Exact
 import Rime.Facts.Dtype
+import Rime.Facts.Gbdt
 import Rime.Algebra.Phase
 import Rime.Algebra.Replay
 import Rime.Algebra.Choice
@@ -14,6 +15,9 @@ import Rime.Canon.Hex
 import Rime.Canon.Schema
 import Rime.Canon.Reach
 import Rime.Canon.Reaches
+import Rime.Xla.Wire
+import Rime.Xla.Plan
+import Rime.Xla.Compile
 
 /-!
 # Rime's guarantees, and the audit every build runs over them
@@ -68,12 +72,12 @@ structure Guarantee where
   trusts : List Name := []
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
-def extracted : List Name := [`RimeFacts, `RimeCanon, `RimeAlgebra, `Rime.Models.Std]
+def extracted : List Name := [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeXla, `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
   [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
-    `RimeCanon.TypesExternal, `Rime.Models.Std]
+    `RimeCanon.TypesExternal, `RimeXla.FunsExternal, `Rime.Models.Std]
 
 /-- Lean's own axioms: the only ones a guarantee may rest on. -/
 def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -262,6 +266,18 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.TargetSm.elf_sm_number, proof := `Rime.Facts.elf_sm_number_spec
     domain := "every TargetSm"
     runs := [`rime_facts.TargetSm.compute_capability] },
+  -- Flat regression trees: a tree without a fault is walked from its root to a finite leaf.
+  { entry := `rime_facts.gbdt.RegressionTree.fault, proof := `Rime.Facts.tree_fault_spec
+    domain := "every tree and feature width: no fault only where the root exists and every node \
+      is finite, a leaf names no right child, and an internal node reads a feature below the width \
+      and names children after it and before the end" },
+  { entry := `rime_facts.gbdt.RegressionTree.predict, proof := `Rime.Facts.tree_predict_spec
+    domain := "every tree without a fault over d features, and at least d features: no node or \
+      feature indexed out of range, termination, and a leaf's finite value" },
+  { entry := `rime_facts.gbdt.GbdtMember.predict, proof := `Rime.Facts.member_predict_spec
+    domain := "every member with a finite base score and trees without a fault over d features, \
+      and at least d features: nothing indexed out of range, termination, and a sum that is not \
+      NaN" },
   -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
   { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
     domain := "the empty sum: limbs holding 0, the non-finite sum +0" },
@@ -634,7 +650,70 @@ def guarantees : List Guarantee := [
     trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] },
   { entry := `rime_facts.work.mode_work_field, proof := `Rime.Facts.mode_work_field_spec
     domain := "every mode"
-    trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] }
+    trusts := [`Str.Insts.CoreCmpPartialEqStr.eq] },
+  -- Stage 5 in-process XLA:GPU static library (`rime-xla`) and shared BF16 GEMM grid derivation:
+  { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
+    proof := `Rime.Xla.arch_suffix_from_u8_opt_spec
+    domain := "every u8 tag: exact ArchSuffix discriminant decoding, no panic" },
+  { entry := `rime_xla.wire.Dtype.from_u8_opt,
+    proof := `Rime.Xla.dtype_from_u8_opt_spec
+    domain := "every u8 tag: exact Dtype discriminant bijection for 1..=11, no panic" },
+  { entry := `rime_xla.wire.Dtype.byte_width,
+    proof := `Rime.Xla.dtype_byte_width_spec
+    domain := "every Dtype: exact dtype-specific positive byte width, no panic" },
+  { entry := `rime_xla.wire.AccumulateMode.to_u8,
+    proof := `Rime.Xla.accumulate_mode_to_u8_spec
+    domain := "every AccumulateMode: exact wire tag encoding (0, 1, 2), no panic" },
+  { entry := `rime_xla.wire.AccumulateMode.from_u8,
+    proof := `Rime.Xla.accumulate_mode_from_u8_spec
+    domain := "every u8 tag: exact AccumulateMode discriminant bijection for 0..=2, no panic" },
+  { entry := `rime_xla.wire.DeviceTarget.to_target_sm,
+    proof := `Rime.Xla.device_target_to_target_sm_spec
+    domain := "every DeviceTarget: no panic, never promotes Base to Accelerated, never emits TPU" },
+  { entry := `rime_xla.wire.is_valid_minor_to_major,
+    proof := `Rime.Xla.is_valid_minor_to_major_spec
+    domain := "every rank and slice: no panic; true iff rank <= 16 and slice is a permutation of 0..rank" },
+  { entry := `rime_xla.wire.KernelPlan.encode_fixed,
+    proof := `Rime.Xla.kernel_plan_encode_fixed_spec
+    domain := "every KernelPlan: exact 36-byte canonical little-endian wire encoding using MAGIC_KERNEL_PLAN, no panic" },
+  { entry := `rime_xla.wire.KernelPlan.decode_checked,
+    proof := `Rime.Xla.kernel_plan_decode_checked_spec
+    domain := "every byte slice: no panic; rejects non-36-byte frames; every accepted frame re-encodes identically"
+    runs := [`rime_xla.wire.KernelPlan.encode_fixed] },
+  { entry := `rime_xla.wire.KernelPlan.encode_fixed,
+    proof := `Rime.Xla.kernel_plan_roundtrip_spec
+    domain := "every KernelPlan: decode_checked(encode_fixed(plan)) = Ok(plan)"
+    runs := [`rime_xla.wire.KernelPlan.decode_checked] },
+  { entry := `rime_xla.plan.supports_bf16_gemm_leaf,
+    proof := `Rime.Xla.supports_bf16_gemm_leaf_spec
+    domain := "every TargetSm: accepts exactly CUDA sm_80+, rejects sm_75 and all TPUs" },
+  { entry := `rime_xla.plan.driver_ptx_supports_target,
+    proof := `Rime.Xla.driver_ptx_supports_target_spec
+    domain := "every TargetSm and driver (major, minor): accepts (0, 0) AOT or >= RimeFacts.TargetSm::min_ptx_isa"
+    runs := [`rime_facts.TargetSm.min_ptx_isa]
+    trusts := [`rime_xla.rime_facts.TargetSm.min_ptx_isa,
+      `rime_xla.toRimeFactsTargetSm, `rime_xla.toRimeFactsTargetSm.match_1] },
+  { entry := `rime_xla.plan.bf16_tensor_bytes_fit,
+    proof := `Rime.Xla.bf16_tensor_bytes_fit_spec
+    domain := "every (rows, cols): no panic; true iff 2 * rows * cols <= u64::MAX" },
+  { entry := `rime_xla.plan.first_bf16_matrix_byte_overflow,
+    proof := `Rime.Xla.first_bf16_matrix_byte_overflow_spec
+    domain := "every (m, n, k): none iff A, B, and C BF16 byte sizes all fit in u64, else the first overflowing operand" },
+  { entry := `rime_xla.rime_ptx.leaf.gemm_leaf_grid_dims,
+    proof := `Rime.Xla.gemm_leaf_grid_dims_spec
+    domain := "every (m, n): no panic/overflow; returns legal CUDA grid [gx, gy, 1] matching clamped 16x16 tiles" },
+  { entry := `rime_xla.plan.validated_gemm_leaf_grid_dims_opt,
+    proof := `Rime.Xla.validated_gemm_leaf_grid_dims_opt_spec
+    domain := "every (m, n): none iff m = 0 or n = 0; else legal clamped CUDA grid [gx, gy, 1]" },
+  { entry := `rime_xla.compile.parse_2d_col_major_opt,
+    proof := `Rime.Xla.parse_2d_col_major_opt_spec
+    domain := "every u32 slice: no panic; strictly [1, 0] -> false, [0, 1] -> true, else none" },
+  { entry := `rime_xla.compile.validate_finalized_gemm_contract,
+    proof := `Rime.Xla.validate_finalized_gemm_contract_spec
+    domain := "every finalized operand/result/alias slices and plan: no panic; Ok implies exact Bf16 shapes, row-major C/C_in, and exact output-alias isolation" },
+  { entry := `rime_xla.compile.derive_gemm_leaf_meta,
+    proof := `Rime.Xla.derive_gemm_leaf_meta_spec
+    domain := "every (m, n, k, ta, tb, acc, a_col, b_col): zero _pad, mutually exclusive acc flags, no unknown flag bits, exact XOR strides" }
 ]
 
 /-- The module that declares `n`, where it is an extracted one. -/

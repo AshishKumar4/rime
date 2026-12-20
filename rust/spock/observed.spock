@@ -1,0 +1,195 @@
+// rime-fs's entries that one writer creates and another finds before the first has synced them:
+// a cache directory under concurrent first publication (`pin_dir_root`, `open_child_dir`), and a
+// published file another writer finds already holding its bytes (`ensure_regular_durable_under`).
+//
+// `spock check rust/spock/observed.spock` grades every model below; `tools/rime_fs_trace.py
+// --dirs` and `--entry` turn an strace of a real run into traces that `spock trace` replays against
+// `synced_steps` and `synced_entry_steps`.
+//
+// A writer creates the entry where it is absent (`mkdirat`, or the rename of its temp file over the
+// name), or finds it (`openat` succeeds, `mkdirat` fails with EEXIST: another writer made it,
+// perhaps a moment ago). The entry's name in its parent lives in memory until the kernel writes it
+// back or an `fsync` of the parent forces it. Into a directory the writer then publishes a file
+// durably (its bytes, its rename and the directory synced); a file entry is itself what the writer
+// publishes. Then it returns. A power loss keeps only what reached the disk: an entry whose name
+// did not, and every file in it, is gone.
+type Writer =
+    | A
+    | B
+    | C
+    | D
+
+type Phase =
+    | Idle
+    // The writer made or found the entry and has not synced its parent.
+    | Opening
+    // The writer relies on the entry.
+    | Opened
+    | Published
+
+// The writers a model holds: two to check the protocol, four to replay a run's threads.
+const WRITERS: Set<Writer>;
+// A writer that finds the entry syncs its parent too before relying on it.
+const SYNC_OBSERVED: Bool;
+// The entry is a directory writers publish files into before returning; else a file, which a
+// writer returns once it holds the entry.
+const DIRECTORY: Bool;
+// How many power losses a behavior may take.
+const FAULTS: Int;
+
+struct State {
+    phase: Map<Writer, Phase>,
+    // The entry exists: in memory, and its name in the parent on disk.
+    entry: Bool,
+    entry_durable: Bool,
+    // A writer's published file: in the directory in memory, and synced into it.
+    file: Map<Writer, Bool>,
+    file_synced: Map<Writer, Bool>,
+    // The writer returned a publication: it promised the file.
+    acked: Map<Writer, Bool>,
+    faults: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: { w -> Idle for w in WRITERS },
+            entry: false,
+            entry_durable: false,
+            file: { w -> false for w in WRITERS },
+            file_synced: { w -> false for w in WRITERS },
+            acked: { w -> false for w in WRITERS },
+            faults: 0,
+        }
+    }
+
+    // `mkdirat`, or a rename over the name, of the absent entry.
+    action make(self, w: Writer) -> State {
+        require self.phase[w] == Idle && !self.entry;
+        Self { ..self, phase: self.phase.update(w, Opening), entry: true }
+    }
+
+    // The writer finds the entry, made by another writer or an earlier run.
+    action observe(self, w: Writer) -> State {
+        require self.phase[w] == Idle && self.entry;
+        Self { ..self, phase: self.phase.update(w, if SYNC_OBSERVED { Opening } else { Opened }) }
+    }
+
+    // `fsync` of the parent: the entry's name reaches the disk.
+    action sync_parent(self, w: Writer) -> State {
+        require self.phase[w] == Opening;
+        Self { ..self, phase: self.phase.update(w, Opened), entry_durable: true }
+    }
+
+    // A file published inside the directory: its bytes, its rename and the directory synced.
+    action publish(self, w: Writer) -> State {
+        require DIRECTORY && (self.phase[w] == Opened || self.phase[w] == Published);
+        Self {
+            ..self,
+            phase: self.phase.update(w, Published),
+            file: self.file.update(w, true),
+            file_synced: self.file_synced.update(w, true),
+        }
+    }
+
+    // The writer returns its publication; its next one opens the entry again.
+    action ack(self, w: Writer) -> State {
+        require self.phase[w] == Published || (!DIRECTORY && self.phase[w] == Opened);
+        Self { ..self, phase: self.phase.update(w, Idle), acked: self.acked.update(w, true) }
+    }
+
+    // The kernel writes the entry's name back to disk.
+    action write_back(self) -> State {
+        require self.entry && !self.entry_durable;
+        Self { ..self, entry_durable: true }
+    }
+
+    // A power loss: what reached the disk stays, and the writers start over.
+    action crash(self) -> State {
+        require self.faults < FAULTS;
+        Self {
+            phase: { w -> Idle for w in WRITERS },
+            entry: self.entry_durable,
+            entry_durable: self.entry_durable,
+            file: { w -> self.file_synced[w] && self.entry_durable for w in WRITERS },
+            file_synced: { w -> self.file_synced[w] && self.entry_durable for w in WRITERS },
+            acked: self.acked,
+            faults: self.faults + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any w in WRITERS {
+                any {
+                    self.make(w),
+                    self.observe(w),
+                    self.sync_parent(w),
+                    self.publish(w),
+                    self.ack(w),
+                }
+            },
+            self.write_back(),
+            self.crash(),
+        }
+    }
+
+    // Every publication a writer returned survives: the entry, and the file it published into it.
+    fn acked_survive(self) -> Bool {
+        all w in WRITERS { !self.acked[w] || (self.entry && (!DIRECTORY || self.file[w])) }
+    }
+}
+
+// Every writer syncs the parent before publishing, whether it made the directory or found it:
+// whatever a power loss leaves holds every returned publication.
+model synced_two_writer {
+    const WRITERS = {A, B};
+    const SYNC_OBSERVED = true;
+    const DIRECTORY = true;
+    const FAULTS = 1;
+    init = State::init;
+    next = State::next;
+    hidden = [State::write_back];
+    invariants = [State::acked_survive];
+    properties = [];
+    deadlock = false;
+}
+
+// A writer that finds the directory publishes without syncing the parent: A makes it and pauses
+// before its `fsync`, B finds it, publishes and returns, and a power loss takes the directory
+// and B's file with it.
+model unsynced_observer {
+    ..synced_two_writer;
+    const SYNC_OBSERVED = false;
+    expect = invariant(State::acked_survive);
+}
+
+// The synced protocol, for replaying a run's syscalls (`spock trace`), each thread a writer.
+model synced_steps {
+    ..synced_two_writer;
+    const WRITERS = {A, B, C, D};
+    const FAULTS = 0;
+}
+
+// A file entry: A renames the last `.rimeref` over its name and pauses before its directory's
+// `fsync`; B publishes the same ref, finds the matching bytes and syncs the file and its directory
+// before returning. Whatever a power loss leaves holds every returned ref.
+model synced_matching_observer {
+    ..synced_two_writer;
+    const DIRECTORY = false;
+}
+
+// B returns on finding the matching bytes without syncing the directory: a power loss before A's
+// `fsync` takes the ref B returned.
+model unsynced_matching_observer {
+    ..synced_matching_observer;
+    const SYNC_OBSERVED = false;
+    expect = invariant(State::acked_survive);
+}
+
+// The synced file-entry protocol, for replaying a run's syscalls on one ref (`spock trace`).
+model synced_entry_steps {
+    ..synced_matching_observer;
+    const WRITERS = {A, B, C, D};
+    const FAULTS = 0;
+}

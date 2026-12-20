@@ -100,7 +100,7 @@ structure cert.BatchCanonResult where
 /-- [rime_canon::graph::CanonError]
     Source: 'crates/rime-canon/src/graph.rs', lines 136:0-145:1
     Visibility: public -/
-@[discriminant isize]
+@[rime_discriminant isize]
 inductive graph.CanonError where
 | InvalidNode : Std.U32 → Std.Usize → graph.CanonError
 | UnknownNodeKind : Std.U8 → graph.CanonError

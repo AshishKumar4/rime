@@ -77,16 +77,31 @@ fn resolve_highs_source(out_dir: &Path) -> PathBuf {
 
 fn verify_c_api_abi(include_dir: &Path) {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
-    let check_c = out_dir.join("highs_abi_check.c");
+    let check_cpp = out_dir.join("highs_abi_check.cpp");
     fs::write(
-        &check_c,
+        &check_cpp,
         r#"
-#include <stddef.h>
+#include <cstddef>
 #include "interfaces/highs_c_api.h"
 
-_Static_assert(sizeof(HighsInt) == sizeof(int), "HighsInt must match c_int");
+// Compile-time checks against the installed HiGHS C header on every build (not test-only).
+static_assert(sizeof(HighsInt) == sizeof(int), "HighsInt must match c_int");
+static_assert(kHighsStatusError == -1, "kHighsStatusError mismatch");
+static_assert(kHighsStatusOk == 0, "kHighsStatusOk mismatch");
+static_assert(kHighsStatusWarning == 1, "kHighsStatusWarning mismatch");
+static_assert(kHighsVarTypeContinuous == 0, "kHighsVarTypeContinuous mismatch");
+static_assert(kHighsVarTypeInteger == 1, "kHighsVarTypeInteger mismatch");
+static_assert(kHighsOptionTypeBool == 0, "kHighsOptionTypeBool mismatch");
+static_assert(kHighsOptionTypeInt == 1, "kHighsOptionTypeInt mismatch");
+static_assert(kHighsOptionTypeDouble == 2, "kHighsOptionTypeDouble mismatch");
+static_assert(kHighsOptionTypeString == 3, "kHighsOptionTypeString mismatch");
+static_assert(kHighsObjSenseMinimize == 1, "kHighsObjSenseMinimize mismatch");
+static_assert(kHighsMatrixFormatRowwise == 2, "kHighsMatrixFormatRowwise mismatch");
+static_assert(kHighsModelStatusOptimal == 7, "kHighsModelStatusOptimal mismatch");
+static_assert(kHighsModelStatusInfeasible == 8, "kHighsModelStatusInfeasible mismatch");
+static_assert(kHighsMaximumStringLength == 512, "kHighsMaximumStringLength mismatch");
 
-int rime_highs_abi_check(void) {
+extern "C" int rime_highs_abi_check(void) {
     void* (*p_create)(void) = Highs_create;
     void (*p_destroy)(void*) = Highs_destroy;
     HighsInt (*p_maj)(void) = Highs_versionMajor;
@@ -111,30 +126,17 @@ int rime_highs_abi_check(void) {
     HighsInt (*p_gs)(const void*, const char*, char*) = Highs_getStringOptionValue;
     return (p_create && p_destroy && p_maj && p_min && p_pat && p_run && p_status && p_pass &&
             p_sol && p_dinfo && p_otype && p_sb && p_si && p_sd && p_ss && p_gb && p_gi && p_gd &&
-            p_gs &&
-            kHighsStatusError == -1 &&
-            kHighsStatusOk == 0 &&
-            kHighsStatusWarning == 1 &&
-            kHighsVarTypeContinuous == 0 &&
-            kHighsVarTypeInteger == 1 &&
-            kHighsOptionTypeBool == 0 &&
-            kHighsOptionTypeInt == 1 &&
-            kHighsOptionTypeDouble == 2 &&
-            kHighsOptionTypeString == 3 &&
-            kHighsObjSenseMinimize == 1 &&
-            kHighsMatrixFormatRowwise == 2 &&
-            kHighsModelStatusOptimal == 7 &&
-            kHighsModelStatusInfeasible == 8) ? 1 : 0;
+            p_gs) ? 1 : 0;
 }
 "#,
     )
-    .expect("write highs_abi_check.c");
+    .expect("write highs_abi_check.cpp");
 
     cc::Build::new()
-        .file(&check_c)
+        .cpp(true)
+        .file(&check_cpp)
         .include(include_dir)
-        .flag_if_supported("-std=c11")
-        .flag_if_supported("-Werror=incompatible-pointer-types")
+        .flag_if_supported("-std=c++17")
         .compile("rime_highs_abi_check");
 }
 

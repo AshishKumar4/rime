@@ -1,0 +1,350 @@
+// rime-fs's atomic publication, as rime-ffi::registry's persistent kernel cache uses it.
+//
+// `spock check rust/spock/publish.spock` grades every model below; `tools/rime_fs_trace.py` turns an
+// strace of a real run into a trace that `spock trace` replays against `synced_steps` (a run that
+// tears entries by hand against `repaired_steps`).
+//
+// A schedule ref names a launch record, which names a CUBIN: the producer publishes the CUBIN's
+// `<digest>.rimecubin` (where it is absent or differs), then the record's `<id>.rimekb`, then the
+// ref's `<key>.rimeref` (`install_schedule_ref`). Records may share one CUBIN; ref `k` names record
+// `k`. Each publication creates a fresh temp file
+// (`openat(O_CREAT|O_EXCL)`), writes it, and renames it over the entry's name
+// (`write_atomic_under`). The kernel holds written bytes and renames in memory and writes them
+// back to disk in any order, each when it likes; `fsync` forces one. A power loss keeps only what
+// reached the disk. A killed producer leaves its temp file; a restarted one publishes an entry
+// again where the name is absent, and (`REPAIR`) where it holds a file that fails verification.
+type Entry =
+    | Cubin
+    | Record1
+    | Record2
+    | Record3
+    | Ref1
+    | Ref2
+    | Ref3
+
+type Step =
+    | Idle
+    | Created
+    | Written
+    | Synced
+    | Renamed
+    | Done
+
+// The entries a model publishes: one chain to check the protocol, all of them to replay a run.
+const ENTRIES: Set<Entry>;
+// `fsync` the temp file before renaming it over the name.
+const SYNC_DATA: Bool;
+// `fsync` the directory after the rename, before publishing anything that names the entry.
+const SYNC_DIR: Bool;
+// Republish an entry whose name holds a file that fails verification.
+const REPAIR: Bool;
+// How many power losses and process kills a behavior may take.
+const FAULTS: Int;
+// A published entry's bytes may be lost outside the protocol (a disk fault, a truncation), as a
+// test that tears an entry by hand stands for.
+const CORRUPT: Bool;
+
+struct State {
+    step: Map<Entry, Step>,
+    // The temp file's bytes: written (the page cache), and on disk.
+    tmp_written: Map<Entry, Bool>,
+    tmp_stored: Map<Entry, Bool>,
+    // The bytes of the file the entry's name links: written, and on disk.
+    written: Map<Entry, Bool>,
+    stored: Map<Entry, Bool>,
+    // The entry's name links the new file: in memory, and on disk.
+    linked: Map<Entry, Bool>,
+    durable: Map<Entry, Bool>,
+    // A temp file no producer will rename or remove.
+    stray: Map<Entry, Bool>,
+    faults: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            step: { e -> Idle for e in ENTRIES },
+            tmp_written: { e -> false for e in ENTRIES },
+            tmp_stored: { e -> false for e in ENTRIES },
+            written: { e -> false for e in ENTRIES },
+            stored: { e -> false for e in ENTRIES },
+            linked: { e -> false for e in ENTRIES },
+            durable: { e -> false for e in ENTRIES },
+            stray: { e -> false for e in ENTRIES },
+            faults: 0,
+        }
+    }
+
+    // The entry `e` names: a ref its record, a record the CUBIN (which names none).
+    fn names(self, e: Entry) -> Entry {
+        match e {
+            Ref1 => Record1,
+            Ref2 => Record2,
+            Ref3 => Record3,
+            _ => Cubin,
+        }
+    }
+
+    // Whether `e` is published, or found present, for an entry naming it to follow.
+    fn ready(self, e: Entry) -> Bool {
+        self.step[e] == Done || (self.step[e] == Idle && self.linked[e])
+    }
+
+    // The producer creates a temp file for `e` once what it names is ready (the CUBIN first, then
+    // a record, then its ref); only where the name is absent (or, with REPAIR, holds a torn file).
+    action create(self, e: Entry) -> State {
+        require self.step[e] == Idle || self.step[e] == Done;
+        require !self.linked[e] || (REPAIR && !self.written[e]);
+        require e == Cubin || self.ready(self.names(e));
+        Self {
+            ..self,
+            step: self.step.update(e, Created),
+            tmp_written: self.tmp_written.update(e, false),
+            tmp_stored: self.tmp_stored.update(e, false),
+        }
+    }
+
+    action write(self, e: Entry) -> State {
+        require self.step[e] == Created;
+        Self {
+            ..self,
+            step: self.step.update(e, Written),
+            tmp_written: self.tmp_written.update(e, true),
+        }
+    }
+
+    // `fsync` of the temp file.
+    action sync(self, e: Entry) -> State {
+        require self.step[e] == Written;
+        Self {
+            ..self,
+            step: self.step.update(e, Synced),
+            tmp_stored: self.tmp_stored.update(e, true),
+        }
+    }
+
+    action rename(self, e: Entry) -> State {
+        require self.step[e] == Synced || (!SYNC_DATA && self.step[e] == Written);
+        // The name links the temp file's inode now; a name already on disk stays there.
+        Self {
+            ..self,
+            step: self.step.update(e, Renamed),
+            linked: self.linked.update(e, true),
+            written: self.written.update(e, self.tmp_written[e]),
+            stored: self.stored.update(e, self.tmp_stored[e]),
+        }
+    }
+
+    // `fsync` of the directory.
+    action sync_dir(self, e: Entry) -> State {
+        require self.step[e] == Renamed;
+        Self { ..self, step: self.step.update(e, Done), durable: self.durable.update(e, true) }
+    }
+
+    // The producer finds `e` already holding its bytes (`ensure_regular_durable_under`) and syncs
+    // the file and the directory: the entry's bytes and name reach the disk.
+    action sync_found(self, e: Entry) -> State {
+        require self.linked[e] && self.written[e] && (self.step[e] == Idle || self.step[e] == Done);
+        Self { ..self, stored: self.stored.update(e, true), durable: self.durable.update(e, true) }
+    }
+
+    // `write_atomic_under` returns.
+    action finish(self, e: Entry) -> State {
+        require !SYNC_DIR && self.step[e] == Renamed;
+        Self { ..self, step: self.step.update(e, Done) }
+    }
+
+    // The kernel writes one entry's bytes, or its rename, back to disk.
+    action write_back(self, e: Entry) -> State {
+        any {
+            {
+                require self.tmp_written[e] && !self.tmp_stored[e];
+                Self { ..self, tmp_stored: self.tmp_stored.update(e, true) }
+            },
+            {
+                require self.written[e] && !self.stored[e];
+                Self { ..self, stored: self.stored.update(e, true) }
+            },
+            {
+                require self.linked[e] && !self.durable[e];
+                Self { ..self, durable: self.durable.update(e, true) }
+            },
+        }
+    }
+
+    fn midway(self, e: Entry) -> Bool {
+        self.step[e] == Created || self.step[e] == Written || self.step[e] == Synced
+    }
+
+    // An entry's file loses its bytes outside the protocol.
+    action corrupt(self, e: Entry) -> State {
+        require CORRUPT && self.linked[e] && self.written[e];
+        Self {
+            ..self,
+            written: self.written.update(e, false),
+            stored: self.stored.update(e, false),
+        }
+    }
+
+    // A power loss: memory becomes what reached the disk; the producer restarts knowing only the
+    // names it finds, a temp file it was writing left behind.
+    action crash(self) -> State {
+        require self.faults < FAULTS;
+        Self {
+            step: { e -> Idle for e in ENTRIES },
+            tmp_written: { e -> false for e in ENTRIES },
+            tmp_stored: { e -> false for e in ENTRIES },
+            written: self.stored,
+            stored: self.stored,
+            linked: self.durable,
+            durable: self.durable,
+            stray: { e -> self.stray[e] || self.midway(e) for e in ENTRIES },
+            faults: self.faults + 1,
+        }
+    }
+
+    // The producer is killed: memory and disk stay, its temp file is left behind.
+    action kill(self) -> State {
+        require self.faults < FAULTS;
+        Self {
+            ..self,
+            step: { e -> if self.midway(e) { Idle } else { self.step[e] } for e in ENTRIES },
+            stray: { e -> self.stray[e] || self.midway(e) for e in ENTRIES },
+            faults: self.faults + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any e in ENTRIES {
+                any {
+                    self.create(e),
+                    self.write(e),
+                    self.sync(e),
+                    self.rename(e),
+                    self.sync_dir(e),
+                    self.sync_found(e),
+                    self.finish(e),
+                    self.write_back(e),
+                    self.corrupt(e),
+                }
+            },
+            self.crash(),
+            self.kill(),
+        }
+    }
+
+    // A name the cache sees holds the whole file (else every reader reports it loudly).
+    fn whole(self) -> Bool { all e in ENTRIES { !self.linked[e] || self.written[e] } }
+
+    // A ref the cache sees names a record the cache sees, which names a CUBIN the cache sees.
+    fn chain_resolves(self) -> Bool {
+        all e in ENTRIES { e == Cubin || !self.linked[e] || self.linked[self.names(e)] }
+    }
+
+    // No temp file is left for nobody to remove.
+    fn no_stray(self) -> Bool { all e in ENTRIES { !self.stray[e] } }
+
+    // Every entry's name holds its whole file.
+    fn served(self) -> Bool { all e in ENTRIES { self.linked[e] && self.written[e] } }
+
+    // From every state there is still a way to a served cache.
+    fn recoverable() -> Temporal { always_branch(possibly(State::served)) }
+}
+
+// fsync of the temp file and of the directory: whatever a power loss leaves is whole and
+// resolves, ref to record to CUBIN, and the cache can always be served again.
+model synced {
+    const ENTRIES = {Cubin, Record1, Ref1};
+    const SYNC_DATA = true;
+    const SYNC_DIR = true;
+    const REPAIR = false;
+    const FAULTS = 2;
+    const CORRUPT = false;
+    init = State::init;
+    next = State::next;
+    hidden = [State::write_back, State::finish];
+    invariants = [State::whole, State::chain_resolves];
+    properties = [State::recoverable];
+    deadlock = false;
+}
+
+// As built: no fsync at all.
+model as_built {
+    ..synced;
+    const SYNC_DATA = false;
+    const SYNC_DIR = false;
+    invariants = [];
+    properties = [];
+}
+
+// As built, the temp file is renamed before its bytes reach the disk: after a power loss the name
+// can hold an empty or partial file.
+model torn_after_power_loss {
+    ..synced;
+    const SYNC_DATA = false;
+    invariants = [State::whole];
+    properties = [];
+    expect = invariant(State::whole);
+}
+
+// Without the directory's fsync, nothing orders an entry's rename on disk before the rename of
+// the entry naming it: after a power loss a ref can name a record, or a record a CUBIN, the cache
+// lost.
+model chain_breaks {
+    ..synced;
+    const SYNC_DIR = false;
+    invariants = [State::chain_resolves];
+    properties = [];
+    expect = invariant(State::chain_resolves);
+}
+
+// As built, a torn entry is never republished (its name exists): no way back to a served cache.
+model torn_is_permanent {
+    ..synced;
+    const SYNC_DATA = false;
+    invariants = [];
+    expect = property(State::recoverable);
+}
+
+// Republishing a torn entry restores the way back (readers still see it torn meanwhile).
+model torn_repaired {
+    ..torn_is_permanent;
+    const REPAIR = true;
+    expect = ok;
+}
+
+// A killed producer's temp file stays: nothing sweeps `.rime.*.tmp`.
+model stray_temps {
+    ..synced;
+    invariants = [State::no_stray];
+    properties = [];
+    expect = invariant(State::no_stray);
+}
+
+// The synced protocol's safety alone, for replaying a run's syscalls (`spock trace`): one CUBIN
+// shared by up to three records and their refs, and no fault (a run's trace holds none; the
+// protocol's faults are `synced`'s).
+model synced_steps {
+    ..synced;
+    const ENTRIES = {Cubin, Record1, Record2, Record3, Ref1, Ref2, Ref3};
+    const FAULTS = 0;
+    properties = [];
+}
+
+// A run that tears published entries by hand and publishes them again: replayed against the
+// protocol that republishes a torn entry (`spock trace`).
+model repaired_steps {
+    ..synced_steps;
+    const REPAIR = true;
+    const CORRUPT = true;
+    hidden = [State::write_back, State::finish, State::corrupt];
+    // A torn entry is visible until it is republished.
+    invariants = [State::chain_resolves];
+}
+
+// The same run against the protocol as it was, which never republishes an entry whose name exists.
+model unrepaired_steps {
+    ..repaired_steps;
+    const REPAIR = false;
+}

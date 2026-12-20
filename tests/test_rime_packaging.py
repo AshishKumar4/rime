@@ -1,0 +1,723 @@
+"""Behavioral CLI tests for standalone Rime wheel and `@rime_xla` Bzlmod release packaging."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import errno
+import hashlib
+import importlib
+import importlib.util
+import os
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tomllib
+import zipfile
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+RELEASE_SCRIPT = ROOT / "rust" / "packaging" / "release.py"
+EXPORT_SCRIPT = ROOT / "rust" / "packaging" / "export_standalone.py"
+
+
+def _live_extension_path(tmp_path: Path) -> Path:
+    if importlib.util.find_spec("_rime") is not None:
+        mod = importlib.import_module("_rime")
+        ext_file = getattr(mod, "__file__", None)
+        if isinstance(ext_file, str):
+            ext_path = Path(ext_file)
+            if ext_path.is_file() and ext_path.stat().st_size > 0:
+                return ext_path
+    # Clean standalone tree with no top-level `_rime`: build the standalone wheel once and unpack
+    # its package-private extension for wheel-packager probes.
+    _, built, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "_bootstrap_whl")
+    )
+    unp = tmp_path / "_bootstrap_unp"
+    with zipfile.ZipFile(Path(built["wheel"]), "r") as zf:
+        zf.extractall(unp)
+    ext_name = "_rime.pyd" if sys.platform == "win32" else "_rime.abi3.so"
+    ext_path = unp / "rime" / ext_name
+    assert ext_path.is_file() and ext_path.stat().st_size > 0
+    return ext_path
+
+
+def _run_release(
+    *args: str, check: bool = True, env: dict[str, str] | None = None
+) -> tuple[int, dict[str, str], str]:
+    res = subprocess.run(
+        [sys.executable, str(RELEASE_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=check,
+    )
+    out: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return res.returncode, out, res.stderr
+
+
+def _workspace_version() -> str:
+    data = tomllib.loads((ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8"))
+    version = data["workspace"]["package"]["version"]
+    assert isinstance(version, str)
+    return version
+
+
+def _verify_complete_wheel_record(zf: zipfile.ZipFile, dist_info: str) -> None:
+    record_name = f"{dist_info}/RECORD"
+    record_lines = zf.read(record_name).decode("utf-8").splitlines()
+    assert record_lines, "RECORD must not be empty"
+    seen: list[str] = []
+    for line in record_lines:
+        fname, digest_field, size_field = line.split(",")
+        seen.append(fname)
+        if fname == record_name:
+            assert digest_field == "" and size_field == ""
+            continue
+        payload = zf.read(fname)
+        expected_b64 = (
+            base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+        )
+        assert digest_field == f"sha256={expected_b64}"
+        assert int(size_field) == len(payload)
+    assert len(seen) == len(set(seen)), "duplicate RECORD entries"
+    assert set(seen) == set(zf.namelist()), "RECORD does not match complete wheel membership"
+
+
+def _build_synthetic_pe_dll(*, export_name: bytes | None) -> bytes:
+    buf = bytearray(0x400)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", buf, 0x84, 0x8664, 1, 0, 0, 0, 240, 0x2002)
+    struct.pack_into("<H", buf, 0x98, 0x20B)
+    struct.pack_into("<I", buf, 0x98 + 108, 16)
+    struct.pack_into("<II", buf, 0x98 + 112, 0x1000, 0x100)
+    sec_off = 0x98 + 240
+    buf[sec_off : sec_off + 8] = b".edata\0\0"
+    struct.pack_into("<IIII", buf, sec_off + 8, 0x200, 0x1000, 0x200, 0x200)
+    if export_name is not None:
+        struct.pack_into("<I", buf, 0x200 + 24, 1)
+        struct.pack_into("<I", buf, 0x200 + 32, 0x1040)
+        struct.pack_into("<I", buf, 0x240, 0x1080)
+        buf[0x280 : 0x280 + len(export_name) + 1] = export_name + b"\0"
+    return bytes(buf)
+
+
+def _build_synthetic_macho_dylib(*, minos: tuple[int, int], sym_name: bytes) -> bytes:
+    strtab = b"\x00" + sym_name + b"\x00"
+    hdr = b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", 0x0100000C, 0, 6, 2, 48, 0, 0)
+    minos_word = (minos[0] << 16) | (minos[1] << 8)
+    lc_build = struct.pack("<IIIIII", 0x32, 24, 1, minos_word, minos_word, 0)
+    lc_sym = struct.pack("<IIIIII", 0x2, 24, 80, 1, 96, len(strtab))
+    nlist = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
+    return hdr + lc_build + lc_sym + nlist + strtab
+
+
+def _assert_wheel_isolated_and_coexistence_pickle(
+    wheel_path: Path, ext_path: Path, tmp_path: Path
+) -> None:
+    unpack = tmp_path / "site-packages"
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        zf.extractall(unpack)
+
+    # `-I -S` removes host site-packages completely: zero `dew`, zero top-level `_rime`,
+    # package-private `rime._rime`, every `rime/__init__.pyi` export exists at runtime, and full
+    # `pickle` round-trip succeeds without aliasing `_rime`.
+    iso_probe = (
+        "import ast, importlib.util, pathlib, pickle, sys; sys.path.insert(0, sys.argv[1]); "
+        "assert importlib.util.find_spec('dew') is None; "
+        "assert importlib.util.find_spec('_rime') is None; "
+        "import rime; "
+        "assert pathlib.Path(rime._native.__file__).parent == pathlib.Path(sys.argv[1]) / 'rime'; "
+        "pyi_tree = ast.parse((pathlib.Path(sys.argv[1]) / 'rime' / '__init__.pyi').read_text()); "
+        "reexports = [a.name for n in pyi_tree.body if isinstance(n, ast.ImportFrom) for a in n.names]; "
+        "assert reexports and all(hasattr(rime, name) for name in reexports); "
+        "t = rime.facts_catalog_targets()['sm103']; "
+        "assert type(t).__module__ == 'rime._rime' and t.generation == 'sm103'; "
+        "raw = pickle.dumps(t); assert b'rime._rime' in raw; "
+        "rt = pickle.loads(raw); assert rt == t and type(rt) is rime.TargetHandle; "
+        "assert '.entry rime_gemm_bf16_leaf' in rime.emit_gemm_bf16_leaf('sm_103a'); "
+        "assert '_rime' not in sys.modules and 'dew' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-I", "-S", "-c", iso_probe, str(unpack)], check=True)
+
+    # Real two-binary coexistence: place a separate top-level `_rime` binary beside `dew/` in the
+    # same site-packages dir, unpack `rime` wheel with zero filename overlap, pickle BOTH classes
+    # cleanly in one process, then remove top-level `_rime` and verify `rime` stays intact.
+    coexist = tmp_path / "coexist-site"
+    (coexist / "dew").mkdir(parents=True)
+    (coexist / "dew" / "__init__.py").write_text("MARKER = 'dew'\n", encoding="utf-8")
+    top_ext = coexist / ("_rime.pyd" if sys.platform == "win32" else "_rime.abi3.so")
+    shutil.copyfile(ext_path, top_ext)
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        assert not any(not name.startswith(("rime/", "rime-")) for name in zf.namelist())
+        zf.extractall(coexist)
+    coexist_probe = (
+        "import pathlib, pickle, sys; sys.path.insert(0, sys.argv[1]); "
+        "import dew, _rime, rime; assert dew.MARKER == 'dew'; "
+        "assert pathlib.Path(_rime.__file__).parent == pathlib.Path(sys.argv[1]); "
+        "assert pathlib.Path(rime._native.__file__).parent == pathlib.Path(sys.argv[1]) / 'rime'; "
+        "assert rime.TargetHandle is not _rime.TargetHandle; "
+        "assert _rime.TargetHandle.__module__ == '_rime'; "
+        "assert rime.TargetHandle.__module__ == 'rime._rime'; "
+        "dt = _rime.facts_catalog_targets()['sm103']; "
+        "rt = rime.facts_catalog_targets()['sm103']; "
+        "dt2 = pickle.loads(pickle.dumps(dt)); rt2 = pickle.loads(pickle.dumps(rt)); "
+        "assert type(dt2) is _rime.TargetHandle and dt2 == dt; "
+        "assert type(rt2) is rime.TargetHandle and rt2 == rt"
+    )
+    subprocess.run([sys.executable, "-I", "-S", "-c", coexist_probe, str(coexist)], check=True)
+    top_ext.unlink()
+    shutil.rmtree(coexist / "dew")
+    subprocess.run([sys.executable, "-I", "-S", "-c", iso_probe, str(coexist)], check=True)
+
+
+def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) -> None:
+    bogus = tmp_path / "bogus.so"
+    bogus.write_bytes(b"not-an-elf-or-macho-or-pe")
+    rc, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_ext"),
+        "--prebuilt-ext", str(bogus), check=False,
+    )
+    assert rc != 0
+
+    # PEP 440 normalization: local `+` tags and Cargo prereleases succeed; invalid fails.
+    rc_badv, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_ver"),
+        "--prebuilt-ext", str(ext_path), "--version", "0.1.0-bad-ver", check=False,
+    )
+    assert rc_badv != 0
+    for raw_v, norm_v in (("0.1.0+cu13", "0.1.0+cu13"), ("0.2.0-rc.1+cu13", "0.2.0rc1+cu13")):
+        _, w_v, _ = _run_release(
+            "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"v_{norm_v}"),
+            "--prebuilt-ext", str(ext_path), "--version", raw_v,
+        )
+        whl_v = Path(w_v["wheel"])
+        assert len(whl_v.stem.split("-")) == 5 and whl_v.name.startswith(f"rime-{norm_v}-cp312-abi3-")
+        unp = tmp_path / f"site_{norm_v}"
+        with zipfile.ZipFile(whl_v, "r") as zf:
+            assert f"rime-{norm_v}.dist-info/METADATA" in zf.namelist()
+            zf.extractall(unp)
+        probe_ver = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            f"import rime; assert rime.__version__ == {norm_v!r}"
+        )
+        subprocess.run([sys.executable, "-I", "-S", "-c", probe_ver, str(unp)], check=True)
+
+    # Cross-platform target suffix + PE/Mach-O export & minos checks (valid even on Linux hosts).
+    good_pe = tmp_path / "good.pyd"
+    good_pe.write_bytes(_build_synthetic_pe_dll(export_name=b"PyInit__rime"))
+    _, w_pe, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "win_ok"),
+        "--prebuilt-ext", str(good_pe), "--platform-tag", "win_amd64",
+    )
+    with zipfile.ZipFile(Path(w_pe["wheel"]), "r") as zf:
+        assert "rime/_rime.pyd" in zf.namelist() and "rime/_rime.abi3.so" not in zf.namelist()
+    bad_pe = tmp_path / "bad.pyd"
+    bad_pe.write_bytes(_build_synthetic_pe_dll(export_name=b"unrelated_export"))
+    rc_pe, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "win_bad"),
+        "--prebuilt-ext", str(bad_pe), "--platform-tag", "win_amd64", check=False,
+    )
+    assert rc_pe != 0
+    # `--glibc` combined with a non-manylinux platform tag must fail closed.
+    rc_win_glibc, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "win_glibc"),
+        "--prebuilt-ext", str(good_pe), "--platform-tag", "win_amd64", "--glibc", "2.28", check=False,
+    )
+    assert rc_win_glibc != 0
+
+    # macOS >= 11 pip tags require minor 0: binary with minos 14.4 must reject both `macosx_14_4`
+    # (non-zero minor) and `macosx_14_0` (understates floor), while accepting `macosx_15_0`.
+    good_macho = tmp_path / "good_mac.so"
+    good_macho.write_bytes(_build_synthetic_macho_dylib(minos=(14, 4), sym_name=b"_PyInit__rime"))
+    _, w_mac, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "mac_ok"),
+        "--prebuilt-ext", str(good_macho), "--platform-tag", "macosx_15_0_arm64",
+    )
+    with zipfile.ZipFile(Path(w_mac["wheel"]), "r") as zf:
+        assert "rime/_rime.abi3.so" in zf.namelist()
+    for bad_mac_tag in ("macosx_14_4_arm64", "macosx_14_0_arm64"):
+        rc_minos, _, _ = _run_release(
+            "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"mac_{bad_mac_tag}"),
+            "--prebuilt-ext", str(good_macho), "--platform-tag", bad_mac_tag, check=False,
+        )
+        assert rc_minos != 0
+    rc_mac_glibc, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "mac_glibc"),
+        "--prebuilt-ext", str(good_macho), "--platform-tag", "macosx_15_0_arm64", "--glibc", "2.28",
+        check=False,
+    )
+    assert rc_mac_glibc != 0
+    bad_macho = tmp_path / "bad_mac.so"
+    bad_macho.write_bytes(_build_synthetic_macho_dylib(minos=(14, 0), sym_name=b"_other_sym"))
+    rc_msym, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "mac_sym_bad"),
+        "--prebuilt-ext", str(bad_macho), "--platform-tag", "macosx_14_0_arm64", check=False,
+    )
+    assert rc_msym != 0
+
+
+def _assert_linux_manylinux_auditwheel_policies(ext_path: Path, tmp_path: Path) -> None:
+    if sys.platform != "linux":
+        return
+    arch = "x86_64" if platform.machine().lower() in ("x86_64", "amd64") else "aarch64"
+    wrong_arch = "linux_aarch64" if arch == "x86_64" else "linux_x86_64"
+    rc_arch, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_arch"),
+        "--prebuilt-ext", str(ext_path), "--platform-tag", wrong_arch, check=False,
+    )
+    assert rc_arch != 0
+
+    # True absence test: block both PATH `auditwheel` AND `import auditwheel` (via empty site/PATH)
+    # and assert the explicit fail-closed missing-auditwheel error message.
+    no_aw_site = tmp_path / "no_aw_site"
+    no_aw_site.mkdir()
+    (no_aw_site / "sitecustomize.py").write_text(
+        "import importlib.util\n"
+        "_orig = importlib.util.find_spec\n"
+        "importlib.util.find_spec = lambda name, *a, **kw: None "
+        "if name == 'auditwheel' or name.startswith('auditwheel.') else _orig(name, *a, **kw)\n",
+        encoding="utf-8",
+    )
+    no_aw_out = tmp_path / "no_auditwheel"
+    rc_no_aw, _, err_no_aw = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(no_aw_out),
+        "--prebuilt-ext", str(ext_path), "--glibc", "2.28", check=False,
+        env={**os.environ, "PATH": "", "PYTHONPATH": str(no_aw_site)},
+    )
+    assert rc_no_aw != 0 and "requires auditwheel" in err_no_aw and not list(no_aw_out.glob("*.whl"))
+
+    # Installed-package (`python -m auditwheel show --json`) fallback with PATH="" verifies the
+    # module invocation path directly on both a 1-step near-boundary rejection and acceptance.
+    pkg_aw = tmp_path / "pkg_aw_site"
+    (pkg_aw / "auditwheel").mkdir(parents=True)
+    (pkg_aw / "auditwheel" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_aw / "auditwheel" / "__main__.py").write_text(
+        "import json, sys\n"
+        "assert sys.argv[1:3] == ['show', '--json'] and sys.argv[3].endswith('.whl')\n"
+        f"print(json.dumps({{'overall_tag': 'manylinux_2_28_{arch}', "
+        f"'sym_tag': 'manylinux_2_28_{arch}'}}))\n",
+        encoding="utf-8",
+    )
+    pkg_env = {**os.environ, "PATH": "", "PYTHONPATH": str(pkg_aw)}
+    rc_pkg_bad, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "pkg_aw_bad"),
+        "--prebuilt-ext", str(ext_path), "--glibc", "2.17", check=False, env=pkg_env,
+    )
+    assert rc_pkg_bad != 0 and not list((tmp_path / "pkg_aw_bad").glob("*.whl"))
+    rc_pkg_ok, _, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "pkg_aw_ok"),
+        "--prebuilt-ext", str(ext_path), "--glibc", "2.28", check=False, env=pkg_env,
+    )
+    assert rc_pkg_ok == 0 and len(list((tmp_path / "pkg_aw_ok").glob("*.whl"))) == 1
+
+    # CLI `auditwheel show --json` near-boundary matrix (2_28 vs 2_17, 2_35 vs 2_34, linux vs 2_39).
+    for overall, claim, expect_ok in (
+        (f"manylinux_2_28_{arch}", "2.17", False),
+        (f"manylinux_2_35_{arch}", "2.34", False),
+        (f"linux_{arch}", "2.39", False),
+        (f"manylinux_2_28_{arch}", "2.28", True),
+        (f"manylinux_2_28_{arch}", "2.31", True),
+    ):
+        shim_dir = tmp_path / f"aw_{overall}_{claim}"
+        shim_dir.mkdir()
+        aw_shim = shim_dir / "auditwheel"
+        aw_shim.write_text(
+            f'#!/bin/sh\nprintf \'{{"overall_tag": "{overall}", "sym_tag": "{overall}"}}\\n\'\n',
+            encoding="utf-8",
+        )
+        aw_shim.chmod(0o755)
+        out_dir = tmp_path / f"aw_out_{overall}_{claim}"
+        rc_aw, _, _ = _run_release(
+            "wheel", "--repo-root", str(ROOT), "--out-dir", str(out_dir),
+            "--prebuilt-ext", str(ext_path), "--glibc", claim,
+            check=False, env={**os.environ, "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"},
+        )
+        if expect_ok:
+            assert rc_aw == 0 and len(list(out_dir.glob("*.whl"))) == 1
+        else:
+            assert rc_aw != 0 and not list(out_dir.glob("*.whl"))
+
+
+def test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without_dew(
+    tmp_path: Path,
+) -> None:
+    """Packs live `_rime` through `release.py wheel`, checks complete PEP 427 RECORD integrity,
+    package-relative `rime/__init__.pyi` stubs, Apache-2.0 + HiGHS MIT Metadata 2.4 licenses,
+    `-I -S` zero-Dew isolation & pickle round-trips, real two-binary coexistence & pickling,
+    PEP 440 local/prerelease normalization, cross-format PE/Mach-O validation, and auditwheel
+    near-boundary manylinux policy enforcement."""
+    ext_path = _live_extension_path(tmp_path)
+
+    _, w1, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w1"), "--prebuilt-ext", str(ext_path)
+    )
+    _, w2, _ = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w2"), "--prebuilt-ext", str(ext_path)
+    )
+    wheel1, wheel2 = Path(w1["wheel"]), Path(w2["wheel"])
+    assert wheel1.name == wheel2.name and w1["sha256"] == w2["sha256"]
+    assert wheel1.read_bytes() == wheel2.read_bytes()
+    assert (wheel1.parent / f"{wheel1.name}.sha256").read_text(encoding="utf-8").startswith(w1["sha256"])
+
+    ext_arcname = "rime/_rime.pyd" if sys.platform == "win32" else "rime/_rime.abi3.so"
+    dist_info = f"rime-{_workspace_version()}.dist-info"
+    with zipfile.ZipFile(wheel1, "r") as zf:
+        names = set(zf.namelist())
+        assert {
+            ext_arcname,
+            "rime/__init__.py",
+            "rime/__init__.pyi",
+            "rime/_rime.pyi",
+            "rime/py.typed",
+            f"{dist_info}/METADATA",
+            f"{dist_info}/WHEEL",
+            f"{dist_info}/RECORD",
+            f"{dist_info}/licenses/LICENSE",
+            f"{dist_info}/licenses/highs-LICENSE",
+        }.issubset(names)
+        init_pyi = zf.read("rime/__init__.pyi").decode("utf-8")
+        ast.parse(init_pyi)
+        assert "from ._rime import (" in init_pyi and "import _rime" not in init_pyi
+        for sym in ("TargetHandle", "facts_catalog_targets", "emit_gemm_bf16_leaf", "LAUNCH_ABI_VERSION"):
+            assert f"{sym} as {sym}" in init_pyi
+        for type_only in ("PtxasProbe", "MeasuredLike", "ClockedDict", "EquivalenceStatus"):
+            assert type_only not in init_pyi
+            assert type_only in zf.read("rime/_rime.pyi").decode("utf-8")
+        meta_bytes = zf.read(f"{dist_info}/METADATA")
+        assert meta_bytes == (wheel1.parent / f"{wheel1.name}.metadata").read_bytes()
+        meta_text = meta_bytes.decode("utf-8")
+        assert "License-Expression: Apache-2.0 AND MIT" in meta_text
+        assert "License-File: LICENSE" in meta_text and "License-File: highs-LICENSE" in meta_text
+        assert "Apache License" in zf.read(f"{dist_info}/licenses/LICENSE").decode("utf-8")
+        assert "Root-Is-Purelib: false" in zf.read(f"{dist_info}/WHEEL").decode("utf-8")
+        _verify_complete_wheel_record(zf, dist_info)
+
+    _assert_wheel_isolated_and_coexistence_pickle(wheel1, ext_path, tmp_path)
+    _assert_cross_format_and_version_validation(ext_path, tmp_path)
+    _assert_linux_manylinux_auditwheel_policies(ext_path, tmp_path)
+
+
+def _build_bad_abi_stub_archive(scratch: Path) -> Path:
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    ar = shutil.which("ar")
+    assert cc is not None and ar is not None
+    stub_c = scratch / "stub.c"
+    stub_o = scratch / "stub.o"
+    stub_a = scratch / "librime_xla_bad.a"
+    stub_c.write_text(
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "uint32_t rime_xla_abi_version(void) { return 999999u; }\n"
+        "int32_t rime_xla_plan_region(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
+        "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
+        "int32_t rime_xla_compile_kernel(const uint8_t* a, size_t b, uint8_t** c, size_t* d, "
+        "uint8_t** e, size_t* f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 2; }\n"
+        "void rime_xla_free_buf(uint8_t* p, size_t n) { (void)p; (void)n; }\n",
+        encoding="utf-8",
+    )
+    subprocess.run([cc, "-c", str(stub_c), "-o", str(stub_o)], check=True)
+    subprocess.run([ar, "rcs", str(stub_a), str(stub_o)], check=True)
+    return stub_a
+
+
+def test_rime_xla_bzlmod_archive_packages_and_links_cleanly(tmp_path: Path) -> None:
+    """Builds the `@rime_xla` Bzlmod tarball via Cargo `--target`, verifies Apache-2.0 LICENSE,
+    exported C ABI symbols, C++17 `--smoke-link` execution, SHA-256/SRI determinism, wrong-arch
+    rejection, and atomic preservation of existing outputs when `--smoke-link` fails."""
+    _, a1, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a1"), "--smoke-link"
+    )
+    arch1 = Path(a1["archive"])
+    extract1 = tmp_path / "extract1"
+    with tarfile.open(arch1, "r:gz") as tf:
+        members = {m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name}
+        tf.extractall(extract1, filter="data")
+    assert {
+        "MODULE.bazel",
+        "BUILD.bazel",
+        "include/rime_xla.h",
+        "include/rime_xla_wire.hpp",
+        "lib/librime_xla.a",
+        "LICENSE",
+    }.issubset(members)
+    lic_files = list(extract1.glob("*/LICENSE"))
+    assert len(lic_files) == 1 and "Apache License" in lic_files[0].read_text(encoding="utf-8")
+
+    lib_paths = list(extract1.glob("*/lib/librime_xla.a"))
+    assert len(lib_paths) == 1
+    _, a2, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a2"),
+        "--prebuilt-lib", str(lib_paths[0]),
+    )
+    arch2 = Path(a2["archive"])
+    assert arch1.name == arch2.name and a1["sha256"] == a2["sha256"] and a1["sri"] == a2["sri"]
+    assert arch1.read_bytes() == arch2.read_bytes()
+    raw_sha = hashlib.sha256(arch1.read_bytes()).digest()
+    assert a1["sri"] == "sha256-" + base64.b64encode(raw_sha).decode("ascii")
+
+    wrong_triple = (
+        "aarch64-unknown-linux-gnu"
+        if platform.machine().lower() in ("x86_64", "amd64")
+        else "x86_64-unknown-linux-gnu"
+    )
+    rc_arch, _, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_arch"),
+        "--prebuilt-lib", str(lib_paths[0]), "--target-triple", wrong_triple, check=False,
+    )
+    assert rc_arch != 0
+    rc_cross, _, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_cross"),
+        "--target-triple", wrong_triple, "--smoke-link", check=False,
+    )
+    assert rc_cross != 0
+
+    bad_stub = _build_bad_abi_stub_archive(tmp_path)
+    orig_arch = arch1.read_bytes()
+    orig_sha = (arch1.parent / f"{arch1.name}.sha256").read_bytes()
+    orig_sri = (arch1.parent / f"{arch1.name}.sri").read_bytes()
+    rc_bad, _, _ = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(arch1.parent),
+        "--prebuilt-lib", str(bad_stub), "--smoke-link", check=False,
+    )
+    assert rc_bad != 0
+    assert arch1.read_bytes() == orig_arch
+    assert (arch1.parent / f"{arch1.name}.sha256").read_bytes() == orig_sha
+    assert (arch1.parent / f"{arch1.name}.sri").read_bytes() == orig_sri
+    assert not list(arch1.parent.glob("*.tmp"))
+
+
+def _run_export(*args: str, check: bool = True) -> tuple[int, dict[str, str]]:
+    res = subprocess.run(
+        [sys.executable, str(EXPORT_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+    kv = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    return res.returncode, kv
+
+
+def _fresh_rust_home_without_prebuilt(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    """Builds an env with a private `HOME`, private `DEW_RUST_HOME`, and private Cargo `target/`
+    (NO `kept/` prebuilt extension, NO `$HOME/.cache/dew/rust-artifacts`, NO `DEW_RUST_KEPT`),
+    reusing ONLY the read-only `rustup`/`cargo` toolchain+registry and a copied HiGHS source
+    tarball so Cargo MUST perform a true cold compile of `dest/rust/crates/rime-py`."""
+    orig_home = Path(os.environ.get("DEW_RUST_HOME") or (Path.home() / ".cache" / "dew" / "rust"))
+    isolated_home = tmp_path / "isolated-home"
+    isolated_home.mkdir()
+    fresh_home = isolated_home / ".cache" / "dew" / "rust"
+    fresh_home.mkdir(parents=True)
+    for sub in ("rustup", "cargo"):
+        src_sub = orig_home / sub
+        if src_sub.exists():
+            (fresh_home / sub).symlink_to(src_sub)
+    fresh_highs = fresh_home / "highs"
+    fresh_highs.mkdir()
+    cand_roots = [orig_home]
+    if os.environ.get("DEW_RUST_KEPT"):
+        cand_roots.append(Path(os.environ["DEW_RUST_KEPT"]))
+    for cand_root in cand_roots:
+        cand_highs = cand_root / "highs"
+        if cand_highs.is_dir():
+            for arc in cand_highs.glob("highs-*.tar.gz"):
+                if arc.is_file() and not (fresh_highs / arc.name).exists():
+                    shutil.copyfile(arc, fresh_highs / arc.name)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "DEW_RUST_KEPT",
+            "DEW_RUST_PREBUILT",
+            "DEW_RUST_ARTIFACTS",
+            "DEW_RUST_DESTINATION",
+            "CARGO_TARGET_DIR",
+        )
+    }
+    env["HOME"] = str(isolated_home)
+    env["DEW_RUST_HOME"] = str(fresh_home)
+    return env, fresh_home
+
+
+def _assert_export_preserves_git_hardlinks_and_mode_digest(
+    exported: Path, tmp_path: Path, initial_digest: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Both normal `.git/` directory and `.git` worktree file survive default export with NO
+    # `--preserve-extra .git`, hardlinked destination files are never mutated in place, a
+    # directory occupying a newly required file is replaced cleanly, and bidirectional preserve
+    # conflicts (`--preserve-extra README.md/notes`) are rejected before modifying `dest`.
+    wt_dest = tmp_path / "wt-standalone"
+    wt_dest.mkdir()
+    (wt_dest / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n", encoding="utf-8")
+    (wt_dest / "README.md").mkdir()
+    (wt_dest / "README.md" / "notes").write_text("keep-me\n", encoding="utf-8")
+    rc_conf, _ = _run_export(
+        "--source-root", str(ROOT), "--dest", str(wt_dest),
+        "--preserve-extra", "README.md/notes", check=False,
+    )
+    assert rc_conf != 0 and (wt_dest / "README.md" / "notes").read_text(encoding="utf-8") == "keep-me\n"
+
+    hardlink_peer = tmp_path / "hardlink-peer.txt"
+    hardlink_peer.write_text("original-peer-bytes\n", encoding="utf-8")
+    (wt_dest / "LICENSE").hardlink_to(hardlink_peer)
+    _, wt_kv = _run_export("--source-root", str(ROOT), "--dest", str(wt_dest))
+    assert (wt_dest / ".git").is_file() and "gitdir:" in (wt_dest / ".git").read_text(encoding="utf-8")
+    assert (wt_dest / "README.md").is_file()
+    assert hardlink_peer.read_text(encoding="utf-8") == "original-peer-bytes\n"
+    assert "Apache License" in (wt_dest / "LICENSE").read_text(encoding="utf-8")
+    assert wt_kv["digest"] == initial_digest
+
+    # 2. Non-Git source export excludes `rust/dist/*.whl`, hashes normalized executable modes,
+    # rejects missing required subtrees (`rust/spock`), rejects symlinked source ancestors, and
+    # aborts fail-closed on traversal `OSError` (deterministic even under root).
+    non_git_src = tmp_path / "non-git-src"
+    shutil.copytree(exported, non_git_src, ignore=shutil.ignore_patterns(".git", "site"))
+    (non_git_src / "rust" / "dist").mkdir()
+    (non_git_src / "rust" / "dist" / "stray.whl").write_bytes(b"stray")
+    out_a, out_b = tmp_path / "ng-a", tmp_path / "ng-b"
+    _, kv_a = _run_export("--source-root", str(non_git_src), "--dest", str(out_a))
+    assert not (out_a / "rust" / "dist").exists()
+    tool_sh = non_git_src / "tools" / "miri.sh"
+    tool_sh.chmod(0o644)
+    _, kv_b = _run_export("--source-root", str(non_git_src), "--dest", str(out_b))
+    assert kv_a["digest"] != kv_b["digest"]
+    tool_sh.chmod(0o755)
+
+    # Symlinked source ancestor (`rust/crates/rime-py/src -> sibling`) must be rejected.
+    sibling_src = tmp_path / "sibling-rime-py-src"
+    py_src = non_git_src / "rust" / "crates" / "rime-py" / "src"
+    shutil.move(str(py_src), str(sibling_src))
+    py_src.symlink_to(sibling_src)
+    rc_sym, _ = _run_export("--source-root", str(non_git_src), "--dest", str(out_a), check=False)
+    assert rc_sym != 0
+    py_src.unlink()
+    shutil.move(str(sibling_src), str(py_src))
+
+    # Missing required non-Git subtree (`rust/spock`) must fail closed without pruning `out_a`.
+    spock_bak = tmp_path / "spock-bak"
+    shutil.move(str(non_git_src / "rust" / "spock"), str(spock_bak))
+    rc_spock, _ = _run_export("--source-root", str(non_git_src), "--dest", str(out_a), check=False)
+    assert rc_spock != 0 and (out_a / "rust" / "spock").is_dir()
+    shutil.move(str(spock_bak), str(non_git_src / "rust" / "spock"))
+
+    # Deterministic traversal error injection (works identically under root and non-root).
+    import pytest
+
+    spec = importlib.util.spec_from_file_location("rime_export_mod", EXPORT_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    exp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exp_mod)
+    orig_walk = os.walk
+
+    def failing_walk(
+        top: str | os.PathLike[str],
+        topdown: bool = True,
+        onerror: Callable[[OSError], object] | None = None,
+        followlinks: bool = False,
+    ) -> Iterator[tuple[str, list[str], list[str]]]:
+        if Path(top) == non_git_src / "rust" / "crates" and onerror is not None:
+            onerror(PermissionError(errno.EACCES, "injected EACCES", str(py_src)))
+        return orig_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "walk", failing_walk)
+        with pytest.raises(PermissionError):
+            exp_mod.export_standalone(non_git_src, out_a)
+    assert (out_a / "rust" / "crates" / "rime-py" / "src" / "lib.rs").is_file()
+
+
+def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exports a standalone `AshishKumar4/rime` tree via `export_standalone.py`, verifies automatic
+    `.git` preservation (normal repo & worktree), scoped pruning, hardlink/symlink/overlap/preserve
+    safety, mode-sensitive digest, fail-closed traversal & missing-subtree checks, standalone test
+    import without top-level `_rime`, and a true cold wheel build from `dest` (private `HOME` and
+    private Cargo `target/`) plus `@rime_xla` `--smoke-link`."""
+    dest = tmp_path / "standalone-rime"
+    (dest / ".git").mkdir(parents=True)
+    (dest / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (dest / "site").mkdir(parents=True)
+    (dest / "site" / "index.html").write_text("<html>rime</html>\n", encoding="utf-8")
+    (dest / "tools").mkdir(parents=True)
+    (dest / "tools" / "obsolete_dew_only.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside-target"
+    outside_dir.mkdir()
+    (dest / "docs").symlink_to(outside_dir)
+
+    _, kv = _run_export("--source-root", str(ROOT), "--dest", str(dest))
+    assert int(kv["written"]) > 0 and int(kv["pruned"]) == 1 and len(kv["digest"]) == 64
+    assert (dest / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    assert (dest / "site" / "index.html").read_text(encoding="utf-8") == "<html>rime</html>\n"
+    assert not (dest / "docs").is_symlink() and list(outside_dir.iterdir()) == []
+    assert (dest / "docs" / "assets" / "banner-light.svg").is_file()
+    assert (dest / "docs" / "assets" / "banner-dark.svg").is_file()
+    assert not (dest / "tools" / "obsolete_dew_only.sh").exists() and not (dest / "src" / "dew").exists()
+
+    rc_overlap, _ = _run_export("--source-root", str(dest), "--dest", str(dest / "nested"), check=False)
+    assert rc_overlap != 0
+    _, kv2 = _run_export("--source-root", str(ROOT), "--dest", str(dest))
+    assert int(kv2["written"]) == 0 and int(kv2["pruned"]) == 0 and kv2["digest"] == kv["digest"]
+
+    _assert_export_preserves_git_hardlinks_and_mode_digest(dest, tmp_path, kv["digest"], monkeypatch)
+
+    # Exported test module itself must import cleanly with NO top-level `_rime` present.
+    collect_probe = (
+        "import importlib.util, sys; "
+        "assert importlib.util.find_spec('_rime') is None; "
+        "spec = importlib.util.spec_from_file_location('t_pkg', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)"
+    )
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", collect_probe, str(dest / "tests" / "test_rime_packaging.py")],
+        check=True,
+    )
+
+    # Build the standalone wheel directly from `dest` using a private `HOME` and private Cargo
+    # `target/` (ZERO prebuilt cache reuse), confirming Cargo compiled `dest`'s own `rime-py`.
+    build_env, fresh_home = _fresh_rust_home_without_prebuilt(tmp_path)
+    exported_release = dest / "rust" / "packaging" / "release.py"
+    w_res = subprocess.run(
+        [
+            sys.executable, str(exported_release), "wheel", "--repo-root", str(dest),
+            "--out-dir", str(tmp_path / "exp-wheel"),
+        ],
+        capture_output=True, text=True, env=build_env, check=True,
+    )
+    if sys.platform == "linux":
+        assert (fresh_home / "src" / "rust" / "crates" / "rime-py" / "src" / "lib.rs").is_file()
+        assert (fresh_home / "target" / "release" / "lib_rime.so").is_file()
+    w_kv = dict(line.split("=", 1) for line in w_res.stdout.splitlines() if "=" in line)
+    built_wheel = Path(w_kv["wheel"])
+    built_ext_dir = tmp_path / "built-ext"
+    with zipfile.ZipFile(built_wheel, "r") as zf:
+        assert {"rime/__init__.pyi", "rime/_rime.pyi"}.issubset(zf.namelist())
+        zf.extractall(built_ext_dir)
+    built_ext = built_ext_dir / "rime" / ("_rime.pyd" if sys.platform == "win32" else "_rime.abi3.so")
+    _assert_wheel_isolated_and_coexistence_pickle(built_wheel, built_ext, tmp_path / "exp")
+
+    a_res = subprocess.run(
+        [
+            sys.executable, str(exported_release), "xla-archive", "--repo-root", str(dest),
+            "--out-dir", str(tmp_path / "exp-xla"), "--smoke-link",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    a_kv = dict(line.split("=", 1) for line in a_res.stdout.splitlines() if "=" in line)
+    assert Path(a_kv["archive"]).is_file() and a_kv["sri"].startswith("sha256-")

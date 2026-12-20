@@ -1,0 +1,133 @@
+{
+  "harnesses": {
+    "rust/verus/rime_xla_c_api.rs": {
+      "sources": [
+        "rust/crates/rime-xla/src/c_api_abi.rs",
+        "rust/crates/rime-ffi/src/abi_primitives.rs",
+        "rust/verus/rime_xla_c_api.rs"
+      ],
+      "required_verified": [
+        "c_api_abi::abi_primitives::read_raw_byte_slice",
+        "c_api_abi::alloc_buf",
+        "c_api_abi::dispatch_c_api",
+        "c_api_abi::finalize_dispatch_outcome",
+        "c_api_abi::free_buf_core",
+        "c_api_abi::write_err_msg",
+        "c_api_abi::write_out_err_slot",
+        "c_api_abi::write_out_res_slot",
+        "verify_alloc_free_roundtrip",
+        "verify_caller_aliased_rejected",
+        "verify_caller_disjoint_lifecycle",
+        "verify_caller_nonempty_borrowed_request",
+        "verify_caller_null_out_err",
+        "verify_caller_null_out_res",
+        "verify_finalize_outcome_exact_mapping",
+        "verify_free_empty_noop",
+        "verify_read_req_defensive_cases"
+      ]
+    },
+    "rust/verus/rime_ffi_abi.rs": {
+      "sources": [
+        "rust/crates/rime-ffi/src/ffi_abi.rs",
+        "rust/crates/rime-ffi/src/abi_primitives.rs",
+        "rust/verus/rime_ffi_abi.rs"
+      ],
+      "required_verified": [
+        "ffi_abi::abi_primitives::read_raw_byte_slice",
+        "ffi_abi::check_extension_version",
+        "ffi_abi::gemm_a_index",
+        "ffi_abi::gemm_b_index",
+        "ffi_abi::gemm_c_index",
+        "ffi_abi::launch_desc_max_hex_bytes",
+        "ffi_abi::launch_desc_max_raw_bytes",
+        "ffi_abi::ranges_disjoint",
+        "ffi_abi::validate_and_pack_launch_dims",
+        "ffi_abi::validate_gemm_buffer_slices",
+        "ffi_abi::validate_gemm_descriptor_arity_and_flags",
+        "ffi_abi::validate_gemm_geometry",
+        "ffi_abi::validate_record_action",
+        "ffi_abi::validate_record_create_slot",
+        "ffi_abi::validate_record_update_slot",
+        "verify_gemm_64bit_geometry_and_donation_checks",
+        "verify_gemm_buffer_slice_disjointness_and_empty_null_safety",
+        "verify_gemm_index_in_bounds_all_transpose_modes",
+        "verify_launch_dims_bounds_and_cluster_collapse",
+        "verify_raw_byte_span_defensive_and_nonempty_borrowed",
+        "verify_record_slots_and_extension_version_pin"
+      ]
+    },
+    "rust/verus/rime_highs_abi.rs": {
+      "sources": [
+        "rust/crates/rime-highs/src/highs_abi.rs",
+        "rust/verus/rime_highs_abi.rs"
+      ],
+      "required_verified": [
+        "highs_abi::all_f64_finite",
+        "highs_abi::all_f64_not_nan",
+        "highs_abi::classify_run_outcome",
+        "highs_abi::find_nul_terminator",
+        "highs_abi::highs_status_is_ok",
+        "highs_abi::is_f64_bits_finite",
+        "highs_abi::is_f64_bits_not_nan",
+        "highs_abi::narrow_c_int_option",
+        "highs_abi::pack_integrality_c",
+        "highs_abi::pass_mip_checked",
+        "highs_abi::validate_csr_structure_for_ffi",
+        "verify_ieee754_f64_bit_predicates",
+        "verify_pack_integrality_nul_search_and_fail_closed_run_outcome",
+        "verify_pass_mip_checked_and_csr_row_safety"
+      ]
+    },
+    "rust/verus/rime_fs_abi.rs": {
+      "sources": [
+        "rust/crates/rime-fs/src/fs_abi.rs",
+        "rust/verus/rime_fs_abi.rs"
+      ],
+      "required_verified": [
+        "fs_abi::classify_unix_stat_mode",
+        "fs_abi::compute_temp_create_mode",
+        "fs_abi::dacl_has_explicit_ace",
+        "fs_abi::dacl_policy_controls_equal",
+        "fs_abi::decide_creation_dacl_policy",
+        "fs_abi::next_compare_chunk",
+        "fs_abi::pack_rename_info_buffer",
+        "fs_abi::parse_dacl_ranges",
+        "fs_abi::plan_bounded_read",
+        "fs_abi::plan_creation_dacl_for_bytes",
+        "fs_abi::plan_rename_info_buffer",
+        "fs_abi::prepare_creation_dacl_bytes",
+        "fs_abi::select_creation_ace_ranges",
+        "fs_abi::serialize_self_relative_dacl_from_ranges",
+        "fs_abi::validate_temp_dir_prefix",
+        "fs_abi::validate_unix_component_bytes",
+        "fs_abi::validate_windows_utf16_component",
+        "verify_bounded_read_and_streaming_compare_safety",
+        "verify_component_and_temp_prefix_confinement",
+        "verify_unix_mode_classification_and_non_widening_temp_create",
+        "verify_windows_rename_and_byte_connected_dacl_policy"
+      ]
+    }
+  },
+  "external_body": {
+    "rust/crates/rime-xla/src/c_api_abi.rs": [
+      "str_to_utf8_vec",
+      "vec_drop_raw_buf",
+      "vec_into_raw_buf",
+      "write_buf_raw"
+    ],
+    "rust/crates/rime-ffi/src/abi_primitives.rs": [
+      "borrow_raw_slice",
+      "catch_unwind_draining",
+      "slice_from_raw_parts_checked"
+    ],
+    "rust/crates/rime-highs/src/highs_abi.rs": [
+      "call_highs_pass_mip_ffi",
+      "f64_to_bits_checked"
+    ],
+    "rust/crates/rime-fs/src/fs_abi.rs": [
+      "rename_info_layout",
+      "write_rename_info_raw"
+    ]
+  },
+  "assume_specification": {}
+}

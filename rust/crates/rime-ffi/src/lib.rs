@@ -4,6 +4,7 @@
 //! Zero compile-time link dependency on CUDA, `libcuda`, `nvptxcompiler`, or `jaxlib`.
 
 pub mod bundle;
+pub mod ffi_abi;
 pub mod handler;
 pub mod registry;
 pub mod xla_c_api;

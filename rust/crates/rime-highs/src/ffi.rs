@@ -22,6 +22,7 @@ pub const K_HIGHS_MATRIX_FORMAT_ROWWISE: c_int = 2;
 
 pub const K_HIGHS_MODEL_STATUS_OPTIMAL: c_int = 7;
 pub const K_HIGHS_MODEL_STATUS_INFEASIBLE: c_int = 8;
+pub const K_HIGHS_MAXIMUM_STRING_LENGTH: usize = 512;
 
 unsafe extern "C" {
     #[cfg(test)]
@@ -36,25 +37,6 @@ unsafe extern "C" {
 
     pub fn Highs_run(highs: *mut c_void) -> c_int;
     pub fn Highs_getModelStatus(highs: *const c_void) -> c_int;
-
-    pub fn Highs_passMip(
-        highs: *mut c_void,
-        num_col: c_int,
-        num_row: c_int,
-        num_nz: c_int,
-        a_format: c_int,
-        sense: c_int,
-        offset: c_double,
-        col_cost: *const c_double,
-        col_lower: *const c_double,
-        col_upper: *const c_double,
-        row_lower: *const c_double,
-        row_upper: *const c_double,
-        a_start: *const c_int,
-        a_index: *const c_int,
-        a_value: *const c_double,
-        integrality: *const c_int,
-    ) -> c_int;
 
     pub fn Highs_getSolution(
         highs: *const c_void,

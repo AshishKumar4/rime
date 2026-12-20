@@ -437,54 +437,92 @@ pub struct RegressionTree {
     pub nodes: Vec<TreeNode>,
 }
 
+/// Why a flat tree is malformed (`RegressionTree::fault`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeFault {
+    /// No root node.
+    Empty,
+    /// A node's value is NaN or infinite.
+    NonFinite,
+    /// A leaf (`left == 0`) names a right child.
+    LeafRight,
+    /// An internal node reads a feature past `feature_dim`, or a child that is not after it or is
+    /// past the last node.
+    Child,
+}
+
+/// Why node `idx` of `n` makes a tree over `feature_dim` features malformed, if it does.
+fn node_fault(node: TreeNode, idx: usize, n: usize, feature_dim: usize) -> Option<TreeFault> {
+    let left = usize::from(node.left);
+    let right = usize::from(node.right);
+    if !node.value.is_finite() {
+        Some(TreeFault::NonFinite)
+    } else if left == 0 {
+        if right != 0 { Some(TreeFault::LeafRight) } else { None }
+    } else if usize::from(node.feature) >= feature_dim
+        || left <= idx
+        || right <= idx
+        || left >= n
+        || right >= n
+    {
+        Some(TreeFault::Child)
+    } else {
+        None
+    }
+}
+
 impl RegressionTree {
-    pub fn validate(&self, feature_dim: usize) -> Result<(), BoundsError> {
-        if self.nodes.is_empty() {
-            return Err(BoundsError::InvalidModel(
-                "regression tree must have at least one root node".into(),
-            ));
-        }
+    /// The first node that makes the tree malformed, and why. A tree without one `predict` walks
+    /// from its root to a leaf, each step to a later node, reading only features below
+    /// `feature_dim`, and returns that leaf's finite value.
+    pub fn fault(&self, feature_dim: usize) -> Option<(usize, TreeFault)> {
         let n = self.nodes.len();
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if !node.value.is_finite() {
-                return Err(BoundsError::InvalidModel(format!(
-                    "regression tree node {idx} has non-finite value"
-                )));
-            }
-            if node.left == 0 {
-                if node.right != 0 {
-                    return Err(BoundsError::InvalidModel(format!(
-                        "regression tree leaf {idx} has non-zero right child"
-                    )));
-                }
-            } else {
-                let l = usize::from(node.left);
-                let r = usize::from(node.right);
-                if usize::from(node.feature) >= feature_dim || l <= idx || r <= idx || l >= n || r >= n
-                {
-                    return Err(BoundsError::InvalidModel(format!(
-                        "regression tree internal node {idx} has invalid feature/child indices"
-                    )));
-                }
+        if n == 0 {
+            return Some((0, TreeFault::Empty));
+        }
+        let mut found = None;
+        let mut idx = 0;
+        while found.is_none() && idx < n {
+            match node_fault(self.nodes[idx], idx, n, feature_dim) {
+                Some(why) => found = Some((idx, why)),
+                None => idx += 1,
             }
         }
-        Ok(())
+        found
     }
 
+    pub fn validate(&self, feature_dim: usize) -> Result<(), BoundsError> {
+        let why: String = match self.fault(feature_dim) {
+            None => return Ok(()),
+            Some((_, TreeFault::Empty)) => "regression tree must have at least one root node".into(),
+            Some((idx, TreeFault::NonFinite)) => {
+                format!("regression tree node {idx} has non-finite value")
+            }
+            Some((idx, TreeFault::LeafRight)) => {
+                format!("regression tree leaf {idx} has non-zero right child")
+            }
+            Some((idx, TreeFault::Child)) => {
+                format!("regression tree internal node {idx} has invalid feature/child indices")
+            }
+        };
+        Err(BoundsError::InvalidModel(why))
+    }
+
+    /// The leaf `features` reach from the root: at each internal node, its left child where the
+    /// node's feature is at most its value, else its right. Defined for a tree without `fault` and
+    /// at least `feature_dim` features.
     #[inline]
     pub fn predict(&self, features: &[f64]) -> f64 {
-        let mut idx = 0usize;
-        loop {
+        let mut idx = 0;
+        while self.nodes[idx].left != 0 {
             let node = self.nodes[idx];
-            if node.left == 0 {
-                return node.value;
-            }
-            idx = if features[usize::from(node.feature)] <= node.value {
-                usize::from(node.left)
+            idx = usize::from(if features[usize::from(node.feature)] <= node.value {
+                node.left
             } else {
-                usize::from(node.right)
-            };
+                node.right
+            });
         }
+        self.nodes[idx].value
     }
 }
 
@@ -508,10 +546,14 @@ impl GbdtMember {
         Ok(())
     }
 
+    /// The base score plus each tree's leaf, summed in order (by index, so the sum extracts with its
+    /// loop state).
     pub fn predict(&self, features: &[f64]) -> f64 {
         let mut out = self.base_score;
-        for tree in &self.trees {
-            out += tree.predict(features);
+        let mut i = 0;
+        while i < self.trees.len() {
+            out += self.trees[i].predict(features);
+            i += 1;
         }
         out
     }
@@ -1216,6 +1258,37 @@ mod tests {
             "smem_pressure={}",
             het_f[15]
         );
+    }
+
+    /// `fault` names a tree's first malformed node and why, and only a tree `predict` can walk
+    /// passes: an empty tree, a NaN value, a leaf naming a right child, an internal node reading a
+    /// feature past the width or naming a child at or before itself or past the end.
+    #[test]
+    fn a_tree_fault_names_its_first_malformed_node() {
+        let node = |feature, left, right, value| TreeNode {
+            feature,
+            left,
+            right,
+            value,
+        };
+        let tree = |nodes: Vec<TreeNode>| RegressionTree { nodes };
+        let walked = tree(vec![node(1, 1, 2, 0.5), node(0, 0, 0, -1.0), node(0, 0, 0, 2.0)]);
+        assert_eq!(walked.fault(2), None);
+        assert_eq!(walked.predict(&[9.0, 0.25]), -1.0);
+        assert_eq!(walked.predict(&[9.0, 0.75]), 2.0);
+        let leaf = |value| node(0, 0, 0, value);
+        for (nodes, fault) in [
+            (vec![], (0, TreeFault::Empty)),
+            (vec![node(0, 1, 2, 0.5), leaf(f64::NAN), leaf(1.0)], (1, TreeFault::NonFinite)),
+            (vec![node(0, 1, 2, 0.5), node(0, 0, 2, 1.0), leaf(1.0)], (1, TreeFault::LeafRight)),
+            (vec![node(2, 1, 2, 0.5), leaf(1.0), leaf(1.0)], (0, TreeFault::Child)),
+            (vec![node(0, 1, 2, 0.5), node(0, 1, 2, 0.5), leaf(1.0)], (1, TreeFault::Child)),
+            (vec![node(0, 1, 3, 0.5), leaf(1.0), leaf(1.0)], (0, TreeFault::Child)),
+        ] {
+            let t = tree(nodes);
+            assert_eq!(t.fault(2), Some(fault), "{t:?}");
+            assert!(t.validate(2).is_err());
+        }
     }
 
     #[test]

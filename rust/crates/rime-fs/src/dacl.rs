@@ -5,128 +5,78 @@
 //! Linux as well as Windows.
 
 use crate::FsError;
-
-/// Packs a Windows `FILE_RENAME_INFO` / `FILE_RENAME_INFORMATION_EX` payload into a `usize`-aligned
-/// word buffer.
-#[repr(C)]
-pub(crate) struct FileRenameInfoHeader {
-    pub(crate) flags_or_replace: u32,
-    pub(crate) root_directory: *mut std::ffi::c_void,
-    pub(crate) file_name_length: u32,
-    pub(crate) file_name: [u16; 1],
-}
+#[cfg(test)]
+use crate::fs_abi::{
+    ACE_FLAG_INHERITED_ACE, FileRenameInfoHeader, SE_DACL_AUTO_INHERIT_REQ,
+    SE_DACL_AUTO_INHERITED, SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE,
+    SECURITY_DESCRIPTOR_REVISION, serialize_self_relative_dacl_from_ranges,
+};
+use crate::fs_abi::{
+    CreationDaclBytes, CreationDaclError, DaclWireError, DaclWordsError,
+    dacl_policy_controls_equal, parse_dacl_ranges, prepare_creation_dacl_bytes,
+};
 
 pub(crate) fn pack_rename_info_buffer(
     root_directory: *mut std::ffi::c_void,
     target_utf16: &[u16],
     flags_or_replace: u32,
-) -> (Vec<usize>, usize) {
-    let name_offset = std::mem::offset_of!(FileRenameInfoHeader, file_name);
-    let name_bytes = target_utf16.len() * 2;
-    let payload_bytes = (name_offset + name_bytes).max(std::mem::size_of::<FileRenameInfoHeader>());
-    let word_len = payload_bytes.div_ceil(std::mem::size_of::<usize>());
-    let mut buf = vec![0usize; word_len];
-    let base_ptr = buf.as_mut_ptr().cast::<u8>();
-    let header = FileRenameInfoHeader {
+) -> Result<(Vec<usize>, usize), FsError> {
+    crate::fs_abi::pack_rename_info_buffer(
+        root_directory.cast::<u8>(),
+        target_utf16,
         flags_or_replace,
-        root_directory,
-        file_name_length: name_bytes as u32,
-        file_name: [0],
-    };
-    // SAFETY: `buf` is `usize`-aligned (matching `align_of::<FileRenameInfoHeader>()`), has byte
-    // capacity `word_len * size_of::<usize>() >= payload_bytes`, which is both
-    // `>= size_of::<FileRenameInfoHeader>()` and `>= name_offset + name_bytes`.
-    unsafe {
-        std::ptr::write(base_ptr.cast::<FileRenameInfoHeader>(), header);
-        std::ptr::copy_nonoverlapping(
-            target_utf16.as_ptr().cast::<u8>(),
-            base_ptr.add(name_offset),
-            name_bytes,
-        );
-    }
-    (buf, payload_bytes)
+    )
+    .map_err(|_| FsError::Refused("rename target name exceeds NT buffer limits".into()))
 }
-
-pub(crate) const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
-pub(crate) const SE_DACL_PRESENT: u16 = 0x0004;
-pub(crate) const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
-pub(crate) const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
-pub(crate) const SE_DACL_PROTECTED: u16 = 0x1000;
-pub(crate) const SE_DACL_POLICY_CONTROL_MASK: u16 = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
-pub(crate) const SE_SELF_RELATIVE: u16 = 0x8000;
-pub(crate) const ACE_FLAG_INHERITED_ACE: u8 = 0x10;
 
 pub(crate) struct ParsedSelfRelativeDacl<'a> {
     pub(crate) control: u16,
+    #[cfg(windows)]
     pub(crate) acl_revision: u8,
     pub(crate) aces: Option<Vec<&'a [u8]>>,
 }
 
+fn map_dacl_wire_error(err: DaclWireError) -> FsError {
+    match err {
+        DaclWireError::HeaderTooShort => FsError::Io(
+            "destination security descriptor shorter than self-relative header".into(),
+        ),
+        DaclWireError::UnsupportedRevision(rev) => {
+            FsError::Io(format!("unsupported destination security descriptor revision {rev}"))
+        }
+        DaclWireError::NotSelfRelativeWithDacl => FsError::Io(
+            "destination security descriptor is not self-relative with a DACL".into(),
+        ),
+        DaclWireError::DaclHeaderOverflow => {
+            FsError::Io("destination DACL header offset overflow".into())
+        }
+        DaclWireError::DaclHeaderOutOfBounds => {
+            FsError::Io("destination DACL header out of bounds".into())
+        }
+        DaclWireError::DaclSizeOverflow => FsError::Io("destination DACL size overflow".into()),
+        DaclWireError::DaclOutOfBounds => FsError::Io("destination DACL out of bounds".into()),
+        DaclWireError::AceHeaderOverflow => {
+            FsError::Io("destination DACL ACE header overflow".into())
+        }
+        DaclWireError::AceHeaderOutOfBounds => {
+            FsError::Io("destination DACL ACE header out of bounds".into())
+        }
+        DaclWireError::AceSizeOverflow => FsError::Io("destination DACL ACE size overflow".into()),
+        DaclWireError::AceOutOfBounds => FsError::Io("destination DACL ACE out of bounds".into()),
+    }
+}
+
 /// Validates and parses a Windows self-relative `SECURITY_DESCRIPTOR` carrying a DACL.
 pub(crate) fn parse_self_relative_dacl(bytes: &[u8]) -> Result<ParsedSelfRelativeDacl<'_>, FsError> {
-    if bytes.len() < 20 {
-        return Err(FsError::Io(
-            "destination security descriptor shorter than self-relative header".into(),
-        ));
-    }
-    if bytes[0] != SECURITY_DESCRIPTOR_REVISION {
-        return Err(FsError::Io(format!(
-            "unsupported destination security descriptor revision {}",
-            bytes[0]
-        )));
-    }
-    let control = u16::from_le_bytes([bytes[2], bytes[3]]);
-    if (control & SE_SELF_RELATIVE) == 0 || (control & SE_DACL_PRESENT) == 0 {
-        return Err(FsError::Io(
-            "destination security descriptor is not self-relative with a DACL".into(),
-        ));
-    }
-    let dacl_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    if dacl_off == 0 {
-        return Ok(ParsedSelfRelativeDacl {
-            control,
-            acl_revision: 0,
-            aces: None,
-        });
-    }
-    let Some(hdr_end) = dacl_off.checked_add(8) else {
-        return Err(FsError::Io("destination DACL header offset overflow".into()));
-    };
-    if dacl_off < 20 || hdr_end > bytes.len() {
-        return Err(FsError::Io("destination DACL header out of bounds".into()));
-    }
-    let acl_revision = bytes[dacl_off];
-    let acl_size = u16::from_le_bytes([bytes[dacl_off + 2], bytes[dacl_off + 3]]) as usize;
-    let ace_count = u16::from_le_bytes([bytes[dacl_off + 4], bytes[dacl_off + 5]]) as usize;
-    let Some(acl_end) = dacl_off.checked_add(acl_size) else {
-        return Err(FsError::Io("destination DACL size overflow".into()));
-    };
-    if acl_size < 8 || acl_end > bytes.len() {
-        return Err(FsError::Io("destination DACL out of bounds".into()));
-    }
-    let mut aces = Vec::with_capacity(ace_count);
-    let mut pos = hdr_end;
-    for _ in 0..ace_count {
-        let Some(ace_hdr_end) = pos.checked_add(4) else {
-            return Err(FsError::Io("destination DACL ACE header overflow".into()));
-        };
-        if ace_hdr_end > acl_end {
-            return Err(FsError::Io("destination DACL ACE header out of bounds".into()));
-        }
-        let ace_size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
-        let Some(next_pos) = pos.checked_add(ace_size) else {
-            return Err(FsError::Io("destination DACL ACE size overflow".into()));
-        };
-        if ace_size < 4 || next_pos > acl_end {
-            return Err(FsError::Io("destination DACL ACE out of bounds".into()));
-        }
-        aces.push(&bytes[pos..next_pos]);
-        pos = next_pos;
-    }
+    let parsed = parse_dacl_ranges(bytes).map_err(map_dacl_wire_error)?;
+    let aces = parsed
+        .aces
+        .map(|ranges| ranges.into_iter().map(|(s, e)| &bytes[s..e]).collect());
     Ok(ParsedSelfRelativeDacl {
-        control,
-        acl_revision,
-        aces: Some(aces),
+        control: parsed.control,
+        #[cfg(windows)]
+        acl_revision: parsed.acl_revision,
+        aces,
     })
 }
 
@@ -146,120 +96,45 @@ pub(crate) enum CreationDaclPlan {
     ExplicitSd(Vec<usize>),
 }
 
-/// Packs a `usize`-aligned self-relative `SECURITY_DESCRIPTOR` containing only a DACL (no owner/
-/// group/SACL) with the given `control` word and optional `(acl_revision, aces)` list.
-pub(crate) fn build_self_relative_dacl_words(
-    control: u16,
-    acl_revision: u8,
-    aces: Option<&[&[u8]]>,
-) -> Result<Vec<usize>, FsError> {
-    let total_bytes = match aces {
-        None => 20usize,
-        Some(list) => {
-            if list.len() > usize::from(u16::MAX) {
-                return Err(FsError::Io(
-                    "destination DACL ACE count exceeds u16::MAX".into(),
-                ));
-            }
-            let mut acl_bytes = 8usize;
-            for ace in list {
-                acl_bytes = acl_bytes
-                    .checked_add(ace.len())
-                    .ok_or_else(|| FsError::Io("destination DACL size overflow".into()))?;
-            }
-            if acl_bytes > usize::from(u16::MAX) {
-                return Err(FsError::Io("destination DACL exceeds u16::MAX bytes".into()));
-            }
-            20usize
-                .checked_add(acl_bytes)
-                .ok_or_else(|| FsError::Io("destination SD size overflow".into()))?
-        }
-    };
-    let word_len = total_bytes.div_ceil(std::mem::size_of::<usize>());
-    let mut words = vec![0usize; word_len];
-    // SAFETY: `words` is zero-initialized for `word_len * size_of::<usize>() >= total_bytes`.
-    let out =
-        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), total_bytes) };
-    out[0] = SECURITY_DESCRIPTOR_REVISION;
-    out[1] = 0;
-    out[2..4].copy_from_slice(&control.to_le_bytes());
-    if let Some(list) = aces {
-        let dacl_off: u32 = 20;
-        let acl_size = (total_bytes - 20) as u16;
-        let ace_count = list.len() as u16;
-        out[16..20].copy_from_slice(&dacl_off.to_le_bytes());
-        out[20] = acl_revision;
-        out[21] = 0;
-        out[22..24].copy_from_slice(&acl_size.to_le_bytes());
-        out[24..26].copy_from_slice(&ace_count.to_le_bytes());
-        out[26..28].copy_from_slice(&0u16.to_le_bytes());
-        let mut pos = 28usize;
-        for ace in list {
-            out[pos..pos + ace.len()].copy_from_slice(ace);
-            pos += ace.len();
-        }
+/// Packs an arbitrary byte slice into a zero-padded `usize`-aligned word vector in native-endian
+/// memory layout with zero `unsafe`.
+fn pack_bytes_to_aligned_words(bytes: &[u8]) -> Vec<usize> {
+    let word_bytes = std::mem::size_of::<usize>();
+    let mut words = Vec::with_capacity(bytes.len().div_ceil(word_bytes));
+    for chunk in bytes.chunks(word_bytes) {
+        let mut word_buf = [0u8; std::mem::size_of::<usize>()];
+        word_buf[..chunk.len()].copy_from_slice(chunk);
+        words.push(usize::from_ne_bytes(word_buf));
     }
-    Ok(words)
+    words
+}
+
+fn map_dacl_words_error(err: DaclWordsError) -> FsError {
+    match err {
+        DaclWordsError::AceCountOverflow => {
+            FsError::Io("destination DACL ACE count exceeds u16::MAX".into())
+        }
+        DaclWordsError::AclSizeOverflow => FsError::Io("destination DACL size overflow".into()),
+        DaclWordsError::AclExceedsU16 => {
+            FsError::Io("destination DACL exceeds u16::MAX bytes".into())
+        }
+        DaclWordsError::TotalSizeOverflow => FsError::Io("destination SD size overflow".into()),
+        DaclWordsError::RangeOutOfBounds => FsError::Io("destination DACL ACE range out of bounds".into()),
+    }
 }
 
 /// Computes the birth-time creation DACL plan for a Windows replacement file from the destination
 /// file's queried self-relative DACL WITHOUT converting an inheriting destination into a
 /// `SE_DACL_PROTECTED` file or changing its durable `SE_DACL_AUTO_INHERITED` policy.
 pub(crate) fn prepare_creation_dacl_sd(dest_sd_bytes: &[u8]) -> Result<CreationDaclPlan, FsError> {
-    let parsed = parse_self_relative_dacl(dest_sd_bytes)?;
-    let is_protected = (parsed.control & SE_DACL_PROTECTED) != 0;
-    let is_auto_inherited = (parsed.control & SE_DACL_AUTO_INHERITED) != 0;
-    let auto_req = if is_auto_inherited {
-        SE_DACL_AUTO_INHERIT_REQ
-    } else {
-        0
-    };
-    let Some(aces) = parsed.aces else {
-        let ctrl = SE_SELF_RELATIVE
-            | SE_DACL_PRESENT
-            | if is_protected { SE_DACL_PROTECTED } else { 0 }
-            | auto_req;
-        return Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
-            ctrl, 0, None,
-        )?));
-    };
-    if is_protected {
-        // Destination deliberately blocks inheritance: pass its protected DACL explicitly at birth
-        // (including `SE_DACL_AUTO_INHERIT_REQ` iff the destination also carried `SE_DACL_AUTO_INHERITED`).
-        let ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED | auto_req;
-        return Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
-            ctrl,
-            parsed.acl_revision,
-            Some(&aces),
-        )?));
+    match prepare_creation_dacl_bytes(dest_sd_bytes) {
+        Ok(CreationDaclBytes::InheritParent) => Ok(CreationDaclPlan::InheritParent),
+        Ok(CreationDaclBytes::ExplicitSd(bytes)) => {
+            Ok(CreationDaclPlan::ExplicitSd(pack_bytes_to_aligned_words(&bytes)))
+        }
+        Err(CreationDaclError::Wire(err)) => Err(map_dacl_wire_error(err)),
+        Err(CreationDaclError::Serialize(err)) => Err(map_dacl_words_error(err)),
     }
-    if !is_auto_inherited {
-        // Legacy unprotected DACL without `SE_DACL_AUTO_INHERITED`: pass the destination's exact
-        // DACL without `SE_DACL_AUTO_INHERIT_REQ` so NTFS does not silently flip auto-inheritance.
-        let ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT;
-        return Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
-            ctrl,
-            parsed.acl_revision,
-            Some(&aces),
-        )?));
-    }
-    // Destination auto-inherits from parent (`SE_DACL_PROTECTED == 0 && SE_DACL_AUTO_INHERITED != 0`).
-    // Partition explicit vs inherited ACEs so NTFS preserves live `ACE_FLAG_INHERITED_ACE`
-    // propagation from the parent directory.
-    let explicit_aces: Vec<&[u8]> = aces
-        .iter()
-        .copied()
-        .filter(|ace| (ace[1] & ACE_FLAG_INHERITED_ACE) == 0)
-        .collect();
-    if explicit_aces.is_empty() {
-        return Ok(CreationDaclPlan::InheritParent);
-    }
-    let ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERIT_REQ;
-    Ok(CreationDaclPlan::ExplicitSd(build_self_relative_dacl_words(
-        ctrl,
-        parsed.acl_revision,
-        Some(&explicit_aces),
-    )?))
 }
 
 /// Verifies that a newly created 0-byte replacement file's actual NTFS DACL matches the
@@ -273,7 +148,7 @@ pub(crate) fn prepare_creation_dacl_sd(dest_sd_bytes: &[u8]) -> Result<CreationD
 pub(crate) fn dacl_policy_matches(expected_sd: &[u8], actual_sd: &[u8]) -> Result<bool, FsError> {
     let exp = parse_self_relative_dacl(expected_sd)?;
     let act = parse_self_relative_dacl(actual_sd)?;
-    if (exp.control & SE_DACL_POLICY_CONTROL_MASK) != (act.control & SE_DACL_POLICY_CONTROL_MASK) {
+    if !dacl_policy_controls_equal(exp.control, act.control) {
         return Ok(false);
     }
     Ok(exp.aces == act.aces)
@@ -284,10 +159,14 @@ mod tests {
     use super::*;
 
     fn make_test_sd(control: u16, aces: &[&[u8]]) -> Vec<u8> {
-        let words = build_self_relative_dacl_words(control, 2, Some(aces)).unwrap();
-        let total = 20 + 8 + aces.iter().map(|a| a.len()).sum::<usize>();
-        // SAFETY: `words` is initialized for at least `total` bytes.
-        unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), total) }.to_vec()
+        let mut src = Vec::new();
+        let mut ranges = Vec::with_capacity(aces.len());
+        for ace in aces {
+            let start = src.len();
+            src.extend_from_slice(ace);
+            ranges.push((start, src.len()));
+        }
+        serialize_self_relative_dacl_from_ranges(control, 2, &src, Some(&ranges)).unwrap()
     }
 
     fn dacl_has_sid(sd_bytes: &[u8], sid: &[u8], require_inherited: bool) -> bool {
@@ -637,14 +516,36 @@ mod tests {
     fn windows_rename_info_buffer_layout_is_aligned_and_exact() {
         let target_utf16: Vec<u16> = "verdict.bin".encode_utf16().collect();
         let fake_handle = std::ptr::without_provenance_mut::<std::ffi::c_void>(0x1234);
-        let (buf, payload_bytes) = pack_rename_info_buffer(fake_handle, &target_utf16, 3);
+        let (buf, payload_bytes) =
+            pack_rename_info_buffer(fake_handle, &target_utf16, 3).unwrap();
         let name_offset = std::mem::offset_of!(FileRenameInfoHeader, file_name);
+        let root_offset = std::mem::offset_of!(FileRenameInfoHeader, root_directory);
         assert_eq!(payload_bytes, name_offset + target_utf16.len() * 2);
         assert!(buf.len() * std::mem::size_of::<usize>() >= payload_bytes);
-        // SAFETY: `buf` was initialized by `pack_rename_info_buffer` with `FileRenameInfoHeader`
-        // followed by `target_utf16` bytes at `name_offset`.
+        // Reading every `usize` word (especially `buf[0]`, which spans `flags_or_replace` plus
+        // bytes `4..root_offset` padding on 64-bit targets) and the full raw byte buffer directly
+        // catches uninitialized padding UB under Miri.
+        let first_word = buf[0];
+        if cfg!(target_endian = "little") {
+            assert_eq!(first_word, 3usize);
+        }
+        for &word in &buf {
+            std::hint::black_box(word);
+        }
+        // SAFETY: `buf` is fully initialized (zero-initialized before per-field writes) for
+        // `buf.len() * size_of::<usize>()` bytes.
         let (flags, root, len, copied) = unsafe {
             let base = buf.as_ptr().cast::<u8>();
+            let full_bytes =
+                std::slice::from_raw_parts(base, buf.len() * std::mem::size_of::<usize>());
+            assert!(
+                full_bytes[4..root_offset].iter().all(|&b| b == 0),
+                "header padding bytes 4..{root_offset} must stay zero-initialized"
+            );
+            assert!(
+                full_bytes[payload_bytes..].iter().all(|&b| b == 0),
+                "trailing alignment padding bytes must stay zero-initialized"
+            );
             let hdr = std::ptr::read(base.cast::<FileRenameInfoHeader>());
             let mut out = vec![0u16; target_utf16.len()];
             std::ptr::copy_nonoverlapping(
@@ -654,7 +555,7 @@ mod tests {
             );
             (
                 hdr.flags_or_replace,
-                hdr.root_directory,
+                hdr.root_directory.cast::<std::ffi::c_void>(),
                 hdr.file_name_length,
                 out,
             )
@@ -663,5 +564,22 @@ mod tests {
         assert_eq!(root, fake_handle);
         assert_eq!(len as usize, target_utf16.len() * 2);
         assert_eq!(copied, target_utf16);
+
+        // Also check short (empty) target name where `payload_bytes == size_of::<FileRenameInfoHeader>()`
+        // and trailing header bytes after `file_name` stay zero-initialized.
+        let (empty_buf, empty_payload) = pack_rename_info_buffer(fake_handle, &[], 1).unwrap();
+        assert_eq!(empty_payload, std::mem::size_of::<FileRenameInfoHeader>());
+        for &word in &empty_buf {
+            std::hint::black_box(word);
+        }
+        // SAFETY: `empty_buf` is fully initialized across all `empty_buf.len() * size_of::<usize>()` bytes.
+        let empty_bytes = unsafe {
+            std::slice::from_raw_parts(
+                empty_buf.as_ptr().cast::<u8>(),
+                empty_buf.len() * std::mem::size_of::<usize>(),
+            )
+        };
+        assert!(empty_bytes[4..root_offset].iter().all(|&b| b == 0));
+        assert!(empty_bytes[name_offset..].iter().all(|&b| b == 0));
     }
 }

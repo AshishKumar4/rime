@@ -34,8 +34,18 @@ const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
 const RECORD_FILE_MAGIC: &[u8; 8] = b"RIMEREC1";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
 /// Fixed byte header before `entry_symbol` in `LaunchDescriptor` (magic + abi + 2x32B digests + sm + args/rets + 3x12B dims + smem + flags + u32 sym_len).
-const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 1 + 1 + 12 + 12 + 12 + 4 + 4 + 4;
-const LAUNCH_CHECKSUM_BYTES: usize = 4;
+pub(crate) const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 1 + 1 + 12 + 12 + 12 + 4 + 4 + 4;
+pub(crate) const LAUNCH_CHECKSUM_BYTES: usize = 4;
+
+/// Portable CUDA cluster CTA limit for `target_sm`, read directly from `rime-facts`'s
+/// canonical architecture catalog (`0` for non-CUDA targets).
+pub(crate) fn target_sm_max_cluster_ctas(target_sm: TargetSm) -> u32 {
+    target_sm
+        .ptx_arch_name()
+        .and_then(rime_facts::catalog::architecture_for)
+        .and_then(|arch| u32::try_from(arch.legality.portable_max_cluster_ctas).ok())
+        .unwrap_or(0)
+}
 
 /// Metadata-only launch record committing to a deduplicated CUBIN via `cubin_digest`.
 ///
@@ -995,64 +1005,86 @@ impl LaunchDescriptor {
     /// Validates grid/block/cluster launch geometry against CUDA architectural limits, signed
     /// `i32` XLA FFI bounds, and leaf-specific dimensionality (the 2D grid-stride BF16 GEMM leaf
     /// indexes only `ctaid.x`/`ctaid.y` so `grid.z` must be 1 to prevent duplicate-tile races).
+    /// Delegates directly to the Verus-verified `ffi_abi::validate_and_pack_launch_dims`.
     pub fn validate_geometry(&self) -> Result<(), FfiError> {
+        self.validate_and_pack_geometry().map(|_| ())
+    }
+
+    pub(crate) fn validate_and_pack_geometry(
+        &self,
+    ) -> Result<crate::ffi_abi::PackedLaunchDims, FfiError> {
+        use crate::ffi_abi::{LaunchDimError, validate_and_pack_launch_dims};
         use rime_ptx::leaf::{
             CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, GEMM_BF16_LEAF_SYMBOL,
         };
+        let require_grid_z_one = self.entry_symbol == GEMM_BF16_LEAF_SYMBOL;
+        let max_cluster_ctas = target_sm_max_cluster_ctas(self.target_sm);
         let [gx, gy, gz] = self.grid;
-        if gx == 0 || gx > CUDA_MAX_GRID_X {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+        validate_and_pack_launch_dims(
+            self.grid,
+            self.block,
+            self.cluster,
+            require_grid_z_one,
+            max_cluster_ctas,
+        )
+        .map_err(|err| match err {
+            LaunchDimError::UnsupportedTarget => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "target {} is not a supported CUDA launch target",
+                    self.target_sm
+                )))
+            }
+            LaunchDimError::GridX => FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
                 "launch grid.x={gx} outside legal CUDA range 1..={CUDA_MAX_GRID_X}"
-            ))));
-        }
-        if gy == 0 || gy > CUDA_MAX_GRID_Y {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+            ))),
+            LaunchDimError::GridY => FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
                 "launch grid.y={gy} outside legal CUDA range 1..={CUDA_MAX_GRID_Y}"
-            ))));
-        }
-        if gz == 0 || gz > CUDA_MAX_GRID_Z {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+            ))),
+            LaunchDimError::GridZ => FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
                 "launch grid.z={gz} outside legal CUDA range 1..={CUDA_MAX_GRID_Z}"
-            ))));
-        }
-        if self.entry_symbol == GEMM_BF16_LEAF_SYMBOL && gz != 1 {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
-                "2D leaf {GEMM_BF16_LEAF_SYMBOL} requires grid.z == 1, got {gz}"
-            ))));
-        }
-        let [bx, by, bz] = self.block;
-        if bx == 0 || by == 0 || bz == 0 || bx > 1024 || by > 1024 || bz > 64 {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
-                "launch block {:?} outside legal CUDA block limits",
-                self.block
-            ))));
-        }
-        if bx.saturating_mul(by).saturating_mul(bz) > 1024 {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
-                "launch block {:?} exceeds 1024 threads per block",
-                self.block
-            ))));
-        }
-        let [cx, cy, cz] = self.cluster;
-        let cluster_zero = cx == 0 && cy == 0 && cz == 0;
-        if !cluster_zero {
-            if cx == 0 || cy == 0 || cz == 0 {
-                return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+            ))),
+            LaunchDimError::GridZNotOne => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "2D leaf {GEMM_BF16_LEAF_SYMBOL} requires grid.z == 1, got {gz}"
+                )))
+            }
+            LaunchDimError::BlockDim => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "launch block {:?} outside legal CUDA block limits",
+                    self.block
+                )))
+            }
+            LaunchDimError::BlockThreads => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "launch block {:?} exceeds 1024 threads per block",
+                    self.block
+                )))
+            }
+            LaunchDimError::ClusterPartialZero => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
                     "invalid partial-zero cluster dims {:?}",
                     self.cluster
-                ))));
+                )))
             }
-            if i32::try_from(cx).is_err()
-                || i32::try_from(cy).is_err()
-                || i32::try_from(cz).is_err()
-            {
-                return Err(FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
-                    "launch cluster {:?} exceeds i32::MAX",
-                    self.cluster
-                ))));
+            LaunchDimError::ClusterUnsupportedOnTarget => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "target {} does not support non-trivial cluster dims {:?}",
+                    self.target_sm, self.cluster
+                )))
             }
-        }
-        Ok(())
+            LaunchDimError::ClusterLimitExceeded => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "launch cluster {:?} exceeds portable {} CTA limit on {}",
+                    self.cluster, max_cluster_ctas, self.target_sm
+                )))
+            }
+            LaunchDimError::GridNotDivisibleByCluster => {
+                FfiError::InvalidLaunchDescriptor(Cow::Owned(format!(
+                    "launch grid {:?} is not divisible by cluster {:?}",
+                    self.grid, self.cluster
+                )))
+            }
+        })
     }
 
     pub(crate) fn decode_body(body: &[u8]) -> Result<Self, FfiError> {
@@ -1436,6 +1468,53 @@ pub(crate) mod tests {
             LaunchDescriptor::decode_bytes(&bad_z.encode_bytes()),
             Err(FfiError::InvalidLaunchDescriptor(_))
         ));
+
+        // Cluster divisibility, target support (sm_80 and non-CUDA targets reject clusters),
+        // portable CTA limit from `rime-facts`, and valid cluster launch packing.
+        let tpu_target = LaunchDescriptor {
+            target_sm: TargetSm::TpuV6e,
+            ..desc.clone()
+        };
+        assert!(tpu_target.validate_geometry().is_err());
+        let non_divisible_cluster = LaunchDescriptor {
+            target_sm: TargetSm::Sm90a,
+            grid: [3, 1, 1],
+            cluster: [2, 1, 1],
+            ..desc.clone()
+        };
+        assert!(non_divisible_cluster.validate_geometry().is_err());
+        let sm80_cluster = LaunchDescriptor {
+            target_sm: TargetSm::Sm80,
+            grid: [4, 1, 1],
+            cluster: [2, 1, 1],
+            ..desc.clone()
+        };
+        assert!(sm80_cluster.validate_geometry().is_err());
+        let over_limit_cluster = LaunchDescriptor {
+            target_sm: TargetSm::Sm90a,
+            grid: [16, 1, 1],
+            cluster: [16, 1, 1],
+            ..desc.clone()
+        };
+        assert!(over_limit_cluster.validate_geometry().is_err());
+        let valid_cluster = LaunchDescriptor {
+            target_sm: TargetSm::Sm90a,
+            grid: [4, 2, 1],
+            cluster: [2, 2, 1],
+            ..desc.clone()
+        };
+        let packed = valid_cluster.validate_and_pack_geometry().unwrap();
+        assert_eq!(packed.cluster, [2, 2, 1]);
+        let sm80_trivial_cluster = LaunchDescriptor {
+            target_sm: TargetSm::Sm80,
+            grid: [3, 1, 1],
+            cluster: [1, 1, 1],
+            ..desc.clone()
+        };
+        assert_eq!(
+            sm80_trivial_cluster.validate_and_pack_geometry().unwrap().cluster,
+            [0, 0, 0]
+        );
 
         // Legacy v1 & v2 KernelBundles must be rejected on restore.
         for legacy_ver in [1u32, 2u32] {

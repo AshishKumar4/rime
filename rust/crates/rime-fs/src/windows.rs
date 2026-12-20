@@ -12,6 +12,7 @@ use crate::FsError;
 use crate::dacl::{
     CreationDaclPlan, dacl_policy_matches, pack_rename_info_buffer, prepare_creation_dacl_sd,
 };
+use crate::fs_abi::validate_windows_utf16_component;
 
 const FILE_ADD_FILE: u32 = 0x0000_0002;
 const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
@@ -157,21 +158,8 @@ fn nt_status_message(status: i32) -> String {
 
 fn encode_single_utf16_component(name: &OsStr) -> Result<Vec<u16>, FsError> {
     let units: Vec<u16> = name.encode_wide().collect();
-    if units.is_empty()
-        || units == [u16::from(b'.')]
-        || units == [u16::from(b'.'), u16::from(b'.')]
-        || units.iter().any(|&u| {
-            u == 0 || u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':')
-        })
-    {
+    if validate_windows_utf16_component(&units).is_none() {
         return Err(FsError::Refused("entry path has invalid file name".into()));
-    }
-    let byte_len = units
-        .len()
-        .checked_mul(2)
-        .ok_or_else(|| FsError::Refused("entry file name too long".into()))?;
-    if byte_len > usize::from(u16::MAX) {
-        return Err(FsError::Refused("entry file name too long".into()));
     }
     Ok(units)
 }
@@ -372,8 +360,11 @@ fn nt_rename_relative_with_class(
     flags_or_replace: u32,
     info_class: u32,
 ) -> i32 {
-    let (buf, payload_bytes) =
-        pack_rename_info_buffer(dir.as_raw_handle(), target_utf16, flags_or_replace);
+    let Ok((buf, payload_bytes)) =
+        pack_rename_info_buffer(dir.as_raw_handle(), target_utf16, flags_or_replace)
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let mut iosb = IoStatusBlock {
         status_or_ptr: null_mut(),
         information: 0,

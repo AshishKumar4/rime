@@ -1,0 +1,1110 @@
+"""Deterministic standalone release packager for `AshishKumar4/rime`.
+
+Builds two reproducible artifacts from `[workspace.package].version` in `rust/Cargo.toml`:
+1. `wheel`: PEP 427 `cp312-abi3` compiled wheel (`rime-<pep440>-cp312-abi3-<plat>.whl`) owning
+   package-private `rime/_rime.abi3.so`/`.pyd` (zero collision with `dewml`'s top-level `_rime`),
+   package-relative `rime/__init__.pyi` + `rime/_rime.pyi`, Apache-2.0 + HiGHS MIT license notices
+   with Metadata 2.4 `License-File` entries, pure-Python ELF/Mach-O/PE export & arch checks plus
+   `auditwheel` policy verification for `manylinux_*` targets, exact SHA-256 `RECORD`, and PEP 658
+   `.metadata` + `.sha256` sidecars for `pypi.dewml.dev`.
+2. `xla-archive`: Bzlmod `@rime_xla` staticlib tarball (`rime_xla-<ver>-<triple>.tar.gz`) built via
+   Cargo `--target <triple> --message-format=json-render-diagnostics`, verified for archive member
+   architecture and exported C ABI symbols, staged and optionally C++17 `--smoke-link`ed BEFORE
+   atomically publishing the tarball, `.sha256`, and Bazel SRI `.sri` sidecars.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from packaging.version import InvalidVersion, Version
+
+_FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+_PYTHON_ABI_TAG = "cp312-abi3"
+_REQUIRED_C_ABI_SYMBOLS = frozenset(
+    (
+        "rime_xla_abi_version",
+        "rime_xla_plan_region",
+        "rime_xla_compile_kernel",
+        "rime_xla_free_buf",
+    )
+)
+_ELF_MACHINE_BY_ARCH = {"x86_64": 62, "aarch64": 183}
+_MACHO_CPUTYPE_BY_ARCH = {"x86_64": 0x01000007, "arm64": 0x0100000C, "aarch64": 0x0100000C}
+_PE_MACHINE_BY_ARCH = {"amd64": 0x8664, "x86_64": 0x8664, "arm64": 0xAA64, "aarch64": 0xAA64}
+_BZLMOD_VER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?$")
+_TRIPLE_RE = re.compile(r"^[A-Za-z0-9_]+-[A-Za-z0-9_]+-[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+)?$")
+_PLAT_TAG_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_GLIBC_VER_RE = re.compile(r"^([0-9]+)\.([0-9]+)$")
+_MANYLINUX_LEGACY = {"manylinux1": (2, 5), "manylinux2010": (2, 12), "manylinux2014": (2, 17)}
+
+_SMOKE_CPP = r"""
+#include <cassert>
+#include <iostream>
+#include <string>
+#include "rime_xla.h"
+#include "rime_xla_wire.hpp"
+
+int main() {
+  assert(rime_xla_abi_version() == RIME_XLA_ABI_VERSION);
+  rime::xla_wire::RegionPlanRequest req;
+  req.composite_name = "rime.gemm_bf16_leaf";
+  req.composite_version = 1;
+  req.target.sm_major = 9;
+  req.target.sm_minor = 0;
+  req.target.arch_suffix = rime::xla_wire::ArchSuffix::kAccelerated;
+  req.operands = {
+      {rime::xla_wire::Dtype::kBf16, {32, 64}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {64, 32}, {1, 0}},
+  };
+  req.results = {{rime::xla_wire::Dtype::kBf16, {32, 32}, {1, 0}}};
+  req.attrs = {{"transpose_a", false}, {"transpose_b", false}};
+
+  rime::xla_wire::RegionPlanResponse plan;
+  std::string err;
+  assert(rime::xla_wire::PlanRegion(req, plan, err) == RIME_XLA_STATUS_OK);
+  assert(plan.custom_call_target == RIME_XLA_CUSTOM_CALL_TARGET);
+
+  rime::xla_wire::CompileKernelRequest creq;
+  creq.backend_config = plan.backend_config;
+  creq.target = req.target;
+  creq.operands = req.operands;
+  creq.results = req.results;
+  rime::xla_wire::CompileKernelResponse kresp;
+  assert(rime::xla_wire::CompileKernel(creq, kresp, err) == RIME_XLA_STATUS_OK);
+  assert(!kresp.entry_symbol.empty() && !kresp.payload_bytes.empty());
+  std::cout << "RIME_XLA_SMOKE_OK:" << kresp.entry_symbol << "\n";
+  return 0;
+}
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class WheelOutputs:
+    wheel_path: Path
+    metadata_path: Path
+    sha256_path: Path
+    sha256_hex: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveOutputs:
+    archive_path: Path
+    sha256_path: Path
+    sri_path: Path
+    sha256_hex: str
+    sri_integrity: str
+
+
+def normalize_wheel_version(raw: str) -> str:
+    """Normalizes a Cargo semver or PEP 440 string (including local `+` tags) via `packaging`."""
+    try:
+        normalized = str(Version(raw.strip()))
+    except InvalidVersion as exc:
+        raise ValueError(f"invalid PEP 440 / wheel version: {raw!r}") from exc
+    if "-" in normalized:
+        raise ValueError(f"normalized wheel version must not contain '-': {normalized!r}")
+    return normalized
+
+
+def validate_bzlmod_version(raw: str) -> str:
+    cleaned = raw.strip()
+    if not _BZLMOD_VER_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid Bzlmod module version: {raw!r}")
+    return cleaned
+
+
+def _parse_glibc(glibc: str) -> tuple[int, int]:
+    m = _GLIBC_VER_RE.fullmatch(glibc.strip())
+    if m is None:
+        raise ValueError(f"invalid glibc version (expected MAJOR.MINOR): {glibc!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def _parse_manylinux_tag(tag: str) -> tuple[tuple[int, int], str] | None:
+    m = re.fullmatch(r"manylinux_([0-9]+)_([0-9]+)_(x86_64|aarch64)", tag)
+    if m is not None:
+        return (int(m.group(1)), int(m.group(2))), m.group(3)
+    m_leg = re.fullmatch(r"(manylinux(?:1|2010|2014))_(x86_64|aarch64)", tag)
+    if m_leg is not None:
+        return _MANYLINUX_LEGACY[m_leg.group(1)], m_leg.group(2)
+    return None
+
+
+def workspace_version(repo_root: Path) -> str:
+    cargo_toml = repo_root / "rust" / "Cargo.toml"
+    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    version = data.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f"missing [workspace.package].version in {cargo_toml}")
+    return version.strip()
+
+
+def _canonical_arch() -> str:
+    machine = platform.machine().lower()
+    arch_map = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
+    return arch_map.get(machine, machine)
+
+
+def default_target_triple() -> str:
+    arch = _canonical_arch()
+    if sys.platform == "linux":
+        return f"{arch}-unknown-linux-gnu"
+    if sys.platform == "darwin":
+        return f"{arch}-apple-darwin"
+    if sys.platform == "win32":
+        return f"{arch}-pc-windows-msvc"
+    return f"{arch}-{sys.platform}"
+
+
+def extension_filename_for_platform(plat_tag: str) -> str:
+    return "_rime.pyd" if plat_tag.startswith("win_") else "_rime.abi3.so"
+
+
+def _read_cstr(buf: bytes, start: int, limit: int) -> str:
+    if start < 0 or start >= limit:
+        return ""
+    end = buf.find(b"\x00", start, limit)
+    if end < 0:
+        end = limit
+    return buf[start:end].decode("ascii", errors="replace")
+
+
+def _parse_elf64_shared_info(data: bytes) -> tuple[int, set[str]]:
+    """Returns `(e_machine, defined_dynamic_exports)` for a 64-bit ELF shared object."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] not in (1, 2):
+        raise ValueError("not a 64-bit ELF binary")
+    end = "<" if data[5] == 1 else ">"
+    e_type, e_machine = struct.unpack_from(f"{end}HH", data, 16)
+    if e_type != 3:  # ET_DYN
+        raise ValueError(f"not an ELF shared object (e_type={e_type})")
+    (e_shoff,) = struct.unpack_from(f"{end}Q", data, 40)
+    e_shentsize, e_shnum = struct.unpack_from(f"{end}HH", data, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+        raise ValueError("ELF section table missing or truncated")
+
+    sections: list[tuple[int, int, int, int, int]] = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        (sh_type,) = struct.unpack_from(f"{end}I", data, off + 4)
+        sh_offset, sh_size, sh_link = struct.unpack_from(f"{end}QQI", data, off + 24)
+        (sh_entsize,) = struct.unpack_from(f"{end}Q", data, off + 56)
+        sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+
+    exports: set[str] = set()
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type != 11:  # SHT_DYNSYM
+            continue
+        if sh_entsize < 24 or sh_link >= len(sections):
+            continue
+        _, str_off, str_size, _, _ = sections[sh_link]
+        if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+            raise ValueError("ELF .dynsym/.dynstr section out of bounds")
+        str_limit = str_off + str_size
+        for sym_off in range(sh_offset, sh_offset + sh_size - sh_entsize + 1, sh_entsize):
+            st_name, st_info, _, st_shndx = struct.unpack_from(f"{end}IBBH", data, sym_off)
+            if st_shndx != 0 and (st_info >> 4) in (1, 2):  # defined STB_GLOBAL / STB_WEAK
+                name = _read_cstr(data, str_off + st_name, str_limit)
+                if name:
+                    exports.add(name)
+    return e_machine, exports
+
+
+def _parse_macho_slice(sl: bytes) -> tuple[int, tuple[int, int] | None, set[str]]:
+    if len(sl) < 32:
+        raise ValueError("Mach-O slice truncated")
+    m4 = sl[:4]
+    if m4 == b"\xcf\xfa\xed\xfe":
+        end = "<"
+    elif m4 == b"\xfe\xed\xfa\xcf":
+        end = ">"
+    else:
+        raise ValueError(f"unsupported Mach-O magic: {m4!r}")
+    cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from(f"{end}IIIIIII", sl, 4)
+    if filetype not in (6, 8):  # MH_DYLIB or MH_BUNDLE
+        raise ValueError(f"Mach-O filetype {filetype} is not a shared library or bundle")
+    cmd_end = 32 + sizeofcmds
+    if cmd_end > len(sl):
+        raise ValueError("Mach-O load commands exceed slice size")
+
+    minos: tuple[int, int] | None = None
+    exports: set[str] = set()
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > cmd_end:
+            raise ValueError("Mach-O load command truncated")
+        cmd, cmdsize = struct.unpack_from(f"{end}II", sl, off)
+        if cmdsize < 8 or off + cmdsize > cmd_end:
+            raise ValueError("Mach-O load command size invalid")
+        if cmd == 0x32 and cmdsize >= 16:  # LC_BUILD_VERSION
+            _, raw_ver = struct.unpack_from(f"{end}II", sl, off + 8)
+            ver = ((raw_ver >> 16) & 0xFFFF, (raw_ver >> 8) & 0xFF)
+            minos = ver if minos is None else max(minos, ver)
+        elif cmd == 0x24 and cmdsize >= 12:  # LC_VERSION_MIN_MACOSX
+            (raw_ver,) = struct.unpack_from(f"{end}I", sl, off + 8)
+            ver = ((raw_ver >> 16) & 0xFFFF, (raw_ver >> 8) & 0xFF)
+            minos = ver if minos is None else max(minos, ver)
+        elif cmd == 0x2 and cmdsize >= 24:  # LC_SYMTAB
+            symoff, nsyms, stroff, strsize = struct.unpack_from(f"{end}IIII", sl, off + 8)
+            if symoff + nsyms * 16 > len(sl) or stroff + strsize > len(sl):
+                raise ValueError("Mach-O symbol table out of bounds")
+            str_limit = stroff + strsize
+            for idx in range(nsyms):
+                n_strx, n_type, _, _, _ = struct.unpack_from(f"{end}IBBHQ", sl, symoff + idx * 16)
+                if (n_type & 0xE0) == 0 and (n_type & 0x0E) == 0x0E and (n_type & 0x01) == 0x01:
+                    name = _read_cstr(sl, stroff + n_strx, str_limit)
+                    if name:
+                        exports.add(name)
+        off += cmdsize
+    return cputype, minos, exports
+
+
+def _parse_macho_info(data: bytes) -> dict[int, tuple[tuple[int, int] | None, set[str]]]:
+    if len(data) < 32:
+        raise ValueError("Mach-O binary truncated")
+    magic = data[:4]
+    slices: list[bytes] = []
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        end = ">" if magic == b"\xca\xfe\xba\xbe" else "<"
+        (nfat,) = struct.unpack_from(f"{end}I", data, 4)
+        if 8 + nfat * 20 > len(data):
+            raise ValueError("Mach-O fat header truncated")
+        for i in range(nfat):
+            _, _, offset, size, _ = struct.unpack_from(f"{end}IIIII", data, 8 + i * 20)
+            if offset + size > len(data):
+                raise ValueError("Mach-O fat slice out of bounds")
+            slices.append(data[offset : offset + size])
+    else:
+        slices.append(data)
+    out: dict[int, tuple[tuple[int, int] | None, set[str]]] = {}
+    for sl in slices:
+        cpu, minos, exports = _parse_macho_slice(sl)
+        out[cpu] = (minos, exports)
+    return out
+
+
+def _parse_pe_dll_info(data: bytes) -> tuple[int, set[str]]:
+    """Returns `(machine, exported_names)` for a 64-bit Windows PE32+ DLL / `.pyd`."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("not a Windows PE binary")
+    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
+        raise ValueError("missing PE signature")
+    machine, num_sections, _, _, _, opt_size, chars = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    if (chars & 0x2000) == 0:  # IMAGE_FILE_DLL
+        raise ValueError("PE binary is not a DLL/extension (missing IMAGE_FILE_DLL)")
+    opt_off = pe_off + 24
+    if opt_size < 120 or opt_off + opt_size > len(data):
+        raise ValueError("PE optional header missing or truncated")
+    (opt_magic,) = struct.unpack_from("<H", data, opt_off)
+    if opt_magic != 0x20B:  # PE32+
+        raise ValueError(f"expected PE32+ (64-bit) optional header, got {opt_magic:#x}")
+    (num_dirs,) = struct.unpack_from("<I", data, opt_off + 108)
+    if num_dirs < 1:
+        return machine, set()
+    exp_rva, exp_size = struct.unpack_from("<II", data, opt_off + 112)
+    if exp_rva == 0 or exp_size < 40:
+        return machine, set()
+
+    sec_off = opt_off + opt_size
+    if sec_off + num_sections * 40 > len(data):
+        raise ValueError("PE section table truncated")
+    sections: list[tuple[int, int, int, int]] = []
+    for i in range(num_sections):
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
+        sections.append((vaddr, max(vsize, raw_size), raw_ptr, raw_size))
+
+    def rva_to_off(rva: int) -> int:
+        for vaddr, span, raw_ptr, raw_size in sections:
+            if vaddr <= rva < vaddr + span:
+                delta = rva - vaddr
+                if delta < raw_size and raw_ptr + delta < len(data):
+                    return raw_ptr + delta
+        raise ValueError(f"PE RVA {rva:#x} unmapped")
+
+    exp_off = rva_to_off(exp_rva)
+    if exp_off + 40 > len(data):
+        raise ValueError("PE export directory truncated")
+    (num_names,) = struct.unpack_from("<I", data, exp_off + 24)
+    (names_rva,) = struct.unpack_from("<I", data, exp_off + 32)
+    if num_names == 0:
+        return machine, set()
+    names_off = rva_to_off(names_rva)
+    if names_off + num_names * 4 > len(data):
+        raise ValueError("PE export name table truncated")
+    exports: set[str] = set()
+    for i in range(num_names):
+        (name_rva,) = struct.unpack_from("<I", data, names_off + i * 4)
+        name_off = rva_to_off(name_rva)
+        exports.add(_read_cstr(data, name_off, len(data)))
+    return machine, exports
+
+
+def default_platform_tag(*, ext_path: Path | None = None, glibc: str | None = None) -> str:
+    arch = _canonical_arch()
+    if sys.platform == "linux":
+        if glibc:
+            maj, minor = _parse_glibc(glibc)
+            return f"manylinux_{maj}_{minor}_{arch}"
+        return f"linux_{arch}"
+    if sys.platform == "darwin":
+        mac_arch = "arm64" if arch == "aarch64" else arch
+        ver: tuple[int, int] | None = None
+        if ext_path is not None and ext_path.is_file():
+            slices = _parse_macho_info(ext_path.read_bytes())
+            expected_cpu = _MACHO_CPUTYPE_BY_ARCH[mac_arch]
+            if expected_cpu in slices:
+                ver = slices[expected_cpu][0]
+        if ver is None:
+            env_ver = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "").strip()
+            raw_ver = env_ver or platform.mac_ver()[0]
+            nums = [int(p) for p in raw_ver.split(".")[:2] if p.isdigit()]
+            if len(nums) >= 2:
+                ver = (nums[0], nums[1])
+            elif len(nums) == 1:
+                ver = (nums[0], 0)
+        if ver is None:
+            raise ValueError("cannot derive macOS deployment target; pass --platform-tag explicitly")
+        # Per packaging.tags.mac_platforms, macOS >= 11 wheel tags use minor 0 exclusively.
+        # Round non-zero minors up to (major + 1, 0) so we never emit an uninstallable tag or
+        # understate the binary's deployment floor.
+        maj, minor = ver
+        if maj >= 11 and minor > 0:
+            maj, minor = maj + 1, 0
+        return f"macosx_{maj}_{minor}_{mac_arch}"
+    if sys.platform == "win32":
+        if arch == "x86_64":
+            return "win_amd64"
+        if arch == "aarch64":
+            return "win_arm64"
+        return f"win_{arch}"
+    return f"{sys.platform}_{arch}"
+
+
+def verify_extension_binary(ext_path: Path, plat_tag: str, *, glibc: str | None = None) -> None:
+    """Validates binary format, CPU arch, `PyInit__rime` export, and OS compatibility floor."""
+    data = ext_path.read_bytes()
+    if not data:
+        raise ValueError(f"extension binary is empty: {ext_path}")
+    if glibc is not None:
+        ml_claim = _parse_manylinux_tag(plat_tag)
+        if ml_claim is None or _parse_glibc(glibc) != ml_claim[0]:
+            raise ValueError(
+                f"--glibc {glibc!r} requires a matching manylinux_* platform tag, got {plat_tag!r}"
+            )
+    if plat_tag.startswith(("linux_", "manylinux_")):
+        ml = _parse_manylinux_tag(plat_tag)
+        m_lx = re.fullmatch(r"linux_(x86_64|aarch64)", plat_tag)
+        if ml is not None:
+            _, tag_arch = ml
+        elif m_lx is not None:
+            tag_arch = m_lx.group(1)
+        else:
+            raise ValueError(f"unsupported Linux platform tag: {plat_tag!r}")
+        e_machine, exports = _parse_elf64_shared_info(data)
+        if e_machine != _ELF_MACHINE_BY_ARCH[tag_arch]:
+            raise ValueError(f"{ext_path} ELF machine {e_machine} disagrees with {plat_tag!r}")
+        if "PyInit__rime" not in exports:
+            raise ValueError(f"{ext_path} does not export dynamic symbol PyInit__rime")
+        return
+    if plat_tag.startswith("macosx_"):
+        m_mac = re.fullmatch(r"macosx_([0-9]+)_([0-9]+)_(x86_64|arm64)", plat_tag)
+        if m_mac is None:
+            raise ValueError(f"unsupported macOS platform tag: {plat_tag!r}")
+        claim_ver = (int(m_mac.group(1)), int(m_mac.group(2)))
+        if claim_ver[0] >= 11 and claim_ver[1] != 0:
+            raise ValueError(
+                f"macOS >= 11 wheel tags must use minor 0 per packaging.tags.mac_platforms; got {plat_tag!r}"
+            )
+        slices = _parse_macho_info(data)
+        expected_cpu = _MACHO_CPUTYPE_BY_ARCH[m_mac.group(3)]
+        if expected_cpu not in slices:
+            raise ValueError(f"{ext_path} Mach-O arch {sorted(slices)} disagrees with {plat_tag!r}")
+        minos, exports = slices[expected_cpu]
+        if minos is not None and minos > claim_ver:
+            raise ValueError(
+                f"{ext_path} requires macOS {minos[0]}.{minos[1]}, exceeding claimed {plat_tag!r}"
+            )
+        if "_PyInit__rime" not in exports and "PyInit__rime" not in exports:
+            raise ValueError(f"{ext_path} Mach-O slice does not export _PyInit__rime")
+        return
+    if plat_tag.startswith("win_"):
+        m_win = re.fullmatch(r"win_(amd64|arm64)", plat_tag)
+        if m_win is None:
+            raise ValueError(f"unsupported Windows platform tag: {plat_tag!r}")
+        machine, exports = _parse_pe_dll_info(data)
+        if machine != _PE_MACHINE_BY_ARCH[m_win.group(1)]:
+            raise ValueError(f"{ext_path} PE machine {machine:#x} disagrees with {plat_tag!r}")
+        if "PyInit__rime" not in exports:
+            raise ValueError(f"{ext_path} PE DLL does not export PyInit__rime")
+        return
+    raise ValueError(f"unsupported platform tag: {plat_tag!r}")
+
+
+def _auditwheel_overall_tag(staged_wheel: Path) -> tuple[str, str]:
+    """Queries `auditwheel` via its public `show --json` CLI (`auditwheel` on PATH or
+    `sys.executable -m auditwheel`) for the wheel's architecture-specific manylinux compatibility
+    tag; fails closed if `auditwheel` is unavailable."""
+    aw_bin = shutil.which("auditwheel")
+    if aw_bin is not None:
+        cmd = [aw_bin, "show", "--json", str(staged_wheel)]
+    elif importlib.util.find_spec("auditwheel") is not None:
+        cmd = [sys.executable, "-m", "auditwheel", "show", "--json", str(staged_wheel)]
+    else:
+        raise RuntimeError(
+            "verifying manylinux_* compatibility requires auditwheel==6.8.2 "
+            "(install auditwheel or match tools/ci/package.sh)"
+        )
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"auditwheel show --json failed (exit {proc.returncode}): {proc.stderr}")
+    payload = json.loads(proc.stdout)
+    return str(payload["overall_tag"]), str(payload.get("sym_tag", ""))
+
+
+def verify_manylinux_wheel(staged_wheel: Path, plat_tag: str) -> None:
+    parsed = _parse_manylinux_tag(plat_tag)
+    if parsed is None:
+        return
+    claim_ver, tag_arch = parsed
+    overall_tag, sym_tag = _auditwheel_overall_tag(staged_wheel)
+    actual = _parse_manylinux_tag(overall_tag)
+    if actual is None:
+        raise ValueError(
+            f"auditwheel rejected {plat_tag}: overall_tag={overall_tag!r} (sym_tag={sym_tag!r})"
+        )
+    actual_ver, actual_arch = actual
+    if actual_arch != tag_arch or actual_ver > claim_ver:
+        raise ValueError(
+            f"auditwheel reports {overall_tag!r} (sym_tag={sym_tag!r}), "
+            f"which does not satisfy claimed {plat_tag!r}"
+        )
+
+
+def _find_apache_license(repo_root: Path) -> bytes:
+    for rel in ("rust/LICENSE", "LICENSE"):
+        candidate = repo_root / rel
+        if candidate.is_file():
+            raw = candidate.read_bytes()
+            text = raw.decode("utf-8", errors="replace")
+            if "Apache License" in text and "Version 2.0" in text:
+                return raw
+    raise FileNotFoundError(
+        f"Apache-2.0 LICENSE not found in {repo_root / 'rust' / 'LICENSE'} or {repo_root / 'LICENSE'}"
+    )
+
+
+def _find_highs_license(repo_root: Path) -> bytes:
+    path = repo_root / "licenses" / "highs-LICENSE"
+    if not path.is_file():
+        raise FileNotFoundError(f"required HiGHS license notice missing: {path}")
+    return path.read_bytes()
+
+
+def _is_type_only_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        if isinstance(base, ast.Name) and base.id in ("TypedDict", "Protocol"):
+            return True
+        if isinstance(base, ast.Attribute) and base.attr in ("TypedDict", "Protocol"):
+            return True
+    return False
+
+
+def _render_package_init_pyi(stub_text: str) -> bytes:
+    """Generates package-relative `rime/__init__.pyi` re-exporting every runtime symbol from
+    `._rime` while keeping type-only declarations (`TypedDict`, `Protocol`, type aliases) in
+    private `rime/_rime.pyi`."""
+    tree = ast.parse(stub_text)
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            if not node.name.startswith("_") and not _is_type_only_class(node):
+                names.add(node.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.name.startswith("_"):
+                names.add(node.name)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if not node.target.id.startswith("_"):
+                names.add(node.target.id)
+    lines = [
+        '"""Public type stubs for the standalone `rime` package."""',
+        "",
+        "from ._rime import (",
+        *[f"    {name} as {name}," for name in sorted(names)],
+        ")",
+        "",
+        "__version__: str",
+        "",
+    ]
+    return "\n".join(lines).encode("utf-8")
+
+
+def _extract_cargo_artifact(json_stdout: str, *, target_name: str, crate_type: str) -> Path:
+    found: list[Path] = []
+    for line in json_stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        target = msg.get("target", {})
+        if target.get("name") != target_name or crate_type not in target.get("crate_types", ()):
+            continue
+        for fname in msg.get("filenames", ()):
+            p = Path(fname)
+            if crate_type == "staticlib" and p.suffix in (".a", ".lib"):
+                found.append(p)
+            elif crate_type == "cdylib" and p.suffix in (".so", ".dylib", ".dll", ".pyd"):
+                found.append(p)
+    if len(found) != 1:
+        raise RuntimeError(f"expected 1 Cargo {crate_type} artifact for {target_name}, found {found}")
+    return found[0]
+
+
+def build_extension_binary(repo_root: Path, work_dir: Path, *, glibc: str | None = None) -> Path:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    build_script = repo_root / "tools" / "build_rust.sh"
+    if sys.platform == "linux" and build_script.is_file():
+        env = {**os.environ, "DEW_RUST_DESTINATION": str(work_dir)}
+        if glibc:
+            _parse_glibc(glibc)
+            env["DEW_RUST_GLIBC"] = glibc
+        subprocess.run(["sh", str(build_script)], cwd=repo_root, env=env, check=True)
+        built = work_dir / "_rime.abi3.so"
+    else:
+        target_dir = work_dir / "target"
+        cargo_sub = "rustc"
+        extra_target: list[str] = []
+        if sys.platform == "linux" and glibc:
+            maj, minor = _parse_glibc(glibc)
+            if shutil.which("cargo-zigbuild") is None:
+                raise RuntimeError(
+                    "--glibc on standalone Linux builds requires tools/build_rust.sh or cargo-zigbuild"
+                )
+            cargo_sub = "zigbuild"
+            extra_target = ["--target", f"{_canonical_arch()}-unknown-linux-gnu.{maj}.{minor}"]
+        cmd = [
+            "cargo",
+            cargo_sub,
+            "--release",
+            "--locked",
+            "--lib",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "-p",
+            "rime-py",
+            "--message-format=json-render-diagnostics",
+            *extra_target,
+        ]
+        if sys.platform == "darwin":
+            cmd.extend(["--", "-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"])
+        toolchain = repo_root / "tools" / "rust_toolchain.sh"
+        full_cmd = (
+            ["sh", str(toolchain), *cmd] if sys.platform == "linux" and toolchain.is_file() else cmd
+        )
+        env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir)}
+        env.setdefault("PYO3_PYTHON", sys.executable)
+        proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=True)
+        built = _extract_cargo_artifact(proc.stdout, target_name="_rime", crate_type="cdylib")
+    if not built.is_file() or built.stat().st_size == 0:
+        raise FileNotFoundError(f"built extension missing or empty at {built}")
+    return built
+
+
+def _render_metadata(version: str, readme_text: str) -> str:
+    return "\n".join(
+        [
+            "Metadata-Version: 2.4",
+            "Name: rime",
+            f"Version: {version}",
+            "Summary: Formally verified GPU compiler core (compiled abi3-py312 extension)",
+            "Home-page: https://rime.dewml.dev",
+            "Author-email: Ashish Kumar Singh <ashishkmr472@gmail.com>",
+            "License-Expression: Apache-2.0 AND MIT",
+            "License-File: LICENSE",
+            "License-File: highs-LICENSE",
+            "Project-URL: Source, https://github.com/AshishKumar4/rime",
+            "Project-URL: Documentation, https://rime.dewml.dev",
+            "Requires-Python: >=3.12",
+            "Description-Content-Type: text/markdown",
+            "",
+            readme_text.strip(),
+            "",
+        ]
+    )
+
+
+def _render_wheel_info(platform_tag: str) -> str:
+    return "\n".join(
+        [
+            "Wheel-Version: 1.0",
+            "Generator: rime-packaging",
+            "Root-Is-Purelib: false",
+            f"Tag: {_PYTHON_ABI_TAG}-{platform_tag}",
+            "",
+        ]
+    )
+
+
+def _record_entry(arcname: str, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).digest()
+    encoded = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return f"{arcname},sha256={encoded},{len(payload)}"
+
+
+def _add_deterministic_bytes(
+    zf: zipfile.ZipFile, arcname: str, payload: bytes, *, executable: bool = False
+) -> None:
+    info = zipfile.ZipInfo(filename=arcname, date_time=_FIXED_ZIP_DATE)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    mode = 0o755 if executable else 0o644
+    info.external_attr = (0o100000 | mode) << 16
+    zf.writestr(info, payload)
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def package_wheel(
+    repo_root: Path,
+    out_dir: Path,
+    *,
+    prebuilt_ext: Path | None = None,
+    platform_tag: str | None = None,
+    glibc: str | None = None,
+    version_override: str | None = None,
+) -> WheelOutputs:
+    raw_version = version_override if version_override is not None else workspace_version(repo_root)
+    version = normalize_wheel_version(raw_version)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ext_src = (
+        prebuilt_ext
+        if prebuilt_ext is not None
+        else build_extension_binary(repo_root, out_dir / ".wheel-build", glibc=glibc)
+    )
+    plat_tag = platform_tag or default_platform_tag(ext_path=ext_src, glibc=glibc)
+    if not _PLAT_TAG_RE.fullmatch(plat_tag):
+        raise ValueError(f"invalid platform tag: {plat_tag!r}")
+    verify_extension_binary(ext_src, plat_tag, glibc=glibc)
+
+    pkg_dir = repo_root / "rust" / "packaging" / "rime"
+    init_text = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
+    init_text, replaced = re.subn(
+        r"^__version__: str = .*$",
+        f"__version__: str = {version!r}",
+        init_text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if replaced != 1:
+        raise ValueError(f"could not normalize __version__ in {pkg_dir / '__init__.py'}")
+
+    arch_doc = repo_root / "rust" / "docs" / "architecture.md"
+    readme_text = (
+        arch_doc.read_text(encoding="utf-8")
+        if arch_doc.is_file()
+        else "Rime: formally verified GPU compiler core."
+    )
+    dist_info = f"rime-{version}.dist-info"
+    metadata_bytes = _render_metadata(version, readme_text).encode("utf-8")
+    wheel_info_bytes = _render_wheel_info(plat_tag).encode("utf-8")
+
+    # Package-private extension ownership under `rime/` avoids any file collision with `dewml`.
+    entries: list[tuple[str, bytes, bool]] = [
+        (f"rime/{extension_filename_for_platform(plat_tag)}", ext_src.read_bytes(), True),
+        ("rime/__init__.py", init_text.encode("utf-8"), False),
+        ("rime/py.typed", (pkg_dir / "py.typed").read_bytes(), False),
+        (f"{dist_info}/METADATA", metadata_bytes, False),
+        (f"{dist_info}/WHEEL", wheel_info_bytes, False),
+        (f"{dist_info}/licenses/LICENSE", _find_apache_license(repo_root), False),
+        (f"{dist_info}/licenses/highs-LICENSE", _find_highs_license(repo_root), False),
+    ]
+    stub_path = repo_root / "src" / "_rime.pyi"
+    if stub_path.is_file():
+        stub_text = stub_path.read_text(encoding="utf-8")
+        entries.append(("rime/_rime.pyi", stub_text.encode("utf-8"), False))
+        entries.append(("rime/__init__.pyi", _render_package_init_pyi(stub_text), False))
+
+    entries.sort(key=lambda item: item[0])
+    record_name = f"{dist_info}/RECORD"
+    record_lines = [_record_entry(name, data) for name, data, _ in entries]
+    record_lines.append(f"{record_name},,")
+    record_bytes = ("\n".join(record_lines) + "\n").encode("utf-8")
+
+    wheel_name = f"rime-{version}-{_PYTHON_ABI_TAG}-{plat_tag}.whl"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data, is_exec in entries:
+            _add_deterministic_bytes(zf, name, data, executable=is_exec)
+        _add_deterministic_bytes(zf, record_name, record_bytes, executable=False)
+    wheel_bytes = buf.getvalue()
+
+    # Stage wheel inside a private directory with its real PEP 427 filename so `auditwheel`
+    # inspects it BEFORE atomically publishing final outputs or sidecars.
+    with tempfile.TemporaryDirectory(prefix=".rime_whl_stage_", dir=out_dir) as stage_dir:
+        staged_whl = Path(stage_dir) / wheel_name
+        staged_whl.write_bytes(wheel_bytes)
+        if _parse_manylinux_tag(plat_tag) is not None or glibc is not None:
+            verify_manylinux_wheel(staged_whl, plat_tag)
+
+    wheel_path = out_dir / wheel_name
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+    metadata_path = out_dir / f"{wheel_name}.metadata"
+    sha256_path = out_dir / f"{wheel_name}.sha256"
+    _atomic_write_bytes(wheel_path, wheel_bytes)
+    _atomic_write_bytes(metadata_path, metadata_bytes)
+    _atomic_write_bytes(sha256_path, f"{wheel_sha}  {wheel_name}\n".encode("utf-8"))
+    return WheelOutputs(
+        wheel_path=wheel_path,
+        metadata_path=metadata_path,
+        sha256_path=sha256_path,
+        sha256_hex=wheel_sha,
+    )
+
+
+def build_staticlib(
+    repo_root: Path, target_triple: str, target_dir: Path | None = None
+) -> Path:
+    if not _TRIPLE_RE.fullmatch(target_triple):
+        raise ValueError(f"invalid Rust target triple: {target_triple!r}")
+    toolchain = repo_root / "tools" / "rust_toolchain.sh"
+    cargo_args = [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--manifest-path",
+        "rust/Cargo.toml",
+        "-p",
+        "rime-xla",
+        "--target",
+        target_triple,
+        "--message-format=json-render-diagnostics",
+    ]
+    cmd = (
+        ["sh", str(toolchain), *cargo_args]
+        if sys.platform == "linux" and toolchain.is_file()
+        else cargo_args
+    )
+    env = dict(os.environ)
+    if target_dir is not None:
+        env["CARGO_TARGET_DIR"] = str(target_dir)
+    proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"cargo build -p rime-xla --target {target_triple} failed (exit {proc.returncode}):\n"
+            f"{proc.stderr.strip()}"
+        )
+    built = _extract_cargo_artifact(proc.stdout, target_name="rime_xla", crate_type="staticlib")
+    if not built.is_file() or built.stat().st_size == 0:
+        raise FileNotFoundError(f"built staticlib missing or empty at {built}")
+    return built
+
+
+def _verify_ar_member_arch(staticlib: Path, target_triple: str) -> None:
+    """Inspects every ELF/Mach-O object member inside a Unix `.a` archive against `target_triple`."""
+    data = staticlib.read_bytes()
+    if not data.startswith(b"!<arch>\n"):
+        raise ValueError(f"{staticlib} is not a Unix ar static archive")
+    arch = target_triple.split("-", 1)[0]
+    expect_darwin = "apple-darwin" in target_triple
+    expect_linux = "linux" in target_triple
+    if expect_linux and arch not in _ELF_MACHINE_BY_ARCH:
+        raise ValueError(f"unsupported Linux staticlib arch in triple {target_triple!r}")
+    if expect_darwin and arch not in _MACHO_CPUTYPE_BY_ARCH:
+        raise ValueError(f"unsupported macOS staticlib arch in triple {target_triple!r}")
+
+    pos = 8
+    obj_count = 0
+    while pos + 60 <= len(data):
+        hdr = data[pos : pos + 60]
+        if hdr[58:60] != b"`\n":
+            raise ValueError(f"{staticlib} has malformed ar member header at offset {pos}")
+        name_field = hdr[:16].decode("ascii", errors="replace").strip()
+        size = int(hdr[48:58].decode("ascii").strip())
+        body_start = pos + 60
+        body_end = body_start + size
+        if body_end > len(data):
+            raise ValueError(f"{staticlib} truncated ar member at offset {pos}")
+        payload = data[body_start:body_end]
+        if name_field.startswith("#1/"):
+            payload = payload[int(name_field[3:]) :]
+        if payload.startswith(b"\x7fELF"):
+            if not expect_linux:
+                raise ValueError(f"{staticlib} contains ELF object for non-Linux triple {target_triple!r}")
+            end = "<" if payload[5] == 1 else ">"
+            (e_machine,) = struct.unpack_from(f"{end}H", payload, 18)
+            if e_machine != _ELF_MACHINE_BY_ARCH[arch]:
+                raise ValueError(
+                    f"{staticlib} ELF member machine {e_machine} disagrees with {target_triple!r}"
+                )
+            obj_count += 1
+        elif len(payload) >= 8 and payload[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"):
+            if not expect_darwin:
+                raise ValueError(
+                    f"{staticlib} contains Mach-O object for non-macOS triple {target_triple!r}"
+                )
+            end = "<" if payload[:4] == b"\xcf\xfa\xed\xfe" else ">"
+            (cputype,) = struct.unpack_from(f"{end}I", payload, 4)
+            if cputype != _MACHO_CPUTYPE_BY_ARCH[arch]:
+                raise ValueError(
+                    f"{staticlib} Mach-O member cputype {cputype:#x} disagrees with {target_triple!r}"
+                )
+            obj_count += 1
+        pos = body_end + (body_end & 1)
+    if obj_count == 0:
+        raise ValueError(f"{staticlib} contains zero recognized ELF/Mach-O object members")
+
+
+def verify_staticlib_archive(staticlib: Path, target_triple: str) -> None:
+    _verify_ar_member_arch(staticlib, target_triple)
+    nm_bin = shutil.which("nm")
+    if nm_bin is None:
+        raise RuntimeError("nm not found on PATH; cannot verify exported rime_xla C ABI symbols")
+    res = subprocess.run(
+        [nm_bin, "--defined-only", "-g", str(staticlib)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+        check=True,
+    )
+    found: set[str] = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] in ("T", "t"):
+            sym = parts[2].lstrip("_")
+            if sym in _REQUIRED_C_ABI_SYMBOLS:
+                found.add(sym)
+    missing = sorted(_REQUIRED_C_ABI_SYMBOLS - found)
+    if missing:
+        raise RuntimeError(f"{staticlib} missing required C ABI symbol(s): {', '.join(missing)}")
+
+
+def smoke_link_archive(archive_path: Path, scratch_root: Path) -> str:
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        raise RuntimeError("C++17 compiler not found for --smoke-link")
+    with tempfile.TemporaryDirectory(prefix="rime_xla_smoke_", dir=scratch_root) as tmp_str:
+        tmp = Path(tmp_str)
+        with tarfile.open(archive_path, "r:gz") as tf:
+            tf.extractall(tmp, filter="data")
+        roots = [p for p in tmp.iterdir() if p.is_dir()]
+        if len(roots) != 1:
+            raise RuntimeError(f"expected one top-level directory in {archive_path}, got {roots}")
+        pkg = roots[0]
+        src_cpp = tmp / "smoke.cpp"
+        bin_path = tmp / "smoke"
+        src_cpp.write_text(_SMOKE_CPP, encoding="utf-8")
+        link_libs = ["-lpthread", "-ldl", "-lm"] if sys.platform == "linux" else []
+        subprocess.run(
+            [
+                cxx,
+                "-std=c++17",
+                "-fno-exceptions",
+                f"-I{pkg / 'include'}",
+                str(src_cpp),
+                str(pkg / "lib" / "librime_xla.a"),
+                *link_libs,
+                "-o",
+                str(bin_path),
+            ],
+            check=True,
+        )
+        run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
+        out = run.stdout.strip()
+        if not out.startswith("RIME_XLA_SMOKE_OK:"):
+            raise RuntimeError(f"unexpected smoke binary output: {out!r}")
+        return out
+
+
+def _write_deterministic_tar_gz(fd: int, files: list[tuple[str, bytes]]) -> None:
+    with os.fdopen(fd, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                for arcname, payload in files:
+                    ti = tarfile.TarInfo(name=arcname)
+                    ti.size = len(payload)
+                    ti.mode = 0o644
+                    ti.mtime = 0
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    tf.addfile(ti, io.BytesIO(payload))
+        raw_f.flush()
+        os.fsync(raw_f.fileno())
+
+
+def package_rime_xla_archive(
+    repo_root: Path,
+    out_dir: Path,
+    *,
+    prebuilt_lib: Path | None = None,
+    target_triple: str | None = None,
+    version_override: str | None = None,
+    target_dir: Path | None = None,
+    smoke_link: bool = False,
+) -> ArchiveOutputs:
+    version = validate_bzlmod_version(
+        version_override if version_override is not None else workspace_version(repo_root)
+    )
+    triple = target_triple or default_target_triple()
+    if not _TRIPLE_RE.fullmatch(triple):
+        raise ValueError(f"invalid Rust target triple: {triple!r}")
+    if "windows" in triple:
+        raise ValueError(
+            f"Bzlmod @rime_xla archive currently targets Unix staticlibs (librime_xla.a), got {triple!r}"
+        )
+    if smoke_link and triple != default_target_triple():
+        raise ValueError(
+            f"--smoke-link requires host target triple {default_target_triple()!r}, got {triple!r}"
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    lib_src = (
+        prebuilt_lib
+        if prebuilt_lib is not None
+        else build_staticlib(repo_root, triple, target_dir=target_dir)
+    )
+    verify_staticlib_archive(lib_src, triple)
+
+    crate_dir = repo_root / "rust" / "crates" / "rime-xla"
+    module_raw = (crate_dir / "bzlmod" / "MODULE.bazel").read_text(encoding="utf-8")
+    module_text, replaced = re.subn(r'version = "[^"]+"', f'version = "{version}"', module_raw, count=1)
+    if replaced != 1:
+        raise ValueError(f"could not update module version in {crate_dir / 'bzlmod' / 'MODULE.bazel'}")
+
+    prefix = f"rime_xla-{version}-{triple}"
+    files: list[tuple[str, bytes]] = sorted(
+        [
+            (f"{prefix}/BUILD.bazel", (crate_dir / "bzlmod" / "BUILD.bazel").read_bytes()),
+            (f"{prefix}/LICENSE", _find_apache_license(repo_root)),
+            (f"{prefix}/MODULE.bazel", module_text.encode("utf-8")),
+            (f"{prefix}/include/rime_xla.h", (crate_dir / "include" / "rime_xla.h").read_bytes()),
+            (
+                f"{prefix}/include/rime_xla_wire.hpp",
+                (crate_dir / "include" / "rime_xla_wire.hpp").read_bytes(),
+            ),
+            (f"{prefix}/lib/librime_xla.a", lib_src.read_bytes()),
+        ],
+        key=lambda item: item[0],
+    )
+
+    archive_name = f"{prefix}.tar.gz"
+    archive_path = out_dir / archive_name
+    sha256_path = out_dir / f"{archive_name}.sha256"
+    sri_path = out_dir / f"{archive_name}.sri"
+
+    fd, staged_name = tempfile.mkstemp(dir=out_dir, prefix=f".{archive_name}.", suffix=".tmp")
+    staged_path = Path(staged_name)
+    try:
+        _write_deterministic_tar_gz(fd, files)
+        if smoke_link:
+            smoke_link_archive(staged_path, out_dir)
+        digest_bytes = hashlib.sha256(staged_path.read_bytes()).digest()
+        sha256_hex = digest_bytes.hex()
+        sri = "sha256-" + base64.b64encode(digest_bytes).decode("ascii")
+        os.replace(staged_path, archive_path)
+    except BaseException:
+        staged_path.unlink(missing_ok=True)
+        raise
+
+    _atomic_write_bytes(sha256_path, f"{sha256_hex}  {archive_name}\n".encode("utf-8"))
+    _atomic_write_bytes(sri_path, f"{sri}\n".encode("utf-8"))
+    return ArchiveOutputs(
+        archive_path=archive_path,
+        sha256_path=sha256_path,
+        sri_path=sri_path,
+        sha256_hex=sha256_hex,
+        sri_integrity=sri,
+    )
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Build standalone Rime release artifacts.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_wheel = sub.add_parser("wheel", help="Build standalone rime cp312-abi3 wheel.")
+    p_wheel.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
+    p_wheel.add_argument("--out-dir", type=Path, required=True)
+    p_wheel.add_argument("--prebuilt-ext", type=Path, default=None)
+    p_wheel.add_argument("--platform-tag", type=str, default=None)
+    p_wheel.add_argument("--glibc", type=str, default=None)
+    p_wheel.add_argument("--version", type=str, default=None)
+
+    p_xla = sub.add_parser("xla-archive", help="Build Bzlmod @rime_xla staticlib archive.")
+    p_xla.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
+    p_xla.add_argument("--out-dir", type=Path, required=True)
+    p_xla.add_argument("--prebuilt-lib", type=Path, default=None)
+    p_xla.add_argument("--target-triple", type=str, default=None)
+    p_xla.add_argument("--target-dir", type=Path, default=None)
+    p_xla.add_argument("--version", type=str, default=None)
+    p_xla.add_argument("--smoke-link", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "wheel":
+        out_w = package_wheel(
+            args.repo_root.resolve(),
+            args.out_dir.resolve(),
+            prebuilt_ext=args.prebuilt_ext.resolve() if args.prebuilt_ext else None,
+            platform_tag=args.platform_tag,
+            glibc=args.glibc,
+            version_override=args.version,
+        )
+        sys.stdout.write(f"wheel={out_w.wheel_path}\nsha256={out_w.sha256_hex}\n")
+        return 0
+
+    out_a = package_rime_xla_archive(
+        args.repo_root.resolve(),
+        args.out_dir.resolve(),
+        prebuilt_lib=args.prebuilt_lib.resolve() if args.prebuilt_lib else None,
+        target_triple=args.target_triple,
+        target_dir=args.target_dir.resolve() if args.target_dir else None,
+        version_override=args.version,
+        smoke_link=args.smoke_link,
+    )
+    sys.stdout.write(
+        f"archive={out_a.archive_path}\nsha256={out_a.sha256_hex}\nsri={out_a.sri_integrity}\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

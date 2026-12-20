@@ -13,24 +13,40 @@
 #[cfg(test)]
 mod archive;
 mod ffi;
+mod highs_abi;
 
-use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+use std::ffi::{CString, c_char, c_double, c_int, c_void};
 
 use ffi::{
     Highs_create, Highs_destroy, Highs_getBoolOptionValue, Highs_getDoubleInfoValue,
     Highs_getDoubleOptionValue, Highs_getIntOptionValue, Highs_getModelStatus, Highs_getOptionType,
-    Highs_getSolution, Highs_getStringOptionValue, Highs_passMip, Highs_run,
-    Highs_setBoolOptionValue, Highs_setDoubleOptionValue, Highs_setIntOptionValue,
-    Highs_setStringOptionValue, Highs_versionMajor, Highs_versionMinor, Highs_versionPatch,
-    K_HIGHS_MATRIX_FORMAT_ROWWISE, K_HIGHS_MODEL_STATUS_INFEASIBLE, K_HIGHS_MODEL_STATUS_OPTIMAL,
+    Highs_getSolution, Highs_getStringOptionValue, Highs_run, Highs_setBoolOptionValue,
+    Highs_setDoubleOptionValue, Highs_setIntOptionValue, Highs_setStringOptionValue,
+    Highs_versionMajor, Highs_versionMinor, Highs_versionPatch, K_HIGHS_MATRIX_FORMAT_ROWWISE,
+    K_HIGHS_MAXIMUM_STRING_LENGTH, K_HIGHS_MODEL_STATUS_INFEASIBLE, K_HIGHS_MODEL_STATUS_OPTIMAL,
     K_HIGHS_OBJ_SENSE_MINIMIZE, K_HIGHS_OPTION_TYPE_BOOL, K_HIGHS_OPTION_TYPE_DOUBLE,
     K_HIGHS_OPTION_TYPE_INT, K_HIGHS_OPTION_TYPE_STRING, K_HIGHS_STATUS_ERROR, K_HIGHS_STATUS_OK,
     K_HIGHS_STATUS_WARNING, K_HIGHS_VAR_TYPE_CONTINUOUS, K_HIGHS_VAR_TYPE_INTEGER,
 };
+use highs_abi::{CsrAbiError, HighsMipSlices, HighsRunOutcome, MipAbiError};
 use rime_algebra::extract::FEASIBLE_SLACK;
 use rime_algebra::milp::{
     LpDualProposal, MilpError, MilpOptionValue, MilpOracle, MilpProblem, MilpProposal,
     MilpSolverIdentity,
+};
+
+// Compile-time constant parity pinning Verus-verified `highs_abi` constants to `ffi::K_HIGHS_*`
+// (which `build.rs` compile-time checks via C++ `static_assert` against `highs_c_api.h`).
+const _: () = {
+    assert!(highs_abi::highs_status_ok_code() == K_HIGHS_STATUS_OK);
+    assert!(highs_abi::highs_status_warning_code() == K_HIGHS_STATUS_WARNING);
+    assert!(highs_abi::highs_var_type_continuous() == K_HIGHS_VAR_TYPE_CONTINUOUS);
+    assert!(highs_abi::highs_var_type_integer() == K_HIGHS_VAR_TYPE_INTEGER);
+    assert!(highs_abi::highs_model_status_optimal() == K_HIGHS_MODEL_STATUS_OPTIMAL);
+    assert!(highs_abi::highs_model_status_infeasible() == K_HIGHS_MODEL_STATUS_INFEASIBLE);
+    assert!(highs_abi::highs_matrix_format_rowwise() == K_HIGHS_MATRIX_FORMAT_ROWWISE);
+    assert!(highs_abi::highs_obj_sense_minimize() == K_HIGHS_OBJ_SENSE_MINIMIZE);
+    assert!(highs_abi::highs_max_string_length() == K_HIGHS_MAXIMUM_STRING_LENGTH);
 };
 
 /// Default HiGHS options whose values affect solver trajectories when not explicitly overridden
@@ -80,7 +96,7 @@ impl HighsHandle {
     }
 
     fn status_ok(code: c_int) -> bool {
-        code == K_HIGHS_STATUS_OK || code == K_HIGHS_STATUS_WARNING
+        highs_abi::highs_status_is_ok(code)
     }
 
     fn set_option(&mut self, name: &str, value: &MilpOptionValue) -> Result<(), MilpError> {
@@ -112,7 +128,7 @@ impl HighsHandle {
                 if Self::status_ok(type_rc) && opt_type == K_HIGHS_OPTION_TYPE_DOUBLE {
                     unsafe { Highs_setDoubleOptionValue(self.ptr, cname.as_ptr(), i as c_double) }
                 } else {
-                    let Ok(v) = c_int::try_from(i) else {
+                    let Ok(v) = highs_abi::narrow_c_int_option(i) else {
                         return Err(MilpError::InvalidOption {
                             name: name.to_owned(),
                             code: K_HIGHS_STATUS_ERROR,
@@ -214,8 +230,8 @@ impl HighsHandle {
                 Ok(MilpOptionValue::Float(v))
             }
             t if t == K_HIGHS_OPTION_TYPE_STRING => {
-                // HiGHS documents a 512-byte buffer (`kHighsMaximumStringLength`).
-                let mut buf = [0u8; 512];
+                // Buffer capacity is compile-time pinned to `kHighsMaximumStringLength` in `build.rs`.
+                let mut buf = [0u8; K_HIGHS_MAXIMUM_STRING_LENGTH];
                 let grc = unsafe {
                     Highs_getStringOptionValue(
                         self.ptr,
@@ -229,12 +245,12 @@ impl HighsHandle {
                         code: grc,
                     });
                 }
-                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
-                buf[end] = 0;
-                let s = CStr::from_bytes_until_nul(&buf)
-                    .map_err(|_| MilpError::SolverFailure(format!("non-NUL HiGHS string option {name}")))?
-                    .to_string_lossy()
-                    .into_owned();
+                let Some(nul_pos) = highs_abi::find_nul_terminator(&buf) else {
+                    return Err(MilpError::SolverFailure(format!(
+                        "non-NUL HiGHS string option {name}"
+                    )));
+                };
+                let s = String::from_utf8_lossy(&buf[..nul_pos]).into_owned();
                 Ok(MilpOptionValue::Str(s))
             }
             _ => Err(MilpError::InvalidOption {
@@ -255,75 +271,45 @@ impl Drop for HighsHandle {
     }
 }
 
-/// Validates every CSR slice length, monotonicity, column bound, and `c_int` conversion BEFORE
-/// crossing the HiGHS C FFI boundary.
-fn validate_problem_for_ffi(problem: &MilpProblem) -> Result<(c_int, c_int, c_int), MilpError> {
-    let num_col_usize = problem.width;
-    let num_row_usize = problem.row_lower.len();
-    let num_nz_usize = problem.row_data.len();
-
-    if problem.cost_vec.len() != num_col_usize
-        || problem.var_lower.len() != num_col_usize
-        || problem.var_upper.len() != num_col_usize
-        || problem.integrality.len() != num_col_usize
-    {
-        return Err(MilpError::SolverFailure(
-            "MILP column vector length mismatch".to_owned(),
-        ));
-    }
-    if problem.row_upper.len() != num_row_usize {
-        return Err(MilpError::SolverFailure(
-            "MILP row bound length mismatch".to_owned(),
-        ));
-    }
-    if problem.row_indices.len() != num_nz_usize {
-        return Err(MilpError::SolverFailure(
-            "MILP row_data / row_indices length mismatch".to_owned(),
-        ));
-    }
-    if problem.row_indptr.len() != num_row_usize + 1 {
-        return Err(MilpError::SolverFailure(
-            "MILP row_indptr length must equal num_row + 1".to_owned(),
-        ));
-    }
-    let num_col = c_int::try_from(num_col_usize)
-        .map_err(|_| MilpError::SolverFailure("MILP num_col exceeds c_int::MAX".to_owned()))?;
-    let num_row = c_int::try_from(num_row_usize)
-        .map_err(|_| MilpError::SolverFailure("MILP num_row exceeds c_int::MAX".to_owned()))?;
-    let num_nz = c_int::try_from(num_nz_usize)
-        .map_err(|_| MilpError::SolverFailure("MILP num_nz exceeds c_int::MAX".to_owned()))?;
-
-    if problem.row_indptr[0] != 0 || problem.row_indptr[num_row_usize] != num_nz {
-        return Err(MilpError::SolverFailure(
-            "MILP row_indptr endpoints disagree with num_nz".to_owned(),
-        ));
-    }
-    for r in 0..num_row_usize {
-        if problem.row_indptr[r] < 0 || problem.row_indptr[r] > problem.row_indptr[r + 1] {
-            return Err(MilpError::SolverFailure(
-                "MILP row_indptr is not monotone non-negative".to_owned(),
-            ));
+fn map_mip_abi_error(err: MipAbiError, width: usize) -> MilpError {
+    match err {
+        MipAbiError::NullHandle => {
+            MilpError::SolverFailure("Highs_create returned null handle".to_owned())
         }
-    }
-    for &col in &problem.row_indices {
-        if col < 0 || col >= num_col {
-            return Err(MilpError::SolverFailure(format!(
-                "MILP column index {col} out of range 0..{num_col}"
-            )));
-        }
-    }
-    if problem.cost_vec.iter().any(|v| !v.is_finite())
-        || problem.row_data.iter().any(|v| !v.is_finite())
-        || problem.var_lower.iter().any(|v| v.is_nan())
-        || problem.var_upper.iter().any(|v| v.is_nan())
-        || problem.row_lower.iter().any(|v| v.is_nan())
-        || problem.row_upper.iter().any(|v| v.is_nan())
-    {
-        return Err(MilpError::SolverFailure(
+        MipAbiError::NonFiniteOrNanData => MilpError::SolverFailure(
             "MILP contains non-finite objective/coefficients or NaN bounds".to_owned(),
-        ));
+        ),
+        MipAbiError::Csr(CsrAbiError::ColumnLengthMismatch) => {
+            MilpError::SolverFailure("MILP column vector length mismatch".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::RowBoundLengthMismatch) => {
+            MilpError::SolverFailure("MILP row bound length mismatch".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::RowDataIndicesLengthMismatch) => {
+            MilpError::SolverFailure("MILP row_data / row_indices length mismatch".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::IndptrLengthMismatch) => {
+            MilpError::SolverFailure("MILP row_indptr length must equal num_row + 1".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::NumColExceedsCInt) => {
+            MilpError::SolverFailure("MILP num_col exceeds c_int::MAX".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::NumRowExceedsCInt) => {
+            MilpError::SolverFailure("MILP num_row exceeds c_int::MAX".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::NumNzExceedsCInt) => {
+            MilpError::SolverFailure("MILP num_nz exceeds c_int::MAX".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::IndptrEndpointMismatch) => {
+            MilpError::SolverFailure("MILP row_indptr endpoints disagree with num_nz".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::IndptrNotMonotone) => {
+            MilpError::SolverFailure("MILP row_indptr is not monotone non-negative".to_owned())
+        }
+        MipAbiError::Csr(CsrAbiError::ColIndexOutOfRange(col)) => {
+            MilpError::SolverFailure(format!("MILP column index {col} out of range 0..{width}"))
+        }
     }
-    Ok((num_col, num_row, num_nz))
 }
 
 /// In-process HiGHS MILP oracle implementing [`rime_algebra::milp::MilpOracle`].
@@ -359,7 +345,6 @@ impl HighsOracle {
         options: &[(String, MilpOptionValue)],
         force_continuous: bool,
     ) -> Result<HighsRawSolution, MilpError> {
-        let (num_col, num_row, num_nz) = validate_problem_for_ffi(problem)?;
         let mut handle = HighsHandle::new()?;
         // Silence solver stdout/stderr by default unless caller explicitly overrides `disp`/`output_flag`.
         handle.set_option("output_flag", &MilpOptionValue::Bool(false))?;
@@ -367,94 +352,21 @@ impl HighsOracle {
             handle.set_option(k, v)?;
         }
 
-        let mut has_integer = false;
-        let integrality_c: Vec<c_int> = problem
-            .integrality
-            .iter()
-            .map(|&flag| {
-                if !force_continuous && flag != 0 {
-                    has_integer = true;
-                    K_HIGHS_VAR_TYPE_INTEGER
-                } else {
-                    K_HIGHS_VAR_TYPE_CONTINUOUS
-                }
-            })
-            .collect();
-
-        // HiGHS `Highs_passMip` expects `a_start` of length `num_row` (rowwise) and ignores the
-        // trailing `num_nz` entry in CSR `indptr`, plus valid non-null pointers even if `num_nz == 0`.
-        // Compile-time proof that `i32` and `c_int` are identical so CSR index slices pass directly.
-        const _: fn(&i32) -> &c_int = |x| x;
-        let dummy_i32: c_int = 0;
-        let dummy_f64: c_double = 0.0;
-        let a_start_ptr = if num_row > 0 {
-            problem.row_indptr.as_ptr().cast::<c_int>()
-        } else {
-            &dummy_i32 as *const c_int
+        let mip = HighsMipSlices {
+            width: problem.width,
+            cost_vec: &problem.cost_vec,
+            var_lower: &problem.var_lower,
+            var_upper: &problem.var_upper,
+            row_lower: &problem.row_lower,
+            row_upper: &problem.row_upper,
+            row_indptr: &problem.row_indptr,
+            row_indices: &problem.row_indices,
+            row_data: &problem.row_data,
+            integrality: &problem.integrality,
         };
-        let a_index_ptr = if num_nz > 0 {
-            problem.row_indices.as_ptr().cast::<c_int>()
-        } else {
-            &dummy_i32 as *const c_int
-        };
-        let a_value_ptr = if num_nz > 0 {
-            problem.row_data.as_ptr() as *const c_double
-        } else {
-            &dummy_f64 as *const c_double
-        };
-        let col_cost_ptr = if num_col > 0 {
-            problem.cost_vec.as_ptr() as *const c_double
-        } else {
-            &dummy_f64 as *const c_double
-        };
-        let col_lower_ptr = if num_col > 0 {
-            problem.var_lower.as_ptr() as *const c_double
-        } else {
-            &dummy_f64 as *const c_double
-        };
-        let col_upper_ptr = if num_col > 0 {
-            problem.var_upper.as_ptr() as *const c_double
-        } else {
-            &dummy_f64 as *const c_double
-        };
-        let row_lower_ptr = if num_row > 0 {
-            problem.row_lower.as_ptr() as *const c_double
-        } else {
-            &dummy_f64 as *const c_double
-        };
-        let row_upper_ptr = if num_row > 0 {
-            problem.row_upper.as_ptr() as *const c_double
-        } else {
-            &dummy_f64 as *const c_double
-        };
-        let integrality_ptr = if num_col > 0 {
-            integrality_c.as_ptr()
-        } else {
-            &dummy_i32 as *const c_int
-        };
-
-        // SAFETY: All slice lengths, CSR indptr monotonicity, and column index bounds were verified
-        // above by `validate_problem_for_ffi`; every pointer is valid for the declared length.
-        let pass_rc = unsafe {
-            Highs_passMip(
-                handle.ptr,
-                num_col,
-                num_row,
-                num_nz,
-                K_HIGHS_MATRIX_FORMAT_ROWWISE,
-                K_HIGHS_OBJ_SENSE_MINIMIZE,
-                0.0,
-                col_cost_ptr,
-                col_lower_ptr,
-                col_upper_ptr,
-                row_lower_ptr,
-                row_upper_ptr,
-                a_start_ptr,
-                a_index_ptr,
-                a_value_ptr,
-                integrality_ptr,
-            )
-        };
+        let (pass_rc, has_integer) =
+            highs_abi::pass_mip_checked(&mip, force_continuous, handle.ptr.cast::<u8>())
+                .map_err(|err| map_mip_abi_error(err, problem.width))?;
         if !HighsHandle::status_ok(pass_rc) {
             return Err(MilpError::SolverFailure(format!(
                 "Highs_passMip failed with status {pass_rc}"
@@ -464,16 +376,24 @@ impl HighsOracle {
         // SAFETY: `handle.ptr` holds the validated model passed above.
         let run_rc = unsafe { Highs_run(handle.ptr) };
         let model_status = unsafe { Highs_getModelStatus(handle.ptr) };
-        if model_status == K_HIGHS_MODEL_STATUS_INFEASIBLE {
-            return Err(MilpError::Infeasible(
-                "HiGHS proved the extraction model infeasible".to_owned(),
-            ));
-        }
-        if !HighsHandle::status_ok(run_rc) || model_status != K_HIGHS_MODEL_STATUS_OPTIMAL {
-            return Err(MilpError::NotOptimal {
-                status: model_status as i32,
-                message: format!("HiGHS run_rc={run_rc}, model_status={model_status}"),
-            });
+        match highs_abi::classify_run_outcome(run_rc, model_status) {
+            HighsRunOutcome::RunError => {
+                return Err(MilpError::SolverFailure(format!(
+                    "Highs_run failed: run_rc={run_rc}, model_status={model_status}"
+                )));
+            }
+            HighsRunOutcome::Infeasible => {
+                return Err(MilpError::Infeasible(
+                    "HiGHS proved the extraction model infeasible".to_owned(),
+                ));
+            }
+            HighsRunOutcome::NotOptimal => {
+                return Err(MilpError::NotOptimal {
+                    status: model_status as i32,
+                    message: format!("HiGHS run_rc={run_rc}, model_status={model_status}"),
+                });
+            }
+            HighsRunOutcome::Optimal => {}
         }
 
         let mut col_values = vec![0.0_f64; problem.width];
@@ -656,12 +576,51 @@ mod tests {
             Err(MilpError::InvalidOption { .. })
         ));
 
-        let mut nan_prob = infeasible;
+        let mut nan_prob = infeasible.clone();
         nan_prob.cost_vec[0] = f64::NAN;
         assert!(matches!(
             HighsOracle::global().solve(&nan_prob, &[]),
             Err(MilpError::SolverFailure(_))
         ));
+        let mut bad_indptr = infeasible.clone();
+        bad_indptr.row_indptr = vec![1, 0];
+        assert!(matches!(
+            HighsOracle::global().solve(&bad_indptr, &[]),
+            Err(MilpError::SolverFailure(_))
+        ));
+        let mut bad_col = infeasible;
+        bad_col.row_indices = vec![1];
+        assert!(matches!(
+            HighsOracle::global().solve(&bad_col, &[]),
+            Err(MilpError::SolverFailure(_))
+        ));
+        assert_eq!(highs_abi::find_nul_terminator(&[]), None);
+        assert_eq!(highs_abi::find_nul_terminator(&[b'x'; 512]), None);
+        assert_eq!(highs_abi::find_nul_terminator(b"on\0rest"), Some(2));
+        assert_eq!(
+            highs_abi::pack_integrality_c(&[0, 1], false),
+            (vec![K_HIGHS_VAR_TYPE_CONTINUOUS, K_HIGHS_VAR_TYPE_INTEGER], true)
+        );
+        assert_eq!(
+            highs_abi::pack_integrality_c(&[0, 1], true),
+            (vec![K_HIGHS_VAR_TYPE_CONTINUOUS, K_HIGHS_VAR_TYPE_CONTINUOUS], false)
+        );
+        assert_eq!(
+            highs_abi::classify_run_outcome(K_HIGHS_STATUS_WARNING, K_HIGHS_MODEL_STATUS_OPTIMAL),
+            HighsRunOutcome::Optimal
+        );
+        assert_eq!(
+            highs_abi::classify_run_outcome(K_HIGHS_STATUS_OK, K_HIGHS_MODEL_STATUS_INFEASIBLE),
+            HighsRunOutcome::Infeasible
+        );
+        assert_eq!(
+            highs_abi::classify_run_outcome(K_HIGHS_STATUS_ERROR, K_HIGHS_MODEL_STATUS_INFEASIBLE),
+            HighsRunOutcome::RunError
+        );
+        assert_eq!(
+            highs_abi::classify_run_outcome(99, K_HIGHS_MODEL_STATUS_OPTIMAL),
+            HighsRunOutcome::RunError
+        );
 
         let id1 = HighsOracle::global().identity(&[]).expect("identity");
         let id2 = HighsOracle::global().identity(&[]).expect("identity");

@@ -10,9 +10,11 @@ IEEE 754 model in rust/lean/Rime/Float/Model.lean, which generated files import 
 -lean-import option; it maps neither max nor min (either zero of
 a +0/-0 tie, each evaluation) nor to_bits. It also numbers a trait's parent clauses that name the same
 trait (core's ZeroablePrimitive, behind NonZero, has two Copy clauses), which upstream extracts as two
-fields of one name, and names no variable as a namespace of a global (a parameter `work` captured
-`work.spread`, which Lean read as its field). Delete it once an Aeneas release translates floats to a
-model with that semantics and does both.
+fields of one name, names no variable as a namespace of a global (a parameter `work` captured
+`work.spread`, which Lean read as its field), and emits `@[rime_discriminant ...]` (defined in
+rust/lean/Rime/Discriminant.lean) so discriminant instances are qualified by full type name instead of
+colliding at root `instDiscriminant<ShortName><Ty>` across crates. Delete it once an Aeneas release
+translates floats to a model with that semantics and fixes all three.
 
 diff -r a/src/Config.ml b/src/Config.ml
 --- a/src/Config.ml
@@ -293,6 +295,23 @@ diff -r a/src/extract/ExtractTypes.ml b/src/extract/ExtractTypes.ml
    | VChar _ | VFloat _ | VByteStr _ ->
        [%admit_raise] span
          "Float, string, non-ASCII chars and byte string literals are \
+@@ -1556,14 +1567,14 @@
+          if
+            List.for_all
+              (fun b -> b)
+              (List.mapi (fun i (v : variant) -> v.discriminant = i) variants)
+-         then [ "discriminant " ^ discr_ty ]
++         then [ "rime_discriminant " ^ discr_ty ]
+          else
+            [
+-             "discriminant " ^ discr_ty ^ " ["
++             "rime_discriminant " ^ discr_ty ^ " ["
+              ^ String.concat ","
+                  (List.map
+                     (fun (v : variant) -> string_of_int v.discriminant)
+                     variants)
+              ^ "]";
+            ]
 diff -r a/src/interp/InterpExpressions.ml b/src/interp/InterpExpressions.ml
 --- a/src/interp/InterpExpressions.ml
 +++ b/src/interp/InterpExpressions.ml

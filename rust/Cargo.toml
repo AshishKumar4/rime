@@ -25,7 +25,7 @@ thiserror = "2.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(charon)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(charon)', 'cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 all = "warn"

@@ -243,6 +243,7 @@ pub(crate) fn prepare_cmake_prefix_with_remover(
         remove_dir(&out_dir.join(rel))?;
     }
     remove_file_strict(&out_dir.join("highs_abi_check.c"))?;
+    remove_file_strict(&out_dir.join("highs_abi_check.cpp"))?;
     let entries = fs::read_dir(out_dir)
         .map_err(|e| format!("enumerate HiGHS out_dir {}: {e}", out_dir.display()))?;
     for entry in entries {

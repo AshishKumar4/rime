@@ -160,7 +160,9 @@ inline bool ValidateLayout(const std::vector<uint32_t>& layout,
     return false;
   }
   if (layout.empty()) {
-    if (allow_empty) return true;
+    if (allow_empty || (expected_rank.has_value() && *expected_rank == 0)) {
+      return true;
+    }
     err = "expected non-empty finalized layout";
     return false;
   }
@@ -294,8 +296,8 @@ class Writer {
   }
 
   bool WriteLayout(const std::vector<uint32_t>& layout, bool allow_empty,
-                   std::string& err) {
-    if (!ValidateLayout(layout, allow_empty, std::nullopt, err)) return false;
+                   std::optional<size_t> expected_rank, std::string& err) {
+    if (!ValidateLayout(layout, allow_empty, expected_rank, err)) return false;
     WriteU32(static_cast<uint32_t>(layout.size()));
     for (uint32_t axis : layout) {
       WriteU32(axis);
@@ -315,15 +317,14 @@ class Writer {
         err = "tensor rank exceeds cap";
         return false;
       }
-      if (!ValidateLayout(t.minor_to_major, allow_empty, t.dims.size(), err)) {
-        return false;
-      }
       WriteU8(static_cast<uint8_t>(t.dtype));
       WriteU32(static_cast<uint32_t>(t.dims.size()));
       for (uint64_t d : t.dims) {
         WriteU64(d);
       }
-      if (!WriteLayout(t.minor_to_major, allow_empty, err)) return false;
+      if (!WriteLayout(t.minor_to_major, allow_empty, t.dims.size(), err)) {
+        return false;
+      }
     }
     return true;
   }

@@ -1,0 +1,239 @@
+import Aeneas
+import RimeFacts.Funs
+import Rime.Canon.Slices
+import Rime.Float.Order
+
+/-!
+# A flat regression tree's walk
+
+`RegressionTree::fault` finds the first node a tree cannot stand on; a tree without one is laid out
+for `RegressionTree::predict`: its root exists, every value is finite, a leaf names no right child,
+and an internal node reads a feature below the tree's width and names children after it and
+before its end. On such a tree, given that many features, `predict` reaches a leaf, never indexing
+past a node or a feature, and returns its finite value. A boosted member adds its trees' leaves to a
+finite base score: the sum may overflow to an infinity, but never becomes NaN, so the ensemble's
+clip of it is a number within the clip's bounds.
+-/
+
+open Aeneas Aeneas.Std Result rime_facts
+open Rime.Canon (if_pos' if_neg' scalar_eq_of_val)
+
+namespace Rime.Facts
+
+instance : Inhabited gbdt.TreeNode :=
+  ⟨{ feature := 0#u16, left := 0#u16, right := 0#u16, value := IEEEFloat.zero false }⟩
+
+instance : Inhabited gbdt.RegressionTree := ⟨{ nodes := alloc.vec.Vec.new gbdt.TreeNode }⟩
+
+/-- Node `k` of `t` is one a walk over `d` features stands on: its value finite; a leaf
+(`left = 0`) names no right child; an internal node reads a feature below `d` and names children
+after it and before the last node. -/
+def NodeOk (t : gbdt.RegressionTree) (d k : ℕ) : Prop :=
+  (t.nodes.val[k]!).value.isFinite = true ∧
+  ((t.nodes.val[k]!).left.val = 0 → (t.nodes.val[k]!).right.val = 0) ∧
+  ((t.nodes.val[k]!).left.val ≠ 0 →
+    (t.nodes.val[k]!).feature.val < d ∧ k < (t.nodes.val[k]!).left.val ∧
+    k < (t.nodes.val[k]!).right.val ∧ (t.nodes.val[k]!).left.val < t.nodes.length ∧
+    (t.nodes.val[k]!).right.val < t.nodes.length)
+
+/-- A tree a walk over `d` features stands on: a root, and every node one (`NodeOk`). -/
+def TreeOk (t : gbdt.RegressionTree) (d : ℕ) : Prop :=
+  0 < t.nodes.length ∧ ∀ k < t.nodes.length, NodeOk t d k
+
+/-- `node_fault(node, idx, n, d)`: where it finds no fault, `node`, at `idx` of `n`, is one a walk
+over `d` features stands on. -/
+theorem node_fault_spec (node : gbdt.TreeNode) (idx n d : Std.Usize) :
+    gbdt.node_fault node idx n d ⦃ o => o = none →
+      node.value.isFinite = true ∧ (node.left.val = 0 → node.right.val = 0) ∧
+      (node.left.val ≠ 0 → node.feature.val < d.val ∧ idx.val < node.left.val ∧
+        idx.val < node.right.val ∧ node.left.val < n.val ∧ node.right.val < n.val) ⦄ := by
+  unfold gbdt.node_fault
+  have hl := core.convert.num.FromUsizeU16.from_val_eq node.left
+  have hr := core.convert.num.FromUsizeU16.from_val_eq node.right
+  have hf := core.convert.num.FromUsizeU16.from_val_eq node.feature
+  simp only [lift, bind_ok, core.f64.is_finite]
+  split_ifs with h1 h2 h3 h4 h5 h6 h7 h8 <;>
+    simp only [WP.spec_ok, reduceCtorEq, false_implies]
+  · -- a leaf naming no right child
+    intro _
+    have h0 : node.left.val = 0 := by simpa [hl] using congrArg UScalar.val h2
+    have hr0 : node.right.val = 0 := by
+      simp only [bne_iff_ne, ne_eq, not_not] at h3
+      simpa [hr] using congrArg UScalar.val h3
+    exact ⟨h1, fun _ => hr0, fun h => absurd h0 h⟩
+  · -- an internal node whose feature and children are in range
+    intro _
+    have h0 : node.left.val ≠ 0 := fun h => h2 (scalar_eq_of_val (by simp [hl, h]))
+    refine ⟨h1, fun h => absurd h h0, fun _ => ⟨?_, ?_, ?_, ?_, ?_⟩⟩ <;> scalar_tac
+
+/-- `fault`'s loop: the nodes before `idx` are ones a walk stands on, unless a fault is found. -/
+theorem tree_fault_loop_spec (t : gbdt.RegressionTree) (d n : Std.Usize)
+    (hn : n.val = t.nodes.length) :
+    gbdt.RegressionTree.fault_loop t.nodes d n none 0#usize ⦃ r => r = none →
+      ∀ k < t.nodes.length, NodeOk t d.val k ⦄ := by
+  unfold gbdt.RegressionTree.fault_loop
+  have hnl : t.nodes.length = t.nodes.val.length := rfl
+  apply loop.spec_decr_nat
+    (fun (st : Option (Std.Usize × gbdt.TreeFault) × Std.Usize) =>
+      (if st.1.isNone then 1 else 0) + (n.val - st.2.val))
+    (fun st => st.2.val ≤ n.val ∧ (st.1 = none → ∀ k < st.2.val, NodeOk t d.val k))
+  · rintro ⟨found, idx⟩ ⟨hidx, hall⟩
+    dsimp only at hidx hall
+    unfold gbdt.RegressionTree.fault_loop.body
+    cases found with
+    | some f =>
+      simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte,
+        WP.spec_ok]
+      intro h; cases h
+    | none =>
+      simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
+      by_cases hlt : idx.val < n.val
+      swap
+      · rw [if_neg' (by scalar_tac), WP.spec_ok]
+        intro _ k hk
+        exact hall rfl k (by omega)
+      rw [if_pos' (by scalar_tac)]
+      step with alloc.vec.Vec.index_usize_spec as ⟨tn, htn⟩
+      step with node_fault_spec tn idx n d as ⟨o, ho⟩
+      cases o with
+      | none =>
+        simp only
+        step as ⟨idx1, hidx1⟩
+        refine ⟨by omega, fun _ k hk => ?_, by simp only [Option.isNone_none, ↓reduceIte]; omega⟩
+        by_cases hkj : k = idx.val
+        · obtain ⟨hfin, hleaf, hint⟩ := ho rfl
+          have htk : t.nodes.val[k]! = tn := by
+            rw [hkj, getElem!_pos t.nodes.val idx.val (by omega), htn]
+          unfold NodeOk
+          rw [htk]
+          refine ⟨hfin, hleaf, fun h => ?_⟩
+          obtain ⟨h1, h2, h3, h4, h5⟩ := hint h
+          exact ⟨h1, by omega, by omega, by omega, by omega⟩
+        · exact hall rfl k (by omega)
+      | some why =>
+        simp only [WP.spec_ok]
+        exact ⟨hidx, ⟨fun h => absurd h (by simp), by simp⟩⟩
+  · exact ⟨by simp, fun _ k hk => absurd hk (by simp)⟩
+
+/-- `RegressionTree::fault(d)`: where it finds no fault, the tree is one a walk over `d` features
+stands on. -/
+theorem tree_fault_spec (t : gbdt.RegressionTree) (d : Std.Usize) :
+    gbdt.RegressionTree.fault t d ⦃ r => r = none → TreeOk t d.val ⦄ := by
+  unfold gbdt.RegressionTree.fault
+  simp only
+  have hlen : (alloc.vec.Vec.len t.nodes).val = t.nodes.length := alloc.vec.Vec.len_val t.nodes
+  by_cases h0 : t.nodes.length = 0
+  · rw [if_pos' (scalar_eq_of_val (by simp [h0]))]
+    simp [WP.spec_ok]
+  · rw [if_neg' (fun h => h0 (by simpa [hlen] using congrArg UScalar.val h))]
+    apply WP.spec_mono (tree_fault_loop_spec t d (alloc.vec.Vec.len t.nodes) hlen)
+    intro r hr hnone
+    exact ⟨by omega, hr hnone⟩
+
+/-- `predict`'s loop: from a node of a tree a walk stands on, over enough features, it reaches a
+leaf and returns the tree's nodes and the leaf's index. -/
+theorem tree_predict_loop_spec (t : gbdt.RegressionTree) (d : ℕ) (features : Slice F64)
+    (ht : TreeOk t d) (hd : d ≤ features.length) (idx : Std.Usize)
+    (hidx : idx.val < t.nodes.length) :
+    gbdt.RegressionTree.predict_loop t features idx ⦃ r =>
+      r.1 = t.nodes ∧ r.2.val < t.nodes.length ∧ (t.nodes.val[r.2.val]!).left.val = 0 ⦄ := by
+  unfold gbdt.RegressionTree.predict_loop
+  have hnl : t.nodes.length = t.nodes.val.length := rfl
+  apply loop.spec_decr_nat (fun (i : Std.Usize) => t.nodes.length - i.val)
+    (fun i => i.val < t.nodes.length)
+  · intro i hi
+    unfold gbdt.RegressionTree.predict_loop.body
+    step with alloc.vec.Vec.index_usize_spec as ⟨tn, htn⟩
+    have htk : t.nodes.val[i.val]! = tn := by rw [getElem!_pos t.nodes.val i.val (by omega), htn]
+    have hok := ht.2 i.val hi
+    unfold NodeOk at hok
+    rw [htk] at hok
+    obtain ⟨_, _, hint⟩ := hok
+    by_cases hleaf : tn.left.val = 0
+    · rw [if_neg' (by
+        rw [bne_iff_ne, ne_eq, not_not]
+        exact scalar_eq_of_val (by simp [hleaf]))]
+      simp only [WP.spec_ok]
+      exact ⟨trivial, hi, by rw [htk]; exact hleaf⟩
+    rw [if_pos' (by rw [bne_iff_ne]; intro h; apply hleaf; rw [h]; rfl)]
+    obtain ⟨hfeat, hl, hr, hln, hrn⟩ := hint hleaf
+    have hfv := core.convert.num.FromUsizeU16.from_val_eq tn.feature
+    simp only [lift, bind_ok]
+    step with Slice.index_usize_spec as ⟨fl, hfl⟩
+    apply WP.spec_bind (Pₘ := fun (u : Std.U16) => i.val < u.val ∧ u.val < t.nodes.length)
+    · split
+      · simp only [WP.spec_ok]; exact ⟨hl, hln⟩
+      · simp only [WP.spec_ok]; exact ⟨hr, hrn⟩
+    intro u ⟨hu1, hu2⟩
+    have huv := core.convert.num.FromUsizeU16.from_val_eq u
+    simp only [WP.spec_ok]
+    exact ⟨by rw [huv]; exact hu2, by rw [huv]; omega⟩
+  · exact hidx
+
+/-- `RegressionTree::predict(features)`: on a tree a walk over `d` features stands on, given at
+least `d` features, it indexes no node or feature out of range, ends, and returns a leaf's value,
+which is finite. -/
+theorem tree_predict_spec (t : gbdt.RegressionTree) (d : ℕ) (features : Slice F64)
+    (ht : TreeOk t d) (hd : d ≤ features.length) :
+    gbdt.RegressionTree.predict t features ⦃ v => ∃ k < t.nodes.length,
+      (t.nodes.val[k]!).left.val = 0 ∧ v = (t.nodes.val[k]!).value ∧ v.isFinite = true ⦄ := by
+  unfold gbdt.RegressionTree.predict
+  have hnl : t.nodes.length = t.nodes.val.length := rfl
+  apply WP.spec_bind (tree_predict_loop_spec t d features ht hd 0#usize (by simpa using ht.1))
+  rintro ⟨v, idx⟩ ⟨hv, hidx, hleaf⟩
+  obtain rfl : v = t.nodes := hv
+  change idx.val < t.nodes.length at hidx
+  change (t.nodes.val[idx.val]!).left.val = 0 at hleaf
+  step with alloc.vec.Vec.index_usize_spec as ⟨tn, htn⟩
+  have htk : t.nodes.val[idx.val]! = tn := by
+    rw [getElem!_pos t.nodes.val idx.val (by omega), htn]
+  refine ⟨idx.val, hidx, hleaf, by rw [htk], ?_⟩
+  rw [← htk]
+  exact (ht.2 idx.val hidx).1
+
+
+/-- `GbdtMember::predict`'s loop: from a non-NaN sum, adding the leaves of trees a walk over `d`
+features stands on, given that many features, it indexes no tree out of range and ends on a sum
+that is not NaN (finite leaves only push an overflowed sum further, never against itself). -/
+theorem member_predict_loop_spec (trees : alloc.vec.Vec gbdt.RegressionTree) (d : ℕ)
+    (features : Slice F64) (ht : ∀ k < trees.length, TreeOk (trees.val[k]!) d)
+    (hd : d ≤ features.length) (out : F64) (hout : out.isNaN = false) (i : Std.Usize)
+    (hi : i.val ≤ trees.length) :
+    gbdt.GbdtMember.predict_loop trees features out i ⦃ v => v.isNaN = false ⦄ := by
+  unfold gbdt.GbdtMember.predict_loop
+  have hlen : (alloc.vec.Vec.len trees).val = trees.length := alloc.vec.Vec.len_val trees
+  apply loop.spec_decr_nat (fun (p : F64 × Std.Usize) => trees.length - p.2.val)
+    (fun p => p.1.isNaN = false ∧ p.2.val ≤ trees.length)
+  · rintro ⟨o, j⟩ ⟨ho, hj⟩
+    dsimp only at ho hj ⊢
+    unfold gbdt.GbdtMember.predict_loop.body
+    by_cases hlt : j.val < trees.length
+    swap
+    · rw [if_neg' (by scalar_tac), WP.spec_ok]
+      exact ho
+    rw [if_pos' (by scalar_tac)]
+    step with alloc.vec.Vec.index_usize_spec as ⟨rt, hrt⟩
+    have hrk : trees.val[j.val]! = rt := by
+      rw [getElem!_pos trees.val j.val (by scalar_tac), hrt]
+    apply WP.spec_bind (tree_predict_spec rt d features (hrk ▸ ht j.val hlt) hd)
+    rintro fl ⟨_, _, _, _, hfin⟩
+    have hsum := IEEEFloat.add_isNaN_of_finite (by decide : 0 < binary64.top) ho hfin
+    step
+    refine ⟨hsum, ?_, ?_⟩ <;> scalar_tac
+  · exact ⟨hout, hi⟩
+
+/-- `GbdtMember::predict(features)`: on a member whose base score is finite and whose trees a walk
+over `d` features stands on, given that many features, it indexes no tree, node or feature out of
+range, ends, and returns a sum that is not NaN. -/
+theorem member_predict_spec (m : gbdt.GbdtMember) (d : ℕ) (features : Slice F64)
+    (hbase : m.base_score.isFinite = true)
+    (ht : ∀ k < m.trees.length, TreeOk (m.trees.val[k]!) d) (hd : d ≤ features.length) :
+    gbdt.GbdtMember.predict m features ⦃ v => v.isNaN = false ⦄ := by
+  unfold gbdt.GbdtMember.predict
+  have hbaseN : m.base_score.isNaN = false := by
+    simp only [IEEEFloat.isFinite, bne_iff_ne, ne_eq] at hbase
+    simp [IEEEFloat.isNaN, hbase]
+  exact member_predict_loop_spec m.trees d features ht hd m.base_score hbaseN 0#usize
+    (by simp)
+
+end Rime.Facts

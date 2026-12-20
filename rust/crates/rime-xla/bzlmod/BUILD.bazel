@@ -1,0 +1,30 @@
+# Bazel BUILD file for the @rime_xla static archive published by AshishKumar4/rime
+# (lib/librime_xla.a + include/rime_xla.h + include/rime_xla_wire.hpp).
+
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_import(
+    name = "rime_xla_archive",
+    static_library = "lib/librime_xla.a",
+)
+
+cc_library(
+    name = "rime_xla",
+    hdrs = [
+        "include/rime_xla.h",
+        "include/rime_xla_wire.hpp",
+    ],
+    includes = ["include"],
+    linkopts = select({
+        "@platforms//os:linux": [
+            "-lpthread",
+            "-ldl",
+            "-lm",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [":rime_xla_archive"],
+)

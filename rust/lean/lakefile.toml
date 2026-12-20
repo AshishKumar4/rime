@@ -24,3 +24,7 @@ srcDir = "Generated"
 [[lean_lib]]
 name = "RimeAlgebra"
 srcDir = "Generated"
+
+[[lean_lib]]
+name = "RimeXla"
+srcDir = "Generated"

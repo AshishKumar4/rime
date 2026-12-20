@@ -750,6 +750,179 @@ def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
     then ok (core.f64.from_bits exact.QUIET_NAN_BITS)
     else ok self.non_finite
 
+/-- [rime_facts::gbdt::node_fault]:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 455:0-472:1 -/
+def gbdt.node_fault
+  (node : gbdt.TreeNode) (idx : Std.Usize) (n : Std.Usize)
+  (feature_dim : Std.Usize) :
+  Result (Option gbdt.TreeFault)
+  := do
+  let left ← lift (core.convert.num.FromUsizeU16.from node.left)
+  let right ← lift (core.convert.num.FromUsizeU16.from node.right)
+  let b ← lift (core.f64.is_finite node.value)
+  if b
+  then
+    if left = 0#usize
+    then
+      if right != 0#usize
+      then ok (some gbdt.TreeFault.LeafRight)
+      else ok none
+    else
+      let i ← lift (core.convert.num.FromUsizeU16.from node.feature)
+      if i >= feature_dim
+      then ok (some gbdt.TreeFault.Child)
+      else
+        if left <= idx
+        then ok (some gbdt.TreeFault.Child)
+        else
+          if right <= idx
+          then ok (some gbdt.TreeFault.Child)
+          else
+            if left >= n
+            then ok (some gbdt.TreeFault.Child)
+            else if right >= n
+                 then ok (some gbdt.TreeFault.Child)
+                 else ok none
+  else ok (some gbdt.TreeFault.NonFinite)
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]: loop body 0:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 485:8-490:9
+    Visibility: public -/
+@[rust_loop_body]
+def gbdt.RegressionTree.fault_loop.body
+  (v : alloc.vec.Vec gbdt.TreeNode) (feature_dim : Std.Usize) (n : Std.Usize)
+  (found : Option (Std.Usize × gbdt.TreeFault)) (idx : Std.Usize) :
+  Result (ControlFlow ((Option (Std.Usize × gbdt.TreeFault)) × Std.Usize)
+    (Option (Std.Usize × gbdt.TreeFault)))
+  := do
+  let b := core.option.Option.is_none found
+  if b
+  then
+    if idx < n
+    then
+      let tn ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          gbdt.TreeNode) v idx
+      let o ← gbdt.node_fault tn idx n feature_dim
+      match o with
+      | none => let idx1 ← idx + 1#usize
+                ok (cont (found, idx1))
+      | some why => ok (cont (some (idx, why), idx))
+    else ok (done found)
+  else ok (done found)
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]: loop 0:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 485:8-490:9
+    Visibility: public -/
+@[rust_loop]
+def gbdt.RegressionTree.fault_loop
+  (v : alloc.vec.Vec gbdt.TreeNode) (feature_dim : Std.Usize) (n : Std.Usize)
+  (found : Option (Std.Usize × gbdt.TreeFault)) (idx : Std.Usize) :
+  Result (Option (Std.Usize × gbdt.TreeFault))
+  := do
+  loop
+    (fun (found1, idx1) => gbdt.RegressionTree.fault_loop.body v feature_dim n
+      found1 idx1)
+    (found, idx)
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 478:4-492:5
+    Visibility: public -/
+def gbdt.RegressionTree.fault
+  (self : gbdt.RegressionTree) (feature_dim : Std.Usize) :
+  Result (Option (Std.Usize × gbdt.TreeFault))
+  := do
+  let n := alloc.vec.Vec.len self.nodes
+  if n = 0#usize
+  then ok (some (0#usize, gbdt.TreeFault.Empty))
+  else gbdt.RegressionTree.fault_loop self.nodes feature_dim n none 0#usize
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]: loop body 0:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 517:8-524:9
+    Visibility: public -/
+@[rust_loop_body]
+def gbdt.RegressionTree.predict_loop.body
+  (self : gbdt.RegressionTree) (features : Slice F64) (idx : Std.Usize) :
+  Result (ControlFlow Std.Usize ((alloc.vec.Vec gbdt.TreeNode) × Std.Usize))
+  := do
+  let tn ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice gbdt.TreeNode)
+      self.nodes idx
+  if tn.left != 0#u16
+  then
+    let i ← lift (core.convert.num.FromUsizeU16.from tn.feature)
+    let fl ← Slice.index_usize features i
+    let i1 ← if fl <= tn.value
+               then ok tn.left
+               else ok tn.right
+    let idx1 ← lift (core.convert.num.FromUsizeU16.from i1)
+    ok (cont idx1)
+  else ok (done (self.nodes, idx))
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]: loop 0:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 517:8-524:9
+    Visibility: public -/
+@[rust_loop]
+def gbdt.RegressionTree.predict_loop
+  (self : gbdt.RegressionTree) (features : Slice F64) (idx : Std.Usize) :
+  Result ((alloc.vec.Vec gbdt.TreeNode) × Std.Usize)
+  := do
+  loop
+    (fun idx1 => gbdt.RegressionTree.predict_loop.body self features idx1)
+    idx
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 515:4-526:5
+    Visibility: public -/
+def gbdt.RegressionTree.predict
+  (self : gbdt.RegressionTree) (features : Slice F64) : Result F64 := do
+  let (v, idx) ← gbdt.RegressionTree.predict_loop self features 0#usize
+  let tn ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice gbdt.TreeNode) v
+      idx
+  ok tn.value
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]: loop body 0:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 554:8-557:9
+    Visibility: public -/
+@[rust_loop_body]
+def gbdt.GbdtMember.predict_loop.body
+  (v : alloc.vec.Vec gbdt.RegressionTree) (features : Slice F64) (out : F64)
+  (i : Std.Usize) :
+  Result (ControlFlow (F64 × Std.Usize) F64)
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let rt ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        gbdt.RegressionTree) v i
+    let fl ← gbdt.RegressionTree.predict rt features
+    let i2 ← i + 1#usize
+    ok (cont (IEEEFloat.add out fl, i2))
+  else ok (done out)
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]: loop 0:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 554:8-557:9
+    Visibility: public -/
+@[rust_loop]
+def gbdt.GbdtMember.predict_loop
+  (v : alloc.vec.Vec gbdt.RegressionTree) (features : Slice F64) (out : F64)
+  (i : Std.Usize) :
+  Result F64
+  := do
+  loop
+    (fun (out1, i1) => gbdt.GbdtMember.predict_loop.body v features out1 i1)
+    (out, i)
+
+/-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]:
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 551:4-559:5
+    Visibility: public -/
+@[reducible]
+def gbdt.GbdtMember.predict
+  (self : gbdt.GbdtMember) (features : Slice F64) : Result F64 := do
+  gbdt.GbdtMember.predict_loop self.trees features self.base_score 0#usize
+
 /-- [rime_facts::{rime_facts::TargetSm}::from_u16]:
     Source: 'crates/rime-facts/src/lib.rs', lines 111:4-139:5
     Visibility: public -/

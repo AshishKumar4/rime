@@ -37,11 +37,14 @@ uint32_t rime_xla_abi_version(void);
 
 /* Plans lowering of one stablehlo.composite region inside XLA:GPU's HLO pass.
  *
- * - req_ptr/req_len: canonical binary RegionPlanRequest (magic "RXPL").
+ * - req_ptr/req_len: canonical binary RegionPlanRequest (magic "RXPL"). When
+ *   req_len > 0, [req_ptr, req_ptr + req_len) must be readable for the call
+ *   and disjoint from out_plan and out_err.
  * - out_plan: receives canonical RegionPlanResponse (magic "RXPR") on OK;
- *   zeroed on entry and on non-OK return. Must not be NULL.
+ *   zeroed on entry and on non-OK return. Must not be NULL or overlap out_err.
  * - out_err: optional (may be NULL). Receives UTF-8 diagnostic bytes on
- *   DECLINED or error; zeroed on entry and on OK return.
+ *   DECLINED or error; zeroed on entry and on OK return. Must not overlap
+ *   out_plan.
  */
 int32_t rime_xla_plan_region(const uint8_t* req_ptr,
                              size_t req_len,
@@ -52,10 +55,12 @@ int32_t rime_xla_plan_region(const uint8_t* req_ptr,
  * into a verified PTX or CUBIN payload + CustomKernelThunk launch metadata.
  *
  * - req_ptr/req_len: canonical binary CompileKernelRequest (magic "RXCK").
+ *   When req_len > 0, [req_ptr, req_ptr + req_len) must be readable for the
+ *   call and disjoint from out_kernel and out_err.
  * - out_kernel: receives canonical CompileKernelResponse (magic "RXKR") on OK;
- *   zeroed on entry and on non-OK return. Must not be NULL.
+ *   zeroed on entry and on non-OK return. Must not be NULL or overlap out_err.
  * - out_err: optional (may be NULL). Receives UTF-8 diagnostic bytes on error;
- *   zeroed on entry and on OK return.
+ *   zeroed on entry and on OK return. Must not overlap out_kernel.
  */
 int32_t rime_xla_compile_kernel(const uint8_t* req_ptr,
                                 size_t req_len,

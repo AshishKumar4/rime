@@ -1,0 +1,655 @@
+// rime-ffi's registry answering one schedule key K across two persistent cache roots
+// (`lookup_schedule_ref_verified`, `install_schedule_ref`, `set_persistent_cache_location`).
+//
+// `spock check rust/spock/backing.spock` grades every model below.
+//
+// The process maps K to an image, holds images verified in memory, and has one root active. A
+// root holds K's `.rimeref` naming an image, and each image's `.rimekb` and `.rimecubin` (one
+// flag: both files). A lookup of a mapped K answers the mapped image; where the registry counts K
+// backed in the active root it touches no file, else it reads the root and writes K through where
+// the root does not hold it. A lookup of an unmapped K reads the root's ref and resolves its
+// image. Another process may change a root that is not active; the active root is this process's
+// alone between switches.
+//
+// Two threads publish K, P to I1 and Q to I2, and a lookup of unmapped K may run beside them. A
+// publication snapshots the active root and writes its image's files there; later it writes K's
+// ref into that root and commits: K mapped, and counted backed unless a switch came since the
+// snapshot (that activation is gone). Withdrawing (round 8), every ref write first drops the
+// active activation's count for K, whichever root it writes. A ref write may fail before or after
+// its rename (including an external-writer handoff into that root during the failure): under
+// REF_COMMITS (`UNMAP_ON_FAILURE`, registry.rs:351-386) any failed ref write unconditionally drops
+// the in-memory mapping so the next lookup recovers read-only from disk instead of writing a stale
+// mapping over a visible ref. A cold lookup reads the ref and then commits what it read, likewise.
+// Ordered (`REF_COMMITS`), each holds the commit lock from its ref write or read to its commit, as
+// do lookups that read or write the root for a mapped K (one step here); switches, clears and
+// installs take no part in it.
+type Root =
+    | A
+    | B
+
+type Image =
+    | NoImage
+    | I1
+    | I2
+
+type Writer =
+    | P
+    | Q
+
+const ROOTS: Set<Root>;
+const IMAGES: Set<Image>;
+// Backing is every (root, image) the process ever counted, kept across switches (round 5);
+// else it is what the active activation counted, dropped on every switch.
+const HISTORICAL: Bool;
+// A ref read from a root resolves only with its image's files in that root; else an image held in
+// memory serves it.
+const ROOT_LOCAL: Bool;
+const WRITERS: Set<Writer>;
+// Publications, and lookups of a mapped K that read or write the root, hold the commit lock.
+const ORDERED_PUBLISH: Bool;
+// Cold lookups hold the commit lock from their read to their commit.
+const ORDERED_RESOLVE: Bool;
+// Every ref write first withdraws the active activation's count for K.
+const WITHDRAW: Bool;
+// A ref write may fail (before or after its rename, optionally with an external writer handoff).
+const FAILURES: Bool;
+// Any failed ref write unconditionally drops the in-memory mapping under REF_COMMITS so the next
+// lookup recovers read-only from disk rather than writing a stale mapping over a visible ref.
+const UNMAP_ON_FAILURE: Bool;
+
+struct State {
+    active: Root,
+    mapped: Image,
+    held: Map<Image, Bool>,
+    ref_in: Map<Root, Image>,
+    files1: Map<Root, Bool>,
+    files2: Map<Root, Bool>,
+    // Per activation: the image K is counted backed with in the active root.
+    backed: Image,
+    // Historical: (root, image) pairs counted backed.
+    seen1: Map<Root, Bool>,
+    seen2: Map<Root, Bool>,
+    // The last step's lookup: what it answered (NoImage: the step was no lookup), whether it
+    // wrote, whether the root held K's ref to that image and its files before, and whether a
+    // failed ref write is still awaiting read-only recovery in this activation.
+    answer: Image,
+    wrote: Bool,
+    held_before: Bool,
+    after_failure: Bool,
+    // A writer that snapshotted its root and has not written K's ref; one that wrote it and has
+    // not committed; the root it snapshotted; and whether a switch came since. The image a cold
+    // lookup read and has not committed (NoImage: none in flight), likewise.
+    captured: Map<Writer, Bool>,
+    pending: Map<Writer, Bool>,
+    root_of: Map<Writer, Root>,
+    stale: Map<Writer, Bool>,
+    reading: Image,
+    reading_stale: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            active: A,
+            mapped: NoImage,
+            held: {i -> false for i in IMAGES},
+            ref_in: {r -> NoImage for r in ROOTS},
+            files1: {r -> false for r in ROOTS},
+            files2: {r -> false for r in ROOTS},
+            backed: NoImage,
+            seen1: {r -> false for r in ROOTS},
+            seen2: {r -> false for r in ROOTS},
+            answer: NoImage,
+            wrote: false,
+            held_before: false,
+            after_failure: false,
+            captured: {w -> false for w in WRITERS},
+            pending: {w -> false for w in WRITERS},
+            root_of: {w -> A for w in WRITERS},
+            stale: {w -> false for w in WRITERS},
+            reading: NoImage,
+            reading_stale: false,
+        }
+    }
+
+    // No ordered step holds the commit lock.
+    fn lock_free(self) -> Bool {
+        (
+            !ORDERED_PUBLISH
+            || all w in WRITERS {
+                !self.pending[w]
+            }
+        )
+        && (!ORDERED_RESOLVE || self.reading == NoImage)
+    }
+
+    // The image writer `w` publishes K to.
+    fn target(self, w: Writer) -> Image {
+        match w {
+            P => I1,
+            _ => I2,
+        }
+    }
+
+    // Root `r` holds image `i`'s record and CUBIN (`i` an image, not NoImage, here and below).
+    fn has(self, r: Root, i: Image) -> Bool {
+        match i {
+            I1 => self.files1[r],
+            _ => self.files2[r],
+        }
+    }
+
+    // Root `r` holds K's ref to `i` and `i`'s files: a fresh reader of `r` resolves K to `i`.
+    fn holds(self, r: Root, i: Image) -> Bool {
+        i != NoImage && self.ref_in[r] == i && self.has(r, i)
+    }
+
+    fn counted(self, i: Image) -> Bool {
+        if HISTORICAL {
+            match i {
+                I1 => self.seen1[self.active],
+                _ => self.seen2[self.active],
+            }
+        } else {
+            self.backed == i
+        }
+    }
+
+    // K counted backed with `i` in the active root.
+    fn count(self, i: Image) -> State {
+        if HISTORICAL {
+            match i {
+                I1 => Self {
+                    ..self,
+                    seen1: self.seen1.update(self.active, true),
+                },
+                _ => Self {
+                    ..self,
+                    seen2: self.seen2.update(self.active, true),
+                },
+            }
+        } else {
+            Self {
+                ..self,
+                backed: i,
+            }
+        }
+    }
+
+    // `i`'s record and CUBIN published durably into root `r`.
+    fn filed_in(self, r: Root, i: Image) -> State {
+        match i {
+            I1 => Self {
+                ..self,
+                files1: self.files1.update(r, true),
+            },
+            _ => Self {
+                ..self,
+                files2: self.files2.update(r, true),
+            },
+        }
+    }
+
+    // `i`'s files, then K's ref to `i`, published durably into the active root.
+    fn written(self, i: Image) -> State {
+        Self {
+            ..self.filed_in(self.active, i),
+            ref_in: self.ref_in.update(self.active, i),
+        }
+    }
+
+    // The active activation's count for K dropped before a ref write, where withdrawing.
+    fn withdrawn(self) -> State {
+        if WITHDRAW {
+            Self {
+                ..self,
+                backed: NoImage,
+            }
+        } else {
+            self
+        }
+    }
+
+    // A step other than a lookup: nothing answered (preserves `after_failure` until a clean
+    // commit, read-only recovery, activation switch, or cache clear resets it).
+    fn quiet(self) -> State {
+        Self {
+            ..self,
+            answer: NoImage,
+            wrote: false,
+            held_before: false,
+        }
+    }
+
+    // `install_entry`: the image verified in memory and its files published into the active root.
+    action install(self, i: Image) -> State {
+        let s = Self {
+            ..self,
+            held: self.held.update(i, true),
+        };
+        match i {
+            I1 => Self {
+                ..s,
+                files1: s.files1.update(s.active, true),
+            }.quiet(),
+            _ => Self {
+                ..s,
+                files2: s.files2.update(s.active, true),
+            }.quiet(),
+        }
+    }
+
+    // `install_bundle`: the image verified in memory only.
+    action restore(self, i: Image) -> State {
+        Self {
+            ..self,
+            held: self.held.update(i, true),
+        }.quiet()
+    }
+
+    // `install_schedule_ref(K, i)`: the active root snapshotted and `i`'s files written there.
+    action capture(self, w: Writer) -> State {
+        let i = self.target(w);
+        require !self.captured[w] && !self.pending[w];
+        require self.held[i] || self.has(self.active, i);
+        Self {
+            ..self,
+            held: self.held.update(i, true),
+            captured: self.captured.update(w, true),
+            root_of: self.root_of.update(w, self.active),
+            stale: self.stale.update(w, false),
+        }.filed_in(self.active, i).quiet()
+    }
+
+    // Then K's ref to `i` written into the snapshotted root.
+    action write_ref(self, w: Writer) -> State {
+        let i = self.target(w);
+        let r = self.root_of[w];
+        require self.captured[w] && self.lock_free();
+        Self {
+            ..self.withdrawn(),
+            ref_in: self.ref_in.update(r, i),
+            captured: self.captured.update(w, false),
+            pending: self.pending.update(w, true),
+        }.quiet()
+    }
+
+    // Then K mapped to `i`, and counted backed if the snapshotted activation is still active.
+    action commit_ref(self, w: Writer) -> State {
+        let i = self.target(w);
+        require self.pending[w];
+        let s = Self {
+            ..self,
+            mapped: i,
+            pending: self.pending.update(w, false),
+            after_failure: false,
+        }.quiet();
+        if self.stale[w] { s } else { s.count(i) }
+    }
+
+    // A ref write errs before its rename: backing withdrawn, mapping dropped when UNMAP_ON_FAILURE.
+    action fail_before_ref(self, w: Writer) -> State {
+        require FAILURES && self.captured[w];
+        require self.lock_free();
+        let s = Self {
+            ..self.withdrawn(),
+            captured: self.captured.update(w, false),
+            after_failure: true,
+        }.quiet();
+        if UNMAP_ON_FAILURE { Self { ..s, mapped: NoImage } } else { s }
+    }
+
+    // Or the ref write errs after its rename (a failed directory sync): nothing counted, and the
+    // in-memory mapping is dropped unconditionally under REF_COMMITS when UNMAP_ON_FAILURE.
+    action fail_ref(self, w: Writer) -> State {
+        require FAILURES && self.pending[w];
+        let s = Self {
+            ..self,
+            pending: self.pending.update(w, false),
+            after_failure: true,
+        }.quiet();
+        if UNMAP_ON_FAILURE { Self { ..s, mapped: NoImage } } else { s }
+    }
+
+    // External-writer handoff during a failed post-rename ref write (registry.rs:1794): another
+    // publisher persists image `ext` and its ref into the writer's root before the error returns.
+    action fail_ref_external(self, w: Writer, ext: Image) -> State {
+        let r = self.root_of[w];
+        require FAILURES && self.pending[w];
+        let s = Self {
+            ..self.filed_in(r, ext),
+            ref_in: self.ref_in.update(r, ext),
+            pending: self.pending.update(w, false),
+            after_failure: true,
+        }.quiet();
+        if UNMAP_ON_FAILURE { Self { ..s, mapped: NoImage } } else { s }
+    }
+
+    // `set_persistent_cache_location`: a new activation, which has counted nothing.
+    action switch(self, r: Root) -> State {
+        require r != self.active;
+        let s = Self {
+            ..self,
+            active: r,
+            after_failure: false,
+            stale: {w -> self.stale[w] || self.captured[w] || self.pending[w] for w in WRITERS},
+            reading_stale: self.reading_stale || self.reading != NoImage,
+        }.quiet();
+        if HISTORICAL {
+            s
+        } else {
+            Self {
+                ..s,
+                backed: NoImage,
+            }
+        }
+    }
+
+    // `clear`: memory and every count dropped.
+    action clear(self) -> State {
+        Self {
+            ..self,
+            mapped: NoImage,
+            held: {i -> false for i in IMAGES},
+            backed: NoImage,
+            after_failure: false,
+            seen1: {r -> false for r in ROOTS},
+            seen2: {r -> false for r in ROOTS},
+        }.quiet()
+    }
+
+    // Another process removes K's ref, or an image's files, from a root this process is not using.
+    action drop_ref(self, r: Root) -> State {
+        require r != self.active;
+        Self {
+            ..self,
+            ref_in: self.ref_in.update(r, NoImage),
+        }.quiet()
+    }
+
+    action drop_files(self, r: Root, i: Image) -> State {
+        require r != self.active;
+        match i {
+            I1 => Self {
+                ..self,
+                files1: self.files1.update(r, false),
+            }.quiet(),
+            _ => Self {
+                ..self,
+                files2: self.files2.update(r, false),
+            }.quiet(),
+        }
+    }
+
+    // A lookup of mapped K that touches no file: K counted backed with its image.
+    action lookup_counted(self) -> State {
+        let i = self.mapped;
+        require i != NoImage && self.counted(i);
+        Self {
+            ..self,
+            answer: i,
+            wrote: false,
+            held_before: self.holds(self.active, i),
+            after_failure: false,
+        }
+    }
+
+    // A lookup of mapped K that reads the root first and finds it holding K (per activation).
+    action lookup_checked(self) -> State {
+        let i = self.mapped;
+        require !HISTORICAL && i != NoImage && !self.counted(i) && self.holds(self.active, i);
+        require self.lock_free();
+        Self {
+            ..self,
+            answer: i,
+            wrote: false,
+            held_before: true,
+            after_failure: false,
+        }.count(i)
+    }
+
+    // A lookup of mapped K that writes it through: where the root does not hold it, or, counting
+    // historically, wherever K is not counted. The image comes from memory or the root's files.
+    action lookup_written(self) -> State {
+        let i = self.mapped;
+        require i != NoImage && !self.counted(i);
+        require HISTORICAL || !self.holds(self.active, i);
+        require self.held[i] || self.has(self.active, i);
+        require self.lock_free();
+        Self {
+            ..self.withdrawn(),
+            held: self.held.update(i, true),
+            answer: i,
+            wrote: true,
+            held_before: self.holds(self.active, i),
+        }.written(i).count(i)
+    }
+
+    // Or its ref write errs after the rename: the root holds K's ref to `i`, nothing is counted,
+    // the mapping is dropped when UNMAP_ON_FAILURE, and the lookup answers nothing.
+    action lookup_write_failed(self) -> State {
+        let i = self.mapped;
+        require FAILURES && i != NoImage && !self.counted(i);
+        require HISTORICAL || !self.holds(self.active, i);
+        require self.held[i] || self.has(self.active, i);
+        require self.lock_free();
+        let s = Self {
+            ..self.withdrawn(),
+            held: self.held.update(i, true),
+            after_failure: true,
+        }.written(i).quiet();
+        if UNMAP_ON_FAILURE { Self { ..s, mapped: NoImage } } else { s }
+    }
+
+    // A lookup of unmapped K, first step: the root's ref read, its image resolved with the
+    // root's files, or, unless ROOT_LOCAL, with an image held in memory.
+    action read_ref(self) -> State {
+        let i = self.ref_in[self.active];
+        require self.reading == NoImage && self.mapped == NoImage && self.lock_free();
+        require i != NoImage && (self.has(self.active, i) || (!ROOT_LOCAL && self.held[i]));
+        Self {
+            ..self,
+            held: self.held.update(i, true),
+            reading: i,
+            reading_stale: false,
+        }.quiet()
+    }
+
+    // Its second: K mapped to what it read, and, in the activation it read in, counted backed
+    // and answered.
+    action resolve_commit(self) -> State {
+        let i = self.reading;
+        require i != NoImage;
+        let s = Self {
+            ..self,
+            mapped: i,
+            reading: NoImage,
+            after_failure: false,
+        }.quiet();
+        if self.reading_stale {
+            s
+        } else {
+            Self {
+                ..s,
+                answer: i,
+                held_before: self.holds(self.active, i),
+            }.count(i)
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any i in IMAGES { self.install(i), self.restore(i), },
+            any w in WRITERS {
+                self.capture(w),
+                self.write_ref(w),
+                self.commit_ref(w),
+                self.fail_before_ref(w),
+                self.fail_ref(w),
+                any i in IMAGES {
+                    self.fail_ref_external(w, i)
+                },
+            },
+            self.read_ref(),
+            self.resolve_commit(),
+            any r in ROOTS {
+                self.switch(r),
+                self.drop_ref(r),
+                any i in IMAGES {
+                    self.drop_files(r, i)
+                },
+            },
+            self.clear(),
+            self.lookup_counted(),
+            self.lookup_checked(),
+            self.lookup_written(),
+            self.lookup_write_failed(),
+        }
+    }
+
+    // No publication or cold lookup is between its first step and its commit.
+    fn settled(self) -> Bool {
+        self.reading == NoImage
+        && all w in WRITERS {
+            !self.pending[w]
+        }
+    }
+
+    // A lookup's answer is what a fresh reader of the active root resolves K to. (While a
+    // publication is in flight, a lookup may answer the image committed before it, which the root
+    // no longer names: it returned before the publication did.)
+    fn answer_held(self) -> Bool {
+        !self.settled() || self.answer == NoImage || self.holds(self.active, self.answer)
+    }
+
+    // A lookup writes only where the root did not already hold K's ref and image.
+    fn no_needless_write(self) -> Bool {
+        !self.wrote || !self.held_before
+    }
+
+    // Once every publication and lookup has returned, K counted backed with its mapped image is
+    // what the active root's ref names: a warm lookup, touching no file, answers what a cold one
+    // resolves.
+    fn backed_held(self) -> Bool {
+        !self.settled()
+        || self.mapped == NoImage
+        || !self.counted(self.mapped)
+        || self.holds(self.active, self.mapped)
+    }
+    // After a failed ref write, the next lookup recovers read-only without writing a stale mapping
+    // over disk (registry.rs:384, :1767-1810).
+    fn no_stale_write_after_failure(self) -> Bool {
+        !self.wrote || !self.after_failure
+    }
+}
+
+// Backing per activation, and a ref from disk resolved by its root's files: every answer is the
+// active root's, no lookup rewrites what the root holds, and recovery after a failed ref write
+// is strictly read-only.
+model activation_backing {
+    const ROOTS = {A, B};
+    const IMAGES = {I1, I2};
+    const HISTORICAL = false;
+    const ROOT_LOCAL = true;
+    const WRITERS = {P, Q};
+    const ORDERED_PUBLISH = true;
+    const ORDERED_RESOLVE = true;
+    const WITHDRAW = true;
+    const FAILURES = true;
+    const UNMAP_ON_FAILURE = true;
+    init = State::init;
+    next = State::next;
+    hidden = [];
+    invariants = [
+        State::answer_held,
+        State::no_needless_write,
+        State::backed_held,
+        State::no_stale_write_after_failure,
+    ];
+    properties = [];
+    deadlock = false;
+}
+
+// Round 5's historical backing: K published into A counts as backed there for good. Another
+// process clears A's ref while B is active; back in A, the lookup answers from memory, touching no
+// file, though A no longer resolves K (and likewise where A came to name another image).
+model historical_backing {
+    ..activation_backing;
+    const FAILURES = false;
+    const HISTORICAL = true;
+    invariants = [State::answer_held];
+    expect = invariant(State::answer_held);
+}
+
+// Historical backing rewrites a root that already holds K: after `clear`, a root K was published
+// into earlier is counted again only by writing it.
+model historical_rewrites {
+    ..activation_backing;
+    const FAILURES = false;
+    const HISTORICAL = true;
+    invariants = [State::no_needless_write];
+    expect = invariant(State::no_needless_write);
+}
+
+// Round 5's cold path: K's ref in A resolves with the image a restored bundle holds in memory,
+// though A lost the image's files while B was active.
+model memory_trusting_cold_path {
+    ..activation_backing;
+    const FAILURES = false;
+    const ROOT_LOCAL = false;
+    invariants = [State::answer_held];
+    expect = invariant(State::answer_held);
+}
+
+// Round 6's publication: P writes K -> I1 and pauses; Q writes K -> I2 and commits; P commits.
+// Both returned, K is counted backed with I1, and the root names I2.
+model racing_publications {
+    ..activation_backing;
+    const FAILURES = false;
+    const ORDERED_PUBLISH = false;
+    invariants = [State::backed_held];
+    expect = invariant(State::backed_held);
+}
+
+// Round 6's cold lookup: it reads K -> I1 and pauses; Q publishes K -> I2; the lookup commits I1,
+// counted backed while the root names I2.
+model racing_resolution {
+    ..activation_backing;
+    const FAILURES = false;
+    const ORDERED_RESOLVE = false;
+    invariants = [State::backed_held];
+    expect = invariant(State::backed_held);
+}
+
+// Round 7, which kept the active activation's count across ref writes from activations gone: Q
+// snapshots A and pauses; across switches to B (where P snapshots B) and back to A, a lookup
+// counts K -> I1 in A's new activation. Q writes I2 into A and commits, uncounted; P writes into B
+// and maps K back to I1. K is mapped to and counted with I1 while A names I2.
+model stale_publication {
+    ..activation_backing;
+    const WITHDRAW = false;
+    const FAILURES = false;
+    invariants = [State::backed_held];
+    expect = invariant(State::backed_held);
+}
+
+// Round 7 on one root: K -> I1 counted; publishing I2 renames its ref into place and errs. The
+// count for I1 stands while the root names I2.
+model failed_handoff {
+    ..activation_backing;
+    const ROOTS = {A};
+    const WITHDRAW = false;
+    const UNMAP_ON_FAILURE = false;
+    invariants = [State::backed_held];
+    expect = invariant(State::backed_held);
+}
+
+// Round 8 on one root: withdrawing the count without dropping `mapped` leaves K mapped to stale
+// I1 after write_ref(I2) -> fail_ref; the next lookup writes stale I1 over visible I2.
+model retained_mapping_on_failure {
+    ..activation_backing;
+    const ROOTS = {A};
+    const UNMAP_ON_FAILURE = false;
+    invariants = [State::no_stale_write_after_failure];
+    expect = invariant(State::no_stale_write_after_failure);
+}

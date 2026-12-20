@@ -280,6 +280,29 @@ theorem encode_isNaN (s : Bool) {m : ℕ} (hm1 : m ≤ 2 ^ (f.m + 1)) (q : ℤ) 
       rw [Nat.mod_eq_of_lt (by omega)]
       omega
 
+/-- Rounding makes no NaN. -/
+theorem round_isNaN (q : ℚ) (z : Bool) (htop : 0 < f.top) :
+    (round q z : IEEEFloat f).isNaN = false := by
+  unfold round
+  split_ifs with hq
+  · simp only [zero, isNaN, ofFields_fracField, Nat.zero_mod, bne_self_eq_false, Bool.and_false]
+  · exact encode_isNaN _ (rne_scaled_le (abs_pos.mpr hq)) _
+      (by unfold quantum; exact le_max_right _ _) htop
+
+/-- A sum with a finite addend is NaN only where the other addend is: an infinite one passes
+through, and finite ones round. -/
+theorem add_isNaN_of_finite {x y : IEEEFloat f} (htop : 0 < f.top) (hx : x.isNaN = false)
+    (hy : y.isFinite = true) : (add x y).isNaN = false := by
+  simp only [isFinite, bne_iff_ne, ne_eq] at hy
+  have hyN : y.isNaN = false := by simp [isNaN, hy]
+  have hyI : y.isInf = false := by simp [isInf, hy]
+  unfold add
+  simp only [hx, hyN, hyI, Bool.or_self, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  split_ifs
+  · exact hx
+  · simp only [zero, isNaN, ofFields_fracField, Nat.zero_mod, bne_self_eq_false, Bool.and_false]
+  · exact round_isNaN _ _ htop
+
 /-- A nonzero unsigned count is a positive `f64`, above every zero. -/
 theorem zero_lt_ofUScalar {ty : UScalarTy} {z : F64} (hz : z.isZero = true) (x : UScalar ty)
     (h : x.val ≠ 0) : z < ofUScalar binary64 x := by

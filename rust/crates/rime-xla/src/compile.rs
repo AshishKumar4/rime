@@ -17,14 +17,169 @@ use rime_ptx::leaf::{
 use rime_ptx::ptxas::assemble_ptx;
 
 use crate::plan::{
-    COMPOSITE_GEMM_BF16_LEAF, check_bf16_matrix_byte_bounds, supports_bf16_gemm_leaf,
-    validated_gemm_leaf_grid_dims,
+    COMPOSITE_GEMM_BF16_LEAF, check_bf16_matrix_byte_bounds, driver_ptx_supports_target,
+    supports_bf16_gemm_leaf, validated_gemm_leaf_grid_dims,
 };
 use crate::XlaError;
 use crate::wire::{
     AccumulateMode, BufferBinding, CompileKernelRequest, CompileKernelResponse,
-    CompiledKernelPayload, Dtype, KernelMetrics, KernelPlan, OutputAlias,
+    CompiledKernelPayload, Dtype, KernelMetrics, KernelPlan, OutputAlias, TensorDesc,
 };
+
+/// Validated physical layouts for finalized BF16 GEMM operands `A` and `B`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizedGemmLayouts {
+    pub a_col_major: bool,
+    pub b_col_major: bool,
+}
+
+/// Allocation-free fault returned by [`validate_finalized_gemm_contract`] (shared by production
+/// compilation and Aeneas Lean 4 soundness proofs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GemmContractFault {
+    OperandCountMismatch,
+    ResultCountMismatch,
+    OperandAMismatch,
+    OperandBMismatch,
+    ResultCMismatch,
+    OperandCinMismatch,
+    MissingOrInvalidAccumulateAlias,
+    ForbiddenNonAccumulateAlias,
+    UnsupportedLayoutA,
+    UnsupportedLayoutB,
+    UnsupportedLayoutC,
+    UnsupportedLayoutCin,
+}
+
+/// Parses a finalized 2D `minor_to_major` layout: `[1, 0]` => row-major (`false`),
+/// `[0, 1]` => column-major (`true`).
+pub const fn parse_2d_col_major_opt(layout: &[u32]) -> Option<bool> {
+    if layout.len() == 2 {
+        if layout[0] == 1 && layout[1] == 0 {
+            Some(false)
+        } else if layout[0] == 0 && layout[1] == 1 {
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn tensor_matches_bf16_2d(desc: &TensorDesc, rows: u64, cols: u64) -> bool {
+    match desc.dtype {
+        Dtype::Bf16 => desc.dims.len() == 2 && desc.dims[0] == rows && desc.dims[1] == cols,
+        _ => false,
+    }
+}
+
+/// Pure finalized-tensor and buffer-alias contract verifier for `GemmBf16Leaf`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_finalized_gemm_contract(
+    operands: &[TensorDesc],
+    results: &[TensorDesc],
+    output_aliases: &[OutputAlias],
+    m: u64,
+    n: u64,
+    k: u64,
+    transpose_a: bool,
+    transpose_b: bool,
+    accumulate: AccumulateMode,
+) -> Result<FinalizedGemmLayouts, GemmContractFault> {
+    let has_acc = !matches!(accumulate, AccumulateMode::None);
+    let expected_operands = if has_acc { 3usize } else { 2usize };
+    if operands.len() != expected_operands {
+        return Err(GemmContractFault::OperandCountMismatch);
+    }
+    if results.len() != 1 {
+        return Err(GemmContractFault::ResultCountMismatch);
+    }
+
+    let (a_rows, a_cols) = if transpose_a { (k, m) } else { (m, k) };
+    let (b_rows, b_cols) = if transpose_b { (n, k) } else { (k, n) };
+    if !tensor_matches_bf16_2d(&operands[0], a_rows, a_cols) {
+        return Err(GemmContractFault::OperandAMismatch);
+    }
+    if !tensor_matches_bf16_2d(&operands[1], b_rows, b_cols) {
+        return Err(GemmContractFault::OperandBMismatch);
+    }
+    if !tensor_matches_bf16_2d(&results[0], m, n) {
+        return Err(GemmContractFault::ResultCMismatch);
+    }
+
+    if has_acc {
+        if !tensor_matches_bf16_2d(&operands[2], m, n) {
+            return Err(GemmContractFault::OperandCinMismatch);
+        }
+        if output_aliases.len() != 1
+            || output_aliases[0].result_index != 0
+            || output_aliases[0].operand_index != 2
+        {
+            return Err(GemmContractFault::MissingOrInvalidAccumulateAlias);
+        }
+    } else if !output_aliases.is_empty() {
+        return Err(GemmContractFault::ForbiddenNonAccumulateAlias);
+    }
+
+    let a_col_major = match parse_2d_col_major_opt(&operands[0].minor_to_major) {
+        Some(v) => v,
+        None => return Err(GemmContractFault::UnsupportedLayoutA),
+    };
+    let b_col_major = match parse_2d_col_major_opt(&operands[1].minor_to_major) {
+        Some(v) => v,
+        None => return Err(GemmContractFault::UnsupportedLayoutB),
+    };
+    match parse_2d_col_major_opt(&results[0].minor_to_major) {
+        Some(false) => {}
+        _ => return Err(GemmContractFault::UnsupportedLayoutC),
+    }
+    if has_acc {
+        match parse_2d_col_major_opt(&operands[2].minor_to_major) {
+            Some(false) => {}
+            _ => return Err(GemmContractFault::UnsupportedLayoutCin),
+        }
+    }
+
+    Ok(FinalizedGemmLayouts {
+        a_col_major,
+        b_col_major,
+    })
+}
+
+/// Derives the 64-byte zero-padded [`GemmLeafMeta`] by folding physical col-major layouts XOR
+/// logical transposes into mutually-exclusive accumulation/transpose flags.
+#[allow(clippy::too_many_arguments)]
+pub const fn derive_gemm_leaf_meta(
+    m: u64,
+    n: u64,
+    k: u64,
+    transpose_a: bool,
+    transpose_b: bool,
+    accumulate: AccumulateMode,
+    a_col_major: bool,
+    b_col_major: bool,
+) -> GemmLeafMeta {
+    let phys_trans_a = transpose_a ^ a_col_major;
+    let phys_trans_b = transpose_b ^ b_col_major;
+    let acc_flag = match accumulate {
+        AccumulateMode::None => 0u32,
+        AccumulateMode::InplaceFp32 => FLAG_ACCUMULATE_INPLACE,
+        AccumulateMode::ResidualBf16 => FLAG_ACCUMULATE_BF16_ROUNDED,
+    };
+    let ta_flag = if phys_trans_a { FLAG_TRANSPOSE_A } else { 0u32 };
+    let tb_flag = if phys_trans_b { FLAG_TRANSPOSE_B } else { 0u32 };
+    GemmLeafMeta {
+        m,
+        n,
+        k,
+        lda: if phys_trans_a { m } else { k },
+        ldb: if phys_trans_b { k } else { n },
+        ldc: n,
+        flags: acc_flag | ta_flag | tb_flag,
+        _pad: [0, 0, 0],
+    }
+}
 
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
@@ -75,136 +230,41 @@ fn compile_gemm_bf16_leaf(
     check_bf16_matrix_byte_bounds(m, n, k, COMPOSITE_GEMM_BF16_LEAF)?;
     let grid_dims = validated_gemm_leaf_grid_dims(m, n).map_err(XlaError::Verification)?;
     if req.ptxas_path.is_none()
-        && let Some((min_maj, min_min)) = target_sm.min_ptx_isa()
-        && (req.target.driver_ptx_major != 0 || req.target.driver_ptx_minor != 0)
-        && (
-            u32::from(req.target.driver_ptx_major),
-            u32::from(req.target.driver_ptx_minor),
-        ) < (min_maj, min_min)
+        && !driver_ptx_supports_target(
+            target_sm,
+            req.target.driver_ptx_major,
+            req.target.driver_ptx_minor,
+        )
     {
+        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
         return Err(XlaError::Verification(format!(
             "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
             req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
         )));
     }
-    let has_acc = accumulate != AccumulateMode::None;
-    let expected_operands = if has_acc { 3 } else { 2 };
-    if req.operands.len() != expected_operands {
-        return Err(XlaError::InvalidContract {
-            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
-            detail: format!(
-                "expected {expected_operands} finalized operands (accumulate={accumulate:?}), got {}",
-                req.operands.len()
-            ),
-        });
-    }
-    if req.results.len() != 1 {
-        return Err(XlaError::InvalidContract {
-            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
-            detail: format!(
-                "expected 1 finalized result, got {}",
-                req.results.len()
-            ),
-        });
-    }
-
-    let expected_a = if transpose_a { [k, m] } else { [m, k] };
-    let expected_b = if transpose_b { [n, k] } else { [k, n] };
-    let expected_c = [m, n];
-    for (label, desc, want) in [
-        ("operand 0 (A)", &req.operands[0], expected_a),
-        ("operand 1 (B)", &req.operands[1], expected_b),
-        ("result 0 (C)", &req.results[0], expected_c),
-    ] {
-        if desc.dtype != Dtype::Bf16 || desc.dims.as_slice() != want {
-            return Err(XlaError::InvalidContract {
-                composite: COMPOSITE_GEMM_BF16_LEAF.into(),
-                detail: format!(
-                    "finalized {label} ({:?} {:?}) does not match plan (Bf16 {:?})",
-                    desc.dtype, desc.dims, want
-                ),
-            });
-        }
-    }
-    if has_acc {
-        let cin = &req.operands[2];
-        if cin.dtype != Dtype::Bf16 || cin.dims.as_slice() != expected_c {
-            return Err(XlaError::InvalidContract {
-                composite: COMPOSITE_GEMM_BF16_LEAF.into(),
-                detail: format!(
-                    "finalized operand 2 (C_in) ({:?} {:?}) does not match plan (Bf16 {:?})",
-                    cin.dtype, cin.dims, expected_c
-                ),
-            });
-        }
-        let expected_alias = OutputAlias {
-            result_index: 0,
-            operand_index: 2,
-        };
-        if req.output_aliases.as_slice() != [expected_alias] {
-            return Err(XlaError::InvalidContract {
-                composite: COMPOSITE_GEMM_BF16_LEAF.into(),
-                detail: format!(
-                    "in-place accumulation requires exact alias [result 0 -> operand 2], got {:?}",
-                    req.output_aliases
-                ),
-            });
-        }
-    } else if !req.output_aliases.is_empty() {
-        return Err(XlaError::InvalidContract {
-            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
-            detail: format!(
-                "non-accumulating kernel forbids output aliases, got {:?}",
-                req.output_aliases
-            ),
-        });
-    }
-
-    let a_col_major = parse_2d_col_major(&req.operands[0].minor_to_major, "operand 0 (A)")?;
-    let b_col_major = parse_2d_col_major(&req.operands[1].minor_to_major, "operand 1 (B)")?;
-    let c_col_major = parse_2d_col_major(&req.results[0].minor_to_major, "result 0 (C)")?;
-    if c_col_major {
-        return Err(XlaError::UnsupportedLayout(
-            "result 0 (C) requires row-major [1, 0] layout".into(),
-        ));
-    }
-    if has_acc {
-        let cin_col_major =
-            parse_2d_col_major(&req.operands[2].minor_to_major, "operand 2 (C_in)")?;
-        if cin_col_major {
-            return Err(XlaError::UnsupportedLayout(
-                "aliased operand 2 (C_in) must match result 0 row-major [1, 0] layout".into(),
-            ));
-        }
-    }
-
-    // Physical col-major [0, 1] storage of a 2D tensor is algebraically equivalent to transposing
-    // its logical axes, so fold physical layout XOR logical transpose directly into kernel flags
-    // with zero extra copy thunks.
-    let phys_trans_a = transpose_a ^ a_col_major;
-    let phys_trans_b = transpose_b ^ b_col_major;
-    let mut flags = match accumulate {
-        AccumulateMode::None => 0u32,
-        AccumulateMode::InplaceFp32 => FLAG_ACCUMULATE_INPLACE,
-        AccumulateMode::ResidualBf16 => FLAG_ACCUMULATE_BF16_ROUNDED,
-    };
-    if phys_trans_a {
-        flags |= FLAG_TRANSPOSE_A;
-    }
-    if phys_trans_b {
-        flags |= FLAG_TRANSPOSE_B;
-    }
-
-    let meta = GemmLeafMeta {
+    let layouts = validate_finalized_gemm_contract(
+        &req.operands,
+        &req.results,
+        &req.output_aliases,
         m,
         n,
         k,
-        lda: if phys_trans_a { m } else { k },
-        ldb: if phys_trans_b { k } else { n },
-        ldc: n,
-        flags,
-        _pad: [0; 3],
-    };
+        transpose_a,
+        transpose_b,
+        accumulate,
+    )
+    .map_err(|fault| map_contract_fault(fault, req, m, n, k, transpose_a, transpose_b, accumulate))?;
+
+    let meta = derive_gemm_leaf_meta(
+        m,
+        n,
+        k,
+        transpose_a,
+        transpose_b,
+        accumulate,
+        layouts.a_col_major,
+        layouts.b_col_major,
+    );
 
     let symbol_hash = gemm_symbol_digest(target_sm, meta);
     let symbol_hex = to_hex(&symbol_hash);
@@ -303,13 +363,105 @@ fn compile_gemm_bf16_leaf(
     })
 }
 
-fn parse_2d_col_major(layout: &[u32], label: &str) -> Result<bool, XlaError> {
-    match layout {
-        [1, 0] => Ok(false),
-        [0, 1] => Ok(true),
-        other => Err(XlaError::UnsupportedLayout(format!(
-            "{label} requires 2D layout [1, 0] or [0, 1], got {other:?}"
-        ))),
+#[allow(clippy::too_many_arguments)]
+fn map_contract_fault(
+    fault: GemmContractFault,
+    req: &CompileKernelRequest,
+    m: u64,
+    n: u64,
+    k: u64,
+    transpose_a: bool,
+    transpose_b: bool,
+    accumulate: AccumulateMode,
+) -> XlaError {
+    let expected_operands = if accumulate != AccumulateMode::None { 3 } else { 2 };
+    let expected_a = if transpose_a { [k, m] } else { [m, k] };
+    let expected_b = if transpose_b { [n, k] } else { [k, n] };
+    let expected_c = [m, n];
+    match fault {
+        GemmContractFault::OperandCountMismatch => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "expected {expected_operands} finalized operands (accumulate={accumulate:?}), got {}",
+                req.operands.len()
+            ),
+        },
+        GemmContractFault::ResultCountMismatch => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!("expected 1 finalized result, got {}", req.results.len()),
+        },
+        GemmContractFault::OperandAMismatch => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "finalized operand 0 (A) ({:?} {:?}) does not match plan (Bf16 {:?})",
+                req.operands[0].dtype, req.operands[0].dims, expected_a
+            ),
+        },
+        GemmContractFault::OperandBMismatch => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "finalized operand 1 (B) ({:?} {:?}) does not match plan (Bf16 {:?})",
+                req.operands[1].dtype, req.operands[1].dims, expected_b
+            ),
+        },
+        GemmContractFault::ResultCMismatch => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "finalized result 0 (C) ({:?} {:?}) does not match plan (Bf16 {:?})",
+                req.results[0].dtype, req.results[0].dims, expected_c
+            ),
+        },
+        GemmContractFault::OperandCinMismatch => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "finalized operand 2 (C_in) ({:?} {:?}) does not match plan (Bf16 {:?})",
+                req.operands[2].dtype, req.operands[2].dims, expected_c
+            ),
+        },
+        GemmContractFault::MissingOrInvalidAccumulateAlias => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "in-place accumulation requires exact alias [result 0 -> operand 2], got {:?}",
+                req.output_aliases
+            ),
+        },
+        GemmContractFault::ForbiddenNonAccumulateAlias => XlaError::InvalidContract {
+            composite: COMPOSITE_GEMM_BF16_LEAF.into(),
+            detail: format!(
+                "non-accumulating kernel forbids output aliases, got {:?}",
+                req.output_aliases
+            ),
+        },
+        GemmContractFault::UnsupportedLayoutA => XlaError::UnsupportedLayout(format!(
+            "operand 0 (A) requires 2D layout [1, 0] or [0, 1], got {:?}",
+            req.operands[0].minor_to_major
+        )),
+        GemmContractFault::UnsupportedLayoutB => XlaError::UnsupportedLayout(format!(
+            "operand 1 (B) requires 2D layout [1, 0] or [0, 1], got {:?}",
+            req.operands[1].minor_to_major
+        )),
+        GemmContractFault::UnsupportedLayoutC => {
+            if req.results[0].minor_to_major == [0, 1] {
+                XlaError::UnsupportedLayout("result 0 (C) requires row-major [1, 0] layout".into())
+            } else {
+                XlaError::UnsupportedLayout(format!(
+                    "result 0 (C) requires 2D layout [1, 0] or [0, 1], got {:?}",
+                    req.results[0].minor_to_major
+                ))
+            }
+        }
+        GemmContractFault::UnsupportedLayoutCin => {
+            if req.operands[2].minor_to_major == [0, 1] {
+                XlaError::UnsupportedLayout(
+                    "aliased operand 2 (C_in) must match result 0 row-major [1, 0] layout".into(),
+                )
+            } else {
+                XlaError::UnsupportedLayout(format!(
+                    "operand 2 (C_in) requires 2D layout [1, 0] or [0, 1], got {:?}",
+                    req.operands[2].minor_to_major
+                ))
+            }
+        }
     }
 }
 
