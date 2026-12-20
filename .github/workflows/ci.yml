@@ -16,6 +16,11 @@ on:
       - "README.md"
       - "docs/**"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run all 4 OSes (linux-x86_64, linux-aarch64, macos-arm64, windows-amd64)"
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       upload_artifacts:
@@ -24,6 +29,9 @@ on:
       expected_version:
         type: string
         default: ""
+      full_matrix:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -33,38 +41,71 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  matrix:
+    name: Select platform matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.pick.outputs.include }}
+    steps:
+      - name: Emit fast Linux-only matrix on feature branches and full 4-OS matrix on main/releases
+        id: pick
+        env:
+          FULL_MATRIX: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_call' || inputs.full_matrix == true }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          linux_x64 = {
+              "name": "linux-x86_64",
+              "os": "ubuntu-latest",
+              "is_linux": True,
+              "is_unix": True,
+              "glibc": "2.28",
+              "macosx_target": "",
+          }
+          full = [
+              linux_x64,
+              {
+                  "name": "linux-aarch64",
+                  "os": "ubuntu-24.04-arm",
+                  "is_linux": True,
+                  "is_unix": True,
+                  "glibc": "2.28",
+                  "macosx_target": "",
+              },
+              {
+                  "name": "macos-arm64",
+                  "os": "macos-15",
+                  "is_linux": False,
+                  "is_unix": True,
+                  "glibc": "",
+                  "macosx_target": "14.0",
+              },
+              {
+                  "name": "windows-amd64",
+                  "os": "windows-latest",
+                  "is_linux": False,
+                  "is_unix": False,
+                  "glibc": "",
+                  "macosx_target": "",
+              },
+          ]
+          chosen = full if os.environ.get("FULL_MATRIX") == "true" else [linux_x64]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"include={json.dumps(chosen)}\n")
+          print(f"Selected {len(chosen)} platform leg(s):", [c["name"] for c in chosen])
+          PY
+
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }})
+    needs: matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            is_linux: true
-            is_unix: true
-            glibc: "2.28"
-            macosx_target: ""
-          - name: linux-aarch64
-            os: ubuntu-24.04-arm
-            is_linux: true
-            is_unix: true
-            glibc: "2.28"
-            macosx_target: ""
-          - name: macos-arm64
-            os: macos-15
-            is_linux: false
-            is_unix: true
-            glibc: ""
-            macosx_target: "14.0"
-          - name: windows-amd64
-            os: windows-latest
-            is_linux: false
-            is_unix: false
-            glibc: ""
-            macosx_target: ""
+        include: ${{ fromJson(needs.matrix.outputs.include) }}
     steps:
       - uses: actions/checkout@v4
         with:
