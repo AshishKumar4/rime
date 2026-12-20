@@ -1,0 +1,55 @@
+---
+import Default from '@astrojs/starlight/components/Sidebar.astro';
+
+const pathname = Astro.url.pathname;
+const nav = [
+	{ label: 'Tutorials', href: '/tutorials/first-graph/', match: '/tutorials/' },
+	{ label: 'Guides', href: '/guides/architecture/', match: '/guides/' },
+	{ label: 'Reference', href: '/reference/crates-and-targets/', match: '/reference/' },
+	{ label: 'nvgpu-lean', href: 'https://nvgpu.dewml.dev', external: true },
+	{ label: 'Dew', href: 'https://dewml.dev', external: true },
+];
+---
+
+<nav class="sections" aria-label="Sections">
+	{
+		nav.map((item) => (
+			<a
+				href={item.href}
+				aria-current={!item.external && item.match && pathname.startsWith(item.match) ? 'true' : undefined}
+				rel={item.external ? 'noopener' : undefined}
+			>
+				{item.label}
+			</a>
+		))
+	}
+</nav>
+<Default />
+
+<style>
+	.sections {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem;
+		padding-bottom: 0.75rem;
+		margin-bottom: 0.75rem;
+		border-bottom: 1px solid var(--rime-rule);
+	}
+	@media (min-width: 50rem) {
+		.sections {
+			display: none;
+		}
+	}
+	.sections a {
+		color: var(--sl-color-gray-2);
+		text-decoration: none;
+		font-size: var(--sl-text-sm);
+		font-weight: 500;
+		padding: 0.35rem 0.6rem;
+		border-radius: 0.4rem;
+	}
+	.sections a[aria-current='true'] {
+		color: var(--sl-color-white);
+		background: var(--sl-color-gray-6);
+	}
+</style>

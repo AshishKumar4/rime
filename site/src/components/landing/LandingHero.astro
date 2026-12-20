@@ -1,0 +1,32 @@
+---
+import CopyCommand from './CopyCommand.astro';
+
+const install = 'uv pip install rime --extra-index-url https://pypi.dewml.dev/simple';
+---
+
+<section class="hero" data-hero>
+	<div class="hero-stage" aria-hidden="true"></div>
+	<div class="hero-copy">
+		<h1 id="_top">GPU tensor compiler in&nbsp;Rust.</h1>
+		<p class="hero-lede">
+			Canonical tensor graphs, typed e-graph fusion with MILP extraction, PTX assembly, and an
+			XLA:GPU pass. Early and moving fast, working toward a standalone GPU compiler.
+		</p>
+		<CopyCommand command={install} />
+		<nav class="hero-links" aria-label="Start here">
+			<a class="button primary" href="/tutorials/first-graph/">Get started</a>
+			<a class="button" href="/guides/architecture/">Architecture</a>
+			<a class="button ghost" href="https://github.com/AshishKumar4/rime">GitHub</a>
+		</nav>
+	</div>
+</section>
+
+<script>
+	const hero = document.querySelector<HTMLElement>('[data-hero]');
+	if (hero) {
+		const root = document.documentElement;
+		const onScroll = () => root.toggleAttribute('data-past-hero', scrollY > hero.offsetHeight - 72);
+		addEventListener('scroll', onScroll, { passive: true });
+		onScroll();
+	}
+</script>

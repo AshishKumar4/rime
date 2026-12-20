@@ -1,0 +1,6 @@
+---
+import Default from '@astrojs/starlight/components/Hero.astro';
+import LandingHero from '../landing/LandingHero.astro';
+---
+
+{Astro.url.pathname === '/' ? <LandingHero /> : <Default />}

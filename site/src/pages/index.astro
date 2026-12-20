@@ -1,163 +1,132 @@
 ---
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import { Code } from '@astrojs/starlight/components';
 import '../styles/landing.css';
 
-const stages = [
-	{ num: 'Stage 1', name: 'rime-canon', desc: 'Linear-time canonicalization, Merkle hashing, Region DAG IR, and disjoint Semantic/Artifact/Local keys.' },
-	{ num: 'Stage 2', name: 'rime-algebra', desc: 'Native parallel typed e-graph, in-process HiGHS MILP, and Lean-proved check_choice validator.' },
-	{ num: 'Stage 3', name: 'rime-schedule', desc: 'Async/TMA/tcgen05 ring schedules with Lean 4 deadlock-freedom and protocol proofs.' },
-	{ num: 'Stage 4', name: 'rime-ptx', desc: 'Native PTX emission across sm_80 to sm_120a, isolated ptxas assembly, and ELF64 CUBIN/SASS inspection.' },
-	{ num: 'Stage 5-6', name: 'rime-ffi / xla', desc: 'Verified .rimekb bundles and in-process librime_xla.a pass expanding toward a full XLA replacement.' },
+const rustSnippet = `use rime_canon::graph::{CanonArena, NodeKind};
+use rime_facts::catalog::target_by_generation;
+use rime_facts::work::{Work, nvfp4_product};
+
+let sm103 = target_by_generation("sm103")?;
+let work: Work = nvfp4_product(4096 * 4096, 4096, false);
+
+let mut arena = CanonArena::new();
+let x = arena.alloc_node(NodeKind::Str, b"x:bf16[4096,4096]")?;
+let root = arena.alloc_node(NodeKind::Sequence, b"matmul_tn")?;
+arena.set_children(root, &[x, x])?;
+let digest = arena.finalize(root)?;`;
+
+const buildSnippet = `# Test the Rust workspace (Linux, macOS, Windows; no CUDA linkage required)
+cargo test --manifest-path rust/Cargo.toml --workspace --release
+
+# Build a standalone cp312-abi3 Python wheel or @rime_xla Bzlmod archive
+python3 rust/packaging/release.py wheel --out-dir dist
+python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link`;
+
+const capabilities = [
+	{
+		name: 'Canonical graphs and keys',
+		crate: 'rime-canon',
+		what: 'Hashes tensor regions into a canonical DAG with separate semantic, target-artifact, and local execution keys.',
+	},
+	{
+		name: 'Hardware catalog and pricing',
+		crate: 'rime-facts',
+		what: 'Models NVIDIA GPUs (sm_75 to sm_121a) and TPUs (v2 to 7x) with explicit target matching and roofline work chains.',
+	},
+	{
+		name: 'Typed e-graphs and MILP extraction',
+		crate: 'rime-algebra + rime-highs',
+		what: 'Saturates fusion rewrites in parallel Rust, solves DAG extraction with in-process HiGHS, and checks every proposal before accepting it.',
+	},
+	{
+		name: 'PTX assembly and XLA:GPU pass',
+		crate: 'rime-ptx + rime-ffi + rime-xla',
+		what: 'Emits and inspects PTX/CUBIN kernels, packages .rimekb bundles, registers XLA FFI v0.5 handlers, and links librime_xla.a into XLA:GPU.',
+	},
+];
+
+const tutorials = [
+	{ num: '01', name: 'Canonical graphs and hardware pricing', href: '/tutorials/first-graph/' },
+	{ num: '02', name: 'E-graph fusion and MILP extraction', href: '/tutorials/verified-extraction/' },
+	{ num: '03', name: 'Driving Rime from scripts and agents', href: '/tutorials/agent-workflow/' },
+	{ num: '04', name: 'Architecture and crate boundaries', href: '/guides/architecture/' },
+	{ num: '05', name: 'Verification and checks', href: '/guides/verification/' },
+	{ num: '06', name: 'Roadmap toward replacing XLA', href: '/guides/replacing-xla/' },
 ];
 
 const roadmap = [
-	{ stage: 'Stage 1', scope: 'Canonical Region DAG IR, Merkle keys, audited hardware facts (rime-canon, rime-facts)', status: 'Shipped (Lean 4 audited)' },
-	{ stage: 'Stage 2', scope: 'Typed parallel e-graph, algebraic proof tracks, in-process HiGHS MILP + Lean-proved validator', status: 'Shipped (Lean 4 audited)' },
-	{ stage: 'Stage 3', scope: 'Async/TMA/tcgen05 schedule IR (rime-schedule) with deadlock-free proofs in Lean 4', status: 'Merging next' },
-	{ stage: 'Stage 4', scope: 'Native PTX/CUBIN emission for GEMM, Attention, Recurrence, and Reduction across sm_80 to sm_120a', status: 'Merging next' },
-	{ stage: 'Stage 5', scope: 'In-process librime_xla.a pass (rime-xla) inside XLA:GPU over stablehlo.composite emitting KernelThunks', status: 'Slice 5.0 shipped; 5.1 in progress' },
-	{ stage: 'Stage 6', scope: 'Standalone StableHLO/graph compiler, collective scheduling, memory planning, and native GPU runtime', status: 'Planned' },
+	{ stage: 'Stage 1', scope: 'Canonical Region DAG IR, Merkle keys, GPU/TPU hardware catalog', status: 'On main' },
+	{ stage: 'Stage 2', scope: 'Typed e-graph, in-process HiGHS MILP, checked extraction', status: 'On main' },
+	{ stage: 'Stage 3', scope: 'Async/TMA/tcgen05 schedule IR (rime-schedule)', status: 'Merging next' },
+	{ stage: 'Stage 4', scope: 'Direct PTX/CUBIN codegen across sm_80 to sm_120a (GEMM, Attention, Recurrence, Reduction)', status: 'Merging next' },
+	{ stage: 'Stage 5', scope: 'In-process librime_xla.a pass inside XLA:GPU over stablehlo.composite', status: 'Slices 5.0 and 5.1 on main; 5.2 next' },
+	{ stage: 'Stage 6', scope: 'Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime', status: 'Planned' },
 ];
 ---
 
 <StarlightPage
 	frontmatter={{
 		title: 'Rime',
-		description: 'Formally verified GPU compiler in safe Rust and Lean 4.',
+		description: 'GPU tensor compiler in Rust.',
 		template: 'splash',
+		hero: { title: 'GPU tensor compiler in Rust.' },
 		pagefind: false,
 	}}
 	hasSidebar={false}
 >
-	<div class="rm-landing not-content">
-		<section class="rm-hero">
-			<div>
-				<div class="rm-eyebrow">Safe Rust · Aeneas Lean 4 · Zero sorry</div>
-				<h1>A formally verified GPU compiler.</h1>
-				<p class="rm-lead">
-					Rime replaces heuristic ML compiler passes with safe Rust, audited hardware facts,
-					native e-graphs with exact MILP extraction, and Lean 4 proofs extracted directly from
-					the shipping code. Built for engineers and AI agents, on a path to replace XLA end to end.
-				</p>
-				<div class="rm-actions">
-					<a class="rm-btn rm-btn-primary" href="/tutorials/first-graph/">Get started</a>
-					<a class="rm-btn" href="/tutorials/agent-workflow/">Standalone agent guide</a>
-					<a class="rm-btn" href="https://github.com/AshishKumar4/rime">GitHub</a>
-				</div>
-			</div>
-			<div class="rm-terminal" aria-label="Build and verify commands">
-				<div class="rm-terminal-bar">
-					<span>verify.sh</span>
-					<span>zero CUDA linkage</span>
-				</div>
-				<pre><code><span class="dim"># Build and test the full Rust workspace (Linux, macOS, Windows)</span>
-<span class="cmd">cargo test</span> --manifest-path rust/Cargo.toml --workspace --release
-
-<span class="dim"># Verify Aeneas Lean 4 extraction and Rime.Audit (134 guarantees)</span>
-<span class="cmd">sh</span> tools/aeneas_lean.sh
-
-<span class="dim"># Run Kani model checking and Miri UB checks on FFI/FS boundaries</span>
-<span class="cmd">sh</span> tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts --locked
-<span class="cmd">sh</span> tools/miri.sh</code></pre>
-			</div>
-		</section>
-
-		<section class="rm-stats" aria-label="Verified compiler facts">
-			<div>
-				<div class="rm-stat-value">9 crates</div>
-				<div class="rm-stat-label">Safe Rust core + audited FFI &amp; XLA seams</div>
-			</div>
-			<div>
-				<div class="rm-stat-value">134</div>
-				<div class="rm-stat-label">Lean 4 guarantees audited by Rime.Audit</div>
-			</div>
-			<div>
-				<div class="rm-stat-value">0 sorry</div>
-				<div class="rm-stat-label">Standard Lean axioms only, zero-divisor safe</div>
-			</div>
-			<div>
-				<div class="rm-stat-value">sm_75-121a</div>
-				<div class="rm-stat-label">Explicit GPU &amp; TPU catalog, no silent promotion</div>
-			</div>
-		</section>
-
-		<section class="rm-section">
-			<h2>Compiler pipeline</h2>
-			<p class="rm-section-sub">
-				Untrusted solvers (HiGHS) sit outside the trusted base: every rewrite, extraction,
-				and compiled CUBIN crosses a mechanically verified checker.
+	<div class="landing not-content">
+		<section class="band">
+			<h2 class="band-title">What it does</h2>
+			<p class="band-lede">
+				Rime is an early Rust compiler for GPU tensor programs. It started as a replacement for the
+				slow Python e-graph and lowering code in <a href="https://dewml.dev">Dew</a>, and can be used
+				standalone from Rust, Python, or C++/Bazel.
 			</p>
-			<div class="rm-pipeline">
+			<ul class="try-list">
 				{
-					stages.map((s) => (
-						<article class="rm-stage">
-							<div class="rm-stage-num">{s.num}</div>
-							<h3>{s.name}</h3>
-							<p>{s.desc}</p>
-						</article>
+					capabilities.map((item) => (
+						<li class="stage-card">
+							<code>{item.crate}</code>
+							<span class="try-name">{item.name}</span>
+							<span class="try-what">{item.what}</span>
+						</li>
 					))
 				}
-			</div>
+			</ul>
 		</section>
 
-		<section class="rm-section">
-			<h2>Built for engineers and AI agents</h2>
-			<p class="rm-section-sub">
-				Use Rime directly from Rust crates, via the compiled Python abi3 wheel, or inside an automated
-				agent optimization loop paired with nvgpu-lean.
+		<section class="band">
+			<h2 class="band-title">Rust and Python</h2>
+			<p class="band-lede">
+				Query target specs, price hardware work, and canonicalize graphs directly from Rust without a
+				GPU or Python runtime, or install the compiled Python <code>abi3</code> wheel.
 			</p>
-			<div class="rm-grid">
-				<article class="rm-card">
-					<h3>Standalone for engineers</h3>
-					<p>
-						Depend directly on <code>rime-facts</code>, <code>rime-canon</code>,
-						<code>rime-algebra</code>, and <code>rime-ptx</code> in Rust, or install the
-						zero-CUDA-linkage Python <code>abi3</code> extension (<code>_rime</code>) from
-						<code>pypi.dewml.dev</code>. Inspect roofline work chains, emit and assemble PTX, and
-						register verified XLA FFI capsules without rebuilding JAX or XLA.
-					</p>
-					<a class="rm-link" href="/tutorials/first-graph/">Build your first canonical graph &rarr;</a>
-				</article>
-				<article class="rm-card">
-					<h3>First-class interface for AI agents</h3>
-					<p>
-						Every compilation separates <code>SemanticKey</code>, <code>TargetArtifactKey</code>,
-						and <code>LocalExecKey</code>. Resource overruns produce typed error enums instead of
-						heuristic fallbacks, every extraction carries a Lean-checked witness, and generated
-						Blackwell PTX validates bit-for-bit on <code>nvgpu-lean</code> without physical silicon.
-					</p>
-					<a class="rm-link" href="/tutorials/agent-workflow/">Read the standalone agent guide &rarr;</a>
-				</article>
-				<article class="rm-card">
-					<h3>Three-layer formal verification</h3>
-					<p>
-						Charon and Aeneas translate shipping Rust crates into Lean 4 under
-						<code>rust/lean/Generated/</code>, audited by <code>Rime.Audit</code>. Kani checks
-						bounded framing and arithmetic invariants, while Miri checks pointer provenance across
-						<code>rime-fs</code> and <code>rime-ffi</code>.
-					</p>
-					<a class="rm-link" href="/guides/verification/">Inspect the verification trust model &rarr;</a>
-				</article>
-				<article class="rm-card">
-					<h3>Path to replacing XLA</h3>
-					<p>
-						Rime integrates cleanly into XLA:GPU today through <code>stablehlo.composite</code> and
-						<code>librime_xla.a</code>, then replaces XLA's fusion, layout negotiation, scheduling,
-						code generation, and runtime stage by stage with verified Rust components.
-					</p>
-					<a class="rm-link" href="/guides/replacing-xla/">Read the XLA replacement architecture &rarr;</a>
-				</article>
-			</div>
+			<Code code={rustSnippet} lang="rust" title="examples/canonical_graph.rs" />
+			<p class="framework-note">
+				<a href="/tutorials/first-graph/">Walk through the full example</a> ·
+				<a href="/reference/crates-and-targets/">Crates and Python API reference</a>
+			</p>
 		</section>
 
-		<section class="rm-section">
-			<h2>Roadmap toward replacing XLA</h2>
-			<p class="rm-section-sub">
-				Stages 1 and 2 are live on <code>main</code> with Lean 4 proofs. Stages 3 through 6 expand
-				verified compilation down to the GPU hardware and up across whole-program execution.
+		<section class="band">
+			<h2 class="band-title">Build and package</h2>
+			<p class="band-lede">
+				The workspace compiles on Linux, macOS, and Windows with no build-time CUDA or
+				<code>jaxlib</code> linkage. Core crates also carry Lean 4, Verus, Kani, and Miri checks
+				under <code>tools/</code>.
 			</p>
-			<div class="rm-table-wrap">
-				<table class="rm-table">
+			<Code code={buildSnippet} lang="bash" title="shell" />
+		</section>
+
+		<section class="band">
+			<h2 class="band-title">Status and roadmap</h2>
+			<p class="band-lede">
+				APIs and wire formats still change. Here is what works on <code>main</code> today and what is
+				landing next.
+			</p>
+			<div class="table-wrap">
+				<table class="clean-table">
 					<thead>
 						<tr>
 							<th>Stage</th>
@@ -180,16 +149,27 @@ const roadmap = [
 			</div>
 		</section>
 
-		<section class="rm-section">
-			<h2>Companion projects</h2>
-			<p class="rm-section-sub">
-				Rime compiles kernels for Dew and validates generated PTX and CUBINs against nvgpu-lean.
-			</p>
-			<div class="rm-footer-links">
-				<a href="https://nvgpu.dewml.dev">nvgpu-lean: Formally verified NVIDIA GPU simulator &rarr;</a>
-				<a href="https://dewml.dev">Dew: JAX and Flax model training &rarr;</a>
-				<a href="https://github.com/AshishKumar4/rime">Source on GitHub &rarr;</a>
-			</div>
+		<section class="band">
+			<h2 class="band-title">Docs and tutorials</h2>
+			<ul class="tutorial-list">
+				{
+					tutorials.map((t) => (
+						<li>
+							<a class="tutorial-link" href={t.href}>
+								<span class="tutorial-number">{t.num}</span>
+								<span class="tutorial-name">{t.name}</span>
+							</a>
+						</li>
+					))
+				}
+			</ul>
 		</section>
+
+		<footer class="landing-footer">
+			<span>Rime · Apache-2.0</span>
+			<a href="https://github.com/AshishKumar4/rime">GitHub</a>
+			<a href="https://nvgpu.dewml.dev">nvgpu-lean</a>
+			<a href="https://dewml.dev">Dew</a>
+		</footer>
 	</div>
 </StarlightPage>

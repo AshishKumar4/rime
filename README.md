@@ -6,52 +6,43 @@
 
 # Rime
 
-Formally verified GPU compiler
+GPU tensor compiler in Rust
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0284c7)](LICENSE)
 
-[Documentation](https://rime.dewml.dev) · [Tutorials](https://rime.dewml.dev/tutorials/first-graph/) · [Architecture](rust/docs/architecture.md) · [Verification](#verification) · [Dew](https://dewml.dev) · [nvgpu-lean](https://nvgpu.dewml.dev)
+[Documentation](https://rime.dewml.dev) · [Tutorials](https://rime.dewml.dev/tutorials/first-graph/) · [Architecture](rust/docs/architecture.md) · [Dew](https://dewml.dev) · [nvgpu-lean](https://nvgpu.dewml.dev)
 </div>
 
-Rime is a formally verified compiler for GPU tensor programs, written in Rust. Its core compiler crates forbid `unsafe` code (`#![forbid(unsafe_code)]`) and carry machine-checked Lean 4 proofs extracted directly from the shipping Rust via Charon and Aeneas. Its unsafe FFI, runtime, and filesystem boundaries carry unbounded Verus SMT proofs, Miri checks, and explicit trust-surface audits.
+Rime is a GPU tensor compiler written in Rust. It canonicalizes tensor graphs, estimates op costs against GPU and TPU hardware catalogs, runs a typed e-graph with MILP extraction, emits and assembles PTX/CUBIN kernels, and links into XLA:GPU as a static C library (`librime_xla.a`) and XLA FFI runtime.
 
-Rime started as the compiler core under [Dew](https://github.com/AshishKumar4/dew) to replace Python e-graph rewriting, heuristic fusion, and ad hoc kernel selection with one verified engine. Today it canonicalizes tensor graphs, prices hardware work from audited target catalogs, runs a native typed e-graph with exact MILP extraction checked by a Lean-proved validator, assembles and inspects PTX/CUBIN artifacts, compiles `stablehlo.composite` ops inside XLA:GPU via `librime_xla.a`, and dispatches native kernels through XLA FFI with zero compile-time CUDA or `jaxlib` linkage.
+I started Rime to replace the slow Python e-graph, fusion, and kernel-lowering code in [Dew](https://github.com/AshishKumar4/dew), a small JAX training library I am building. Over time, the goal is to grow Rime into a standalone GPU compiler and runtime that can replace XLA's GPU path end to end.
 
-The longer goal is to replace XLA's GPU compiler end to end, from StableHLO and high-level tensor graphs down through algebraic fusion, async/TMA/tcgen05 scheduling, native PTX and CUBIN code generation, and a standalone runtime.
-
-Rime is early and moving fast, so crate APIs and wire formats still change. [Roadmap](#roadmap-toward-replacing-xla) lists what ships on `main` today and what is landing next.
+Rime is very new and changes quickly. Crate APIs, wire formats, and the Python wheel interface are not stable yet. [Status and roadmap](#status-and-roadmap) lists what works on `main` today and what is still in progress.
 
 ## Contents
 
-- [Why Rime exists](#why-rime-exists)
-- [Using Rime standalone](#using-rime-standalone)
-- [Built for AI agents too](#built-for-ai-agents-too)
-- [Architecture](#architecture)
-- [Workspace crates](#workspace-crates)
-- [Verification](#verification)
-- [Building and running checks](#building-and-running-checks)
-- [Packaging standalone artifacts](#packaging-standalone-artifacts)
-- [Roadmap toward replacing XLA](#roadmap-toward-replacing-xla)
-- [Companion projects](#companion-projects)
+- [What it does today](#what-it-does-today)
+- [Using Rime](#using-rime)
+- [Pipeline and crates](#pipeline-and-crates)
+- [Building and checking](#building-and-checking)
+- [Packaging](#packaging)
+- [Status and roadmap](#status-and-roadmap)
+- [Related](#related)
 
-## Why Rime exists
+## What it does today
 
-Modern ML compilers rely on thousands of lines of untrusted heuristic passes, string-matched target checks, and cost formulas that drift from real silicon. A subtle rounding bug, barrier misplacement, or silent fallback to an unfused kernel can waste half of a Blackwell cluster or corrupt training runs without any compile-time signal.
+- **Canonical graphs and cache keys (`rime-canon`).** Turns tensor regions into a canonical DAG with deterministic Merkle digests, splitting `SemanticKey` (what the graph computes), `TargetArtifactKey` (target GPU plus assembler version/flags), and `LocalExecKey` (process-local handle).
+- **Hardware catalog and roofline pricing (`rime-facts`).** Models NVIDIA GPUs (`sm_75` through `sm_121a`) and TPUs (`v2` through `7x`) with explicit target matching (`sm_90` never silently promotes to `sm_90a`) and compute/memory/copy roofline work chains.
+- **Typed e-graph fusion and MILP extraction (`rime-algebra`, `rime-highs`).** Runs parallel equality saturation over typed tensor regions in Rust, solves DAG extraction in process with MIT-licensed HiGHS, and checks every solver proposal for feasibility, acyclicity, types, and exact objective cost before accepting it.
+- **PTX assembly and CUBIN inspection (`rime-ptx`).** Emits PTX, runs `ptxas` and `nvdisasm` as isolated subprocesses with version fingerprinting, and inspects compiled ELF64 CUBINs and SASS without linking CUDA at build time.
+- **XLA:GPU integration and runtime bundles (`rime-xla`, `rime-ffi`, `rime-py`).** Packages compiled kernels into content-addressed `.rimekb` bundles, registers XLA FFI v0.5 handlers, compiles `stablehlo.composite` ops through `librime_xla.a`, and exposes the compiler to Python through a `cp312-abi3` wheel (`rime`) with no build-time CUDA or `jaxlib` dependency.
+- **Structured errors and machine-readable outputs.** Resource limits, illegal targets, and rejected extractions return typed Rust error enums and explicit cost breakdowns instead of falling back silently, which makes Rime straightforward to drive from scripts or coding agents as well as by hand.
 
-Rime takes a different route:
-
-- **One source of hardware facts.** `rime-facts` holds target architectures (`sm_75` through `sm_121a`, plus TPU generations `v2` through `7x`) with explicit provenance and zero silent target promotion (`sm_90` never promotes to `sm_90a`). Hardware parameters reconcile directly against [nvgpu-lean](https://nvgpu.dewml.dev).
-- **Exact search over heuristics.** `rime-algebra` saturates typed region graphs with a native parallel e-graph and solves DAG extraction as a MILP via in-process MIT HiGHS (`rime-highs`). The solver itself is treated as an untrusted oracle: every proposed solution passes through a Lean-verified checker (`validate::choice::check_choice` and `validate::optimal::check_optimal`) before acceptance.
-- **Proofs on the shipping Rust, not a paper model.** Charon and Aeneas translate `rime-facts`, `rime-canon`, `rime-algebra`, and `rime-xla` into Lean 4 (`rust/lean/Generated/`), and `Rime.Audit` checks 156 guarantees with zero `sorry`, no extra axioms beyond Lean's three standard axioms, and verified zero-divisor safety. Across the four unsafe crates (`rime-xla`, `rime-ffi`, `rime-highs`, `rime-fs`), Verus directly includes the shipping Rust modules and proves 322 unbounded SMT obligations with zero shadow models.
-- **Zero hidden CUDA toolchain linkage.** The entire workspace builds identically on Linux x86-64/aarch64, macOS arm64, and Windows x86-64. Native `ptxas` and `nvdisasm` run as isolated subprocesses with fingerprinted versions.
-
-## Using Rime standalone
-
-You can use Rime directly as Rust crates, from Python via the standalone `rime` `cp312-abi3` wheel (`pypi.dewml.dev`), or from C++/Bazel via the `@rime_xla` staticlib archive.
+## Using Rime
 
 ### Rust
 
-Add the crates you need from `rust/crates/`. Querying audited target specs, pricing hardware work, and hashing a canonical graph requires no GPU and no Python runtime:
+Add the crates you need from `rust/crates/`. Querying target catalogs, pricing work, and hashing a canonical graph needs no GPU and no Python runtime:
 
 ```rust
 use rime_canon::graph::{CanonArena, NodeKind};
@@ -93,132 +84,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Python (`rime` abi3 wheel)
+### Python
 
-Rime publishes a compiled `cp312-abi3` Python wheel (`rime`) with package-private `rime._rime` ownership so it coexists cleanly beside `dewml` in the same environment:
+Install the compiled `cp312-abi3` wheel:
 
 ```bash
 uv pip install rime --extra-index-url https://pypi.dewml.dev/simple
 ```
 
-Or build the wheel directly from this repository:
+Or build the wheel locally from this checkout:
 
 ```bash
 python3 rust/packaging/release.py wheel --out-dir dist
 ```
 
-From Python you can build typed regions with `RegionBuilder`, compute content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), query hardware facts (`facts_catalog_targets`), emit and assemble PTX (`emit_gemm_bf16_leaf`, `assemble_and_inspect`), manage verified `.rimekb` kernel bundles, and pass XLA FFI capsules (`ffi_handler_capsule`) straight into JAX custom calls.
+The Python package exposes `RegionBuilder`, content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), hardware facts (`facts_catalog_targets`), PTX emission and `ptxas` inspection (`emit_gemm_bf16_leaf`, `assemble_and_inspect`), `.rimekb` bundle management, and XLA FFI capsules (`ffi_handler_capsule`).
 
-## Built for AI agents too
+## Pipeline and crates
 
-Compilers have historically been built only for human engineers reading text dumps. Rime is designed from the start to be used standalone by coding and kernel-optimization agents as well:
-
-- **Deterministic content-addressed keys.** `rime-canon` separates `SemanticKey` (graph meaning), `TargetArtifactKey` (target architecture + assembler fingerprint), and `LocalExecKey` (process-local handle). Agents can cache, diff, and replay compilations without fragile filename conventions.
-- **Typed refusals and cost breakdowns.** When a tile exceeds registers, shared memory, or target ISA legality, Rime returns structured error enums (`FactsError`, `CanonError`, `ChoiceRejected`, `PtxError`, `FfiError`) and exact roofline `Work` / `Rates` chains rather than silent fallbacks or unstructured compiler logs.
-- **Verifiable certificates.** Every accepted rewrite, MILP extraction, and CUBIN bundle carries an auditable proof or digest (`RIMEDER1`, `RIMEMLP1`, `.rimekb`). An agent can search aggressive fusions knowing an invalid rewrite or unfeasible schedule will be rejected mechanically by the verified checker.
-- **Closed-loop simulation with `nvgpu-lean`.** Rime emits target PTX and CUBINs (`sm_80` through `sm_120a`) that execute bit-for-bit on [nvgpu-lean](https://nvgpu.dewml.dev), letting an agent compile, verify, and test Blackwell (`sm_100a`/`sm_103a`) kernels on a CPU or cheap GPU without needing physical Blackwell hardware in the inner loop.
-
-## Architecture
-
-See [rust/docs/architecture.md](rust/docs/architecture.md) for full crate boundaries and Stage 6 design.
+See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries and the Stage 5 and Stage 6 design.
 
 ```text
-  Tensor Graph / Region IR (JAX, StableHLO, or direct Rust/Python API)
+  Tensor graph / Region IR (JAX, StableHLO, Rust, or Python)
                   |
                   v
-   [ Stage 1: rime-canon ]     O(V+E+B) canonicalization, Merkle keys, Region DAG IR
+   [ Stage 1: rime-canon ]     Canonicalization, Merkle keys, Region DAG IR
                   |
                   v
-   [ Stage 2: rime-algebra ]   Typed parallel e-graph + algebraic proof tracks
-     + rime-facts              Audited GPU/TPU facts & roofline Work/Rates pricing
-     + rime-highs (untrusted)  In-process MIT HiGHS MILP solver
-     + validate::{choice,opt}  Lean-verified primal feasibility & exact cost checker
+   [ Stage 2: rime-algebra ]   Typed e-graph saturation + rewrite proof tracks
+     + rime-facts              GPU/TPU hardware catalog and roofline pricing
+     + rime-highs              In-process MIT HiGHS MILP solver
+     + validate::{choice,opt}  Feasibility, typing, and objective checker
                   |
                   v
-   [ Stage 3: rime-schedule ]  Async/TMA/tcgen05 ring schedule IR + deadlock-free proofs
-                  |            (merging from Stage 3-4 integration branch)
-                  v
-   [ Stage 4: rime-ptx ]       Native PTX emission, ptxas assembly, ELF64 CUBIN/SASS inspection
+   [ Stage 3: rime-schedule ]  Async/TMA/tcgen05 schedule IR (merging next)
                   |
                   v
-   [ Stage 5: rime-ffi / xla ] Content-addressed .rimekb bundles, verified ImageRegistry,
-                               XLA FFI v0.5 runtime & in-process librime_xla.a pass
+   [ Stage 4: rime-ptx ]       PTX codegen, ptxas assembly, ELF64 CUBIN/SASS inspection
+                  |
+                  v
+   [ Stage 5: rime-ffi / xla ] .rimekb bundles, ImageRegistry, XLA FFI v0.5,
+                               in-process librime_xla.a pass
 ```
 
-## Workspace crates
+| Crate | Role |
+|---|---|
+| `rime-facts` | Target identity (`TargetSm`), GPU/TPU hardware catalog, roofline `Work`/`Rates`/`Chain` pricing, calibration |
+| `rime-canon` | Linear-time graph canonicalization, Merkle hashing, typed Region DAG IR, cache keys |
+| `rime-algebra` | Typed relational e-graph, parallel saturation, rewrite certificates, MILP formulation, extraction validator |
+| `rime-ptx` | PTX emission, isolated `ptxas` assembly, ELF64 CUBIN and SASS inspection |
+| `rime-xla` | Static `librime_xla.a` pass and C99/C++17 wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU |
+| `rime-ffi` | XLA FFI v0.5 handlers, `.rimekb` bundle codec, `ImageRegistry` |
+| `rime-highs` | Static MIT HiGHS C-API solver wrapper; solver outputs are checked by `rime-algebra` |
+| `rime-fs` | Root-anchored, handle-relative no-follow filesystem I/O, bounded framed reads, atomic temp-file writes |
+| `rime-py` | PyO3 `abi3-py312` bridge exposing `_rime` to Python |
 
-| Crate | Safety layer | Verification | Responsibility |
-|---|---|---|---|
-| `rime-facts` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Canonical `TargetSm` identity, SKU catalog with provenance, `nvgpu-lean` reconciliation, `Work`/`Rates`/`Chain` roofline pricing, GBDT calibration |
-| `rime-canon` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Linear-time graph canonicalization, Merkle hashing, typed Region DAG IR, disjoint `SemanticKey` / `TargetArtifactKey` / `LocalExecKey` |
-| `rime-algebra` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Typed relational e-graph, parallel saturation, single-source `RuleTable` replay certification, MILP formulation, Lean-proved `check_choice` and `check_optimal` validators |
-| `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (Stage 4), `ptxas`/`nvdisasm` | Pure-Rust PTX emission, isolated `ptxas` assembly, native ELF64 CUBIN and SASS inspection |
-| `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | Static `librime_xla.a` pass & C99/C++17 wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) integrating Rime directly inside XLA:GPU |
-| `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, content-addressed `.rimekb` bundle codec, verified `ImageRegistry` |
-| `rime-highs` | Audited FFI boundary | Verus (66 proofs), C++17 `static_assert` | Static MIT HiGHS C-API solver wrapper; every solver output is untrusted and validated by `rime-algebra` |
-| `rime-fs` | Audited OS boundary | Verus (112 proofs), Miri, Spock | Root-anchored, handle-relative no-follow filesystem I/O (`openat`/`renameat`), size-bounded framed reads, atomic temp-file publication, Windows DACL policy preservation |
-| `rime-py` | PyO3 `abi3-py312` bridge | Integration & CLI tests | Python extension module `_rime` exposing all Rime stages with zero CUDA or `jaxlib` linkage |
+## Building and checking
 
-## Verification
-
-Rime enforces four complementary mechanical checks:
-
-1. **Unbounded deductive proofs (Charon + Aeneas + Lean 4).** `tools/aeneas_lean.sh` extracts the pinned safe Rust crates into `rust/lean/Generated/`, checks byte-for-byte agreement with the repository, builds all proofs in `rust/lean/Rime/`, and runs `Rime.Audit`. Today `Rime.Audit` audits **156 guarantees** across `RimeFacts`, `RimeCanon`, `RimeAlgebra`, and `RimeXla`. The build fails if any guarantee uses `sorry`, depends on any axiom outside `propext`, `Classical.choice`, and `Quot.sound`, or calls an unlisted external model or unguarded float division.
-2. **Unbounded SMT proofs across unsafe boundaries (Verus).** `tools/verus.sh` verifies four harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`) that directly include the shipping Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins **322 verified proof obligations** (0 errors), 73 required verified functions, 11 audited `external_body` primitives, and 0 `assume_specification` entries.
-3. **Bounded model checking and UB detection (Kani and Miri).** `tools/kani.sh` runs `cargo kani` harnesses over framing bounds and arithmetic edge cases; `tools/miri.sh` checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
-4. **Concurrent protocol model checking (Spock).** `rust/spock/` models and syscall trace replay check multi-process atomic publication, cache locking, and crash-mid-write recovery.
-
-## Building and running checks
-
-All commands use the pinned Rust toolchain in `rust-toolchain.toml`:
+The Rust workspace builds on Linux (x86-64 and aarch64), macOS (arm64), and Windows (x86-64) with the toolchain pinned in `rust-toolchain.toml`:
 
 ```bash
-# Run clippy and the full Rust workspace test suite
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace --release
+```
 
-# Run Lean 4 extraction check, proof build, and Rime.Audit (156 guarantees)
+The safe compiler crates also have machine-checked proofs in Lean 4 (extracted from Rust via Charon and Aeneas), and the unsafe FFI, solver, and filesystem boundaries have Verus, Kani, Miri, and Spock protocol checks:
+
+```bash
 sh tools/aeneas_lean.sh
-
-# Run Verus trust-surface audit and unbounded SMT proofs (322 verified / 0 errors)
 sh tools/verus.sh
-
-# Run bounded Kani verification harnesses
 sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts --locked
-
-# Run Miri checks on FFI and filesystem boundaries
 sh tools/miri.sh
 ```
 
-## Packaging standalone artifacts
+## Packaging
 
-Build deterministic release artifacts directly from the workspace version in `rust/Cargo.toml`:
+Build release artifacts from the version in `rust/Cargo.toml`:
 
 ```bash
-# Build standalone cp312-abi3 wheel + PEP 658 .metadata + .sha256
+# Standalone cp312-abi3 Python wheel + PEP 658 metadata + sha256
 python3 rust/packaging/release.py wheel --out-dir dist
 
-# Build @rime_xla Bzlmod tarball (librime_xla.a + C99/C++17 headers + MODULE.bazel + BUILD.bazel)
-# with C++17 static-link verification before atomic publication
+# @rime_xla Bzlmod tarball (librime_xla.a + C/C++ headers + Bazel files)
 python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link
 ```
 
-## Roadmap toward replacing XLA
+## Status and roadmap
 
 | Stage | Scope | Status |
 |---|---|---|
-| Stage 1 | Canonical Region DAG IR, Merkle keys, hardware facts catalog (`rime-canon`, `rime-facts`) | Shipped on `main` (Lean 4 audited) |
-| Stage 2 | Native typed e-graph, algebraic proof tracks, in-process HiGHS MILP + Lean-proved extraction validator (`rime-algebra`, `rime-highs`) | Shipped on `main` (Lean 4 + Verus audited) |
-| Stage 3 | Verified async/TMA/tcgen05 schedule IR (`rime-schedule`) with deadlock-free protocol proofs in Lean 4 | Merging next |
-| Stage 4 | Native PTX/CUBIN emission across `sm_80` through `sm_120a` (GEMM, Attention, Recurrence, Reduction), zero spills, validated on emulated Hopper and Blackwell | Merging next |
-| Stage 5 | In-process `librime_xla.a` pass (`rime-xla`) inside XLA:GPU reading `stablehlo.composite` ops and emitting native `KernelThunk`s | Slices 5.0 and 5.1 shipped; Slice 5.2 next |
-| Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and native GPU runtime replacing XLA | Planned |
+| Stage 1 | Canonical Region DAG IR, Merkle keys, hardware catalog (`rime-canon`, `rime-facts`) | On `main` |
+| Stage 2 | Typed e-graph, in-process HiGHS MILP, checked extraction (`rime-algebra`, `rime-highs`) | On `main` |
+| Stage 3 | Async/TMA/tcgen05 schedule IR (`rime-schedule`) | Merging next |
+| Stage 4 | Direct PTX/CUBIN codegen across `sm_80` through `sm_120a` (GEMM, Attention, Recurrence, Reduction) | Merging next |
+| Stage 5 | In-process `librime_xla.a` pass (`rime-xla`) inside XLA:GPU over `stablehlo.composite` | Slices 5.0 and 5.1 on `main`; 5.2 next |
+| Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Planned |
 
-## Companion projects
+## Related
 
-- [Dew](https://dewml.dev) ([AshishKumar4/dew](https://github.com/AshishKumar4/dew)): JAX/Flax training framework for language, diffusion, and representation models, and the primary consumer of Rime.
-- [nvgpu-lean](https://nvgpu.dewml.dev) ([AshishKumar4/nvgpu-lean](https://github.com/AshishKumar4/nvgpu-lean)): Formally verified NVIDIA GPU simulator in Lean 4 (PTX/SASS semantics, cycle-level timing, and emulated CUDA device) used to validate Rime's generated kernels.
+- [Dew](https://dewml.dev) ([AshishKumar4/dew](https://github.com/AshishKumar4/dew)): JAX/Flax model training library that uses Rime.
+- [nvgpu-lean](https://nvgpu.dewml.dev) ([AshishKumar4/nvgpu-lean](https://github.com/AshishKumar4/nvgpu-lean)): NVIDIA GPU simulator used to run and test generated PTX/CUBIN kernels without physical Hopper or Blackwell GPUs.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE). The compiled Python wheel statically links HiGHS under the MIT license; see [licenses/highs-LICENSE](licenses/highs-LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). The Python wheel statically links HiGHS under the MIT license; see [licenses/highs-LICENSE](licenses/highs-LICENSE).

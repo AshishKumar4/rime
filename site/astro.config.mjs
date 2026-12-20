@@ -17,7 +17,7 @@ export default defineConfig({
 		starlight({
 			title: 'Rime',
 			description:
-				'Formally verified GPU compiler in safe Rust and Lean 4: typed e-graphs, exact MILP extraction, verified schedules, native PTX codegen, and an eventual XLA replacement.',
+				'GPU tensor compiler in Rust: graph canonicalization, typed e-graph fusion with MILP extraction, PTX assembly, and an XLA:GPU pass.',
 			logo: { src: './src/assets/logo.svg' },
 			favicon: '/favicon.svg',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/AshishKumar4/rime' }],
@@ -40,6 +40,9 @@ export default defineConfig({
 			components: {
 				Head: './src/components/starlight/Head.astro',
 				Header: './src/components/starlight/Header.astro',
+				Hero: './src/components/starlight/Hero.astro',
+				PageTitle: './src/components/starlight/PageTitle.astro',
+				Sidebar: './src/components/starlight/Sidebar.astro',
 			},
 			head: [
 				{ tag: 'meta', attrs: { name: 'theme-color', content: '#08111a', media: '(prefers-color-scheme: dark)' } },
@@ -49,16 +52,16 @@ export default defineConfig({
 				{
 					label: 'Tutorials',
 					items: [
-						{ label: 'Canonical graphs & hardware pricing', slug: 'tutorials/first-graph' },
-						{ label: 'Verified e-graph & MILP extraction', slug: 'tutorials/verified-extraction' },
-						{ label: 'Using Rime from AI agents', slug: 'tutorials/agent-workflow' },
+						{ label: 'Canonical graphs and hardware pricing', slug: 'tutorials/first-graph' },
+						{ label: 'E-graph fusion and MILP extraction', slug: 'tutorials/verified-extraction' },
+						{ label: 'Driving Rime from scripts and agents', slug: 'tutorials/agent-workflow' },
 					],
 				},
 				{
 					label: 'Guides',
 					items: [
-						{ label: 'Architecture & crate boundaries', slug: 'guides/architecture' },
-						{ label: 'Formal verification (Lean 4, Kani, Miri)', slug: 'guides/verification' },
+						{ label: 'Architecture and crates', slug: 'guides/architecture' },
+						{ label: 'Verification and checks', slug: 'guides/verification' },
 						{ label: 'Roadmap toward replacing XLA', slug: 'guides/replacing-xla' },
 					],
 				},

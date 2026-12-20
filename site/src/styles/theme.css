@@ -1,12 +1,13 @@
-/* Rime colors and typography: frost-slate sister palette to dewml.dev. */
+/* Rime colors and typography, sharing dewml.dev's layout and type scale. */
 
 :root {
 	--rime-font: var(--font-geist);
 	--rime-font-mono: var(--font-geist-mono);
+	--rime-font-display: var(--rime-font);
 	--sl-font: var(--rime-font);
 	--sl-font-mono: var(--rime-font-mono);
 	--sl-line-height: 1.7;
-	--sl-content-width: 48rem;
+	--sl-content-width: 46rem;
 	--sl-sidebar-width: 17.5rem;
 
 	--sl-color-white: #eef7fc;
@@ -28,6 +29,7 @@
 	--sl-color-hairline: #15283a;
 	--sl-color-hairline-light: #1c344a;
 	--sl-color-hairline-shade: #040a10;
+	--sl-color-backdrop-overlay: hsla(208, 45%, 5%, 0.72);
 
 	--rime-surface: #0d1824;
 	--rime-surface-raised: #122131;
@@ -35,6 +37,7 @@
 	--rime-muted: #8bacc6;
 	--rime-accent-text: #7dd3fc;
 	--rime-accent-fill: #0284c7;
+	--rime-output-bg: #0a141f;
 }
 
 :root[data-theme='light'] {
@@ -58,6 +61,7 @@
 	--sl-color-hairline: #ddebf5;
 	--sl-color-hairline-light: #d2e4f2;
 	--sl-color-hairline-shade: #cadfec;
+	--sl-color-backdrop-overlay: hsla(208, 30%, 30%, 0.5);
 
 	--rime-surface: #f1f7fc;
 	--rime-surface-raised: #ffffff;
@@ -65,9 +69,90 @@
 	--rime-muted: #4b6c87;
 	--rime-accent-text: #0369a1;
 	--rime-accent-fill: #0284c7;
+	--rime-output-bg: #f5f9fd;
 }
 
 body {
-	font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
 	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+	text-rendering: optimizeLegibility;
+}
+
+h1#_top {
+	font-family: var(--rime-font-display);
+	font-optical-sizing: auto;
+	font-weight: 620;
+	letter-spacing: -0.028em;
+}
+
+.sl-markdown-content :is(h2, h3, h4) {
+	font-weight: 620;
+	letter-spacing: -0.01em;
+	color: var(--sl-color-white);
+}
+
+.sl-markdown-content h2 {
+	font-size: 1.625rem;
+	margin-top: 2.75rem;
+	padding-top: 0.25rem;
+}
+
+.sl-markdown-content h3 {
+	font-size: 1.25rem;
+	margin-top: 2rem;
+}
+
+@media (min-width: 50em) {
+	:root {
+		--sl-text-h1: 2.75rem;
+	}
+	.sl-markdown-content h2 {
+		font-size: 1.75rem;
+	}
+}
+
+.sl-markdown-content a {
+	color: var(--rime-accent-text);
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.18em;
+	text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+
+.sl-markdown-content a:hover {
+	text-decoration-color: currentColor;
+}
+
+.sl-markdown-content :not(pre) > code {
+	font-size: 0.85em;
+	padding: 0.1em 0.35em;
+	border-radius: 0.3em;
+	border: 1px solid var(--sl-color-hairline-light);
+}
+
+.sl-markdown-content table {
+	display: table;
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 0.9rem;
+	font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 50rem) {
+	.sl-markdown-content table {
+		display: block;
+		overflow-x: auto;
+	}
+}
+
+.sl-markdown-content :is(th, td) {
+	border: 0;
+	border-bottom: 1px solid var(--rime-rule);
+	padding: 0.55rem 0.9rem 0.55rem 0;
+	vertical-align: top;
+}
+
+.sl-markdown-content th {
+	color: var(--sl-color-white);
+	font-weight: 600;
+	border-bottom-color: var(--sl-color-gray-4);
 }
