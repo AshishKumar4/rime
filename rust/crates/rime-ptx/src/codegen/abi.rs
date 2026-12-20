@@ -186,6 +186,14 @@ pub enum DimConstraint {
     MulDivArgDim { arg: u8, dim: u8, mul: u16, div: u16 },
     EqRetDim { ret: u8, dim: u8 },
     AtLeast(u32),
+    /// Exact `val == arg[arg].dim[dim] + add` (e.g., `offsets[G + 1]` in grouped GEMM).
+    AddArgDim { arg: u8, dim: u8, add: u16 },
+    /// Exact `logical(arg[arg].dim[dim])` divisible by `div` and `val == logical / div`
+    /// (works identically for packed `U8` and native `F4E2M1Fn` block-scaled inputs).
+    LogicalDivArgDim { arg: u8, dim: u8, div: u16 },
+    /// Exact `arg[arg].dim[dim] > sub` and `val == (arg[arg].dim[dim] - sub) * mul`
+    /// (e.g., `dW[splits * G, N, K]` where `G = offsets.len() - 1`).
+    SubMulArgDim { arg: u8, dim: u8, sub: u16, mul: u16 },
 }
 
 /// Formal contract on one operand or result buffer.
@@ -206,6 +214,8 @@ pub enum ScalarParamRule {
     EqArgDim { arg: u8, dim: u8 },
     EqArgDiv { arg: u8, dim: u8, div: u32 },
     EqArgLogicalDiv { arg: u8, dim: u8, div: u32 },
+    /// Exact `val == arg[arg].dim[dim] - sub` (requiring `arg[arg].dim[dim] > sub`).
+    SubArgDim { arg: u8, dim: u8, sub: u32 },
 }
 
 /// Validation rule for one grid dimension (`grid[0..3]`).
@@ -310,6 +320,11 @@ impl FormalKernelAbi {
                             return Err(format!("scalar rule #{idx} invalid divisor"));
                         }
                     }
+                    ScalarParamRule::SubArgDim { arg, dim, sub } => {
+                        if arg >= n_args || dim >= 4 || sub == 0 {
+                            return Err(format!("scalar rule #{idx} invalid SubArgDim"));
+                        }
+                    }
                 },
             }
         }
@@ -407,6 +422,21 @@ impl FormalKernelAbi {
                             return Err("DimConstraint minimum extent must be > 0".into());
                         }
                     }
+                    DimConstraint::AddArgDim { arg, dim, add } => {
+                        if arg >= n_args || dim >= 4 || add == 0 {
+                            return Err("DimConstraint::AddArgDim out of range".into());
+                        }
+                    }
+                    DimConstraint::LogicalDivArgDim { arg, dim, div } => {
+                        if arg >= n_args || dim >= 4 || div == 0 {
+                            return Err("DimConstraint::LogicalDivArgDim out of range".into());
+                        }
+                    }
+                    DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
+                        if arg >= n_args || dim >= 4 || sub == 0 || mul == 0 {
+                            return Err("DimConstraint::SubMulArgDim out of range".into());
+                        }
+                    }
                     DimConstraint::AnyPos => {}
                 }
             }
@@ -489,6 +519,25 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
         DimConstraint::AtLeast(min) => {
             out.push(9);
             out.extend_from_slice(&min.to_le_bytes());
+        }
+        DimConstraint::AddArgDim { arg, dim, add } => {
+            out.push(10);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&add.to_le_bytes());
+        }
+        DimConstraint::LogicalDivArgDim { arg, dim, div } => {
+            out.push(11);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&div.to_le_bytes());
+        }
+        DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
+            out.push(12);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&sub.to_le_bytes());
+            out.extend_from_slice(&mul.to_le_bytes());
         }
     }
 }
@@ -594,6 +643,12 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                 out.push(dim);
                 out.extend_from_slice(&div.to_le_bytes());
             }
+            ScalarParamRule::SubArgDim { arg, dim, sub } => {
+                out.push(4);
+                out.push(arg);
+                out.push(dim);
+                out.extend_from_slice(&sub.to_le_bytes());
+            }
         }
     }
     out.push(abi.arg_specs.len() as u8);
@@ -690,6 +745,22 @@ impl<'a> AbiCursor<'a> {
                 dim: self.read_u8()?,
             }),
             9 => Ok(DimConstraint::AtLeast(self.read_u32()?)),
+            10 => Ok(DimConstraint::AddArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                add: self.read_u16()?,
+            }),
+            11 => Ok(DimConstraint::LogicalDivArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                div: self.read_u16()?,
+            }),
+            12 => Ok(DimConstraint::SubMulArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                sub: self.read_u16()?,
+                mul: self.read_u16()?,
+            }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
     }
@@ -798,6 +869,11 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
                 arg: cur.read_u8()?,
                 dim: cur.read_u8()?,
                 div: cur.read_u32()?,
+            },
+            4 => ScalarParamRule::SubArgDim {
+                arg: cur.read_u8()?,
+                dim: cur.read_u8()?,
+                sub: cur.read_u32()?,
             },
             tag => return Err(format!("unknown ScalarParamRule tag {tag}")),
         };
@@ -1206,6 +1282,63 @@ fn check_buffer_against_spec(
                             ));
                         }
                     }
+                    DimConstraint::AddArgDim { arg, dim, add } => {
+                        let a = &arg_contracts[arg as usize];
+                        if dim >= a.rank {
+                            return Err(format!(
+                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
+                            ));
+                        }
+                        let expected = a.dims[dim as usize]
+                            .checked_add(u64::from(add))
+                            .ok_or_else(|| format!("{label} dim[{d}] AddArgDim overflow"))?;
+                        if val != expected {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} != arg[{arg}].dim[{dim}] + {add} ({expected})"
+                            ));
+                        }
+                    }
+                    DimConstraint::LogicalDivArgDim { arg, dim, div } => {
+                        let a = &arg_contracts[arg as usize];
+                        if dim >= a.rank {
+                            return Err(format!(
+                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
+                            ));
+                        }
+                        let pack = logical_pack_factor(a.dtype, subbyte_fp4);
+                        let logical = a.dims[dim as usize]
+                            .checked_mul(pack)
+                            .ok_or_else(|| format!("{label} dim[{d}] LogicalDiv overflow"))?;
+                        let d_u64 = u64::from(div);
+                        if !logical.is_multiple_of(d_u64) || val != logical / d_u64 {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} != logical arg[{arg}].dim[{dim}] ({logical}) / {div}"
+                            ));
+                        }
+                    }
+                    DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
+                        let a = &arg_contracts[arg as usize];
+                        if dim >= a.rank {
+                            return Err(format!(
+                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
+                            ));
+                        }
+                        let base = a.dims[dim as usize];
+                        let sub_u64 = u64::from(sub);
+                        if base <= sub_u64 {
+                            return Err(format!(
+                                "{label} dim[{d}] requires arg[{arg}].dim[{dim}] ({base}) > {sub}"
+                            ));
+                        }
+                        let expected = (base - sub_u64)
+                            .checked_mul(u64::from(mul))
+                            .ok_or_else(|| format!("{label} dim[{d}] SubMulArgDim overflow"))?;
+                        if val != expected {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} != (arg[{arg}].dim[{dim}] - {sub}) * {mul} ({expected})"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1221,6 +1354,78 @@ fn check_buffer_against_spec(
         }
     }
     Ok(())
+}
+
+/// Evaluates one `ScalarParamRule` against validated argument buffer contracts (`Ok(None)` for
+/// `ScalarParamRule::Any`), shared across `validate_stage4_launch_against_abi` and `rime-xla`.
+pub fn eval_scalar_param_rule(
+    rule: ScalarParamRule,
+    arg_contracts: &[BufferContract],
+    subbyte_fp4: bool,
+) -> Result<Option<u64>, String> {
+    match rule {
+        ScalarParamRule::Any => Ok(None),
+        ScalarParamRule::EqArgDim { arg, dim } => {
+            let a = arg_contracts
+                .get(arg as usize)
+                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
+            if dim >= a.rank {
+                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
+            }
+            Ok(Some(a.dims[dim as usize]))
+        }
+        ScalarParamRule::EqArgDiv { arg, dim, div } => {
+            let a = arg_contracts
+                .get(arg as usize)
+                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
+            if dim >= a.rank {
+                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
+            }
+            let base = a.dims[dim as usize];
+            let d_u64 = u64::from(div);
+            if d_u64 == 0 || !base.is_multiple_of(d_u64) {
+                return Err(format!(
+                    "arg[{arg}].dim[{dim}]={base} not divisible by {div}"
+                ));
+            }
+            Ok(Some(base / d_u64))
+        }
+        ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
+            let a = arg_contracts
+                .get(arg as usize)
+                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
+            if dim >= a.rank {
+                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
+            }
+            let pack = logical_pack_factor(a.dtype, subbyte_fp4);
+            let logical = a.dims[dim as usize]
+                .checked_mul(pack)
+                .ok_or_else(|| format!("arg[{arg}].dim[{dim}] logical dim overflow"))?;
+            let d_u64 = u64::from(div);
+            if d_u64 == 0 || !logical.is_multiple_of(d_u64) {
+                return Err(format!(
+                    "logical arg[{arg}].dim[{dim}]={logical} not divisible by {div}"
+                ));
+            }
+            Ok(Some(logical / d_u64))
+        }
+        ScalarParamRule::SubArgDim { arg, dim, sub } => {
+            let a = arg_contracts
+                .get(arg as usize)
+                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
+            if dim >= a.rank {
+                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
+            }
+            let base = a.dims[dim as usize];
+            let sub_u64 = u64::from(sub);
+            if base <= sub_u64 {
+                return Err(format!(
+                    "requires arg[{arg}].dim[{dim}] ({base}) > {sub}"
+                ));
+            }
+            Ok(Some(base - sub_u64))
+        }
+    }
 }
 
 /// Complete single-source-of-truth validation of a Stage 4 launch against its authenticated
@@ -1326,76 +1531,22 @@ pub fn validate_stage4_launch_against_abi(
                 "param #{idx} binding {binding:?} violates formal ABI role {role:?}"
             ));
         }
-        match srule {
-            ScalarParamRule::Any => {}
-            ScalarParamRule::EqArgDim { arg, dim } => {
-                let expected = arg_contracts[arg as usize].dims[dim as usize];
-                let got = match *binding {
-                    KernelParamBinding::ScalarU32(v) => u64::from(v),
-                    KernelParamBinding::ScalarU64(v) => v,
-                    _ => {
-                        return Err(format!(
-                            "param #{idx} expected integer scalar for EqArgDim"
-                        ));
-                    }
-                };
-                if got != expected {
+        if let Some(expected) = eval_scalar_param_rule(srule, arg_contracts, abi.subbyte_fp4)
+            .map_err(|e| format!("scalar param #{idx}: {e}"))?
+        {
+            let got = match *binding {
+                KernelParamBinding::ScalarU32(v) => u64::from(v),
+                KernelParamBinding::ScalarU64(v) => v,
+                _ => {
                     return Err(format!(
-                        "scalar param #{idx} value {got} != arg[{arg}].dim[{dim}]={expected}"
+                        "param #{idx} expected integer scalar for {srule:?}"
                     ));
                 }
-            }
-            ScalarParamRule::EqArgDiv { arg, dim, div } => {
-                let base = arg_contracts[arg as usize].dims[dim as usize];
-                let d_u64 = u64::from(div);
-                if !base.is_multiple_of(d_u64) {
-                    return Err(format!(
-                        "scalar param #{idx} arg[{arg}].dim[{dim}]={base} not divisible by {div}"
-                    ));
-                }
-                let expected = base / d_u64;
-                let got = match *binding {
-                    KernelParamBinding::ScalarU32(v) => u64::from(v),
-                    KernelParamBinding::ScalarU64(v) => v,
-                    _ => {
-                        return Err(format!(
-                            "param #{idx} expected integer scalar for EqArgDiv"
-                        ));
-                    }
-                };
-                if got != expected {
-                    return Err(format!(
-                        "scalar param #{idx} value {got} != arg[{arg}].dim[{dim}]/{div} ({expected})"
-                    ));
-                }
-            }
-            ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
-                let a = &arg_contracts[arg as usize];
-                let pack = logical_pack_factor(a.dtype, abi.subbyte_fp4);
-                let logical = a.dims[dim as usize]
-                    .checked_mul(pack)
-                    .ok_or_else(|| format!("scalar param #{idx} logical dim overflow"))?;
-                let d_u64 = u64::from(div);
-                if !logical.is_multiple_of(d_u64) {
-                    return Err(format!(
-                        "scalar param #{idx} logical dim {logical} not divisible by {div}"
-                    ));
-                }
-                let expected = logical / d_u64;
-                let got = match *binding {
-                    KernelParamBinding::ScalarU32(v) => u64::from(v),
-                    KernelParamBinding::ScalarU64(v) => v,
-                    _ => {
-                        return Err(format!(
-                            "param #{idx} expected integer scalar for EqArgLogicalDiv"
-                        ));
-                    }
-                };
-                if got != expected {
-                    return Err(format!(
-                        "scalar param #{idx} value {got} != logical arg[{arg}].dim[{dim}]/div ({expected})"
-                    ));
-                }
+            };
+            if got != expected {
+                return Err(format!(
+                    "scalar param #{idx} value {got} != expected {expected} ({srule:?})"
+                ));
             }
         }
     }
@@ -1517,9 +1668,15 @@ pub fn validate_runtime_buffer_aliases(
         if rule.required {
             let a = arg_addrs[rule.arg_index as usize];
             let r = ret_addrs[rule.ret_index as usize];
-            if a != r {
+            let a_len = arg_contracts[rule.arg_index as usize]
+                .checked_byte_len()
+                .unwrap_or(0);
+            let r_len = ret_contracts[rule.ret_index as usize]
+                .checked_byte_len()
+                .unwrap_or(0);
+            if a != r || a_len != r_len {
                 return Err(format!(
-                    "required alias (arg[{}] -> ret[{}]) has distinct runtime addresses ({a:#x} != {r:#x})",
+                    "required alias (arg[{}] -> ret[{}]) must be exact in-place buffer ({a:#x}/{a_len} B != {r:#x}/{r_len} B)",
                     rule.arg_index, rule.ret_index
                 ));
             }
@@ -1530,15 +1687,24 @@ pub fn validate_runtime_buffer_aliases(
         let a_len = a_c.checked_byte_len().unwrap_or(0);
         for (ri, (&r_addr, r_c)) in ret_addrs.iter().zip(ret_contracts.iter()).enumerate() {
             let r_len = r_c.checked_byte_len().unwrap_or(0);
-            if ranges_overlap(a_addr, a_len, r_addr, r_len)
-                && !abi
+            if ranges_overlap(a_addr, a_len, r_addr, r_len) {
+                let allowed = abi
                     .allowed_aliases
                     .iter()
-                    .any(|rule| rule.arg_index as usize == ai && rule.ret_index as usize == ri)
-            {
-                return Err(format!(
-                    "disallowed runtime aliasing between arg[{ai}] ({a_addr:#x}, {a_len} B) and ret[{ri}] ({r_addr:#x}, {r_len} B)"
-                ));
+                    .any(|rule| rule.arg_index as usize == ai && rule.ret_index as usize == ri);
+                if !allowed {
+                    return Err(format!(
+                        "disallowed runtime aliasing between arg[{ai}] ({a_addr:#x}, {a_len} B) and ret[{ri}] ({r_addr:#x}, {r_len} B)"
+                    ));
+                }
+                // Optional in-place accumulator aliases must be either completely disjoint or the
+                // exact same buffer (`a_addr == r_addr && a_len == r_len`): partial shifted overlap
+                // lets one CTA tile overwrite another tile's unread accumulator.
+                if a_addr != r_addr || a_len != r_len {
+                    return Err(format!(
+                        "partial runtime overlap between allowed alias arg[{ai}] ({a_addr:#x}, {a_len} B) and ret[{ri}] ({r_addr:#x}, {r_len} B); must be disjoint or exact in-place buffer"
+                    ));
+                }
             }
         }
     }

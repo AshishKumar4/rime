@@ -11,7 +11,11 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
 };
-use rime_ptx::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
+use rime_ptx::codegen::gemm::{
+    GemmCodegenSpec, GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, emit_gemm_ptx,
+    emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_stage4_gemm_ptx,
+};
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
     DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
@@ -1043,4 +1047,646 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
         }
     }
     assert!(failures.is_empty(), "rows family ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let pdl = matches!(
+            sm,
+            TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+        );
+        let base_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::BiasResidualAdd,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 512,
+            n: 256,
+            k: 256,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: pdl,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+        };
+        let dense = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: sm,
+            req: base_req,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_dense_persist_bias_res",
+            &dense.ptx_text,
+            sm,
+            &dense.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let swiglu = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::SwigluPacked,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_swiglu_packed",
+            &swiglu.ptx_text,
+            sm,
+            &swiglu.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let clc = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    uses_clc: true,
+                    epilogue: GemmEpilogue::Gelu,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_clc_gelu",
+                &clc.ptx_text,
+                sm,
+                &clc.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::NvFp4,
+                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                    output_dtype: GemmOutputDType::NvFp4,
+                    epilogue: GemmEpilogue::Plain,
+                    tiled_scales: true,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_nvfp4_tiled",
+                &nvfp4.ptx_text,
+                sm,
+                &nvfp4.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let step128 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::StepScales1x128,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_step128",
+                &step128.ptx_text,
+                sm,
+                &step128.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let mxfp8_in = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_mxfp8_in",
+                &mxfp8_in.ptx_text,
+                sm,
+                &mxfp8_in.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let mxfp8_m64 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    m: 64,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_mxfp8_m64",
+                &mxfp8_m64.ptx_text,
+                sm,
+                &mxfp8_m64.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            for (label, dt, n_len, req_tn, k_len) in [
+                ("gemm_s4_dc_nvfp4_k80_nontma", MmaDType::NvFp4, 64u32, 0u32, 80u32),
+                ("gemm_s4_dc_nvfp4_k144_nontma", MmaDType::NvFp4, 64, 0, 144),
+                ("gemm_s4_dc_nvfp4_n192_k80_nontma", MmaDType::NvFp4, 192, 192, 80),
+                ("gemm_s4_dc_nvfp4_n256_k80_nontma", MmaDType::NvFp4, 256, 256, 80),
+                ("gemm_s4_dc_mxfp4_n192_k80_nontma", MmaDType::MxFp4, 192, 192, 80),
+            ] {
+                let fp4_nt = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        dtype: dt,
+                        scale_mode: GemmScaleMode::None,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        m: 128,
+                        n: n_len,
+                        k: k_len,
+                        requested_tile_n: req_tn,
+                        persistent: false,
+                        ..base_req
+                    },
+                })
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &fp4_nt.ptx_text,
+                    sm,
+                    &fp4_nt.module.kernels[0].name,
+                    &ptxas,
+                    &scratch,
+                    &mut failures,
+                );
+            }
+
+            let bs_nv_192 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::NvFp4,
+                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    m: 128,
+                    n: 192,
+                    k: 128,
+                    requested_tile_n: 192,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_dc_nvfp4_block_scaled_n192",
+                &bs_nv_192.ptx_text,
+                sm,
+                &bs_nv_192.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let bs_mx_192 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    m: 128,
+                    n: 192,
+                    k: 128,
+                    requested_tile_n: 192,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_dc_mxfp8_block_scaled_n192",
+                &bs_mx_192.ptx_text,
+                sm,
+                &bs_mx_192.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            for tn in [192u32, 248] {
+                let sib = emit_gemm_ptx(&GemmCodegenSpec {
+                    symbol: format!("wide_{tn}"),
+                    target_sm: sm,
+                    dtype: MmaDType::NvFp4,
+                    tile_m: 128,
+                    tile_n: tn,
+                    tile_k: 64,
+                    stages: 2,
+                    cluster_ctas: 1,
+                    swizzle: SwizzleMode::B32,
+                    uses_cta_group_2: false,
+                    uses_pdl: pdl,
+                    allow_nonportable_cluster: false,
+                })
+                .unwrap();
+                check_clean_cubin(
+                    &format!("gemm_sibling_dc_nvfp4_n{tn}"),
+                    &sib.ptx_text,
+                    sm,
+                    &sib.module.kernels[0].name,
+                    &ptxas,
+                    &scratch,
+                    &mut failures,
+                );
+            }
+
+            let lone_n192 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    output_dtype: GemmOutputDType::MxFp8,
+                    m: 512,
+                    n: 384,
+                    k: 64,
+                    requested_tile_n: 192,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_dc_swiglu_mxfp8_n192",
+                &lone_n192.ptx_text,
+                sm,
+                &lone_n192.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let sw_tail24 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    m: 128,
+                    n: 48,
+                    k: 64,
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    requested_tile_m: 128,
+                    requested_tile_n: 24,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_swiglu_tail24",
+                &sw_tail24.ptx_text,
+                sm,
+                &sw_tail24.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let sw_fp4 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::NvFp4,
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    tiled_scales: true,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_swiglu_nvfp4",
+                &sw_fp4.ptx_text,
+                sm,
+                &sw_fp4.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        if matches!(sm, TargetSm::Sm120a) {
+            let sm120_nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::NvFp4,
+                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_sm120_nvfp4_block_scaled",
+                &sm120_nvfp4.ptx_text,
+                sm,
+                &sm120_nvfp4.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let sm120_mxfp8 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_sm120_mxfp8_block_scaled",
+                &sm120_mxfp8.ptx_text,
+                sm,
+                &sm120_mxfp8.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let sm120_fp4_k80 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::NvFp4,
+                    scale_mode: GemmScaleMode::None,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    m: 128,
+                    n: 64,
+                    k: 80,
+                    persistent: false,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_sm120_nvfp4_k80_nontma",
+                &sm120_fp4_k80.ptx_text,
+                sm,
+                &sm120_fp4_k80.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let sm120_step128_m128 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::StepScales1x128,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    requested_tile_m: 128,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_sm120_step128_lone_m128",
+                &sm120_step128_m128.ptx_text,
+                sm,
+                &sm120_step128_m128.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        if matches!(sm, TargetSm::Sm89 | TargetSm::Sm90a | TargetSm::Sm120a) {
+            let step128_other = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::F8E4M3,
+                    scale_mode: GemmScaleMode::StepScales1x128,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_step128_fp8",
+                &step128_other.ptx_text,
+                sm,
+                &step128_other.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a) {
+            let unaligned_k65 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    m: 128,
+                    n: 128,
+                    k: 65,
+                    epilogue: GemmEpilogue::Plain,
+                    persistent: false,
+                    uses_pdl: false,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            assert!(!unaligned_k65.uses_tma);
+            check_clean_cubin(
+                "gemm_s4_unaligned_k65_non_tma",
+                &unaligned_k65.ptx_text,
+                sm,
+                &unaligned_k65.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        if matches!(sm, TargetSm::Sm90a) {
+            let h_nonpersist = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    m: 256,
+                    n: 128,
+                    k: 64,
+                    epilogue: GemmEpilogue::Plain,
+                    persistent: false,
+                    uses_pdl: false,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_hopper_nonpersist_odd_n",
+                &h_nonpersist.ptx_text,
+                sm,
+                &h_nonpersist.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        if matches!(sm, TargetSm::Sm89 | TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
+            let f8_res_acc = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::F8E4M3,
+                    epilogue: GemmEpilogue::ResidualAdd,
+                    accumulate: true,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_f8e4m3_residual_accumulate",
+                &f8_res_acc.ptx_text,
+                sm,
+                &f8_res_acc.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let mx = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::MxFp8,
+                    epilogue: GemmEpilogue::Plain,
+                    tiled_scales: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a),
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_mxfp8_epilogue",
+                &mx.ptx_text,
+                sm,
+                &mx.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                gather_mode: GemmGatherMode::GatheredRows,
+                epilogue: GemmEpilogue::SwigluPacked,
+                groups: 8,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_moe_gmm_gathered_swiglu",
+            &gmm.ptx_text,
+            sm,
+            &gmm.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let gmm_acc = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                epilogue: GemmEpilogue::Plain,
+                accumulate: true,
+                groups: 8,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_moe_gmm_accumulate",
+            &gmm_acc.ptx_text,
+            sm,
+            &gmm_acc.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                gather_mode: GemmGatherMode::GatheredSteps,
+                epilogue: GemmEpilogue::Plain,
+                output_dtype: GemmOutputDType::F32,
+                accumulate: true,
+                m: 128,
+                n: 128,
+                k: 1024,
+                groups: 4,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_moe_tgmm_splitk_gathered_acc",
+            &tgmm.ptx_text,
+            sm,
+            &tgmm.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+    assert!(failures.is_empty(), "Stage 4 GEMM/MoE ptxas failures:\n{}", failures.join("\n"));
 }

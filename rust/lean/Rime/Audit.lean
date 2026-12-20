@@ -19,6 +19,7 @@ import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
 import Rime.Ptx.Rows
+import Rime.Ptx.Gemm
 import Rime.Ptx.Tma
 import Rime.Schedule.Plan
 import Rime.Schedule.Protocol
@@ -744,6 +745,30 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.rows.plan.validate_gather_row_spec,
     proof := `Rime.Ptx.validate_gather_row_spec_sound
     domain := "every GatherRowSpec and RowHardwareFacts: panic-free certification of PDL, routes >= 1, SMEM-derived route/weight table fit <= max_smem_bytes, GatherDot legality and RowPlanOk" },
+  { entry := `rime_ptx.codegen.gemm.plan.next_tmem_pow2,
+    proof := `Rime.Ptx.next_tmem_pow2_spec
+    domain := "every cols: u32: panic-free exact Blackwell TMEM allocation column rounding in {32,64,128,256,512}" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_blackwell_tmem_turns,
+    proof := `Rime.Ptx.derive_blackwell_tmem_turns_spec
+    domain := "every tile_n, is_block_scaled_fp4 and max_tmem_cols: panic-free double-buffered TMEM turns in {1,2} fitting max_tmem_cols and 512" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_planar_snake_band,
+    proof := `Rime.Ptx.derive_planar_snake_band_spec
+    domain := "every tiles_m, tiles_n, active_ctas and GemmGatherMode: panic-free L2 swizzle band in {1,2,4,8,16} forced to 1 on GatheredSteps and bounded by tiles_n" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_tgmm_splits,
+    proof := `Rime.Ptx.derive_tgmm_splits_spec
+    domain := "every groups, tiles_m, tiles_n, k_tiles and active_ctas: panic-free split-K count in {1,2,4,8} forced to 1 when k_tiles < 4" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_stage_budget,
+    proof := `Rime.Ptx.derive_gemm_stage_budget_spec
+    domain := "every dtype, tile, cta_group, scale flag, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
+  { entry := `rime_ptx.codegen.gemm.plan.validate_gemm_epilogue_and_scales,
+    proof := `Rime.Ptx.validate_gemm_epilogue_and_scales_sound
+    domain := "every GemmPlanRequest and GemmHardwareFacts: panic-free certification of dims, groups, PDL, CLC, FP8/FP4, SwiGLU, accumulate and scale alignments" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_swizzle,
+    proof := `Rime.Ptx.derive_gemm_swizzle_spec
+    domain := "every NvidiaIsaFamily, MmaDType and tile_k: panic-free TMA swizzle forcing None on Ampere/Ada and SM120 FP4" },
+  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan,
+    proof := `Rime.Ptx.derive_gemm_plan_sound
+    domain := "every GemmPlanRequest and GemmHardwareFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

@@ -17,7 +17,13 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
 };
-use rime_ptx::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
+use rime_ptx::codegen::gemm::{
+    GemmCodegenSpec, GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind,
+    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec,
+    derive_gemm_plan, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
+    emit_grouped_tgmm_ptx,
+    emit_stage4_gemm_ptx,
+};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
 use rime_ptx::codegen::recurrence::{
@@ -1364,8 +1370,417 @@ fn codegen_emit_gather_row_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+fn parse_gemm_kind(s: &str) -> PyResult<GemmKernelKind> {
+    match s {
+        "dense" => Ok(GemmKernelKind::Dense),
+        "gmm" | "grouped_gmm" => Ok(GemmKernelKind::GroupedGmm),
+        "tgmm" | "grouped_tgmm" => Ok(GemmKernelKind::GroupedTgmm),
+        other => Err(val_err(format!("unknown GemmKernelKind {other:?}"))),
+    }
+}
+
+fn parse_gemm_output_dtype(s: &str) -> PyResult<GemmOutputDType> {
+    match s {
+        "f32" | "float32" => Ok(GemmOutputDType::F32),
+        "bf16" | "bfloat16" => Ok(GemmOutputDType::Bf16),
+        "f16" | "float16" => Ok(GemmOutputDType::F16),
+        "f8e4m3" | "float8_e4m3fn" => Ok(GemmOutputDType::F8E4M3),
+        "mxfp8" => Ok(GemmOutputDType::MxFp8),
+        "nvfp4" => Ok(GemmOutputDType::NvFp4),
+        other => Err(val_err(format!("unknown GemmOutputDType {other:?}"))),
+    }
+}
+
+fn parse_gemm_epilogue(s: &str) -> PyResult<GemmEpilogue> {
+    match s {
+        "plain" | "none" => Ok(GemmEpilogue::Plain),
+        "bias" => Ok(GemmEpilogue::Bias),
+        "residual" | "residual_add" => Ok(GemmEpilogue::ResidualAdd),
+        "bias_residual" | "bias_residual_add" => Ok(GemmEpilogue::BiasResidualAdd),
+        "silu" => Ok(GemmEpilogue::Silu),
+        "gelu" => Ok(GemmEpilogue::Gelu),
+        "relu_sq" | "relusq" => Ok(GemmEpilogue::ReluSq),
+        "swiglu" | "swiglu_packed" => Ok(GemmEpilogue::SwigluPacked),
+        other => Err(val_err(format!("unknown GemmEpilogue {other:?}"))),
+    }
+}
+
+fn parse_gemm_scale_mode(s: &str) -> PyResult<GemmScaleMode> {
+    match s {
+        "none" | "unscaled" => Ok(GemmScaleMode::None),
+        "step_scales" | "step_scales_1x128" | "step128" => Ok(GemmScaleMode::StepScales1x128),
+        "mxfp8" | "block_scaled_mxfp8" => Ok(GemmScaleMode::BlockScaledMxFp8),
+        "nvfp4" | "block_scaled_nvfp4" => Ok(GemmScaleMode::BlockScaledNvFp4),
+        other => Err(val_err(format!("unknown GemmScaleMode {other:?}"))),
+    }
+}
+
+fn parse_gemm_gather_mode(s: &str) -> PyResult<GemmGatherMode> {
+    match s {
+        "none" => Ok(GemmGatherMode::None),
+        "rows" | "gathered_rows" => Ok(GemmGatherMode::GatheredRows),
+        "steps" | "gathered_steps" => Ok(GemmGatherMode::GatheredSteps),
+        other => Err(val_err(format!("unknown GemmGatherMode {other:?}"))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gemm_plan_request(
+    kind: &str,
+    dtype: &str,
+    output_dtype: &str,
+    epilogue: &str,
+    scale_mode: &str,
+    gather_mode: &str,
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+    accumulate: bool,
+    tiled_scales: bool,
+    persistent: bool,
+    uses_pdl: bool,
+    uses_clc: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+    requested_stages: u32,
+) -> PyResult<GemmPlanRequest> {
+    Ok(GemmPlanRequest {
+        kind: parse_gemm_kind(kind)?,
+        dtype: parse_mma_dtype(dtype)?,
+        output_dtype: parse_gemm_output_dtype(output_dtype)?,
+        epilogue: parse_gemm_epilogue(epilogue)?,
+        scale_mode: parse_gemm_scale_mode(scale_mode)?,
+        gather_mode: parse_gemm_gather_mode(gather_mode)?,
+        m,
+        n,
+        k,
+        groups,
+        accumulate,
+        tiled_scales,
+        persistent,
+        uses_pdl,
+        uses_clc,
+        accurate,
+        requested_tile_m,
+        requested_tile_n,
+        requested_tile_k,
+        requested_stages,
+    })
+}
+
+/// Hardware-derived Stage 4 GEMM & MoE grouped GEMM tile/schedule planner (`derive_gemm_plan`).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    m,
+    n,
+    k,
+    *,
+    kind="dense",
+    dtype="bf16",
+    output_dtype="bf16",
+    epilogue="plain",
+    scale_mode="none",
+    gather_mode="none",
+    groups=1,
+    accumulate=false,
+    tiled_scales=false,
+    persistent=true,
+    uses_pdl=false,
+    uses_clc=false,
+    accurate=false,
+    requested_tile_m=0,
+    requested_tile_n=0,
+    requested_tile_k=0,
+    requested_stages=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_gemm_launch<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    m: u32,
+    n: u32,
+    k: u32,
+    kind: &str,
+    dtype: &str,
+    output_dtype: &str,
+    epilogue: &str,
+    scale_mode: &str,
+    gather_mode: &str,
+    groups: u32,
+    accumulate: bool,
+    tiled_scales: bool,
+    persistent: bool,
+    uses_pdl: bool,
+    uses_clc: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+    requested_stages: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = GemmHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let req = build_gemm_plan_request(
+        kind,
+        dtype,
+        output_dtype,
+        epilogue,
+        scale_mode,
+        gather_mode,
+        m,
+        n,
+        k,
+        groups,
+        accumulate,
+        tiled_scales,
+        persistent,
+        uses_pdl,
+        uses_clc,
+        accurate,
+        requested_tile_m,
+        requested_tile_n,
+        requested_tile_k,
+        requested_stages,
+    )?;
+    let plan = derive_gemm_plan(req, facts)
+        .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
+    let d = PyDict::new(py);
+    d.set_item("family", format!("{:?}", plan.family))?;
+    d.set_item("tile_m", plan.tile_m)?;
+    d.set_item("tile_n", plan.tile_n)?;
+    d.set_item("tile_k", plan.tile_k)?;
+    d.set_item("stages", plan.stages)?;
+    d.set_item("cluster_ctas", plan.cluster_ctas)?;
+    d.set_item("uses_cta_group_2", plan.uses_cta_group_2)?;
+    d.set_item("warpgroups", plan.warpgroups)?;
+    d.set_item("threads_per_block", plan.threads_per_block)?;
+    d.set_item("stage_stride_bytes", plan.stage_stride_bytes)?;
+    d.set_item("smem_bytes", plan.smem_bytes)?;
+    d.set_item("tmem_columns", plan.tmem_columns)?;
+    d.set_item("tmem_turns", plan.tmem_turns)?;
+    d.set_item("grid_block_n", plan.grid_block_n)?;
+    d.set_item("pingpong", plan.pingpong)?;
+    d.set_item("persistent", plan.persistent)?;
+    d.set_item("uses_clc", plan.uses_clc)?;
+    d.set_item("uses_tma", plan.uses_tma)?;
+    d.set_item("splits", plan.splits)?;
+    d.set_item("swizzle", format!("{:?}", plan.swizzle))?;
+    d.set_item("active_ctas", plan.active_ctas)?;
+    let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    d.set_item("tma_box_m", tma_box_m)?;
+    d.set_item("tma_box_n", tma_box_n)?;
+    Ok(d)
+}
+
+/// Emits Stage 4 dense/persistent/CLC/ping-pong/block-scaled GEMM PTX across `sm_80`..`sm_120a`.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    m,
+    n,
+    k,
+    *,
+    dtype="bf16",
+    output_dtype="bf16",
+    epilogue="plain",
+    scale_mode="none",
+    accumulate=false,
+    tiled_scales=false,
+    persistent=true,
+    uses_pdl=false,
+    uses_clc=false,
+    accurate=false,
+    requested_tile_m=0,
+    requested_tile_n=0,
+    requested_tile_k=0,
+    requested_stages=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_stage4_gemm_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    m: u32,
+    n: u32,
+    k: u32,
+    dtype: &str,
+    output_dtype: &str,
+    epilogue: &str,
+    scale_mode: &str,
+    accumulate: bool,
+    tiled_scales: bool,
+    persistent: bool,
+    uses_pdl: bool,
+    uses_clc: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+    requested_stages: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let req = build_gemm_plan_request(
+        "dense",
+        dtype,
+        output_dtype,
+        epilogue,
+        scale_mode,
+        "none",
+        m,
+        n,
+        k,
+        1,
+        accumulate,
+        tiled_scales,
+        persistent,
+        uses_pdl,
+        uses_clc,
+        accurate,
+        requested_tile_m,
+        requested_tile_n,
+        requested_tile_k,
+        requested_stages,
+    )?;
+    let generated = emit_stage4_gemm_ptx(Stage4GemmSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        req,
+    })
+    .map_err(|err| val_err(format!("stage4 gemm codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits Stage 4 MoE ragged grouped GEMM (`gmm`) with optional zero-copy token gather & epilogues.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    m,
+    n,
+    k,
+    groups,
+    *,
+    dtype="bf16",
+    output_dtype="bf16",
+    epilogue="plain",
+    gathered_rows=false,
+    accumulate=false,
+    uses_pdl=false,
+    accurate=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_grouped_gmm_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+    dtype: &str,
+    output_dtype: &str,
+    epilogue: &str,
+    gathered_rows: bool,
+    accumulate: bool,
+    uses_pdl: bool,
+    accurate: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let req = build_gemm_plan_request(
+        "gmm",
+        dtype,
+        output_dtype,
+        epilogue,
+        "none",
+        if gathered_rows { "rows" } else { "none" },
+        m,
+        n,
+        k,
+        groups,
+        accumulate,
+        false,
+        true,
+        uses_pdl,
+        false,
+        accurate,
+        0,
+        0,
+        0,
+        0,
+    )?;
+    let generated = emit_grouped_gmm_ptx(GroupedGemmSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        req,
+    })
+    .map_err(|err| val_err(format!("grouped gmm codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits Stage 4 MoE split-K weight-gradient grouped GEMM (`tgmm`) with optional gathered steps.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    m,
+    n,
+    k,
+    groups,
+    *,
+    dtype="bf16",
+    output_dtype="f32",
+    gathered_steps=false,
+    accumulate=false,
+    uses_pdl=false,
+    accurate=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_grouped_tgmm_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+    dtype: &str,
+    output_dtype: &str,
+    gathered_steps: bool,
+    accumulate: bool,
+    uses_pdl: bool,
+    accurate: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let req = build_gemm_plan_request(
+        "tgmm",
+        dtype,
+        output_dtype,
+        "plain",
+        "none",
+        if gathered_steps { "steps" } else { "none" },
+        m,
+        n,
+        k,
+        groups,
+        accumulate,
+        false,
+        true,
+        uses_pdl,
+        false,
+        accurate,
+        0,
+        0,
+        0,
+        0,
+    )?;
+    let generated = emit_grouped_tgmm_ptx(GroupedGemmSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        req,
+    })
+    .map_err(|err| val_err(format!("grouped tgmm codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_stage4_gemm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_grouped_gmm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_grouped_tgmm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;

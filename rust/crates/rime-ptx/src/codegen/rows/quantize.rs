@@ -13,9 +13,10 @@ use crate::codegen::rows::plan::{
     validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
-    ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
-    emit_subwarp_max_u32, finalize_row_kernel, io_to_buffer_dtype,
+    ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
+    emit_nvfp4_scale_from_peak, emit_round_to_io_f32, emit_scalar_load_to_f32,
+    emit_scalar_store_from_f32, emit_scale_tile_byte_offset, emit_subwarp_max_u32,
+    finalize_row_kernel, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -309,17 +310,18 @@ pub fn emit_block_quantize_ptx_with_facts(
     emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", is_fp4);
 
     if !is_fp4 {
-        // OCP MXFP8 exact E8M0 scale extraction.
-        body.push("shr.u32 %r_biased, %r_peak, 23;".into());
-        body.push("setp.ne.u32 %p_fin, %r_biased, 255;".into());
-        body.push("setp.gt.u32 %p_gt8, %r_biased, 8;".into());
-        body.push("sub.u32 %r_tmp, %r_biased, 8;".into());
-        body.push("selp.u32 %r_stored, %r_tmp, 0, %p_gt8;".into());
-        body.push("min.u32 %r_stored, %r_stored, 254;".into());
-        body.push("sub.u32 %r_inv_b, 254, %r_stored;".into());
-        body.push("shl.b32 %r_inv_b, %r_inv_b, 23; mov.b32 %f_inv, %r_inv_b;".into());
-        body.push("selp.u32 %r_stored, %r_stored, 255, %p_fin;".into());
-        body.push("selp.f32 %f_inv, %f_inv, 0f3f800000, %p_fin;".into());
+        // OCP MXFP8 exact E8M0 scale extraction (shared single source of truth).
+        emit_mxfp8_scale_from_peak(
+            &mut body,
+            "%r_peak",
+            "%r_biased",
+            "%r_tmp",
+            "%r_inv_b",
+            "%r_stored",
+            "%f_inv",
+            "%p_fin",
+            "%p_gt8",
+        );
         body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
         body.push("@!%p_in bra L_exit;".into());
         body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc;".into());
@@ -327,24 +329,26 @@ pub fn emit_block_quantize_ptx_with_facts(
         body.push("mul.wide.u32 %rd_co, %r_across, %r_along_len; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
         body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
     } else {
-        // Blackwell NVFP4 exact TE/Dew `nvfp4_fast_block` + native `cvt.rn.satfinite.e2m1x2.f32`.
-        body.push("div.rn.f32 %f_enc, 0f3f800000, %f_tscale;".into());
-        body.push("mov.b32 %r_st_bits, %f_enc;".into());
-        body.push("setp.gt.u32 %p_i0, %r_st_bits, 0x7f800000;".into());
-        body.push("setp.gt.u32 %p_i1, %r_peak, 0x7f800000; or.pred %p_inv, %p_i0, %p_i1;".into());
-        body.push("setp.eq.u32 %p_i0, %r_peak, 0; setp.eq.u32 %p_i1, %r_st_bits, 0x7f800000;".into());
-        body.push("and.pred %p_i0, %p_i0, %p_i1; or.pred %p_inv, %p_inv, %p_i0;".into());
-        body.push("min.f32 %f_held, %f_enc, 0f7f7fffff;".into());
-        body.push("mul.rn.f32 %f_held6, %f_held, 0f3e2aaaab;".into()); // held * fp32(1/6)
-        body.push("mov.b32 %f_peak, %r_peak; mul.f32 %f_ratio, %f_peak, %f_held6;".into());
-        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_ratio, %f_ratio;".into());
-        body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_stored, %uh0; and.b32 %r_stored, %r_stored, 255;".into());
-        body.push("selp.u32 %r_stored, 127, %r_stored, %p_inv;".into());
-        body.push("cvt.u16.u32 %uh0, %r_stored; mov.b16 %h0, %uh0;".into());
-        body.push("cvt.rn.f16x2.e4m3x2 %b_f16x2, %h0; mov.b32 {%h0, %h1}, %b_f16x2; cvt.f32.f16 %f_dec, %h0;".into());
-        body.push("setp.gt.f32 %p_pos, %f_dec, 0f00000000;".into());
-        body.push("selp.f32 %f_den, %f_dec, 0f3f800000, %p_pos;".into());
-        body.push("div.rn.f32 %f_inv, %f_held, %f_den;".into());
+        // Blackwell NVFP4 exact `held * fp32(1/6)` + native `cvt.rn.satfinite.e2m1x2.f32` (shared).
+        emit_nvfp4_scale_from_peak(
+            &mut body,
+            "%r_peak",
+            "%f_tscale",
+            "%r_stored",
+            "%f_inv",
+            "%p_pos",
+            "%f_enc",
+            "%f_held",
+            "%f_held6",
+            "%f_ratio",
+            "%f_dec",
+            "%f_den",
+            "%r_st_bits",
+            "%b_f16x2",
+            "%p_i0",
+            "%p_i1",
+            "%p_inv",
+        );
         body.push("mul.f32 %f_sc, %f_val, %f_inv; selp.f32 %f_sc, %f_sc, 0f00000000, %p_pos;".into());
         // Pack even+odd lanes into one byte via xor-1 shuffle and Blackwell e2m1x2.
         body.push("mov.b32 %b_shfl_in, %f_sc;".into());

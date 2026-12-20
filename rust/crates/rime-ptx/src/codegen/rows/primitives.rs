@@ -569,6 +569,89 @@ fn normalize_ptx_body(body: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Single-source-of-truth OCP MXFP8 E8M0 block scale & inverse multiplier from unsigned magnitude
+/// bit-peak `peak_u32` (shared by `rows::quantize` and `gemm::epilogue`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_mxfp8_scale_from_peak(
+    body: &mut Vec<String>,
+    peak_u32: &str,
+    biased_u32: &str,
+    tmp_u32: &str,
+    inv_b_u32: &str,
+    stored_u32: &str,
+    inv_f32: &str,
+    p_fin: &str,
+    p_gt8: &str,
+) {
+    body.push(format!("shr.u32 {biased_u32}, {peak_u32}, 23;"));
+    body.push(format!("setp.ne.u32 {p_fin}, {biased_u32}, 255;"));
+    body.push(format!("setp.gt.u32 {p_gt8}, {biased_u32}, 8;"));
+    body.push(format!("sub.u32 {tmp_u32}, {biased_u32}, 8;"));
+    body.push(format!("selp.u32 {stored_u32}, {tmp_u32}, 0, {p_gt8};"));
+    body.push(format!("min.u32 {stored_u32}, {stored_u32}, 254;"));
+    body.push(format!("sub.u32 {inv_b_u32}, 254, {stored_u32};"));
+    body.push(format!("shl.b32 {inv_b_u32}, {inv_b_u32}, 23;"));
+    body.push(format!("mov.b32 {inv_f32}, {inv_b_u32};"));
+    body.push(format!("selp.u32 {stored_u32}, {stored_u32}, 255, {p_fin};"));
+    body.push(format!("selp.f32 {inv_f32}, {inv_f32}, 0f3f800000, {p_fin};"));
+}
+
+/// Single-source-of-truth Blackwell NVFP4 (`held * fp32(1/6)`) E4M3 block scale & positive-scale
+/// predicate from unsigned magnitude bit-peak `peak_u32` (shared by `rows::quantize` and
+/// `gemm::epilogue`).
+///
+/// Sets `stored_u32` (E4M3 byte in `0..=255`), `inv_f32 = held / max_pos(decoded_scale)`, and
+/// `p_pos = (decoded_scale > 0.0)`. Callers MUST select `+0.0` (`0f00000000`) AFTER `mul.f32`
+/// using `p_pos` so negative subnormals whose scale rounds to zero pack as `+0.0` (`0x00`),
+/// never `-0.0` (`0x88`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_nvfp4_scale_from_peak(
+    body: &mut Vec<String>,
+    peak_u32: &str,
+    tscale_f32: &str,
+    stored_u32: &str,
+    inv_f32: &str,
+    p_pos: &str,
+    f_enc: &str,
+    f_held: &str,
+    f_held6: &str,
+    f_tmp: &str,
+    f_dec: &str,
+    f_den: &str,
+    r_tmp: &str,
+    b_f16x2: &str,
+    p_i0: &str,
+    p_i1: &str,
+    p_inv: &str,
+) {
+    body.push(format!("div.rn.f32 {f_enc}, 0f3f800000, {tscale_f32};"));
+    body.push(format!("mov.b32 {r_tmp}, {f_enc};"));
+    body.push(format!("setp.gt.u32 {p_i0}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
+    body.push(format!("or.pred {p_inv}, {p_i0}, {p_i1};"));
+    body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
+    body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
+    body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
+    body.push(format!("min.f32 {f_held}, {f_enc}, 0f7f7fffff;"));
+    body.push(format!("mul.rn.f32 {f_held6}, {f_held}, 0f3e2aaaab;")); // held * fp32(1/6)
+    body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+    body.push(format!("mul.f32 {f_tmp}, {f_tmp}, {f_held6};"));
+    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {f_tmp}, {f_tmp};"));
+    body.push("mov.b16 %uh0, %h0;".into());
+    body.push(format!("cvt.u32.u16 {stored_u32}, %uh0;"));
+    body.push(format!("and.b32 {stored_u32}, {stored_u32}, 255;"));
+    body.push(format!("selp.u32 {stored_u32}, 127, {stored_u32}, {p_inv};"));
+    body.push(format!("cvt.u16.u32 %uh0, {stored_u32};"));
+    body.push("mov.b16 %h0, %uh0;".into());
+    body.push(format!("cvt.rn.f16x2.e4m3x2 {b_f16x2}, %h0;"));
+    body.push(format!("mov.b32 {{%h0, %h1}}, {b_f16x2};"));
+    body.push(format!("cvt.f32.f16 {f_dec}, %h0;"));
+    body.push(format!("setp.gt.f32 {p_pos}, {f_dec}, 0f00000000;"));
+    body.push(format!("selp.f32 {f_den}, {f_dec}, 0f3f800000, {p_pos};"));
+    body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
+}
+
 /// Shared finalizer for every Stage 4 `rows` kernel: legalizes ISA request against `rime-facts`,
 /// audits structured PTX IR (`audit_kernel_ir`), emits text, and cross-checks `.visible .entry`
 /// against `formal_abi` (`verify_ptx_header_matches_abi`).

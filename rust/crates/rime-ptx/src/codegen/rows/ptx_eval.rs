@@ -8,11 +8,12 @@
 //! - exact IEEE `f32`, `bf16`, `f16`, OCP `e4m3fn`, and Blackwell `e2m1` conversions,
 //! - per-label hit counts (verifies real Sinkhorn checkpointing vs quadratic recomputation).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const SMEM_BASE: u32 = 0x1000_0000;
 const GMEM_STRIDE: u64 = 0x0100_0000;
 const GMEM_BASE: u64 = 0x2000_0000;
+const TMA_BASE: u64 = 0x7000_0000;
 
 pub fn f32_to_bf16(x: f32) -> u16 {
     if x.is_nan() {
@@ -150,11 +151,109 @@ pub enum ParamVal {
     Buf(usize),
     U32(u32),
     F32(f32),
+    Tma2d {
+        buf: usize,
+        rows: u32,
+        cols: u32,
+        box_rows: u32,
+        box_cols: u32,
+        elem_bytes: u32,
+    },
+}
+
+pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn read_f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+pub fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+    }
+    out
+}
+
+pub fn read_bf16s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+        .collect()
+}
+
+pub fn s32_bytes(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn read_u32s(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
 }
 
 pub struct EvalResult {
     pub buffers: Vec<Vec<u8>>,
     pub label_hits: HashMap<String, usize>,
+    /// Per-mbarrier (offset relative to `SMEM_BASE`) sorted set of thread IDs that ever polled
+    /// `mbarrier.try_wait.parity` on that barrier.
+    pub mbar_wait_tids: HashMap<u32, Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tma2dDesc {
+    buf: usize,
+    rows: u32,
+    cols: u32,
+    box_rows: u32,
+    box_cols: u32,
+    elem_bytes: u32,
+}
+
+#[derive(Debug, Default)]
+struct MbarState {
+    init_count: u32,
+    pending_arrivals: u32,
+    pending_tx: u32,
+    phase: u32,
+    wait_tids: BTreeSet<usize>,
+}
+
+impl MbarState {
+    fn maybe_complete(&mut self, smem: &mut Smem) {
+        if self.pending_arrivals == 0 && self.pending_tx == 0 {
+            self.phase ^= 1;
+            self.pending_arrivals = self.init_count;
+            smem.cta_barrier();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AsyncState {
+    mbars: HashMap<u32, MbarState>,
+    tmem_cols: usize,
+    tmem: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,37 +317,63 @@ fn parse_ptx(ptx: &str) -> ParsedKernel {
         if line.starts_with('.') {
             continue;
         }
-        if let Some(lbl) = line.strip_suffix(':') {
-            let pc = insts.len();
-            labels.insert(lbl.to_string(), pc);
-            pc_labels.entry(pc).or_default().push(lbl.to_string());
-            continue;
-        }
-        let stmt = line.strip_suffix(';').unwrap_or(line).trim();
-        let (pred, rest) = if let Some(after_at) = stmt.strip_prefix('@') {
-            let (neg, after_bang) = match after_at.strip_prefix('!') {
-                Some(r) => (true, r),
-                None => (false, after_at),
+        for raw_piece in line.split(';') {
+            let mut piece = raw_piece.trim();
+            while let Some(idx) = piece.find(':') {
+                let prefix = piece[..idx].trim();
+                let next_is_colon = piece.as_bytes().get(idx + 1) == Some(&b':');
+                if !next_is_colon
+                    && !prefix.is_empty()
+                    && !prefix.contains(char::is_whitespace)
+                    && !prefix.contains('.')
+                    && !prefix.starts_with('@')
+                {
+                    let pc = insts.len();
+                    labels.insert(prefix.to_string(), pc);
+                    pc_labels.entry(pc).or_default().push(prefix.to_string());
+                    piece = piece[idx + 1..].trim();
+                } else {
+                    break;
+                }
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            let (pred, rest) = if let Some(after_at) = piece.strip_prefix('@') {
+                let (neg, after_bang) = match after_at.strip_prefix('!') {
+                    Some(r) => (true, r),
+                    None => (false, after_at),
+                };
+                let mut parts = after_bang.splitn(2, char::is_whitespace);
+                let preg = parts.next().unwrap().trim().to_string();
+                let body = parts.next().unwrap_or("").trim();
+                (Some((preg, neg)), body)
+            } else {
+                (None, piece)
             };
-            let mut parts = after_bang.splitn(2, char::is_whitespace);
-            let preg = parts.next().unwrap().trim().to_string();
-            let body = parts.next().unwrap_or("").trim();
-            (Some((preg, neg)), body)
-        } else {
-            (None, stmt)
-        };
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let op = parts.next().unwrap().trim().to_string();
-        let args = match parts.next() {
-            Some(a) => split_top_level_args(a),
-            None => Vec::new(),
-        };
-        insts.push(Inst { pred, op, args });
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let op = parts.next().unwrap().trim().to_string();
+            let args = match parts.next() {
+                Some(a) => split_top_level_args(a),
+                None => Vec::new(),
+            };
+            insts.push(Inst { pred, op, args });
+        }
     }
     ParsedKernel {
         insts,
         labels,
         pc_labels,
+    }
+}
+
+fn eval_mem_addr(s: &str, st: &ThreadState, t: u32, cx: u32, cy: u32, nx: u32) -> u64 {
+    let inner = strip_brackets(s);
+    if let Some((base, off)) = inner.split_once('+') {
+        st.get(base.trim(), t, cx, cy, nx)
+            .wrapping_add(st.get(off.trim(), t, cx, cy, nx))
+    } else {
+        st.get(inner, t, cx, cy, nx)
     }
 }
 
@@ -298,8 +423,9 @@ impl ThreadState {
                 .get(t)
                 .unwrap_or_else(|| panic!("uninitialized register {t}")),
             _ => t
-                .parse::<i64>()
-                .unwrap_or_else(|e| panic!("bad immediate {t}: {e}")) as u64,
+                .parse::<u64>()
+                .or_else(|_| t.parse::<i64>().map(|v| v as u64))
+                .unwrap_or_else(|e| panic!("bad immediate {t}: {e}")),
         }
     }
 
@@ -444,7 +570,7 @@ impl Smem {
 }
 
 /// Runs `ptx_text` across `grid = [gx, gy, 1]` CTAs of `threads` threads with `smem_bytes`
-/// shared memory, returning updated global buffers and per-label entry counts.
+/// shared memory, returning updated global buffers, per-label entry counts, and mbarrier wait sets.
 pub fn run_ptx_grid(
     ptx_text: &str,
     grid: [u32; 2],
@@ -453,29 +579,72 @@ pub fn run_ptx_grid(
     params: &[(&str, ParamVal)],
     buffers: Vec<Vec<u8>>,
 ) -> EvalResult {
+    run_ptx_grid_with_opts(ptx_text, grid, threads, smem_bytes, params, buffers, false)
+}
+
+/// Variant of `run_ptx_grid` supporting adversarial warp scheduling (`delay_non_issuing_prod_warps`:
+/// after warpgroup 0 completes `setmaxnreg.dec`, delays `tid 1..127` until `tid 0` and all consumer
+/// warpgroups finish, exposing recycled empty-barrier parity races).
+pub fn run_ptx_grid_with_opts(
+    ptx_text: &str,
+    grid: [u32; 2],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+    delay_non_issuing_prod_warps: bool,
+) -> EvalResult {
     let parsed = parse_ptx(ptx_text);
     let mut gmem = Gmem { bufs: buffers };
     let mut param_map: HashMap<String, u64> = HashMap::new();
-    for (name, val) in params {
+    let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
+    for (idx, (name, val)) in params.iter().enumerate() {
         let bits = match *val {
-            ParamVal::Buf(idx) => gmem.addr_of(idx),
+            ParamVal::Buf(b) => gmem.addr_of(b),
             ParamVal::U32(v) => v as u64,
             ParamVal::F32(v) => v.to_bits() as u64,
+            ParamVal::Tma2d {
+                buf,
+                rows,
+                cols,
+                box_rows,
+                box_cols,
+                elem_bytes,
+            } => {
+                let handle = TMA_BASE + (idx as u64) * 64;
+                tma_maps.insert(
+                    handle,
+                    Tma2dDesc {
+                        buf,
+                        rows,
+                        cols,
+                        box_rows,
+                        box_cols,
+                        elem_bytes,
+                    },
+                );
+                handle
+            }
         };
         param_map.insert((*name).to_string(), bits);
     }
 
     let mut label_hits: HashMap<String, usize> = HashMap::new();
+    let mut mbar_wait_tids: HashMap<u32, BTreeSet<usize>> = HashMap::new();
     let n_threads = threads as usize;
     let n_warps = n_threads / 32;
+    let n_wgs = n_threads / 128;
 
     for cy in 0..grid[1] {
         for cx in 0..grid[0] {
             let mut smem = Smem::new(smem_bytes as usize);
+            let mut astate = AsyncState::default();
             let mut states: Vec<ThreadState> = (0..n_threads)
                 .map(|_| ThreadState::default())
                 .collect();
             let mut steps = 0usize;
+            let mut prod_dec_passed = false;
+            let mut delayed_released = !delay_non_issuing_prod_warps;
 
             loop {
                 if states.iter().all(|s| s.done) {
@@ -487,9 +656,13 @@ pub fn run_ptx_grid(
                     "PTX evaluator exceeded step budget (possible barrier divergence or infinite loop)"
                 );
 
-                // Advance every thread until it hits a sync op (`bar.sync`, `bar.warp.sync`, `shfl.sync`) or finishes.
+                // Advance every eligible thread until it hits a collective sync, a blocked mbarrier
+                // try_wait, or finishes.
                 let mut progressed = false;
                 for (tid, st) in states.iter_mut().enumerate() {
+                    if !delayed_released && prod_dec_passed && (1..128).contains(&tid) {
+                        continue;
+                    }
                     while !st.done {
                         let pc = st.pc;
                         if tid == 0
@@ -503,10 +676,17 @@ pub fn run_ptx_grid(
                         if inst.op == "bar.sync"
                             || inst.op == "bar.warp.sync"
                             || inst.op.starts_with("shfl.sync.")
+                            || inst.op.starts_with("ldmatrix.sync.")
+                            || inst.op.starts_with("mma.sync.")
+                            || inst.op.starts_with("setmaxnreg.")
+                            || inst.op.starts_with("wgmma.mma_async.")
+                            || inst.op.starts_with("tcgen05.alloc.")
+                            || inst.op.starts_with("tcgen05.dealloc.")
+                            || inst.op.starts_with("tcgen05.ld.")
+                            || inst.op.starts_with("tcgen05.st.")
                         {
                             break;
                         }
-                        progressed = true;
                         let active = match &inst.pred {
                             None => true,
                             Some((preg, neg)) => {
@@ -515,9 +695,29 @@ pub fn run_ptx_grid(
                             }
                         };
                         if !active {
+                            progressed = true;
                             st.pc += 1;
                             continue;
                         }
+                        if inst.op.starts_with("mbarrier.try_wait.parity.") {
+                            let addr = eval_mem_addr(&inst.args[1], st, tid as u32, cx, cy, grid[0])
+                                as u32;
+                            let par = st.get(&inst.args[2], tid as u32, cx, cy, grid[0]) as u32;
+                            let mb = astate
+                                .mbars
+                                .get_mut(&addr)
+                                .unwrap_or_else(|| panic!("try_wait on uninitialized mbarrier {addr:#x}"));
+                            mb.wait_tids.insert(tid);
+                            let ready = mb.phase != (par & 1);
+                            if !ready {
+                                break;
+                            }
+                            st.set(&inst.args[0], 1);
+                            st.pc += 1;
+                            progressed = true;
+                            continue;
+                        }
+                        progressed = true;
                         exec_scalar(
                             inst,
                             st,
@@ -526,9 +726,11 @@ pub fn run_ptx_grid(
                             cy,
                             grid[0],
                             &param_map,
+                            &tma_maps,
                             &parsed.labels,
                             &mut gmem,
                             &mut smem,
+                            &mut astate,
                         );
                     }
                 }
@@ -537,7 +739,95 @@ pub fn run_ptx_grid(
                     break;
                 }
 
-                // Resolve warp-level syncs (`shfl.sync.bfly.b32`, `bar.warp.sync`).
+                // Resolve warpgroup-level syncs (`setmaxnreg.*`, `wgmma.mma_async.*`).
+                let mut wg_resolved = false;
+                for wg in 0..n_wgs {
+                    let lo = wg * 128;
+                    let hi = lo + 128;
+                    if states[lo..hi].iter().all(|s| !s.done) {
+                        let pc0 = states[lo].pc;
+                        if states[lo..hi].iter().all(|s| s.pc == pc0) {
+                            let inst = &parsed.insts[pc0];
+                            if inst.op.starts_with("setmaxnreg.") {
+                                if wg == 0 && inst.op.starts_with("setmaxnreg.dec.") {
+                                    prod_dec_passed = true;
+                                }
+                                for s in &mut states[lo..hi] {
+                                    s.pc += 1;
+                                }
+                                wg_resolved = true;
+                            } else if inst.op.starts_with("wgmma.mma_async.") {
+                                let acc_regs = strip_braces(&inst.args[0]);
+                                let n_cols = acc_regs.len() * 2;
+                                let da = states[lo].get(&inst.args[1], lo as u32, cx, cy, grid[0]);
+                                let db = states[lo].get(&inst.args[2], lo as u32, cx, cy, grid[0]);
+                                let a_off = ((da & 0x3FFF) << 4) as usize;
+                                let b_off = ((db & 0x3FFF) << 4) as usize;
+                                let row_stride = tma_maps
+                                    .values()
+                                    .next()
+                                    .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+                                let mut a_mat = vec![0.0f32; 64 * 16];
+                                for r in 0..64 {
+                                    let base = a_off + r * row_stride;
+                                    for k in 0..16 {
+                                        let h = u16::from_le_bytes([
+                                            smem.bytes[base + k * 2],
+                                            smem.bytes[base + k * 2 + 1],
+                                        ]);
+                                        a_mat[r * 16 + k] = bf16_to_f32(h);
+                                    }
+                                }
+                                let mut b_mat = vec![0.0f32; n_cols * 16];
+                                for c in 0..n_cols {
+                                    let base = b_off + c * row_stride;
+                                    for k in 0..16 {
+                                        let h = u16::from_le_bytes([
+                                            smem.bytes[base + k * 2],
+                                            smem.bytes[base + k * 2 + 1],
+                                        ]);
+                                        b_mat[c * 16 + k] = bf16_to_f32(h);
+                                    }
+                                }
+                                let n_groups = n_cols / 8;
+                                for t in 0..128 {
+                                    let w4 = t / 32;
+                                    let ln = t % 32;
+                                    let grp = ln / 4;
+                                    let pr = (ln % 4) * 2;
+                                    let r0 = w4 * 16 + grp;
+                                    let r1 = r0 + 8;
+                                    let st = &mut states[lo + t];
+                                    let tid_u = (lo + t) as u32;
+                                    for g in 0..n_groups {
+                                        let c0 = g * 8 + pr;
+                                        let c1 = c0 + 1;
+                                        for (sub, r, c) in [
+                                            (0usize, r0, c0),
+                                            (1, r0, c1),
+                                            (2, r1, c0),
+                                            (3, r1, c1),
+                                        ] {
+                                            let rname = &acc_regs[g * 4 + sub];
+                                            let mut acc = st.get_f32(rname, tid_u, cx, cy, grid[0]);
+                                            for k in 0..16 {
+                                                acc += a_mat[r * 16 + k] * b_mat[c * 16 + k];
+                                            }
+                                            st.set_f32(rname, acc);
+                                        }
+                                    }
+                                    st.pc += 1;
+                                }
+                                wg_resolved = true;
+                            }
+                        }
+                    }
+                }
+                if wg_resolved {
+                    continue;
+                }
+
+                // Resolve warp-level syncs (`shfl.sync.bfly.b32`, `bar.warp.sync`, `ldmatrix`, `mma.sync`, `tcgen05.*`).
                 let mut warp_resolved = false;
                 for w in 0..n_warps {
                     let lo = w * 32;
@@ -550,6 +840,66 @@ pub fn run_ptx_grid(
                                 smem.warp_barrier(w);
                                 for s in &mut states[lo..hi] {
                                     s.pc += 1;
+                                }
+                                warp_resolved = true;
+                            } else if inst.op.starts_with("tcgen05.alloc.") {
+                                let addr = eval_mem_addr(&inst.args[0], &states[lo], lo as u32, cx, cy, grid[0]) as u32;
+                                let cols = states[lo].get(&inst.args[1], lo as u32, cx, cy, grid[0]) as usize;
+                                astate.tmem_cols = cols;
+                                astate.tmem = vec![0.0f32; 128 * cols];
+                                smem.write(lo, addr, &0u32.to_le_bytes());
+                                for s in &mut states[lo..hi] {
+                                    s.pc += 1;
+                                }
+                                warp_resolved = true;
+                            } else if inst.op.starts_with("tcgen05.dealloc.") {
+                                assert!(astate.tmem_cols > 0, "tcgen05.dealloc without alloc");
+                                astate.tmem_cols = 0;
+                                astate.tmem.clear();
+                                for s in &mut states[lo..hi] {
+                                    s.pc += 1;
+                                }
+                                warp_resolved = true;
+                            } else if inst.op.starts_with("tcgen05.ld.") {
+                                let dsts = strip_braces(&inst.args[0]);
+                                let width = dsts.len();
+                                assert!(astate.tmem_cols > 0, "tcgen05.ld on unallocated TMEM");
+                                for lane in 0..32 {
+                                    let tid_u = (lo + lane) as u32;
+                                    let tcol = eval_mem_addr(&inst.args[1], &states[lo + lane], tid_u, cx, cy, grid[0]) as u32;
+                                    let row = (((tcol >> 21) & 0x3) * 32 + (lane as u32)) as usize;
+                                    let col0 = (tcol & 0xFFFF) as usize;
+                                    assert!(
+                                        row < 128 && col0 + width <= astate.tmem_cols,
+                                        "tcgen05.ld OOB: row={row} col={col0} width={width} cols={}",
+                                        astate.tmem_cols
+                                    );
+                                    for (i, dreg) in dsts.iter().enumerate() {
+                                        let v = astate.tmem[row * astate.tmem_cols + col0 + i];
+                                        states[lo + lane].set_f32(dreg, v);
+                                    }
+                                    states[lo + lane].pc += 1;
+                                }
+                                warp_resolved = true;
+                            } else if inst.op.starts_with("tcgen05.st.") {
+                                let srcs = strip_braces(&inst.args[1]);
+                                let width = srcs.len();
+                                assert!(astate.tmem_cols > 0, "tcgen05.st on unallocated TMEM");
+                                for lane in 0..32 {
+                                    let tid_u = (lo + lane) as u32;
+                                    let tcol = eval_mem_addr(&inst.args[0], &states[lo + lane], tid_u, cx, cy, grid[0]) as u32;
+                                    let row = (((tcol >> 21) & 0x3) * 32 + (lane as u32)) as usize;
+                                    let col0 = (tcol & 0xFFFF) as usize;
+                                    assert!(
+                                        row < 128 && col0 + width <= astate.tmem_cols,
+                                        "tcgen05.st OOB: row={row} col={col0} width={width} cols={}",
+                                        astate.tmem_cols
+                                    );
+                                    for (i, sreg) in srcs.iter().enumerate() {
+                                        let bits = states[lo + lane].get(sreg, tid_u, cx, cy, grid[0]) as u32;
+                                        astate.tmem[row * astate.tmem_cols + col0 + i] = f32::from_bits(bits);
+                                    }
+                                    states[lo + lane].pc += 1;
                                 }
                                 warp_resolved = true;
                             } else if inst.op == "shfl.sync.bfly.b32" {
@@ -572,6 +922,134 @@ pub fn run_ptx_grid(
                                     states[lo + lane].pc += 1;
                                 }
                                 warp_resolved = true;
+                            } else if inst.op == "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
+                                || inst.op == "ldmatrix.sync.aligned.m8n8.x2.shared.b16"
+                            {
+                                let n_mat = if inst.op.contains(".x4.") { 4usize } else { 2usize };
+                                let dsts = strip_braces(&inst.args[0]);
+                                assert_eq!(dsts.len(), n_mat);
+                                let addrs: Vec<u32> = (0..(n_mat * 8))
+                                    .map(|lane| {
+                                        let a = eval_mem_addr(
+                                            &inst.args[1],
+                                            &states[lo + lane],
+                                            (lo + lane) as u32,
+                                            cx,
+                                            cy,
+                                            grid[0],
+                                        ) as u32;
+                                        assert_eq!(a % 16, 0, "unaligned ldmatrix at {a:#x}");
+                                        a
+                                    })
+                                    .collect();
+                                let mut words = vec![[0u32; 4]; n_mat * 8];
+                                for (idx, &a) in addrs.iter().enumerate() {
+                                    let b = smem.read(lo + idx, a, 16);
+                                    for (j, slot) in words[idx].iter_mut().enumerate() {
+                                        *slot = u32::from_le_bytes([
+                                            b[j * 4],
+                                            b[j * 4 + 1],
+                                            b[j * 4 + 2],
+                                            b[j * 4 + 3],
+                                        ]);
+                                    }
+                                }
+                                for lane in 0..32 {
+                                    let r = lane / 4;
+                                    let c = lane % 4;
+                                    for m in 0..n_mat {
+                                        states[lo + lane]
+                                            .set(&dsts[m], words[m * 8 + r][c] as u64);
+                                    }
+                                    states[lo + lane].pc += 1;
+                                }
+                                warp_resolved = true;
+                            } else if inst.op.starts_with("mma.sync.aligned.m16n8k") {
+                                let d_regs = strip_braces(&inst.args[0]);
+                                let a_regs = strip_braces(&inst.args[1]);
+                                let b_regs = strip_braces(&inst.args[2]);
+                                let c_regs = strip_braces(&inst.args[3]);
+                                assert_eq!(d_regs.len(), 4);
+                                assert_eq!(a_regs.len(), 4);
+                                assert_eq!(b_regs.len(), 2);
+                                assert_eq!(c_regs.len(), 4);
+                                let is_e4m3 = inst.op.contains(".e4m3.");
+                                let is_f16 = inst.op.contains(".f16.");
+                                let k_len = if is_e4m3 { 32usize } else { 16usize };
+                                let mut a_mat = vec![0.0f32; 16 * k_len];
+                                let mut b_mat = vec![0.0f32; 8 * k_len];
+                                let mut c_mat = [0.0f32; 16 * 8];
+                                let decode_word = |w: u32, dst: &mut [f32]| {
+                                    if is_e4m3 {
+                                        for (j, slot) in dst.iter_mut().enumerate().take(4) {
+                                            *slot = e4m3fn_to_f32(((w >> (j * 8)) & 0xff) as u8);
+                                        }
+                                    } else if is_f16 {
+                                        dst[0] = f16_to_f32((w & 0xffff) as u16);
+                                        dst[1] = f16_to_f32((w >> 16) as u16);
+                                    } else {
+                                        dst[0] = bf16_to_f32((w & 0xffff) as u16);
+                                        dst[1] = bf16_to_f32((w >> 16) as u16);
+                                    }
+                                };
+                                let epw = if is_e4m3 { 4usize } else { 2usize };
+                                let half_k = k_len / 2;
+                                for lane in 0..32 {
+                                    let g = lane / 4;
+                                    let p = lane % 4;
+                                    let st = &states[lo + lane];
+                                    let tid_u = (lo + lane) as u32;
+                                    let a0 = st.get(&a_regs[0], tid_u, cx, cy, grid[0]) as u32;
+                                    let a1 = st.get(&a_regs[1], tid_u, cx, cy, grid[0]) as u32;
+                                    let a2 = st.get(&a_regs[2], tid_u, cx, cy, grid[0]) as u32;
+                                    let a3 = st.get(&a_regs[3], tid_u, cx, cy, grid[0]) as u32;
+                                    decode_word(a0, &mut a_mat[g * k_len + p * epw..][..epw]);
+                                    decode_word(a1, &mut a_mat[(g + 8) * k_len + p * epw..][..epw]);
+                                    decode_word(
+                                        a2,
+                                        &mut a_mat[g * k_len + half_k + p * epw..][..epw],
+                                    );
+                                    decode_word(
+                                        a3,
+                                        &mut a_mat[(g + 8) * k_len + half_k + p * epw..][..epw],
+                                    );
+                                    let b0 = st.get(&b_regs[0], tid_u, cx, cy, grid[0]) as u32;
+                                    let b1 = st.get(&b_regs[1], tid_u, cx, cy, grid[0]) as u32;
+                                    decode_word(b0, &mut b_mat[g * k_len + p * epw..][..epw]);
+                                    decode_word(
+                                        b1,
+                                        &mut b_mat[g * k_len + half_k + p * epw..][..epw],
+                                    );
+                                    c_mat[g * 8 + p * 2] =
+                                        st.get_f32(&c_regs[0], tid_u, cx, cy, grid[0]);
+                                    c_mat[g * 8 + p * 2 + 1] =
+                                        st.get_f32(&c_regs[1], tid_u, cx, cy, grid[0]);
+                                    c_mat[(g + 8) * 8 + p * 2] =
+                                        st.get_f32(&c_regs[2], tid_u, cx, cy, grid[0]);
+                                    c_mat[(g + 8) * 8 + p * 2 + 1] =
+                                        st.get_f32(&c_regs[3], tid_u, cx, cy, grid[0]);
+                                }
+                                let mut d_mat = c_mat;
+                                for r in 0..16 {
+                                    for c in 0..8 {
+                                        let mut acc = d_mat[r * 8 + c];
+                                        for k in 0..k_len {
+                                            acc += a_mat[r * k_len + k] * b_mat[c * k_len + k];
+                                        }
+                                        d_mat[r * 8 + c] = acc;
+                                    }
+                                }
+                                for lane in 0..32 {
+                                    let g = lane / 4;
+                                    let p = lane % 4;
+                                    let st = &mut states[lo + lane];
+                                    st.set_f32(&d_regs[0], d_mat[g * 8 + p * 2]);
+                                    st.set_f32(&d_regs[1], d_mat[g * 8 + p * 2 + 1]);
+                                    st.set_f32(&d_regs[2], d_mat[(g + 8) * 8 + p * 2]);
+                                    st.set_f32(&d_regs[3], d_mat[(g + 8) * 8 + p * 2 + 1]);
+                                    st.pc += 1;
+                                }
+                                warp_resolved = true;
                             }
                         }
                     }
@@ -592,11 +1070,21 @@ pub fn run_ptx_grid(
                     }
                 }
 
+                // Release delayed non-issuing producer warps once all other threads are done (or blocked).
+                if !progressed && !delayed_released && prod_dec_passed {
+                    delayed_released = true;
+                    continue;
+                }
+
                 assert!(
                     progressed,
                     "deadlock / barrier divergence at CTA ({cx},{cy}): pcs={:?}",
                     states.iter().map(|s| (s.pc, s.done)).take(8).collect::<Vec<_>>()
                 );
+            }
+            for (addr, mb) in astate.mbars {
+                let off = addr.saturating_sub(SMEM_BASE);
+                mbar_wait_tids.entry(off).or_default().extend(mb.wait_tids);
             }
         }
     }
@@ -604,6 +1092,10 @@ pub fn run_ptx_grid(
     EvalResult {
         buffers: gmem.bufs,
         label_hits,
+        mbar_wait_tids: mbar_wait_tids
+            .into_iter()
+            .map(|(k, s)| (k, s.into_iter().collect()))
+            .collect(),
     }
 }
 
@@ -616,9 +1108,11 @@ fn exec_scalar(
     cy: u32,
     nx: u32,
     params: &HashMap<String, u64>,
+    tma_maps: &HashMap<u64, Tma2dDesc>,
     labels: &HashMap<String, usize>,
     gmem: &mut Gmem,
     smem: &mut Smem,
+    astate: &mut AsyncState,
 ) {
     let t = tid as u32;
     let a = &inst.args;
@@ -628,7 +1122,264 @@ fn exec_scalar(
             st.done = true;
             return;
         }
-        "griddepcontrol.wait" | "griddepcontrol.launch_dependents" => {}
+        "griddepcontrol.wait"
+        | "griddepcontrol.launch_dependents"
+        | "cp.async.commit_group"
+        | "cp.async.wait_group"
+        | "fence.proxy.async.shared::cta"
+        | "tcgen05.fence::before_thread_sync"
+        | "tcgen05.fence::after_thread_sync"
+        | "tcgen05.wait::ld.sync.aligned"
+        | "tcgen05.wait::st.sync.aligned"
+        | "wgmma.fence.sync.aligned"
+        | "wgmma.commit_group.sync.aligned"
+        | "wgmma.wait_group.sync.aligned" => {}
+        _ if op.starts_with("tcgen05.relinquish_alloc_permit.") => {}
+        _ if op.starts_with("mbarrier.init.") => {
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let count = st.get(&a[1], t, cx, cy, nx) as u32;
+            astate.mbars.insert(
+                addr,
+                MbarState {
+                    init_count: count,
+                    pending_arrivals: count,
+                    pending_tx: 0,
+                    phase: 0,
+                    wait_tids: BTreeSet::new(),
+                },
+            );
+        }
+        _ if op.starts_with("mbarrier.arrive.expect_tx.") => {
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
+            let tx = st.get(&a[2], t, cx, cy, nx) as u32;
+            let mb = astate
+                .mbars
+                .get_mut(&addr)
+                .unwrap_or_else(|| panic!("expect_tx on uninitialized mbarrier {addr:#x}"));
+            mb.pending_tx = mb.pending_tx.checked_add(tx).expect("mbarrier tx overflow");
+            assert!(mb.pending_arrivals > 0, "mbarrier arrival underflow at {addr:#x}");
+            mb.pending_arrivals -= 1;
+            mb.maybe_complete(smem);
+        }
+        _ if op.starts_with("mbarrier.arrive.") => {
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
+            let mb = astate
+                .mbars
+                .get_mut(&addr)
+                .unwrap_or_else(|| panic!("arrive on uninitialized mbarrier {addr:#x}"));
+            assert!(mb.pending_arrivals > 0, "mbarrier arrival underflow at {addr:#x}");
+            mb.pending_arrivals -= 1;
+            mb.maybe_complete(smem);
+        }
+        _ if op.starts_with("cp.async.bulk.tensor.2d.") => {
+            let dst = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let inner = strip_brackets(&a[1]);
+            let parts = split_top_level_args(inner);
+            let tmap_handle = st.get(&parts[0], t, cx, cy, nx);
+            let coords = strip_braces(&parts[1]);
+            let k_coord = st.get(&coords[0], t, cx, cy, nx) as u32;
+            let row_coord = st.get(&coords[1], t, cx, cy, nx) as u32;
+            let bar = eval_mem_addr(&a[2], st, t, cx, cy, nx) as u32;
+            let desc = *tma_maps
+                .get(&tmap_handle)
+                .unwrap_or_else(|| panic!("unknown TMA handle {tmap_handle:#x}"));
+            let eb = desc.elem_bytes as usize;
+            let box_row_bytes = (desc.box_cols as usize) * eb;
+            let total_bytes = (desc.box_rows as usize) * box_row_bytes;
+            let mut tile = vec![0u8; total_bytes];
+            let g_base = gmem.addr_of(desc.buf);
+            for r in 0..(desc.box_rows as usize) {
+                let gr = (row_coord as usize) + r;
+                if gr < (desc.rows as usize) {
+                    for c in 0..(desc.box_cols as usize) {
+                        let gc = (k_coord as usize) + c;
+                        if gc < (desc.cols as usize) {
+                            let off = (gr * (desc.cols as usize) + gc) * eb;
+                            let bytes = gmem.read(g_base + off as u64, eb);
+                            tile[r * box_row_bytes + c * eb..][..eb].copy_from_slice(bytes);
+                        }
+                    }
+                }
+            }
+            smem.write(tid, dst, &tile);
+            let mb = astate
+                .mbars
+                .get_mut(&bar)
+                .unwrap_or_else(|| panic!("TMA on uninitialized mbarrier {bar:#x}"));
+            assert!(
+                mb.pending_tx >= total_bytes as u32,
+                "TMA tx bytes {total_bytes} exceeds expected {}",
+                mb.pending_tx
+            );
+            mb.pending_tx -= total_bytes as u32;
+            mb.maybe_complete(smem);
+        }
+        _ if op.starts_with("tcgen05.mma.") => {
+            let tmem_col = eval_mem_addr(&a[0], st, t, cx, cy, nx) as usize;
+            let da = st.get(&a[1], t, cx, cy, nx);
+            let db = st.get(&a[2], t, cx, cy, nx);
+            let idesc = st.get(&a[3], t, cx, cy, nx) as u32;
+            let a_off = ((da & 0x3FFF) << 4) as usize;
+            let b_off = ((db & 0x3FFF) << 4) as usize;
+            let is_fp4 = op.contains("kind::mxf4nvf4") || op.contains("kind::mxf4");
+            if is_fp4 {
+                let sfa_col = (eval_mem_addr(&a[4], st, t, cx, cy, nx) as u32 & 0xFFFF) as usize;
+                let sfb_col = (eval_mem_addr(&a[5], st, t, cx, cy, nx) as u32 & 0xFFFF) as usize;
+                let acc_flag = st.get(&a[6], t, cx, cy, nx) != 0;
+                let tile_m = (((idesc >> 27) & 0x3) * 128) as usize;
+                let tile_n = (((idesc >> 17) & 0x3F) * 8) as usize;
+                let is_ue8m0 = ((idesc >> 23) & 1) != 0;
+                let blk_sz = if is_ue8m0 { 32usize } else { 16usize };
+                let a_lbo = (((da >> 16) & 0x3FFF) << 4) as usize;
+                let a_sbo = (((da >> 32) & 0x3FFF) << 4) as usize;
+                let a_swz = (da >> 62) & 0x3;
+                let b_lbo = (((db >> 16) & 0x3FFF) << 4) as usize;
+                let b_sbo = (((db >> 32) & 0x3FFF) << 4) as usize;
+                let b_swz = (db >> 62) & 0x3;
+                let tma_row_stride = tma_maps
+                    .values()
+                    .next()
+                    .map_or(32usize, |d| (d.box_cols * d.elem_bytes) as usize);
+                assert!(
+                    tile_m <= 128 && tmem_col + tile_n <= astate.tmem_cols,
+                    "tcgen05.mma FP4 OOB TMEM: m={tile_m} col={tmem_col} n={tile_n} cols={}",
+                    astate.tmem_cols
+                );
+                let decode_e2m1 = |nib: u8| -> f32 {
+                    const MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+                    let v = MAG[(nib & 0x7) as usize];
+                    if (nib & 0x8) != 0 { -v } else { v }
+                };
+                let decode_scale = |byte: u8| -> f32 {
+                    if is_ue8m0 {
+                        if byte == 0xFF { f32::NAN } else { f32::from_bits((byte as u32) << 23) }
+                    } else {
+                        let exp = (byte >> 3) & 0xF;
+                        let man = byte & 0x7;
+                        if exp == 0 {
+                            (man as f32) * 2.0f32.powi(-9)
+                        } else {
+                            (1.0 + (man as f32) / 8.0) * 2.0f32.powi((exp as i32) - 7)
+                        }
+                    }
+                };
+                let id_a = ((idesc >> 29) & 0x3) as usize;
+                let id_b = ((idesc >> 4) & 0x3) as usize;
+                for r in 0..tile_m {
+                    let sfa_c = sfa_col + (r / 32);
+                    assert!(sfa_c < astate.tmem_cols, "tcgen05.mma SFA TMEM OOB: {sfa_c} >= {}", astate.tmem_cols);
+                    let sfa_w = astate.tmem[r * astate.tmem_cols + sfa_c].to_bits();
+                    let row_quarter_base = (r / 32) * 32;
+                    for c in 0..tile_n {
+                        let sfb_c = sfb_col + (c / 32);
+                        assert!(sfb_c < astate.tmem_cols, "tcgen05.mma SFB TMEM OOB: {sfb_c} >= {}", astate.tmem_cols);
+                        let sfb_w = astate.tmem[(row_quarter_base + (c % 32)) * astate.tmem_cols + sfb_c].to_bits();
+                        let idx = r * astate.tmem_cols + tmem_col + c;
+                        let mut sum = if acc_flag { astate.tmem[idx] } else { 0.0f32 };
+                        for k in 0..64usize {
+                            let bc = k >> 1;
+                            let a_addr = if a_swz == 0 {
+                                a_off + (r / 8) * a_sbo + (bc / 16) * a_lbo + (r % 8) * 16 + (bc % 16)
+                            } else {
+                                a_off + r * tma_row_stride + bc
+                            };
+                            let b_addr = if b_swz == 0 {
+                                b_off + (c / 8) * b_sbo + (bc / 16) * b_lbo + (c % 8) * 16 + (bc % 16)
+                            } else {
+                                b_off + c * tma_row_stride + bc
+                            };
+                            let an = (smem.bytes[a_addr] >> ((k & 1) * 4)) & 0xF;
+                            let bn = (smem.bytes[b_addr] >> ((k & 1) * 4)) & 0xF;
+                            let kb = k / blk_sz;
+                            assert!(id_a + kb < 4 && id_b + kb < 4, "tcgen05.mma invalid scale id");
+                            let sa = decode_scale(((sfa_w >> ((id_a + kb) * 8)) & 0xFF) as u8);
+                            let sb = decode_scale(((sfb_w >> ((id_b + kb) * 8)) & 0xFF) as u8);
+                            sum += (decode_e2m1(an) * sa) * (decode_e2m1(bn) * sb);
+                        }
+                        astate.tmem[idx] = sum;
+                    }
+                }
+            } else {
+                let acc_flag = st.get(&a[4], t, cx, cy, nx) != 0;
+                let tile_m = (((idesc >> 24) & 0x1F) * 16) as usize;
+                let tile_n = (((idesc >> 17) & 0x3F) * 8) as usize;
+                let row_stride = tma_maps
+                    .values()
+                    .next()
+                    .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+                assert!(
+                    tile_m <= 128 && tmem_col + tile_n <= astate.tmem_cols,
+                    "tcgen05.mma OOB TMEM: m={tile_m} col={tmem_col} n={tile_n} cols={}",
+                    astate.tmem_cols
+                );
+                let mut a_mat = vec![0.0f32; tile_m * 16];
+                for r in 0..tile_m {
+                    let base = a_off + r * row_stride;
+                    for k in 0..16 {
+                        let h = u16::from_le_bytes([
+                            smem.bytes[base + k * 2],
+                            smem.bytes[base + k * 2 + 1],
+                        ]);
+                        a_mat[r * 16 + k] = bf16_to_f32(h);
+                    }
+                }
+                let mut b_mat = vec![0.0f32; tile_n * 16];
+                for c in 0..tile_n {
+                    let base = b_off + c * row_stride;
+                    for k in 0..16 {
+                        let h = u16::from_le_bytes([
+                            smem.bytes[base + k * 2],
+                            smem.bytes[base + k * 2 + 1],
+                        ]);
+                        b_mat[c * 16 + k] = bf16_to_f32(h);
+                    }
+                }
+                for r in 0..tile_m {
+                    for c in 0..tile_n {
+                        let idx = r * astate.tmem_cols + tmem_col + c;
+                        let mut sum = if acc_flag { astate.tmem[idx] } else { 0.0f32 };
+                        for k in 0..16 {
+                            sum += a_mat[r * 16 + k] * b_mat[c * 16 + k];
+                        }
+                        astate.tmem[idx] = sum;
+                    }
+                }
+            }
+        }
+        _ if op.starts_with("tcgen05.commit.") => {
+            let bar = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let mb = astate
+                .mbars
+                .get_mut(&bar)
+                .unwrap_or_else(|| panic!("tcgen05.commit on uninitialized mbarrier {bar:#x}"));
+            assert!(mb.pending_arrivals > 0, "tcgen05.commit arrival underflow");
+            mb.pending_arrivals -= 1;
+            mb.maybe_complete(smem);
+        }
+        "cp.async.cg.shared.global" => {
+            let dst = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let src = eval_mem_addr(&a[1], st, t, cx, cy, nx);
+            let cp_size = st.get(&a[2], t, cx, cy, nx) as usize;
+            let src_size = if a.len() >= 4 {
+                st.get(&a[3], t, cx, cy, nx) as usize
+            } else {
+                cp_size
+            };
+            assert_eq!(cp_size, 16, "cp.async.cg requires 16-byte copy size");
+            assert_eq!(dst % 16, 0, "unaligned cp.async.cg shared dst {dst:#x}");
+            assert!(src_size <= 16, "cp.async.cg src_size {src_size} > 16");
+            let mut buf = [0u8; 16];
+            if src_size > 0 {
+                assert_eq!(
+                    src % 16,
+                    0,
+                    "unaligned cp.async.cg global src {src:#x} (src_size={src_size})"
+                );
+                let bytes = gmem.read(src, src_size);
+                buf[..src_size].copy_from_slice(bytes);
+            }
+            smem.write(tid, dst, &buf);
+        }
         "bra" => {
             st.pc = *labels
                 .get(a[0].as_str())
@@ -642,11 +1393,11 @@ fn exec_scalar(
                 .unwrap_or_else(|| panic!("missing param {pname}"));
             st.set(&a[0], v);
         }
-        "cvta.to.global.u64" => {
+        "cvta.to.global.u64" | "cvta.param.u64" => {
             let v = st.get(&a[1], t, cx, cy, nx);
             st.set(&a[0], v);
         }
-        "mov.u32" | "mov.u64" | "mov.f32" | "mov.b32" | "mov.b16" => {
+        "mov.u16" | "mov.u32" | "mov.u64" | "mov.f32" | "mov.b32" | "mov.b16" => {
             if a[0].starts_with('{') {
                 let dsts = strip_braces(&a[0]);
                 let v = st.get(&a[1], t, cx, cy, nx) as u32;
@@ -667,28 +1418,30 @@ fn exec_scalar(
                     }
                     st.set(&a[0], packed as u64);
                 }
+            } else if let Some(&pv) = params.get(a[1].trim()) {
+                st.set(&a[0], pv);
             } else {
                 let v = st.get(&a[1], t, cx, cy, nx);
                 st.set(&a[0], v);
             }
         }
         "ld.global.u8" => {
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
             st.set(&a[0], gmem.read(addr, 1)[0] as u64);
         }
         "ld.global.u16" | "ld.global.b16" => {
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
             let b = gmem.read(addr, 2);
             st.set(&a[0], u16::from_le_bytes([b[0], b[1]]) as u64);
         }
         "ld.global.u32" | "ld.global.f32" | "ld.global.b32" => {
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
             let b = gmem.read(addr, 4);
             st.set(&a[0], u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
         }
         "ld.global.v4.f32" | "ld.global.v4.b32" => {
             let dsts = strip_braces(&a[0]);
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
             assert_eq!(addr % 16, 0, "unaligned ld.global.v4 at {addr:#x}");
             let b = gmem.read(addr, 16);
             for (i, d) in dsts.iter().enumerate() {
@@ -697,22 +1450,22 @@ fn exec_scalar(
             }
         }
         "st.global.u8" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let v = st.get(&a[1], t, cx, cy, nx) as u8;
             gmem.write(addr, &[v]);
         }
         "st.global.u16" | "st.global.b16" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let v = st.get(&a[1], t, cx, cy, nx) as u16;
             gmem.write(addr, &v.to_le_bytes());
         }
         "st.global.u32" | "st.global.f32" | "st.global.b32" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let v = st.get(&a[1], t, cx, cy, nx) as u32;
             gmem.write(addr, &v.to_le_bytes());
         }
         "st.global.v4.f32" | "st.global.v4.b32" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx);
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             assert_eq!(addr % 16, 0, "unaligned st.global.v4 at {addr:#x}");
             let srcs = strip_braces(&a[1]);
             let mut buf = [0u8; 16];
@@ -722,19 +1475,23 @@ fn exec_scalar(
             }
             gmem.write(addr, &buf);
         }
+        "ld.shared.u8" => {
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
+            st.set(&a[0], smem.read(tid, addr, 1)[0] as u64);
+        }
         "ld.shared.u16" | "ld.shared.b16" => {
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx) as u32;
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
             let b = smem.read(tid, addr, 2);
             st.set(&a[0], u16::from_le_bytes([b[0], b[1]]) as u64);
         }
         "ld.shared.u32" | "ld.shared.f32" | "ld.shared.b32" => {
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx) as u32;
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
             let b = smem.read(tid, addr, 4);
             st.set(&a[0], u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
         }
         "ld.shared.v4.f32" | "ld.shared.v4.b32" => {
             let dsts = strip_braces(&a[0]);
-            let addr = st.get(strip_brackets(&a[1]), t, cx, cy, nx) as u32;
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
             assert_eq!(addr % 16, 0, "unaligned ld.shared.v4 at {addr:#x}");
             let b = smem.read(tid, addr, 16);
             for (i, d) in dsts.iter().enumerate() {
@@ -742,18 +1499,23 @@ fn exec_scalar(
                 st.set(d, w as u64);
             }
         }
+        "st.shared.u8" => {
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let v = st.get(&a[1], t, cx, cy, nx) as u8;
+            smem.write(tid, addr, &[v]);
+        }
         "st.shared.u16" | "st.shared.b16" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx) as u32;
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let v = st.get(&a[1], t, cx, cy, nx) as u16;
             smem.write(tid, addr, &v.to_le_bytes());
         }
         "st.shared.u32" | "st.shared.f32" | "st.shared.b32" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx) as u32;
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let v = st.get(&a[1], t, cx, cy, nx) as u32;
             smem.write(tid, addr, &v.to_le_bytes());
         }
         "st.shared.v4.f32" | "st.shared.v4.b32" => {
-            let addr = st.get(strip_brackets(&a[0]), t, cx, cy, nx) as u32;
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             assert_eq!(addr % 16, 0, "unaligned st.shared.v4 at {addr:#x}");
             let srcs = strip_braces(&a[1]);
             let mut buf = [0u8; 16];
@@ -813,6 +1575,16 @@ fn exec_scalar(
             let x = st.get(&a[1], t, cx, cy, nx) as u32;
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], (x & y) as u64);
+        }
+        "or.b32" | "or.u32" => {
+            let x = st.get(&a[1], t, cx, cy, nx) as u32;
+            let y = st.get(&a[2], t, cx, cy, nx) as u32;
+            st.set(&a[0], (x | y) as u64);
+        }
+        "xor.b32" | "xor.u32" => {
+            let x = st.get(&a[1], t, cx, cy, nx) as u32;
+            let y = st.get(&a[2], t, cx, cy, nx) as u32;
+            st.set(&a[0], (x ^ y) as u64);
         }
         "shl.b32" => {
             let x = st.get(&a[1], t, cx, cy, nx) as u32;
@@ -895,7 +1667,7 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) != 0;
             st.set(&a[0], u64::from(x || y));
         }
-        "selp.u32" | "selp.f32" => {
+        "selp.u16" | "selp.u32" | "selp.f32" => {
             let x = st.get(&a[1], t, cx, cy, nx);
             let y = st.get(&a[2], t, cx, cy, nx);
             let p = st.get(&a[3], t, cx, cy, nx) != 0;

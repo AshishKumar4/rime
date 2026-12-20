@@ -635,3 +635,263 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_block_quantize_ptx("sm_90a", format="nvfp4")
 
+
+def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
+    # Blackwell B300 dense persistent plan: 2-CTA 256×128, double-buffered TMEM turns=2.
+    plan_b300 = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True
+    )
+    assert plan_b300["uses_cta_group_2"] is True and plan_b300["tmem_turns"] == 2
+    assert plan_b300["grid_block_n"] >= 4
+
+    # GatheredRows disables 2-CTA cluster multicast; GatheredSteps forces band=1 and derives split-K.
+    plan_gmm = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4096, 2560, 5120, kind="gmm", gather_mode="rows", groups=256
+    )
+    assert plan_gmm["uses_cta_group_2"] is False and plan_gmm["cluster_ctas"] == 1
+    plan_tgmm = rime.codegen_plan_gemm_launch(
+        "sm_103a", 128, 128, 4096, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4
+    )
+    assert plan_tgmm["grid_block_n"] == 1 and plan_tgmm["splits"] >= 2
+
+    # Hopper persistent ping-pong plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
+    plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", 1024, 1024, 1024, persistent=True)
+    assert plan_h100["pingpong"] is True and plan_h100["warpgroups"] == 2
+    plan_h100_odd = rime.codegen_plan_gemm_launch("sm_90a", 256, 128, 64, persistent=False)
+    assert plan_h100_odd["cluster_ctas"] == 1
+    with pytest.raises(ValueError):
+        rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, uses_clc=True)
+
+    # Planner/emitter single-source-of-truth parity:
+    # - SM120 step128 plans 64x64 directly (matching TMA expectations),
+    # - SM100 MXFP8 M=64 plans masked 128-row tile and emits cleanly,
+    # - H100 grouped plans 128 threads 64x64 directly (not 384).
+    plan_sm120_ss = rime.codegen_plan_gemm_launch(
+        "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
+    )
+    assert (plan_sm120_ss["tile_m"], plan_sm120_ss["tile_n"]) == (64, 64)
+    plan_mxfp8_m64 = rime.codegen_plan_gemm_launch(
+        "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
+    )
+    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
+    plan_h100_gmm = rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, kind="gmm", groups=8)
+    assert plan_h100_gmm["threads_per_block"] == 128 and (plan_h100_gmm["tile_m"], plan_h100_gmm["tile_n"]) == (64, 64)
+
+    # Emit & validate Stage 4 dense, CLC, MXFP8/NVFP4, Hopper ping-pong, and MoE gmm/tgmm kernels.
+    clc_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 512, 256, 256, epilogue="swiglu", uses_clc=True, uses_pdl=True)
+    nvfp4_k = rime.codegen_emit_stage4_gemm_ptx(
+        "sm_100a", 512, 256, 256, dtype="nvfp4", scale_mode="nvfp4", output_dtype="nvfp4", tiled_scales=True
+    )
+    gmm_k = rime.codegen_emit_grouped_gmm_ptx("sm_100a", 512, 256, 256, 8, epilogue="swiglu", gathered_rows=True, uses_pdl=True)
+    tgmm_k = rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 1024, 4, gathered_steps=True, accumulate=True, uses_pdl=True)
+    kernels = [
+        rime.codegen_emit_stage4_gemm_ptx("sm_100a", 512, 256, 256, epilogue="bias_residual", uses_pdl=True),
+        clc_k,
+        nvfp4_k,
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_103a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_89", 128, 128, 64, dtype="bf16", output_dtype="f8e4m3", epilogue="residual", accumulate=True
+        ),
+        rime.codegen_emit_stage4_gemm_ptx("sm_100a", 128, 128, 65, persistent=False),
+        rime.codegen_emit_stage4_gemm_ptx("sm_90a", 512, 256, 256, output_dtype="mxfp8"),
+        rime.codegen_emit_stage4_gemm_ptx("sm_120a", 512, 256, 256, output_dtype="nvfp4", tiled_scales=True),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", epilogue="swiglu", output_dtype="mxfp8"
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_100a", 256, 64, 64, epilogue="swiglu", output_dtype="mxfp8"
+        ),
+        rime.codegen_emit_stage4_gemm_ptx("sm_100a", 128, 64, 80, dtype="nvfp4", persistent=False),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_100a", 128, 192, 80, dtype="nvfp4", requested_tile_n=192, persistent=False
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_100a", 128, 256, 80, dtype="mxfp4", requested_tile_n=256, persistent=False
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_100a", 128, 192, 128, dtype="nvfp4", scale_mode="nvfp4", requested_tile_n=192
+        ),
+        rime.codegen_emit_gemm_ptx(
+            "wide", "sm_100a", dtype="nvfp4", tile_m=128, tile_n=192, tile_k=64, stages=2, swizzle="b32"
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_103a", 512, 48, 64, epilogue="swiglu", requested_tile_n=24
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_103a", 512, 384, 64, epilogue="swiglu", output_dtype="mxfp8", requested_tile_n=192
+        ),
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", requested_tile_m=128
+        ),
+        rime.codegen_emit_stage4_gemm_ptx("sm_80", 137, 260, 65, epilogue="swiglu"),
+        gmm_k,
+        tgmm_k,
+    ]
+    assert kernels[5]["ptx_version"] == (8, 4)
+    assert not kernels[6]["uses_tma"]
+    assert not kernels[11]["uses_tma"]
+    assert kernels[11]["tmem_columns"] >= 128
+    for odd_k in (63, 65):
+        with pytest.raises(ValueError):
+            rime.codegen_emit_stage4_gemm_ptx("sm_120a", 128, 128, odd_k, dtype="nvfp4")
+        with pytest.raises(ValueError):
+            rime.codegen_emit_stage4_gemm_ptx("sm_100a", 128, 128, odd_k, dtype="nvfp4")
+    for gen in kernels:
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )
+
+    # NVFP4 packed A[512, 128] (logical K=256) and native F4E2M1Fn A[512, 256] BOTH require sfa[512, 16];
+    # runtime K=96 (not a multiple of 64) and wrong scale widths [512, 8] / [512, 32] MUST fail!
+    plan_nv = rime.codegen_plan_gemm_launch(
+        "sm_100a", 512, 256, 256, dtype="nvfp4", scale_mode="nvfp4", output_dtype="nvfp4", tiled_scales=True
+    )
+    nv_grid = (plan_nv["active_ctas"], 1, 1)
+    tma_a = rime.codegen_derive_tma_2d(
+        512, 256, True, plan_nv["tma_box_m"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+    )
+    tma_b = rime.codegen_derive_tma_2d(
+        256, 256, True, plan_nv["tma_box_n"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+    )
+    nv_bindings = [
+        {"kind": "tma_input", "index": 0, "spec": tma_a},
+        {"kind": "tma_input", "index": 1, "spec": tma_b},
+        {"kind": "device_arg", "index": 2},
+        {"kind": "device_arg", "index": 3},
+        {"kind": "device_ret", "index": 0},
+        {"kind": "device_ret", "index": 1},
+        {"kind": "u32", "value": 512},
+        {"kind": "u32", "value": 256},
+        {"kind": "u32", "value": 256},
+        {"kind": "f32", "value": 0.2},
+    ]
+    nv_rets = [
+        {"dtype": "u8", "dims": [512, 128]},
+        {"dtype": "u8", "dims": [4, 4, 32, 16]},
+    ]
+    for in_dt, in_k in (("u8", 128), ("f4e2m1fn", 256)):
+        rime.codegen_validate_stage4_launch(
+            nvfp4_k["abi_spec"],
+            nv_bindings,
+            "sm_100a",
+            [
+                {"dtype": in_dt, "dims": [512, in_k]},
+                {"dtype": in_dt, "dims": [256, in_k]},
+                {"dtype": "u8", "dims": [512, 16]},
+                {"dtype": "u8", "dims": [256, 16]},
+            ],
+            nv_rets,
+            nv_grid,
+            nvfp4_k["required_block"],
+            nvfp4_k["required_cluster"],
+            nvfp4_k["smem_bytes"],
+            [],
+        )
+    for bad_s in (8, 32):
+        with pytest.raises(ValueError):
+            rime.codegen_validate_stage4_launch(
+                nvfp4_k["abi_spec"],
+                nv_bindings,
+                "sm_100a",
+                [
+                    {"dtype": "f4e2m1fn", "dims": [512, 256]},
+                    {"dtype": "f4e2m1fn", "dims": [256, 256]},
+                    {"dtype": "u8", "dims": [512, bad_s]},
+                    {"dtype": "u8", "dims": [256, bad_s]},
+                ],
+                nv_rets,
+                nv_grid,
+                nvfp4_k["required_block"],
+                nvfp4_k["required_cluster"],
+                nvfp4_k["smem_bytes"],
+                [],
+            )
+    # Runtime K=96 (U8 [512, 48], 6 scale bytes) MUST be rejected by LogicalMultipleOf(64).
+    tma_a96 = rime.codegen_derive_tma_2d(
+        512, 96, True, plan_nv["tma_box_m"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+    )
+    tma_b96 = rime.codegen_derive_tma_2d(
+        256, 96, True, plan_nv["tma_box_n"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+    )
+    nv_bindings96 = list(nv_bindings)
+    nv_bindings96[0] = {"kind": "tma_input", "index": 0, "spec": tma_a96}
+    nv_bindings96[1] = {"kind": "tma_input", "index": 1, "spec": tma_b96}
+    nv_bindings96[8] = {"kind": "u32", "value": 96}
+    with pytest.raises(ValueError):
+        rime.codegen_validate_stage4_launch(
+            nvfp4_k["abi_spec"],
+            nv_bindings96,
+            "sm_100a",
+            [
+                {"dtype": "u8", "dims": [512, 48]},
+                {"dtype": "u8", "dims": [256, 48]},
+                {"dtype": "u8", "dims": [512, 6]},
+                {"dtype": "u8", "dims": [256, 6]},
+            ],
+            nv_rets,
+            nv_grid,
+            nvfp4_k["required_block"],
+            nvfp4_k["required_cluster"],
+            nvfp4_k["smem_bytes"],
+            [],
+        )
+
+    # CLC dynamic work-stealing requires the full 2D tile grid `(2, 4, 1)` and SwiGLU `tma_box_n`.
+    plan_clc = rime.codegen_plan_gemm_launch(
+        "sm_103a", 512, 256, 256, epilogue="swiglu", uses_clc=True, uses_pdl=True
+    )
+    assert plan_clc["tma_box_n"] == plan_clc["tile_n"] // 2
+    clc_tma_a = rime.codegen_derive_tma_2d(
+        512, 256, True, plan_clc["tma_box_m"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
+    )
+    clc_tma_b = rime.codegen_derive_tma_2d(
+        256, 256, True, plan_clc["tma_box_n"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
+    )
+    clc_bindings = [
+        {"kind": "tma_input", "index": 0, "spec": clc_tma_a},
+        {"kind": "tma_input", "index": 1, "spec": clc_tma_b},
+        {"kind": "device_ret", "index": 0},
+        {"kind": "u32", "value": 512},
+        {"kind": "u32", "value": 256},
+        {"kind": "u32", "value": 256},
+    ]
+    clc_args = [{"dtype": "bf16", "dims": [512, 256]}, {"dtype": "bf16", "dims": [256, 256]}]
+    clc_rets = [{"dtype": "bf16", "dims": [512, 128]}]
+    rime.codegen_validate_stage4_launch(
+        clc_k["abi_spec"],
+        clc_bindings,
+        "sm_103a",
+        clc_args,
+        clc_rets,
+        (2, 4, 1),
+        clc_k["required_block"],
+        clc_k["required_cluster"],
+        clc_k["smem_bytes"],
+        [],
+    )
+    with pytest.raises(ValueError):
+        rime.codegen_validate_stage4_launch(
+            clc_k["abi_spec"],
+            clc_bindings,
+            "sm_103a",
+            clc_args,
+            clc_rets,
+            (plan_clc["active_ctas"], 1, 1),
+            clc_k["required_block"],
+            clc_k["required_cluster"],
+            clc_k["smem_bytes"],
+            [],
+        )
+
+    # Grouped gmm and tgmm reject sub-byte FP4 cleanly.
+    with pytest.raises(ValueError):
+        rime.codegen_emit_grouped_gmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
+    with pytest.raises(ValueError):
+        rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
+

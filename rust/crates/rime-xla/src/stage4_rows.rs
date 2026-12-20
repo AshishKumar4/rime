@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::{
-    FormalParamRole, GridDimRule, ScalarParamRule, validate_stage4_launch_against_abi,
+    FormalParamRole, GridDimRule, ScalarParamRule, eval_scalar_param_rule,
+    validate_stage4_launch_against_abi,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -1384,7 +1385,7 @@ fn evaluate_formal_abi_launch(
                 wire_bindings.push(KernelArgBinding::Result(u32::from(idx)));
             }
             FormalParamRole::ScalarU32 => {
-                let raw = eval_u64_scalar_rule(*rule, &arg_contracts)?;
+                let raw = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
                 let val = u32::try_from(raw).map_err(|_| {
                     XlaError::Verification(format!("u32 scalar param value {raw} exceeds u32::MAX"))
                 })?;
@@ -1392,7 +1393,7 @@ fn evaluate_formal_abi_launch(
                 wire_bindings.push(KernelArgBinding::ScalarU32(val));
             }
             FormalParamRole::ScalarU64 => {
-                let val = eval_u64_scalar_rule(*rule, &arg_contracts)?;
+                let val = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
                 abi_bindings.push(KernelParamBinding::ScalarU64(val));
                 wire_bindings.push(KernelArgBinding::ScalarU64(val));
             }
@@ -1442,23 +1443,15 @@ fn evaluate_formal_abi_launch(
 fn eval_u64_scalar_rule(
     rule: ScalarParamRule,
     arg_contracts: &[BufferContract],
+    subbyte_fp4: bool,
 ) -> Result<u64, XlaError> {
-    match rule {
-        ScalarParamRule::EqArgDim { arg, dim } => Ok(arg_contracts[arg as usize].dims[dim as usize]),
-        ScalarParamRule::EqArgDiv { arg, dim, div }
-        | ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
-            let d = arg_contracts[arg as usize].dims[dim as usize];
-            if div == 0 || !d.is_multiple_of(u64::from(div)) {
-                return Err(XlaError::Verification(format!(
-                    "arg {arg} dim {dim} ({d}) not divisible by {div}"
-                )));
-            }
-            Ok(d / u64::from(div))
-        }
-        ScalarParamRule::Any => Err(XlaError::Verification(
-            "unbound integer scalar parameter with ScalarParamRule::Any".into(),
-        )),
-    }
+    eval_scalar_param_rule(rule, arg_contracts, subbyte_fp4)
+        .map_err(XlaError::Verification)?
+        .ok_or_else(|| {
+            XlaError::Verification(
+                "unbound integer scalar parameter with ScalarParamRule::Any".into(),
+            )
+        })
 }
 
 /// Plans one Stage 4 `rows` `stablehlo.composite` request inside XLA:GPU's HLO pass.

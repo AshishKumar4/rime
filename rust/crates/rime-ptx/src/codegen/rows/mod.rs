@@ -20,7 +20,7 @@ pub mod plan;
 pub mod pointwise;
 pub mod primitives;
 #[cfg(test)]
-mod ptx_eval;
+pub(crate) mod ptx_eval;
 pub mod quantize;
 
 pub use norm::{
@@ -59,7 +59,8 @@ mod tests {
     use crate::codegen::ir::audit_kernel_ir;
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::rows::ptx_eval::{
-        ParamVal, bf16_to_f32, f32_to_bf16, run_ptx_grid,
+        ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, read_bf16s, read_f32s, read_u32s,
+        run_ptx_grid, s32_bytes,
     };
     use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
@@ -87,57 +88,6 @@ mod tests {
             rank: 1,
             dims: [d0, 1, 1, 1],
         }
-    }
-
-    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    fn read_f32s(bytes: &[u8]) -> Vec<f32> {
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect()
-    }
-
-    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 2);
-        for &v in vals {
-            out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
-        }
-        out
-    }
-
-    fn read_bf16s(bytes: &[u8]) -> Vec<f32> {
-        bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
-            .collect()
-    }
-
-    fn s32_bytes(vals: &[i32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-
-    fn read_u32s(bytes: &[u8]) -> Vec<u32> {
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect()
     }
 
     fn sinkhorn_fwd_f64(logits: &[f64], h: usize, iters: usize, eps: f64) -> Vec<f64> {

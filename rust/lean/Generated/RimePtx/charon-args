@@ -26,6 +26,14 @@
 --start-from=rime_ptx::codegen::rows::plan::validate_block_quant_spec
 --start-from=rime_ptx::codegen::rows::plan::validate_router_spec
 --start-from=rime_ptx::codegen::rows::plan::validate_gather_row_spec
+--start-from=rime_ptx::codegen::gemm::plan::next_tmem_pow2
+--start-from=rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns
+--start-from=rime_ptx::codegen::gemm::plan::derive_planar_snake_band
+--start-from=rime_ptx::codegen::gemm::plan::derive_tgmm_splits
+--start-from=rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget
+--start-from=rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales
+--start-from=rime_ptx::codegen::gemm::plan::derive_gemm_swizzle
+--start-from=rime_ptx::codegen::gemm::plan::derive_gemm_plan
 --include=rime_facts::_::min_ptx_isa
 --include=rime_facts::_::compute_capability
 --include=rime_facts::_::supports_tma
