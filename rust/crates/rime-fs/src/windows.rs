@@ -221,15 +221,19 @@ pub(crate) fn pin_dir_root(
     open_root_nofollow(root, for_write, missing_display)
 }
 
-fn nt_open_relative(
-    dir: &std::fs::File,
-    name_utf16: &mut [u16],
+struct NtOpenSpec {
     desired_access: u32,
     file_attributes: u32,
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
     security_descriptor: *mut c_void,
+}
+
+fn nt_open_relative(
+    dir: &std::fs::File,
+    name_utf16: &mut [u16],
+    spec: NtOpenSpec,
 ) -> Result<std::fs::File, i32> {
     let byte_len = (name_utf16.len() * 2) as u16;
     let mut ustr = UnicodeString {
@@ -251,7 +255,7 @@ fn nt_open_relative(
         root_directory: dir.as_raw_handle(),
         object_name: &mut ustr,
         attributes: oa_attrs,
-        security_descriptor,
+        security_descriptor: spec.security_descriptor,
         security_quality_of_service: null_mut(),
     };
     let mut iosb = IoStatusBlock {
@@ -264,14 +268,14 @@ fn nt_open_relative(
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            desired_access,
+            spec.desired_access,
             &mut oa,
             &mut iosb,
             null_mut(),
-            file_attributes,
-            share_access,
-            create_disposition,
-            create_options,
+            spec.file_attributes,
+            spec.share_access,
+            spec.create_disposition,
+            spec.create_options,
             null_mut(),
             0,
         )
@@ -433,35 +437,44 @@ impl PinnedDir {
         let child = match nt_open_relative(
             &self.file,
             &mut name_utf16,
-            dir_access(for_write),
-            FILE_ATTRIBUTE_DIRECTORY,
-            share,
-            FILE_OPEN,
-            opts,
-            null_mut(),
+            NtOpenSpec {
+                desired_access: dir_access(for_write),
+                file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                share_access: share,
+                create_disposition: FILE_OPEN,
+                create_options: opts,
+                security_descriptor: null_mut(),
+            },
         ) {
             Ok(dir) => dir,
             Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) if create => {
                 let parent_for_create = nt_open_relative(
                     &self.file,
                     &mut [],
-                    FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_SUBDIRECTORY | SYNCHRONIZE,
-                    FILE_ATTRIBUTE_DIRECTORY,
-                    share,
-                    FILE_OPEN,
-                    opts,
-                    null_mut(),
+                    NtOpenSpec {
+                        desired_access: FILE_TRAVERSE
+                            | FILE_READ_ATTRIBUTES
+                            | FILE_ADD_SUBDIRECTORY
+                            | SYNCHRONIZE,
+                        file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                        share_access: share,
+                        create_disposition: FILE_OPEN,
+                        create_options: opts,
+                        security_descriptor: null_mut(),
+                    },
                 )
                 .map_err(|status| FsError::Io(nt_status_message(status)))?;
                 match nt_open_relative(
                     &parent_for_create,
                     &mut name_utf16,
-                    dir_access(for_write),
-                    FILE_ATTRIBUTE_DIRECTORY,
-                    share,
-                    FILE_OPEN_IF,
-                    opts,
-                    null_mut(),
+                    NtOpenSpec {
+                        desired_access: dir_access(for_write),
+                        file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+                        share_access: share,
+                        create_disposition: FILE_OPEN_IF,
+                        create_options: opts,
+                        security_descriptor: null_mut(),
+                    },
                 ) {
                     Ok(dir) => dir,
                     Err(
@@ -508,12 +521,16 @@ impl PinnedDir {
         let file = match nt_open_relative(
             &self.file,
             &mut name_utf16,
-            FILE_GENERIC_READ | SYNCHRONIZE,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            null_mut(),
+            NtOpenSpec {
+                desired_access: FILE_GENERIC_READ | SYNCHRONIZE,
+                file_attributes: FILE_ATTRIBUTE_NORMAL,
+                share_access: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                create_disposition: FILE_OPEN,
+                create_options: FILE_OPEN_REPARSE_POINT
+                    | FILE_NON_DIRECTORY_FILE
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                security_descriptor: null_mut(),
+            },
         ) {
             Ok(file) => file,
             Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -549,12 +566,14 @@ impl PinnedDir {
         let existing = match nt_open_relative(
             &self.file,
             &mut name_utf16,
-            READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            null_mut(),
+            NtOpenSpec {
+                desired_access: READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                file_attributes: FILE_ATTRIBUTE_NORMAL,
+                share_access: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                create_disposition: FILE_OPEN,
+                create_options: FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                security_descriptor: null_mut(),
+            },
         ) {
             Ok(file) => file,
             Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -606,12 +625,16 @@ impl PinnedDir {
         let file = match nt_open_relative(
             &self.file,
             &mut name_utf16,
-            FILE_GENERIC_WRITE | READ_CONTROL | DELETE | SYNCHRONIZE,
-            FILE_ATTRIBUTE_NORMAL,
-            0,
-            FILE_CREATE,
-            FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            sd_ptr,
+            NtOpenSpec {
+                desired_access: FILE_GENERIC_WRITE | READ_CONTROL | DELETE | SYNCHRONIZE,
+                file_attributes: FILE_ATTRIBUTE_NORMAL,
+                share_access: 0,
+                create_disposition: FILE_CREATE,
+                create_options: FILE_OPEN_REPARSE_POINT
+                    | FILE_NON_DIRECTORY_FILE
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                security_descriptor: sd_ptr,
+            },
         ) {
             Ok(file) => file,
             Err(STATUS_OBJECT_NAME_COLLISION) => return Ok(None),

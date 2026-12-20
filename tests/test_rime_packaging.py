@@ -440,6 +440,12 @@ def test_rime_xla_bzlmod_archive_packages_and_links_cleanly(tmp_path: Path) -> N
     """Builds the `@rime_xla` Bzlmod tarball via Cargo `--target`, verifies Apache-2.0 LICENSE,
     exported C ABI symbols, C++17 `--smoke-link` execution, SHA-256/SRI determinism, wrong-arch
     rejection, and atomic preservation of existing outputs when `--smoke-link` fails."""
+    if sys.platform == "win32":
+        rc_win, _, err_win = _run_release(
+            "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a1"), check=False
+        )
+        assert rc_win != 0 and "targets Unix staticlibs" in err_win
+        return
     _, a1, _ = _run_release(
         "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a1"), "--smoke-link"
     )
@@ -513,7 +519,7 @@ def _run_export(*args: str, check: bool = True) -> tuple[int, dict[str, str]]:
     return res.returncode, kv
 
 
-def _fresh_rust_home_without_prebuilt(tmp_path: Path) -> tuple[dict[str, str], Path]:
+def _fresh_rust_home_without_prebuilt(tmp_path: Path) -> tuple[dict[str, str], Path, Path]:
     """Builds an env with a private `HOME`, private `DEW_RUST_HOME`, and private Cargo `target/`
     (NO `kept/` prebuilt extension, NO `$HOME/.cache/dew/rust-artifacts`, NO `DEW_RUST_KEPT`),
     reusing ONLY the read-only `rustup`/`cargo` toolchain+registry and a copied HiGHS source
@@ -523,10 +529,12 @@ def _fresh_rust_home_without_prebuilt(tmp_path: Path) -> tuple[dict[str, str], P
     isolated_home.mkdir()
     fresh_home = isolated_home / ".cache" / "dew" / "rust"
     fresh_home.mkdir(parents=True)
-    for sub in ("rustup", "cargo"):
-        src_sub = orig_home / sub
-        if src_sub.exists():
-            (fresh_home / sub).symlink_to(src_sub)
+    cold_target = fresh_home / "target"
+    if sys.platform == "linux":
+        for sub in ("rustup", "cargo"):
+            src_sub = orig_home / sub
+            if src_sub.exists():
+                (fresh_home / sub).symlink_to(src_sub, target_is_directory=True)
     fresh_highs = fresh_home / "highs"
     fresh_highs.mkdir()
     cand_roots = [orig_home]
@@ -550,9 +558,13 @@ def _fresh_rust_home_without_prebuilt(tmp_path: Path) -> tuple[dict[str, str], P
             "CARGO_TARGET_DIR",
         )
     }
+    if sys.platform != "linux":
+        env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+        env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
+        env["CARGO_TARGET_DIR"] = str(cold_target)
     env["HOME"] = str(isolated_home)
     env["DEW_RUST_HOME"] = str(fresh_home)
-    return env, fresh_home
+    return env, fresh_home, cold_target
 
 
 def _assert_export_preserves_git_hardlinks_and_mode_digest(
@@ -593,17 +605,18 @@ def _assert_export_preserves_git_hardlinks_and_mode_digest(
     out_a, out_b = tmp_path / "ng-a", tmp_path / "ng-b"
     _, kv_a = _run_export("--source-root", str(non_git_src), "--dest", str(out_a))
     assert not (out_a / "rust" / "dist").exists()
-    tool_sh = non_git_src / "tools" / "miri.sh"
-    tool_sh.chmod(0o644)
-    _, kv_b = _run_export("--source-root", str(non_git_src), "--dest", str(out_b))
-    assert kv_a["digest"] != kv_b["digest"]
-    tool_sh.chmod(0o755)
+    if os.name == "posix":
+        tool_sh = non_git_src / "tools" / "miri.sh"
+        tool_sh.chmod(0o644)
+        _, kv_b = _run_export("--source-root", str(non_git_src), "--dest", str(out_b))
+        assert kv_a["digest"] != kv_b["digest"]
+        tool_sh.chmod(0o755)
 
     # Symlinked source ancestor (`rust/crates/rime-py/src -> sibling`) must be rejected.
     sibling_src = tmp_path / "sibling-rime-py-src"
     py_src = non_git_src / "rust" / "crates" / "rime-py" / "src"
     shutil.move(str(py_src), str(sibling_src))
-    py_src.symlink_to(sibling_src)
+    py_src.symlink_to(sibling_src, target_is_directory=True)
     rc_sym, _ = _run_export("--source-root", str(non_git_src), "--dest", str(out_a), check=False)
     assert rc_sym != 0
     py_src.unlink()
@@ -659,7 +672,7 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
     (dest / "tools" / "obsolete_dew_only.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     outside_dir = tmp_path / "outside-target"
     outside_dir.mkdir()
-    (dest / "docs").symlink_to(outside_dir)
+    (dest / "docs").symlink_to(outside_dir, target_is_directory=True)
 
     _, kv = _run_export("--source-root", str(ROOT), "--dest", str(dest))
     assert int(kv["written"]) > 0 and int(kv["pruned"]) == 1 and len(kv["digest"]) == 64
@@ -691,18 +704,24 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
 
     # Build the standalone wheel directly from `dest` using a private `HOME` and private Cargo
     # `target/` (ZERO prebuilt cache reuse), confirming Cargo compiled `dest`'s own `rime-py`.
-    build_env, fresh_home = _fresh_rust_home_without_prebuilt(tmp_path)
+    build_env, fresh_home, cold_target = _fresh_rust_home_without_prebuilt(tmp_path)
     exported_release = dest / "rust" / "packaging" / "release.py"
+    wheel_out_dir = tmp_path / "exp-wheel"
     w_res = subprocess.run(
         [
             sys.executable, str(exported_release), "wheel", "--repo-root", str(dest),
-            "--out-dir", str(tmp_path / "exp-wheel"),
+            "--out-dir", str(wheel_out_dir),
         ],
         capture_output=True, text=True, env=build_env, check=True,
     )
     if sys.platform == "linux":
         assert (fresh_home / "src" / "rust" / "crates" / "rime-py" / "src" / "lib.rs").is_file()
-        assert (fresh_home / "target" / "release" / "lib_rime.so").is_file()
+        assert (cold_target / "release" / "lib_rime.so").is_file()
+    elif sys.platform == "darwin":
+        assert (cold_target / "release" / "lib_rime.dylib").is_file()
+    elif sys.platform == "win32":
+        assert (cold_target / "release" / "_rime.dll").is_file()
+    assert not list(wheel_out_dir.glob(".rime_ext_build_*"))
     w_kv = dict(line.split("=", 1) for line in w_res.stdout.splitlines() if "=" in line)
     built_wheel = Path(w_kv["wheel"])
     built_ext_dir = tmp_path / "built-ext"
@@ -712,12 +731,13 @@ def test_standalone_rime_repo_export_is_self_contained_and_packages_both_artifac
     built_ext = built_ext_dir / "rime" / ("_rime.pyd" if sys.platform == "win32" else "_rime.abi3.so")
     _assert_wheel_isolated_and_coexistence_pickle(built_wheel, built_ext, tmp_path / "exp")
 
-    a_res = subprocess.run(
-        [
-            sys.executable, str(exported_release), "xla-archive", "--repo-root", str(dest),
-            "--out-dir", str(tmp_path / "exp-xla"), "--smoke-link",
-        ],
-        capture_output=True, text=True, check=True,
-    )
-    a_kv = dict(line.split("=", 1) for line in a_res.stdout.splitlines() if "=" in line)
-    assert Path(a_kv["archive"]).is_file() and a_kv["sri"].startswith("sha256-")
+    if sys.platform != "win32":
+        a_res = subprocess.run(
+            [
+                sys.executable, str(exported_release), "xla-archive", "--repo-root", str(dest),
+                "--out-dir", str(tmp_path / "exp-xla"), "--smoke-link",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        a_kv = dict(line.split("=", 1) for line in a_res.stdout.splitlines() if "=" in line)
+        assert Path(a_kv["archive"]).is_file() and a_kv["sri"].startswith("sha256-")

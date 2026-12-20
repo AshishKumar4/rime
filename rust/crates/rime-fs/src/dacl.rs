@@ -31,7 +31,7 @@ pub(crate) fn pack_rename_info_buffer(
 
 pub(crate) struct ParsedSelfRelativeDacl<'a> {
     pub(crate) control: u16,
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) acl_revision: u8,
     pub(crate) aces: Option<Vec<&'a [u8]>>,
 }
@@ -74,7 +74,7 @@ pub(crate) fn parse_self_relative_dacl(bytes: &[u8]) -> Result<ParsedSelfRelativ
         .map(|ranges| ranges.into_iter().map(|(s, e)| &bytes[s..e]).collect());
     Ok(ParsedSelfRelativeDacl {
         control: parsed.control,
-        #[cfg(windows)]
+        #[cfg(all(windows, test))]
         acl_revision: parsed.acl_revision,
         aces,
     })

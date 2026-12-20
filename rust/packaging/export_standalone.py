@@ -257,11 +257,8 @@ def _atomic_copy_if_changed(src: Path, dest: Path, dst_rel: str) -> bool:
         shutil.rmtree(dst)
     elif dst.is_file():
         st = dst.lstat()
-        if (
-            st.st_nlink == 1
-            and (st.st_mode & 0o777) == target_mode
-            and dst.read_bytes() == src_bytes
-        ):
+        mode_ok = (st.st_mode & 0o777) == target_mode if os.name == "posix" else True
+        if st.st_nlink == 1 and mode_ok and dst.read_bytes() == src_bytes:
             return False
 
     fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp")
@@ -271,7 +268,8 @@ def _atomic_copy_if_changed(src: Path, dest: Path, dst_rel: str) -> bool:
             fh.write(src_bytes)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, target_mode)
+        if os.name == "posix":
+            os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

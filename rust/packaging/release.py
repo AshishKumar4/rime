@@ -627,7 +627,8 @@ def build_extension_binary(repo_root: Path, work_dir: Path, *, glibc: str | None
         full_cmd = (
             ["sh", str(toolchain), *cmd] if sys.platform == "linux" and toolchain.is_file() else cmd
         )
-        env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir)}
+        env = {**os.environ}
+        env.setdefault("CARGO_TARGET_DIR", str(target_dir))
         env.setdefault("PYO3_PYTHON", sys.executable)
         proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=True)
         built = _extract_cargo_artifact(proc.stdout, target_name="_rime", crate_type="cdylib")
@@ -714,15 +715,17 @@ def package_wheel(
     version = normalize_wheel_version(raw_version)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    ext_src = (
-        prebuilt_ext
-        if prebuilt_ext is not None
-        else build_extension_binary(repo_root, out_dir / ".wheel-build", glibc=glibc)
-    )
-    plat_tag = platform_tag or default_platform_tag(ext_path=ext_src, glibc=glibc)
-    if not _PLAT_TAG_RE.fullmatch(plat_tag):
-        raise ValueError(f"invalid platform tag: {plat_tag!r}")
-    verify_extension_binary(ext_src, plat_tag, glibc=glibc)
+    with tempfile.TemporaryDirectory(prefix=".rime_ext_build_", dir=out_dir) as build_dir:
+        ext_src = (
+            prebuilt_ext
+            if prebuilt_ext is not None
+            else build_extension_binary(repo_root, Path(build_dir), glibc=glibc)
+        )
+        plat_tag = platform_tag or default_platform_tag(ext_path=ext_src, glibc=glibc)
+        if not _PLAT_TAG_RE.fullmatch(plat_tag):
+            raise ValueError(f"invalid platform tag: {plat_tag!r}")
+        verify_extension_binary(ext_src, plat_tag, glibc=glibc)
+        ext_bytes = ext_src.read_bytes()
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"
     init_text = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
@@ -748,7 +751,7 @@ def package_wheel(
 
     # Package-private extension ownership under `rime/` avoids any file collision with `dewml`.
     entries: list[tuple[str, bytes, bool]] = [
-        (f"rime/{extension_filename_for_platform(plat_tag)}", ext_src.read_bytes(), True),
+        (f"rime/{extension_filename_for_platform(plat_tag)}", ext_bytes, True),
         ("rime/__init__.py", init_text.encode("utf-8"), False),
         ("rime/py.typed", (pkg_dir / "py.typed").read_bytes(), False),
         (f"{dist_info}/METADATA", metadata_bytes, False),
@@ -899,7 +902,7 @@ def verify_staticlib_archive(staticlib: Path, target_triple: str) -> None:
     if nm_bin is None:
         raise RuntimeError("nm not found on PATH; cannot verify exported rime_xla C ABI symbols")
     res = subprocess.run(
-        [nm_bin, "--defined-only", "-g", str(staticlib)],
+        [nm_bin, "-g", str(staticlib)],
         capture_output=True,
         text=True,
         env={**os.environ, "LC_ALL": "C"},
@@ -908,7 +911,7 @@ def verify_staticlib_archive(staticlib: Path, target_triple: str) -> None:
     found: set[str] = set()
     for line in res.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[1] in ("T", "t"):
+        if len(parts) >= 3 and parts[1] == "T":
             sym = parts[2].lstrip("_")
             if sym in _REQUIRED_C_ABI_SYMBOLS:
                 found.add(sym)
