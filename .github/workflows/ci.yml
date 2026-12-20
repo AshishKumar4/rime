@@ -71,6 +71,8 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
 
       - name: Cache Cargo registry and HiGHS source archive (Linux)
         if: ${{ matrix.is_linux }}
@@ -154,7 +156,8 @@ jobs:
           if [ "$IS_LINUX" = "true" ]; then
             sh tools/rust_toolchain.sh rustup component add clippy
           else
-            rustup toolchain install --no-self-update --component clippy
+            rustup toolchain install --no-self-update
+            rustup component add clippy
           fi
 
       - name: Clippy and Rust workspace tests

@@ -189,7 +189,7 @@ unsafe fn ensure_state_type_id(api: *const XLA_FFI_Api) -> Result<XLA_FFI_TypeId
         struct_size: xla_struct_size!(XLA_FFI_Type_Register_Args, type_info),
         extension_start: ptr::null_mut(),
         name: XLA_FFI_ByteSpan {
-            ptr: name_bytes.as_ptr() as *const c_char,
+            ptr: name_bytes.as_ptr().cast::<c_char>(),
             len: name_bytes.len(),
         },
         type_id: &mut type_id,
@@ -276,7 +276,7 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
         }
         let name_slice = unsafe {
             ffi_abi::read_raw_byte_slice(
-                (*name_span).ptr as *const u8,
+                (*name_span).ptr.cast::<u8>(),
                 (*name_span).len,
                 isize::MAX as usize,
                 core::marker::PhantomData,
@@ -295,7 +295,7 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
             let span = val_ptr as *const XLA_FFI_ByteSpan;
             let raw = unsafe {
                 ffi_abi::read_raw_byte_slice(
-                    (*span).ptr as *const u8,
+                    (*span).ptr.cast::<u8>(),
                     (*span).len,
                     ffi_abi::launch_desc_max_hex_bytes(),
                     core::marker::PhantomData,
@@ -766,7 +766,7 @@ unsafe fn rime_cuda_handler_inner(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI
                 struct_size: xla_struct_size!(XLA_FFI_KernelSpec, format),
                 extension_start: ptr::null_mut(),
                 name: XLA_FFI_ByteSpan {
-                    ptr: state.image.record.entry_symbol.as_ptr() as *const c_char,
+                    ptr: state.image.record.entry_symbol.as_ptr().cast::<c_char>(),
                     len: state.image.record.entry_symbol.len(),
                 },
                 data: state.image.cubin.as_ptr() as *const c_void,

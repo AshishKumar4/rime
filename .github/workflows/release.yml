@@ -23,6 +23,8 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
 
       - name: Check Cargo workspace version against git tag
         id: ver
