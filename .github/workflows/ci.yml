@@ -82,7 +82,7 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-${{ matrix.name }}-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs') }}
+          key: rime-${{ matrix.name }}-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
           restore-keys: |
             rime-${{ matrix.name }}-deps-
 
@@ -94,7 +94,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-${{ matrix.name }}-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs') }}
+          key: rime-${{ matrix.name }}-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
           restore-keys: |
             rime-${{ matrix.name }}-deps-
 
@@ -178,7 +178,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pytest -v tests/test_rime_packaging.py
+          pytest -v tests/test_rime_packaging.py tests/test_highs_archive.py
 
       - name: Build and smoke-test release artifacts
         shell: bash

@@ -83,6 +83,16 @@ fn main() {
     for crate_name in ["rime-algebra", "rime-facts", "rime-canon", "rime-fs", "rime-highs"] {
         collect_crate(&rust_root, crate_name, &mut algebra_files);
     }
+    for highs_rel in [
+        "crates/rime-highs/highs_pin.txt",
+        "crates/rime-highs/highs_archive.py",
+    ] {
+        assert!(
+            rust_root.join(highs_rel).is_file(),
+            "missing required HiGHS resolver input {highs_rel}"
+        );
+        push_file(&rust_root, highs_rel, &mut algebra_files);
+    }
     push_file(&rust_root, "crates/rime-py/src/algebra_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/algebra_proofs_py.rs", &mut algebra_files);
     push_file(&rust_root, "crates/rime-py/src/native_algebra_py.rs", &mut algebra_files);

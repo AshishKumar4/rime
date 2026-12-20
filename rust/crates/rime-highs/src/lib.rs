@@ -914,12 +914,17 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let stage_good = base.join("stage_good");
         let stage_bad = base.join("stage_bad");
-        let cache_root = base.join("cache");
+        let home_dir = base.join("home");
+        let kept_dir = base.join("kept");
         let out_cold = base.join("out_cold");
         let out_warm = base.join("out_warm");
         let out_tampered = base.join("out_tampered");
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let resolver = manifest_dir.join("highs_archive.py");
         let top_dir = "HiGHS-testpin";
-        let commit = "testpin";
+        let commit = "1111111111111111111111111111111111111111";
 
         let build_tar = |stage: &std::path::Path, cpp_body: &str, archive_out: &std::path::Path| {
             let root = stage.join(top_dir);
@@ -948,93 +953,318 @@ mod tests {
         let expected_sha = archive::sha256_hex(&good_bytes);
         assert_ne!(expected_sha, archive::sha256_hex(&fs::read(&bad_tar).unwrap()));
 
-        // Pre-plant a tampered legacy unpacked directory + `.rime_ready` marker under `cache_root`.
+        let write_pin = |path: &std::path::Path, sha: &str, max_bytes: usize, extra: &str| {
+            fs::write(
+                path,
+                format!(
+                    "commit={commit}\nsha256={sha}\ntop_dir={top_dir}\n\
+                     url=https://example.invalid/highs.tar.gz\nmax_bytes={max_bytes}\n\
+                     curl_retry=2\ncurl_retry_delay=0\n{extra}"
+                ),
+            )
+            .unwrap();
+        };
+
+        let pin_file = base.join("highs_pin.txt");
+        write_pin(&pin_file, &expected_sha, 67_108_864, "");
+
+        // 0. Unknown pin key is rejected cleanly by the single canonical resolver (row 17992).
+        let bad_pin = base.join("bad_pin.txt");
+        write_pin(&bad_pin, &expected_sha, 67_108_864, "unexpected_key=1\n");
+        let bad_pin_err = archive::invoke_highs_resolver(
+            &resolver,
+            &bad_pin,
+            &home_dir,
+            None,
+            true,
+            None,
+            None,
+        )
+        .expect_err("unknown pin key must be rejected");
+        assert!(bad_pin_err.contains("unknown key"), "unexpected: {bad_pin_err}");
+
+        // Pre-plant a tampered legacy unpacked directory + `.rime_ready` marker under `home/highs`.
+        let cache_root = home_dir.join("highs");
         let legacy_dir = cache_root.join(top_dir);
         fs::create_dir_all(legacy_dir.join("src/interfaces")).unwrap();
         fs::write(legacy_dir.join("CMakeLists.txt"), "legacy\n").unwrap();
         fs::write(legacy_dir.join(".rime_ready"), b"ok\n").unwrap();
         fs::write(legacy_dir.join("src/interfaces/highs_c_api.cpp"), "// legacy tampered!\n").unwrap();
 
-        // 1. Cold fetch verifies archive handle-bound, caches `.tar.gz`, ignores legacy unpacked dir,
-        //    and extracts into digest-namespaced `$OUT_DIR/highs-src-<sha16>`.
-        let mut fetches = 0usize;
-        let (cached_path, cold_src) = archive::resolve_verified_archive(
-            &cache_root,
+        // Fail-loud curl shim on Unix to prove mirror hits and local-only mode never invoke curl.
+        #[cfg(unix)]
+        let (curl_log, shim_path_opt) = {
+            use std::os::unix::fs::PermissionsExt;
+            let shims = base.join("shims");
+            fs::create_dir_all(&shims).unwrap();
+            let log = base.join("curl.log");
+            let curl_shim = shims.join("curl");
+            fs::write(
+                &curl_shim,
+                format!(
+                    "#!/bin/sh\necho curl-called >> \"{}\"\necho offline >&2\nexit 22\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&curl_shim, fs::Permissions::from_mode(0o755)).unwrap();
+            let path = std::ffi::OsString::from(format!(
+                "{}:{}",
+                shims.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ));
+            (log, Some(path))
+        };
+        #[cfg(not(unix))]
+        let shim_path_opt: Option<std::ffi::OsString> = None;
+
+        // 1. Local-only mode (`DEW_HIGHS_LOCAL_ONLY=1`) refuses mirror/network on cache miss.
+        let mirror_dir = kept_dir.join("highs");
+        fs::create_dir_all(&mirror_dir).unwrap();
+        fs::copy(&good_tar, mirror_dir.join(format!("highs-{commit}.tar.gz"))).unwrap();
+        let evicted_err = archive::resolve_and_extract(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            Some(&kept_dir),
             &out_cold,
-            commit,
-            top_dir,
-            &expected_sha,
-            |dst| {
-                fetches += 1;
-                fs::copy(&good_tar, dst).map(|_| ()).map_err(|e| e.to_string())
-            },
+            true,
+            shim_path_opt.as_deref(),
         )
-        .expect("cold archive resolution");
-        assert_eq!(fetches, 1);
-        assert_eq!(cold_src, archive::digest_src_dir(&out_cold, &expected_sha));
+        .expect_err("DEW_HIGHS_LOCAL_ONLY=1 must fail closed without touching mirror or curl");
+        assert!(evicted_err.contains("DEW_HIGHS_LOCAL_ONLY=1"), "unexpected: {evicted_err}");
+        #[cfg(unix)]
+        assert!(!curl_log.exists(), "local-only miss must never call curl");
+
+        // 2. Direct unlocked Cargo build (`local_only = false`, row 17998) resolves from populated
+        //    `DEW_RUST_KEPT/highs` mirror with zero curl calls, ignoring legacy unpacked dir.
+        let from_mirror = archive::resolve_and_extract(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            Some(&kept_dir),
+            &out_cold,
+            false,
+            shim_path_opt.as_deref(),
+        )
+        .expect("direct Cargo build must resolve populated DEW_RUST_KEPT mirror without curl");
+        #[cfg(unix)]
+        assert!(!curl_log.exists(), "populated mirror hit must never call curl");
+        assert_eq!(from_mirror.src_dir, archive::digest_src_dir(&out_cold, &expected_sha));
         assert_eq!(
-            fs::read_to_string(cold_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            fs::read_to_string(from_mirror.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
             "// authentic HiGHS source\n"
         );
+        let cached_path = from_mirror.pin.archive_path.clone();
 
-        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly.
-        let (_, warm_src) = archive::resolve_verified_archive(
-            &cache_root,
-            &out_warm,
-            commit,
-            top_dir,
-            &expected_sha,
-            |_| Err("warm build must not refetch".to_owned()),
-        )
-        .expect("warm archive resolution");
-        assert_eq!(
-            fs::read_to_string(warm_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
-            "// authentic HiGHS source\n"
-        );
-
-        // 3. Oversized cached archive is refused before reading past the bound.
-        let err = archive::resolve_verified_archive_bounded(
-            &cache_root,
-            &out_tampered,
-            commit,
-            top_dir,
-            &expected_sha,
-            16,
-            |_| Err("oversized cache must refuse loudly, not refetch".to_owned()),
-        )
-        .expect_err("archive exceeding max_bytes must fail");
-        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
-
-        // 4. Tampering cached `.tar.gz` with mutated C++ source (identical LICENSE.txt) is refused
-        //    loudly BEFORE extraction so mutated bytes can never compile under the pin.
+        // 3. Truncated/corrupt local cache is repaired atomically from valid mirror (row 17991) on
+        //    unlocked stage, while local-only mode fails closed loudly on tampered local cache.
         fs::copy(&bad_tar, &cached_path).unwrap();
-        let err = archive::resolve_verified_archive(
-            &cache_root,
+        let tampered_err = archive::resolve_and_extract(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            None,
             &out_tampered,
-            commit,
-            top_dir,
-            &expected_sha,
-            |_| Err("tampered cache must refuse loudly, not silently refetch".to_owned()),
+            true,
+            shim_path_opt.as_deref(),
         )
-        .expect_err("tampered cached archive must fail SHA-256 verification");
-        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        .expect_err("tampered cached archive must fail SHA-256 verification under local-only");
+        assert!(tampered_err.contains("SHA-256 mismatch"), "unexpected: {tampered_err}");
         assert!(!archive::digest_src_dir(&out_tampered, &expected_sha).exists());
 
-        // 5. Symlink at the cached archive slot is refused even if it points to the authentic tarball.
+        let repaired = archive::resolve_and_extract(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            Some(&kept_dir),
+            &out_warm,
+            false,
+            shim_path_opt.as_deref(),
+        )
+        .expect("unlocked stage must repair corrupt local archive atomically from valid mirror");
+        #[cfg(unix)]
+        assert!(!curl_log.exists(), "mirror repair must not call curl");
+        assert_eq!(fs::read(&cached_path).unwrap(), good_bytes);
+        assert!(
+            repaired
+                .pin
+                .warnings
+                .iter()
+                .any(|w| w.contains(&cached_path.display().to_string())),
+            "local repair warning must surface for cargo:warning, got {:?}",
+            repaired.pin.warnings
+        );
+        assert_eq!(
+            fs::read_to_string(repaired.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 3b. Direct Cargo build with a verified local archive and an unwritable corrupt mirror
+        //     succeeds and surfaces the path-specific mirror warning for `cargo:warning` (row 17925).
+        let kept_unrepair = base.join("kept_unrepair");
+        let kept_unrepair_highs = kept_unrepair.join("highs");
+        fs::create_dir_all(&kept_unrepair_highs).unwrap();
+        let corrupt_mirror = kept_unrepair_highs.join(format!("highs-{commit}.tar.gz"));
+        fs::copy(&bad_tar, &corrupt_mirror).unwrap();
+        fs::write(kept_unrepair.join(".tmp"), b"not-a-dir").unwrap();
+        let out_warn = base.join("out_warn");
+        let warned = archive::resolve_and_extract(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            Some(&kept_unrepair),
+            &out_warn,
+            false,
+            shim_path_opt.as_deref(),
+        )
+        .expect("unwritable mirror must not abort verified local direct-Cargo build");
+        assert!(
+            warned
+                .pin
+                .warnings
+                .iter()
+                .any(|w| w.contains(&corrupt_mirror.display().to_string())),
+            "mirror publish warning must surface for cargo:warning, got {:?}",
+            warned.pin.warnings
+        );
+
+        // 4. Oversized pin ceiling refuses cached archive before reading past bound.
+        let tiny_pin = base.join("tiny_pin.txt");
+        write_pin(&tiny_pin, &expected_sha, 16, "");
+        let over_err = archive::resolve_and_extract(
+            &resolver,
+            &tiny_pin,
+            &home_dir,
+            None,
+            &out_tampered,
+            true,
+            None,
+        )
+        .expect_err("archive exceeding max_bytes must fail");
+        assert!(over_err.contains("exceeds maximum size"), "unexpected: {over_err}");
+
+        // 4b. Non-ASCII UTF-8 home path round-trips through the resolver pipe cleanly (Windows UTF-8).
+        let utf8_home = base.join("home_Jos\u{00e9}");
+        let utf8_out = base.join("out_utf8");
+        let utf8_res = archive::resolve_and_extract(
+            &resolver,
+            &pin_file,
+            &utf8_home,
+            Some(&kept_dir),
+            &utf8_out,
+            false,
+            shim_path_opt.as_deref(),
+        )
+        .expect("non-ASCII UTF-8 home path must resolve cleanly");
+        assert_eq!(
+            utf8_res.pin.archive_path,
+            utf8_home.join("highs").join(format!("highs-{commit}.tar.gz"))
+        );
+
+        // 4c. Single resolver verifies straight into private `--stage-to` copy (row 18042);
+        //     stage-output I/O failures fail closed without blaming or rewriting the valid cache.
+        let stage_copy = base.join("private_staged_verified.tar.gz");
+        let staged_pin = archive::invoke_highs_resolver(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            None,
+            true,
+            Some(&stage_copy),
+            None,
+        )
+        .expect("resolver must stream verified archive directly into private --stage-to file");
+        assert_eq!(staged_pin.staged_path.as_deref(), Some(stage_copy.as_path()));
+        assert_eq!(fs::read(&stage_copy).unwrap(), good_bytes);
+        let stage_io_err = archive::invoke_highs_resolver(
+            &resolver,
+            &pin_file,
+            &home_dir,
+            Some(&kept_dir),
+            false,
+            Some(&stage_copy),
+            shim_path_opt.as_deref(),
+        )
+        .expect_err("existing --stage-to path must fail closed as STAGE_IO");
+        assert!(
+            stage_io_err.contains(&stage_copy.display().to_string()),
+            "expected stage path in error: {stage_io_err}"
+        );
+        #[cfg(unix)]
+        assert!(!curl_log.exists(), "STAGE_IO failure must never trigger curl");
+
+        // 5. Symlink at cached archive slot is refused under local-only mode even when pointing to
+        //    the authentic tarball, and fresh-file curl retry recovers on attempt 2 (Unix shims).
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             fs::remove_file(&cached_path).unwrap();
             std::os::unix::fs::symlink(&good_tar, &cached_path).unwrap();
-            let err = archive::resolve_verified_archive(
-                &cache_root,
+            let link_err = archive::resolve_and_extract(
+                &resolver,
+                &pin_file,
+                &home_dir,
+                None,
                 &out_tampered,
-                commit,
-                top_dir,
-                &expected_sha,
-                |_| Err("symlink must refuse loudly, not refetch".to_owned()),
+                true,
+                None,
             )
             .expect_err("symlinked cached archive must be rejected");
-            assert!(err.contains("regular file"), "unexpected error: {err}");
+            assert!(link_err.contains("symlink"), "unexpected: {link_err}");
+
+            let home_dl = base.join("home_dl");
+            let kept_dl = base.join("kept_dl");
+            let out_dl = base.join("out_dl");
+            let curl_count = base.join("curl_count");
+            let shims_dl = base.join("shims_dl");
+            fs::create_dir_all(&shims_dl).unwrap();
+            let curl_retry_shim = shims_dl.join("curl");
+            fs::write(
+                &curl_retry_shim,
+                format!(
+                    "#!/bin/sh\n\
+                     hdr=\"\"; prev=\"\"\n\
+                     for arg in \"$@\"; do\n\
+                       if [ \"$prev\" = \"-D\" ]; then hdr=\"$arg\"; prev=\"\"; else prev=\"$arg\"; fi\n\
+                     done\n\
+                     n=$(( $(cat \"{cnt}\" 2>/dev/null || echo 0) + 1 )); echo \"$n\" > \"{cnt}\"\n\
+                     if [ \"$n\" -eq 1 ]; then\n\
+                       [ -n \"$hdr\" ] && printf 'HTTP/1.1 429 Too Many Requests\\r\\n\\r\\n' > \"$hdr\"\n\
+                       printf \"partial-truncated\"; echo \"HTTP 429\" >&2; exit 22\n\
+                     fi\n\
+                     [ -n \"$hdr\" ] && printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' > \"$hdr\"\n\
+                     cat \"{tar}\"\n",
+                    cnt = curl_count.display(),
+                    tar = good_tar.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&curl_retry_shim, fs::Permissions::from_mode(0o755)).unwrap();
+            let retry_path = format!(
+                "{}:{}",
+                shims_dl.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let dl = archive::resolve_and_extract(
+                &resolver,
+                &pin_file,
+                &home_dl,
+                Some(&kept_dl),
+                &out_dl,
+                false,
+                Some(std::ffi::OsStr::new(&retry_path)),
+            )
+            .expect("fresh-file curl retry must recover on attempt 2");
+            assert_eq!(fs::read_to_string(&curl_count).unwrap().trim(), "2");
+            assert_eq!(
+                fs::read(kept_dl.join("highs").join(format!("highs-{commit}.tar.gz"))).unwrap(),
+                good_bytes
+            );
+            assert_eq!(
+                fs::read_to_string(dl.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+                "// authentic HiGHS source\n"
+            );
         }
 
         let _ = fs::remove_dir_all(&base);
@@ -1048,10 +1278,15 @@ mod tests {
         let pid = std::process::id();
         let base = std::env::temp_dir().join(format!("rime_highs_twopin_cmake_{pid}"));
         let _ = fs::remove_dir_all(&base);
-        let cache_root = base.join("cache");
+        let home_dir = base.join("home");
+        let cache_root = home_dir.join("highs");
         let shared_out = base.join("shared_out");
         let stage_p1 = base.join("stage_p1");
         let stage_p2 = base.join("stage_p2");
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let resolver = manifest_dir.join("highs_archive.py");
         let top_dir = "HiGHS-pin";
 
         let make_pin_archive = |stage: &std::path::Path,
@@ -1121,6 +1356,18 @@ mod tests {
         assert_ne!(sha_p1, sha_p2);
 
         let build_and_run_pin = |commit: &str, sha: &str, tar_src: &std::path::Path| -> i32 {
+            fs::create_dir_all(&cache_root).unwrap();
+            fs::copy(tar_src, cache_root.join(format!("highs-{commit}.tar.gz"))).unwrap();
+            let pin_path = base.join(format!("pin-{commit}.txt"));
+            fs::write(
+                &pin_path,
+                format!(
+                    "commit={commit}\nsha256={sha}\ntop_dir={top_dir}\n\
+                     url=https://example.invalid/highs.tar.gz\nmax_bytes=67108864\n\
+                     curl_retry=1\ncurl_retry_delay=0\n"
+                ),
+            )
+            .unwrap();
             let (cmake_prefix, _) = archive::prepare_cmake_prefix(
                 &shared_out,
                 "host-fixture",
@@ -1129,15 +1376,17 @@ mod tests {
                 &[],
             )
             .expect("prepare_cmake_prefix");
-            let (_, src_dir) = archive::resolve_verified_archive(
-                &cache_root,
+            let src_dir = archive::resolve_and_extract(
+                &resolver,
+                &pin_path,
+                &home_dir,
+                None,
                 &shared_out,
-                commit,
-                top_dir,
-                sha,
-                |dst| fs::copy(tar_src, dst).map(|_| ()).map_err(|e| e.to_string()),
+                true,
+                None,
             )
-            .expect("resolve_verified_archive");
+            .expect("resolve_and_extract")
+            .src_dir;
             let build_dir = cmake_prefix.join("build");
             let cfg = Command::new("cmake")
                 .arg("-S")
@@ -1168,10 +1417,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing PIN_VALUE=... in cmake output:\n{stdout}"))
         };
 
-        assert_eq!(build_and_run_pin("pin1", &sha_p1, &tar_p1), 101);
+        let commit_p1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit_p2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(build_and_run_pin(commit_p1, &sha_p1, &tar_p1), 101);
         // Pin 2 reuses the exact same `shared_out` with year-2000 source mtimes; per-key CMake
         // prefix + digest-namespaced source dir MUST compile and link Pin 2 (`202`), never Pin 1.
-        assert_eq!(build_and_run_pin("pin2", &sha_p2, &tar_p2), 202);
+        assert_eq!(build_and_run_pin(commit_p2, &sha_p2, &tar_p2), 202);
 
         // Failed cleanup of a stale tree MUST return Err and leave the prior stamp untouched.
         let stamp_path = shared_out.join("rime_highs_toolchain.stamp");
@@ -1179,7 +1430,7 @@ mod tests {
         let failed_cleanup = archive::prepare_cmake_prefix_with_remover(
             &shared_out,
             "host-fixture",
-            "pin3",
+            "cccccccccccccccccccccccccccccccccccccccc",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             &[],
             |p| {
@@ -1203,17 +1454,178 @@ mod tests {
             "failed cleanup must not establish the new build stamp"
         );
 
-        // Streaming fetch limiter MUST abort before writing >max_bytes even with no Content-Length.
-        let bounded_dst = base.join("streamed.bin");
-        let mut unbounded = std::io::repeat(0x5au8);
-        let limit = 128 * 1024;
-        let err = archive::stream_bounded_to_file(&mut unbounded, "synthetic", &bounded_dst, limit)
-            .expect_err("unbounded stream must fail once exceeding max_bytes");
-        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_script_uses_runtime_manifest_dir_when_reused_across_checkouts() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let build_script = PathBuf::from(env!("RIME_HIGHS_BUILD_SCRIPT"));
         assert!(
-            !bounded_dst.exists(),
-            "aborted oversized stream must not leave partial download file on disk"
+            build_script.is_file(),
+            "RIME_HIGHS_BUILD_SCRIPT must point to the exact build script Cargo executed: {}",
+            build_script.display()
         );
+
+        let host_out = Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .expect("rustc -vV");
+        assert!(host_out.status.success());
+        let host_triple = String::from_utf8_lossy(&host_out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("host: "))
+            .expect("host line in rustc -vV")
+            .trim()
+            .to_owned();
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("rime_highs_cross_checkout_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let checkout_b = base.join("checkout_b");
+        let crate_b = checkout_b.join("rust/crates/rime-highs");
+        let home_b = base.join("home_b");
+        let out_b = base.join("out_b");
+        let stage_src = base.join("stage_src");
+        let commit_b = "2222222222222222222222222222222222222222";
+        let top_dir = "HiGHS-checkoutb";
+        let license_b = "Checkout-B Unique Synthetic HiGHS License\n";
+
+        fs::create_dir_all(&crate_b).unwrap();
+        fs::create_dir_all(checkout_b.join("licenses")).unwrap();
+        fs::create_dir_all(home_b.join("highs")).unwrap();
+        fs::create_dir_all(&out_b).unwrap();
+
+        let manifest_a = std::env::var("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        fs::copy(
+            manifest_a.join("highs_archive.py"),
+            crate_b.join("highs_archive.py"),
+        )
+        .unwrap();
+        fs::write(checkout_b.join("licenses/highs-LICENSE"), license_b).unwrap();
+
+        let pkg_root = stage_src.join(top_dir);
+        fs::create_dir_all(pkg_root.join("interfaces")).unwrap();
+        fs::write(pkg_root.join("LICENSE.txt"), license_b).unwrap();
+        fs::write(pkg_root.join("stub.c"), "int rime_highs_stub_symbol(void) { return 0; }\n")
+            .unwrap();
+        fs::write(
+            pkg_root.join("interfaces/highs_c_api.h"),
+            concat!(
+                "#pragma once\n",
+                "#ifdef __cplusplus\nextern \"C\" {\n#endif\n",
+                "typedef int HighsInt;\n",
+                "enum { kHighsStatusError = -1, kHighsStatusOk = 0, kHighsStatusWarning = 1,\n",
+                "       kHighsVarTypeContinuous = 0, kHighsVarTypeInteger = 1,\n",
+                "       kHighsOptionTypeBool = 0, kHighsOptionTypeInt = 1,\n",
+                "       kHighsOptionTypeDouble = 2, kHighsOptionTypeString = 3,\n",
+                "       kHighsObjSenseMinimize = 1, kHighsMatrixFormatRowwise = 2,\n",
+                "       kHighsModelStatusOptimal = 7, kHighsModelStatusInfeasible = 8,\n",
+                "       kHighsMaximumStringLength = 512 };\n",
+                "void* Highs_create(void);\n",
+                "void Highs_destroy(void*);\n",
+                "HighsInt Highs_versionMajor(void);\n",
+                "HighsInt Highs_versionMinor(void);\n",
+                "HighsInt Highs_versionPatch(void);\n",
+                "HighsInt Highs_run(void*);\n",
+                "HighsInt Highs_getModelStatus(const void*);\n",
+                "HighsInt Highs_passMip(void*, const HighsInt, const HighsInt, const HighsInt,\n",
+                "  const HighsInt, const HighsInt, const double, const double*, const double*,\n",
+                "  const double*, const double*, const double*, const HighsInt*, const HighsInt*,\n",
+                "  const double*, const HighsInt*);\n",
+                "HighsInt Highs_getSolution(const void*, double*, double*, double*, double*);\n",
+                "HighsInt Highs_getDoubleInfoValue(const void*, const char*, double*);\n",
+                "HighsInt Highs_getOptionType(const void*, const char*, HighsInt*);\n",
+                "HighsInt Highs_setBoolOptionValue(void*, const char*, const HighsInt);\n",
+                "HighsInt Highs_setIntOptionValue(void*, const char*, const HighsInt);\n",
+                "HighsInt Highs_setDoubleOptionValue(void*, const char*, const double);\n",
+                "HighsInt Highs_setStringOptionValue(void*, const char*, const char*);\n",
+                "HighsInt Highs_getBoolOptionValue(const void*, const char*, HighsInt*);\n",
+                "HighsInt Highs_getIntOptionValue(const void*, const char*, HighsInt*);\n",
+                "HighsInt Highs_getDoubleOptionValue(const void*, const char*, double*);\n",
+                "HighsInt Highs_getStringOptionValue(const void*, const char*, char*);\n",
+                "#ifdef __cplusplus\n}\n#endif\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("CMakeLists.txt"),
+            concat!(
+                "cmake_minimum_required(VERSION 3.15)\n",
+                "project(highs_stub C)\n",
+                "add_library(highs STATIC stub.c)\n",
+                "add_library(highs_extras STATIC stub.c)\n",
+                "install(TARGETS highs highs_extras ARCHIVE DESTINATION lib)\n",
+                "install(FILES interfaces/highs_c_api.h DESTINATION include/highs/interfaces)\n",
+            ),
+        )
+        .unwrap();
+
+        let tar_b = home_b.join("highs").join(format!("highs-{commit_b}.tar.gz"));
+        let tar_st = Command::new("tar")
+            .arg("-czf")
+            .arg(&tar_b)
+            .arg("-C")
+            .arg(&stage_src)
+            .arg(top_dir)
+            .status()
+            .expect("tar must run");
+        assert!(tar_st.success(), "tar failed: {tar_st}");
+        let sha_b = archive::sha256_hex(&fs::read(&tar_b).unwrap());
+        fs::write(
+            crate_b.join("highs_pin.txt"),
+            format!(
+                "commit={commit_b}\nsha256={sha_b}\ntop_dir={top_dir}\n\
+                 url=https://example.invalid/highs-b.tar.gz\nmax_bytes=67108864\n\
+                 curl_retry=1\ncurl_retry_delay=0\n"
+            ),
+        )
+        .unwrap();
+
+        // Execute the ALREADY-COMPILED build-script-build binary (built in checkout A) against
+        // checkout B's runtime CARGO_MANIFEST_DIR. Compile-time env!("CARGO_MANIFEST_DIR") would
+        // read checkout A's pin/license and panic immediately under DEW_HIGHS_LOCAL_ONLY=1.
+        let run = Command::new(&build_script)
+            .current_dir(&crate_b)
+            .env("CARGO_MANIFEST_DIR", &crate_b)
+            .env("OUT_DIR", &out_b)
+            .env("TARGET", &host_triple)
+            .env("HOST", &host_triple)
+            .env("OPT_LEVEL", "3")
+            .env("DEBUG", "false")
+            .env("PROFILE", "release")
+            .env("NUM_JOBS", "2")
+            .env("CARGO_CFG_TARGET_FEATURE", "")
+            .env("DEW_RUST_HOME", &home_b)
+            .env("DEW_HIGHS_LOCAL_ONLY", "1")
+            .env_remove("DEW_RUST_KEPT")
+            .output()
+            .expect("run cached build-script-build against checkout B");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success(),
+            "cached build-script-build failed against checkout B (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            run.status
+        );
+        assert!(
+            stdout.contains("cargo:rustc-link-lib=static=highs"),
+            "missing static link directive:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(&checkout_b.display().to_string()),
+            "expected checkout B paths in cargo directives:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(&manifest_a.display().to_string()),
+            "build-script-build leaked checkout A path:\n{stdout}"
+        );
+        assert!(archive::digest_src_dir(&out_b, &sha_b).join("LICENSE.txt").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,0 +1,7 @@
+commit=ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da
+sha256=81142211554d2bd0c78e4bb10096fd2b017d85a8043f6825e012fd54d2f07de0
+top_dir=HiGHS-ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da
+url=https://github.com/ERGO-Code/HiGHS/archive/ae2dc9ee986af5687dc9c0bf2759f3d5e8b558da.tar.gz
+max_bytes=67108864
+curl_retry=5
+curl_retry_delay=2

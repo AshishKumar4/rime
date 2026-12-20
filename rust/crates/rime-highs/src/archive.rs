@@ -1,25 +1,40 @@
-//! Authenticated HiGHS source-archive cache resolver and CMake output invalidator shared by
-//! `build.rs` and unit tests.
+//! Thin Cargo-side bridge to the single canonical `highs_archive.py` resolver plus digest-keyed
+//! source extraction and CMake output invalidation shared by `build.rs` and unit tests.
 //!
-//! Caches ONLY the compressed tarball `highs-<commit>.tar.gz`, opens it handle-relative with
-//! no-follow via `rime_fs`, stream-verifies its FIPS 180-4 SHA-256 under a strict size bound into
-//! an exclusively owned `rime_fs::PrivateTempDir` (never following symlinks, never copying a full
-//! archive for SHA padding, and never using predictable shared download paths), publishes newly
-//! fetched archives atomically via `rime_fs::write_atomic_under`, ignores any legacy unpacked
-//! directory under the shared cache root, and extracts into a digest-namespaced directory inside
-//! Cargo's isolated `$OUT_DIR`.
+//! All pin parsing, SHA-256 verification, local cache repair, mirror staging/publication, and
+//! HTTP retry policy live once in `rust/crates/rime-highs/highs_archive.py` (invoked outside
+//! `.build.lock` by `tools/build_rust.sh`, and invoked directly by `build.rs` in `verify-local`
+//! mode when `DEW_HIGHS_LOCAL_ONLY=1` or full `stage --publish-mirror` mode on unlocked direct
+//! Cargo builds).
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rime_fs::{FsError, PrivateTempDir};
+use rime_fs::PrivateTempDir;
 
-/// Strict upper bound on a HiGHS source archive (`64 MiB`; pinned upstream tarball is ~4 MiB).
-pub(crate) const MAX_HIGHS_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+/// Metadata returned by the single canonical `highs_archive.py` resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPinArchive {
+    pub(crate) commit: String,
+    pub(crate) sha256: String,
+    pub(crate) top_dir: String,
+    #[allow(dead_code)]
+    pub(crate) max_bytes: usize,
+    pub(crate) archive_path: PathBuf,
+    pub(crate) staged_path: Option<PathBuf>,
+    pub(crate) warnings: Vec<String>,
+}
 
-/// Streaming pure-Rust FIPS 180-4 SHA-256 (zero external deps, zero full-file padding copy).
+/// Extracted HiGHS source tree inside Cargo's isolated `$OUT_DIR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractedArchive {
+    pub(crate) pin: ResolvedPinArchive,
+    pub(crate) src_dir: PathBuf,
+}
+
+/// Streaming pure-Rust FIPS 180-4 SHA-256 used for CMake build-prefix keying.
 pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
@@ -243,7 +258,6 @@ pub(crate) fn prepare_cmake_prefix_with_remover(
         remove_dir(&out_dir.join(rel))?;
     }
     remove_file_strict(&out_dir.join("highs_abi_check.c"))?;
-    remove_file_strict(&out_dir.join("highs_abi_check.cpp"))?;
     let entries = fs::read_dir(out_dir)
         .map_err(|e| format!("enumerate HiGHS out_dir {}: {e}", out_dir.display()))?;
     for entry in entries {
@@ -286,257 +300,189 @@ pub(crate) fn prepare_cmake_prefix(
     )
 }
 
-/// Streams a live `Read` source (e.g. cold download pipe without `Content-Length`) directly to
-/// `dst_path`, aborting BEFORE writing byte `max_bytes + 1` so an oversized response can never
-/// fill the build volume.
-pub(crate) fn stream_bounded_to_file<R: Read>(
-    reader: &mut R,
-    source_label: &str,
-    dst_path: &Path,
-    max_bytes: usize,
-) -> Result<usize, String> {
-    let mut dst = File::create(dst_path).map_err(|e| {
+/// Invokes the single canonical `highs_archive.py` resolver (`verify-local` under
+/// `DEW_HIGHS_LOCAL_ONLY=1`, or `stage --publish-mirror` on direct Cargo builds), optionally
+/// staging the verified bytes directly into private file `stage_to`, and returns its pin metadata.
+pub(crate) fn invoke_highs_resolver(
+    resolver_script: &Path,
+    pin_file: &Path,
+    home_dir: &Path,
+    kept_dir: Option<&Path>,
+    local_only: bool,
+    stage_to: Option<&Path>,
+    path_override: Option<&std::ffi::OsStr>,
+) -> Result<ResolvedPinArchive, String> {
+    let run_with = |exe: &str| {
+        let mut cmd = Command::new(exe);
+        cmd.arg(resolver_script);
+        if local_only {
+            cmd.arg("verify-local").arg(pin_file).arg(home_dir);
+        } else {
+            cmd.arg("stage").arg(pin_file).arg(home_dir);
+            if let Some(kept) = kept_dir {
+                cmd.arg(kept).arg("--publish-mirror");
+            }
+        }
+        if let Some(stage_path) = stage_to {
+            cmd.arg("--stage-to").arg(stage_path);
+        }
+        if let Some(path_env) = path_override {
+            cmd.env("PATH", path_env);
+        }
+        cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        cmd.output()
+    };
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    if let Ok(py) = std::env::var("PYO3_PYTHON")
+        && !py.is_empty()
+    {
+        candidates.push(py);
+    }
+    #[cfg(windows)]
+    {
+        candidates.push("python".to_owned());
+        candidates.push("python3".to_owned());
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push("python3".to_owned());
+        candidates.push("python".to_owned());
+    }
+    let mut output = None;
+    let mut last_err = None;
+    for exe in &candidates {
+        match run_with(exe) {
+            Ok(out) => {
+                output = Some(out);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "invoke {exe} {}: {err}",
+                    resolver_script.display()
+                ));
+            }
+        }
+    }
+    let output = output.ok_or_else(|| {
         format!(
-            "create bounded HiGHS download file {}: {e}",
-            dst_path.display()
+            "invoke python3/python {}: {}",
+            resolver_script.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "interpreter not found".to_owned())
         )
     })?;
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: usize = 0;
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("read from {source_label}: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        let next = total.saturating_add(n);
-        if next > max_bytes {
-            let _ = dst.flush();
-            drop(dst);
-            let _ = fs::remove_file(dst_path);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!(
+                "highs_archive.py failed (status={})",
+                output.status
+            )
+        } else {
+            stderr
+        });
+    }
+    let warnings: Vec<String> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("highs_archive.py emitted non-UTF-8 output: {e}"))?;
+    let lines: Vec<&str> = stdout.lines().collect();
+    let expected_lines = if stage_to.is_some() { 6 } else { 5 };
+    if lines.len() != expected_lines {
+        return Err(format!(
+            "highs_archive.py returned {} lines (expected {expected_lines}): {stdout:?}",
+            lines.len()
+        ));
+    }
+    let max_bytes = lines[3]
+        .parse::<usize>()
+        .map_err(|e| format!("highs_archive.py invalid max_bytes {:?}: {e}", lines[3]))?;
+    let staged_path = if let Some(expected_stage) = stage_to {
+        let got = PathBuf::from(lines[5]);
+        if got != expected_stage {
             return Err(format!(
-                "HiGHS archive stream from {source_label} exceeds maximum size ({next} > {max_bytes} bytes)"
+                "highs_archive.py staged_path mismatch: expected {}, got {}",
+                expected_stage.display(),
+                got.display()
             ));
         }
-        dst.write_all(&buf[..n]).map_err(|e| {
-            format!(
-                "write bounded HiGHS download file {}: {e}",
-                dst_path.display()
-            )
-        })?;
-        total = next;
-    }
-    dst.flush().map_err(|e| {
-        format!(
-            "flush bounded HiGHS download file {}: {e}",
-            dst_path.display()
-        )
-    })?;
-    Ok(total)
+        Some(got)
+    } else {
+        None
+    };
+    Ok(ResolvedPinArchive {
+        commit: lines[0].to_owned(),
+        sha256: lines[1].to_owned(),
+        top_dir: lines[2].to_owned(),
+        max_bytes,
+        archive_path: PathBuf::from(lines[4]),
+        staged_path,
+        warnings,
+    })
 }
 
-/// Streams an already-opened no-follow regular file handle into `dst_path` while computing its
-/// SHA-256 and enforcing `max_bytes` before and during reading (zero full-file RAM copy).
-fn stream_verify_handle_to_file(
-    mut src: File,
-    display_src: &Path,
-    expected_sha256: &str,
-    max_bytes: usize,
-    dst_path: &Path,
-) -> Result<(), String> {
-    let meta = src
-        .metadata()
-        .map_err(|e| format!("failed inspecting archive handle {}: {e}", display_src.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "cached HiGHS archive {} must be a regular file (refusing non-regular entry)",
-            display_src.display()
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "HiGHS archive {} exceeds maximum size ({} > {max_bytes} bytes)",
-            display_src.display(),
-            meta.len()
-        ));
-    }
-    let mut dst = File::create(dst_path).map_err(|e| {
-        format!(
-            "create staged HiGHS archive {}: {e}",
-            dst_path.display()
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: usize = 0;
-    loop {
-        let n = src
-            .read(&mut buf)
-            .map_err(|e| format!("failed reading archive {}: {e}", display_src.display()))?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n);
-        if total > max_bytes {
-            drop(dst);
-            let _ = fs::remove_file(dst_path);
-            return Err(format!(
-                "HiGHS archive {} exceeds maximum size ({total} > {max_bytes} bytes)",
-                display_src.display()
-            ));
-        }
-        hasher.update(&buf[..n]);
-        dst.write_all(&buf[..n]).map_err(|e| {
-            format!(
-                "write staged HiGHS archive {}: {e}",
-                dst_path.display()
-            )
-        })?;
-    }
-    dst.flush()
-        .map_err(|e| format!("flush staged HiGHS archive {}: {e}", dst_path.display()))?;
-    let got_sha = hasher.finalize_hex();
-    if got_sha != expected_sha256 {
-        drop(dst);
-        let _ = fs::remove_file(dst_path);
-        return Err(format!(
-            "HiGHS archive {} SHA-256 mismatch: expected {expected_sha256}, got {got_sha}",
-            display_src.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Resolves the SHA-256-verified HiGHS source archive under `cache_root` using handle-relative
-/// no-follow I/O (`rime_fs`), downloads into an exclusively owned private stage when absent,
-/// publishes verified bytes atomically into `cache_root`, and extracts into a digest-namespaced
-/// source tree under `out_dir`.
-///
-/// Returns `(cached_archive_path, extracted_src_dir)`.
-pub(crate) fn resolve_verified_archive_bounded<F>(
-    cache_root: &Path,
+/// Resolves and verifies the HiGHS archive once through the single canonical `highs_archive.py`
+/// resolver straight into Cargo's isolated private staging directory (so Cargo never reopens the
+/// mutable cache name or duplicates SHA-256 verification), then extracts into digest-namespaced
+/// `$OUT_DIR/highs-src-<sha16>`.
+pub(crate) fn resolve_and_extract(
+    resolver_script: &Path,
+    pin_file: &Path,
+    home_dir: &Path,
+    kept_dir: Option<&Path>,
     out_dir: &Path,
-    commit: &str,
-    top_dir: &str,
-    expected_sha256: &str,
-    max_bytes: usize,
-    fetch: F,
-) -> Result<(PathBuf, PathBuf), String>
-where
-    F: FnOnce(&Path) -> Result<(), String>,
-{
-    if sha256_hex(b"abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
-        return Err("internal SHA-256 self-check failed".to_owned());
-    }
-
-    fs::create_dir_all(cache_root).map_err(|e| {
-        format!(
-            "create HiGHS cache directory {}: {e}",
-            cache_root.display()
-        )
-    })?;
+    local_only: bool,
+    path_override: Option<&std::ffi::OsStr>,
+) -> Result<ExtractedArchive, String> {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create HiGHS out_dir {}: {e}", out_dir.display()))?;
-
     let stage = PrivateTempDir::new_in(out_dir, "highs-stage")
         .map_err(|e| format!("create private HiGHS staging dir in {}: {e}", out_dir.display()))?;
     let verified_tar = stage.path().join("verified.tar.gz");
-    let archive_name = format!("highs-{commit}.tar.gz");
-    let archive_rel = Path::new(&archive_name);
-    let cached_archive = cache_root.join(archive_rel);
+    let pin = invoke_highs_resolver(
+        resolver_script,
+        pin_file,
+        home_dir,
+        kept_dir,
+        local_only,
+        Some(&verified_tar),
+        path_override,
+    )?;
+    let staged_tar = pin
+        .staged_path
+        .as_deref()
+        .ok_or_else(|| "highs_archive.py did not return staged archive path".to_owned())?;
 
-    match rime_fs::open_regular_under(cache_root, archive_rel) {
-        Ok(file) => {
-            stream_verify_handle_to_file(
-                file,
-                &cached_archive,
-                expected_sha256,
-                max_bytes,
-                &verified_tar,
-            )?;
-        }
-        Err(FsError::NotFound(_)) => {
-            // Download into an exclusively owned private directory inside `out_dir` (never a
-            // predictable PID-only path in shared `cache_root`), stream-verify on a no-follow
-            // handle, then publish atomically into `cache_root`.
-            let fetch_dir = PrivateTempDir::new_in(out_dir, "highs-fetch").map_err(|e| {
-                format!("create private HiGHS download dir in {}: {e}", out_dir.display())
-            })?;
-            let download_rel = Path::new("download.tar.gz");
-            let download_path = fetch_dir.path().join(download_rel);
-            fetch(&download_path)?;
-            let dl_file = rime_fs::open_regular_under(fetch_dir.path(), download_rel).map_err(
-                |e| {
-                    format!(
-                        "downloaded HiGHS archive {} refused: {e}",
-                        download_path.display()
-                    )
-                },
-            )?;
-            stream_verify_handle_to_file(
-                dl_file,
-                &download_path,
-                expected_sha256,
-                max_bytes,
-                &verified_tar,
-            )?;
-            // Publish verified bytes atomically into the shared cache via `rime_fs`.
-            let verified_bytes = rime_fs::read_regular_under(
-                stage.path(),
-                Path::new("verified.tar.gz"),
-                Some(max_bytes),
-            )
-            .map_err(|e| format!("read staged verified HiGHS archive: {e}"))?;
-            if let Err(pub_err) =
-                rime_fs::write_atomic_under(cache_root, archive_rel, &verified_bytes)
-            {
-                // If another concurrent builder raced to publish, accept only if the cached file
-                // itself passes handle-bound no-follow verification.
-                let raced = rime_fs::open_regular_under(cache_root, archive_rel).map_err(|e| {
-                    format!(
-                        "publish cached HiGHS archive {} failed ({pub_err}) and re-open failed: {e}",
-                        cached_archive.display()
-                    )
-                })?;
-                stream_verify_handle_to_file(
-                    raced,
-                    &cached_archive,
-                    expected_sha256,
-                    max_bytes,
-                    &verified_tar,
-                )?;
-            }
-        }
-        Err(err) => {
-            return Err(format!(
-                "cached HiGHS archive {} refused (must be a regular file under non-symlink root): {err}",
-                cached_archive.display()
-            ));
-        }
-    }
-
-    let src_dir = digest_src_dir(out_dir, expected_sha256);
+    let src_dir = digest_src_dir(out_dir, &pin.sha256);
     if src_dir.exists() {
-        let _ = fs::remove_dir_all(&src_dir);
+        remove_dir_all_strict(&src_dir)?;
     }
-
     let tar_status = Command::new("tar")
         .arg("-xzf")
-        .arg(&verified_tar)
+        .arg(staged_tar)
         .arg("-C")
         .arg(stage.path())
         .status()
         .map_err(|e| format!("invoke tar to unpack HiGHS archive: {e}"))?;
-    let _ = fs::remove_file(&verified_tar);
+    let _ = fs::remove_file(staged_tar);
     if !tar_status.success() {
         return Err(format!(
             "tar failed unpacking verified HiGHS archive {} (status={tar_status})",
-            cached_archive.display()
+            pin.archive_path.display()
         ));
     }
 
-    let unpacked = stage.path().join(top_dir);
+    let unpacked = stage.path().join(&pin.top_dir);
     if !unpacked.join("CMakeLists.txt").is_file() {
         return Err(format!(
             "unpacked HiGHS archive missing CMakeLists.txt at {}",
@@ -545,27 +491,5 @@ where
     }
     fs::rename(&unpacked, &src_dir)
         .map_err(|e| format!("publish isolated HiGHS source {}: {e}", src_dir.display()))?;
-    Ok((cached_archive, src_dir))
-}
-
-pub(crate) fn resolve_verified_archive<F>(
-    cache_root: &Path,
-    out_dir: &Path,
-    commit: &str,
-    top_dir: &str,
-    expected_sha256: &str,
-    fetch: F,
-) -> Result<(PathBuf, PathBuf), String>
-where
-    F: FnOnce(&Path) -> Result<(), String>,
-{
-    resolve_verified_archive_bounded(
-        cache_root,
-        out_dir,
-        commit,
-        top_dir,
-        expected_sha256,
-        MAX_HIGHS_ARCHIVE_BYTES,
-        fetch,
-    )
+    Ok(ExtractedArchive { pin, src_dir })
 }

@@ -40,6 +40,7 @@ _SINGLE_FILE_MAP: tuple[tuple[str, str], ...] = (
     ("licenses/highs-LICENSE", "licenses/highs-LICENSE"),
     ("rust-toolchain.toml", "rust-toolchain.toml"),
     ("src/_rime.pyi", "src/_rime.pyi"),
+    ("tests/test_highs_archive.py", "tests/test_highs_archive.py"),
     ("tests/test_rime_packaging.py", "tests/test_rime_packaging.py"),
 )
 
@@ -48,6 +49,7 @@ _RIME_TOOLS: tuple[str, ...] = (
     "build_rust.sh",
     "kani.sh",
     "miri.sh",
+    "rust_inputs.py",
     "rust_toolchain.sh",
     "sync_tree.py",
     "verus.sh",
@@ -78,6 +80,7 @@ _REQUIRED_EXPORTED_PATHS: tuple[str, ...] = (
     "rust/packaging/rime/__init__.py",
     "rust/crates/rime-xla/bzlmod/MODULE.bazel",
     "rust/crates/rime-xla/bzlmod/BUILD.bazel",
+    "tests/test_highs_archive.py",
     "tests/test_rime_packaging.py",
     *(f"tools/{name}" for name in _RIME_TOOLS),
 )
