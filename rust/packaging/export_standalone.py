@@ -42,6 +42,7 @@ _SINGLE_FILE_MAP: tuple[tuple[str, str], ...] = (
     ("src/_rime.pyi", "src/_rime.pyi"),
     ("tests/test_highs_archive.py", "tests/test_highs_archive.py"),
     ("tests/test_rime_packaging.py", "tests/test_rime_packaging.py"),
+    ("tests/test_smt_audit.py", "tests/test_smt_audit.py"),
 )
 
 _RIME_TOOLS: tuple[str, ...] = (
@@ -82,6 +83,7 @@ _REQUIRED_EXPORTED_PATHS: tuple[str, ...] = (
     "rust/crates/rime-xla/bzlmod/BUILD.bazel",
     "tests/test_highs_archive.py",
     "tests/test_rime_packaging.py",
+    "tests/test_smt_audit.py",
     *(f"tools/{name}" for name in _RIME_TOOLS),
 )
 

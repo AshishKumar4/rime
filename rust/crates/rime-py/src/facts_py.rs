@@ -136,6 +136,36 @@ fn read_named_field<'py, T: FromPyObject<'py>>(
     }
 }
 
+fn read_optional_named_field<'py, T: FromPyObject<'py> + Default>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        match dict.get_item(name)? {
+            Some(val) => val.extract(),
+            None => Ok(T::default()),
+        }
+    } else {
+        obj.getattr(name)?.extract()
+    }
+}
+
+fn read_optional_attr_field<'py, T: FromPyObject<'py> + Default>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        match dict.get_item(name)? {
+            Some(val) => val.extract(),
+            None => Ok(T::default()),
+        }
+    } else if obj.hasattr(name)? {
+        obj.getattr(name)?.extract()
+    } else {
+        Ok(T::default())
+    }
+}
+
 fn check_allowed_dict_keys(obj: &Bound<'_, PyAny>, allowed: &[&str], kind: &str) -> PyResult<()> {
     if let Ok(dict) = obj.downcast::<PyDict>() {
         for (k, _) in dict.iter() {
@@ -166,18 +196,27 @@ fn extract_named_map<T>(
 }
 
 macro_rules! define_named_py_codec {
-    ($ty:ident, $label:expr, $to_dict:ident, $extract:ident, [ $($field:ident),+ $(,)? ]) => {
+    (
+        $ty:ident, $label:expr, $to_dict:ident, $extract:ident,
+        [ $($field:ident),+ $(,)? ]
+        $(, optional: [ $($opt_field:ident),+ $(,)? ] )?
+    ) => {
         fn $to_dict<'py>(py: Python<'py>, value: &$ty) -> PyResult<Bound<'py, PyDict>> {
             let d = PyDict::new(py);
             $( d.set_item(stringify!($field), value.$field)?; )+
+            $( $( d.set_item(stringify!($opt_field), value.$opt_field)?; )+ )?
             Ok(d)
         }
 
         fn $extract(obj: &Bound<'_, PyAny>) -> PyResult<$ty> {
-            const ALLOWED: &[&str] = &[ $( stringify!($field) ),+ ];
+            const ALLOWED: &[&str] = &[
+                $( stringify!($field), )+
+                $( $( stringify!($opt_field), )+ )?
+            ];
             check_allowed_dict_keys(obj, ALLOWED, $label)?;
             Ok($ty {
-                $( $field: read_named_field(obj, stringify!($field))?, )+
+                $( $field: read_optional_named_field(obj, stringify!($field))?, )+
+                $( $( $opt_field: read_optional_attr_field(obj, stringify!($opt_field))?, )+ )?
             })
         }
     };
@@ -216,7 +255,8 @@ define_named_py_codec!(
         store,
         store_reduce,
         gather,
-    ]
+    ],
+    optional: [tmem_load]
 );
 
 fn val_err(msg: impl ToString) -> PyErr {

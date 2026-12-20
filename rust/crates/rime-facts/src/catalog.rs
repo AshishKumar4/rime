@@ -225,6 +225,10 @@ pub struct Clocked {
     /// A TMA `gather4`'s fixed seconds and seconds an instruction on one multiprocessor; None where
     /// unmeasured.
     pub gather: Option<(f64, f64)>,
+    /// A waited `tcgen05.ld`'s fixed seconds and seconds per byte moved from tensor memory into
+    /// one warpgroup's registers (32x32b loads of a chunk's columns) on one multiprocessor at the
+    /// die's clock; None where unmeasured.
+    pub tmem_load: Option<(f64, f64)>,
 }
 
 /// Exact leaf `TargetSpec` dependency (or source-only catalog observation) that a
@@ -274,6 +278,7 @@ pub enum ProvenanceDep {
     ClockedGather,
     /// Clock-scaled gather latency (depends on both `clocks().gather` and `spec.clock_hz`).
     ClockedGatherScaledByClock,
+    ClockedTmemLoad,
 }
 
 impl ProvenanceDep {
@@ -321,6 +326,7 @@ impl ProvenanceDep {
             Self::ClockedStoreReduce => Cow::Borrowed("clocked.store_reduce"),
             Self::ClockedGather => Cow::Borrowed("clocked.gather"),
             Self::ClockedGatherScaledByClock => Cow::Borrowed("clocked.gather_scaled_by_clock"),
+            Self::ClockedTmemLoad => Cow::Borrowed("clocked.tmem_load"),
         }
     }
 
@@ -418,6 +424,7 @@ impl ProvenanceDep {
             "clocked.store_reduce" => Ok(Self::ClockedStoreReduce),
             "clocked.gather" => Ok(Self::ClockedGather),
             "clocked.gather_scaled_by_clock" => Ok(Self::ClockedGatherScaledByClock),
+            "clocked.tmem_load" => Ok(Self::ClockedTmemLoad),
             other => Err(FactsError::InvalidJson(format!(
                 "unknown provenance dependency {other:?}"
             ))),
@@ -502,6 +509,7 @@ impl ProvenanceDep {
             "clocked.store" | "clocks.store" => Ok(Self::ClockedStore),
             "clocked.store_reduce" | "clocks.store_reduce" => Ok(Self::ClockedStoreReduce),
             "clocked.gather" | "clocks.gather" => Ok(Self::ClockedGather),
+            "clocked.tmem_load" | "clocks.tmem_load" => Ok(Self::ClockedTmemLoad),
             f if pinned_row_unit(f).is_some() => Ok(Self::CatalogSource),
             other => Err(FactsError::InvalidJson(format!(
                 "unrecognized provenance field {other:?}; pass explicit provenance_deps"
@@ -553,29 +561,53 @@ impl TargetSpec {
     /// Semantic equality across all 19 target fields (excluding provenance metadata so
     /// catalog-sourced and deserialized handles with identical facts compare equal).
     pub fn semantic_eq(&self, other: &Self) -> bool {
-        self.generation == other.generation
-            && self.device_kind == other.device_kind
-            && self.shared_limit == other.shared_limit
-            && self.dense_peaks == other.dense_peaks
-            && self.aliases == other.aliases
-            && self.multiprocessors == other.multiprocessors
-            && self.clock_hz == other.clock_hz
-            && self.memory_bandwidth == other.memory_bandwidth
-            && self.memory == other.memory
-            && self.l2_bytes == other.l2_bytes
-            && self.l2_partitions == other.l2_partitions
-            && self.measured == other.measured
-            && self.clocked == other.clocked
-            && self.int8_triton_gemm == other.int8_triton_gemm
-            && self.triton_gemm_fusions == other.triton_gemm_fusions
-            && self.dot_merger == other.dot_merger
-            && self.vmem_rate == other.vmem_rate
-            && self.compile_topology == other.compile_topology
-            && self.host_links == other.host_links
+        let Self {
+            generation,
+            device_kind,
+            shared_limit,
+            dense_peaks,
+            aliases,
+            multiprocessors,
+            clock_hz,
+            memory_bandwidth,
+            memory,
+            l2_bytes,
+            l2_partitions,
+            measured,
+            clocked,
+            int8_triton_gemm,
+            triton_gemm_fusions,
+            dot_merger,
+            vmem_rate,
+            compile_topology,
+            host_links,
+            provenance: _,
+        } = self;
+        *generation == other.generation
+            && *device_kind == other.device_kind
+            && *shared_limit == other.shared_limit
+            && *dense_peaks == other.dense_peaks
+            && *aliases == other.aliases
+            && *multiprocessors == other.multiprocessors
+            && *clock_hz == other.clock_hz
+            && *memory_bandwidth == other.memory_bandwidth
+            && *memory == other.memory
+            && *l2_bytes == other.l2_bytes
+            && *l2_partitions == other.l2_partitions
+            && *measured == other.measured
+            && *clocked == other.clocked
+            && *int8_triton_gemm == other.int8_triton_gemm
+            && *triton_gemm_fusions == other.triton_gemm_fusions
+            && *dot_merger == other.dot_merger
+            && *vmem_rate == other.vmem_rate
+            && *compile_topology == other.compile_topology
+            && *host_links == other.host_links
     }
 
     /// Deterministic BLAKE3 digest across all 19 semantic target fields (excluding provenance
     /// metadata so identical hardware specs share one canonical key across processes).
+    /// Exhaustively destructures `TargetSpec`, `Measured`, and `Clocked` so adding any new fact
+    /// field requires hashing it here at compile time.
     pub fn semantic_key_digest(&self) -> [u8; 32] {
         fn update_str(h: &mut blake3::Hasher, s: &str) {
             h.update(&(s.len() as u64).to_le_bytes());
@@ -631,14 +663,37 @@ impl TargetSpec {
             }
         }
 
-        let mut h = blake3::Hasher::new();
-        h.update(b"dew.facts.target_spec.v1\0");
-        update_str(&mut h, &self.generation);
-        update_str(&mut h, &self.device_kind);
-        update_opt_i64(&mut h, self.shared_limit);
+        let Self {
+            generation,
+            device_kind,
+            shared_limit,
+            dense_peaks,
+            aliases,
+            multiprocessors,
+            clock_hz,
+            memory_bandwidth,
+            memory,
+            l2_bytes,
+            l2_partitions,
+            measured,
+            clocked,
+            int8_triton_gemm,
+            triton_gemm_fusions,
+            dot_merger,
+            vmem_rate,
+            compile_topology,
+            host_links,
+            provenance: _,
+        } = self;
 
-        h.update(&(self.dense_peaks.len() as u64).to_le_bytes());
-        for (part, modes) in &self.dense_peaks {
+        let mut h = blake3::Hasher::new();
+        h.update(b"dew.facts.target_spec.v2\0");
+        update_str(&mut h, generation);
+        update_str(&mut h, device_kind);
+        update_opt_i64(&mut h, *shared_limit);
+
+        h.update(&(dense_peaks.len() as u64).to_le_bytes());
+        for (part, modes) in dense_peaks {
             update_str(&mut h, part);
             h.update(&(modes.len() as u64).to_le_bytes());
             for (mode, &rate) in modes {
@@ -647,56 +702,80 @@ impl TargetSpec {
             }
         }
 
-        h.update(&(self.aliases.len() as u64).to_le_bytes());
-        for alias in &self.aliases {
+        h.update(&(aliases.len() as u64).to_le_bytes());
+        for alias in aliases {
             update_str(&mut h, alias);
         }
 
-        update_opt_i64(&mut h, self.multiprocessors.map(|n| i64::from(n.get())));
-        update_opt_f64(&mut h, self.clock_hz);
-        update_opt_f64(&mut h, self.memory_bandwidth);
-        update_opt_i64(&mut h, self.memory);
-        update_opt_i64(&mut h, self.l2_bytes);
-        update_opt_i64(&mut h, self.l2_partitions);
+        update_opt_i64(&mut h, multiprocessors.map(|n| i64::from(n.get())));
+        update_opt_f64(&mut h, *clock_hz);
+        update_opt_f64(&mut h, *memory_bandwidth);
+        update_opt_i64(&mut h, *memory);
+        update_opt_i64(&mut h, *l2_bytes);
+        update_opt_i64(&mut h, *l2_partitions);
 
-        h.update(&(self.measured.len() as u64).to_le_bytes());
-        for (part, m) in &self.measured {
+        h.update(&(measured.len() as u64).to_le_bytes());
+        for (part, m) in measured {
+            let Measured {
+                fixed,
+                bytes_per_second,
+                launch,
+                handoff,
+                loaded_clock,
+                l2_bytes_per_second,
+                copy,
+                summed_walks,
+            } = *m;
             update_str(&mut h, part);
-            update_opt_f64(&mut h, m.fixed);
-            update_opt_f64(&mut h, m.bytes_per_second);
-            update_opt_f64(&mut h, m.launch);
-            update_opt_f64(&mut h, m.handoff);
-            update_opt_f64(&mut h, m.loaded_clock);
-            update_opt_f64(&mut h, m.l2_bytes_per_second);
-            update_opt_pair(&mut h, m.copy);
-            h.update(&[u8::from(m.summed_walks)]);
+            update_opt_f64(&mut h, fixed);
+            update_opt_f64(&mut h, bytes_per_second);
+            update_opt_f64(&mut h, launch);
+            update_opt_f64(&mut h, handoff);
+            update_opt_f64(&mut h, loaded_clock);
+            update_opt_f64(&mut h, l2_bytes_per_second);
+            update_opt_pair(&mut h, copy);
+            h.update(&[u8::from(summed_walks)]);
         }
 
-        h.update(&(self.clocked.len() as u64).to_le_bytes());
-        for (part, c) in &self.clocked {
+        h.update(&(clocked.len() as u64).to_le_bytes());
+        for (part, c) in clocked {
+            let Clocked {
+                step,
+                kernel_step,
+                product,
+                barrier,
+                copy,
+                mma,
+                fence,
+                store,
+                store_reduce,
+                gather,
+                tmem_load,
+            } = *c;
             update_str(&mut h, part);
-            update_opt_f64(&mut h, c.step);
-            update_opt_f64(&mut h, c.kernel_step);
-            update_opt_pair(&mut h, c.product);
-            update_opt_f64(&mut h, c.barrier);
-            update_opt_pair(&mut h, c.copy);
-            update_opt_pair(&mut h, c.mma);
-            update_opt_pair(&mut h, c.fence);
-            update_opt_pair(&mut h, c.store);
-            update_opt_pair(&mut h, c.store_reduce);
-            update_opt_pair(&mut h, c.gather);
+            update_opt_f64(&mut h, step);
+            update_opt_f64(&mut h, kernel_step);
+            update_opt_pair(&mut h, product);
+            update_opt_f64(&mut h, barrier);
+            update_opt_pair(&mut h, copy);
+            update_opt_pair(&mut h, mma);
+            update_opt_pair(&mut h, fence);
+            update_opt_pair(&mut h, store);
+            update_opt_pair(&mut h, store_reduce);
+            update_opt_pair(&mut h, gather);
+            update_opt_pair(&mut h, tmem_load);
         }
 
         h.update(&[
-            u8::from(self.int8_triton_gemm),
-            u8::from(self.triton_gemm_fusions),
-            u8::from(self.dot_merger),
+            u8::from(*int8_triton_gemm),
+            u8::from(*triton_gemm_fusions),
+            u8::from(*dot_merger),
         ]);
-        update_opt_f64(&mut h, self.vmem_rate);
-        update_opt_str(&mut h, self.compile_topology.as_deref());
+        update_opt_f64(&mut h, *vmem_rate);
+        update_opt_str(&mut h, compile_topology.as_deref());
 
-        h.update(&(self.host_links.len() as u64).to_le_bytes());
-        for (part, &rate) in &self.host_links {
+        h.update(&(host_links.len() as u64).to_le_bytes());
+        for (part, &rate) in host_links {
             update_str(&mut h, part);
             update_f64(&mut h, rate);
         }
@@ -812,6 +891,7 @@ impl TargetSpec {
                 ProvenanceDep::ClockedGatherScaledByClock => {
                     new_clocks.gather == old_clocks.gather && self.clock_hz == old.clock_hz
                 }
+                ProvenanceDep::ClockedTmemLoad => new_clocks.tmem_load == old_clocks.tmem_load,
             };
             if keep {
                 kept_prov.push(entry);
@@ -901,6 +981,10 @@ impl TargetSpec {
 
     pub fn gather_latency(&self) -> Option<(f64, f64)> {
         self.clocks().gather
+    }
+
+    pub fn tmem_load_latency(&self) -> Option<(f64, f64)> {
+        self.clocks().tmem_load
     }
 
     pub fn fence_latency(&self) -> Option<(f64, f64)> {
@@ -1381,6 +1465,7 @@ fn b200_clocked() -> Clocked {
         // ring's stages overlap, then issue-bound seconds a gather4 from an L2-resident
         // table (an HBM-resident one takes 7.21 ns).
         gather: Some((130e-9, 4.82e-9)),
+        tmem_load: None,
     }
 }
 
@@ -1397,6 +1482,7 @@ fn scale_clocked_for_b300(base: &Clocked, clock_scale: f64) -> Clocked {
         store: scale_pair(base.store),
         store_reduce: scale_pair(base.store_reduce),
         gather: scale_pair(base.gather),
+        tmem_load: scale_pair(base.tmem_load),
     }
 }
 
@@ -1602,6 +1688,7 @@ fn build_sku_from_pinned_facts(
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1627,6 +1714,7 @@ fn build_sku_from_pinned_facts(
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1720,6 +1808,7 @@ fn build_sku_from_pinned_facts(
                         store: Some((32.5e-9, 15.8e-12)),
                         store_reduce: Some((36.7e-9, 19.74e-12)),
                         gather: None,
+                        tmem_load: None,
                     },
                 ),
                 (
@@ -1735,6 +1824,7 @@ fn build_sku_from_pinned_facts(
                         store: None,
                         store_reduce: None,
                         gather: None,
+                        tmem_load: None,
                     },
                 ),
             ]);
@@ -1824,6 +1914,7 @@ fn build_sku_from_pinned_facts(
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1908,6 +1999,7 @@ fn build_sku_from_pinned_facts(
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -2470,6 +2562,15 @@ mod tests {
         let b300 = target_by_generation("sm103").unwrap();
         assert_eq!(b300.step_seconds(), Some(5.41e-6));
         assert_eq!(b300.barrier_seconds(), Some(63e-9 * b200_to_b300_clock_scale()));
+        assert_eq!(b200.tmem_load_latency(), None);
+        assert_eq!(b300.tmem_load_latency(), None);
+        let mut seeded = b200_clocked();
+        seeded.tmem_load = Some((80e-9, 2.5e-12));
+        let scale = b200_to_b300_clock_scale();
+        assert_eq!(
+            scale_clocked_for_b300(&seeded, scale).tmem_load,
+            Some((80e-9 * scale, 2.5e-12 * scale))
+        );
     }
 
     #[test]
@@ -2588,5 +2689,47 @@ mod tests {
         assert!(
             ProvenanceDep::infer_for_custom_field(&mig_spec, "dense_peaks.Missing.bf16").is_err()
         );
+
+        // 1-field B200 `tmem_load` override changes `semantic_key_digest`/`semantic_key`, and
+        // `clocked.tmem_load` provenance round-trips and invalidates independently of sibling clocks.
+        let mut b200_tmem = b200.spec.clone();
+        b200_tmem
+            .clocked
+            .get_mut(&b200.spec.device_kind)
+            .unwrap()
+            .tmem_load = Some((9.0e-8, 2.5e-12));
+        assert_ne!(b200.spec.semantic_key_digest(), b200_tmem.semantic_key_digest());
+        assert_ne!(b200.spec.semantic_key(), b200_tmem.semantic_key());
+        let dep = ProvenanceDep::infer_for_custom_field(&b200_tmem, "clocked.tmem_load").unwrap();
+        assert_eq!(dep, ProvenanceDep::ClockedTmemLoad);
+        assert_eq!(ProvenanceDep::parse_exact(&dep.as_str()).unwrap(), dep);
+        let mut tmem_prov_spec = b200_tmem.clone();
+        tmem_prov_spec.provenance.push(prov(
+            "clocked.tmem_load",
+            ProvenanceKind::Measured,
+            "NVIDIA B200",
+            UnitKind::Seconds,
+            "bench",
+        ));
+        let mut tmem_prov_deps = b200.provenance_deps.clone();
+        tmem_prov_deps.push(dep);
+        let mut store_only_b200 = tmem_prov_spec.clone();
+        let mut store_only_deps = tmem_prov_deps.clone();
+        store_only_b200
+            .clocked
+            .get_mut(&b200.spec.device_kind)
+            .unwrap()
+            .store = Some((1.2e-7, 3.0e-12));
+        store_only_b200.retain_valid_provenance(&mut store_only_deps, &tmem_prov_spec);
+        assert!(has(&store_only_b200, "clocked.tmem_load"));
+        let mut tmem_changed = tmem_prov_spec.clone();
+        let mut tmem_changed_deps = tmem_prov_deps;
+        tmem_changed
+            .clocked
+            .get_mut(&b200.spec.device_kind)
+            .unwrap()
+            .tmem_load = Some((1.1e-7, 3.0e-12));
+        tmem_changed.retain_valid_provenance(&mut tmem_changed_deps, &tmem_prov_spec);
+        assert!(!has(&tmem_changed, "clocked.tmem_load"));
     }
 }
