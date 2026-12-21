@@ -441,7 +441,7 @@ fn build_stage4_gemm_abi_and_params(
                 div: plan.tile_m,
                 mul: 1,
             },
-            GridDimRule::Fixed(1),
+            GridDimRule::Fixed(plan.splits.max(1)),
         ]
     };
 
@@ -602,7 +602,16 @@ fn build_stage4_blackwell_tcgen05(
     };
     let single_tmem_cols = plan.tmem_columns / plan.tmem_turns.max(1);
     let is_swiglu = req.epilogue.is_gated_packed();
+    let sfb_chunks = tcgen05_sfb_panel_chunks(plan.tile_n);
+    let sub_sf_cols = 4 + sfb_chunks * 4;
     let per_subtile_scales = is_block_scaled_tc && matches!(req.dtype, MmaDType::NvFp4) && k_subtiles > 1;
+    let batched_nvfp4_scales = per_subtile_scales
+        && k_subtiles * sub_sf_cols <= single_tmem_cols.saturating_sub(plan.tile_n);
+    let splits = plan.splits.max(1);
+    let dense_split_k = splits > 1
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !req.accumulate;
 
     let mut body = Vec::with_capacity(512);
     body.push("// Stage 4 Blackwell tcgen05 persistent/CLC/double-TMEM GEMM".into());
@@ -728,7 +737,7 @@ fn build_stage4_blackwell_tcgen05(
     if plan.uses_clc {
         body.push("mbarrier.init.shared::cta.b64 [%r_clc_bar], 1;".into());
     }
-    if per_subtile_scales {
+    if per_subtile_scales && !batched_nvfp4_scales {
         body.push("mbarrier.init.shared::cta.b64 [%r_sub_bar], 1;".into());
     }
     body.push("L_AFTER_MBAR:".into());
@@ -751,8 +760,19 @@ fn build_stage4_blackwell_tcgen05(
     body.push("mov.u32 %r_sub_par, 0;".into());
     body.push("mov.u32 %r_turn, 0;".into());
     body.push("mov.u32 %r_clc_par, 0;".into());
+    if dense_split_k {
+        body.push(format!("add.u32 %r_kper, %r_kt, {};", splits - 1));
+        body.push(format!("div.u32 %r_kper, %r_kper, {splits};"));
+    }
     if plan.persistent && !plan.uses_clc {
-        if cta_group == 2 {
+        if dense_split_k {
+            body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
+            if cta_group == 2 {
+                body.push("shr.u32 %r_work_idx, %r_cx, 1;".into());
+            } else {
+                body.push("mov.u32 %r_work_idx, %r_cx;".into());
+            }
+        } else if cta_group == 2 {
             body.push("shr.u32 %r_tile_idx, %r_cx, 1;".into());
         } else {
             body.push("mov.u32 %r_tile_idx, %r_cx;".into());
@@ -765,11 +785,30 @@ fn build_stage4_blackwell_tcgen05(
         }
         body.push("mov.u32 %r_mt, %r_cy;".into());
         body.push("mad.lo.u32 %r_tile_idx, %r_mt, %r_tn, %r_nt;".into());
+        if dense_split_k {
+            body.push("mov.u32 %r_sp, %ctaid.z;".into());
+        }
     }
 
     body.push("L_TILE_LOOP:".into());
-    body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
-    body.push("@%p_tdone bra L_PERSIST_DONE;".into());
+    if dense_split_k && plan.persistent && !plan.uses_clc {
+        body.push("setp.ge.u32 %p_tdone, %r_work_idx, %r_total_work;".into());
+        body.push("@%p_tdone bra L_PERSIST_DONE;".into());
+        body.push(format!("div.u32 %r_tile_idx, %r_work_idx, {splits};"));
+        body.push(format!("rem.u32 %r_sp, %r_work_idx, {splits};"));
+    } else {
+        body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
+        body.push("@%p_tdone bra L_PERSIST_DONE;".into());
+    }
+
+    if dense_split_k {
+        body.push("mul.lo.u32 %r_kstart, %r_sp, %r_kper;".into());
+        body.push("add.u32 %r_kend, %r_kstart, %r_kper;".into());
+        body.push("min.u32 %r_kstart, %r_kstart, %r_kt;".into());
+        body.push("min.u32 %r_kend, %r_kend, %r_kt;".into());
+        body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
+        body.push("@%p_kempty bra L_TILE_NEXT;".into());
+    }
 
     if plan.persistent && !plan.uses_clc {
         emit_planar_snake_coords(
@@ -825,9 +864,15 @@ fn build_stage4_blackwell_tcgen05(
     }
 
     // K-tile mainloop.
-    body.push("mov.u32 %r_kidx, 0;".into());
-    body.push("L_K_LOOP:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+    if dense_split_k {
+        body.push("mov.u32 %r_kidx, %r_kstart;".into());
+        body.push("L_K_LOOP:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kend;".into());
+    } else {
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_K_LOOP:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+    }
     body.push("@%p_kdone bra L_K_DONE;".into());
 
     let (blk_shift, blk_size, scale_vec, unit_byte) = if matches!(req.dtype, MmaDType::NvFp4) {
@@ -845,108 +890,110 @@ fn build_stage4_blackwell_tcgen05(
     };
     let sfa_off = plan.tile_n;
     let sfb_off = plan.tile_n + 4;
-    let sfb_chunks = tcgen05_sfb_panel_chunks(plan.tile_n);
-    let emit_stage_tcgen05_scales = |body: &mut Vec<String>, kblk_off: u32, n_bytes: u32, tag: &str| {
-        if !is_block_scaled_in {
-            let ub = unit_byte as u32;
-            let unit_sf = ub | (ub << 8) | (ub << 16) | (ub << 24);
-            emit_tcgen05_unit_scale_panels(
-                body,
-                plan.tile_n,
-                unit_sf,
-                "%r_tmem_cur",
-                "%r_warp",
-                "%r_sfa0",
-                cta_group,
-            );
-            return;
-        }
-        body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_cur, {sfa_off};"));
-        body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_cur, {sfb_off};"));
-        body.push("shl.b32 %r_sf_row, %r_warp, 21;".into());
-        body.push("add.u32 %r_sf_row, %r_sf_row, %r_tmem_cur;".into());
-        body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
-        body.push(format!("mul.lo.u32 %r_kblk, %r_kidx, {};", plan.tile_k / blk_size));
-        if kblk_off > 0 {
-            body.push(format!("add.u32 %r_kblk, %r_kblk, {kblk_off};"));
-        }
-        // A scale factors: lane `r` (`%r_tid`) holds row `r`'s 4-byte word in column `r / 32`.
-        emit_load_block_scale_word(
-            body,
-            "%rd_sfa",
-            "%r_grow",
-            "%p_row_ok",
-            "%r_kblk",
-            "%r_kblks",
-            n_bytes,
-            fast_u32_scales,
-            unit_byte,
-            "%r_sfa0",
-            &format!("tca_{tag}"),
-        );
-        body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sfa_off};"));
-        body.push(
-            "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
-                .into(),
-        );
-        // B scale factors (PTX §9.7.18.10.7.3): every quarter `q` holds `n % 32 == lane` across
-        // columns `c = n / 32` (`0..ceil(tile_n/32)`), emitted in 4-column `x4` chunks (`1..=2`).
-        body.push("and.b32 %r_lane, %r_tid, 31;".into());
-        let b_seg = local_n / 2;
-        for chunk in 0..sfb_chunks {
-            for c in 0..4u32 {
-                let col_panel = chunk * 4 + c;
-                if is_swiglu {
-                    // Column `col_in_tile = col_panel*32 + lane` maps into gate `[0..b_seg)` vs up `[b_seg..local_n)`.
-                    body.push(format!("add.u32 %r_tmp, %r_lane, {};", col_panel * 32));
-                    body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
-                    body.push("add.u32 %r_sf_col, %r_dcol, %r_sf_col;".into());
-                    body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
-                    body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
-                    body.push("setp.ne.u32 %p_sfb_ok, %r_tmp, 0;".into());
-                    body.push("add.u32 %r_tmp, %r_sf_col, %r_ldo;".into());
-                    body.push("selp.u32 %r_sf_col, %r_tmp, %r_sf_col, %p_sfb_ok;".into());
-                } else {
-                    body.push("add.u32 %r_sf_col, %r_dcol, %r_lane;".into());
-                    if col_panel > 0 {
-                        body.push(format!("add.u32 %r_sf_col, %r_sf_col, {};", col_panel * 32));
-                    }
-                }
-                body.push("setp.lt.u32 %p_sfb_ok, %r_sf_col, %r_N;".into());
-                emit_load_block_scale_word(
+    let emit_stage_tcgen05_scales_at =
+        |body: &mut Vec<String>, kblk_off: u32, n_bytes: u32, sfa_col: u32, sfb_col: u32, sync: bool, tag: &str| {
+            if !is_block_scaled_in {
+                let ub = unit_byte as u32;
+                let unit_sf = ub | (ub << 8) | (ub << 16) | (ub << 24);
+                emit_tcgen05_unit_scale_panels(
                     body,
-                    "%rd_sfb",
-                    "%r_sf_col",
-                    "%p_sfb_ok",
-                    "%r_kblk",
-                    "%r_kblks",
-                    n_bytes,
-                    fast_u32_scales,
-                    unit_byte,
-                    &format!("%r_sfb{c}"),
-                    &format!("tcb_{tag}_{chunk}_{c}"),
+                    plan.tile_n,
+                    unit_sf,
+                    "%r_tmem_cur",
+                    "%r_warp",
+                    "%r_sfa0",
+                    cta_group,
                 );
+                return;
             }
-            body.push(format!("add.u32 %r_sf_col, %r_sf_row, {};", sfb_off + chunk * 4));
+            body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_cur, {sfa_col};"));
+            body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_cur, {sfb_col};"));
+            body.push("shl.b32 %r_sf_row, %r_warp, 21;".into());
+            body.push("add.u32 %r_sf_row, %r_sf_row, %r_tmem_cur;".into());
+            body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
+            body.push(format!("mul.lo.u32 %r_kblk, %r_kidx, {};", plan.tile_k / blk_size));
+            if kblk_off > 0 {
+                body.push(format!("add.u32 %r_kblk, %r_kblk, {kblk_off};"));
+            }
+            // A scale factors: lane `r` (`%r_tid`) holds row `r`'s 4-byte word in column `r / 32`.
+            emit_load_block_scale_word(
+                body,
+                "%rd_sfa",
+                "%r_grow",
+                "%p_row_ok",
+                "%r_kblk",
+                "%r_kblks",
+                n_bytes,
+                fast_u32_scales,
+                unit_byte,
+                "%r_sfa0",
+                &format!("tca_{tag}"),
+            );
+            body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sfa_col};"));
             body.push(
-                "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfb0, %r_sfb1, %r_sfb2, %r_sfb3};"
+                "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
                     .into(),
             );
-        }
-        body.push("tcgen05.wait::st.sync.aligned;".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        if cta_group == 2 {
-            body.push("barrier.cluster.arrive.release.aligned;".into());
-            body.push("barrier.cluster.wait.acquire.aligned;".into());
-        } else {
-            body.push("bar.sync 0;".into());
-        }
-        body.push("tcgen05.fence::after_thread_sync;".into());
-    };
+            // B scale factors (PTX §9.7.18.10.7.3): every quarter `q` holds `n % 32 == lane` across
+            // columns `c = n / 32` (`0..ceil(tile_n/32)`), emitted in 4-column `x4` chunks (`1..=2`).
+            // Under `cta_group::2`, both CTAs load the full `tile_n` B-scale panels identically.
+            body.push("and.b32 %r_lane, %r_tid, 31;".into());
+            let b_seg = local_n / 2;
+            for chunk in 0..sfb_chunks {
+                for c in 0..4u32 {
+                    let col_panel = chunk * 4 + c;
+                    if is_swiglu {
+                        body.push(format!("add.u32 %r_tmp, %r_lane, {};", col_panel * 32));
+                        body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
+                        body.push("add.u32 %r_sf_col, %r_dcol, %r_sf_col;".into());
+                        body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
+                        body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                        body.push("setp.ne.u32 %p_sfb_ok, %r_tmp, 0;".into());
+                        body.push("add.u32 %r_tmp, %r_sf_col, %r_ldo;".into());
+                        body.push("selp.u32 %r_sf_col, %r_tmp, %r_sf_col, %p_sfb_ok;".into());
+                    } else {
+                        body.push("add.u32 %r_sf_col, %r_dcol, %r_lane;".into());
+                        if col_panel > 0 {
+                            body.push(format!("add.u32 %r_sf_col, %r_sf_col, {};", col_panel * 32));
+                        }
+                    }
+                    body.push("setp.lt.u32 %p_sfb_ok, %r_sf_col, %r_N;".into());
+                    emit_load_block_scale_word(
+                        body,
+                        "%rd_sfb",
+                        "%r_sf_col",
+                        "%p_sfb_ok",
+                        "%r_kblk",
+                        "%r_kblks",
+                        n_bytes,
+                        fast_u32_scales,
+                        unit_byte,
+                        &format!("%r_sfb{c}"),
+                        &format!("tcb_{tag}_{chunk}_{c}"),
+                    );
+                }
+                body.push(format!("add.u32 %r_sf_col, %r_sf_row, {};", sfb_col + chunk * 4));
+                body.push(
+                    "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfb0, %r_sfb1, %r_sfb2, %r_sfb3};"
+                        .into(),
+                );
+            }
+            if sync {
+                body.push("tcgen05.wait::st.sync.aligned;".into());
+                body.push("tcgen05.fence::before_thread_sync;".into());
+                if cta_group == 2 {
+                    body.push("barrier.cluster.arrive.release.aligned;".into());
+                    body.push("barrier.cluster.wait.acquire.aligned;".into());
+                } else {
+                    body.push("bar.sync 0;".into());
+                }
+                body.push("tcgen05.fence::after_thread_sync;".into());
+            }
+        };
 
     if is_block_scaled_tc && !per_subtile_scales {
         let n_bytes = (plan.tile_k / blk_size).min(4);
-        emit_stage_tcgen05_scales(&mut body, 0, n_bytes, "kt");
+        emit_stage_tcgen05_scales_at(&mut body, 0, n_bytes, sfa_off, sfb_off, true, "kt");
     }
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
@@ -983,10 +1030,36 @@ fn build_stage4_blackwell_tcgen05(
             if is_swiglu { 2 } else { 0 },
         );
         body.push("L_WAIT_TMA:".into());
+        // Hide batched NVFP4 E4M3 scale loads into TMEM behind the in-flight TMA code transfer.
+        if batched_nvfp4_scales {
+            for ks in 0..k_subtiles {
+                let sfa_ks = plan.tile_n + ks * sub_sf_cols;
+                let sfb_ks = sfa_ks + 4;
+                emit_stage_tcgen05_scales_at(
+                    &mut body,
+                    ks * 4,
+                    4,
+                    sfa_ks,
+                    sfb_ks,
+                    false,
+                    &format!("bs{ks}"),
+                );
+            }
+            body.push("tcgen05.wait::st.sync.aligned;".into());
+        }
         body.push("L_SPIN_TMA:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_tma_bar], %r_parity;".into());
         body.push("@!%p_wait bra L_SPIN_TMA;".into());
-        if cta_group == 2 {
+        if batched_nvfp4_scales {
+            body.push("tcgen05.fence::before_thread_sync;".into());
+            if cta_group == 2 {
+                body.push("barrier.cluster.arrive.release.aligned;".into());
+                body.push("barrier.cluster.wait.acquire.aligned;".into());
+            } else {
+                body.push("bar.sync 0;".into());
+            }
+            body.push("tcgen05.fence::after_thread_sync;".into());
+        } else if cta_group == 2 {
             body.push("barrier.cluster.arrive.release.aligned;".into());
             body.push("barrier.cluster.wait.acquire.aligned;".into());
         }
@@ -1040,16 +1113,48 @@ fn build_stage4_blackwell_tcgen05(
         body.push("cp.async.commit_group;".into());
         body.push("cp.async.wait_group 0;".into());
         body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        if batched_nvfp4_scales {
+            for ks in 0..k_subtiles {
+                let sfa_ks = plan.tile_n + ks * sub_sf_cols;
+                let sfb_ks = sfa_ks + 4;
+                emit_stage_tcgen05_scales_at(
+                    &mut body,
+                    ks * 4,
+                    4,
+                    sfa_ks,
+                    sfb_ks,
+                    false,
+                    &format!("bs{ks}"),
+                );
+            }
+            body.push("tcgen05.wait::st.sync.aligned;".into());
+            body.push("tcgen05.fence::before_thread_sync;".into());
+            if cta_group == 2 {
+                body.push("barrier.cluster.arrive.release.aligned;".into());
+                body.push("barrier.cluster.wait.acquire.aligned;".into());
+            } else {
+                body.push("bar.sync 0;".into());
+            }
+            body.push("tcgen05.fence::after_thread_sync;".into());
+        } else {
+            body.push("bar.sync 0;".into());
+        }
     }
 
     // Leader issues `tcgen05.mma` across all K subtiles of the stage.
     body.push("and.pred %p_issue, %p_t0, %p_leader;".into());
-    if per_subtile_scales {
-        // `NvFp4` (`scale_vec::4X`) consumes all 4 bytes per K=64 subtile (`idA=idB=0`), so stage
-        // each subtile's 4-byte scale word into TMEM and complete its MMA before reusing the slot.
+    if per_subtile_scales && !batched_nvfp4_scales {
+        // Fallback when free TMEM scale slots < `k_subtiles * sub_sf_cols`.
         for ks in 0..k_subtiles {
-            emit_stage_tcgen05_scales(&mut body, ks * 4, 4, &format!("s{ks}"));
+            emit_stage_tcgen05_scales_at(
+                &mut body,
+                ks * 4,
+                4,
+                sfa_off,
+                sfb_off,
+                true,
+                &format!("s{ks}"),
+            );
             let a_sub_off = subtile_smem_off(local_m, ks);
             let b_sub_off = a_bytes + subtile_smem_off(local_n, ks);
             body.push(format!("@!%p_issue bra L_WAIT_SUB_{ks};"));
@@ -1069,7 +1174,11 @@ fn build_stage4_blackwell_tcgen05(
             body.push("cvt.u64.u32 %rd_db, %r_db;".into());
             body.push(format!("or.b64 %rd_db, %rd_db, {desc_template};"));
             if ks == 0 {
-                body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
+                if dense_split_k {
+                    body.push("setp.ne.u32 %p_acc, %r_kidx, %r_kstart;".into());
+                } else {
+                    body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
+                }
             } else {
                 body.push("setp.eq.u32 %p_acc, %r_rank, %r_rank;".into());
             }
@@ -1097,7 +1206,7 @@ fn build_stage4_blackwell_tcgen05(
     } else {
         body.push("@!%p_issue bra L_WAIT_MMA;".into());
         for ks in 0..k_subtiles {
-            let ks_idesc = if is_block_scaled_tc {
+            let ks_idesc = if is_block_scaled_tc && !batched_nvfp4_scales {
                 let sf_id = (ks * scale_vec) & 0x3;
                 idesc | (sf_id << 29) | (sf_id << 4)
             } else {
@@ -1124,13 +1233,23 @@ fn build_stage4_blackwell_tcgen05(
                 if has_step_scales {
                     // Fresh K=128 window accumulator for exact `scaled_partial` promotion.
                     body.push("setp.ne.u32 %p_acc, %r_rank, %r_rank;".into());
+                } else if dense_split_k {
+                    body.push("setp.ne.u32 %p_acc, %r_kidx, %r_kstart;".into());
                 } else {
                     body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
                 }
             } else {
                 body.push("setp.eq.u32 %p_acc, %r_rank, %r_rank;".into());
             }
-            if is_block_scaled_tc {
+            if batched_nvfp4_scales {
+                let sfa_ks = plan.tile_n + ks * sub_sf_cols;
+                let sfb_ks = sfa_ks + 4;
+                body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_cur, {sfa_ks};"));
+                body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_cur, {sfb_ks};"));
+                body.push(format!(
+                    "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
+                ));
+            } else if is_block_scaled_tc {
                 body.push(format!(
                     "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
                 ));
@@ -1535,15 +1654,24 @@ fn build_stage4_blackwell_tcgen05(
                     "%r_gcol",
                     "%r_ldo",
                 );
-                emit_epilogue_store_f32(
-                    &mut body,
-                    &reg,
-                    req.output_dtype,
-                    "%rd_out",
-                    "%r_grow",
-                    "%r_gcol",
-                    "%r_ldo",
-                );
+                if dense_split_k {
+                    body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_ldo;".into());
+                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+                    body.push(format!("red.global.add.f32 [%rd_ep_ptr], {reg};"));
+                } else {
+                    emit_epilogue_store_f32(
+                        &mut body,
+                        &reg,
+                        req.output_dtype,
+                        "%rd_out",
+                        "%r_grow",
+                        "%r_gcol",
+                        "%r_ldo",
+                    );
+                }
                 body.push(format!("L_EP_{cc}_{c}:"));
             }
         }
@@ -1580,15 +1708,24 @@ fn build_stage4_blackwell_tcgen05(
                     "%r_gcol",
                     "%r_ldo",
                 );
-                emit_epilogue_store_f32(
-                    &mut body,
-                    &reg,
-                    req.output_dtype,
-                    "%rd_out",
-                    "%r_grow",
-                    "%r_gcol",
-                    "%r_ldo",
-                );
+                if dense_split_k {
+                    body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_ldo;".into());
+                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+                    body.push(format!("red.global.add.f32 [%rd_ep_ptr], {reg};"));
+                } else {
+                    emit_epilogue_store_f32(
+                        &mut body,
+                        &reg,
+                        req.output_dtype,
+                        "%rd_out",
+                        "%r_grow",
+                        "%r_gcol",
+                        "%r_ldo",
+                    );
+                }
                 body.push(format!("L_EPT_{c}:"));
             }
         }
@@ -1597,6 +1734,9 @@ fn build_stage4_blackwell_tcgen05(
     // Advance persistent tile (CLC dynamic claiming vs planar-snake wave stride) and flip TMEM turn.
     if plan.tmem_turns == 2 {
         body.push("xor.b32 %r_turn, %r_turn, 1;".into());
+    }
+    if dense_split_k {
+        body.push("L_TILE_NEXT:".into());
     }
     if plan.uses_clc {
         body.push("bar.sync 0;".into());
@@ -1620,7 +1760,11 @@ fn build_stage4_blackwell_tcgen05(
         body.push("bra L_TILE_LOOP;".into());
     } else if plan.persistent {
         let wave_step = (plan.active_ctas / cta_group).max(1);
-        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {wave_step};"));
+        if dense_split_k {
+            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {wave_step};"));
+        } else {
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {wave_step};"));
+        }
         body.push("bra L_TILE_LOOP;".into());
     }
 
@@ -1662,7 +1806,7 @@ fn build_stage4_blackwell_tcgen05(
                 "%p_leader", "%p_w0", "%p_t0", "%p_tdone", "%p_row_ok", "%p_m_ok", "%p_kdone",
                 "%p_wait", "%p_issue", "%p_acc", "%p_wrap", "%p_col_ok", "%p_store", "%p_ps0",
                 "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos", "%p_clc_ok", "%p_sfb_ok",
-                "%p_kb_ok", "%p_v", "%p_r_in", "%p_k_in",
+                "%p_kb_ok", "%p_v", "%p_r_in", "%p_k_in", "%p_kempty",
             ],
         ),
         PtxRegDecl::bank(PtxType::U16, "%rh", 2),
@@ -1694,6 +1838,7 @@ fn build_stage4_blackwell_tcgen05(
                 "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
                 "%r_qnblks", "%r_st0", "%r_st1", "%r_st2", "%r_t16", "%r_kbytes", "%r_koff",
                 "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row",
+                "%r_work_idx", "%r_total_work", "%r_sp", "%r_kper", "%r_kstart", "%r_kend",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),

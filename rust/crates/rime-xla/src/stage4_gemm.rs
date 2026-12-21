@@ -9,10 +9,10 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
     GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind,
     GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec,
-    Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx_with_facts,
-    emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
-    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_with_facts,
-    emit_stage4_gemm_ptx_with_facts,
+    Stage4GemmSpec, derive_gemm_plan, emit_grouped_gmm_ptx_with_facts,
+    emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
+    emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
+    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts,
 };
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -527,7 +527,17 @@ impl Stage4GemmPlan {
             ),
         };
         let generated = res.map_err(|err| format!("{err:?}"))?;
-        EmittedStage4Kernel::from_generated(generated, self.composite_name())
+        let mut emitted = EmittedStage4Kernel::from_generated(generated, self.composite_name())?;
+        if matches!(self.req.kind, GemmKernelKind::Dense)
+            && let Ok(plan) = derive_gemm_plan(self.req, facts)
+            && plan.splits > 1
+            && matches!(self.req.output_dtype, GemmOutputDType::F32)
+            && matches!(self.req.epilogue, GemmEpilogue::Plain)
+            && !self.req.accumulate
+        {
+            emitted.zeroed_output_indices.push(0);
+        }
+        Ok(emitted)
     }
 
     pub fn encode(&self) -> Vec<u8> {

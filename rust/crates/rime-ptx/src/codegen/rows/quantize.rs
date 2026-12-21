@@ -695,6 +695,7 @@ pub fn emit_gather_row_ptx_with_facts(
     let plan = validate_gather_row_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();
+    let out_elem_bytes = spec.out_dtype.element_bytes();
     let stride = plan.threads_per_block;
     let is_dot = matches!(spec.kind, GatherRowKind::GatherDot);
     let routes = spec.routes;
@@ -702,10 +703,16 @@ pub fn emit_gather_row_ptx_with_facts(
     let wgt_off = tbl_off + align_up(routes * 4, 16);
     let smem_bytes = plan.total_smem_bytes;
 
+    let out_tag = if !is_dot && spec.out_dtype != spec.io_dtype {
+        format!("_to_{}", spec.out_dtype.tag())
+    } else {
+        String::new()
+    };
     let kernel_name = format!(
-        "rime_rows_{}_{}_k{}_w{}_i{}{}_{}",
+        "rime_rows_{}_{}{}_k{}_w{}_i{}{}_{}",
         if is_dot { "gather_dot" } else { "gather_sum" },
         spec.io_dtype.tag(),
+        out_tag,
         routes,
         u8::from(spec.has_weights),
         u8::from(spec.has_initial),
@@ -714,6 +721,7 @@ pub fn emit_gather_row_ptx_with_facts(
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
@@ -750,7 +758,7 @@ pub fn emit_gather_row_ptx_with_facts(
             scalar_rules.push(ScalarParamRule::Any);
             arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any], same_dtype_as_arg: Some(0) });
         }
-        vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any], same_dtype_as_arg: Some(0) }]
+        vec![FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any], same_dtype_as_arg: None }]
     };
 
     params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -828,7 +836,9 @@ pub fn emit_gather_row_ptx_with_facts(
     body.push(format!("mul.lo.u64 %rd_row_off, %rd_row_off, {elem_bytes};"));
 
     if !is_dot {
-        body.push("add.u64 %rd_out_row, %rd_out, %rd_row_off;".into());
+        body.push("mul.wide.u32 %rd_out_row_off, %r_t, %r_cols;".into());
+        body.push(format!("mul.lo.u64 %rd_out_row_off, %rd_out_row_off, {out_elem_bytes};"));
+        body.push("add.u64 %rd_out_row, %rd_out, %rd_out_row_off;".into());
         if spec.has_initial {
             body.push("add.u64 %rd_init_row, %rd_init, %rd_row_off;".into());
         }
@@ -857,8 +867,9 @@ pub fn emit_gather_row_ptx_with_facts(
             body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
         }
         body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
-        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_coff;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.io_dtype);
+        body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
+        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));
     } else {
         body.push("add.u64 %rd_ag_row, %rd_ag, %rd_row_off;".into());
@@ -895,7 +906,7 @@ pub fn emit_gather_row_ptx_with_facts(
     let reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_w", "%f_sum", "%f_shfl", "%f_wacc"]),
         PtxRegDecl::named(PtxType::U32, &["%r_src_rows", "%r_T", "%r_cols", "%r_t", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_tbl_base", "%r_wgt_base", "%r_off", "%r_soff", "%r_saddr", "%r_idx", "%r_col", "%r_k", "%r_cvt"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_tmp", "%rd_ptr"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_out_coff", "%rd_tmp", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),

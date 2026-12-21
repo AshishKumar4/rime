@@ -885,6 +885,7 @@ pub(crate) struct EmittedStage4Kernel {
     pub(crate) ptx_version: (u32, u32),
     pub(crate) ptx_text: String,
     pub(crate) formal_abi: FormalKernelAbi,
+    pub(crate) zeroed_output_indices: Vec<u32>,
 }
 
 impl EmittedStage4Kernel {
@@ -904,6 +905,7 @@ impl EmittedStage4Kernel {
             ptx_version: generated.module.ptx_version,
             ptx_text: generated.ptx_text,
             formal_abi: generated.formal_abi,
+            zeroed_output_indices: Vec::new(),
         })
     }
 }
@@ -1310,7 +1312,7 @@ pub(crate) fn finalize_stage4_compile(
         raw_cluster
     };
     let shared_memory_bytes = emitted.formal_abi.smem_bytes;
-    let zeroed_output_indices = Vec::new();
+    let zeroed_output_indices = emitted.zeroed_output_indices;
     let kernel_digest = compute_kernel_digest(
         target_sm,
         &emitted.entry_symbol,

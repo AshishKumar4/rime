@@ -424,6 +424,7 @@ pub enum GatherRowKind {
 pub struct GatherRowSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
+    pub out_dtype: ReductionIoDType,
     pub kind: GatherRowKind,
     pub routes: u32,
     pub has_weights: bool,

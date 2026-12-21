@@ -184,6 +184,7 @@ mod tests {
             GatherRowSpec {
                 target_sm: TargetSm::Sm100a,
                 io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
                 kind: GatherRowKind::GatherSum,
                 routes: 64,
                 has_weights: true,
@@ -405,6 +406,7 @@ mod tests {
         let gs = emit_gather_row_ptx(GatherRowSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
             kind: GatherRowKind::GatherSum,
             routes: 4,
             has_weights: true,
@@ -446,6 +448,7 @@ mod tests {
         let gd = emit_gather_row_ptx(GatherRowSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
             kind: GatherRowKind::GatherDot,
             routes: 4,
             has_weights: false,
@@ -1088,6 +1091,7 @@ mod tests {
             let g64 = emit_gather_row_ptx(GatherRowSpec {
                 target_sm: TargetSm::Sm100a,
                 io_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::F32,
                 kind: GatherRowKind::GatherSum,
                 routes: 64,
                 has_weights: true,

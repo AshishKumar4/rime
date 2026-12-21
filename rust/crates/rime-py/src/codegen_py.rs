@@ -1354,9 +1354,11 @@ fn codegen_emit_gather_row_ptx<'py>(
         "gather_dot" => GatherRowKind::GatherDot,
         other => return Err(val_err(format!("unknown GatherRowKind {other:?}"))),
     };
+    let io_dt = parse_io_dtype(io_dtype)?;
     let spec = GatherRowSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: io_dt,
+        out_dtype: io_dt,
         kind: gk,
         routes,
         has_weights,

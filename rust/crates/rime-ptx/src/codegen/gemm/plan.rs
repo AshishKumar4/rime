@@ -1009,7 +1009,13 @@ fn derive_gemm_tile_k(
     } else if has_step_scales {
         128
     } else if is_fp4 {
-        if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && red_k >= 128 {
+        if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && matches!(req.kind, GemmKernelKind::Dense)
+            && matches!(req.dtype, MmaDType::NvFp4)
+            && red_k >= 256
+        {
+            256
+        } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && red_k >= 128 {
             128
         } else {
             64
@@ -1019,6 +1025,19 @@ fn derive_gemm_tile_k(
             128
         } else {
             64
+        }
+    } else if matches!(
+        req.kind,
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+    {
+        if red_k >= 64 {
+            64
+        } else if red_k > 16 {
+            32
+        } else {
+            16
         }
     } else if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         if matches!(
@@ -1076,10 +1095,30 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
     if req.uses_clc {
         return false;
     }
-    if !matches!(req.scale_mode, GemmScaleMode::None) {
+    let is_block_scaled_dense = matches!(req.kind, GemmKernelKind::Dense)
+        && (matches!(
+            req.scale_mode,
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+        ) || req.dtype.is_block_scaled_fp4())
+        && !req.epilogue.is_gated_packed();
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
         return false;
     }
-    if req.dtype.is_block_scaled_fp4() {
+    if (!matches!(req.scale_mode, GemmScaleMode::None) || req.dtype.is_block_scaled_fp4())
+        && !is_block_scaled_dense
+    {
+        return false;
+    }
+    // Narrow odd-height dense shapes divisible by 64 but not 128 (e.g. M = 320 = 5 × 64) avoid
+    // 37.5% padding waste by running exact 64-row single-CTA tiles instead of 256-row pairs.
+    if matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.dtype.is_block_scaled_fp4()
+        && req.m >= 256
+        && req.m < 512
+        && req.m.is_multiple_of(64)
+        && !req.m.is_multiple_of(128)
+    {
         return false;
     }
     if tile_n < 16 || !tile_n.is_multiple_of(16) {
@@ -1104,7 +1143,13 @@ fn blackwell_select_raw_tile(
 ) -> (u32, u32, u32) {
     let needs_m128 = req.dtype.is_block_scaled_fp4()
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
-    let is_scaled = !matches!(req.scale_mode, GemmScaleMode::None);
+    let is_block_scaled_dense = matches!(req.kind, GemmKernelKind::Dense)
+        && (matches!(
+            req.scale_mode,
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+        ) || req.dtype.is_block_scaled_fp4())
+        && !req.epilogue.is_gated_packed();
+    let is_step_scaled = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let gathered_rows = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let min_1cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, false);
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
@@ -1113,7 +1158,9 @@ fn blackwell_select_raw_tile(
     } else {
         min_1cta_tn
     };
-    let tn_def = if req.n >= 128 {
+    let tn_def = if is_block_scaled_dense && req.requested_tile_m == 256 && req.n >= 256 {
+        256
+    } else if req.n >= 128 {
         128
     } else if min_def_tn > 64 {
         min_def_tn
@@ -1133,8 +1180,8 @@ fn blackwell_select_raw_tile(
             && req.requested_tile_m == 256
             && !gathered_rows
             && !req.uses_clc
-            && !needs_m128
-            && !is_scaled
+            && !is_step_scaled
+            && (!needs_m128 || is_block_scaled_dense)
             && tn >= 16
             && tn.is_multiple_of(16)
             && (min_2cta_tn == 0 || tn.is_multiple_of(min_2cta_tn))
@@ -1155,18 +1202,54 @@ fn blackwell_select_raw_tile(
     } else {
         req.n
     };
+    let is_grouped_unscaled = matches!(
+        req.kind,
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.epilogue.is_gated_packed()
+        && min_1cta_tn == 0;
+    let is_dense_odd_half_n = matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.dtype.is_block_scaled_fp4()
+        && !req.epilogue.is_gated_packed()
+        && min_1cta_tn == 0
+        && eff_n > 128
+        && eff_n <= 512
+        && !eff_n.is_multiple_of(128)
+        && eff_n.is_multiple_of(2)
+        && (eff_n / 2).is_multiple_of(16);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
+    } else if is_block_scaled_dense && facts.supports_cta_group_2 && !req.uses_clc && eff_m >= 256 && eff_n >= 256 {
+        256
+    } else if is_dense_odd_half_n {
+        eff_n / 2
     } else if eff_n >= 128 {
         128
+    } else if is_grouped_unscaled && eff_n <= 16 {
+        16
+    } else if is_grouped_unscaled && eff_n <= 32 {
+        32
     } else if min_1cta_tn > 64 {
         min_1cta_tn
     } else {
         64
     };
+    let odd_64_dense_m = matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.dtype.is_block_scaled_fp4()
+        && eff_m >= 256
+        && eff_m < 512
+        && eff_m.is_multiple_of(64)
+        && !eff_m.is_multiple_of(128);
+    // Keep local_m=128 on narrow grouped tiles (`eff_tn < 64` or `k < 64`) so TMA swizzle stays
+    // B32/B64/B128 without `Tcgen05Rings64` halves-swizzle down-stepping into `SwizzleMode::None`.
+    let narrow_grouped_m128 = is_grouped_unscaled && (eff_tn < 64 || req.k < 64);
     if blackwell_can_pair(req, facts, eff_tn) {
         (256, eff_tn, 2)
-    } else if eff_m >= 128 || needs_m128 {
+    } else if odd_64_dense_m {
+        (64, eff_tn, 1)
+    } else if eff_m >= 128 || needs_m128 || narrow_grouped_m128 {
         (128, eff_tn, 1)
     } else if req.requested_tile_n > 0 {
         (64, eff_tn, 1)
@@ -1737,28 +1820,59 @@ fn plan_gemm_for_tma(
     let tiles_m = (out_m - 1) / tile_m + 1;
     let tiles_n = (out_n - 1) / tile_n + 1;
     let k_tiles = (red_k - 1) / tile_k + 1;
-    let active_ctas = derive_gemm_active_ctas(
+    let base_active_ctas = derive_gemm_active_ctas(
         effective_persistent,
         facts.multiprocessors,
         cluster_ctas,
         tiles_m,
         tiles_n,
     );
-    let grid_block_n = if is_tgmm || matches!(req.kind, GemmKernelKind::LinearCe) {
-        1
-    } else {
-        derive_planar_snake_band(tiles_m, tiles_n, active_ctas, req.gather_mode)
-    };
+    let can_dense_split_k = matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !req.accumulate
+        && !has_step_scales
+        && !req.uses_clc
+        && k_tiles >= 8;
     let splits = if is_tgmm && !has_step_scales {
         derive_tgmm_splits(
             req.groups,
             tiles_m,
             tiles_n,
             k_tiles,
-            active_ctas / cluster_ctas,
+            base_active_ctas / cluster_ctas,
+        )
+    } else if can_dense_split_k {
+        derive_tgmm_splits(
+            1,
+            tiles_m,
+            tiles_n,
+            k_tiles,
+            facts.multiprocessors / cluster_ctas,
         )
     } else {
         1
+    };
+    let active_ctas = if can_dense_split_k && splits > 1 {
+        let split_m = match tiles_m.checked_mul(splits) {
+            Some(v) => v,
+            None => tiles_m,
+        };
+        derive_gemm_active_ctas(
+            effective_persistent,
+            facts.multiprocessors,
+            cluster_ctas,
+            split_m,
+            tiles_n,
+        )
+    } else {
+        base_active_ctas
+    };
+    let grid_block_n = if is_tgmm || matches!(req.kind, GemmKernelKind::LinearCe) {
+        1
+    } else {
+        derive_planar_snake_band(tiles_m, tiles_n, active_ctas, req.gather_mode)
     };
 
     Ok(Some(GemmLaunchPlan {

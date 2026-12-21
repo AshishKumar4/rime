@@ -482,9 +482,15 @@ impl Stage4RowsPlan {
                 validate_row_chain_ops(pre_ops, post_ops, *spec)
                     .map_err(|err| format!("RowChain op validation failed: {err:?}"))?;
             }
+            Self::GatherRow { spec } => {
+                if matches!(spec.kind, GatherRowKind::GatherDot)
+                    && spec.out_dtype != ReductionIoDType::F32
+                {
+                    return Err("GatherDot requires f32 out_dtype".into());
+                }
+            }
             Self::Swiglu { .. }
             | Self::MhcStreamMix { .. }
-            | Self::GatherRow { .. }
             | Self::ChunkedPrefixScan { .. } => {}
         }
         Ok(())
@@ -635,6 +641,7 @@ impl Stage4RowsPlan {
             Self::GatherRow { spec } => {
                 out.push(8);
                 out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(io_dtype_to_u8(spec.out_dtype));
                 out.push(match spec.kind {
                     GatherRowKind::GatherSum => 0,
                     GatherRowKind::GatherDot => 1,
@@ -974,6 +981,7 @@ impl Stage4RowsPlan {
             }
             8 => {
                 let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let out_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let kind = match cur.read_u8()? {
                     0 => GatherRowKind::GatherSum,
                     1 => GatherRowKind::GatherDot,
@@ -990,6 +998,7 @@ impl Stage4RowsPlan {
                     spec: GatherRowSpec {
                         target_sm,
                         io_dtype,
+                        out_dtype,
                         kind,
                         routes,
                         has_weights: (flags & 1) != 0,
@@ -1478,12 +1487,32 @@ fn build_rows_plan(
                 "gather_dot" => GatherRowKind::GatherDot,
                 other => return Ok(Err(format!("unsupported gather_row kind {other:?}"))),
             };
+            let out_dtype = match attrs.take_opt_str("output_dtype")? {
+                Some(s) => match parse_io_dtype_attr(s) {
+                    Ok(dt) => dt,
+                    Err(msg) => return Ok(Err(msg)),
+                },
+                None => {
+                    if matches!(kind, GatherRowKind::GatherSum) {
+                        req.results
+                            .first()
+                            .and_then(|r| wire_dtype_to_io_dtype(r.dtype))
+                            .unwrap_or(io_dtype)
+                    } else {
+                        ReductionIoDType::F32
+                    }
+                }
+            };
+            if matches!(kind, GatherRowKind::GatherDot) && out_dtype != ReductionIoDType::F32 {
+                return Ok(Err("gather_dot requires f32 output_dtype".into()));
+            }
             let routes = attrs.take_req_u32("routes")?;
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
             Stage4RowsPlan::GatherRow {
                 spec: GatherRowSpec {
                     target_sm,
                     io_dtype,
+                    out_dtype,
                     kind,
                     routes,
                     has_weights: attrs.take_bool("has_weights", true)?,

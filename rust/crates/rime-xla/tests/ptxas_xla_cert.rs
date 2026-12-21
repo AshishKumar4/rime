@@ -298,11 +298,69 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
     match case.label {
         "gemm_s4_nvfp4_b300_tma"
             if compiled.tma_descriptors[0].element_byte_width != 1
-                || compiled.tma_descriptors[0].box_dims[0] != 64
+                || compiled.tma_descriptors[0].box_dims[0] != 128
                 || compiled.tma_descriptors[0].global_dims[0] != 128 =>
         {
             failures.push(format!(
                 "{}: unexpected NVFP4 packed-U8 TMA descriptor {:?}",
+                case.label, compiled.tma_descriptors[0]
+            ));
+            return;
+        }
+        "gemm_nvfp4_2cta_8192x4096x4096_b300"
+            if compiled.cluster_dims != [2, 1, 1]
+                || compiled.tma_descriptors[0].box_dims != [128, 128]
+                || compiled.tma_descriptors[1].box_dims != [128, 128]
+                || compiled.shared_memory_bytes < 4 * 32_768 =>
+        {
+            failures.push(format!(
+                "{}: expected 2-CTA 256x256x256 >=4-stage NVFP4, got cluster={:?} smem={} tma={:?}",
+                case.label,
+                compiled.cluster_dims,
+                compiled.shared_memory_bytes,
+                compiled.tma_descriptors
+            ));
+            return;
+        }
+        "gemm_bf16_dw_8192x320x32768_b300"
+            if compiled.cluster_dims != [2, 1, 1]
+                || compiled.zeroed_output_indices != vec![0]
+                || compiled.tma_descriptors[1].box_dims[1] != 80 =>
+        {
+            failures.push(format!(
+                "{}: expected 2-CTA 256x160 Split-K zeroed output, got cluster={:?} zeroed={:?} tma1={:?}",
+                case.label,
+                compiled.cluster_dims,
+                compiled.zeroed_output_indices,
+                compiled.tma_descriptors[1]
+            ));
+            return;
+        }
+        "gemm_bf16_dw_320x8192x32768_b300"
+            if compiled.cluster_dims != [0, 0, 0]
+                || compiled.tma_descriptors[0].box_dims[1] != 64 =>
+        {
+            failures.push(format!(
+                "{}: expected 1-CTA 64-row exact-divisible tile, got cluster={:?} tma0={:?}",
+                case.label, compiled.cluster_dims, compiled.tma_descriptors[0]
+            ));
+            return;
+        }
+        "grouped_gmm_lora_r8_narrow_n_b300"
+            if compiled.tma_descriptors[1].box_dims[1] != 16 =>
+        {
+            failures.push(format!(
+                "{}: expected narrow N=16 TMA box for r=8 LoRA, got {:?}",
+                case.label, compiled.tma_descriptors[1]
+            ));
+            return;
+        }
+        "grouped_gmm_lora_r8_narrow_k_b300"
+            if compiled.tma_descriptors[0].box_dims[0] != 16
+                || compiled.tma_descriptors[0].global_dims[0] != 8 =>
+        {
+            failures.push(format!(
+                "{}: expected narrow K=16 TMA OOB zero-fill box for r=8 LoRA, got {:?}",
                 case.label, compiled.tma_descriptors[0]
             ));
             return;
@@ -2693,6 +2751,206 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(128),
                 ScalarU32(128),
                 ScalarU32(128),
+            ],
+        },
+        // Row 17868: B300 NVFP4 dense 8192x4096x4096 -> 2-CTA 256x256x256, >=4 stages, batched TMEM scales.
+        CertCase {
+            label: "gemm_nvfp4_2cta_8192x4096x4096_b300",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::U8, &[8192, 2048]),
+                tensor(Dtype::U8, &[4096, 2048]),
+                tensor(Dtype::U8, &[8192, 256]),
+                tensor(Dtype::U8, &[4096, 256]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[8192, 4096])],
+            attrs: vec![
+                ("dtype".into(), AttrValue::Str("nvfp4".into())),
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("persistent".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(8192),
+                ScalarU32(4096),
+                ScalarU32(4096),
+            ],
+        },
+        // Row 17930: B300 dense BF16 dW 8192x320x32768 -> 2-CTA 256x160 halves + Split-K F32 reduce.
+        CertCase {
+            label: "gemm_bf16_dw_8192x320x32768_b300",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[8192, 32768]),
+                tensor(Dtype::Bf16, &[320, 32768]),
+            ],
+            results: vec![tensor(Dtype::F32, &[8192, 320])],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+                ("persistent".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(8192),
+                ScalarU32(320),
+                ScalarU32(32768),
+            ],
+        },
+        // Row 17930: B300 dense BF16 dW 320x8192x32768 -> exact 5x64 row tiles, 0% row waste.
+        CertCase {
+            label: "gemm_bf16_dw_320x8192x32768_b300",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[320, 32768]),
+                tensor(Dtype::Bf16, &[8192, 32768]),
+            ],
+            results: vec![tensor(Dtype::F32, &[320, 8192])],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+                ("persistent".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(320),
+                ScalarU32(8192),
+                ScalarU32(32768),
+            ],
+        },
+        // Row 19278: MoE expert LoRA unpadded narrow-N (r=8) grouped_gmm on B300.
+        CertCase {
+            label: "grouped_gmm_lora_r8_narrow_n_b300",
+            composite: COMPOSITE_GROUPED_GMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 2048]),
+                tensor(Dtype::Bf16, &[128, 8, 2048]),
+                tensor(Dtype::S32, &[129]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[512, 8])],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("bf16".into()))],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(128),
+                ScalarU32(8),
+                ScalarU32(2048),
+                ScalarU32(512),
+                ScalarU32(512),
+            ],
+        },
+        // Row 19278: MoE expert LoRA unpadded narrow-K (r=8, TMA OOB zero-fill) grouped_gmm on B300.
+        CertCase {
+            label: "grouped_gmm_lora_r8_narrow_k_b300",
+            composite: COMPOSITE_GROUPED_GMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 8]),
+                tensor(Dtype::Bf16, &[128, 2048, 8]),
+                tensor(Dtype::S32, &[129]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[512, 2048])],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("bf16".into()))],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(128),
+                ScalarU32(2048),
+                ScalarU32(8),
+                ScalarU32(512),
+                ScalarU32(512),
+            ],
+        },
+        // Row 19278: MoE expert LoRA unpadded narrow-rank dW (r=16) grouped_tgmm on B300.
+        CertCase {
+            label: "grouped_tgmm_lora_r16_b300",
+            composite: COMPOSITE_GROUPED_TGMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 2048]),
+                tensor(Dtype::Bf16, &[512, 16]),
+                tensor(Dtype::S32, &[129]),
+            ],
+            results: vec![tensor(Dtype::F32, &[128, 2048, 16])],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into()))],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(128),
+                ScalarU32(2048),
+                ScalarU32(16),
+                ScalarU32(512),
+                ScalarU32(512),
+            ],
+        },
+        // GatherRowSpec direct narrowing: F32 routed sum -> BF16 output directly (0 temp buffer).
+        CertCase {
+            label: "gather_sum_f32_to_bf16_b300",
+            composite: COMPOSITE_GATHER_ROW,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[16384, 6656]),
+                tensor(Dtype::S32, &[8192, 2]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[8192, 6656])],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("gather_sum".into())),
+                ("routes".into(), AttrValue::Int(2)),
+                ("has_weights".into(), AttrValue::Bool(false)),
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(16384),
+                ScalarU32(8192),
+                ScalarU32(6656),
             ],
         },
     ];
