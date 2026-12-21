@@ -1701,7 +1701,9 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
     })
 }
 
-#[cfg(test)]
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
