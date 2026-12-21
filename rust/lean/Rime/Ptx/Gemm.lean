@@ -2338,13 +2338,13 @@ private theorem derive_gemm_tile_k_spec
     · simp only [hreq, ↓reduceIte]
       have hwrap : ∀ (x : Result (codegen.legalize.NvidiaIsaFamily × U32)),
           x ⦃ _ => True ⦄ → (do let (nif, i) ← x; ok (md, nif, i)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => WP.spec_ok)
+        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => by simp only [WP.spec_ok])
       have hpair : ∀ (x : Result U32),
           x ⦃ _ => True ⦄ → (do let i1 ← x; ok (family, i1)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun _ _ => WP.spec_ok)
+        intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
       have htriple : ∀ (x : Result U32),
           x ⦃ _ => True ⦄ → (do let i ← x; ok (md, family, i)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun _ _ => WP.spec_ok)
+        intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
       cases has_step_scales
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases is_fp4
@@ -2378,7 +2378,7 @@ private theorem derive_gemm_tile_k_spec
               cases family with
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; apply hpair; exact WP.spec_ok
+                apply hwrap; apply hpair; simp only [WP.spec_ok]
               | HopperWgmmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair
@@ -2629,6 +2629,7 @@ private theorem is_dense_2cta_256n_spec
        | .LinearCeMerge => ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)) ⦃ _ => True ⦄ := by
     cases req.kind <;> simp only [WP.spec_ok]
   apply WP.spec_bind hgk; rintro ⟨gkk, is_dense⟩ _
+  show (if is_dense = true then _ else _) ⦃ _ ⦄
   cases is_dense
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   · simp only [↓reduceIte]
@@ -2643,6 +2644,7 @@ private theorem is_dense_2cta_256n_spec
            | .BlockScaledNvFp4 => ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)) ⦃ _ => True ⦄ := by
         cases req.scale_mode <;> simp only [WP.spec_ok]
       apply WP.spec_bind hsm; rintro ⟨gsm, is_step⟩ _
+      show (if is_step = true then _ else _) ⦃ _ ⦄
       cases is_step
       · simp only [Bool.false_eq_true, ↓reduceIte]
         step as ⟨b⟩
@@ -2847,14 +2849,15 @@ private theorem blackwell_can_pair_spec
       · simp only [Bool.false_eq_true, ↓reduceIte]
         have hngr : req.gather_mode ≠ .GatheredRows := hb1_gr rfl
         have hclc :
-            (if req.uses_clc = true then do
-               let b2 ←
-                 match gkk with
-                 | .Dense => ok true | .GroupedGmm => ok false | .GroupedTgmm => ok false
-                 | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-                 | .LinearCe => ok false | .LinearCeMerge => ok false
-               ok (gkk, ¬ b2)
-             else ok (gkk, false)) ⦃ p => p.1 = gkk ⦄ := by
+            ((if req.uses_clc = true then do
+                let b2 ←
+                  match gkk with
+                  | .Dense => ok true | .GroupedGmm => ok false | .GroupedTgmm => ok false
+                  | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
+                  | .LinearCe => ok false | .LinearCeMerge => ok false
+                ok (gkk, ¬ b2)
+              else ok (gkk, false)) : Result (codegen.gemm.plan.GemmKernelKind × Bool)) ⦃ p =>
+              p.1 = gkk ⦄ := by
           cases req.uses_clc
           · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte]; cases gkk <;> simp
@@ -2862,6 +2865,7 @@ private theorem blackwell_can_pair_spec
         rintro ⟨gkk1, clc_blocked⟩ hgkk1
         dsimp only at hgkk1
         subst hgkk1
+        show (if clc_blocked = true then _ else _) ⦃ _ ⦄
         cases clc_blocked
         · simp only [Bool.false_eq_true, ↓reduceIte]
           have hsm_m :

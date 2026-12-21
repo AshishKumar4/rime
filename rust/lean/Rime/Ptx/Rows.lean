@@ -1155,7 +1155,7 @@ private theorem check_block_quant_config_spec
   apply WP.spec_bind hfp4
   intro is_fp4 his_fp4
   have hbk :
-      (if spec.keep_activation = true then ok (¬ spec.fused_gated_swiglu) else ok false) ⦃ b =>
+      ((if spec.keep_activation = true then ok (¬ spec.fused_gated_swiglu) else ok false) : Result Bool) ⦃ b =>
         b = false → (spec.keep_activation = true → spec.fused_gated_swiglu = true) ⦄ := by
     cases spec.keep_activation <;> cases spec.fused_gated_swiglu <;> simp
   apply WP.spec_bind hbk; intro bad_keep hkeep
@@ -1163,11 +1163,11 @@ private theorem check_block_quant_config_spec
   · simp only [Bool.false_eq_true, ↓reduceIte]
     have hke := hkeep rfl
     have hbs :
-        (if spec.fused_gated_swiglu = true then
-          if spec.transpose = true then ok true
-          else if spec.dual_orientation = true then ok true
-          else ok (¬ is_mx)
-         else ok false) ⦃ b =>
+        ((if spec.fused_gated_swiglu = true then
+            if spec.transpose = true then ok true
+            else if spec.dual_orientation = true then ok true
+            else ok (¬ is_mx)
+          else ok false) : Result Bool) ⦃ b =>
           b = false → (spec.fused_gated_swiglu = true →
             spec.transpose = false ∧ spec.dual_orientation = false ∧ spec.format = .MxFp8) ⦄ := by
       cases spec.fused_gated_swiglu <;> cases spec.transpose <;>
@@ -1177,9 +1177,9 @@ private theorem check_block_quant_config_spec
     · simp only [Bool.false_eq_true, ↓reduceIte]
       have hswe := hsw rfl
       have hbd :
-          (if spec.dual_orientation = true then
-            if spec.transpose = true then ok true else ok (¬ is_mx)
-           else ok false) ⦃ b =>
+          ((if spec.dual_orientation = true then
+              if spec.transpose = true then ok true else ok (¬ is_mx)
+            else ok false) : Result Bool) ⦃ b =>
             b = false → (spec.dual_orientation = true → spec.transpose = false ∧ spec.format = .MxFp8) ⦄ := by
         cases spec.dual_orientation <;> cases spec.transpose <;> cases is_mx <;> simp_all
       apply WP.spec_bind hbd; intro bad_dual hdu
@@ -1187,7 +1187,7 @@ private theorem check_block_quant_config_spec
       · simp only [Bool.false_eq_true, ↓reduceIte]
         have hdue := hdu rfl
         have hbt :
-            (if spec.tiled_scales_col = true then ok (¬ spec.dual_orientation) else ok false) ⦃ b =>
+            ((if spec.tiled_scales_col = true then ok (¬ spec.dual_orientation) else ok false) : Result Bool) ⦃ b =>
               b = false → (spec.tiled_scales_col = true → spec.dual_orientation = true) ⦄ := by
           cases spec.tiled_scales_col <;> cases spec.dual_orientation <;> simp
         apply WP.spec_bind hbt; intro bad_tcol htc
@@ -1195,7 +1195,7 @@ private theorem check_block_quant_config_spec
         · simp only [Bool.false_eq_true, ↓reduceIte]
           have htce := htc rfl
           have hby :
-              (if spec.dynamic_tensor_scale = true then ok (¬ is_fp4) else ok false) ⦃ b =>
+              ((if spec.dynamic_tensor_scale = true then ok (¬ is_fp4) else ok false) : Result Bool) ⦃ b =>
                 b = false → (spec.dynamic_tensor_scale = true → spec.format = .NvFp4) ⦄ := by
             cases spec.dynamic_tensor_scale <;> cases is_fp4 <;> simp_all
           apply WP.spec_bind hby; intro bad_dyn hdy

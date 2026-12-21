@@ -2035,10 +2035,14 @@ mod tests {
         let p_dense = derive_gemm_plan(dense_req, b300).unwrap();
         assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 2);
         assert_eq!(p_dense.tile_m, 256);
-        assert_eq!(p_dense.tile_n, 128);
+        assert_eq!(p_dense.tile_n, 256);
         assert_eq!(p_dense.tmem_turns, 2);
-        assert_eq!(p_dense.tmem_columns, 256);
+        assert_eq!(p_dense.tmem_columns, 512);
         assert!(p_dense.grid_block_n >= 4);
+        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (2 TMEM turns, 256 cols).
+        let p_dense_med = derive_gemm_plan(GemmPlanRequest { m: 1024, n: 1024, ..dense_req }, b300).unwrap();
+        assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 2);
+        assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 2, 256));
 
         // Blackwell block-scaled NVFP4 with N=256 falls back cleanly to 1 TMEM turn (512 cols).
         let (turns256, cols256) = derive_blackwell_tmem_turns(256, true, 512).unwrap();
