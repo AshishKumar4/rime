@@ -46,14 +46,22 @@ pub struct QsaAttentionSpec {
 pub fn emit_qsa_attention_fwd_ptx(
     spec: QsaAttentionSpec,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
+    let facts =
+        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+    emit_qsa_attention_fwd_ptx_with_facts(spec, facts)
+}
+
+/// Emits QSA Forward Attention PTX using caller-supplied hardware facts.
+pub fn emit_qsa_attention_fwd_ptx_with_facts(
+    spec: QsaAttentionSpec,
+    facts: AttentionHardwareFacts,
+) -> Result<GeneratedKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::QsaForward) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -535,14 +543,22 @@ pub fn emit_qsa_attention_fwd_ptx(
 pub fn emit_qsa_attention_bwd_ptx(
     spec: QsaAttentionSpec,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
+    let facts =
+        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+    emit_qsa_attention_bwd_ptx_with_facts(spec, facts)
+}
+
+/// Emits QSA Backward Attention PTX using caller-supplied hardware facts.
+pub fn emit_qsa_attention_bwd_ptx_with_facts(
+    spec: QsaAttentionSpec,
+    facts: AttentionHardwareFacts,
+) -> Result<GeneratedKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::QsaBackward) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

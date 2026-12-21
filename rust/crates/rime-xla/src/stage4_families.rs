@@ -65,7 +65,7 @@ pub fn is_stage4_family_composite(composite_name: &str) -> bool {
     matches!(
         composite_name,
         COMPOSITE_REDUCTION | COMPOSITE_ATTENTION | COMPOSITE_RECURRENCE
-    )
+    ) || crate::stage4_attention::is_stage4_attention_composite(composite_name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,20 +716,22 @@ fn build_family_plan(
                 "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
                 other => return Ok(Err(format!("unsupported attention direction {other:?}"))),
             };
-            let mask = match attrs.take_req_str("mask")? {
-                "full" => AttentionMask::Full,
-                "causal" => AttentionMask::Causal,
-                "sliding_window" => {
-                    let window_size = attrs.take_req_u32("window_size")?;
-                    if window_size == 0 {
-                        return Err(XlaError::InvalidContract {
-                            composite: req.composite_name.clone(),
-                            detail: "sliding_window mask requires window_size >= 1".into(),
-                        });
-                    }
-                    AttentionMask::SlidingWindow { window_size }
+            let mask_name = attrs.take_req_str("mask")?;
+            let window_size = if mask_name == "sliding_window" {
+                let w = attrs.take_req_u32("window_size")?;
+                if w == 0 {
+                    return Err(XlaError::InvalidContract {
+                        composite: req.composite_name.clone(),
+                        detail: "sliding_window mask requires window_size >= 1".into(),
+                    });
                 }
-                other => return Ok(Err(format!("unsupported attention mask {other:?}"))),
+                w
+            } else {
+                0
+            };
+            let mask = match AttentionMask::from_str_name(mask_name, window_size) {
+                Ok(m) => m,
+                Err(reason) => return Ok(Err(reason)),
             };
             let block_q = attrs.take_req_u32("block_q")?;
             let block_kv = attrs.take_req_u32("block_kv")?;
@@ -843,6 +845,9 @@ fn build_family_plan(
 
 /// Plans one Stage 4 `reduction` / `attention` / `recurrence` `stablehlo.composite` request.
 pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) {
+        return crate::stage4_attention::plan_stage4_attention_composite(req);
+    }
     if req.composite_version != 1 {
         return Ok(PlanOutcome::Declined(format!(
             "unsupported {} version {}",

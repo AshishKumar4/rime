@@ -195,6 +195,12 @@ pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRespons
     if req.backend_config.starts_with(MAGIC_STAGE4_GEMM_PLAN) {
         return compile_stage4_gemm_kernel(req);
     }
+    if req
+        .backend_config
+        .starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN)
+    {
+        return crate::stage4_attention::compile_stage4_attention_kernel(req);
+    }
     let target_sm = req.target.to_target_sm().ok_or_else(|| {
         XlaError::Verification(format!(
             "unsupported CUDA target sm_{}.{} ({:?})",

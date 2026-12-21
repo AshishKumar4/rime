@@ -51,14 +51,23 @@ pub struct FlashDecodeSpec {
 pub fn emit_flash_decode_split_kv_ptx(
     spec: FlashDecodeSpec,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
+    let facts =
+        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+    emit_flash_decode_split_kv_ptx_with_facts(spec, facts)
+}
+
+/// Emits GQA-packed FlashDecoding Split-KV kernel using caller-supplied hardware facts (honoring
+/// runtime SMEM opt-in ceiling and SM count).
+pub fn emit_flash_decode_split_kv_ptx_with_facts(
+    spec: FlashDecodeSpec,
+    facts: AttentionHardwareFacts,
+) -> Result<GeneratedKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -204,7 +213,7 @@ pub fn emit_flash_decode_split_kv_ptx(
         if is_paged {
             ScalarParamRule::EqArgDim { arg: 4, dim: 1 }
         } else {
-            ScalarParamRule::Any
+            ScalarParamRule::Fixed(0)
         },
         ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
         ScalarParamRule::Any,
@@ -627,14 +636,22 @@ pub fn emit_flash_decode_split_kv_ptx(
 pub fn emit_flash_decode_merge_ptx(
     spec: FlashDecodeSpec,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
+    let facts =
+        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+    emit_flash_decode_merge_ptx_with_facts(spec, facts)
+}
+
+/// Emits deterministic FlashDecoding Split-KV Merge kernel using caller-supplied hardware facts.
+pub fn emit_flash_decode_merge_ptx_with_facts(
+    spec: FlashDecodeSpec,
+    facts: AttentionHardwareFacts,
+) -> Result<GeneratedKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeMerge) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

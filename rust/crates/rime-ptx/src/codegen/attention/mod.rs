@@ -20,7 +20,10 @@ pub mod decode;
 pub mod plan;
 pub mod qsa;
 
-pub use decode::{FlashDecodeSpec, emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx};
+pub use decode::{
+    FlashDecodeSpec, emit_flash_decode_merge_ptx, emit_flash_decode_merge_ptx_with_facts,
+    emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
+};
 pub use plan::{
     ATTENTION_MAX_KV_SPLITS, ATTENTION_MAX_STAGES, AttentionHardwareFacts, AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
@@ -28,7 +31,10 @@ pub use plan::{
     derive_attention_plan, derive_decode_kv_splits, derive_prefill_resources,
     validate_paged_kv_alignment, validate_prefill_tiles,
 };
-pub use qsa::{QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx};
+pub use qsa::{
+    QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
+    emit_qsa_attention_fwd_ptx, emit_qsa_attention_fwd_ptx_with_facts,
+};
 
 use rime_facts::TargetSm;
 
@@ -60,6 +66,33 @@ pub enum AttentionMask {
     Full,
     Causal,
     SlidingWindow { window_size: u32 },
+}
+
+impl AttentionMask {
+    /// Canonical string parser shared by `rime-py` and `rime-xla`.
+    pub fn from_str_name(mask: &str, window_size: u32) -> Result<Self, String> {
+        match mask {
+            "full" => Ok(Self::Full),
+            "causal" => Ok(Self::Causal),
+            "sliding_window" => Ok(Self::SlidingWindow { window_size }),
+            other => Err(format!("unknown AttentionMask {other:?}")),
+        }
+    }
+}
+
+impl AttentionScheduleKind {
+    /// Canonical string parser shared by `rime-py` and `rime-xla`.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "prefill_fwd" => Ok(Self::PrefillForward),
+            "prefill_bwd" => Ok(Self::PrefillBackward),
+            "decode_split" => Ok(Self::DecodeSplitKv),
+            "decode_merge" => Ok(Self::DecodeMerge),
+            "qsa_fwd" => Ok(Self::QsaForward),
+            "qsa_bwd" => Ok(Self::QsaBackward),
+            other => Err(format!("unknown AttentionScheduleKind {other:?}")),
+        }
+    }
 }
 
 /// Unified FlashAttention lowering specification shared across ALL NVIDIA generations.

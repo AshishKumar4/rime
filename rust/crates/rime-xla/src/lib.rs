@@ -22,6 +22,8 @@ use thiserror::Error;
 /// Canonical ABI and wire protocol version matching `RIME_XLA_ABI_VERSION` in `include/rime_xla.h`.
 pub const RIME_XLA_ABI_VERSION: u32 = 3;
 
+pub mod stage4_attention;
+
 /// XLA `HloCustomCallInstruction` target lowered by Rime and folded into `CustomKernelThunk`.
 pub const RIME_XLA_CUSTOM_CALL_TARGET: &str = "__rime$kernel";
 

@@ -216,6 +216,8 @@ pub enum ScalarParamRule {
     EqArgLogicalDiv { arg: u8, dim: u8, div: u32 },
     /// Exact `val == arg[arg].dim[dim] - sub` (requiring `arg[arg].dim[dim] > sub`).
     SubArgDim { arg: u8, dim: u8, sub: u32 },
+    /// Exact compile-time constant integer value.
+    Fixed(u32),
 }
 
 /// Validation rule for one grid dimension (`grid[0..3]`).
@@ -325,6 +327,7 @@ impl FormalKernelAbi {
                             return Err(format!("scalar rule #{idx} invalid SubArgDim"));
                         }
                     }
+                    ScalarParamRule::Fixed(_) => {}
                 },
             }
         }
@@ -649,6 +652,10 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                 out.push(dim);
                 out.extend_from_slice(&sub.to_le_bytes());
             }
+            ScalarParamRule::Fixed(val) => {
+                out.push(5);
+                out.extend_from_slice(&val.to_le_bytes());
+            }
         }
     }
     out.push(abi.arg_specs.len() as u8);
@@ -875,6 +882,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
                 dim: cur.read_u8()?,
                 sub: cur.read_u32()?,
             },
+            5 => ScalarParamRule::Fixed(cur.read_u32()?),
             tag => return Err(format!("unknown ScalarParamRule tag {tag}")),
         };
         param_roles.push(role);
@@ -1425,6 +1433,7 @@ pub fn eval_scalar_param_rule(
             }
             Ok(Some(base - sub_u64))
         }
+        ScalarParamRule::Fixed(val) => Ok(Some(u64::from(val))),
     }
 }
 

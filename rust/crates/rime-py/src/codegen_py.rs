@@ -1745,24 +1745,11 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
 }
 
 fn parse_attention_schedule_kind(s: &str) -> PyResult<AttentionScheduleKind> {
-    match s {
-        "prefill_fwd" => Ok(AttentionScheduleKind::PrefillForward),
-        "prefill_bwd" => Ok(AttentionScheduleKind::PrefillBackward),
-        "decode_split" => Ok(AttentionScheduleKind::DecodeSplitKv),
-        "decode_merge" => Ok(AttentionScheduleKind::DecodeMerge),
-        "qsa_fwd" => Ok(AttentionScheduleKind::QsaForward),
-        "qsa_bwd" => Ok(AttentionScheduleKind::QsaBackward),
-        other => Err(val_err(format!("unknown AttentionScheduleKind {other:?}"))),
-    }
+    AttentionScheduleKind::from_str_name(s).map_err(val_err)
 }
 
 fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionMask> {
-    match mask {
-        "full" => Ok(AttentionMask::Full),
-        "causal" => Ok(AttentionMask::Causal),
-        "sliding_window" => Ok(AttentionMask::SlidingWindow { window_size }),
-        other => Err(val_err(format!("unknown AttentionMask {other:?}"))),
-    }
+    AttentionMask::from_str_name(mask, window_size).map_err(val_err)
 }
 
 /// Hardware-derived Stage 4 attention / FlashDecoding / QSA launch planner.
