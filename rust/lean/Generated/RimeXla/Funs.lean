@@ -401,7 +401,7 @@ def compile.derive_gemm_leaf_meta
 /-- [rime_xla::RIME_XLA_ABI_VERSION]
     Source: 'crates/rime-xla/src/lib.rs', lines 22:0-22:40
     Visibility: public -/
-@[global_simps, irreducible] def RIME_XLA_ABI_VERSION : Std.U32 := 2#u32
+@[global_simps, irreducible] def RIME_XLA_ABI_VERSION : Std.U32 := 3#u32
 
 /-- [rime_xla::plan::driver_ptx_supports_target]:
     Source: 'crates/rime-xla/src/plan.rs', lines 283:0-299:1

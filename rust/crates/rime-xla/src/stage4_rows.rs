@@ -1066,7 +1066,8 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
     }
     // Certify full FormalKernelAbi contracts eagerly at plan time so XLA never lowers a composite
     // whose operand/result shapes or dtypes would fail after LayoutAssignment.
-    let f32_slice: &[u32] = match plan.scalar_f32_bits() {
+    let f32_bits = plan.scalar_f32_bits();
+    let f32_slice: &[u32] = match f32_bits {
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
@@ -1261,7 +1262,9 @@ mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
-    use crate::wire::{ArchSuffix, CompiledKernelPayload, DeviceTarget};
+    use crate::wire::{
+        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
+    };
 
     fn b300_target() -> DeviceTarget {
         DeviceTarget {

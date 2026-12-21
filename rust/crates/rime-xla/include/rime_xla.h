@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /* Wire protocol and C ABI version. Bumped on any breaking framing change. */
-#define RIME_XLA_ABI_VERSION 2u
+#define RIME_XLA_ABI_VERSION 3u
 
 /* XLA HloCustomCallInstruction target emitted by RimeFusionAndLoweringPass
  * and folded into xla::gpu::CustomKernelThunk by the native handler. */

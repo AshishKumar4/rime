@@ -716,6 +716,14 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
         err = "TMA global_stride must be nonzero 16B-aligned < 2^40";
         return false;
       }
+      if (d > 0 && (desc.global_strides[d] % desc.global_strides[d - 1]) != 0) {
+        err = "TMA global_stride must be a multiple of previous stride";
+        return false;
+      }
+      if (desc.global_strides[d] < desc.global_dims[d]) {
+        err = "TMA global_stride must be >= global_dim";
+        return false;
+      }
     }
     desc.box_dims.resize(desc.rank);
     for (uint8_t d = 0; d < desc.rank; ++d) {
@@ -733,6 +741,10 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
         return false;
       }
     }
+    if (desc.element_strides[0] != 1) {
+      err = "TMA element_strides[0] must be 1";
+      return false;
+    }
     if (!r.ReadU8(desc.interleave, err)) return false;
     if (!r.ReadU8(desc.swizzle, err)) return false;
     if (!r.ReadU8(desc.l2_promotion, err)) return false;
@@ -740,6 +752,45 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     if (desc.interleave > 2 || (desc.interleave != 0 && desc.rank < 3) ||
         desc.swizzle > 3 || desc.l2_promotion > 3 || desc.float_oob_fill > 1) {
       err = "invalid TMA descriptor enum field";
+      return false;
+    }
+    if (desc.interleave == 2) {
+      for (uint64_t s : desc.global_strides) {
+        if ((s % 32) != 0) {
+          err = "TMA 32B interleave requires 32B-aligned global_strides";
+          return false;
+        }
+      }
+      if (desc.swizzle != 1) {
+        err = "TMA 32B interleave requires 32B swizzle";
+        return false;
+      }
+    } else if (desc.interleave == 0) {
+      const uint32_t inner_box_bytes =
+          desc.box_dims[0] * static_cast<uint32_t>(desc.element_byte_width);
+      if ((inner_box_bytes % 16) != 0) {
+        err = "TMA box_dims[0]*element_byte_width must be 16B-aligned";
+        return false;
+      }
+      if ((desc.swizzle == 1 && inner_box_bytes > 32) ||
+          (desc.swizzle == 2 && inner_box_bytes > 64) ||
+          (desc.swizzle == 3 && inner_box_bytes > 128)) {
+        err = "TMA inner box bytes exceed swizzle cap";
+        return false;
+      }
+    }
+    bool bound = false;
+    for (const auto& b : out.arg_bindings) {
+      if ((!desc.is_result && b.kind == KernelArgBindingKind::kOperand &&
+           b.value == desc.buffer_index) ||
+          (desc.is_result && b.kind == KernelArgBindingKind::kResult &&
+           b.value == desc.buffer_index)) {
+        bound = true;
+        break;
+      }
+    }
+    if (!bound) {
+      err = "TMA descriptor does not match any arg_binding";
       return false;
     }
     for (const auto& prev : out.tma_descriptors) {

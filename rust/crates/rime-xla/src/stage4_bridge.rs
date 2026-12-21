@@ -524,7 +524,13 @@ fn tma_spec_to_wire(
     spec: &TmaTiledSpec,
     element_byte_width: u8,
 ) -> Result<TmaDescriptorBinding, XlaError> {
-    let rank = usize::from(spec.rank);
+    if !(1..=5).contains(&spec.rank) {
+        return Err(XlaError::Verification(format!(
+            "TMA rank {} outside supported [1, 5]",
+            spec.rank
+        )));
+    }
+    let rank = spec.rank as usize;
     let mut global_dims = [0u64; 5];
     let mut global_strides = [0u64; 4];
     let mut box_dims = [0u32; 5];
@@ -537,10 +543,24 @@ fn tma_spec_to_wire(
     for i in 0..rank.saturating_sub(1) {
         global_strides[i] = spec.global_stride_bytes[i];
     }
+    let swizzle = match spec.swizzle {
+        TmaSwizzle::None => 0,
+        TmaSwizzle::B32 => 1,
+        TmaSwizzle::B64 => 2,
+        TmaSwizzle::B128 => 3,
+        TmaSwizzle::B128Atom32B
+        | TmaSwizzle::B128Atom32BFlip8B
+        | TmaSwizzle::B128Atom64B => {
+            return Err(XlaError::Verification(format!(
+                "TMA swizzle {:?} is not supported by XLA StreamExecutor TmaDescriptor",
+                spec.swizzle
+            )));
+        }
+    };
     let binding = TmaDescriptorBinding {
         is_result,
         buffer_index,
-        rank: spec.rank,
+        rank: spec.rank as u8,
         element_byte_width,
         global_dims,
         global_strides,
@@ -551,12 +571,7 @@ fn tma_spec_to_wire(
             TmaInterleave::B16 => 1,
             TmaInterleave::B32 => 2,
         },
-        swizzle: match spec.swizzle {
-            TmaSwizzle::None => 0,
-            TmaSwizzle::B32 => 1,
-            TmaSwizzle::B64 => 2,
-            TmaSwizzle::B128 => 3,
-        },
+        swizzle,
         l2_promotion: match spec.l2_promotion {
             TmaL2Promotion::None => 0,
             TmaL2Promotion::B64 => 1,

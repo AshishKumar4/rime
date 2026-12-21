@@ -31,6 +31,28 @@ use crate::wire::{
 };
 use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
 
+fn validate_reduction_param_bits(kind: ReductionKind, bits: u32) -> Result<(), String> {
+    let val = f32::from_bits(bits);
+    match kind {
+        ReductionKind::RmsNorm | ReductionKind::LayerNorm => {
+            if !val.is_finite() || val < 0.0 {
+                return Err("Reduction norm eps must be finite and non-negative".into());
+            }
+        }
+        ReductionKind::RowSoftmax => {
+            if !val.is_finite() {
+                return Err("Reduction softmax scale must be finite f32".into());
+            }
+        }
+        ReductionKind::RowSum | ReductionKind::RowMax => {
+            if bits != 0 {
+                return Err("Reduction rowsum/rowmax scalar param must be canonical zero".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Binary magic header for encoded Stage 4 family kernel plans (`"RXF4"`).
 pub const MAGIC_STAGE4_FAMILIES_PLAN: &[u8; 4] = b"RXF4";
 
@@ -467,9 +489,7 @@ impl Stage4FamilyPlan {
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
                 let param_f32_bits = cur.read_u32()?;
-                if !f32::from_bits(param_f32_bits).is_finite() {
-                    return Err(XlaError::Wire("Reduction scalar param must be finite f32".into()));
-                }
+                validate_reduction_param_bits(kind, param_f32_bits).map_err(XlaError::Wire)?;
                 Self::Reduction {
                     target_sm,
                     kind,
@@ -503,6 +523,11 @@ impl Stage4FamilyPlan {
                 let head_dim = cur.read_u32()?;
                 let stages = cur.read_u32()?;
                 let cluster_ctas = cur.read_u32()?;
+                if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+                    return Err(XlaError::Wire(
+                        "Attention backward does not support cluster_ctas > 1".into(),
+                    ));
+                }
                 let win_size = cur.read_u32()?;
                 let gqa_ratio = cur.read_u32()?;
                 let scale_log2e_bits = cur.read_u32()?;
@@ -655,19 +680,17 @@ fn build_family_plan(
                     .unwrap_or(0)
             };
             let param_f32 = match kind {
-                ReductionKind::RmsNorm | ReductionKind::LayerNorm => {
-                    let eps = attrs.take_req_f32("eps")?;
-                    if eps < 0.0 {
-                        return Err(XlaError::InvalidContract {
-                            composite: req.composite_name.clone(),
-                            detail: "reduction eps must be non-negative".into(),
-                        });
-                    }
-                    eps
-                }
+                ReductionKind::RmsNorm | ReductionKind::LayerNorm => attrs.take_req_f32("eps")?,
                 ReductionKind::RowSoftmax => attrs.take_req_f32("scale")?,
                 ReductionKind::RowSum | ReductionKind::RowMax => 0.0f32,
             };
+            let param_f32_bits = param_f32.to_bits();
+            validate_reduction_param_bits(kind, param_f32_bits).map_err(|detail| {
+                XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail,
+                }
+            })?;
             Stage4FamilyPlan::Reduction {
                 target_sm,
                 kind,
@@ -680,7 +703,7 @@ fn build_family_plan(
                 uses_pdl,
                 threads_per_block,
                 row_width_hint,
-                param_f32_bits: param_f32.to_bits(),
+                param_f32_bits,
             }
         }
         COMPOSITE_ATTENTION => {
@@ -713,6 +736,9 @@ fn build_family_plan(
             let head_dim = attrs.take_req_u32("head_dim")?;
             let stages = attrs.take_u32("stages", 2)?;
             let cluster_ctas = attrs.take_u32("cluster_ctas", 1)?;
+            if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+                return Ok(Err("Attention backward does not support cluster_ctas > 1".into()));
+            }
             let allow_nonportable_cluster = attrs.take_bool("allow_nonportable_cluster", false)?;
             let uses_cta_group_2 = attrs.take_bool("uses_cta_group_2", false)?;
             let softcap = attrs.take_bool("softcap", false)?;
@@ -1142,7 +1168,7 @@ mod tests {
             panic!("expected rowsum accepted");
         };
         let sum_compiled = compile_kernel(&CompileKernelRequest {
-            backend_config: sum_plan.backend_config,
+            backend_config: sum_plan.backend_config.clone(),
             target: h100,
             operands: vec![tensor(Dtype::F32, &[16, 256], true)],
             results: vec![tensor(Dtype::F32, &[16], true)],
@@ -1151,6 +1177,23 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
+        assert_eq!(sum_compiled.grid_dims, [16, 1, 1]);
+
+        // Tampered non-zero scalar on RowSum plan is rejected on decode/compile.
+        let mut bad_sum_plan = sum_plan.backend_config;
+        let slen = bad_sum_plan.len();
+        bad_sum_plan[slen - 4..].copy_from_slice(&(1.0f32).to_bits().to_le_bytes());
+        assert!(compile_kernel(&CompileKernelRequest {
+            backend_config: bad_sum_plan,
+            target: h100,
+            operands: vec![tensor(Dtype::F32, &[16, 256], true)],
+            results: vec![tensor(Dtype::F32, &[16], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .is_err());
+
         // RmsNorm with explicit eps + weight + FP8 row-quantize epilogue on H100.
         let rms_req = RegionPlanRequest {
             composite_name: COMPOSITE_REDUCTION.into(),
@@ -1175,7 +1218,7 @@ mod tests {
             panic!("expected rmsnorm+fp8 accepted");
         };
         let rms_compiled = compile_kernel(&CompileKernelRequest {
-            backend_config: rms_plan.backend_config,
+            backend_config: rms_plan.backend_config.clone(),
             target: h100,
             operands: vec![
                 tensor(Dtype::Bf16, &[16, 256], true),
@@ -1195,6 +1238,27 @@ mod tests {
             rms_compiled.arg_bindings.last(),
             Some(&KernelArgBinding::ScalarF32Bits((1e-5f32).to_bits()))
         );
+
+        // Tampered negative eps in RmsNorm plan is rejected by shared decoder validation.
+        let mut neg_eps_plan = rms_plan.backend_config;
+        let rlen = neg_eps_plan.len();
+        neg_eps_plan[rlen - 4..].copy_from_slice(&(-1.0f32).to_bits().to_le_bytes());
+        assert!(compile_kernel(&CompileKernelRequest {
+            backend_config: neg_eps_plan,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[16, 256], true),
+                tensor(Dtype::Bf16, &[256], true),
+            ],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[16, 256], true),
+                tensor(Dtype::F32, &[16], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .is_err());
 
         // Missing required eps on rmsnorm fails InvalidContract.
         let mut missing_eps = rms_req;
@@ -1351,6 +1415,16 @@ mod tests {
             scratch_dir: None,
         })
         .is_err());
+
+        // Backward attention with cluster_ctas > 1 is declined consistently instead of dropping cluster.
+        let mut clustered_bwd = bwd_req;
+        clustered_bwd
+            .attrs
+            .push(("cluster_ctas".into(), AttrValue::I64(2)));
+        assert!(matches!(
+            plan_region(&clustered_bwd),
+            Ok(PlanOutcome::Declined(_))
+        ));
     }
 
     #[test]

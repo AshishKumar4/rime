@@ -1094,6 +1094,12 @@ impl TmaDescriptorBinding {
                 )));
             }
         }
+        if self.element_strides[0] != 1 {
+            return Err(XlaError::Wire(format!(
+                "TMA element_strides[0]={} must be 1",
+                self.element_strides[0]
+            )));
+        }
         for i in 0..4 {
             if i + 1 < rank {
                 let s = self.global_strides[i];
@@ -1102,11 +1108,54 @@ impl TmaDescriptorBinding {
                         "TMA global_strides[{i}]={s} must be nonzero 16B-aligned < 2^40"
                     )));
                 }
+                if self.interleave == 2 && !s.is_multiple_of(32) {
+                    return Err(XlaError::Wire(format!(
+                        "TMA global_strides[{i}]={s} must be 32B-aligned for 32B interleave"
+                    )));
+                }
+                if i > 0 && !s.is_multiple_of(self.global_strides[i - 1]) {
+                    return Err(XlaError::Wire(format!(
+                        "TMA global_strides[{i}]={s} must be a multiple of global_strides[{}]={}",
+                        i - 1,
+                        self.global_strides[i - 1]
+                    )));
+                }
+                if s < self.global_dims[i] {
+                    return Err(XlaError::Wire(format!(
+                        "TMA global_strides[{i}]={s} must be >= global_dims[{i}]={}",
+                        self.global_dims[i]
+                    )));
+                }
             } else if self.global_strides[i] != 0 {
                 return Err(XlaError::Wire(format!(
                     "non-zero unused TMA stride slot {i} for rank {rank}"
                 )));
             }
+        }
+        let inner_box_bytes = self.box_dims[0] * u32::from(self.element_byte_width);
+        if self.interleave == 0 {
+            if !inner_box_bytes.is_multiple_of(16) {
+                return Err(XlaError::Wire(format!(
+                    "TMA box_dims[0]*element_byte_width ({inner_box_bytes}) must be a multiple of 16 when interleave is None"
+                )));
+            }
+            let max_swz = match self.swizzle {
+                1 => Some(32u32),
+                2 => Some(64u32),
+                3 => Some(128u32),
+                _ => None,
+            };
+            if let Some(cap) = max_swz
+                && inner_box_bytes > cap
+            {
+                return Err(XlaError::Wire(format!(
+                    "TMA box_dims[0]*element_byte_width ({inner_box_bytes}) exceeds swizzle cap {cap}"
+                )));
+            }
+        } else if self.interleave == 2 && self.swizzle != 1 {
+            return Err(XlaError::Wire(
+                "TMA 32B interleave requires 32B swizzle".into(),
+            ));
         }
         Ok(())
     }
@@ -1218,6 +1267,17 @@ impl CompileKernelResponse {
         w.write_u32(tma_count);
         for (i, desc) in self.tma_descriptors.iter().enumerate() {
             desc.validate()?;
+            let bound = self.arg_bindings.iter().any(|b| match *b {
+                KernelArgBinding::Operand(idx) => !desc.is_result && idx == desc.buffer_index,
+                KernelArgBinding::Result(idx) => desc.is_result && idx == desc.buffer_index,
+                _ => false,
+            });
+            if !bound {
+                return Err(XlaError::Wire(format!(
+                    "TMA descriptor (is_result={}, buffer_index={}) does not match any arg_binding",
+                    desc.is_result, desc.buffer_index
+                )));
+            }
             if self.tma_descriptors[..i].iter().any(|prev| {
                 prev.is_result == desc.is_result && prev.buffer_index == desc.buffer_index
             }) {
@@ -1357,6 +1417,17 @@ impl CompileKernelResponse {
                 float_oob_fill,
             };
             desc.validate()?;
+            let bound = arg_bindings.iter().any(|b| match *b {
+                KernelArgBinding::Operand(idx) => !desc.is_result && idx == desc.buffer_index,
+                KernelArgBinding::Result(idx) => desc.is_result && idx == desc.buffer_index,
+                _ => false,
+            });
+            if !bound {
+                return Err(XlaError::Wire(format!(
+                    "TMA descriptor (is_result={}, buffer_index={}) does not match any arg_binding",
+                    desc.is_result, desc.buffer_index
+                )));
+            }
             if tma_descriptors.iter().any(|prev| {
                 prev.is_result == desc.is_result && prev.buffer_index == desc.buffer_index
             }) {
@@ -1563,6 +1634,34 @@ mod tests {
         bad_interleave.element_strides = [1, 1, 0, 0, 0];
         bad_interleave.interleave = 1;
         assert!(bad_interleave.validate().is_err());
+
+        // StreamExecutor cross-field rejections: element_strides[0] != 1, swizzle cap exceeded,
+        // non-divisible outer stride, unaligned inner box bytes, 32B interleave mismatch, and
+        // TMA buffer_index absent from arg_bindings.
+        let mut bad_es0 = valid_tma;
+        bad_es0.element_strides[0] = 2;
+        assert!(bad_es0.validate().is_err());
+
+        let mut bad_swz_cap = valid_tma;
+        bad_swz_cap.swizzle = 1; // 32B swizzle cannot cover 64*2 = 128B box
+        assert!(bad_swz_cap.validate().is_err());
+
+        let mut bad_outer_stride = valid_tma;
+        bad_outer_stride.global_strides[1] = 32_784; // 16B-aligned but not a multiple of 128
+        assert!(bad_outer_stride.validate().is_err());
+
+        let mut bad_box_align = valid_tma;
+        bad_box_align.box_dims[0] = 6; // 6*2 = 12B, not 16B multiple
+        assert!(bad_box_align.validate().is_err());
+
+        let mut bad_32b_swz = valid_tma;
+        bad_32b_swz.interleave = 2;
+        bad_32b_swz.swizzle = 2;
+        assert!(bad_32b_swz.validate().is_err());
+
+        let mut orphan_tma = resp;
+        orphan_tma.tma_descriptors[0].buffer_index = 7;
+        assert!(orphan_tma.encode().is_err());
     }
 }
 

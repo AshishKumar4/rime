@@ -1955,9 +1955,11 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "bar.sync 0;".into(),
         "setp.eq.u32 %p_prod, %r_wg, 0;".into(),
         "@!%p_prod bra L_H_REC_CONSUMER;".into(),
-        // Producer warpgroup (`wg == 0`): shed registers (`setmaxnreg.dec`) and drive `stages`-deep
-        // TMA ring synchronized by `full_bar`/`empty_bar`. Exits cleanly with zero rejoin.
+        // Producer warpgroup (`wg == 0`): shed registers (`setmaxnreg.dec`), immediately retire all
+        // non-issuer threads (`tid != 0`) so delayed producer warps cannot deadlock on recycled
+        // `empty_bar` parity, then let thread 0 drive the `stages`-deep TMA ring.
         format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"),
+        "@!%p_w0 bra L_H_PROD_EXIT;".into(),
         "mov.u32 %r_chunk, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
         "mov.u32 %r_phase, 0;".into(),
@@ -1972,7 +1974,6 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_empty_bar], %r_phase;".into(),
         "@!%p_arr bra L_H_SPIN_EMPTY;".into(),
         "L_H_PROD_ISSUE:".into(),
-        "@!%p_w0 bra L_H_PROD_NEXT;".into(),
         "mul.lo.u32 %r_chunk_row, %r_chunk, %r_csize;".into(),
         format!("mad.lo.u32 %r_k_addr, %r_stage, {stage_stride}, %r_smem32;"),
         format!("add.u32 %r_k_addr, %r_k_addr, {header_bytes};"),
@@ -3053,5 +3054,41 @@ mod kani_proofs {
         {
             panic!("valid Blackwell BF16 InterChunkState recurrence spec must legalize (non-vacuity witness)");
         }
+    }
+
+    #[test]
+    fn hopper_recurrence_producer_retires_non_issuers_before_empty_poll() {
+        let spec = RecurrenceCodegenSpec {
+            symbol: "hopper_rec_ring_retire".into(),
+            target_sm: TargetSm::Sm90a,
+            stage: RecurrenceStage::InterChunkState,
+            decay: DecayKind::PerKeyDim,
+            delta_rule: true,
+            dtype: MmaDType::Bf16,
+            chunk_size: 64,
+            key_dim: 64,
+            value_block: 64,
+            stages: 2,
+            uses_pdl: false,
+            swizzle: SwizzleMode::B128,
+        };
+        let emitted = emit_recurrence_ptx(&spec).expect("Hopper recurrence emits");
+        let dec_idx = emitted
+            .ptx_text
+            .find("setmaxnreg.dec.sync.aligned.u32")
+            .expect("producer setmaxnreg.dec present");
+        let retire_idx = emitted
+            .ptx_text
+            .find("@!%p_w0 bra L_H_PROD_EXIT;")
+            .expect("non-issuer producer threads must retire immediately after setmaxnreg.dec");
+        let spin_idx = emitted
+            .ptx_text
+            .find("L_H_SPIN_EMPTY:")
+            .expect("empty barrier poll present");
+        assert!(dec_idx < retire_idx && retire_idx < spin_idx);
+        assert!(
+            !emitted.ptx_text.contains("@!%p_w0 bra L_H_PROD_NEXT;"),
+            "non-issuer producer threads must not enter L_H_SPIN_EMPTY"
+        );
     }
 }

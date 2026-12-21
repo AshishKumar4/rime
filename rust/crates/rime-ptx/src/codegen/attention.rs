@@ -312,6 +312,9 @@ pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttent
     if matches!(spec.mask, AttentionMask::SlidingWindow { window_size: 0 }) {
         return Err("sliding window_size must be >= 1".to_string());
     }
+    if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
+        return Err("Attention backward does not support cluster_ctas > 1".to_string());
+    }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) = spec
         .to_isa_request()
         .map_err(|e| format!("Attention ISA request derivation failed: {e:?}"))?;
@@ -2065,12 +2068,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     body.extend([
         "setp.eq.u32 %p_prod, %r_wg, 0;".into(),
         "@!%p_prod bra L_H_CONSUMER;".into(),
-        // Producer warpgroup (`wg == 0`): shed registers (`setmaxnreg.dec`), issue TMA Q once,
-        // then drive `stages`-deep async KV TMA ring synchronized by `full_bar`/`empty_bar`.
+        // Producer warpgroup (`wg == 0`): shed registers (`setmaxnreg.dec`), immediately retire all
+        // non-issuer threads (`tid != 0`) so delayed producer warps can never stall on a recycled
+        // `empty_bar` parity, then let thread 0 issue TMA Q once and drive the `stages`-deep KV ring.
         // Exits cleanly via `L_H_PROD_EXIT: ret;` with zero control-flow rejoin into consumer.
         format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"),
+        "@!%p_w0 bra L_H_PROD_EXIT;".into(),
         format!(
-            "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"
         ),
     ]);
     emit_tma_3d_atoms(
@@ -2099,7 +2104,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_empty_bar], %r_phase;".into(),
         "@!%p_arr bra L_H_SPIN_EMPTY;".into(),
         "L_H_PROD_ISSUE:".into(),
-        "@!%p_w0 bra L_H_PROD_NEXT;".into(),
         format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
         format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
         format!("add.u32 %r_v_addr, %r_k_addr, {kv_tile_bytes};"),
@@ -3187,5 +3191,50 @@ mod kani_proofs {
         {
             panic!("valid Blackwell 1-CTA BF16 FlashAttention backward spec must legalize (non-vacuity witness)");
         }
+    }
+
+    #[test]
+    fn hopper_producer_retires_non_issuers_before_empty_poll_and_bwd_rejects_cluster() {
+        let fwd_spec = AttentionCodegenSpec {
+            symbol: "hopper_attn_ring_retire".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+        };
+        let emitted = emit_attention_ptx(&fwd_spec).expect("Hopper full attention emits");
+        let dec_idx = emitted
+            .ptx_text
+            .find("setmaxnreg.dec.sync.aligned.u32")
+            .expect("producer setmaxnreg.dec present");
+        let retire_idx = emitted
+            .ptx_text
+            .find("@!%p_w0 bra L_H_PROD_EXIT;")
+            .expect("non-issuer producer threads must retire immediately after setmaxnreg.dec");
+        let spin_idx = emitted
+            .ptx_text
+            .find("L_H_SPIN_EMPTY:")
+            .expect("empty barrier poll present");
+        assert!(dec_idx < retire_idx && retire_idx < spin_idx);
+        assert!(
+            !emitted.ptx_text.contains("@!%p_w0 bra L_H_PROD_NEXT;"),
+            "non-issuer producer threads must not enter L_H_SPIN_EMPTY"
+        );
+
+        let mut bwd_clustered = fwd_spec;
+        bwd_clustered.direction = AttentionDirection::BackwardDkvDq;
+        bwd_clustered.cluster_ctas = 2;
+        assert!(emit_attention_ptx(&bwd_clustered).is_err());
     }
 }
