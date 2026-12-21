@@ -15,7 +15,7 @@ use rime_ptx::codegen::abi::{
     FormalKernelAbi, FormalParamRole, FormalTmaExpectation, GridDimRule, ScalarParamRule,
     eval_scalar_param_rule, validate_stage4_launch_against_abi,
 };
-use rime_ptx::codegen::attention::AttentionMask;
+use rime_ptx::codegen::attention::{AttentionHardwareFacts, AttentionMask};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{
@@ -1010,6 +1010,25 @@ pub(crate) fn validate_attention_scale_softcap_bits(
         )),
         (false, None) => Ok(()),
     }
+}
+
+/// Builds target-bound `AttentionHardwareFacts` honoring nonzero `smem_per_block_optin` and
+/// `sm_count` ceilings from XLA's `DeviceTarget`. Shared by prefill (`stage4_families`) and
+/// FlashDecoding/QSA (`stage4_attention`).
+pub(crate) fn effective_attention_facts(
+    target_sm: TargetSm,
+    max_smem_bytes: u32,
+    sm_count: u32,
+) -> Result<AttentionHardwareFacts, String> {
+    let mut facts = AttentionHardwareFacts::for_sm(target_sm)
+        .map_err(|err| format!("unsupported attention target {target_sm}: {err:?}"))?;
+    if max_smem_bytes > 0 {
+        facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
+    }
+    if sm_count > 0 {
+        facts.multiprocessors = sm_count.clamp(1, 4096);
+    }
+    Ok(facts)
 }
 
 /// Validates composite version, target SM mapping, and driver minimum PTX ISA at plan time.

@@ -6,18 +6,17 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionHardwareFacts, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    FlashDecodeSpec, QsaAttentionSpec, emit_flash_decode_merge_ptx_with_facts,
-    emit_flash_decode_split_kv_ptx_with_facts, emit_qsa_attention_bwd_ptx_with_facts,
-    emit_qsa_attention_fwd_ptx_with_facts,
+    AttentionMask, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
+    emit_flash_decode_merge_ptx_with_facts, emit_flash_decode_split_kv_ptx_with_facts,
+    emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
-    check_compile_target, check_plan_target, finalize_stage4_compile, finalize_stage4_plan,
-    io_dtype_from_u8, io_dtype_to_u8, parse_attention_mask_attr,
+    check_compile_target, check_plan_target, effective_attention_facts, finalize_stage4_compile,
+    finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, parse_attention_mask_attr,
     parse_attention_scale_softcap_attrs, validate_attention_scale_softcap_bits,
     wire_dtype_to_io_dtype,
 };
@@ -91,22 +90,6 @@ fn dim_to_u32(val: u64, label: &str) -> Result<u32, String> {
         return Err(format!("{label} must be positive"));
     }
     u32::try_from(val).map_err(|_| format!("{label}={val} exceeds u32::MAX"))
-}
-
-fn effective_attention_facts(
-    target_sm: TargetSm,
-    max_smem_bytes: u32,
-    sm_count: u32,
-) -> Result<AttentionHardwareFacts, String> {
-    let mut facts = AttentionHardwareFacts::for_sm(target_sm)
-        .map_err(|err| format!("unsupported attention target {target_sm}: {err:?}"))?;
-    if max_smem_bytes > 0 {
-        facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
-    }
-    if sm_count > 0 {
-        facts.multiprocessors = sm_count.clamp(1, 4096);
-    }
-    Ok(facts)
 }
 
 /// Canonical lossless plan record persisted in `RXA4` backend configs (every field is encoded and

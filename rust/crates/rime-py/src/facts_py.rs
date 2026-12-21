@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyMapping, PyTuple};
 
 use rime_facts::bounds::{
     select_candidates, CandidateSelection, ResidualCalibrator, ResidualCell, ResidualEstimate,
@@ -2925,6 +2925,156 @@ impl PyTargetHandle {
 
     fn __hash__(&self) -> u64 {
         self.semantic_hash
+    }
+
+    #[classattr]
+    const STATE_SCHEMA_VERSION: u32 = 1;
+
+    /// Returns a schema-versioned named state dictionary covering every field of this target
+    /// (including provenance and provenance_deps), eliminating positional tuple coupling.
+    fn to_state_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.priced.spec();
+        let deps = PyList::empty(py);
+        for dep in self.provenance_deps.iter() {
+            deps.append(dep.as_str().as_ref())?;
+        }
+        let d = PyDict::new(py);
+        d.set_item("schema_version", Self::STATE_SCHEMA_VERSION)?;
+        d.set_item("generation", s.generation.as_str())?;
+        d.set_item("device_kind", s.device_kind.as_str())?;
+        d.set_item("shared_limit", s.shared_limit)?;
+        d.set_item("dense_peaks", self.dense_peaks(py)?)?;
+        d.set_item("aliases", s.aliases.clone())?;
+        d.set_item("multiprocessors", s.multiprocessors.map(NonZeroU32::get))?;
+        d.set_item("clock_hz", s.clock_hz)?;
+        d.set_item("memory_bandwidth", s.memory_bandwidth)?;
+        d.set_item("memory", s.memory)?;
+        d.set_item("l2_bytes", s.l2_bytes)?;
+        d.set_item("l2_partitions", s.l2_partitions)?;
+        d.set_item("measured", self.measured(py)?)?;
+        d.set_item("clocked", self.clocked(py)?)?;
+        d.set_item("int8_triton_gemm", s.int8_triton_gemm)?;
+        d.set_item("triton_gemm_fusions", s.triton_gemm_fusions)?;
+        d.set_item("dot_merger", s.dot_merger)?;
+        d.set_item("vmem_rate", s.vmem_rate)?;
+        d.set_item("compile_topology", s.compile_topology.as_deref())?;
+        d.set_item("host_links", self.host_links(py)?)?;
+        d.set_item("provenance", self.provenance(py)?)?;
+        d.set_item("provenance_deps", deps)?;
+        Ok(d)
+    }
+
+    /// Reconstructs and validates a `TargetHandle` from a named state mapping produced by
+    /// `to_state_dict()` (rejecting unknown keys and unsupported `schema_version` values).
+    #[staticmethod]
+    fn from_state_dict<'py>(state: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if state.downcast::<PyMapping>().is_err() {
+            return Err(PyTypeError::new_err(
+                "TargetHandle.from_state_dict() expects a mapping",
+            ));
+        }
+        let mut generation: Option<String> = None;
+        let mut device_kind: Option<String> = None;
+        let mut shared_limit: Option<i64> = None;
+        let mut dense_peaks: Option<Bound<'py, PyAny>> = None;
+        let mut aliases: Vec<String> = Vec::new();
+        let mut multiprocessors: Option<NonZeroU32> = None;
+        let mut clock_hz: Option<f64> = None;
+        let mut memory_bandwidth: Option<f64> = None;
+        let mut memory: Option<i64> = None;
+        let mut l2_bytes: Option<i64> = None;
+        let mut l2_partitions: Option<i64> = None;
+        let mut measured: Option<Bound<'py, PyAny>> = None;
+        let mut clocked: Option<Bound<'py, PyAny>> = None;
+        let mut int8_triton_gemm = false;
+        let mut triton_gemm_fusions = true;
+        let mut dot_merger = false;
+        let mut vmem_rate: Option<f64> = None;
+        let mut compile_topology: Option<String> = None;
+        let mut host_links: Option<Bound<'py, PyAny>> = None;
+        let mut provenance: Option<Vec<PyProvenanceRow>> = None;
+        let mut provenance_deps: Option<Vec<String>> = None;
+
+        for pair in state.call_method0("items")?.try_iter()? {
+            let (k, v): (String, Bound<'py, PyAny>) = pair?.extract()?;
+            match k.as_str() {
+                "schema_version" => {
+                    if v.is_instance_of::<PyBool>() {
+                        return Err(PyValueError::new_err(
+                            "TargetHandle state 'schema_version' must be an int, not bool",
+                        ));
+                    }
+                    let ver: u32 = v.extract()?;
+                    if ver != Self::STATE_SCHEMA_VERSION {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported TargetHandle state schema_version {ver} (expected {})",
+                            Self::STATE_SCHEMA_VERSION
+                        )));
+                    }
+                }
+                "generation" => generation = Some(v.extract()?),
+                "device_kind" => device_kind = Some(v.extract()?),
+                "shared_limit" => shared_limit = v.extract()?,
+                "dense_peaks" => dense_peaks = (!v.is_none()).then_some(v),
+                "aliases" => {
+                    aliases = if v.is_none() {
+                        Vec::new()
+                    } else {
+                        v.extract()?
+                    };
+                }
+                "multiprocessors" => multiprocessors = v.extract()?,
+                "clock_hz" => clock_hz = v.extract()?,
+                "memory_bandwidth" => memory_bandwidth = v.extract()?,
+                "memory" => memory = v.extract()?,
+                "l2_bytes" => l2_bytes = v.extract()?,
+                "l2_partitions" => l2_partitions = v.extract()?,
+                "measured" => measured = (!v.is_none()).then_some(v),
+                "clocked" => clocked = (!v.is_none()).then_some(v),
+                "int8_triton_gemm" => int8_triton_gemm = v.extract()?,
+                "triton_gemm_fusions" => triton_gemm_fusions = v.extract()?,
+                "dot_merger" => dot_merger = v.extract()?,
+                "vmem_rate" => vmem_rate = v.extract()?,
+                "compile_topology" => compile_topology = v.extract()?,
+                "host_links" => host_links = (!v.is_none()).then_some(v),
+                "provenance" => provenance = v.extract()?,
+                "provenance_deps" => provenance_deps = v.extract()?,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "TargetHandle.from_state_dict() got unexpected key {other:?}"
+                    )));
+                }
+            }
+        }
+        let generation = generation.ok_or_else(|| {
+            PyValueError::new_err("TargetHandle state dict missing required key 'generation'")
+        })?;
+        let device_kind = device_kind.ok_or_else(|| {
+            PyValueError::new_err("TargetHandle state dict missing required key 'device_kind'")
+        })?;
+        Self::new(
+            generation,
+            device_kind,
+            shared_limit,
+            dense_peaks.as_ref(),
+            aliases,
+            multiprocessors,
+            clock_hz,
+            memory_bandwidth,
+            memory,
+            l2_bytes,
+            l2_partitions,
+            measured.as_ref(),
+            clocked.as_ref(),
+            int8_triton_gemm,
+            triton_gemm_fusions,
+            dot_merger,
+            vmem_rate,
+            compile_topology,
+            host_links.as_ref(),
+            provenance,
+            provenance_deps,
+        )
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {

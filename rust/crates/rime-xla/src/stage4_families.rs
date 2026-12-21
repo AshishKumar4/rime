@@ -7,8 +7,10 @@
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
+    AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest,
+    AttentionScheduleKind, derive_attention_plan, emit_attention_ptx,
 };
+use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
     DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
@@ -20,8 +22,8 @@ use rime_ptx::codegen::reduction::{
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
-    check_compile_target, check_plan_target, finalize_stage4_compile, finalize_stage4_plan,
-    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    check_compile_target, check_plan_target, effective_attention_facts, finalize_stage4_compile,
+    finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_swizzle_str,
     swizzle_from_u8, swizzle_to_u8, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
     wire_dtype_to_mma_dtype,
@@ -661,27 +663,171 @@ fn build_family_plan(
                 Ok(m) => m,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let block_q = attrs.take_req_u32("block_q")?;
-            let block_kv = attrs.take_req_u32("block_kv")?;
-            let head_dim = attrs.take_req_u32("head_dim")?;
-            let stages = attrs.take_u32("stages", 2)?;
+            let req_block_q = attrs.take_u32("block_q", 0)?;
+            let req_block_kv = attrs.take_u32("block_kv", 0)?;
+            let req_head_dim = attrs.take_u32("head_dim", 0)?;
+            let req_stages = attrs.take_u32("stages", 0)?;
             let cluster_ctas = attrs.take_u32("cluster_ctas", 1)?;
-            if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
-                return Ok(Err("Attention backward does not support cluster_ctas > 1".into()));
-            }
             let allow_nonportable_cluster = attrs.take_bool("allow_nonportable_cluster", false)?;
             let uses_cta_group_2 = attrs.take_bool("uses_cta_group_2", false)?;
-            let gqa_ratio = attrs.take_u32("gqa_ratio", 1)?;
-            let swizzle = match attrs.take_str("swizzle")? {
-                None => SwizzleMode::B128,
+            let req_gqa_ratio = attrs.take_u32("gqa_ratio", 0)?;
+            let req_swizzle = match attrs.take_str("swizzle")? {
+                None => None,
                 Some(s) => match parse_swizzle_str(s) {
-                    Ok(sw) => sw,
+                    Ok(sw) => Some(sw),
                     Err(msg) => return Ok(Err(msg)),
                 },
             };
             let (softcap, scale_log2e_bits, softcap_val_bits) =
                 parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
-            Stage4FamilyPlan::Attention {
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
+            if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+                return Ok(Err(
+                    "Attention backward does not support cluster_ctas > 1".into(),
+                ));
+            }
+            if req.operands.len() < 3
+                || req.operands[0].dims.len() != 3
+                || req.operands[1].dims.len() != 3
+                || req.operands[2].dims.len() != 3
+            {
+                return Ok(Err(
+                    "rime.attention requires rank-3 Q [BH_q, S_q, D], K [BH_kv, S_kv, D], V [BH_kv, S_kv, D]"
+                        .into(),
+                ));
+            }
+            let (Ok(bh_q), Ok(seq_q), Ok(q_head_dim)) = (
+                u32::try_from(req.operands[0].dims[0]),
+                u32::try_from(req.operands[0].dims[1]),
+                u32::try_from(req.operands[0].dims[2]),
+            ) else {
+                return Ok(Err("rime.attention Q dimensions exceed u32::MAX".into()));
+            };
+            let (Ok(bh_kv), Ok(seq_kv)) = (
+                u32::try_from(req.operands[1].dims[0]),
+                u32::try_from(req.operands[1].dims[1]),
+            ) else {
+                return Ok(Err("rime.attention K dimensions exceed u32::MAX".into()));
+            };
+            if bh_q == 0 || seq_q == 0 || q_head_dim == 0 || bh_kv == 0 || seq_kv == 0 {
+                return Ok(Err("rime.attention operand dimensions must be positive".into()));
+            }
+            let head_dim = if req_head_dim > 0 {
+                if req_head_dim != q_head_dim {
+                    return Ok(Err(format!(
+                        "rime.attention head_dim={req_head_dim} does not match Q dim 2 ({q_head_dim})"
+                    )));
+                }
+                req_head_dim
+            } else {
+                q_head_dim
+            };
+            let gqa_ratio = if req_gqa_ratio > 0 {
+                if bh_kv.checked_mul(req_gqa_ratio) != Some(bh_q) {
+                    return Ok(Err(format!(
+                        "rime.attention gqa_ratio={req_gqa_ratio} disagrees with Q/KV batch-heads ({bh_q}/{bh_kv})"
+                    )));
+                }
+                req_gqa_ratio
+            } else if bh_q.is_multiple_of(bh_kv) {
+                bh_q / bh_kv
+            } else {
+                return Ok(Err(format!(
+                    "rime.attention Q batch-heads {bh_q} not divisible by KV batch-heads {bh_kv}"
+                )));
+            };
+
+            let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
+                if req_block_q == 0 || req_block_kv == 0 || req_stages == 0 || req_swizzle.is_none()
+                {
+                    let facts = match effective_attention_facts(
+                        target_sm,
+                        req.target.smem_per_block_optin,
+                        req.target.sm_count,
+                    ) {
+                        Ok(f) => f,
+                        Err(reason) => return Ok(Err(reason)),
+                    };
+                    let plan_req = AttentionPlanRequest {
+                        kind: match direction {
+                            AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
+                            AttentionDirection::BackwardDkvDq => {
+                                AttentionScheduleKind::PrefillBackward
+                            }
+                        },
+                        dtype,
+                        batch: 1,
+                        seq_q,
+                        seq_kv,
+                        num_q_heads: bh_q,
+                        num_kv_heads: bh_kv,
+                        head_dim,
+                        value_dim: head_dim,
+                        page_size: 0,
+                        mask,
+                        softcap,
+                        has_sinks: false,
+                        has_doc_ids: false,
+                        accurate: false,
+                        uses_pdl,
+                        requested_block_q: req_block_q,
+                        requested_block_kv: req_block_kv,
+                        requested_stages: req_stages,
+                        requested_splits: 1,
+                    };
+                    let derived = match derive_attention_plan(plan_req, facts) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return Ok(Err(format!(
+                                "Stage 4 prefill attention planner declined: {err:?}"
+                            )));
+                        }
+                    };
+                    (
+                        derived.block_q,
+                        derived.block_kv,
+                        derived.stages,
+                        req_swizzle.unwrap_or(derived.swizzle),
+                    )
+                } else {
+                    (
+                        req_block_q,
+                        req_block_kv,
+                        req_stages,
+                        req_swizzle.unwrap(),
+                    )
+                }
+            } else {
+                if req_block_q == 0 || req_block_kv == 0 {
+                    return Ok(Err(
+                        "clustered or 2-CTA rime.attention requires explicit block_q and block_kv"
+                            .into(),
+                    ));
+                }
+                let sw = match req_swizzle {
+                    Some(sw) => sw,
+                    None => {
+                        let facts = match effective_attention_facts(
+                            target_sm,
+                            req.target.smem_per_block_optin,
+                            req.target.sm_count,
+                        ) {
+                            Ok(f) => f,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+                        derive_gemm_swizzle(facts.family, dtype, head_dim)
+                    }
+                };
+                (
+                    req_block_q,
+                    req_block_kv,
+                    if req_stages > 0 { req_stages } else { 2 },
+                    sw,
+                )
+            };
+            return Ok(Ok(Stage4FamilyPlan::Attention {
                 target_sm,
                 direction,
                 dtype,
@@ -699,7 +845,7 @@ fn build_family_plan(
                 swizzle,
                 scale_log2e_bits,
                 softcap_val_bits,
-            }
+            }));
         }
         COMPOSITE_RECURRENCE => {
             let Some(dtype) = req.operands.first().and_then(|t| wire_dtype_to_mma_dtype(t.dtype))
@@ -1267,5 +1413,159 @@ mod tests {
             plan_region(&tight_req),
             Ok(PlanOutcome::Declined(_))
         ));
+    }
+
+    #[test]
+    fn stage4_attention_autoderives_tiles_gqa_swizzle_and_tight_smem() {
+        let b300 = target(10, 3, true, 232_448, 8);
+        let h100 = target(9, 0, true, 232_448, 6);
+        let a100 = target(8, 0, false, 166_912, 4);
+
+        // 1. Zero manual tile/swizzle/gqa attrs on B300 GQA-4x forward attention.
+        let gqa_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[8, 256, 64], laid),
+                tensor(Dtype::Bf16, &[2, 256, 64], laid),
+                tensor(Dtype::Bf16, &[2, 256, 64], laid),
+            ]
+        };
+        let gqa_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[8, 256, 64], laid),
+                tensor(Dtype::F32, &[8, 256], laid),
+            ]
+        };
+        let b300_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b300,
+            operands: gqa_ops(false),
+            results: gqa_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(b300_plan) = plan_region(&b300_req).unwrap() else {
+            panic!("expected auto-derived B300 GQA-4x attention accepted");
+        };
+        let Stage4FamilyPlan::Attention {
+            block_q,
+            block_kv,
+            head_dim,
+            stages,
+            gqa_ratio,
+            swizzle,
+            ..
+        } = Stage4FamilyPlan::decode(&b300_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert_eq!((block_q, block_kv, head_dim, stages, gqa_ratio, swizzle), (128, 64, 64, 2, 4, SwizzleMode::B128));
+        let b300_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: b300_plan.backend_config,
+            target: b300,
+            operands: gqa_ops(true),
+            results: gqa_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(b300_compiled.tma_descriptors.len(), 3);
+
+        // 2. Zero manual tile/swizzle attrs on A100 derives SwizzleMode::None (no TMA).
+        let mut a100_req = b300_req.clone();
+        a100_req.target = a100;
+        let PlanOutcome::Accepted(a100_plan) = plan_region(&a100_req).unwrap() else {
+            panic!("expected auto-derived A100 GQA-4x attention accepted");
+        };
+        let Stage4FamilyPlan::Attention {
+            block_q: a_bq,
+            block_kv: a_bkv,
+            gqa_ratio: a_gqa,
+            swizzle: a_sw,
+            ..
+        } = Stage4FamilyPlan::decode(&a100_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert_eq!((a_bq, a_bkv, a_gqa, a_sw), (64, 64, 4, SwizzleMode::None));
+        let a100_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: a100_plan.backend_config,
+            target: a100,
+            operands: gqa_ops(true),
+            results: gqa_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert!(a100_compiled.tma_descriptors.is_empty());
+
+        // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
+        //    instead of failing on default 2-stage 64x64 SMEM.
+        let d128_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[4, 256, 128], laid),
+                tensor(Dtype::Bf16, &[4, 256, 128], laid),
+                tensor(Dtype::Bf16, &[4, 256, 128], laid),
+            ]
+        };
+        let d128_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[4, 256, 128], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
+            ]
+        };
+        let h100_full = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: d128_ops(false),
+            results: d128_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.088_388_35)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(full_plan) = plan_region(&h100_full).unwrap() else {
+            panic!("expected full H100 D=128 accepted");
+        };
+        let full_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: full_plan.backend_config,
+            target: h100,
+            operands: d128_ops(true),
+            results: d128_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        // Tighten opt-in SMEM strictly below the full-budget plan's SMEM so the auto-planner
+        // must step down (e.g. smaller block_kv or stages=1) and still succeed.
+        let tighter_limit = full_compiled.shared_memory_bytes - 4096;
+        let h100_tight = target(9, 0, true, tighter_limit, 6);
+        let mut tight_req = h100_full;
+        tight_req.target = h100_tight;
+        let PlanOutcome::Accepted(tight_plan) = plan_region(&tight_req).unwrap() else {
+            panic!("expected H100 D=128 under tighter SMEM {tighter_limit} B to step down and succeed");
+        };
+        let tight_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: tight_plan.backend_config,
+            target: h100_tight,
+            operands: d128_ops(true),
+            results: d128_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert!(tight_compiled.shared_memory_bytes <= tighter_limit);
+        assert!(tight_compiled.shared_memory_bytes < full_compiled.shared_memory_bytes);
     }
 }
