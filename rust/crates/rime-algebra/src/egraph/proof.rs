@@ -1279,27 +1279,19 @@ impl<'a> CertEmitter<'a> {
         let Some(canon) = self.resolve_node_canon_class(node, orig) else {
             return Ok(None);
         };
-        let dt_rows = &self.egraph.funcs[FuncId::Dtype as usize].rows;
-        let mut matched: Option<(u32, u32, T)> = None;
-        for row in dt_rows {
-            if !row.alive || row.cols.vals[0] != canon as Val {
-                continue;
-            }
-            let Some(dt_str) = self.egraph.strings.get(row.out as usize) else {
-                continue;
-            };
-            if let Some(payload) = matcher(dt_str.as_str()) {
-                let wid = row.witness_id;
-                let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
-                matched = Some((wid, e_w, payload));
-                if self.enode_to_node.get(&e_w) == Some(&node) {
-                    break;
-                }
-            }
-        }
-        let Some((wid, e_w, payload)) = matched else {
+        let Some((out_val, wid)) = self
+            .egraph
+            .lookup_func_with_witness(FuncId::Dtype, &[canon as Val])
+        else {
             return Ok(None);
         };
+        let Some(dt_str) = self.egraph.strings.get(out_val as usize) else {
+            return Ok(None);
+        };
+        let Some(payload) = matcher(dt_str.as_str()) else {
+            return Ok(None);
+        };
+        let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
         let mut dt_step = self.emit_fact_witness(wid)?;
         let w_node = self.lower_enode(e_w)?;
         let orig_out = self.egraph.fact_witnesses[wid as usize]
@@ -1334,20 +1326,16 @@ impl<'a> CertEmitter<'a> {
             return Ok(None);
         };
         let pos_tbl = &self.egraph.rels[RelId::Positive as usize];
-        let mut found_wid: Option<(u32, u32)> = None;
-        for row in &pos_tbl.rows {
-            if row.alive && row.cols.vals[0] == canon as Val {
-                let wid = row.witness_id;
-                let orig_e = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
-                found_wid = Some((wid, orig_e));
-                if self.enode_to_node.get(&orig_e) == Some(&node) {
-                    break;
-                }
-            }
-        }
-        let Some((wid, e_w)) = found_wid else {
+        let key = TupleKey::from_slice(&[canon as Val]);
+        let Some(&row_idx) = pos_tbl.key_to_row.get(&key) else {
             return Ok(None);
         };
+        let row = &pos_tbl.rows[row_idx];
+        if !row.alive {
+            return Ok(None);
+        }
+        let wid = row.witness_id;
+        let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
         let mut pos_step = self.emit_fact_witness(wid)?;
         let w_node = self.lower_enode(e_w)?;
         let mut exact_ok = w_node == node;
@@ -5383,11 +5371,16 @@ mod tests {
         use crate::egraph::bridge::{NativePricingFacts, build_native_priced_term_graph};
         use crate::egraph::compile::builtin_term_rulesets;
         use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
-        use crate::pricing::{LeafSpec, ParamSpec, PriceSchedule, RegionPriceSpec};
+        use crate::pricing::{
+            LeafPriceInfo, ParamPriceInfo, PriceSchedule, RegionPriceSpec, ShapedParamKind,
+        };
         use crate::validate::kernel::{
             Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim, ReducePrim, ShapedPrim,
             UnaryPrim,
         };
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::op_work::FormsTable;
+        use rime_facts::work::PricedTarget;
 
         // 1. Positive witness: tie-count denominator `div(num, sum(convert(eq(abs(x), reshape(m_in)), f32)))`
         //    under `InputUnion(max(abs(x)), m_in)` where extraction substitutes `max(abs(x))` for
@@ -5511,7 +5504,8 @@ mod tests {
             .unwrap();
         sess.set_fact(FuncId::Shape, &[TypedArg::Term(out_div)], &TypedArg::IntVec(vec![64]))
             .unwrap();
-        sess.set_root(FuncId::RimeRoot, "main", out_div).unwrap();
+        sess.bind_named_root_enode(FuncId::RimeRoot, "main", Sort::Term, out_div, out_div_e)
+            .unwrap();
         assert!(sess.union_premise(Sort::Term, max_abs, m_in).unwrap());
 
         let term_rs = builtin_term_rulesets();
@@ -5526,68 +5520,76 @@ mod tests {
             &mut buf,
         );
 
-        let mut leaf_specs = BTreeMap::new();
-        leaf_specs.insert(
-            0,
-            LeafSpec {
-                shape: vec![64, 48],
-                dtype: "float32".into(),
-                itemsize: 4,
-                outside_work: None,
-            },
-        );
-        leaf_specs.insert(
-            1,
-            LeafSpec {
-                shape: vec![64],
-                dtype: "float32".into(),
-                itemsize: 4,
-                outside_work: None,
-            },
-        );
-        leaf_specs.insert(
-            2,
-            LeafSpec {
-                shape: vec![64],
-                dtype: "float32".into(),
-                itemsize: 4,
-                outside_work: None,
-            },
-        );
-        let mk_param = |name: &str, kind: &str, sym: &str, axes: Vec<i64>, cast: Option<&str>, shaped: Option<(&str, Vec<i64>)>| {
-            ParamSpec {
-                prim_name: name.into(),
-                prim_kind: kind.into(),
-                prim_symbol: sym.into(),
-                reduce_axes: axes,
-                convert_new_dtype: cast.map(str::to_owned),
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                product: None,
-                shaped_kind: shaped.map(|(k, _)| k.to_owned()),
-                shaped_dims: shaped.map(|(_, d)| d).unwrap_or_default(),
-                shaped_axes: Vec::new(),
-            }
+        let target = PricedTarget::new(target_by_generation("sm90").expect("sm90 target"))
+            .expect("valid sm90 target");
+        let leaves = BTreeMap::from([
+            (
+                0,
+                LeafPriceInfo {
+                    shape: vec![64, 48],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            ),
+            (
+                1,
+                LeafPriceInfo {
+                    shape: vec![64],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            ),
+            (
+                2,
+                LeafPriceInfo {
+                    shape: vec![64],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            ),
+        ]);
+        let mk_param = |name: &str,
+                        reg: Option<(&str, &str)>,
+                        axes: Vec<usize>,
+                        cast: Option<&str>,
+                        shaped_kind: ShapedParamKind,
+                        shaped_dims: Vec<usize>| ParamPriceInfo {
+            prim_name: name.into(),
+            registered_op: reg.map(|(k, s)| (k.into(), s.into())),
+            op_checked: reg.is_some(),
+            reduce_axes: axes,
+            convert_new_dtype: cast.map(str::to_owned),
+            reduce_precision_bits: None,
+            int_pow_exponent: None,
+            product: None,
+            shaped_kind,
+            shaped_dims,
+            shaped_axes: Vec::new(),
         };
         let price_spec = RegionPriceSpec {
-            target: rime_facts::TargetHandle::for_name("NVIDIA H100 80GB HBM3").unwrap(),
+            target,
             schedule: PriceSchedule::Fused,
             stable: false,
-            leaf_specs,
+            forbid_derivation_markers: false,
+            forms_table: FormsTable::None,
+            leaves,
             params: vec![
-                mk_param("abs", "unary", "abs", vec![], None, None),
-                mk_param("reduce_max", "reduction", "max", vec![1], None, None),
-                mk_param("reshape", "shape", "reshape", vec![], None, Some(("reshape", vec![64, 1]))),
-                mk_param("eq", "comparison", "eq", vec![], None, None),
-                mk_param("convert_element_type", "cast", "convert_element_type", vec![], Some("float32"), None),
-                mk_param("reduce_sum", "reduction", "sum", vec![1], None, None),
-                mk_param("div", "binary", "div", vec![], None, None),
+                mk_param("abs", Some(("unary", "abs")), vec![], None, ShapedParamKind::Other, vec![]),
+                mk_param("reduce_max", Some(("reduction", "max")), vec![1], None, ShapedParamKind::Other, vec![]),
+                mk_param("reshape", None, vec![], None, ShapedParamKind::Reshape, vec![64, 1]),
+                mk_param("eq", Some(("comparison", "eq")), vec![], None, ShapedParamKind::Other, vec![]),
+                mk_param("convert_element_type", None, vec![], Some("float32"), ShapedParamKind::Other, vec![]),
+                mk_param("reduce_sum", Some(("reduction", "sum")), vec![1], None, ShapedParamKind::Other, vec![]),
+                mk_param("div", Some(("binary", "div")), vec![], None, ShapedParamKind::Other, vec![]),
             ],
-            literals: Vec::new(),
+            literals: Some(Vec::new()),
             expected_roots: None,
             states: Vec::new(),
-            rescaled_ops: Vec::new(),
             allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
         let facts = NativePricingFacts::from_egraph(&sess.egraph);
         let bundle =
@@ -5822,57 +5824,65 @@ mod tests {
     }
 
     #[test]
-    fn commuted_mul_synth_ctor_bridges_without_comparing_disconnected_children() {
-        use crate::egraph::compile::{builtin_derive_rulesets, builtin_term_rulesets};
+    fn commuted_nested_synth_ctor_bridges_without_comparing_disconnected_children() {
+        use crate::egraph::compile::builtin_term_rulesets;
         use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
         use crate::validate::kernel::{Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim};
 
-        // Reproduces the exact `chunked_covariance` nested congruent-hit failure mode:
-        // 1. Pre-create `add(mul(sb, sa), sc)` (whose child-0 OrigENode is `mul(sb, sa)`) and
-        //    merge `mul(sa, sb)` into `mul(sb, sa)` via `rs_identities` (`mul` commutativity),
-        //    keeping `a`/`sa` and `b`/`sb` in disconnected e-classes.
-        // 2. Distribute `stepped(add(mul(a, b), c))` via `rs_phase_distribute` + `rs_identities`,
-        //    synthesizing `SynthCtor(Add, [SynthCtor(Mul, [stepped(a), stepped(b)]), stepped(c)])`
-        //    which hits `ENode(add(mul(sb, sa), sc))` by congruence on the outer `Add`.
-        //    Recursing to child 0 bridges `SynthCtor(Mul, [sa, sb])` against `ENode(mul(sb, sa))`:
-        //    checking child classes must route through `find_enode_for_synth_in_class` + the
-        //    commutativity edge rather than invoking `prove_enodes_equal(sa, sb)`.
+        // Reproduces the exact nested congruent-hit failure mode (`chunked_covariance`):
+        // 1. Pre-insert `target = mul(a, add(c, b))` and saturate `rs_identities` so `add(b, c)`
+        //    merges into `add(c, b)` while `b` and `c` remain in disconnected e-classes and
+        //    `target_e` (`mul(a, add(c, b))`) owns the canonical `(Mul, [a, class(add(c, b))])`
+        //    constructor row.
+        // 2. Insert `root = add(mul(a, b), mul(a, c))` and run `rs_facts` + `rs_linear` (without
+        //    `rs_identities`) so the SINGLE factoring rule `(a*b)+(a*c) -> a*(b+c)` synthesizes
+        //    the 2-level nested `SynthCtor(Mul, [a, SynthCtor(Add, [b, c])])` and hits `target_e`
+        //    directly on a single `UnionReason::Rule` edge.
+        // 3. Bridging `SynthCtor(Mul, [a, SynthCtor(Add, [b, c])])` against `ENode(mul(a, add(c, b)))`
+        //    recurses to child 1 (`SynthCtor(Add, [b, c])` vs `ENode(add(c, b))`): verifying child
+        //    canonical classes must route through `find_enode_for_synth_in_class` (`add(b, c)`) +
+        //    commutativity edge rather than invoking `prove_enodes_equal(b, c)` across disconnected
+        //    classes.
         let mut sess = NativeSession::new();
         let (a, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
         let (b, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
         let (c, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(2)]).unwrap();
-        let (sa, _) = sess
-            .intern_node(CtorId::TermStepped, &[TypedArg::Term(a)])
-            .unwrap();
-        let (sb, _) = sess
-            .intern_node(CtorId::TermStepped, &[TypedArg::Term(b)])
-            .unwrap();
-        let (sc, _) = sess
-            .intern_node(CtorId::TermStepped, &[TypedArg::Term(c)])
-            .unwrap();
-        let (mul_sb_sa, _) = sess
+        let (c_plus_b, _) = sess
             .intern_node(
                 CtorId::TermBinary,
                 &[
-                    TypedArg::Term(sb),
-                    TypedArg::Str("mul".into()),
-                    TypedArg::Term(sa),
-                    TypedArg::Int(0),
-                ],
-            )
-            .unwrap();
-        let (_, add_ba_c_e) = sess
-            .intern_node(
-                CtorId::TermBinary,
-                &[
-                    TypedArg::Term(mul_sb_sa),
+                    TypedArg::Term(c),
                     TypedArg::Str("add".into()),
-                    TypedArg::Term(sc),
+                    TypedArg::Term(b),
                     TypedArg::Int(1),
                 ],
             )
             .unwrap();
-        let (mul_ab, _) = sess
+        let (target, target_e) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(a),
+                    TypedArg::Str("mul".into()),
+                    TypedArg::Term(c_plus_b),
+                    TypedArg::Int(0),
+                ],
+            )
+            .unwrap();
+
+        let term_rs = builtin_term_rulesets();
+        let mut c_id = 0u32;
+        let mut buf = MatchBuffer::default();
+        let _ = saturate_ruleset(
+            &mut sess.egraph,
+            &term_rs["rs_identities"],
+            &mut c_id,
+            1,
+            usize::MAX,
+            &mut buf,
+        );
+
+        let (ab, _) = sess
             .intern_node(
                 CtorId::TermBinary,
                 &[
@@ -5883,53 +5893,93 @@ mod tests {
                 ],
             )
             .unwrap();
-        let (add_ab_c, _) = sess
+        let (ac, _) = sess
             .intern_node(
                 CtorId::TermBinary,
                 &[
-                    TypedArg::Term(mul_ab),
-                    TypedArg::Str("add".into()),
+                    TypedArg::Term(a),
+                    TypedArg::Str("mul".into()),
                     TypedArg::Term(c),
+                    TypedArg::Int(0),
+                ],
+            )
+            .unwrap();
+        let (root, root_e) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(ab),
+                    TypedArg::Str("add".into()),
+                    TypedArg::Term(ac),
                     TypedArg::Int(1),
                 ],
             )
             .unwrap();
-        let (_, stepped_outer_e) = sess
-            .intern_node(CtorId::TermStepped, &[TypedArg::Term(add_ab_c)])
-            .unwrap();
 
-        let term_rs = builtin_term_rulesets();
-        let derive_rs = builtin_derive_rulesets();
-        let mut c_id = 0u32;
-        let mut c_ph = 0u32;
-        let mut buf = MatchBuffer::default();
-        for _ in 0..6 {
-            let _ = saturate_ruleset(
-                &mut sess.egraph,
-                &term_rs["rs_identities"],
-                &mut c_id,
-                usize::MAX,
-                usize::MAX,
-                &mut buf,
-            );
-            let _ = saturate_ruleset(
-                &mut sess.egraph,
-                &derive_rs["rs_phase_distribute"],
-                &mut c_ph,
-                usize::MAX,
-                usize::MAX,
-                &mut buf,
-            );
+        sess.set_fact(FuncId::Reach, &[], &TypedArg::Int(126)).unwrap();
+        sess.add_rel(RelId::Plain, &[TypedArg::Int(0)]).unwrap();
+        sess.add_rel(RelId::Plain, &[TypedArg::Int(1)]).unwrap();
+        for cls in [a, b, c, c_plus_b, target, ab, ac, root] {
+            sess.set_fact(
+                FuncId::Shape,
+                &[TypedArg::Term(cls)],
+                &TypedArg::IntVec(vec![64, 64]),
+            )
+            .unwrap();
+            sess.set_fact(
+                FuncId::Dtype,
+                &[TypedArg::Term(cls)],
+                &TypedArg::Str("float32".into()),
+            )
+            .unwrap();
+            sess.set_fact(
+                FuncId::Log2Bound,
+                &[TypedArg::Term(cls)],
+                &TypedArg::Int(4),
+            )
+            .unwrap();
         }
-        assert_ne!(
-            sess.egraph.uf[0].find_const(a),
-            sess.egraph.uf[0].find_const(b),
-            "a and b must stay in distinct e-classes"
+
+        let mut c_facts = 0u32;
+        let mut c_lin = 0u32;
+        for _ in 0..4 {
+            let r1 = saturate_ruleset(
+                &mut sess.egraph,
+                &term_rs["rs_facts"],
+                &mut c_facts,
+                usize::MAX,
+                usize::MAX,
+                &mut buf,
+            );
+            let r2 = saturate_ruleset(
+                &mut sess.egraph,
+                &term_rs["rs_linear"],
+                &mut c_lin,
+                1,
+                usize::MAX,
+                &mut buf,
+            );
+            if !r1.changed && !r2.changed {
+                break;
+            }
+        }
+        assert_eq!(
+            sess.egraph.uf[0].find_const(root),
+            sess.egraph.uf[0].find_const(target),
+            "rs_linear factoring must merge (a*b)+(a*c) directly into pre-existing a*(c+b)"
         );
         assert_ne!(
-            sess.egraph.uf[0].find_const(sa),
-            sess.egraph.uf[0].find_const(sb),
-            "stepped(a) and stepped(b) must stay in distinct e-classes"
+            sess.egraph.uf[0].find_const(b),
+            sess.egraph.uf[0].find_const(c),
+            "b and c must stay in disconnected e-classes"
+        );
+        assert!(
+            sess.egraph.proof_edges.iter().any(|e| {
+                matches!(e.reason, UnionReason::Rule { .. })
+                    && ((e.u_enode == root_e && e.v_enode == target_e)
+                        || (e.u_enode == target_e && e.v_enode == root_e))
+            }),
+            "factoring must attach root directly to pre-existing commuted target_e on one Rule edge"
         );
 
         let contract = TermContract {
@@ -5940,9 +5990,9 @@ mod tests {
             }],
             bool_dtype: 0,
             leaves: vec![
-                Aval { dims: vec![4], dtype: 0 },
-                Aval { dims: vec![4], dtype: 0 },
-                Aval { dims: vec![4], dtype: 0 },
+                Aval { dims: vec![64, 64], dtype: 0 },
+                Aval { dims: vec![64, 64], dtype: 0 },
+                Aval { dims: vec![64, 64], dtype: 0 },
             ],
             literals: Vec::new(),
             states: Vec::new(),
@@ -5967,18 +6017,18 @@ mod tests {
             roots: Vec::new(),
             trailing_roots: true,
             rescaled: Vec::new(),
-            markers: true,
+            markers: false,
             root_sides: None,
         };
         let (_, _, verdict) = certify_enode_pair(
             &sess.egraph,
             &sess.frozen,
-            stepped_outer_e,
-            add_ba_c_e,
+            root_e,
+            target_e,
             contract,
             true,
         )
-        .expect("nested SynthCtor(mul(sa, sb)) bridged to commuted ENode(mul(sb, sa)) must certify");
-        assert_eq!(verdict.claim_levels, vec![Level::Exact]);
+        .expect("single-action nested SynthCtor(mul(a, add(b, c))) bridged to commuted ENode(mul(a, add(c, b))) must certify");
+        assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
     }
 }
