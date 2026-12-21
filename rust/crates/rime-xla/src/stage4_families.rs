@@ -864,11 +864,18 @@ fn build_family_plan(
                                 }
                             }
                             for &bkv in bkv_cands {
+                                if !bq.is_multiple_of(cta_div)
+                                    || !bkv.is_multiple_of(cta_div)
+                                    || !head_dim.is_multiple_of(cta_div)
+                                {
+                                    continue;
+                                }
+                                let local_q = bq / cta_div;
                                 if validate_prefill_tiles(
                                     facts.family,
                                     is_bwd,
                                     dtype,
-                                    bq,
+                                    local_q,
                                     bkv,
                                     head_dim,
                                     uses_cta_group_2,

@@ -136,31 +136,77 @@ fn read_named_field<'py, T: FromPyObject<'py>>(
     }
 }
 
-fn read_optional_named_field<'py, T: FromPyObject<'py> + Default>(
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-) -> PyResult<T> {
-    if let Ok(dict) = obj.downcast::<PyDict>() {
-        match dict.get_item(name)? {
-            Some(val) => val.extract(),
-            None => Ok(T::default()),
-        }
-    } else {
-        obj.getattr(name)?.extract()
+fn reject_py_bool(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<()> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "field {field:?} expects a numeric value, not bool"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_strict_f64(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
+    reject_py_bool(obj, field)?;
+    obj.extract()
+}
+
+trait StrictLeafField<'py>: Sized {
+    fn extract_strict_leaf(obj: &Bound<'py, PyAny>, field: &str) -> PyResult<Self>;
+}
+
+impl<'py> StrictLeafField<'py> for bool {
+    fn extract_strict_leaf(obj: &Bound<'py, PyAny>, _field: &str) -> PyResult<Self> {
+        obj.extract()
     }
 }
 
-fn read_optional_attr_field<'py, T: FromPyObject<'py> + Default>(
+impl<'py> StrictLeafField<'py> for Option<f64> {
+    fn extract_strict_leaf(obj: &Bound<'py, PyAny>, field: &str) -> PyResult<Self> {
+        if obj.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(extract_strict_f64(obj, field)?))
+    }
+}
+
+impl<'py> StrictLeafField<'py> for Option<(f64, f64)> {
+    fn extract_strict_leaf(obj: &Bound<'py, PyAny>, field: &str) -> PyResult<Self> {
+        if obj.is_none() {
+            return Ok(None);
+        }
+        let (a, b): (Bound<'py, PyAny>, Bound<'py, PyAny>) = obj.extract()?;
+        Ok(Some((
+            extract_strict_f64(&a, field)?,
+            extract_strict_f64(&b, field)?,
+        )))
+    }
+}
+
+fn read_optional_named_field<'py, T: StrictLeafField<'py> + Default>(
     obj: &Bound<'py, PyAny>,
     name: &str,
 ) -> PyResult<T> {
     if let Ok(dict) = obj.downcast::<PyDict>() {
         match dict.get_item(name)? {
-            Some(val) => val.extract(),
+            Some(val) => T::extract_strict_leaf(&val, name),
+            None => Ok(T::default()),
+        }
+    } else {
+        T::extract_strict_leaf(&obj.getattr(name)?, name)
+    }
+}
+
+fn read_optional_attr_field<'py, T: StrictLeafField<'py> + Default>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        match dict.get_item(name)? {
+            Some(val) => T::extract_strict_leaf(&val, name),
             None => Ok(T::default()),
         }
     } else if obj.hasattr(name)? {
-        obj.getattr(name)?.extract()
+        T::extract_strict_leaf(&obj.getattr(name)?, name)
     } else {
         Ok(T::default())
     }
@@ -2553,11 +2599,11 @@ impl PyTargetHandle {
         provenance_deps: Option<Vec<String>>,
     ) -> PyResult<Self> {
         let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
-            extract_named_map(Some(inner), |v| v.extract::<f64>())
+            extract_named_map(Some(inner), |v| extract_strict_f64(v, "dense_peaks"))
         })?;
         let measured_map = extract_named_map(measured, extract_measured)?;
         let clocked_map = extract_named_map(clocked, extract_clocked)?;
-        let host_links_map = extract_named_map(host_links, |v| v.extract::<f64>())?;
+        let host_links_map = extract_named_map(host_links, |v| extract_strict_f64(v, "host_links"))?;
         let mut parsed_prov = Vec::new();
         if let Some(entries) = provenance {
             parsed_prov.reserve(entries.len());
@@ -2653,7 +2699,7 @@ impl PyTargetHandle {
                 }
                 "dense_peaks" => {
                     let next = extract_named_map(Some(&v), |inner| {
-                        extract_named_map(Some(inner), |x| x.extract::<f64>())
+                        extract_named_map(Some(inner), |x| extract_strict_f64(x, "dense_peaks"))
                     })?;
                     if next != old.dense_peaks {
                         updated.get_or_insert_with(|| old.clone()).dense_peaks = next;
@@ -2744,7 +2790,8 @@ impl PyTargetHandle {
                     }
                 }
                 "host_links" => {
-                    let next = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
+                    let next =
+                        extract_named_map(Some(&v), |x| extract_strict_f64(x, "host_links"))?;
                     if next != old.host_links {
                         updated.get_or_insert_with(|| old.clone()).host_links = next;
                     }
