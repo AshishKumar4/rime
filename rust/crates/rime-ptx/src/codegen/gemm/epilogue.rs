@@ -291,6 +291,9 @@ pub fn derive_kn_mma_fallback_plan(
         .map_err(GemmPlanError::Legalize)?;
     mma_facts.max_smem_bytes = mma_facts.max_smem_bytes.min(facts.max_smem_bytes);
     mma_facts.multiprocessors = facts.multiprocessors;
+    mma_facts.supports_pdl = facts.supports_pdl;
+    mma_facts.supports_fp8 = facts.supports_fp8;
+    mma_facts.supports_fp4 = facts.supports_fp4;
     super::plan::derive_gemm_plan(fallback_req, mma_facts)
 }
 
