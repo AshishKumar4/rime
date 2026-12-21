@@ -1222,10 +1222,14 @@ fn read_smem_mma_tile(
     let sbo = (((desc >> 32) & 0x3FFF) << 4) as usize;
     let swiz = (desc >> 62) & 0x3;
     let use_core_matrix = tma_maps.is_empty() && swiz == 0 && lbo > 0 && sbo > 0;
-    let row_stride = tma_maps
-        .values()
-        .next()
-        .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+    let row_stride = if swiz != 0 && sbo >= 128 {
+        sbo / 8
+    } else {
+        tma_maps
+            .values()
+            .next()
+            .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize)
+    };
     for r in 0..rows {
         for k in 0..16 {
             let addr = if use_core_matrix {
@@ -1234,6 +1238,12 @@ fn read_smem_mma_tile(
                 } else {
                     base + (r / 8) * sbo + (k / 8) * lbo + (r % 8) * 16 + (k % 8) * 2
                 }
+            } else if mn_major {
+                let atom_bytes = (sbo / 8).max(16);
+                let byte_c = r * 2;
+                let atom_idx = byte_c / atom_bytes;
+                let in_atom = byte_c % atom_bytes;
+                base + atom_idx * lbo + k * atom_bytes + in_atom
             } else {
                 base + r * row_stride + k * 2
             };

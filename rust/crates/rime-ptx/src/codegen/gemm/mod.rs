@@ -6054,6 +6054,7 @@ mod tests {
             .unwrap();
             assert!(k_bw.uses_tma, "Blackwell KN BF16 must use MN-major TMA");
             assert!(k_bw.module.kernels[0].name.contains("_kn"));
+            let a_exp = k_bw.formal_abi.tma_expectations[0];
             let b_exp = k_bw.formal_abi.tma_expectations[1];
             let out_n = if is_sw { 32usize } else { 64usize };
             let a_vals: Vec<f32> = (0..64 * 64)
@@ -6074,8 +6075,8 @@ mod tests {
                             buf: 0,
                             rows: 64,
                             cols: 64,
-                            box_rows: 64,
-                            box_cols: 64,
+                            box_rows: a_exp.box_dim[1],
+                            box_cols: a_exp.box_dim[0],
                             elem_bytes: 2,
                         },
                     ),
@@ -6147,6 +6148,7 @@ mod tests {
         })
         .unwrap();
         assert!(k_h.uses_tma && k_h.ptx_text.contains(", 1, 1, 1, 0, 1;"));
+        let ha_exp = k_h.formal_abi.tma_expectations[0];
         let hb_exp = k_h.formal_abi.tma_expectations[1];
         let ha: Vec<f32> = (0..64 * 64)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 11) as f32 - 5.0) * 0.125)))
@@ -6166,8 +6168,8 @@ mod tests {
                         buf: 0,
                         rows: 64,
                         cols: 64,
-                        box_rows: 64,
-                        box_cols: 64,
+                        box_rows: ha_exp.box_dim[1],
+                        box_cols: ha_exp.box_dim[0],
                         elem_bytes: 2,
                     },
                 ),
@@ -6392,6 +6394,7 @@ mod tests {
         let a_ts = [0.75f32];
         let b_ts = [1.5f32];
         let b_cols: Vec<f32> = (0..64).map(|c| 0.5 + (c as f32) * 0.03).collect();
+        let a_exp = k_sw.formal_abi.tma_expectations[0];
         let b_exp = k_sw.formal_abi.tma_expectations[1];
         let sw_res = run_ptx_grid(
             &k_sw.ptx_text,
@@ -6405,8 +6408,8 @@ mod tests {
                         buf: 0,
                         rows: 64,
                         cols: 64,
-                        box_rows: 64,
-                        box_cols: 64,
+                        box_rows: a_exp.box_dim[1],
+                        box_cols: a_exp.box_dim[0],
                         elem_bytes: 2,
                     },
                 ),
