@@ -2250,8 +2250,8 @@ mod tests {
         let (rows_k, cols_k, k_val) = (2usize, 530usize, 19usize);
         let mut sc = vec![0.0f32; rows_k * cols_k];
         let mut keep = vec![1u8; rows_k * cols_k];
-        for c in 0..cols_k {
-            sc[c] = (((c * 17 + 3) % 41) as f32 - 20.0) * 0.5;
+        for (c, slot) in sc.iter_mut().enumerate().take(cols_k) {
+            *slot = (((c * 17 + 3) % 41) as f32 - 20.0) * 0.5;
         }
         sc[5] = f32::NAN;
         sc[11] = f32::INFINITY;

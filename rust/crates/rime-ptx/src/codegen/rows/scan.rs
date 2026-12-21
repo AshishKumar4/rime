@@ -24,6 +24,7 @@ use crate::codegen::tma::BufferDType;
 ///   histogram + warp-ballot lowest-index tie cutoff (4 streaming passes for ANY `K`, including
 ///   `K = 2048` at `V = 131072`).
 /// - Sorted outputs (`emit_indices || emit_values`): deterministic descending `O(V * K)` frontier.
+///
 /// Supports optional `U8 [R, V]` eligibility mask (`has_keep`) and direct `U8 [R, V]` 0/1 mask
 /// output (`mask_output`).
 pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, RowSpecError> {
