@@ -366,10 +366,16 @@ pub(crate) fn assemble_or_wrap_ptx(
                     "symbol {entry_symbol} is not a launchable STO_CUDA_ENTRY kernel with text"
                 )));
             }
-            if kinfo.frame_bytes != 0 {
+            if kinfo.frame_bytes != 0 || kinfo.min_stack_bytes != 0 {
                 return Err(XlaError::Verification(format!(
-                    "kernel {entry_symbol} spilled {} local frame bytes",
-                    kinfo.frame_bytes
+                    "kernel {entry_symbol} spilled frame_bytes={} min_stack_bytes={}",
+                    kinfo.frame_bytes, kinfo.min_stack_bytes
+                )));
+            }
+            if let Some(note) = assembled.notes.iter().find(|n| n.code == "C7507") {
+                return Err(XlaError::Verification(format!(
+                    "kernel {entry_symbol} triggered ptxas C7507 IGNORED_RAISE: {}",
+                    note.message
                 )));
             }
             Ok((

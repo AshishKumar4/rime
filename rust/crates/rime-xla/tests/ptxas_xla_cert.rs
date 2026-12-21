@@ -1,0 +1,746 @@
+//! End-to-end `librime_xla.a` C ABI (`rime_xla_plan_region` -> `rime_xla_compile_kernel`)
+//! certification with live CUDA `ptxas` across ALL 17 Stage 4/5 composites.
+//!
+//! Verifies every composite produces an executable ELF64 CUBIN (`\x7fELF`) with `registers > 0`,
+//! `frame_bytes == 0` (zero local spills), zero `C7507` notes, exact TMA descriptor counts, and
+//! valid scalar/buffer argument bindings across Hopper (`sm_90a`), Blackwell (`sm_103a`), and
+//! Ampere (`sm_80`).
+
+#![cfg(not(miri))]
+
+use std::path::{Path, PathBuf};
+use std::slice;
+
+use rime_ptx::ptxas::fingerprint_ptxas;
+use rime_xla::c_api::{
+    RimeXlaBuf, RimeXlaStatus, rime_xla_abi_version, rime_xla_compile_kernel, rime_xla_free_buf,
+    rime_xla_plan_region,
+};
+use rime_xla::plan::COMPOSITE_GEMM_BF16_LEAF;
+use rime_xla::stage4_families::{COMPOSITE_ATTENTION, COMPOSITE_RECURRENCE, COMPOSITE_REDUCTION};
+use rime_xla::stage4_gemm::{
+    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_STAGE4_GEMM,
+};
+use rime_xla::stage4_rows::{
+    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_GATHER_ROW, COMPOSITE_MHC_COLLAPSED_NORM,
+    COMPOSITE_MHC_STREAM_MIX, COMPOSITE_MIXED_SOURCES, COMPOSITE_ROUTER, COMPOSITE_ROW_NORM_BWD,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SINKHORN, COMPOSITE_SWIGLU,
+};
+use rime_xla::wire::{
+    ArchSuffix, AttrValue, CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload,
+    DeviceTarget, Dtype, OutputAlias, RegionPlanRequest, RegionPlanResponse, TensorDesc,
+};
+use rime_xla::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET};
+
+fn resolve_ptxas() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("DEW_PTXAS")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        assert!(
+            path.is_file(),
+            "DEW_PTXAS points to non-existent binary: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        let exe = if cfg!(windows) { "ptxas.exe" } else { "ptxas" };
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join(exe);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
+        panic!("DEW_REQUIRE_PTXAS=1 set, but no ptxas binary found in DEW_PTXAS or PATH");
+    }
+    None
+}
+
+fn scratch_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("DEW_PTXAS_SCRATCH")
+        && !dir.is_empty()
+    {
+        let p = PathBuf::from(dir);
+        std::fs::create_dir_all(&p).expect("create DEW_PTXAS_SCRATCH");
+        return p;
+    }
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&p).expect("create CARGO_TARGET_TMPDIR");
+    p
+}
+
+fn target(sm_major: u16, sm_minor: u16, accelerated: bool, smem: u32, sms: u32) -> DeviceTarget {
+    DeviceTarget {
+        sm_major,
+        sm_minor,
+        arch_suffix: if accelerated {
+            ArchSuffix::Accelerated
+        } else {
+            ArchSuffix::Base
+        },
+        sm_count: sms,
+        clock_mhz: 2032,
+        smem_per_block_optin: smem,
+        l2_bytes: 132_120_576,
+        driver_ptx_major: 0,
+        driver_ptx_minor: 0,
+    }
+}
+
+fn tensor(dtype: Dtype, dims: &[u64]) -> TensorDesc {
+    TensorDesc {
+        dtype,
+        dims: dims.to_vec(),
+        minor_to_major: Vec::new(),
+    }
+}
+
+fn take_buf(buf: RimeXlaBuf) -> Vec<u8> {
+    let out = if buf.ptr.is_null() || buf.len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `buf` is an owned buffer returned by `librime_xla.a`.
+        unsafe { slice::from_raw_parts(buf.ptr, buf.len) }.to_vec()
+    };
+    // SAFETY: Releasing the exact untouched buffer returned by `librime_xla.a`.
+    unsafe { rime_xla_free_buf(buf) };
+    out
+}
+
+struct CertCase {
+    label: &'static str,
+    composite: &'static str,
+    target: DeviceTarget,
+    operands: Vec<TensorDesc>,
+    results: Vec<TensorDesc>,
+    attrs: Vec<(String, AttrValue)>,
+    has_inplace_accumulator: bool,
+    expect_tma: usize,
+    expect_aliases: Vec<OutputAlias>,
+}
+
+fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Vec<String>) {
+    let plan_req = RegionPlanRequest {
+        composite_name: case.composite.into(),
+        composite_version: 1,
+        target: case.target,
+        operands: case.operands.clone(),
+        results: case.results.clone(),
+        attrs: case.attrs.clone(),
+        has_inplace_accumulator: case.has_inplace_accumulator,
+    };
+    let req_bytes = match plan_req.encode() {
+        Ok(b) => b,
+        Err(err) => {
+            failures.push(format!("{}: plan encode failed: {err}", case.label));
+            return;
+        }
+    };
+    let mut out_plan = RimeXlaBuf::empty();
+    let mut out_err = RimeXlaBuf::empty();
+    // SAFETY: Valid input byte slice and disjoint writable output descriptors.
+    let plan_status = unsafe {
+        rime_xla_plan_region(
+            req_bytes.as_ptr(),
+            req_bytes.len(),
+            &mut out_plan,
+            &mut out_err,
+        )
+    };
+    let plan_bytes = take_buf(out_plan);
+    let plan_err = String::from_utf8_lossy(&take_buf(out_err)).into_owned();
+    if plan_status != RimeXlaStatus::Ok as i32 {
+        failures.push(format!(
+            "{}: rime_xla_plan_region status={plan_status} err={plan_err}",
+            case.label
+        ));
+        return;
+    }
+    let plan_resp = match RegionPlanResponse::decode(&plan_bytes) {
+        Ok(r) => r,
+        Err(err) => {
+            failures.push(format!("{}: plan decode failed: {err}", case.label));
+            return;
+        }
+    };
+    if plan_resp.custom_call_target != RIME_XLA_CUSTOM_CALL_TARGET {
+        failures.push(format!(
+            "{}: unexpected custom_call_target {:?}",
+            case.label, plan_resp.custom_call_target
+        ));
+        return;
+    }
+    if plan_resp.output_aliases != case.expect_aliases {
+        failures.push(format!(
+            "{}: aliases {:?} != expected {:?}",
+            case.label, plan_resp.output_aliases, case.expect_aliases
+        ));
+        return;
+    }
+
+    let fin_operands: Vec<TensorDesc> = case
+        .operands
+        .iter()
+        .zip(plan_resp.operand_layouts.iter())
+        .map(|(t, layout)| TensorDesc {
+            dtype: t.dtype,
+            dims: t.dims.clone(),
+            minor_to_major: layout.clone(),
+        })
+        .collect();
+    let fin_results: Vec<TensorDesc> = case
+        .results
+        .iter()
+        .zip(plan_resp.result_layouts.iter())
+        .map(|(t, layout)| TensorDesc {
+            dtype: t.dtype,
+            dims: t.dims.clone(),
+            minor_to_major: layout.clone(),
+        })
+        .collect();
+
+    let compile_req = CompileKernelRequest {
+        backend_config: plan_resp.backend_config,
+        target: case.target,
+        operands: fin_operands,
+        results: fin_results,
+        output_aliases: plan_resp.output_aliases,
+        ptxas_path: Some(ptxas.to_string_lossy().into_owned()),
+        scratch_dir: Some(scratch.to_string_lossy().into_owned()),
+    };
+    let creq_bytes = match compile_req.encode() {
+        Ok(b) => b,
+        Err(err) => {
+            failures.push(format!("{}: compile encode failed: {err}", case.label));
+            return;
+        }
+    };
+    let mut out_kernel = RimeXlaBuf::empty();
+    let mut out_cerr = RimeXlaBuf::empty();
+    // SAFETY: Valid input byte slice and disjoint writable output descriptors.
+    let compile_status = unsafe {
+        rime_xla_compile_kernel(
+            creq_bytes.as_ptr(),
+            creq_bytes.len(),
+            &mut out_kernel,
+            &mut out_cerr,
+        )
+    };
+    let kernel_bytes = take_buf(out_kernel);
+    let compile_err = String::from_utf8_lossy(&take_buf(out_cerr)).into_owned();
+    if compile_status != RimeXlaStatus::Ok as i32 {
+        failures.push(format!(
+            "{}: rime_xla_compile_kernel status={compile_status} err={compile_err}",
+            case.label
+        ));
+        return;
+    }
+    let compiled = match CompileKernelResponse::decode(&kernel_bytes) {
+        Ok(r) => r,
+        Err(err) => {
+            failures.push(format!("{}: compile decode failed: {err}", case.label));
+            return;
+        }
+    };
+
+    let CompiledKernelPayload::Cubin(ref cubin) = compiled.payload else {
+        failures.push(format!("{}: expected CUBIN payload, got PTX", case.label));
+        return;
+    };
+    if !cubin.starts_with(b"\x7fELF") {
+        failures.push(format!("{}: CUBIN missing ELF magic header", case.label));
+        return;
+    }
+    let Some(metrics) = compiled.metrics else {
+        failures.push(format!("{}: CUBIN missing KernelMetrics", case.label));
+        return;
+    };
+    if metrics.registers == 0 || metrics.frame_bytes != 0 {
+        failures.push(format!(
+            "{}: invalid metrics regs={} frame_bytes={}",
+            case.label, metrics.registers, metrics.frame_bytes
+        ));
+        return;
+    }
+    if compiled.tma_descriptors.len() != case.expect_tma {
+        failures.push(format!(
+            "{}: tma_descriptors len {} != expected {}",
+            case.label,
+            compiled.tma_descriptors.len(),
+            case.expect_tma
+        ));
+        return;
+    }
+    if compiled.arg_bindings.is_empty() {
+        failures.push(format!("{}: empty arg_bindings", case.label));
+        return;
+    }
+    eprintln!(
+        "[XLA PTXAS OK] {:<32} sm_{}.{} sym={:<40} regs={:>3} frame={}B tma={} cubin={}B",
+        case.label,
+        case.target.sm_major,
+        case.target.sm_minor,
+        compiled.entry_symbol,
+        metrics.registers,
+        metrics.frame_bytes,
+        compiled.tma_descriptors.len(),
+        cubin.len(),
+    );
+}
+
+#[test]
+fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
+    assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
+        assert!(
+            fp.version >= (12, 9, 0),
+            "DEW_REQUIRE_PTXAS=1 requires ptxas >= 12.9 for sm_103a; got {:?}",
+            fp.version
+        );
+    }
+    if fp.version < (12, 9, 0) {
+        return;
+    }
+
+    let scratch = scratch_root();
+    let a100 = target(8, 0, false, 166_912, 108);
+    let h100 = target(9, 0, true, 232_448, 132);
+    let b300 = target(10, 3, true, 232_448, 148);
+
+    let cases = vec![
+        // 1. Legacy Stage 5.1 BF16 GEMM leaf (in-place alias).
+        CertCase {
+            label: "gemm_bf16_leaf_b300",
+            composite: COMPOSITE_GEMM_BF16_LEAF,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 64]),
+                tensor(Dtype::Bf16, &[64, 32]),
+                tensor(Dtype::Bf16, &[32, 32]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[32, 32])],
+            attrs: vec![
+                ("transpose_a".into(), AttrValue::Bool(false)),
+                ("transpose_b".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: true,
+            expect_tma: 0,
+            expect_aliases: vec![OutputAlias {
+                result_index: 0,
+                operand_index: 2,
+            }],
+        },
+        // 2. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
+        CertCase {
+            label: "gemm_s4_bf16_b300_tma",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 256]),
+                tensor(Dtype::Bf16, &[512, 256]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[512, 512])],
+            attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "gemm_s4_swiglu_h100_tma",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[256, 256]),
+                tensor(Dtype::Bf16, &[512, 256]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[256, 256])],
+            attrs: vec![("epilogue".into(), AttrValue::Str("swiglu".into()))],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "gemm_s4_accum_a100",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: a100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[256, 128]),
+                tensor(Dtype::Bf16, &[256, 128]),
+                tensor(Dtype::Bf16, &[256, 256]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[256, 256])],
+            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: true,
+            expect_tma: 0,
+            expect_aliases: vec![OutputAlias {
+                result_index: 0,
+                operand_index: 2,
+            }],
+        },
+        // 3. Stage 4 MoE grouped GMM (gathered rows + bias).
+        CertCase {
+            label: "grouped_gmm_b300",
+            composite: COMPOSITE_GROUPED_GMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 256]),
+                tensor(Dtype::Bf16, &[8, 256, 256]),
+                tensor(Dtype::S32, &[9]),
+                tensor(Dtype::S32, &[384]),
+                tensor(Dtype::F32, &[8, 256]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[384, 256])],
+            attrs: vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                ("epilogue".into(), AttrValue::Str("bias".into())),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        // 4. Stage 4 MoE grouped TGMM (8-way token split).
+        CertCase {
+            label: "grouped_tgmm_b300_sp8",
+            composite: COMPOSITE_GROUPED_TGMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[16_384, 128]),
+                tensor(Dtype::Bf16, &[8_192, 128]),
+                tensor(Dtype::S32, &[5]),
+                tensor(Dtype::S32, &[16_384]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[32, 128, 128])],
+            attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        // 5. Stage 4 attention (B300 fwd 3-TMA + H100 bwd 4-TMA with required dQ alias).
+        CertCase {
+            label: "attention_fwd_b300_tma",
+            composite: COMPOSITE_ATTENTION,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("block_q".into(), AttrValue::I64(128)),
+                ("block_kv".into(), AttrValue::I64(64)),
+                ("head_dim".into(), AttrValue::I64(64)),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 3,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "attention_bwd_h100_tma",
+            composite: COMPOSITE_ATTENTION,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("block_q".into(), AttrValue::I64(64)),
+                ("block_kv".into(), AttrValue::I64(64)),
+                ("head_dim".into(), AttrValue::I64(64)),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 4,
+            expect_aliases: vec![OutputAlias {
+                result_index: 0,
+                operand_index: 6,
+            }],
+        },
+        // 6. Stage 4 recurrence (B300 intra-chunk solve 2-TMA).
+        CertCase {
+            label: "recurrence_b300_tma",
+            composite: COMPOSITE_RECURRENCE,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 4, 64, 64]),
+                tensor(Dtype::F32, &[4, 4, 64]),
+            ],
+            results: vec![tensor(Dtype::F32, &[4, 4, 64, 64])],
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("intra_chunk_solve".into())),
+                ("decay".into(), AttrValue::Str("per_key_dim".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+                ("chunk_size".into(), AttrValue::I64(64)),
+                ("key_dim".into(), AttrValue::I64(64)),
+                ("value_block".into(), AttrValue::I64(64)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_aliases: Vec::new(),
+        },
+        // 7. Stage 4 reduction (H100 RMSNorm + FP8 row-quantize epilogue).
+        CertCase {
+            label: "reduction_rmsnorm_fp8_h100",
+            composite: COMPOSITE_REDUCTION,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[16, 256]),
+                tensor(Dtype::Bf16, &[256]),
+            ],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[16, 256]),
+                tensor(Dtype::F32, &[16]),
+            ],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("epilogue".into(), AttrValue::Str("fp8_e4m3".into())),
+                ("eps".into(), AttrValue::F64(1e-5)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        // 8-17. All 10 Stage 4 rows composites on B300.
+        CertCase {
+            label: "row_norm_fwd_b300",
+            composite: COMPOSITE_ROW_NORM_FWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 2560]),
+                tensor(Dtype::Bf16, &[2560]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[512, 2560]),
+                tensor(Dtype::F32, &[512]),
+            ],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("eps".into(), AttrValue::F64(1e-6)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "row_norm_bwd_b300",
+            composite: COMPOSITE_ROW_NORM_BWD,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[512, 2560]),
+                tensor(Dtype::Bf16, &[512, 2560]),
+                tensor(Dtype::F32, &[512]),
+                tensor(Dtype::Bf16, &[2560]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[512, 2560]),
+                tensor(Dtype::F32, &[64, 2560]),
+            ],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("eps".into(), AttrValue::F64(1e-6)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "swiglu_packed_b300",
+            composite: COMPOSITE_SWIGLU,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[256, 4096])],
+            results: vec![tensor(Dtype::Bf16, &[256, 2048])],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("packed".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "mhc_collapsed_norm_b300",
+            composite: COMPOSITE_MHC_COLLAPSED_NORM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 256]),
+                tensor(Dtype::F32, &[64, 4]),
+                tensor(Dtype::Bf16, &[64]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 64]),
+                tensor(Dtype::Bf16, &[64, 64]),
+                tensor(Dtype::F32, &[64]),
+            ],
+            attrs: vec![
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "mhc_stream_mix_b300",
+            composite: COMPOSITE_MHC_STREAM_MIX,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[16, 256]),
+                tensor(Dtype::F32, &[16, 16]),
+                tensor(Dtype::F32, &[16, 4]),
+                tensor(Dtype::Bf16, &[16, 64]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[16, 256])],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("mhc_residual_mix".into())),
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "sinkhorn_b300",
+            composite: COMPOSITE_SINKHORN,
+            target: b300,
+            operands: vec![tensor(Dtype::F32, &[64, 16])],
+            results: vec![tensor(Dtype::F32, &[64, 16])],
+            attrs: vec![
+                ("dim".into(), AttrValue::I64(4)),
+                ("iters".into(), AttrValue::I64(20)),
+                ("backward".into(), AttrValue::Bool(false)),
+                ("eps".into(), AttrValue::F64(1e-5)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "mixed_sources_b300",
+            composite: COMPOSITE_MIXED_SOURCES,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 256]),
+                tensor(Dtype::F32, &[64, 64]),
+                tensor(Dtype::F32, &[4]),
+            ],
+            results: vec![tensor(Dtype::F32, &[64, 64])],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("mixture".into())),
+                ("sources".into(), AttrValue::I64(4)),
+                ("scaled".into(), AttrValue::Bool(false)),
+                ("eps".into(), AttrValue::F64(1e-6)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "block_quantize_mxfp8_b300",
+            composite: COMPOSITE_BLOCK_QUANTIZE,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 256])],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[128, 256]),
+                tensor(Dtype::U8, &[128, 8]),
+            ],
+            attrs: vec![("format".into(), AttrValue::Str("mxfp8".into()))],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "block_quantize_nvfp4_b300",
+            composite: COMPOSITE_BLOCK_QUANTIZE,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[128, 256])],
+            results: vec![
+                tensor(Dtype::U8, &[128, 128]),
+                tensor(Dtype::F8E4M3Fn, &[128, 16]),
+            ],
+            attrs: vec![
+                ("format".into(), AttrValue::Str("nvfp4".into())),
+                ("tensor_scale".into(), AttrValue::F64(0.25)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "router_b300",
+            composite: COMPOSITE_ROUTER,
+            target: b300,
+            operands: vec![tensor(Dtype::F32, &[128, 64])],
+            results: vec![
+                tensor(Dtype::F32, &[128, 8]),
+                tensor(Dtype::S32, &[128, 8]),
+                tensor(Dtype::F32, &[128, 64]),
+            ],
+            attrs: vec![
+                ("top_k".into(), AttrValue::I64(8)),
+                ("renormalize".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+        CertCase {
+            label: "gather_row_sum_b300",
+            composite: COMPOSITE_GATHER_ROW,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 128]),
+                tensor(Dtype::S32, &[32, 4]),
+                tensor(Dtype::F32, &[32, 4]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[32, 128])],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("gather_sum".into())),
+                ("routes".into(), AttrValue::I64(4)),
+                ("has_weights".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_aliases: Vec::new(),
+        },
+    ];
+
+    let mut failures = Vec::new();
+    for case in &cases {
+        certify_case(case, &ptxas, &scratch, &mut failures);
+    }
+    assert!(
+        failures.is_empty(),
+        "rime-xla C ABI ptxas certification failed ({} / {} cases):\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}

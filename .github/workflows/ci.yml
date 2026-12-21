@@ -239,6 +239,7 @@ jobs:
             sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked
             if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
               sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --test ptxas_codegen_cert --release --locked -- --nocapture
+              sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-xla --test ptxas_xla_cert --release --locked -- --nocapture
             fi
           else
             cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
