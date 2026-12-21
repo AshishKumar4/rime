@@ -375,6 +375,7 @@ pub struct CertEmitter<'a> {
     fact_cache: HashMap<u32, usize>,
     fact_levels: HashMap<u32, Level>,
     extracted_cache: HashMap<usize, (usize, u32, usize)>,
+    extracted_node_origin: HashMap<usize, (u32, usize)>,
     nonzero_proved: HashSet<usize>,
     no_neg_zero_proved: HashMap<usize, usize>,
     has_uncertified: bool,
@@ -414,6 +415,7 @@ impl<'a> CertEmitter<'a> {
             fact_cache: HashMap::new(),
             fact_levels: HashMap::new(),
             extracted_cache: HashMap::new(),
+            extracted_node_origin: HashMap::new(),
             nonzero_proved: HashSet::new(),
             no_neg_zero_proved: HashMap::new(),
             has_uncertified: false,
@@ -811,6 +813,98 @@ impl<'a> CertEmitter<'a> {
         ctor.to_checked_op_with_prim(Some(prim_str.as_str())) == Some(op)
     }
 
+    /// Checks whether concrete e-node `e` has constructor `ctor` / `op` AND every non-primitive
+    /// child of `e` is in the same canonical e-graph class/value as the corresponding child of
+    /// `SynthCtor` (preventing false componentwise `Cong` between commuted or reassociated
+    /// constructors such as `mul(a, b)` and `mul(b, a)` in the same e-class).
+    fn enode_children_match_synth(
+        &self,
+        e: u32,
+        ctor: CtorId,
+        op: CheckedOp,
+        child_nodes: &[usize],
+        child_origins: &[NodeOrigin],
+    ) -> bool {
+        if !self.enode_matches_synth(e, ctor, op) {
+            return false;
+        }
+        let Some(node) = self.egraph.orig_enodes.get(e as usize) else {
+            return false;
+        };
+        let sig = ctor.sig();
+        let skip_prim = ctor.has_embedded_prim();
+        let mut child_i = 0usize;
+        for (i, &arg_sort) in sig.args.iter().enumerate() {
+            if skip_prim && i == 1 {
+                continue;
+            }
+            if child_i >= child_nodes.len() || child_i >= child_origins.len() {
+                return false;
+            }
+            let Some(a_val) =
+                self.origin_canon_val(arg_sort, child_nodes[child_i], &child_origins[child_i])
+            else {
+                return false;
+            };
+            let b_val = if let Some(si) = arg_sort.eq_sort_index() {
+                let Some(ch_orig) = self
+                    .egraph
+                    .orig_enodes
+                    .get(node.orig_args.vals[i] as usize)
+                else {
+                    return false;
+                };
+                self.egraph.uf[si].find_const(ch_orig.init_class) as Val
+            } else {
+                self.egraph
+                    .canonical_val_const(arg_sort, node.orig_args.vals[i])
+            };
+            if a_val != b_val {
+                return false;
+            }
+            child_i += 1;
+        }
+        child_i == child_nodes.len()
+    }
+
+    /// Checks whether two `SynthCtor` origins of the same `(ctor, op)` agree on every child's
+    /// canonical e-graph class/value (so componentwise `Cong` never bridges commuted/reassociated
+    /// siblings across distinct e-classes).
+    fn synth_children_match(
+        &self,
+        ctor: CtorId,
+        a_kids: &[usize],
+        a_origs: &[NodeOrigin],
+        b_kids: &[usize],
+        b_origs: &[NodeOrigin],
+    ) -> bool {
+        if a_kids.len() != b_kids.len() || a_origs.len() != b_origs.len() {
+            return false;
+        }
+        let sig = ctor.sig();
+        let skip_prim = ctor.has_embedded_prim();
+        let mut child_i = 0usize;
+        for (i, &arg_sort) in sig.args.iter().enumerate() {
+            if skip_prim && i == 1 {
+                continue;
+            }
+            if child_i >= a_kids.len() {
+                return false;
+            }
+            let (Some(av), Some(bv)) = (
+                self.origin_canon_val(arg_sort, a_kids[child_i], &a_origs[child_i]),
+                self.origin_canon_val(arg_sort, b_kids[child_i], &b_origs[child_i]),
+            ) else {
+                return false;
+            };
+            if av != bv {
+                return false;
+            }
+            child_i += 1;
+        }
+        child_i == a_kids.len()
+    }
+
     /// Resolves a `NodeOrigin` + lowered `CheckedDag` node to its canonical e-graph `Val` so
     /// congruent-hit synthesized constructors can find their matching concrete `OrigENode` in
     /// `egraph.ctors[ctor].key_to_row`.
@@ -1135,6 +1229,99 @@ impl<'a> CertEmitter<'a> {
         }
     }
 
+    fn resolve_node_canon_class(&self, node: usize, orig: Option<&NodeOrigin>) -> Option<u32> {
+        let e = self
+            .resolve_enode_for_node(node, orig)
+            .or_else(|| self.extracted_node_origin.get(&node).map(|&(e, _)| e))?;
+        Some(self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class))
+    }
+
+    /// Proves `w_node` (lowered from `e_w`) equal to `node` (with optional `orig`, falling back to
+    /// `extracted_node_origin` for freshly synthesized extracted DAG nodes).
+    fn prove_enode_to_node(
+        &mut self,
+        e_w: u32,
+        w_node: usize,
+        node: usize,
+        orig: Option<&NodeOrigin>,
+    ) -> Result<Option<usize>, String> {
+        if w_node == node {
+            return Ok(Some(self.emit_refl(node)));
+        }
+        if let Some(e) = self.resolve_enode_for_node(node, orig) {
+            let eq_s = self.prove_origins_equal(
+                w_node,
+                &NodeOrigin::ENode(e_w),
+                node,
+                orig.unwrap_or(&NodeOrigin::ENode(e)),
+            )?;
+            return Ok(Some(eq_s));
+        }
+        if let Some(&(e_chosen, s_chosen_to_node)) = self.extracted_node_origin.get(&node) {
+            let s_w_to_chosen = self.prove_enodes_equal(e_w, e_chosen)?;
+            let chosen_node = self.lower_enode(e_chosen)?;
+            let eq_s = if chosen_node == node {
+                s_w_to_chosen
+            } else {
+                self.emit_trans(s_w_to_chosen, s_chosen_to_node)
+            };
+            return Ok(Some(eq_s));
+        }
+        Ok(None)
+    }
+
+    fn emit_dtype_witness_matching<T>(
+        &mut self,
+        node: usize,
+        orig: Option<&NodeOrigin>,
+        matcher: impl Fn(&str) -> Option<T>,
+    ) -> Result<Option<(usize, usize, T)>, String> {
+        let Some(canon) = self.resolve_node_canon_class(node, orig) else {
+            return Ok(None);
+        };
+        let dt_rows = &self.egraph.funcs[FuncId::Dtype as usize].rows;
+        let mut matched: Option<(u32, u32, T)> = None;
+        for row in dt_rows {
+            if !row.alive || row.cols.vals[0] != canon as Val {
+                continue;
+            }
+            let Some(dt_str) = self.egraph.strings.get(row.out as usize) else {
+                continue;
+            };
+            if let Some(payload) = matcher(dt_str.as_str()) {
+                let wid = row.witness_id;
+                let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
+                matched = Some((wid, e_w, payload));
+                if self.enode_to_node.get(&e_w) == Some(&node) {
+                    break;
+                }
+            }
+        }
+        let Some((wid, e_w, payload)) = matched else {
+            return Ok(None);
+        };
+        let mut dt_step = self.emit_fact_witness(wid)?;
+        let w_node = self.lower_enode(e_w)?;
+        let orig_out = self.egraph.fact_witnesses[wid as usize]
+            .orig_out
+            .ok_or("dtype witness missing output string")?;
+        let dt_node = self.lower_val(Sort::Str, orig_out)?.0;
+        if w_node != node {
+            let Some(eq_s) = self.prove_enode_to_node(e_w, w_node, node, orig)? else {
+                return Ok(None);
+            };
+            if !matches!(
+                self.step_levels[eq_s],
+                Some(Level::Exact | Level::Reorders | Level::Bounded)
+            ) {
+                return Ok(None);
+            }
+            let refl_dt = self.emit_refl(dt_node);
+            dt_step = self.push_step(CertStep::FactCong(dt_step), &[eq_s, refl_dt], None);
+        }
+        Ok(Some((dt_step, dt_node, payload)))
+    }
+
     fn try_no_neg_zero_from_positive(
         &mut self,
         node: usize,
@@ -1143,10 +1330,9 @@ impl<'a> CertEmitter<'a> {
         let Some(pos_row) = self.compiled.unsigned_nonneg_rows.from_positive else {
             return Ok(None);
         };
-        let Some(e) = self.resolve_enode_for_node(node, orig) else {
+        let Some(canon) = self.resolve_node_canon_class(node, orig) else {
             return Ok(None);
         };
-        let canon = self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class);
         let pos_tbl = &self.egraph.rels[RelId::Positive as usize];
         let mut found_wid: Option<(u32, u32)> = None;
         for row in &pos_tbl.rows {
@@ -1165,17 +1351,12 @@ impl<'a> CertEmitter<'a> {
         let mut pos_step = self.emit_fact_witness(wid)?;
         let w_node = self.lower_enode(e_w)?;
         let mut exact_ok = w_node == node;
-        if !exact_ok {
-            let eq_s = self.prove_origins_equal(
-                w_node,
-                &NodeOrigin::ENode(e_w),
-                node,
-                orig.unwrap_or(&NodeOrigin::ENode(e)),
-            )?;
-            if self.step_levels[eq_s] == Some(Level::Exact) {
-                pos_step = self.push_step(CertStep::FactCong(pos_step), &[eq_s], None);
-                exact_ok = true;
-            }
+        if !exact_ok
+            && let Some(eq_s) = self.prove_enode_to_node(e_w, w_node, node, orig)?
+            && self.step_levels[eq_s] == Some(Level::Exact)
+        {
+            pos_step = self.push_step(CertStep::FactCong(pos_step), &[eq_s], None);
+            exact_ok = true;
         }
         if !exact_ok {
             return Ok(None);
@@ -1194,57 +1375,53 @@ impl<'a> CertEmitter<'a> {
         orig: Option<&NodeOrigin>,
         prim: UnaryPrim,
     ) -> Result<Option<usize>, String> {
-        let Some(e) = self.resolve_enode_for_node(node, orig) else {
-            return Ok(None);
-        };
-        let canon = self.egraph.uf[0].find_const(self.egraph.orig_enodes[e as usize].init_class);
         let unn = &self.compiled.unsigned_nonneg_rows;
-        let dt_rows = &self.egraph.funcs[FuncId::Dtype as usize].rows;
-        let mut matched: Option<(u32, u32, usize)> = None;
-        for row in dt_rows {
-            if !row.alive || row.cols.vals[0] != canon as Val {
-                continue;
-            }
-            let Some(dt_str) = self.egraph.strings.get(row.out as usize) else {
-                continue;
-            };
-            let row_opt = match prim {
-                UnaryPrim::Exp => unn.exp_by_dtype.get(dt_str.as_str()).copied(),
-                UnaryPrim::Exp2 => unn.exp2_by_dtype.get(dt_str.as_str()).copied(),
+        let Some((dt_step, dt_node, rule_row)) = self.emit_dtype_witness_matching(node, orig, |dt| {
+            match prim {
+                UnaryPrim::Exp => unn.exp_by_dtype.get(dt).copied(),
+                UnaryPrim::Exp2 => unn.exp2_by_dtype.get(dt).copied(),
                 _ => None,
-            };
-            if let Some(rule_row) = row_opt {
-                let wid = row.witness_id;
-                let e_w = self.egraph.fact_witnesses[wid as usize].orig_args.vals[0] as u32;
-                matched = Some((wid, e_w, rule_row));
-                if self.enode_to_node.get(&e_w) == Some(&node) {
-                    break;
-                }
             }
-        }
-        let Some((wid, e_w, rule_row)) = matched else {
+        })?
+        else {
             return Ok(None);
         };
-        let mut dt_step = self.emit_fact_witness(wid)?;
-        let w_node = self.lower_enode(e_w)?;
-        let orig_out = self.egraph.fact_witnesses[wid as usize]
-            .orig_out
-            .ok_or("dtype witness missing output string")?;
-        let dt_node = self.lower_val(Sort::Str, orig_out)?.0;
-        if w_node != node {
-            let eq_s = self.prove_origins_equal(
-                w_node,
-                &NodeOrigin::ENode(e_w),
-                node,
-                orig.unwrap_or(&NodeOrigin::ENode(e)),
-            )?;
-            let refl_dt = self.emit_refl(dt_node);
-            dt_step = self.push_step(CertStep::FactCong(dt_step), &[eq_s, refl_dt], None);
-        }
         let step = self.bind_unsigned_nonneg_row(
             rule_row,
             node,
             &[(func_fact_kind(FuncId::Dtype), dt_step, vec![node, dt_node])],
+        )?;
+        Ok(Some(step))
+    }
+
+    fn try_no_neg_zero_convert_bool(
+        &mut self,
+        node: usize,
+        orig: Option<&NodeOrigin>,
+        src_node: usize,
+        src_orig: Option<&NodeOrigin>,
+    ) -> Result<Option<usize>, String> {
+        let unn = &self.compiled.unsigned_nonneg_rows;
+        let Some((y_dt_step, y_dt_node, rule_row)) =
+            self.emit_dtype_witness_matching(node, orig, |dt| {
+                unn.convert_bool_by_dtype.get(dt).copied()
+            })?
+        else {
+            return Ok(None);
+        };
+        let Some((x_dt_step, x_dt_node, ())) =
+            self.emit_dtype_witness_matching(src_node, src_orig, |dt| (dt == "bool").then_some(()))?
+        else {
+            return Ok(None);
+        };
+        let dt_kind = func_fact_kind(FuncId::Dtype);
+        let step = self.bind_unsigned_nonneg_row(
+            rule_row,
+            node,
+            &[
+                (dt_kind, x_dt_step, vec![src_node, x_dt_node]),
+                (dt_kind, y_dt_step, vec![node, y_dt_node]),
+            ],
         )?;
         Ok(Some(step))
     }
@@ -1313,6 +1490,21 @@ impl<'a> CertEmitter<'a> {
                             if let Some(step) =
                                 self.try_no_neg_zero_exp(node, orig.as_ref(), prim)?
                             {
+                                self.no_neg_zero_proved.insert(node, step);
+                            } else {
+                                failed.insert(node);
+                            }
+                            active.remove(&node);
+                        }
+                        CheckedOp::TermConvert => {
+                            let src_node = self.dag_children(node)[0];
+                            let src_orig = self.child_origin_for(orig.as_ref(), 0);
+                            if let Some(step) = self.try_no_neg_zero_convert_bool(
+                                node,
+                                orig.as_ref(),
+                                src_node,
+                                src_orig.as_ref(),
+                            )? {
                                 self.no_neg_zero_proved.insert(node, step);
                             } else {
                                 failed.insert(node);
@@ -1954,7 +2146,9 @@ impl<'a> CertEmitter<'a> {
                     },
                     NodeOrigin::ENode(eb),
                 ) => {
-                    let target_e = if self.enode_matches_synth(*eb, *ctor, *op) {
+                    let target_e = if self
+                        .enode_children_match_synth(*eb, *ctor, *op, a_kids, a_origs)
+                    {
                         Some(*eb)
                     } else if let Some(e_hit) =
                         self.find_enode_for_synth_in_class(*ctor, *op, a_kids, a_origs, *eb)
@@ -2008,7 +2202,10 @@ impl<'a> CertEmitter<'a> {
                         child_origins: b_origs,
                     },
                 ) => {
-                    if ca == cb && opa == opb {
+                    if ca == cb
+                        && opa == opb
+                        && self.synth_children_match(*ca, a_kids, a_origs, b_kids, b_origs)
+                    {
                         for (ao, bo) in a_origs.iter().cloned().zip(b_origs.iter().cloned()).rev() {
                             stack.push(Pair::Owned(ao, bo));
                         }
@@ -2612,7 +2809,7 @@ impl<'a> CertEmitter<'a> {
                 },
                 NodeOrigin::ENode(eb),
             ) => {
-                if !self.enode_matches_synth(*eb, *ctor, *op) {
+                if !self.enode_children_match_synth(*eb, *ctor, *op, a_kids, a_origs) {
                     let Some(e_hit) =
                         self.find_enode_for_synth_in_class(*ctor, *op, a_kids, a_origs, *eb)
                     else {
@@ -2664,7 +2861,10 @@ impl<'a> CertEmitter<'a> {
                     child_origins: b_origs,
                 },
             ) => {
-                if ca != cb || opa != opb {
+                if ca != cb
+                    || opa != opb
+                    || !self.synth_children_match(*ca, a_kids, a_origs, b_kids, b_origs)
+                {
                     let (Some(ea), Some(eb)) = (
                         self.find_enode_for_synth(*ca, *opa, a_kids, a_origs),
                         self.find_enode_for_synth(*cb, *opb, b_kids, b_origs),
@@ -3471,6 +3671,9 @@ impl<'a> CertEmitter<'a> {
             let step =
                 self.emit_cong_step(orig_node, ext_node, &child_steps, &orig_child_origins, None)?;
             self.extracted_cache.insert(cls, (ext_node, e_chosen, step));
+            self.extracted_node_origin
+                .entry(ext_node)
+                .or_insert((e_chosen, step));
         }
 
         Ok(self.extracted_cache[&start_cls])
@@ -5173,5 +5376,609 @@ mod tests {
             })
             .expect("spawn deep-unsigned-nonneg thread");
         handle.join().expect("deep-unsigned-nonneg thread panicked");
+    }
+
+    #[test]
+    fn convert_bool_sum_denominator_certifies_extracted_reorders_div() {
+        use crate::egraph::bridge::{NativePricingFacts, build_native_priced_term_graph};
+        use crate::egraph::compile::builtin_term_rulesets;
+        use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
+        use crate::pricing::{LeafSpec, ParamSpec, PriceSchedule, RegionPriceSpec};
+        use crate::validate::kernel::{
+            Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim, ReducePrim, ShapedPrim,
+            UnaryPrim,
+        };
+
+        // 1. Positive witness: tie-count denominator `div(num, sum(convert(eq(abs(x), reshape(m_in)), f32)))`
+        //    under `InputUnion(max(abs(x)), m_in)` where extraction substitutes `max(abs(x))` for
+        //    `m_in`, synthesizing a fresh extracted `convert(eq(...))` node that was never an OrigENode.
+        let mut sess = NativeSession::new();
+        let (x, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (num, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+        let (m_in, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(2)]).unwrap();
+        let (abs_x, _) = sess
+            .intern_node(
+                CtorId::TermUnary,
+                &[TypedArg::Term(x), TypedArg::Str("abs".into()), TypedArg::Int(0)],
+            )
+            .unwrap();
+        let (max_abs, max_abs_e) = sess
+            .intern_node(
+                CtorId::TermReduce,
+                &[
+                    TypedArg::Term(abs_x),
+                    TypedArg::Str("max".into()),
+                    TypedArg::IntVec(vec![1]),
+                    TypedArg::Int(1),
+                ],
+            )
+            .unwrap();
+        let (m_reshaped, _) = sess
+            .intern_node(
+                CtorId::TermShaped,
+                &[
+                    TypedArg::Term(m_in),
+                    TypedArg::Str("reshape".into()),
+                    TypedArg::Int(2),
+                ],
+            )
+            .unwrap();
+        let (eq_mask, _) = sess
+            .intern_node(
+                CtorId::TermCompare,
+                &[
+                    TypedArg::Term(abs_x),
+                    TypedArg::Str("eq".into()),
+                    TypedArg::Term(m_reshaped),
+                    TypedArg::Int(3),
+                ],
+            )
+            .unwrap();
+        let (mask_f32, _) = sess
+            .intern_node(CtorId::TermConvert, &[TypedArg::Term(eq_mask), TypedArg::Int(4)])
+            .unwrap();
+        let (denom, _) = sess
+            .intern_node(
+                CtorId::TermReduce,
+                &[
+                    TypedArg::Term(mask_f32),
+                    TypedArg::Str("sum".into()),
+                    TypedArg::IntVec(vec![1]),
+                    TypedArg::Int(5),
+                ],
+            )
+            .unwrap();
+        let (out_div, out_div_e) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(num),
+                    TypedArg::Str("div".into()),
+                    TypedArg::Term(denom),
+                    TypedArg::Int(6),
+                ],
+            )
+            .unwrap();
+        sess.set_fact(FuncId::Dtype, &[TypedArg::Term(eq_mask)], &TypedArg::Str("bool".into()))
+            .unwrap();
+        sess.set_fact(
+            FuncId::Dtype,
+            &[TypedArg::Term(mask_f32)],
+            &TypedArg::Str("float32".into()),
+        )
+        .unwrap();
+        sess.set_fact(
+            FuncId::Shape,
+            &[TypedArg::Term(x)],
+            &TypedArg::IntVec(vec![64, 48]),
+        )
+        .unwrap();
+        sess.set_fact(FuncId::Shape, &[TypedArg::Term(num)], &TypedArg::IntVec(vec![64]))
+            .unwrap();
+        sess.set_fact(FuncId::Shape, &[TypedArg::Term(m_in)], &TypedArg::IntVec(vec![64]))
+            .unwrap();
+        sess.set_fact(
+            FuncId::Shape,
+            &[TypedArg::Term(abs_x)],
+            &TypedArg::IntVec(vec![64, 48]),
+        )
+        .unwrap();
+        sess.set_fact(
+            FuncId::Shape,
+            &[TypedArg::Term(max_abs)],
+            &TypedArg::IntVec(vec![64]),
+        )
+        .unwrap();
+        sess.set_fact(
+            FuncId::Shape,
+            &[TypedArg::Term(m_reshaped)],
+            &TypedArg::IntVec(vec![64, 1]),
+        )
+        .unwrap();
+        sess.set_fact(
+            FuncId::Shape,
+            &[TypedArg::Term(eq_mask)],
+            &TypedArg::IntVec(vec![64, 48]),
+        )
+        .unwrap();
+        sess.set_fact(
+            FuncId::Shape,
+            &[TypedArg::Term(mask_f32)],
+            &TypedArg::IntVec(vec![64, 48]),
+        )
+        .unwrap();
+        sess.set_fact(FuncId::Shape, &[TypedArg::Term(denom)], &TypedArg::IntVec(vec![64]))
+            .unwrap();
+        sess.set_fact(FuncId::Shape, &[TypedArg::Term(out_div)], &TypedArg::IntVec(vec![64]))
+            .unwrap();
+        sess.set_root(FuncId::RimeRoot, "main", out_div).unwrap();
+        assert!(sess.union_premise(Sort::Term, max_abs, m_in).unwrap());
+
+        let term_rs = builtin_term_rulesets();
+        let mut cur = 0u32;
+        let mut buf = MatchBuffer::default();
+        let _ = saturate_ruleset(
+            &mut sess.egraph,
+            &term_rs["rs_facts"],
+            &mut cur,
+            usize::MAX,
+            usize::MAX,
+            &mut buf,
+        );
+
+        let mut leaf_specs = BTreeMap::new();
+        leaf_specs.insert(
+            0,
+            LeafSpec {
+                shape: vec![64, 48],
+                dtype: "float32".into(),
+                itemsize: 4,
+                outside_work: None,
+            },
+        );
+        leaf_specs.insert(
+            1,
+            LeafSpec {
+                shape: vec![64],
+                dtype: "float32".into(),
+                itemsize: 4,
+                outside_work: None,
+            },
+        );
+        leaf_specs.insert(
+            2,
+            LeafSpec {
+                shape: vec![64],
+                dtype: "float32".into(),
+                itemsize: 4,
+                outside_work: None,
+            },
+        );
+        let mk_param = |name: &str, kind: &str, sym: &str, axes: Vec<i64>, cast: Option<&str>, shaped: Option<(&str, Vec<i64>)>| {
+            ParamSpec {
+                prim_name: name.into(),
+                prim_kind: kind.into(),
+                prim_symbol: sym.into(),
+                reduce_axes: axes,
+                convert_new_dtype: cast.map(str::to_owned),
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                product: None,
+                shaped_kind: shaped.map(|(k, _)| k.to_owned()),
+                shaped_dims: shaped.map(|(_, d)| d).unwrap_or_default(),
+                shaped_axes: Vec::new(),
+            }
+        };
+        let price_spec = RegionPriceSpec {
+            target: rime_facts::TargetHandle::for_name("NVIDIA H100 80GB HBM3").unwrap(),
+            schedule: PriceSchedule::Fused,
+            stable: false,
+            leaf_specs,
+            params: vec![
+                mk_param("abs", "unary", "abs", vec![], None, None),
+                mk_param("reduce_max", "reduction", "max", vec![1], None, None),
+                mk_param("reshape", "shape", "reshape", vec![], None, Some(("reshape", vec![64, 1]))),
+                mk_param("eq", "comparison", "eq", vec![], None, None),
+                mk_param("convert_element_type", "cast", "convert_element_type", vec![], Some("float32"), None),
+                mk_param("reduce_sum", "reduction", "sum", vec![1], None, None),
+                mk_param("div", "binary", "div", vec![], None, None),
+            ],
+            literals: Vec::new(),
+            expected_roots: None,
+            states: Vec::new(),
+            rescaled_ops: Vec::new(),
+            allowed_state_sides: None,
+        };
+        let facts = NativePricingFacts::from_egraph(&sess.egraph);
+        let bundle =
+            build_native_priced_term_graph(&sess.egraph, &facts, &price_spec, Some("main"))
+                .expect("build extract bundle");
+        let root_cls = bundle.root_class.expect("main root class");
+        let max_ec = sess.egraph.uf[0].find_const(max_abs);
+        let max_cls = bundle.eclass_to_class[0][max_ec as usize].expect("max class");
+        let mut chosen = BTreeMap::new();
+        for cls in 0..bundle.graph.class_nodes().len() {
+            let nids = &bundle.graph.class_nodes()[cls];
+            let pick = if cls == max_cls {
+                *nids
+                    .iter()
+                    .find(|&&nid| bundle.node_refs[nid].orig_enode == max_abs_e)
+                    .expect("max_abs node in merged class")
+            } else {
+                nids[0]
+            };
+            chosen.insert(cls, pick);
+        }
+        let contract = TermContract {
+            dtypes: vec![
+                DtypeInfo {
+                    kind: DtypeKind::Float,
+                    bits: 32,
+                    real: 0,
+                },
+                DtypeInfo {
+                    kind: DtypeKind::Bool,
+                    bits: 1,
+                    real: 1,
+                },
+            ],
+            bool_dtype: 1,
+            leaves: vec![
+                Aval { dims: vec![64, 48], dtype: 0 },
+                Aval { dims: vec![64], dtype: 0 },
+                Aval { dims: vec![64], dtype: 0 },
+            ],
+            literals: Vec::new(),
+            states: Vec::new(),
+            params: vec![
+                ParamContract {
+                    prim: ParamPrim::Unary(UnaryPrim::Abs),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Reduce(ReducePrim::Max),
+                    axes: vec![1],
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Shaped(ShapedPrim::Reshape),
+                    axes: Vec::new(),
+                    dims: vec![64, 1],
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Compare(crate::validate::kernel::ComparePrim::Eq),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Convert,
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: Some(0),
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Reduce(ReducePrim::Sum),
+                    axes: vec![1],
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Div),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+            ],
+            roots: Vec::new(),
+            trailing_roots: true,
+            rescaled: Vec::new(),
+            markers: false,
+            root_sides: None,
+        };
+        let (_, _, verdict) = certify_term_extraction(
+            &sess.egraph,
+            &sess.frozen,
+            &bundle,
+            root_cls,
+            &chosen,
+            out_div_e,
+            contract,
+        )
+        .expect("bool->float32 convert sum denominator must certify under Reorders Div");
+        assert_eq!(verdict.claim_levels, vec![Level::Reorders]);
+
+        // 2. Negative witness: non-bool float32->float16 convert MUST NOT satisfy unsigned_nonneg.
+        let mut neg_sess = NativeSession::new();
+        let (a, _) = neg_sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (b, _) = neg_sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+        let (num_n, _) = neg_sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(2)]).unwrap();
+        let (ca, _) = neg_sess
+            .intern_node(CtorId::TermConvert, &[TypedArg::Term(a), TypedArg::Int(0)])
+            .unwrap();
+        let (cb, _) = neg_sess
+            .intern_node(CtorId::TermConvert, &[TypedArg::Term(b), TypedArg::Int(0)])
+            .unwrap();
+        let (_, da_e) = neg_sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(num_n),
+                    TypedArg::Str("div".into()),
+                    TypedArg::Term(ca),
+                    TypedArg::Int(1),
+                ],
+            )
+            .unwrap();
+        let (_, db_e) = neg_sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(num_n),
+                    TypedArg::Str("div".into()),
+                    TypedArg::Term(cb),
+                    TypedArg::Int(1),
+                ],
+            )
+            .unwrap();
+        neg_sess
+            .set_fact(FuncId::Dtype, &[TypedArg::Term(a)], &TypedArg::Str("float32".into()))
+            .unwrap();
+        neg_sess
+            .set_fact(FuncId::Dtype, &[TypedArg::Term(b)], &TypedArg::Str("float32".into()))
+            .unwrap();
+        neg_sess
+            .set_fact(FuncId::Dtype, &[TypedArg::Term(ca)], &TypedArg::Str("float16".into()))
+            .unwrap();
+        neg_sess
+            .set_fact(FuncId::Dtype, &[TypedArg::Term(cb)], &TypedArg::Str("float16".into()))
+            .unwrap();
+        assert!(neg_sess.union_premise(Sort::Term, a, b).unwrap());
+        let neg_contract = TermContract {
+            dtypes: vec![
+                DtypeInfo {
+                    kind: DtypeKind::Float,
+                    bits: 32,
+                    real: 0,
+                },
+                DtypeInfo {
+                    kind: DtypeKind::Float,
+                    bits: 16,
+                    real: 1,
+                },
+            ],
+            bool_dtype: 0,
+            leaves: vec![
+                Aval { dims: vec![4], dtype: 0 },
+                Aval { dims: vec![4], dtype: 0 },
+                Aval { dims: vec![4], dtype: 1 },
+            ],
+            literals: Vec::new(),
+            states: Vec::new(),
+            params: vec![
+                ParamContract {
+                    prim: ParamPrim::Convert,
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: Some(1),
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Div),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+            ],
+            roots: Vec::new(),
+            trailing_roots: true,
+            rescaled: Vec::new(),
+            markers: false,
+            root_sides: None,
+        };
+        let err = certify_enode_pair(
+            &neg_sess.egraph,
+            &neg_sess.frozen,
+            da_e,
+            db_e,
+            neg_contract,
+            true,
+        )
+        .expect_err("non-bool float convert must remain rejected under Reorders Div");
+        assert!(
+            matches!(
+                err,
+                CertError::Rejected {
+                    rejected: CertRejected {
+                        fault: CertFault::Level,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "expected CertFault::Level, got {err}"
+        );
+    }
+
+    #[test]
+    fn commuted_mul_synth_ctor_bridges_without_comparing_disconnected_children() {
+        use crate::egraph::compile::{builtin_derive_rulesets, builtin_term_rulesets};
+        use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
+        use crate::validate::kernel::{Aval, DtypeInfo, DtypeKind, ParamContract, ParamPrim};
+
+        // Reproduces the exact `chunked_covariance` nested congruent-hit failure mode:
+        // 1. Pre-create `add(mul(sb, sa), sc)` (whose child-0 OrigENode is `mul(sb, sa)`) and
+        //    merge `mul(sa, sb)` into `mul(sb, sa)` via `rs_identities` (`mul` commutativity),
+        //    keeping `a`/`sa` and `b`/`sb` in disconnected e-classes.
+        // 2. Distribute `stepped(add(mul(a, b), c))` via `rs_phase_distribute` + `rs_identities`,
+        //    synthesizing `SynthCtor(Add, [SynthCtor(Mul, [stepped(a), stepped(b)]), stepped(c)])`
+        //    which hits `ENode(add(mul(sb, sa), sc))` by congruence on the outer `Add`.
+        //    Recursing to child 0 bridges `SynthCtor(Mul, [sa, sb])` against `ENode(mul(sb, sa))`:
+        //    checking child classes must route through `find_enode_for_synth_in_class` + the
+        //    commutativity edge rather than invoking `prove_enodes_equal(sa, sb)`.
+        let mut sess = NativeSession::new();
+        let (a, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+        let (b, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+        let (c, _) = sess.intern_node(CtorId::TermLeaf, &[TypedArg::Int(2)]).unwrap();
+        let (sa, _) = sess
+            .intern_node(CtorId::TermStepped, &[TypedArg::Term(a)])
+            .unwrap();
+        let (sb, _) = sess
+            .intern_node(CtorId::TermStepped, &[TypedArg::Term(b)])
+            .unwrap();
+        let (sc, _) = sess
+            .intern_node(CtorId::TermStepped, &[TypedArg::Term(c)])
+            .unwrap();
+        let (mul_sb_sa, _) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(sb),
+                    TypedArg::Str("mul".into()),
+                    TypedArg::Term(sa),
+                    TypedArg::Int(0),
+                ],
+            )
+            .unwrap();
+        let (_, add_ba_c_e) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(mul_sb_sa),
+                    TypedArg::Str("add".into()),
+                    TypedArg::Term(sc),
+                    TypedArg::Int(1),
+                ],
+            )
+            .unwrap();
+        let (mul_ab, _) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(a),
+                    TypedArg::Str("mul".into()),
+                    TypedArg::Term(b),
+                    TypedArg::Int(0),
+                ],
+            )
+            .unwrap();
+        let (add_ab_c, _) = sess
+            .intern_node(
+                CtorId::TermBinary,
+                &[
+                    TypedArg::Term(mul_ab),
+                    TypedArg::Str("add".into()),
+                    TypedArg::Term(c),
+                    TypedArg::Int(1),
+                ],
+            )
+            .unwrap();
+        let (_, stepped_outer_e) = sess
+            .intern_node(CtorId::TermStepped, &[TypedArg::Term(add_ab_c)])
+            .unwrap();
+
+        let term_rs = builtin_term_rulesets();
+        let derive_rs = builtin_derive_rulesets();
+        let mut c_id = 0u32;
+        let mut c_ph = 0u32;
+        let mut buf = MatchBuffer::default();
+        for _ in 0..6 {
+            let _ = saturate_ruleset(
+                &mut sess.egraph,
+                &term_rs["rs_identities"],
+                &mut c_id,
+                usize::MAX,
+                usize::MAX,
+                &mut buf,
+            );
+            let _ = saturate_ruleset(
+                &mut sess.egraph,
+                &derive_rs["rs_phase_distribute"],
+                &mut c_ph,
+                usize::MAX,
+                usize::MAX,
+                &mut buf,
+            );
+        }
+        assert_ne!(
+            sess.egraph.uf[0].find_const(a),
+            sess.egraph.uf[0].find_const(b),
+            "a and b must stay in distinct e-classes"
+        );
+        assert_ne!(
+            sess.egraph.uf[0].find_const(sa),
+            sess.egraph.uf[0].find_const(sb),
+            "stepped(a) and stepped(b) must stay in distinct e-classes"
+        );
+
+        let contract = TermContract {
+            dtypes: vec![DtypeInfo {
+                kind: DtypeKind::Float,
+                bits: 32,
+                real: 0,
+            }],
+            bool_dtype: 0,
+            leaves: vec![
+                Aval { dims: vec![4], dtype: 0 },
+                Aval { dims: vec![4], dtype: 0 },
+                Aval { dims: vec![4], dtype: 0 },
+            ],
+            literals: Vec::new(),
+            states: Vec::new(),
+            params: vec![
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Mul),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+                ParamContract {
+                    prim: ParamPrim::Binary(BinaryPrim::Add),
+                    axes: Vec::new(),
+                    dims: Vec::new(),
+                    out_dtype: None,
+                    exponent: 0,
+                    dot: None,
+                },
+            ],
+            roots: Vec::new(),
+            trailing_roots: true,
+            rescaled: Vec::new(),
+            markers: true,
+            root_sides: None,
+        };
+        let (_, _, verdict) = certify_enode_pair(
+            &sess.egraph,
+            &sess.frozen,
+            stepped_outer_e,
+            add_ba_c_e,
+            contract,
+            true,
+        )
+        .expect("nested SynthCtor(mul(sa, sb)) bridged to commuted ENode(mul(sb, sa)) must certify");
+        assert_eq!(verdict.claim_levels, vec![Level::Exact]);
     }
 }

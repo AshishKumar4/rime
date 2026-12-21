@@ -365,6 +365,7 @@ pub struct UnsignedNonnegRows {
     pub from_positive: Option<usize>,
     pub exp_by_dtype: HashMap<String, usize>,
     pub exp2_by_dtype: HashMap<String, usize>,
+    pub convert_bool_by_dtype: HashMap<String, usize>,
     pub reduce_sum: Option<usize>,
     pub shaped_by_prim: Vec<(ShapedPrim, usize)>,
     pub finished: Option<usize>,
@@ -1476,6 +1477,44 @@ fn index_unsigned_nonneg_rows(table: &RuleTable) -> UnsignedNonnegRows {
                     }
                 }
             }
+            Pat::Op(CheckedOp::TermConvert) => {
+                let head_p = head_slice[0];
+                let head_g = pat_base + head_p;
+                let kids =
+                    &table.pat_children[table.pat_indptr[head_g]..table.pat_indptr[head_g + 1]];
+                if kids.len() == 2 {
+                    let src_p = kids[0];
+                    let mut src_is_bool = false;
+                    let mut dst_dt: Option<String> = None;
+                    for (g_off, &guard) in guard_slice.iter().enumerate() {
+                        if guard != Guard::Fact(dtype_kind) {
+                            continue;
+                        }
+                        let g = table.guard_rows[row_id] + g_off;
+                        let gargs =
+                            &table.guard_args[table.guard_indptr[g]..table.guard_indptr[g + 1]];
+                        if gargs.len() == 2
+                            && let Pat::Op(CheckedOp::StrLit(sid)) =
+                                table.pats[pat_base + gargs[1]]
+                        {
+                            let lo = table.str_indptr[sid as usize];
+                            let hi = table.str_indptr[sid as usize + 1];
+                            if let Ok(dt) = std::str::from_utf8(&table.str_bytes[lo..hi]) {
+                                if gargs[0] == src_p && dt == "bool" {
+                                    src_is_bool = true;
+                                } else if gargs[0] == head_p {
+                                    dst_dt = Some(dt.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if src_is_bool
+                        && let Some(dt) = dst_dt
+                    {
+                        rows.convert_bool_by_dtype.insert(dt, row_id);
+                    }
+                }
+            }
             Pat::Op(CheckedOp::TermReduce(ReducePrim::Sum)) => {
                 rows.reduce_sum = Some(row_id);
             }
@@ -1564,6 +1603,7 @@ mod tests {
         assert!(unn.from_positive.is_some());
         assert!(unn.exp_by_dtype.contains_key("float32"));
         assert!(unn.exp2_by_dtype.contains_key("float32"));
+        assert!(unn.convert_bool_by_dtype.contains_key("float32"));
         assert!(unn.reduce_sum.is_some());
         assert_eq!(unn.shaped_by_prim.len(), ALL_SHAPED_VARIANTS.len());
         assert!(unn.finished.is_some());

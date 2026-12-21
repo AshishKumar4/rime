@@ -944,8 +944,11 @@ pub fn phase_distribute_ruleset() -> RulesetSpec {
 /// Exact rules proving `unsigned_nonneg(t)` (IEEE-754 real values in `{+0.0} ∪ (0, +∞] ∪ {NaN}`,
 /// never negative and never `-0.0`). Used by the Lean-verified certificate emitter on demand to
 /// justify `Reorders` congruence through real division/rsqrt/pow when both sides are never `-0.0`
-/// (including unguarded floored/unfloored softmax denominators `sum(exp/exp2(...))`).
-/// Never propagates through `convert` so complex-to-real casts cannot leak negative values.
+/// (including unguarded floored/unfloored softmax denominators `sum(exp/exp2(...))` and tie-count
+/// denominators `sum(convert(bool_mask, float))`).
+/// Never propagates through arbitrary `convert` so complex-to-real or signed casts cannot leak
+/// negative values or `-0.0`; only `dtype(x) == "bool"` converted to a real float dtype (`{false,
+/// true} -> {+0.0, +1.0}`) is admitted.
 pub fn unsigned_nonneg_ruleset() -> RulesetSpec {
     let x = Expr::var("x");
     let y = Expr::var("y");
@@ -968,15 +971,16 @@ pub fn unsigned_nonneg_ruleset() -> RulesetSpec {
             vec![act_rel("unsigned_nonneg", vec![x.clone()])],
         ),
     ];
+    const REAL_FLOAT_DTYPES: [&str; 6] = [
+        "float16",
+        "bfloat16",
+        "float32",
+        "float64",
+        "float8_e4m3fn",
+        "float8_e5m2",
+    ];
     for op in ["exp", "exp2"] {
-        for dt in [
-            "float16",
-            "bfloat16",
-            "float32",
-            "float64",
-            "float8_e4m3fn",
-            "float8_e5m2",
-        ] {
+        for dt in REAL_FLOAT_DTYPES {
             rules.push(RuleSpec::rule(
                 vec![
                     Fact::eq(y.clone(), x.clone().term_unary(Expr::str_lit(op), p.clone())),
@@ -985,6 +989,16 @@ pub fn unsigned_nonneg_ruleset() -> RulesetSpec {
                 vec![act_rel("unsigned_nonneg", vec![y.clone()])],
             ));
         }
+    }
+    for dt in REAL_FLOAT_DTYPES {
+        rules.push(RuleSpec::rule(
+            vec![
+                Fact::eq(y.clone(), x.clone().term_convert(p.clone())),
+                Fact::eq(Expr::call("dtype", vec![x.clone()]), Expr::str_lit("bool")),
+                Fact::eq(Expr::call("dtype", vec![y.clone()]), Expr::str_lit(dt)),
+            ],
+            vec![act_rel("unsigned_nonneg", vec![y.clone()])],
+        ));
     }
     rules.extend([
         RuleSpec::rule(
