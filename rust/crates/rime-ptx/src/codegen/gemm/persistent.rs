@@ -1749,7 +1749,7 @@ fn build_stage4_blackwell_tcgen05(
             body.push("barrier.cluster.wait.acquire.aligned;".into());
             body.push("and.pred %p_issue, %p_t0, %p_leader;".into());
             body.push("@!%p_issue bra L_CLC_WAIT;".into());
-            body.push("clusterlaunchcontrol.try_cancel.async.shared::cluster.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r_clc_buf], [%r_clc_bar];".into());
+            body.push("clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r_clc_buf], [%r_clc_bar];".into());
             body.push("L_CLC_WAIT:".into());
         } else {
             body.push("bar.sync 0;".into());

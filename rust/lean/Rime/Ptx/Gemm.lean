@@ -2338,7 +2338,7 @@ private theorem derive_gemm_tile_k_spec
     · simp only [hreq, ↓reduceIte]
       have hwrap : ∀ (x : Result (codegen.legalize.NvidiaIsaFamily × U32)),
           x ⦃ _ => True ⦄ → (do let (nif, i) ← x; ok (md, nif, i)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => by simp only [WP.spec_ok])
+        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => by dsimp only; simp only [WP.spec_ok])
       have hpair : ∀ (x : Result U32),
           x ⦃ _ => True ⦄ → (do let i1 ← x; ok (family, i1)) ⦃ _ => True ⦄ := by
         intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
@@ -2377,8 +2377,7 @@ private theorem derive_gemm_tile_k_spec
               simp only [bind_ok, ↓reduceIte]
               cases family with
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
-                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; apply hpair; simp only [WP.spec_ok]
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               | HopperWgmmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair
@@ -2684,9 +2683,7 @@ private theorem is_dense_2cta_256n_spec
                         rw [U32.max_eq] at this; omega
                       have hi5_fit : i4.val + 1 ≤ U32.max := by rw [U32.max_eq]; omega
                       step as ⟨i5, hi5⟩
-                      simp only [lift, bind_ok]
                       step as ⟨i6, _⟩
-                      simp only [lift, bind_ok]
                       by_cases hc0 : UScalar.cast .U64 i6 = 0#u64
                       · simp only [hc0, ↓reduceIte, WP.spec_ok]
                       · simp only [hc0, ↓reduceIte]
@@ -2864,7 +2861,7 @@ private theorem blackwell_can_pair_spec
         apply WP.spec_bind hclc
         rintro ⟨gkk1, clc_blocked⟩ hgkk1
         dsimp only at hgkk1
-        subst hgkk1
+        subst gkk1
         show (if clc_blocked = true then _ else _) ⦃ _ ⦄
         cases clc_blocked
         · simp only [Bool.false_eq_true, ↓reduceIte]

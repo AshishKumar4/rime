@@ -5976,7 +5976,7 @@ mod tests {
             let emitted = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req }).unwrap();
             if clc {
                 assert!(emitted.ptx_text.contains(
-                    "clusterlaunchcontrol.try_cancel.async.shared::cluster.mbarrier::complete_tx::bytes.multicast::cluster::all.b128"
+                    "clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128"
                 ));
             }
         }
