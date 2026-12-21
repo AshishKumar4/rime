@@ -56,7 +56,7 @@ inductive rime_facts.TargetSm where
 | Tpu7x : rime_facts.TargetSm
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 59:0-63:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 65:0-69:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
