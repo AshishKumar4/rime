@@ -742,8 +742,12 @@ fn build_family_plan(
             };
 
             let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
-                if req_block_q == 0 || req_block_kv == 0 || req_stages == 0 || req_swizzle.is_none()
-                {
+                if let (Some(sw), false) = (
+                    req_swizzle,
+                    req_block_q == 0 || req_block_kv == 0 || req_stages == 0,
+                ) {
+                    (req_block_q, req_block_kv, req_stages, sw)
+                } else {
                     let facts = match effective_attention_facts(
                         target_sm,
                         req.target.smem_per_block_optin,
@@ -796,13 +800,6 @@ fn build_family_plan(
                         derived.block_kv,
                         derived.stages,
                         req_swizzle.unwrap_or(derived.swizzle),
-                    )
-                } else {
-                    (
-                        req_block_q,
-                        req_block_kv,
-                        req_stages,
-                        req_swizzle.unwrap(),
                     )
                 }
             } else {
