@@ -1013,18 +1013,18 @@ pub(crate) fn validate_attention_scale_softcap_bits(
 }
 
 /// Validates composite version, target SM mapping, and driver minimum PTX ISA at plan time.
-pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, PlanOutcome> {
+pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, String> {
     if req.composite_version != 1 {
-        return Err(PlanOutcome::Declined(format!(
+        return Err(format!(
             "unsupported {} version {}",
             req.composite_name, req.composite_version
-        )));
+        ));
     }
     let Some(target_sm) = req.target.to_target_sm() else {
-        return Err(PlanOutcome::Declined(format!(
+        return Err(format!(
             "unsupported target sm_{}.{} ({:?})",
             req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        )));
+        ));
     };
     if !driver_ptx_supports_target(
         target_sm,
@@ -1032,10 +1032,10 @@ pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, Pla
         req.target.driver_ptx_minor,
     ) {
         let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Err(PlanOutcome::Declined(format!(
+        return Err(format!(
             "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
             req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
+        ));
     }
     Ok(target_sm)
 }

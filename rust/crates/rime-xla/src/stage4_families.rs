@@ -764,7 +764,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
     }
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(declined) => return Ok(declined),
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let plan = match build_family_plan(req, target_sm)? {
         Ok(p) => p,

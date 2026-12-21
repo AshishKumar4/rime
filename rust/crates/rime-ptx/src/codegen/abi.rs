@@ -1794,15 +1794,26 @@ mod tests {
         assert!(bad_f64.validate_self().is_err());
 
         // 3. Passing nonzero p_max_pages on non-paged decode fails launch ABI validation.
+        let buf = |dtype: BufferDType, shape: &[u64]| -> BufferContract {
+            let mut dims = [1u64; 4];
+            for (i, &d) in shape.iter().enumerate() {
+                dims[i] = d;
+            }
+            BufferContract {
+                dtype,
+                rank: shape.len() as u8,
+                dims,
+            }
+        };
         let args = vec![
-            BufferContract::contiguous(BufferDType::Bf16, &[1, 1, 4, 64]).unwrap(),
-            BufferContract::contiguous(BufferDType::Bf16, &[1, 128, 2, 64]).unwrap(),
-            BufferContract::contiguous(BufferDType::Bf16, &[1, 128, 2, 64]).unwrap(),
-            BufferContract::contiguous(BufferDType::S32, &[1]).unwrap(),
+            buf(BufferDType::Bf16, &[1, 1, 4, 64]),
+            buf(BufferDType::Bf16, &[1, 128, 2, 64]),
+            buf(BufferDType::Bf16, &[1, 128, 2, 64]),
+            buf(BufferDType::S32, &[1]),
         ];
         let rets = vec![
-            BufferContract::contiguous(BufferDType::F32, &[4, 1, 2, 64]).unwrap(),
-            BufferContract::contiguous(BufferDType::F32, &[4, 1, 2]).unwrap(),
+            buf(BufferDType::F32, &[4, 1, 2, 64]),
+            buf(BufferDType::F32, &[4, 1, 2]),
         ];
         let mut bindings = vec![
             KernelParamBinding::DeviceArg(0),

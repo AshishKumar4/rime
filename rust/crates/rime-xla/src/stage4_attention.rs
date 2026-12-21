@@ -636,7 +636,7 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
     }
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(declined) => return Ok(declined),
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let plan = match build_attention_plan(req, target_sm)? {
         Ok(p) => p,

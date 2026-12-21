@@ -570,7 +570,7 @@ fn build_gemm_plan(
 pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
-        Err(declined) => return Ok(declined),
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let plan = match build_gemm_plan(req, target_sm)? {
         Ok(p) => p,
@@ -657,7 +657,8 @@ mod tests {
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
-        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, KernelArgBinding, TensorDesc,
+        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, KernelArgBinding,
+        RegionPlanResponse, TensorDesc,
     };
 
     fn target(
