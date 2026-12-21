@@ -1,12 +1,14 @@
 //! Stage 5.2 in-process XLA:GPU bridge for Stage 4 FlashDecoding (`rime.attention_decode_split_kv`,
-//! `rime.attention_decode_merge`) and QSA / sink / packed-doc / MLA asymmetric-dim attention
-//! (`rime.qsa_attention_fwd`, `rime.qsa_attention_bwd`), `#![forbid(unsafe_code)]`.
+//! `rime.attention_decode_merge`, `rime.attention_decode_direct`) and QSA / sink / packed-doc /
+//! MLA asymmetric-dim attention (`rime.qsa_attention_fwd`, `rime.qsa_attention_bwd`),
+//! `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionMask, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
+    ATTENTION_MAX_KV_SPLITS, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
+    FlashDecodeSpec, QsaAttentionSpec, emit_flash_decode_direct_ptx_with_facts,
     emit_flash_decode_merge_ptx_with_facts, emit_flash_decode_split_kv_ptx_with_facts,
     emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
 };
@@ -30,6 +32,7 @@ pub const MAGIC_STAGE4_ATTENTION_PLAN: &[u8; 4] = b"RXA4";
 
 pub const COMPOSITE_ATTENTION_DECODE_SPLIT_KV: &str = "rime.attention_decode_split_kv";
 pub const COMPOSITE_ATTENTION_DECODE_MERGE: &str = "rime.attention_decode_merge";
+pub const COMPOSITE_ATTENTION_DECODE_DIRECT: &str = "rime.attention_decode_direct";
 pub const COMPOSITE_QSA_ATTENTION_FWD: &str = "rime.qsa_attention_fwd";
 pub const COMPOSITE_QSA_ATTENTION_BWD: &str = "rime.qsa_attention_bwd";
 
@@ -39,6 +42,7 @@ pub fn is_stage4_attention_composite(composite_name: &str) -> bool {
         composite_name,
         COMPOSITE_ATTENTION_DECODE_SPLIT_KV
             | COMPOSITE_ATTENTION_DECODE_MERGE
+            | COMPOSITE_ATTENTION_DECODE_DIRECT
             | COMPOSITE_QSA_ATTENTION_FWD
             | COMPOSITE_QSA_ATTENTION_BWD
     )
@@ -51,6 +55,7 @@ pub enum Stage4AttentionKind {
     DecodeMerge,
     QsaForward,
     QsaBackward,
+    DecodeDirect,
 }
 
 impl Stage4AttentionKind {
@@ -60,6 +65,7 @@ impl Stage4AttentionKind {
             Self::DecodeMerge => AttentionScheduleKind::DecodeMerge,
             Self::QsaForward => AttentionScheduleKind::QsaForward,
             Self::QsaBackward => AttentionScheduleKind::QsaBackward,
+            Self::DecodeDirect => AttentionScheduleKind::DecodeDirect,
         }
     }
 
@@ -69,6 +75,7 @@ impl Stage4AttentionKind {
             Self::DecodeMerge => 1,
             Self::QsaForward => 2,
             Self::QsaBackward => 3,
+            Self::DecodeDirect => 4,
         }
     }
 
@@ -78,6 +85,7 @@ impl Stage4AttentionKind {
             1 => Ok(Self::DecodeMerge),
             2 => Ok(Self::QsaForward),
             3 => Ok(Self::QsaBackward),
+            4 => Ok(Self::DecodeDirect),
             other => Err(XlaError::Wire(format!(
                 "unknown Stage4AttentionKind tag {other}"
             ))),
@@ -119,6 +127,7 @@ impl Stage4AttentionPlan {
         match self.kind {
             Stage4AttentionKind::DecodeSplitKv => COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
             Stage4AttentionKind::DecodeMerge => COMPOSITE_ATTENTION_DECODE_MERGE,
+            Stage4AttentionKind::DecodeDirect => COMPOSITE_ATTENTION_DECODE_DIRECT,
             Stage4AttentionKind::QsaForward => COMPOSITE_QSA_ATTENTION_FWD,
             Stage4AttentionKind::QsaBackward => COMPOSITE_QSA_ATTENTION_BWD,
         }
@@ -169,6 +178,14 @@ impl Stage4AttentionPlan {
                 },
                 facts,
             ),
+            Stage4AttentionKind::DecodeDirect => emit_flash_decode_direct_ptx_with_facts(
+                FlashDecodeSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: plan_req,
+                },
+                facts,
+            ),
             Stage4AttentionKind::QsaForward => emit_qsa_attention_fwd_ptx_with_facts(
                 QsaAttentionSpec {
                     target_sm: self.target_sm,
@@ -194,6 +211,7 @@ impl Stage4AttentionPlan {
         match self.kind {
             Stage4AttentionKind::DecodeMerge => Vec::new(),
             Stage4AttentionKind::DecodeSplitKv
+            | Stage4AttentionKind::DecodeDirect
             | Stage4AttentionKind::QsaForward
             | Stage4AttentionKind::QsaBackward => {
                 vec![self.scale_log2e_bits, self.softcap_val_bits.unwrap_or(0)]
@@ -201,28 +219,76 @@ impl Stage4AttentionPlan {
         }
     }
 
-    fn validate_scalars(&self) -> Result<(), XlaError> {
+    fn validate_kind_fields(&self) -> Result<(), XlaError> {
+        if matches!(self.mask, AttentionMask::SlidingWindow { window_size: 0 }) {
+            return Err(XlaError::Wire(
+                "AttentionMask::SlidingWindow requires positive window_size".into(),
+            ));
+        }
         match self.kind {
             Stage4AttentionKind::DecodeMerge => {
-                if self.softcap || self.scale_log2e_bits != 0 || self.softcap_val_bits.is_some() {
+                if self.seq_kv != 1
+                    || self.num_q_heads != 1
+                    || self.num_kv_heads != 1
+                    || self.head_dim != self.value_dim
+                    || self.page_size != 0
+                    || self.mask != AttentionMask::Full
+                    || self.softcap
+                    || self.has_sinks
+                    || self.has_doc_ids
+                    || self.requested_block_kv != 0
+                    || self.requested_splits == 0
+                    || self.requested_splits > ATTENTION_MAX_KV_SPLITS
+                    || self.scale_log2e_bits != 0
+                    || self.softcap_val_bits.is_some()
+                {
                     return Err(XlaError::Wire(
-                        "DecodeMerge plan must not carry scale or softcap".into(),
+                        "DecodeMerge plan carries unsupported decode/QSA-only fields".into(),
                     ));
                 }
                 Ok(())
             }
-            Stage4AttentionKind::DecodeSplitKv
-            | Stage4AttentionKind::QsaForward
-            | Stage4AttentionKind::QsaBackward => validate_attention_scale_softcap_bits(
-                self.scale_log2e_bits,
-                self.softcap,
-                self.softcap_val_bits,
-            ),
+            Stage4AttentionKind::DecodeSplitKv => {
+                if self.has_doc_ids || self.requested_splits > ATTENTION_MAX_KV_SPLITS {
+                    return Err(XlaError::Wire(
+                        "DecodeSplitKv plan carries invalid doc_ids or requested_splits".into(),
+                    ));
+                }
+                validate_attention_scale_softcap_bits(
+                    self.scale_log2e_bits,
+                    self.softcap,
+                    self.softcap_val_bits,
+                )
+            }
+            Stage4AttentionKind::DecodeDirect => {
+                if self.has_doc_ids || self.requested_splits != 1 {
+                    return Err(XlaError::Wire(
+                        "DecodeDirect plan requires has_doc_ids=false and requested_splits=1".into(),
+                    ));
+                }
+                validate_attention_scale_softcap_bits(
+                    self.scale_log2e_bits,
+                    self.softcap,
+                    self.softcap_val_bits,
+                )
+            }
+            Stage4AttentionKind::QsaForward | Stage4AttentionKind::QsaBackward => {
+                if self.page_size != 0 || self.requested_splits != 0 {
+                    return Err(XlaError::Wire(
+                        "QSA attention plan carries unsupported decode-only fields".into(),
+                    ));
+                }
+                validate_attention_scale_softcap_bits(
+                    self.scale_log2e_bits,
+                    self.softcap,
+                    self.softcap_val_bits,
+                )
+            }
         }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        self.validate_scalars()?;
+        self.validate_kind_fields()?;
         let (mask_tag, window_size) = attention_mask_to_wire(self.mask);
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(MAGIC_STAGE4_ATTENTION_PLAN);
@@ -319,7 +385,7 @@ impl Stage4AttentionPlan {
             max_smem_bytes,
             sm_count,
         };
-        plan.validate_scalars()?;
+        plan.validate_kind_fields()?;
         Ok(plan)
     }
 }
@@ -333,11 +399,15 @@ fn build_attention_plan(
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
 
     let plan = match req.composite_name.as_str() {
-        COMPOSITE_ATTENTION_DECODE_SPLIT_KV => {
+        COMPOSITE_ATTENTION_DECODE_SPLIT_KV | COMPOSITE_ATTENTION_DECODE_DIRECT => {
+            let is_direct = req.composite_name == COMPOSITE_ATTENTION_DECODE_DIRECT;
             if req.operands.len() < 4 || req.results.len() != 2 {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.attention_decode_split_kv requires Q, K, V, kv_lens (plus optional page_table, sinks) and 2 results (partial_o, partial_lse)".into(),
+                    detail: format!(
+                        "{} requires Q, K, V, kv_lens (plus optional page_table, sinks) and 2 results",
+                        req.composite_name
+                    ),
                 });
             }
             if req.operands[0].dims.len() != 4
@@ -347,7 +417,10 @@ fn build_attention_plan(
             {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.attention_decode_split_kv requires rank-4 Q/K/V and rank-1 kv_lens".into(),
+                    detail: format!(
+                        "{} requires rank-4 Q/K/V and rank-1 kv_lens",
+                        req.composite_name
+                    ),
                 });
             }
             let Some(io_dtype) = wire_dtype_to_io_dtype(req.operands[0].dtype) else {
@@ -365,8 +438,16 @@ fn build_attention_plan(
             let page_size = attrs.take_u32("page_size", 0)?;
             let has_sinks = attrs.take_bool("has_sinks", false)?;
             let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
-            let requested_splits = attrs.take_u32("requested_splits", 0)?;
-            let explicit_seq_kv = attrs.take_u32("seq_kv", 0)?;
+            let requested_splits = if is_direct {
+                1
+            } else {
+                attrs.take_u32("requested_splits", 0)?
+            };
+            let explicit_seq_kv = if is_direct {
+                0
+            } else {
+                attrs.take_u32("seq_kv", 0)?
+            };
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -412,14 +493,16 @@ fn build_attention_plan(
                 positive_u32_dim(seq_kv_raw, "seq_kv"),
             )
             else {
-                return Ok(Err(
-                    "decode split-KV dimensions exceed u32 or are zero".into(),
-                ));
+                return Ok(Err("decode dimensions exceed u32 or are zero".into()));
             };
 
             Stage4AttentionPlan {
                 target_sm,
-                kind: Stage4AttentionKind::DecodeSplitKv,
+                kind: if is_direct {
+                    Stage4AttentionKind::DecodeDirect
+                } else {
+                    Stage4AttentionKind::DecodeSplitKv
+                },
                 io_dtype,
                 batch,
                 seq_q,
@@ -539,6 +622,7 @@ fn build_attention_plan(
                 parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
             let has_sinks = attrs.take_bool("has_sinks", false)?;
             let has_doc_ids = attrs.take_bool("has_doc_ids", false)?;
+            let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -586,7 +670,7 @@ fn build_attention_plan(
                 has_doc_ids,
                 accurate,
                 uses_pdl,
-                requested_block_kv: 0,
+                requested_block_kv,
                 requested_splits: 0,
                 scale_log2e_bits,
                 softcap_val_bits,
@@ -982,5 +1066,203 @@ mod tests {
             .to_plan_request(),
         };
         assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
+    }
+
+    #[test]
+    fn stage4_decode_direct_tensor_core_paged_and_wire_field_validation() {
+        let b300 = target(10, 3, true, 232_448, 148);
+
+        // 1. Tensor-core GQA-8 single-launch direct FlashDecode (`B=2, Sq=1, Hq=16, Hkv=2, D=128`).
+        let direct_tc_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
+                tensor(Dtype::Bf16, &[2, 1024, 2, 128], false),
+                tensor(Dtype::Bf16, &[2, 1024, 2, 128], false),
+                tensor(Dtype::S32, &[2], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 16, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(tc_plan) = plan_region(&direct_tc_req).unwrap() else {
+            panic!("expected B300 tensor-core direct decode accepted");
+        };
+        let decoded_tc = Stage4AttentionPlan::decode(&tc_plan.backend_config).unwrap();
+        assert_eq!(decoded_tc.kind, Stage4AttentionKind::DecodeDirect);
+        assert_eq!(decoded_tc.encode().unwrap(), tc_plan.backend_config);
+
+        let tc_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: tc_plan.backend_config.clone(),
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], true),
+                tensor(Dtype::Bf16, &[2, 1024, 2, 128], true),
+                tensor(Dtype::Bf16, &[2, 1024, 2, 128], true),
+                tensor(Dtype::S32, &[2], true),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], true),
+                tensor(Dtype::F32, &[2, 16, 1], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(tc_compiled.shared_memory_bytes, 58_368);
+        assert_eq!(tc_compiled.grid_dims, [4, 1, 1]);
+        assert!(tc_compiled.use_pdl);
+
+        // 2. Reject dead `requested_splits` and `seq_kv` attributes on `rime.attention_decode_direct`,
+        //    and enforce per-kind wire invariants on mutated `RXA4` blobs.
+        let mut bad_splits = direct_tc_req.clone();
+        bad_splits
+            .attrs
+            .push(("requested_splits".into(), AttrValue::I64(4)));
+        assert!(matches!(plan_region(&bad_splits).unwrap(), PlanOutcome::Declined(_)));
+
+        let mut bad_seq_kv = direct_tc_req;
+        bad_seq_kv
+            .attrs
+            .push(("seq_kv".into(), AttrValue::I64(1)));
+        assert!(matches!(plan_region(&bad_seq_kv).unwrap(), PlanOutcome::Declined(_)));
+
+        let mut bad_direct_wire = decoded_tc.clone();
+        bad_direct_wire.requested_splits = 2;
+        assert!(bad_direct_wire.encode().is_err());
+
+        let mut bad_zero_wire = decoded_tc.clone();
+        bad_zero_wire.requested_splits = 0;
+        assert!(bad_zero_wire.encode().is_err());
+
+        let mut bad_doc_wire = decoded_tc.clone();
+        bad_doc_wire.has_doc_ids = true;
+        assert!(bad_doc_wire.encode().is_err());
+
+        let mut bad_win_wire = decoded_tc;
+        bad_win_wire.mask = AttentionMask::SlidingWindow { window_size: 0 };
+        assert!(bad_win_wire.encode().is_err());
+
+        // Raw-byte wire mutation: corrupting `requested_splits` (`1 -> 2`) on `DecodeDirect`
+        // must be rejected by `Stage4AttentionPlan::decode`.
+        // Layout: magic(4)+abi(4)+sm(2)+kind(1)+io(1)+8*u32(32)+mask(1)+win(4)+5*bool(5)+bk(4)=58.
+        let mut raw = tc_plan.backend_config.clone();
+        raw[58..62].copy_from_slice(&2u32.to_le_bytes());
+        assert!(Stage4AttentionPlan::decode(&raw).is_err());
+
+        // 3. QSA `requested_block_kv` round-trips through RXA4 (32 -> TC grid `[1, 2, 8]`,
+        //    1 -> explicit vector grid `[128, 2, 8]`).
+        let qsa_base_ops = vec![
+            tensor(Dtype::Bf16, &[2, 128, 8, 128], false),
+            tensor(Dtype::Bf16, &[2, 128, 2, 128], false),
+            tensor(Dtype::Bf16, &[2, 128, 2, 128], false),
+        ];
+        let qsa_base_rets = vec![
+            tensor(Dtype::Bf16, &[2, 128, 8, 128], false),
+            tensor(Dtype::F32, &[2, 8, 128], false),
+        ];
+        for (req_bkv, expect_grid) in [(32i64, [1, 2, 8]), (1i64, [128, 2, 8])] {
+            let PlanOutcome::Accepted(qsa_plan) = plan_region(&RegionPlanRequest {
+                composite_name: COMPOSITE_QSA_ATTENTION_FWD.into(),
+                composite_version: 1,
+                target: b300,
+                operands: qsa_base_ops.clone(),
+                results: qsa_base_rets.clone(),
+                attrs: vec![
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.125)),
+                    ("requested_block_kv".into(), AttrValue::I64(req_bkv)),
+                ],
+                has_inplace_accumulator: false,
+            })
+            .unwrap() else {
+                panic!("expected QSA fwd with requested_block_kv={req_bkv} accepted");
+            };
+            let decoded_qsa = Stage4AttentionPlan::decode(&qsa_plan.backend_config).unwrap();
+            assert_eq!(decoded_qsa.requested_block_kv, req_bkv as u32);
+            assert_eq!(decoded_qsa.encode().unwrap(), qsa_plan.backend_config);
+            let qsa_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: qsa_plan.backend_config,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[2, 128, 8, 128], true),
+                    tensor(Dtype::Bf16, &[2, 128, 2, 128], true),
+                    tensor(Dtype::Bf16, &[2, 128, 2, 128], true),
+                ],
+                results: vec![
+                    tensor(Dtype::Bf16, &[2, 128, 8, 128], true),
+                    tensor(Dtype::F32, &[2, 8, 128], true),
+                ],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(qsa_compiled.grid_dims, expect_grid);
+        }
+
+        // 4. DecodeMerge canonical placeholder checks + ATTENTION_MAX_KV_SPLITS cap on split/merge.
+        let PlanOutcome::Accepted(merge_plan) = plan_region(&RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[16, 1, 4, 512], false),
+                tensor(Dtype::F32, &[16, 1, 4], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[16, 1, 512], false),
+                tensor(Dtype::F32, &[16, 1], false),
+            ],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        })
+        .unwrap() else {
+            panic!("expected DecodeMerge plan accepted");
+        };
+        let decoded_merge = Stage4AttentionPlan::decode(&merge_plan.backend_config).unwrap();
+        for mut bad_merge in [
+            {
+                let mut p = decoded_merge.clone();
+                p.seq_kv = 1024;
+                p
+            },
+            {
+                let mut p = decoded_merge.clone();
+                p.num_q_heads = 8;
+                p
+            },
+            {
+                let mut p = decoded_merge.clone();
+                p.head_dim = 64;
+                p
+            },
+            {
+                let mut p = decoded_merge.clone();
+                p.requested_splits = ATTENTION_MAX_KV_SPLITS + 1;
+                p
+            },
+        ] {
+            assert!(bad_merge.encode().is_err());
+            // Also verify raw-byte decode rejection on over-cap splits (`offset 58`).
+            if bad_merge.requested_splits > ATTENTION_MAX_KV_SPLITS {
+                let mut raw_m = merge_plan.backend_config.clone();
+                raw_m[58..62].copy_from_slice(&(ATTENTION_MAX_KV_SPLITS + 1).to_le_bytes());
+                assert!(Stage4AttentionPlan::decode(&raw_m).is_err());
+                bad_merge.kind = Stage4AttentionKind::DecodeSplitKv;
+                bad_merge.scale_log2e_bits = (0.125_f32 * std::f32::consts::LOG2_E).to_bits();
+                assert!(bad_merge.encode().is_err());
+            }
+        }
     }
 }
