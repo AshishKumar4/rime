@@ -3095,6 +3095,99 @@ mod tests {
         assert!(gen_fp8_16.ptx_text.contains("@%p_in_q st.shared.u32 [%r_p_off], %r_swz;"));
         assert!(gen_fp8_16.ptx_text.contains("mov.b16 %h_p0, 0;"));
     }
+
+    #[test]
+    fn hopper_attention_producer_ring_single_issuer_and_bwd_cluster_rejected() {
+        let fwd_spec = AttentionCodegenSpec {
+            symbol: "hopper_attn_ring_retire".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+        };
+        let emitted = emit_attention_ptx(&fwd_spec).expect("Hopper full attention emits");
+        let kernel = &emitted.module.kernels[0];
+        let trace = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+            kernel,
+            2,
+            &[("seq_q", 64), ("seq_kv", 192)],
+        )
+        .expect("all 128 producer lanes terminate without recycled-barrier deadlock");
+        assert_eq!(trace.tid0_tx_count, 4); // 1 prologue Q + 3 KV tiles
+        assert_eq!(trace.tid0_empty_polls, 1); // 3rd tile polls empty[0] once
+        assert_eq!(trace.non_issuer_empty_polls, 0);
+        assert_eq!(trace.retired_non_issuers, 127);
+
+        // Mutation 1: widening %p_w0 from tid==0 to wg==0 lets 128 lanes issue TMA/expect_tx.
+        let mut multi_lane = kernel.clone();
+        let w0_pos = multi_lane
+            .body
+            .iter()
+            .position(|l| l == "setp.eq.u32 %p_w0, %r_tid, 0;")
+            .expect("tid==0 predicate");
+        multi_lane.body[w0_pos] = "setp.eq.u32 %p_w0, %r_wg, 0;".into();
+        assert!(
+            crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+                &multi_lane,
+                2,
+                &[("seq_q", 64), ("seq_kv", 192)],
+            )
+            .is_err()
+        );
+
+        // Mutation 2: restoring the pre-fix post-poll skip causes delayed warps to deadlock on
+        // recycled empty_bar[0] phase 0 across 3 KV tiles on 2 stages.
+        let mut pre_fix = kernel.clone();
+        pre_fix.body.retain(|l| l != "@!%p_w0 bra L_H_PROD_EXIT;");
+        let q_tx_pos = pre_fix
+            .body
+            .iter()
+            .position(|l| l.starts_with("mbarrier.arrive.expect_tx."))
+            .expect("prologue Q expect_tx");
+        pre_fix.body[q_tx_pos] = format!("@%p_w0 {}", pre_fix.body[q_tx_pos]);
+        let loop_pos = pre_fix
+            .body
+            .iter()
+            .position(|l| l == "L_H_PROD_LOOP:")
+            .expect("L_H_PROD_LOOP");
+        for line in &mut pre_fix.body[q_tx_pos + 1..loop_pos] {
+            if line.starts_with("cp.async.bulk.tensor.") {
+                *line = format!("@%p_w0 {line}");
+            }
+        }
+        let issue_pos = pre_fix
+            .body
+            .iter()
+            .position(|l| l == "L_H_PROD_ISSUE:")
+            .expect("L_H_PROD_ISSUE");
+        pre_fix
+            .body
+            .insert(issue_pos + 1, "@!%p_w0 bra L_H_PROD_NEXT;".into());
+        let err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+            &pre_fix,
+            2,
+            &[("seq_q", 64), ("seq_kv", 192)],
+        )
+        .expect_err("delayed non-issuing warps must deadlock when polling empty_bar");
+        assert!(err.contains("deadlock"), "expected deadlock, got: {err}");
+
+        // Backward attention must reject cluster_ctas > 1 consistently.
+        let mut bwd_clustered = fwd_spec;
+        bwd_clustered.direction = AttentionDirection::BackwardDkvDq;
+        bwd_clustered.cluster_ctas = 2;
+        assert!(emit_attention_ptx(&bwd_clustered).is_err());
+    }
 }
 
 #[cfg(kani)]
@@ -3191,50 +3284,5 @@ mod kani_proofs {
         {
             panic!("valid Blackwell 1-CTA BF16 FlashAttention backward spec must legalize (non-vacuity witness)");
         }
-    }
-
-    #[test]
-    fn hopper_producer_retires_non_issuers_before_empty_poll_and_bwd_rejects_cluster() {
-        let fwd_spec = AttentionCodegenSpec {
-            symbol: "hopper_attn_ring_retire".into(),
-            target_sm: TargetSm::Sm90a,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: 64,
-            head_dim: 64,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 1,
-            swizzle: SwizzleMode::B128,
-        };
-        let emitted = emit_attention_ptx(&fwd_spec).expect("Hopper full attention emits");
-        let dec_idx = emitted
-            .ptx_text
-            .find("setmaxnreg.dec.sync.aligned.u32")
-            .expect("producer setmaxnreg.dec present");
-        let retire_idx = emitted
-            .ptx_text
-            .find("@!%p_w0 bra L_H_PROD_EXIT;")
-            .expect("non-issuer producer threads must retire immediately after setmaxnreg.dec");
-        let spin_idx = emitted
-            .ptx_text
-            .find("L_H_SPIN_EMPTY:")
-            .expect("empty barrier poll present");
-        assert!(dec_idx < retire_idx && retire_idx < spin_idx);
-        assert!(
-            !emitted.ptx_text.contains("@!%p_w0 bra L_H_PROD_NEXT;"),
-            "non-issuer producer threads must not enter L_H_SPIN_EMPTY"
-        );
-
-        let mut bwd_clustered = fwd_spec;
-        bwd_clustered.direction = AttentionDirection::BackwardDkvDq;
-        bwd_clustered.cluster_ctas = 2;
-        assert!(emit_attention_ptx(&bwd_clustered).is_err());
     }
 }

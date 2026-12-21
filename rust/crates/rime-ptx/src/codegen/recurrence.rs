@@ -2983,6 +2983,73 @@ mod tests {
             assert!(generated.ptx_text.contains(&format!(".target {}", sm.ptx_arch_name().unwrap())));
         }
     }
+
+    #[test]
+    fn hopper_recurrence_producer_ring_single_issuer_and_delayed_warp_termination() {
+        let spec = RecurrenceCodegenSpec {
+            symbol: "hopper_rec_ring_retire".into(),
+            target_sm: TargetSm::Sm90a,
+            stage: RecurrenceStage::InterChunkState,
+            decay: DecayKind::PerKeyDim,
+            delta_rule: true,
+            dtype: MmaDType::Bf16,
+            chunk_size: 64,
+            key_dim: 64,
+            value_block: 64,
+            stages: 2,
+            uses_pdl: false,
+            swizzle: SwizzleMode::B128,
+        };
+        let emitted = emit_recurrence_ptx(&spec).expect("Hopper recurrence emits");
+        let kernel = &emitted.module.kernels[0];
+        let trace = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+            kernel,
+            2,
+            &[("num_chunks", 3)],
+        )
+        .expect("all 128 producer lanes terminate without recycled-barrier deadlock");
+        assert_eq!(trace.tid0_tx_count, 3);
+        assert_eq!(trace.tid0_empty_polls, 1);
+        assert_eq!(trace.non_issuer_empty_polls, 0);
+        assert_eq!(trace.retired_non_issuers, 127);
+
+        // Mutation 1: widening %p_w0 from tid==0 to wg==0 lets 128 lanes issue TMA/expect_tx.
+        let mut multi_lane = kernel.clone();
+        let w0_pos = multi_lane
+            .body
+            .iter()
+            .position(|l| l == "setp.eq.u32 %p_w0, %r_tid, 0;")
+            .expect("tid==0 predicate");
+        multi_lane.body[w0_pos] = "setp.eq.u32 %p_w0, %r_wg, 0;".into();
+        assert!(
+            crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+                &multi_lane,
+                2,
+                &[("num_chunks", 3)],
+            )
+            .is_err()
+        );
+
+        // Mutation 2: restoring the pre-fix post-poll skip causes delayed warps to deadlock on
+        // recycled empty_bar[0] phase 0 across 3 chunks on 2 stages.
+        let mut pre_fix = kernel.clone();
+        pre_fix.body.retain(|l| l != "@!%p_w0 bra L_H_PROD_EXIT;");
+        let issue_pos = pre_fix
+            .body
+            .iter()
+            .position(|l| l == "L_H_PROD_ISSUE:")
+            .expect("L_H_PROD_ISSUE label");
+        pre_fix
+            .body
+            .insert(issue_pos + 1, "@!%p_w0 bra L_H_PROD_NEXT;".into());
+        let err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+            &pre_fix,
+            2,
+            &[("num_chunks", 3)],
+        )
+        .expect_err("delayed non-issuing warps must deadlock when polling empty_bar");
+        assert!(err.contains("deadlock"), "expected deadlock, got: {err}");
+    }
 }
 
 #[cfg(kani)]
@@ -3054,41 +3121,5 @@ mod kani_proofs {
         {
             panic!("valid Blackwell BF16 InterChunkState recurrence spec must legalize (non-vacuity witness)");
         }
-    }
-
-    #[test]
-    fn hopper_recurrence_producer_retires_non_issuers_before_empty_poll() {
-        let spec = RecurrenceCodegenSpec {
-            symbol: "hopper_rec_ring_retire".into(),
-            target_sm: TargetSm::Sm90a,
-            stage: RecurrenceStage::InterChunkState,
-            decay: DecayKind::PerKeyDim,
-            delta_rule: true,
-            dtype: MmaDType::Bf16,
-            chunk_size: 64,
-            key_dim: 64,
-            value_block: 64,
-            stages: 2,
-            uses_pdl: false,
-            swizzle: SwizzleMode::B128,
-        };
-        let emitted = emit_recurrence_ptx(&spec).expect("Hopper recurrence emits");
-        let dec_idx = emitted
-            .ptx_text
-            .find("setmaxnreg.dec.sync.aligned.u32")
-            .expect("producer setmaxnreg.dec present");
-        let retire_idx = emitted
-            .ptx_text
-            .find("@!%p_w0 bra L_H_PROD_EXIT;")
-            .expect("non-issuer producer threads must retire immediately after setmaxnreg.dec");
-        let spin_idx = emitted
-            .ptx_text
-            .find("L_H_SPIN_EMPTY:")
-            .expect("empty barrier poll present");
-        assert!(dec_idx < retire_idx && retire_idx < spin_idx);
-        assert!(
-            !emitted.ptx_text.contains("@!%p_w0 bra L_H_PROD_NEXT;"),
-            "non-issuer producer threads must not enter L_H_SPIN_EMPTY"
-        );
     }
 }

@@ -3619,6 +3619,381 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod hopper_sim {
+    use super::PtxKernel;
+    use std::collections::{BTreeMap, HashMap};
+
+    #[derive(Debug)]
+    pub(crate) struct HopperProducerTrace {
+        pub tid0_tx_count: usize,
+        pub tid0_tma_count: usize,
+        pub tid0_empty_polls: usize,
+        pub non_issuer_empty_polls: usize,
+        pub retired_non_issuers: usize,
+    }
+
+    #[derive(Clone)]
+    struct ThreadState {
+        tid: u32,
+        pc: usize,
+        regs: HashMap<String, u32>,
+        preds: HashMap<String, bool>,
+        hit_dec: bool,
+        exited: bool,
+    }
+
+    fn eval_u32(tok: &str, regs: &HashMap<String, u32>) -> Result<u32, String> {
+        let t = tok.trim();
+        if let Some(v) = regs.get(t) {
+            return Ok(*v);
+        }
+        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            return u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex literal {t:?}"));
+        }
+        t.parse::<u32>()
+            .or_else(|_| t.parse::<i64>().map(|v| v as u32))
+            .map_err(|_| format!("unresolved u32 operand {t:?}"))
+    }
+
+    fn eval_bracket_addr(expr: &str, regs: &HashMap<String, u32>) -> Result<u32, String> {
+        let start = expr
+            .find('[')
+            .ok_or_else(|| format!("missing '[' in {expr:?}"))?;
+        let end = expr[start + 1..]
+            .find(']')
+            .ok_or_else(|| format!("missing ']' in {expr:?}"))?
+            + start
+            + 1;
+        let inner = expr[start + 1..end].trim();
+        if let Some((lhs, rhs)) = inner.split_once('+') {
+            Ok(eval_u32(lhs, regs)?.wrapping_add(eval_u32(rhs, regs)?))
+        } else {
+            eval_u32(inner, regs)
+        }
+    }
+
+    /// Executes the emitted Hopper producer warpgroup (`tid in 0..128`) directly over `kernel.body`
+    /// under the adversarial schedule where producer warps `1..3` (`tid != 0`) are delayed right
+    /// after `setmaxnreg.dec.sync.aligned.u32` until thread `0` and the consumer warpgroup finish
+    /// all tiles (cycling `empty_bar[0]` back to phase `0`). Verifies single-lane issuance,
+    /// zero empty-barrier polling by non-issuers, and deadlock-free termination for all 128 lanes.
+    pub(crate) fn simulate_hopper_producer_ring(
+        kernel: &PtxKernel,
+        stages: u32,
+        params: &[(&str, u32)],
+    ) -> Result<HopperProducerTrace, String> {
+        let mut labels: HashMap<&str, usize> = HashMap::new();
+        for (i, line) in kernel.body.iter().enumerate() {
+            let trimmed = line.trim();
+            if let Some(lbl) = trimmed.strip_suffix(':') {
+                labels.insert(lbl, i);
+            }
+        }
+        let param_map: HashMap<&str, u32> = params.iter().copied().collect();
+        let mut barriers: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+        let mut tid0_tx_count = 0usize;
+        let mut tid0_tma_count = 0usize;
+        let mut tid0_empty_polls = 0usize;
+        let mut non_issuer_empty_polls = 0usize;
+
+        let step_thread = |st: &mut ThreadState,
+                           stop_at_dec: bool,
+                           barriers: &mut BTreeMap<u32, (u32, u32)>,
+                           tx_count: &mut usize,
+                           tma_count: &mut usize,
+                           empty_polls: &mut usize,
+                           non_issuer_polls: &mut usize|
+         -> Result<(), String> {
+            let max_steps = 8192usize;
+            for _ in 0..max_steps {
+                if st.pc >= kernel.body.len() {
+                    return Err(format!("tid {} fell off end of kernel body", st.tid));
+                }
+                let raw = kernel.body[st.pc].trim();
+                st.pc += 1;
+                if raw.is_empty() || raw.ends_with(':') {
+                    continue;
+                }
+                let (pred_opt, stmt) = if let Some(rest) = raw.strip_prefix('@') {
+                    let mut parts = rest.splitn(2, char::is_whitespace);
+                    let guard = parts.next().unwrap_or("");
+                    let body = parts.next().unwrap_or("").trim();
+                    let active = if let Some(name) = guard.strip_prefix('!') {
+                        !*st.preds
+                            .get(name)
+                            .ok_or_else(|| format!("tid {} unset pred {name}", st.tid))?
+                    } else {
+                        *st.preds
+                            .get(guard)
+                            .ok_or_else(|| format!("tid {} unset pred {guard}", st.tid))?
+                    };
+                    (Some(active), body)
+                } else {
+                    (None, raw)
+                };
+                if pred_opt == Some(false) {
+                    continue;
+                }
+                let stmt = stmt.trim_end_matches(';').trim();
+                if stmt == "ret" {
+                    st.exited = true;
+                    return Ok(());
+                }
+                if stmt.starts_with("setmaxnreg.dec.") {
+                    st.hit_dec = true;
+                    if stop_at_dec {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if stmt.starts_with("setmaxnreg.inc.") {
+                    return Err(format!(
+                        "producer tid {} illegally reached consumer setmaxnreg.inc",
+                        st.tid
+                    ));
+                }
+                if let Some(target) = stmt.strip_prefix("bra ") {
+                    let lbl = target.trim();
+                    st.pc = *labels
+                        .get(lbl)
+                        .ok_or_else(|| format!("unknown branch target {lbl:?}"))?;
+                    continue;
+                }
+                if stmt.starts_with("mbarrier.init.") {
+                    if st.tid != 0 {
+                        return Err(format!("non-zero tid {} initialized mbarrier", st.tid));
+                    }
+                    let addr = eval_bracket_addr(stmt, &st.regs)?;
+                    let count_str = stmt
+                        .rsplit(',')
+                        .next()
+                        .ok_or_else(|| format!("missing count in {stmt:?}"))?;
+                    let count = eval_u32(count_str, &st.regs)?;
+                    barriers.insert(addr, (count, 0));
+                    continue;
+                }
+                if stmt.starts_with("mbarrier.arrive.expect_tx.") {
+                    if st.tid != 0 {
+                        return Err(format!(
+                            "non-zero tid {} issued mbarrier.arrive.expect_tx",
+                            st.tid
+                        ));
+                    }
+                    let addr = eval_bracket_addr(stmt, &st.regs)?;
+                    *tx_count += 1;
+                    let empty_addr = addr + stages * 8;
+                    if let Some((cnt, phase)) = barriers.get_mut(&empty_addr)
+                        && *cnt == 128
+                    {
+                        // Consumer warpgroup drains this issued tile and toggles empty_bar phase.
+                        *phase ^= 1;
+                    }
+                    continue;
+                }
+                if stmt.starts_with("cp.async.bulk.tensor.") {
+                    if st.tid != 0 {
+                        return Err(format!(
+                            "non-zero tid {} issued cp.async.bulk.tensor",
+                            st.tid
+                        ));
+                    }
+                    *tma_count += 1;
+                    continue;
+                }
+                if stmt.starts_with("mbarrier.try_wait.parity.") {
+                    let after_op = stmt
+                        .split_once(char::is_whitespace)
+                        .map(|(_, r)| r.trim())
+                        .ok_or_else(|| format!("malformed try_wait {stmt:?}"))?;
+                    let parts: Vec<&str> = after_op.split(',').map(str::trim).collect();
+                    if parts.len() != 3 {
+                        return Err(format!("malformed try_wait args {stmt:?}"));
+                    }
+                    let dst_pred = parts[0];
+                    let addr = eval_bracket_addr(parts[1], &st.regs)?;
+                    let want_phase = eval_u32(parts[2], &st.regs)?;
+                    let Some(&(_, cur_phase)) = barriers.get(&addr) else {
+                        return Err(format!(
+                            "tid {} polled uninitialized barrier addr {addr}",
+                            st.tid
+                        ));
+                    };
+                    if st.tid == 0 {
+                        *empty_polls += 1;
+                    } else {
+                        *non_issuer_polls += 1;
+                    }
+                    st.preds.insert(dst_pred.into(), cur_phase != want_phase);
+                    continue;
+                }
+                if stmt.starts_with("fence.")
+                    || stmt.starts_with("bar.sync")
+                    || stmt.starts_with("griddepcontrol.")
+                    || stmt.starts_with("mov.u64 ")
+                    || stmt.starts_with("cvta.")
+                    || stmt.starts_with("ld.param.u64 ")
+                    || stmt.starts_with("ld.param.f32 ")
+                    || stmt.starts_with("mul.f32 ")
+                {
+                    continue;
+                }
+                if let Some(rest) = stmt.strip_prefix("cvt.u32.u64 ") {
+                    let dst = rest.split(',').next().unwrap_or("").trim();
+                    st.regs.insert(dst.into(), 0);
+                    continue;
+                }
+                if let Some(rest) = stmt.strip_prefix("ld.param.u32 ") {
+                    let (dst, src) = rest
+                        .split_once(',')
+                        .ok_or_else(|| format!("malformed ld.param.u32 {stmt:?}"))?;
+                    let pname = src.trim().trim_start_matches('[').trim_end_matches(']').trim();
+                    let val = *param_map
+                        .get(pname)
+                        .ok_or_else(|| format!("missing simulated param {pname:?}"))?;
+                    st.regs.insert(dst.trim().into(), val);
+                    continue;
+                }
+                if let Some(rest) = stmt.strip_prefix("mov.u32 ") {
+                    let (dst, src) = rest
+                        .split_once(',')
+                        .ok_or_else(|| format!("malformed mov.u32 {stmt:?}"))?;
+                    let val = match src.trim() {
+                        "%tid.x" => st.tid,
+                        "%ctaid.x" | "%ctaid.y" | "%ctaid.z" => 0,
+                        other => eval_u32(other, &st.regs)?,
+                    };
+                    st.regs.insert(dst.trim().into(), val);
+                    continue;
+                }
+                if let Some(rest) = stmt.strip_prefix("setp.") {
+                    let (cmp_ty, operands) = rest
+                        .split_once(char::is_whitespace)
+                        .ok_or_else(|| format!("malformed setp {stmt:?}"))?;
+                    let parts: Vec<&str> = operands.split(',').map(str::trim).collect();
+                    if parts.len() != 3 {
+                        return Err(format!("malformed setp operands {stmt:?}"));
+                    }
+                    let a = eval_u32(parts[1], &st.regs)?;
+                    let b = eval_u32(parts[2], &st.regs)?;
+                    let res = match cmp_ty {
+                        "eq.u32" => a == b,
+                        "ne.u32" => a != b,
+                        "lt.u32" => a < b,
+                        "le.u32" => a <= b,
+                        "gt.u32" => a > b,
+                        "ge.u32" => a >= b,
+                        other => return Err(format!("unsupported setp {other:?}")),
+                    };
+                    st.preds.insert(parts[0].into(), res);
+                    continue;
+                }
+                if let Some(rest) = stmt.strip_prefix("and.pred ") {
+                    let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+                    let a = *st.preds.get(parts[1]).unwrap_or(&false);
+                    let b = *st.preds.get(parts[2]).unwrap_or(&false);
+                    st.preds.insert(parts[0].into(), a && b);
+                    continue;
+                }
+                if let Some((op, operands)) = stmt.split_once(char::is_whitespace) {
+                    let parts: Vec<&str> = operands.split(',').map(str::trim).collect();
+                    let res = match op {
+                        "add.u32" => eval_u32(parts[1], &st.regs)?
+                            .wrapping_add(eval_u32(parts[2], &st.regs)?),
+                        "sub.u32" => eval_u32(parts[1], &st.regs)?
+                            .wrapping_sub(eval_u32(parts[2], &st.regs)?),
+                        "mul.lo.u32" => eval_u32(parts[1], &st.regs)?
+                            .wrapping_mul(eval_u32(parts[2], &st.regs)?),
+                        "div.u32" => {
+                            let d = eval_u32(parts[2], &st.regs)?;
+                            eval_u32(parts[1], &st.regs)? / d
+                        }
+                        "mad.lo.u32" => eval_u32(parts[1], &st.regs)?
+                            .wrapping_mul(eval_u32(parts[2], &st.regs)?)
+                            .wrapping_add(eval_u32(parts[3], &st.regs)?),
+                        "and.b32" => eval_u32(parts[1], &st.regs)? & eval_u32(parts[2], &st.regs)?,
+                        "shr.u32" => eval_u32(parts[1], &st.regs)? >> eval_u32(parts[2], &st.regs)?,
+                        "shl.b32" => eval_u32(parts[1], &st.regs)? << eval_u32(parts[2], &st.regs)?,
+                        "xor.b32" => eval_u32(parts[1], &st.regs)? ^ eval_u32(parts[2], &st.regs)?,
+                        "min.u32" => eval_u32(parts[1], &st.regs)?.min(eval_u32(parts[2], &st.regs)?),
+                        "max.u32" => eval_u32(parts[1], &st.regs)?.max(eval_u32(parts[2], &st.regs)?),
+                        other => return Err(format!("unsupported PTX op in producer sim: {other:?} ({stmt:?})")),
+                    };
+                    st.regs.insert(parts[0].into(), res);
+                    continue;
+                }
+                return Err(format!("unhandled PTX stmt in producer sim: {stmt:?}"));
+            }
+            Err(format!("tid {} exceeded {max_steps} steps (deadlock)", st.tid))
+        };
+
+        let mut threads: Vec<ThreadState> = (0..128)
+            .map(|tid| ThreadState {
+                tid,
+                pc: 0,
+                regs: HashMap::new(),
+                preds: HashMap::new(),
+                hit_dec: false,
+                exited: false,
+            })
+            .collect();
+
+        // Phase 1: all 128 producer threads execute prologue + collective setmaxnreg.dec.
+        for st in &mut threads {
+            step_thread(
+                st,
+                true,
+                &mut barriers,
+                &mut tid0_tx_count,
+                &mut tid0_tma_count,
+                &mut tid0_empty_polls,
+                &mut non_issuer_empty_polls,
+            )?;
+            if !st.hit_dec {
+                return Err(format!("producer tid {} exited before setmaxnreg.dec", st.tid));
+            }
+        }
+        // Phase 2: thread 0 runs all tiles while warps 1..3 are delayed after setmaxnreg.dec.
+        step_thread(
+            &mut threads[0],
+            false,
+            &mut barriers,
+            &mut tid0_tx_count,
+            &mut tid0_tma_count,
+            &mut tid0_empty_polls,
+            &mut non_issuer_empty_polls,
+        )?;
+        if !threads[0].exited {
+            return Err("producer tid 0 did not terminate".into());
+        }
+        // Phase 3: delayed non-issuer threads 1..128 resume after empty_bar[0] wrapped back to 0.
+        let mut retired_non_issuers = 0usize;
+        for st in &mut threads[1..] {
+            step_thread(
+                st,
+                false,
+                &mut barriers,
+                &mut tid0_tx_count,
+                &mut tid0_tma_count,
+                &mut tid0_empty_polls,
+                &mut non_issuer_empty_polls,
+            )?;
+            if !st.exited {
+                return Err(format!("non-issuer tid {} did not terminate", st.tid));
+            }
+            retired_non_issuers += 1;
+        }
+        Ok(HopperProducerTrace {
+            tid0_tx_count,
+            tid0_tma_count,
+            tid0_empty_polls,
+            non_issuer_empty_polls,
+            retired_non_issuers,
+        })
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
