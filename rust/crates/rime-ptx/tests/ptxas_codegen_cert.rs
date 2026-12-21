@@ -1670,9 +1670,9 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 epilogue: GemmEpilogue::Plain,
                 output_dtype: GemmOutputDType::F32,
                 accumulate: true,
-                m: 128,
+                m: 1024,
                 n: 128,
-                k: 1024,
+                k: 128,
                 groups: 4,
                 ..base_req
             },

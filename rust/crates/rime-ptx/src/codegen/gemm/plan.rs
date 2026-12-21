@@ -1309,9 +1309,14 @@ pub fn derive_gemm_plan(
         req_stages,
     )?;
 
-    let tiles_m = (req.m - 1) / tile_m + 1;
-    let tiles_n = (req.n - 1) / tile_n + 1;
-    let k_tiles = (req.k - 1) / tile_k + 1;
+    let (out_m, out_n, red_k) = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+        (req.n, req.k, req.m)
+    } else {
+        (req.m, req.n, req.k)
+    };
+    let tiles_m = (out_m - 1) / tile_m + 1;
+    let tiles_n = (out_n - 1) / tile_n + 1;
+    let k_tiles = (red_k - 1) / tile_k + 1;
     let active_ctas = derive_gemm_active_ctas(
         effective_persistent,
         facts.multiprocessors,

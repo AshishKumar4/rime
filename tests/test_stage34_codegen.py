@@ -650,7 +650,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_gmm["uses_cta_group_2"] is False and plan_gmm["cluster_ctas"] == 1
     plan_tgmm = rime.codegen_plan_gemm_launch(
-        "sm_103a", 128, 128, 4096, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4
+        "sm_103a", 4096, 128, 128, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4
     )
     assert plan_tgmm["grid_block_n"] == 1 and plan_tgmm["splits"] >= 2
 
@@ -683,7 +683,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_100a", 512, 256, 256, dtype="nvfp4", scale_mode="nvfp4", output_dtype="nvfp4", tiled_scales=True
     )
     gmm_k = rime.codegen_emit_grouped_gmm_ptx("sm_100a", 512, 256, 256, 8, epilogue="swiglu", gathered_rows=True, uses_pdl=True)
-    tgmm_k = rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 1024, 4, gathered_steps=True, accumulate=True, uses_pdl=True)
+    tgmm_k = rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 1024, 128, 128, 4, gathered_steps=True, accumulate=True, uses_pdl=True)
     kernels = [
         rime.codegen_emit_stage4_gemm_ptx("sm_100a", 512, 256, 256, epilogue="bias_residual", uses_pdl=True),
         clc_k,

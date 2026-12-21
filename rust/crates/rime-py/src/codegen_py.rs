@@ -1371,57 +1371,23 @@ fn codegen_emit_gather_row_ptx<'py>(
 }
 
 fn parse_gemm_kind(s: &str) -> PyResult<GemmKernelKind> {
-    match s {
-        "dense" => Ok(GemmKernelKind::Dense),
-        "gmm" | "grouped_gmm" => Ok(GemmKernelKind::GroupedGmm),
-        "tgmm" | "grouped_tgmm" => Ok(GemmKernelKind::GroupedTgmm),
-        other => Err(val_err(format!("unknown GemmKernelKind {other:?}"))),
-    }
+    GemmKernelKind::from_str_name(s).map_err(val_err)
 }
 
 fn parse_gemm_output_dtype(s: &str) -> PyResult<GemmOutputDType> {
-    match s {
-        "f32" | "float32" => Ok(GemmOutputDType::F32),
-        "bf16" | "bfloat16" => Ok(GemmOutputDType::Bf16),
-        "f16" | "float16" => Ok(GemmOutputDType::F16),
-        "f8e4m3" | "float8_e4m3fn" => Ok(GemmOutputDType::F8E4M3),
-        "mxfp8" => Ok(GemmOutputDType::MxFp8),
-        "nvfp4" => Ok(GemmOutputDType::NvFp4),
-        other => Err(val_err(format!("unknown GemmOutputDType {other:?}"))),
-    }
+    GemmOutputDType::from_str_name(s).map_err(val_err)
 }
 
 fn parse_gemm_epilogue(s: &str) -> PyResult<GemmEpilogue> {
-    match s {
-        "plain" | "none" => Ok(GemmEpilogue::Plain),
-        "bias" => Ok(GemmEpilogue::Bias),
-        "residual" | "residual_add" => Ok(GemmEpilogue::ResidualAdd),
-        "bias_residual" | "bias_residual_add" => Ok(GemmEpilogue::BiasResidualAdd),
-        "silu" => Ok(GemmEpilogue::Silu),
-        "gelu" => Ok(GemmEpilogue::Gelu),
-        "relu_sq" | "relusq" => Ok(GemmEpilogue::ReluSq),
-        "swiglu" | "swiglu_packed" => Ok(GemmEpilogue::SwigluPacked),
-        other => Err(val_err(format!("unknown GemmEpilogue {other:?}"))),
-    }
+    GemmEpilogue::from_str_name(s).map_err(val_err)
 }
 
 fn parse_gemm_scale_mode(s: &str) -> PyResult<GemmScaleMode> {
-    match s {
-        "none" | "unscaled" => Ok(GemmScaleMode::None),
-        "step_scales" | "step_scales_1x128" | "step128" => Ok(GemmScaleMode::StepScales1x128),
-        "mxfp8" | "block_scaled_mxfp8" => Ok(GemmScaleMode::BlockScaledMxFp8),
-        "nvfp4" | "block_scaled_nvfp4" => Ok(GemmScaleMode::BlockScaledNvFp4),
-        other => Err(val_err(format!("unknown GemmScaleMode {other:?}"))),
-    }
+    GemmScaleMode::from_str_name(s).map_err(val_err)
 }
 
 fn parse_gemm_gather_mode(s: &str) -> PyResult<GemmGatherMode> {
-    match s {
-        "none" => Ok(GemmGatherMode::None),
-        "rows" | "gathered_rows" => Ok(GemmGatherMode::GatheredRows),
-        "steps" | "gathered_steps" => Ok(GemmGatherMode::GatheredSteps),
-        other => Err(val_err(format!("unknown GemmGatherMode {other:?}"))),
-    }
+    GemmGatherMode::from_str_name(s).map_err(val_err)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -29,6 +29,75 @@ pub use plan::{
     validate_gemm_epilogue_and_scales,
 };
 
+impl GemmKernelKind {
+    /// Canonical parser shared by `rime-py` and `rime-xla` Stage 4 GEMM entry points.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "dense" => Ok(Self::Dense),
+            "gmm" | "grouped_gmm" => Ok(Self::GroupedGmm),
+            "tgmm" | "grouped_tgmm" => Ok(Self::GroupedTgmm),
+            other => Err(format!("unknown GemmKernelKind {other:?}")),
+        }
+    }
+}
+
+impl GemmOutputDType {
+    /// Canonical parser shared by `rime-py` and `rime-xla` Stage 4 GEMM entry points.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "f32" | "float32" => Ok(Self::F32),
+            "bf16" | "bfloat16" => Ok(Self::Bf16),
+            "f16" | "float16" => Ok(Self::F16),
+            "f8e4m3" | "fp8_e4m3" | "f8e4m3fn" | "float8_e4m3fn" => Ok(Self::F8E4M3),
+            "mxfp8" => Ok(Self::MxFp8),
+            "nvfp4" => Ok(Self::NvFp4),
+            other => Err(format!("unknown GemmOutputDType {other:?}")),
+        }
+    }
+}
+
+impl GemmEpilogue {
+    /// Canonical parser shared by `rime-py` and `rime-xla` Stage 4 GEMM entry points.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "plain" | "none" => Ok(Self::Plain),
+            "bias" => Ok(Self::Bias),
+            "residual" | "residual_add" => Ok(Self::ResidualAdd),
+            "bias_residual" | "bias_residual_add" => Ok(Self::BiasResidualAdd),
+            "silu" => Ok(Self::Silu),
+            "gelu" => Ok(Self::Gelu),
+            "relu_sq" | "relusq" => Ok(Self::ReluSq),
+            "swiglu" | "swiglu_packed" => Ok(Self::SwigluPacked),
+            other => Err(format!("unknown GemmEpilogue {other:?}")),
+        }
+    }
+}
+
+impl GemmScaleMode {
+    /// Canonical parser shared by `rime-py` and `rime-xla` Stage 4 GEMM entry points.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "none" | "unscaled" => Ok(Self::None),
+            "step_scales" | "step_scales_1x128" | "step128" => Ok(Self::StepScales1x128),
+            "mxfp8" | "block_scaled_mxfp8" => Ok(Self::BlockScaledMxFp8),
+            "nvfp4" | "block_scaled_nvfp4" => Ok(Self::BlockScaledNvFp4),
+            other => Err(format!("unknown GemmScaleMode {other:?}")),
+        }
+    }
+}
+
+impl GemmGatherMode {
+    /// Canonical parser shared by `rime-py` and `rime-xla` Stage 4 GEMM entry points.
+    pub fn from_str_name(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Self::None),
+            "rows" | "gathered_rows" => Ok(Self::GatheredRows),
+            "steps" | "gathered_steps" => Ok(Self::GatheredSteps),
+            other => Err(format!("unknown GemmGatherMode {other:?}")),
+        }
+    }
+}
+
 use rime_facts::TargetSm;
 
 use crate::codegen::ir::{
@@ -1948,15 +2017,15 @@ mod tests {
         let p_gmm = derive_gemm_plan(gmm_req, b300).unwrap();
         assert!(!p_gmm.uses_cta_group_2 && p_gmm.cluster_ctas == 1);
 
-        // GatheredSteps forces `grid_block_n == 1` and derives split-K on underfilled waves.
+        // GatheredSteps forces `grid_block_n == 1` and derives split-K over tokens (`m`) on underfilled waves.
         let tgmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
             gather_mode: GemmGatherMode::GatheredSteps,
             epilogue: GemmEpilogue::Plain,
             output_dtype: GemmOutputDType::F32,
-            m: 128,
+            m: 4096,
             n: 128,
-            k: 4096,
+            k: 128,
             groups: 4,
             ..dense_req
         };
@@ -2066,17 +2135,17 @@ mod tests {
         use crate::codegen::tma::{BufferDType as Bt, KernelParamBinding as Kpb};
 
         let base = base_stage4_req();
-        // Exact ungathered TGMM repro: BF16 M=N=128, G=2 across both K=64 (splits=1) and
-        // K=128 (splits=2) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
+        // Exact ungathered TGMM repro: BF16 N=K=128, G=2 across both M_tok=64 (splits=1) and
+        // M_tok=128 (splits=2) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
         let facts = GemmHardwareFacts::for_sm(TargetSm::Sm80).unwrap();
-        for (k_dim, expected_splits) in [(64u32, 1u32), (128u32, 2u32)] {
+        for (m_tok, expected_splits) in [(64u32, 1u32), (128u32, 2u32)] {
             let tgmm_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 gather_mode: GemmGatherMode::None,
                 output_dtype: GemmOutputDType::F32,
-                m: 128,
+                m: m_tok,
                 n: 128,
-                k: k_dim,
+                k: 128,
                 groups: 2,
                 uses_pdl: false,
                 ..base
@@ -2095,16 +2164,16 @@ mod tests {
                 Kpb::DeviceRet(0),
                 Kpb::ScalarU32(2),
                 Kpb::ScalarU32(128),
-                Kpb::ScalarU32(k_dim),
                 Kpb::ScalarU32(128),
-                Kpb::ScalarU32(128),
+                Kpb::ScalarU32(m_tok),
+                Kpb::ScalarU32(m_tok),
             ];
             let valid_t_args = vec![
-                buf2(Bt::Bf16, 128, 128),
-                buf2(Bt::Bf16, 128, u64::from(k_dim)),
+                buf2(Bt::Bf16, u64::from(m_tok), 128),
+                buf2(Bt::Bf16, u64::from(m_tok), 128),
                 buf1(Bt::S32, 3),
             ];
-            let valid_t_rets = vec![buf3(Bt::F32, u64::from(expected_splits * 2), 128, u64::from(k_dim))];
+            let valid_t_rets = vec![buf3(Bt::F32, u64::from(expected_splits * 2), 128, 128)];
             let grid_t = [plan_t.active_ctas, 1, 1];
             validate_stage4_launch_against_abi(
                 &tgmm.formal_abi,
@@ -2119,14 +2188,14 @@ mod tests {
                 Some(&[]),
             )
             .unwrap();
-            // Reject undersized dW[1,128,k_dim].
+            // Reject undersized dW[1,128,128].
             assert!(
                 validate_stage4_launch_against_abi(
                     &tgmm.formal_abi,
                     &valid_t_binds,
                     TargetSm::Sm80,
                     &valid_t_args,
-                    &[buf3(Bt::F32, 1, 128, u64::from(k_dim))],
+                    &[buf3(Bt::F32, 1, 128, 128)],
                     grid_t,
                     [128, 1, 1],
                     [1, 1, 1],
@@ -2135,15 +2204,20 @@ mod tests {
                 )
                 .is_err()
             );
-            // Reject ungathered X[64,k_dim] != dY[128,128].
+            // Reject ungathered X[m_tok/2,128] != dY[m_tok,128].
+            let short_m = m_tok / 2;
             let mut short_x_binds = valid_t_binds.clone();
-            short_x_binds[8] = Kpb::ScalarU32(64);
+            short_x_binds[8] = Kpb::ScalarU32(short_m);
             assert!(
                 validate_stage4_launch_against_abi(
                     &tgmm.formal_abi,
                     &short_x_binds,
                     TargetSm::Sm80,
-                    &[buf2(Bt::Bf16, 128, 128), buf2(Bt::Bf16, 64, u64::from(k_dim)), buf1(Bt::S32, 3)],
+                    &[
+                        buf2(Bt::Bf16, u64::from(m_tok), 128),
+                        buf2(Bt::Bf16, u64::from(short_m), 128),
+                        buf1(Bt::S32, 3),
+                    ],
                     &valid_t_rets,
                     grid_t,
                     [128, 1, 1],
@@ -2180,9 +2254,9 @@ mod tests {
             kind: GemmKernelKind::GroupedTgmm,
             gather_mode: GemmGatherMode::GatheredSteps,
             output_dtype: GemmOutputDType::F32,
-            m: 128,
+            m: 4096,
             n: 128,
-            k: 4096,
+            k: 128,
             groups: 4,
             uses_pdl: false,
             ..base
@@ -2664,9 +2738,9 @@ mod tests {
             gather_mode: GemmGatherMode::None,
             output_dtype: GemmOutputDType::F32,
             accumulate: true,
-            m: 32,
+            m: 512,
             n: 32,
-            k: 512,
+            k: 32,
             groups: 2,
             uses_pdl: false,
             ..base

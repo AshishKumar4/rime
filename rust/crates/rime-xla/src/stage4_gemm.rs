@@ -146,51 +146,6 @@ fn gather_mode_from_u8(v: u8) -> Result<GemmGatherMode, XlaError> {
     }
 }
 
-fn parse_epilogue(s: &str) -> Result<GemmEpilogue, String> {
-    match s {
-        "plain" | "none" => Ok(GemmEpilogue::Plain),
-        "bias" => Ok(GemmEpilogue::Bias),
-        "residual" | "residual_add" => Ok(GemmEpilogue::ResidualAdd),
-        "bias_residual" | "bias_residual_add" => Ok(GemmEpilogue::BiasResidualAdd),
-        "silu" => Ok(GemmEpilogue::Silu),
-        "gelu" => Ok(GemmEpilogue::Gelu),
-        "relu_sq" | "relusq" => Ok(GemmEpilogue::ReluSq),
-        "swiglu" | "swiglu_packed" => Ok(GemmEpilogue::SwigluPacked),
-        other => Err(format!("unsupported GEMM epilogue {other:?}")),
-    }
-}
-
-fn parse_scale_mode(s: &str) -> Result<GemmScaleMode, String> {
-    match s {
-        "none" | "unscaled" => Ok(GemmScaleMode::None),
-        "step128" | "step_scales_1x128" => Ok(GemmScaleMode::StepScales1x128),
-        "mxfp8" | "block_scaled_mxfp8" => Ok(GemmScaleMode::BlockScaledMxFp8),
-        "nvfp4" | "block_scaled_nvfp4" => Ok(GemmScaleMode::BlockScaledNvFp4),
-        other => Err(format!("unsupported GEMM scale_mode {other:?}")),
-    }
-}
-
-fn parse_gather_mode(s: &str) -> Result<GemmGatherMode, String> {
-    match s {
-        "none" => Ok(GemmGatherMode::None),
-        "rows" | "gathered_rows" => Ok(GemmGatherMode::GatheredRows),
-        "steps" | "gathered_steps" => Ok(GemmGatherMode::GatheredSteps),
-        other => Err(format!("unsupported GEMM gather_mode {other:?}")),
-    }
-}
-
-fn parse_output_dtype(s: &str) -> Result<GemmOutputDType, String> {
-    match s {
-        "f32" | "float32" => Ok(GemmOutputDType::F32),
-        "bf16" | "bfloat16" => Ok(GemmOutputDType::Bf16),
-        "f16" | "float16" => Ok(GemmOutputDType::F16),
-        "f8e4m3" | "fp8_e4m3" | "f8e4m3fn" => Ok(GemmOutputDType::F8E4M3),
-        "mxfp8" => Ok(GemmOutputDType::MxFp8),
-        "nvfp4" => Ok(GemmOutputDType::NvFp4),
-        other => Err(format!("unsupported GEMM output_dtype {other:?}")),
-    }
-}
-
 fn infer_output_dtype(results: &[crate::wire::TensorDesc]) -> Option<GemmOutputDType> {
     match (results.first()?.dtype, results.len()) {
         (Dtype::F32, 1) => Some(GemmOutputDType::F32),
@@ -291,7 +246,7 @@ impl Stage4GemmPlan {
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(MAGIC_STAGE4_GEMM_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        out.push(self.target_sm.code());
+        out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
         out.push(kind_to_u8(self.req.kind));
         out.push(mma_dtype_to_u8(self.req.dtype));
         out.push(output_dtype_to_u8(self.req.output_dtype));
@@ -326,8 +281,8 @@ impl Stage4GemmPlan {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_GEMM_PLAN, "Stage4GemmPlan")?;
-        let sm_code = cur.read_u8()?;
-        let target_sm = TargetSm::from_code(sm_code)
+        let sm_code = cur.read_u16()?;
+        let target_sm = TargetSm::from_u16(sm_code)
             .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
         let kind = kind_from_u8(cur.read_u8()?)?;
         let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -428,7 +383,7 @@ fn build_gemm_plan(
         )));
     };
     let output_dtype = match attrs.take_str("output_dtype")? {
-        Some(s) => match parse_output_dtype(s) {
+        Some(s) => match GemmOutputDType::from_str_name(s) {
             Ok(dt) => dt,
             Err(reason) => return Ok(Err(reason)),
         },
@@ -444,21 +399,21 @@ fn build_gemm_plan(
         },
     };
     let epilogue = match attrs.take_str("epilogue")? {
-        Some(s) => match parse_epilogue(s) {
+        Some(s) => match GemmEpilogue::from_str_name(s) {
             Ok(ep) => ep,
             Err(reason) => return Ok(Err(reason)),
         },
         None => GemmEpilogue::Plain,
     };
     let scale_mode = match attrs.take_str("scale_mode")? {
-        Some(s) => match parse_scale_mode(s) {
+        Some(s) => match GemmScaleMode::from_str_name(s) {
             Ok(sm) => sm,
             Err(reason) => return Ok(Err(reason)),
         },
         None => GemmScaleMode::None,
     };
     let gather_mode = match attrs.take_str("gather_mode")? {
-        Some(s) => match parse_gather_mode(s) {
+        Some(s) => match GemmGatherMode::from_str_name(s) {
             Ok(gm) => gm,
             Err(reason) => return Ok(Err(reason)),
         },
@@ -727,7 +682,7 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         .collect();
     let backend_config = plan.encode();
 
-    let mut dw = DigestWriter::new("rime.xla.plan.stage4_gemm.v1");
+    let mut dw = DigestWriter::new(b"rime.xla.plan.stage4_gemm.v1");
     dw.write_u32(RIME_XLA_ABI_VERSION);
     dw.write_str(plan.composite_name());
     dw.write_bytes(&backend_config);
@@ -899,17 +854,26 @@ mod tests {
         ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, KernelArgBinding, TensorDesc,
     };
 
-    fn target(sm_major: u16, sm_minor: u16, accel: bool, smem: u32, sm_count: u32, ptx_min: u16) -> DeviceTarget {
+    fn target(
+        sm_major: u16,
+        sm_minor: u16,
+        accel: bool,
+        smem: u32,
+        sm_count: u32,
+        ptx_min: u16,
+    ) -> DeviceTarget {
         DeviceTarget {
             sm_major,
             sm_minor,
             arch_suffix: if accel {
                 ArchSuffix::Accelerated
             } else {
-                ArchSuffix::Plain
+                ArchSuffix::Base
             },
             sm_count,
+            clock_mhz: 1980,
             smem_per_block_optin: smem,
+            l2_bytes: 64 * 1024 * 1024,
             driver_ptx_major: 8,
             driver_ptx_minor: ptx_min,
         }
@@ -934,7 +898,7 @@ mod tests {
         results: Vec<TensorDesc>,
         attrs: Vec<(String, AttrValue)>,
         has_inplace_accumulator: bool,
-    ) -> CompileKernelResponse {
+    ) -> (RegionPlanResponse, CompileKernelResponse) {
         let plan_req = RegionPlanRequest {
             composite_name: composite.into(),
             composite_version: 1,
@@ -963,15 +927,17 @@ mod tests {
                 t
             })
             .collect();
-        compile_kernel(&CompileKernelRequest {
+        let compiled = compile_kernel(&CompileKernelRequest {
             target: tgt,
-            backend_config: plan.backend_config,
+            backend_config: plan.backend_config.clone(),
             operands: comp_operands,
             results: comp_results,
-            output_aliases: plan.output_aliases,
+            output_aliases: plan.output_aliases.clone(),
             ptxas_path: None,
+            scratch_dir: None,
         })
-        .expect("compile_kernel")
+        .expect("compile_kernel");
+        (plan, compiled)
     }
 
     #[test]
@@ -981,7 +947,7 @@ mod tests {
         let a100 = target(8, 0, false, 166_912, 108, 4);
 
         // 1. B300 BF16 dense persistent GEMM with 2D TMA descriptors for A and B.
-        let b300_res = plan_and_compile(
+        let (b300_plan, b300_res) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -992,6 +958,7 @@ mod tests {
             vec![("uses_pdl".into(), AttrValue::Bool(true))],
             false,
         );
+        assert!(b300_plan.output_aliases.is_empty());
         assert!(b300_res.entry_symbol.contains("rime_gemm_s4_bf16"));
         assert_eq!(b300_res.tma_descriptors.len(), 2);
         assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && !t.is_result));
@@ -999,7 +966,7 @@ mod tests {
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
 
         // 2. H100 BF16 SwiGLU packed epilogue (`[M, 2N] -> [M, N]`) with 2D TMA.
-        let h100_swiglu = plan_and_compile(
+        let (_, h100_swiglu) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             h100,
             vec![
@@ -1013,24 +980,66 @@ mod tests {
         assert!(h100_swiglu.entry_symbol.contains("swiglu"));
         assert_eq!(h100_swiglu.tma_descriptors.len(), 2);
 
-        // 3. A100 BF16 GEMM with in-place accumulator aliasing (`ret 0 -> operand 2`) and zero TMA.
-        let a100_acc = plan_and_compile(
+        // 3. A100 BF16 GEMM: compare in-place accumulation (`output_aliases = [ret 0 -> op 2]`)
+        //    against out-of-place accumulation (`output_aliases = []`), both with zero TMA.
+        let acc_ops = vec![
+            tensor(Dtype::Bf16, &[256, 128], false),
+            tensor(Dtype::Bf16, &[256, 128], false),
+            tensor(Dtype::Bf16, &[256, 256], false),
+        ];
+        let acc_rets = vec![tensor(Dtype::Bf16, &[256, 256], false)];
+        let (a100_in_plan, a100_in_res) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             a100,
-            vec![
-                tensor(Dtype::Bf16, &[256, 128], false),
-                tensor(Dtype::Bf16, &[256, 128], false),
-                tensor(Dtype::Bf16, &[256, 256], false),
-            ],
-            vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            acc_ops.clone(),
+            acc_rets.clone(),
             vec![("accumulate".into(), AttrValue::Bool(true))],
             true,
         );
-        assert!(a100_acc.tma_descriptors.is_empty());
-        assert!(a100_acc.arg_bindings.contains(&KernelArgBinding::Operand(2)));
+        assert_eq!(
+            a100_in_plan.output_aliases,
+            vec![OutputAlias {
+                result_index: 0,
+                operand_index: 2,
+            }]
+        );
+        assert!(a100_in_res.tma_descriptors.is_empty());
+        assert!(a100_in_res.arg_bindings.contains(&KernelArgBinding::Operand(2)));
 
-        // 4. B300 post-GEMM NVFP4 quantizing epilogue (2 results + explicit f32 `out_tensor_scale`).
-        let nvfp4 = plan_and_compile(
+        let (a100_out_plan, a100_out_res) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            a100,
+            acc_ops,
+            acc_rets,
+            vec![("accumulate".into(), AttrValue::Bool(true))],
+            false,
+        );
+        assert!(a100_out_plan.output_aliases.is_empty());
+        assert!(a100_out_res.arg_bindings.contains(&KernelArgBinding::Operand(2)));
+
+        // 4. Shared Stage 4 parser aliases (`scale_mode="step_scales"`, `output_dtype="float8_e4m3fn"`)
+        //    match `rime-py/src/codegen_py.rs` on B300 FP8 GEMM.
+        let (_, fp8_step) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+                tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+                tensor(Dtype::F32, &[2, 256], false),
+                tensor(Dtype::F32, &[2, 256], false),
+            ],
+            vec![tensor(Dtype::F8E4M3Fn, &[256, 256], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("step_scales".into())),
+                ("output_dtype".into(), AttrValue::Str("float8_e4m3fn".into())),
+            ],
+            false,
+        );
+        assert!(fp8_step.entry_symbol.contains("step128"));
+        assert!(fp8_step.entry_symbol.contains("f8e4m3"));
+
+        // 5. B300 post-GEMM NVFP4 quantizing epilogue (2 results + explicit f32 `out_tensor_scale`).
+        let (_, nvfp4) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -1054,7 +1063,7 @@ mod tests {
                 .contains(&KernelArgBinding::ScalarF32Bits(1.5f32.to_bits()))
         );
 
-        // 5. Missing or non-positive `out_tensor_scale` on NVFP4 is rejected cleanly.
+        // 6. Missing or non-positive `out_tensor_scale` on NVFP4 is rejected cleanly.
         let bad_scale = RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,
@@ -1077,19 +1086,19 @@ mod tests {
     }
 
     #[test]
-    fn stage4_grouped_gmm_and_tgmm_roundtrip_with_gather_and_sub_arg_dim() {
+    fn stage4_grouped_gmm_and_tgmm_roundtrip_with_gather_and_multi_split_sub_arg_dim() {
         let b300 = target(10, 3, true, 232_448, 148, 8);
 
         // 1. `rime.grouped_gmm` with `GatheredRows` + `Bias`.
-        let gmm = plan_and_compile(
+        let (_, gmm) = plan_and_compile(
             COMPOSITE_GROUPED_GMM,
             b300,
             vec![
-                tensor(Dtype::Bf16, &[512, 256], false),      // A [M_src, K]
-                tensor(Dtype::Bf16, &[8, 256, 256], false),   // W [G, N, K]
-                tensor(Dtype::S32, &[9], false),              // offsets [G + 1]
-                tensor(Dtype::S32, &[384], false),            // gather_indices [M_out]
-                tensor(Dtype::F32, &[8, 256], false),         // bias [G, N]
+                tensor(Dtype::Bf16, &[512, 256], false),    // A [M_src, K]
+                tensor(Dtype::Bf16, &[8, 256, 256], false), // W [G, N, K]
+                tensor(Dtype::S32, &[9], false),            // offsets [G + 1]
+                tensor(Dtype::S32, &[384], false),          // gather_indices [M_out]
+                tensor(Dtype::F32, &[8, 256], false),       // bias [G, N]
             ],
             vec![tensor(Dtype::Bf16, &[384, 256], false)],
             vec![
@@ -1103,55 +1112,56 @@ mod tests {
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8)));
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(384)));
 
-        // 2. `rime.grouped_tgmm` with `GatheredSteps` (exercises `SubArgDim` `G = offsets - 1`
-        //    and hardware-derived split-K `splits`).
-        let tgmm_facts = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let tgmm_plan = rime_ptx::codegen::gemm::derive_gemm_plan(
-            GemmPlanRequest {
-                kind: GemmKernelKind::GroupedTgmm,
-                dtype: rime_ptx::codegen::ir::MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::GatheredSteps,
-                m: 1024,
-                n: 256,
-                k: 256,
-                groups: 8,
-                accumulate: false,
-                tiled_scales: false,
-                persistent: true,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: 0,
-                requested_tile_n: 0,
-                requested_tile_k: 0,
-                requested_stages: 0,
-            },
-            tgmm_facts,
-        )
-        .unwrap();
-        let tgmm = plan_and_compile(
+        // 2. `rime.grouped_tgmm` on B300 with `M_tok=16384, N=128, K=128, G=4` (`GatheredSteps`):
+        //    output tiles = 4 * ceil(128/64) * ceil(128/64) = 16 (< 148 SMs), reduction tiles =
+        //    ceil(16384/32) = 512 (max_by_k = 256 >= 8, 16 * 8 = 128 <= 2 * 148), so the
+        //    independent expected split factor is strictly 8 -> `dW` shape `[32, 128, 128]`.
+        let tgmm_ops = vec![
+            tensor(Dtype::Bf16, &[16_384, 128], false), // dY [M_tok, N]
+            tensor(Dtype::Bf16, &[8_192, 128], false),  // X [M_src, K]
+            tensor(Dtype::S32, &[5], false),            // offsets [G + 1] -> G = 4 via SubArgDim
+            tensor(Dtype::S32, &[16_384], false),       // gather_indices [M_tok]
+        ];
+        let (_, tgmm) = plan_and_compile(
             COMPOSITE_GROUPED_TGMM,
             b300,
-            vec![
-                tensor(Dtype::Bf16, &[1024, 256], false), // dY [M_tok, N]
-                tensor(Dtype::Bf16, &[512, 256], false),  // X [M_src, K]
-                tensor(Dtype::S32, &[9], false),          // offsets [G + 1]
-                tensor(Dtype::S32, &[1024], false),       // gather_indices [M_tok]
-            ],
-            vec![tensor(
-                Dtype::Bf16,
-                &[u64::from(tgmm_plan.splits) * 8, 256, 256],
-                false,
-            )],
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::Bf16, &[32, 128, 128], false)],
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm.entry_symbol.contains("rime_tgmm_bf16"));
-        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8)));
-        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(1024)));
-        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(512)));
+        assert!(tgmm.entry_symbol.contains("rime_tgmm_bf16_bf16_sp8_gath"));
+        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
+        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(16_384)));
+        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8_192)));
+
+        // Reject undersized unsplit return shape `[4, 128, 128]` and reject in-place aliasing on
+        // multi-split `tgmm` (output `[32, 128, 128]` cannot alias `[4, 128, 128]` accumulator).
+        let undersized = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: tgmm_ops.clone(),
+            results: vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
+            attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&undersized).unwrap(), PlanOutcome::Declined(_)));
+
+        let mut alias_ops = tgmm_ops;
+        alias_ops.push(tensor(Dtype::Bf16, &[4, 128, 128], false));
+        let bad_alias = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: alias_ops,
+            results: vec![tensor(Dtype::Bf16, &[32, 128, 128], false)],
+            attrs: vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("accumulate".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: true,
+        };
+        assert!(matches!(plan_region(&bad_alias).unwrap(), PlanOutcome::Declined(_)));
     }
 }
