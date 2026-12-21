@@ -20,11 +20,12 @@ use crate::plan::{
     COMPOSITE_GEMM_BF16_LEAF, check_bf16_matrix_byte_bounds, driver_ptx_supports_target,
     supports_bf16_gemm_leaf, validated_gemm_leaf_grid_dims,
 };
+use crate::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, compile_stage4_family_kernel};
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
 use crate::XlaError;
 use crate::wire::{
     AccumulateMode, CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload, Dtype,
-    KernelArgBinding, KernelMetrics, KernelPlan, OutputAlias, TensorDesc,
+    KernelArgBinding, KernelMetrics, KernelPlan, OutputAlias, TensorDesc, TmaDescriptorBinding,
 };
 
 /// Validated physical layouts for finalized BF16 GEMM operands `A` and `B`.
@@ -187,6 +188,9 @@ pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRespons
     if req.backend_config.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         return compile_rows_kernel(req);
     }
+    if req.backend_config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
+        return compile_stage4_family_kernel(req);
+    }
     let target_sm = req.target.to_target_sm().ok_or_else(|| {
         XlaError::Verification(format!(
             "unsupported CUDA target sm_{}.{} ({:?})",
@@ -297,6 +301,7 @@ fn compile_gemm_bf16_leaf(
         cluster_dims,
         shared_memory_bytes,
         &arg_bindings,
+        &[],
         &zeroed_output_indices,
         use_pdl,
     );
@@ -310,6 +315,7 @@ fn compile_gemm_bf16_leaf(
         cluster_dims,
         shared_memory_bytes,
         arg_bindings,
+        tma_descriptors: Vec::new(),
         zeroed_output_indices,
         use_pdl,
         metrics,
@@ -498,6 +504,7 @@ pub(crate) fn compute_kernel_digest(
     cluster_dims: [u32; 3],
     shared_memory_bytes: u32,
     arg_bindings: &[KernelArgBinding],
+    tma_descriptors: &[TmaDescriptorBinding],
     zeroed_output_indices: &[u32],
     use_pdl: bool,
 ) -> [u8; 32] {
@@ -552,6 +559,30 @@ pub(crate) fn compute_kernel_digest(
                 dw.write_u64(v);
             }
         }
+    }
+    dw.write_u32(tma_descriptors.len() as u32);
+    for tma in tma_descriptors {
+        let rank = usize::from(tma.rank).min(5);
+        dw.write_u8(u8::from(tma.is_result));
+        dw.write_u32(tma.buffer_index);
+        dw.write_u8(tma.rank);
+        dw.write_u8(tma.element_byte_width);
+        for &d in &tma.global_dims[..rank] {
+            dw.write_u64(d);
+        }
+        for &s in &tma.global_strides[..rank.saturating_sub(1)] {
+            dw.write_u64(s);
+        }
+        for &b in &tma.box_dims[..rank] {
+            dw.write_u32(b);
+        }
+        for &es in &tma.element_strides[..rank] {
+            dw.write_u32(es);
+        }
+        dw.write_u8(tma.interleave);
+        dw.write_u8(tma.swizzle);
+        dw.write_u8(tma.l2_promotion);
+        dw.write_u8(tma.float_oob_fill);
     }
     dw.write_u32(zeroed_output_indices.len() as u32);
     for &idx in zeroed_output_indices {

@@ -307,6 +307,7 @@ pub struct CompileKernelResponse {
     pub cluster_dims: [u32; 3],
     pub shared_memory_bytes: u32,
     pub arg_bindings: Vec<KernelArgBinding>,
+    pub tma_descriptors: Vec<TmaDescriptorBinding>,
     pub zeroed_output_indices: Vec<u32>,
     pub use_pdl: bool,
     /// `Some(metrics)` for assembled CUBIN payloads; `None` for PTX-only compilation.
@@ -1000,6 +1001,117 @@ impl KernelPlan {
     }
 }
 
+/// Pointer-free TMA tensor map descriptor bound to one operand or result buffer in
+/// `CompileKernelResponse`, matching `stream_executor::gpu::TmaDescriptor::Create(...)` 1:1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TmaDescriptorBinding {
+    pub is_result: bool,
+    pub buffer_index: u32,
+    pub rank: u8,
+    pub element_byte_width: u8,
+    pub global_dims: [u64; 5],
+    pub global_strides: [u64; 4],
+    pub box_dims: [u32; 5],
+    pub element_strides: [u32; 5],
+    pub interleave: u8,
+    pub swizzle: u8,
+    pub l2_promotion: u8,
+    pub float_oob_fill: u8,
+}
+
+impl TmaDescriptorBinding {
+    pub fn validate(&self) -> Result<(), XlaError> {
+        let rank = usize::from(self.rank);
+        if !(1..=5).contains(&rank) {
+            return Err(XlaError::Wire(format!(
+                "TMA rank {} outside [1, 5]",
+                self.rank
+            )));
+        }
+        if !matches!(self.element_byte_width, 1 | 2 | 4 | 8) {
+            return Err(XlaError::Wire(format!(
+                "TMA element_byte_width {} not in {{1, 2, 4, 8}}",
+                self.element_byte_width
+            )));
+        }
+        if self.interleave > 2 {
+            return Err(XlaError::Wire(format!(
+                "unknown TMA interleave tag {}",
+                self.interleave
+            )));
+        }
+        if self.interleave != 0 && rank < 3 {
+            return Err(XlaError::Wire(
+                "TMA interleave requires rank >= 3".into(),
+            ));
+        }
+        if self.swizzle > 3 {
+            return Err(XlaError::Wire(format!(
+                "unknown TMA swizzle tag {}",
+                self.swizzle
+            )));
+        }
+        if self.l2_promotion > 3 {
+            return Err(XlaError::Wire(format!(
+                "unknown TMA l2_promotion tag {}",
+                self.l2_promotion
+            )));
+        }
+        if self.float_oob_fill > 1 {
+            return Err(XlaError::Wire(format!(
+                "unknown TMA float_oob_fill tag {}",
+                self.float_oob_fill
+            )));
+        }
+        const MAX_GLOBAL_DIM: u64 = 1u64 << 32;
+        const MAX_GLOBAL_STRIDE: u64 = 1u64 << 40;
+        for i in 0..5 {
+            if i < rank {
+                if self.global_dims[i] == 0 || self.global_dims[i] > MAX_GLOBAL_DIM {
+                    return Err(XlaError::Wire(format!(
+                        "TMA global_dims[{i}]={} outside [1, 2^32]",
+                        self.global_dims[i]
+                    )));
+                }
+                if self.box_dims[i] == 0 || self.box_dims[i] > 256 {
+                    return Err(XlaError::Wire(format!(
+                        "TMA box_dims[{i}]={} outside [1, 256]",
+                        self.box_dims[i]
+                    )));
+                }
+                if self.element_strides[i] == 0 || self.element_strides[i] > 8 {
+                    return Err(XlaError::Wire(format!(
+                        "TMA element_strides[{i}]={} outside [1, 8]",
+                        self.element_strides[i]
+                    )));
+                }
+            } else if self.global_dims[i] != 0
+                || self.box_dims[i] != 0
+                || self.element_strides[i] != 0
+            {
+                return Err(XlaError::Wire(format!(
+                    "non-zero unused TMA dim slot {i} for rank {rank}"
+                )));
+            }
+        }
+        for i in 0..4 {
+            if i + 1 < rank {
+                let s = self.global_strides[i];
+                if s == 0 || !s.is_multiple_of(16) || s >= MAX_GLOBAL_STRIDE {
+                    return Err(XlaError::Wire(format!(
+                        "TMA global_strides[{i}]={s} must be nonzero 16B-aligned < 2^40"
+                    )));
+                }
+            } else if self.global_strides[i] != 0 {
+                return Err(XlaError::Wire(format!(
+                    "non-zero unused TMA stride slot {i} for rank {rank}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CompileKernelRequest {
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
         let mut w = WireWriter::new(MAGIC_COMPILE_REQ);
@@ -1098,6 +1210,45 @@ impl CompileKernelResponse {
             }
         }
 
+        let tma_count = check_count(
+            self.tma_descriptors.len(),
+            MAX_TENSORS,
+            "tma_descriptors",
+        )?;
+        w.write_u32(tma_count);
+        for (i, desc) in self.tma_descriptors.iter().enumerate() {
+            desc.validate()?;
+            if self.tma_descriptors[..i].iter().any(|prev| {
+                prev.is_result == desc.is_result && prev.buffer_index == desc.buffer_index
+            }) {
+                return Err(XlaError::Wire(format!(
+                    "duplicate TMA descriptor for (is_result={}, buffer_index={})",
+                    desc.is_result, desc.buffer_index
+                )));
+            }
+            let rank = usize::from(desc.rank);
+            w.write_bool(desc.is_result);
+            w.write_u32(desc.buffer_index);
+            w.write_u8(desc.rank);
+            w.write_u8(desc.element_byte_width);
+            for &d in &desc.global_dims[..rank] {
+                w.write_u64(d);
+            }
+            for &s in &desc.global_strides[..rank - 1] {
+                w.write_u64(s);
+            }
+            for &b in &desc.box_dims[..rank] {
+                w.write_u32(b);
+            }
+            for &es in &desc.element_strides[..rank] {
+                w.write_u32(es);
+            }
+            w.write_u8(desc.interleave);
+            w.write_u8(desc.swizzle);
+            w.write_u8(desc.l2_promotion);
+            w.write_u8(desc.float_oob_fill);
+        }
+
         let zero_count = check_count(
             self.zeroed_output_indices.len(),
             MAX_TENSORS,
@@ -1158,6 +1309,65 @@ impl CompileKernelResponse {
             arg_bindings.push(binding);
         }
 
+        let tma_count = r.read_bounded_count(MAX_TENSORS, 27, "tma_descriptors")?;
+        let mut tma_descriptors: Vec<TmaDescriptorBinding> = Vec::with_capacity(tma_count);
+        for _ in 0..tma_count {
+            let is_result = r.read_bool()?;
+            let buffer_index = r.read_u32()?;
+            let rank_u8 = r.read_u8()?;
+            let element_byte_width = r.read_u8()?;
+            let rank = usize::from(rank_u8);
+            if !(1..=5).contains(&rank) {
+                return Err(XlaError::Wire(format!(
+                    "TMA rank {rank_u8} outside [1, 5]"
+                )));
+            }
+            let mut global_dims = [0u64; 5];
+            for d in &mut global_dims[..rank] {
+                *d = r.read_u64()?;
+            }
+            let mut global_strides = [0u64; 4];
+            for s in &mut global_strides[..rank - 1] {
+                *s = r.read_u64()?;
+            }
+            let mut box_dims = [0u32; 5];
+            for b in &mut box_dims[..rank] {
+                *b = r.read_u32()?;
+            }
+            let mut element_strides = [0u32; 5];
+            for es in &mut element_strides[..rank] {
+                *es = r.read_u32()?;
+            }
+            let interleave = r.read_u8()?;
+            let swizzle = r.read_u8()?;
+            let l2_promotion = r.read_u8()?;
+            let float_oob_fill = r.read_u8()?;
+            let desc = TmaDescriptorBinding {
+                is_result,
+                buffer_index,
+                rank: rank_u8,
+                element_byte_width,
+                global_dims,
+                global_strides,
+                box_dims,
+                element_strides,
+                interleave,
+                swizzle,
+                l2_promotion,
+                float_oob_fill,
+            };
+            desc.validate()?;
+            if tma_descriptors.iter().any(|prev| {
+                prev.is_result == desc.is_result && prev.buffer_index == desc.buffer_index
+            }) {
+                return Err(XlaError::Wire(format!(
+                    "duplicate TMA descriptor for (is_result={}, buffer_index={})",
+                    desc.is_result, desc.buffer_index
+                )));
+            }
+            tma_descriptors.push(desc);
+        }
+
         let zero_count = r.read_bounded_count(MAX_TENSORS, 4, "zeroed_output_indices")?;
         let mut zeroed_output_indices = Vec::with_capacity(zero_count);
         for _ in 0..zero_count {
@@ -1183,6 +1393,7 @@ impl CompileKernelResponse {
             cluster_dims,
             shared_memory_bytes,
             arg_bindings,
+            tma_descriptors,
             zeroed_output_indices,
             use_pdl,
             metrics,
@@ -1287,6 +1498,71 @@ mod tests {
                 .expect("rank-0 finalized tensors must decode");
             assert_eq!(decoded_scalar, scalar_req);
         }
+    }
+
+    #[test]
+    fn tma_descriptor_wire_roundtrip_and_rejections() {
+        let valid_tma = TmaDescriptorBinding {
+            is_result: false,
+            buffer_index: 0,
+            rank: 3,
+            element_byte_width: 2,
+            global_dims: [64, 256, 4, 0, 0],
+            global_strides: [128, 32_768, 0, 0],
+            box_dims: [64, 64, 1, 0, 0],
+            element_strides: [1, 1, 1, 0, 0],
+            interleave: 0,
+            swizzle: 3,
+            l2_promotion: 2,
+            float_oob_fill: 0,
+        };
+        let resp = CompileKernelResponse {
+            kernel_digest: [0xAB; 32],
+            entry_symbol: "k_tma".into(),
+            payload: CompiledKernelPayload::Ptx(".version 8.5".into()),
+            grid_dims: [4, 4, 1],
+            block_dims: [256, 1, 1],
+            cluster_dims: [0, 0, 0],
+            shared_memory_bytes: 32_768,
+            arg_bindings: vec![KernelArgBinding::Operand(0), KernelArgBinding::Result(0)],
+            tma_descriptors: vec![valid_tma],
+            zeroed_output_indices: Vec::new(),
+            use_pdl: false,
+            metrics: None,
+        };
+        let wire = resp.encode().expect("valid TMA response encodes");
+        let decoded = CompileKernelResponse::decode(&wire).expect("valid TMA response decodes");
+        assert_eq!(decoded, resp);
+
+        // Duplicate (is_result, buffer_index) rejected at encode.
+        let mut dup = resp.clone();
+        dup.tma_descriptors.push(valid_tma);
+        assert!(dup.encode().is_err());
+
+        // Unaligned global stride rejected.
+        let mut bad_stride = valid_tma;
+        bad_stride.global_strides[0] = 130;
+        assert!(bad_stride.validate().is_err());
+
+        // Invalid element byte width rejected.
+        let mut bad_width = valid_tma;
+        bad_width.element_byte_width = 3;
+        assert!(bad_width.validate().is_err());
+
+        // Non-zero unused tail slot rejected.
+        let mut bad_tail = valid_tma;
+        bad_tail.global_dims[3] = 1;
+        assert!(bad_tail.validate().is_err());
+
+        // Interleave on rank < 3 rejected.
+        let mut bad_interleave = valid_tma;
+        bad_interleave.rank = 2;
+        bad_interleave.global_dims = [64, 256, 0, 0, 0];
+        bad_interleave.global_strides = [128, 0, 0, 0];
+        bad_interleave.box_dims = [64, 64, 0, 0, 0];
+        bad_interleave.element_strides = [1, 1, 0, 0, 0];
+        bad_interleave.interleave = 1;
+        assert!(bad_interleave.validate().is_err());
     }
 }
 

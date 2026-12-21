@@ -119,6 +119,21 @@ struct KernelArgBinding {
   uint64_t value = 0;
 };
 
+struct TmaDescriptorBinding {
+  bool is_result = false;
+  uint32_t buffer_index = 0;
+  uint8_t rank = 0;
+  uint8_t element_byte_width = 0;
+  std::vector<uint64_t> global_dims;
+  std::vector<uint64_t> global_strides;
+  std::vector<uint32_t> box_dims;
+  std::vector<uint32_t> element_strides;
+  uint8_t interleave = 0;
+  uint8_t swizzle = 0;
+  uint8_t l2_promotion = 0;
+  uint8_t float_oob_fill = 0;
+};
+
 enum class PayloadKind : uint8_t {
   kPtx = 0,
   kCubin = 1,
@@ -139,6 +154,7 @@ struct CompileKernelResponse {
   std::array<uint32_t, 3> cluster_dims{};
   uint32_t shared_memory_bytes = 0;
   std::vector<KernelArgBinding> arg_bindings;
+  std::vector<TmaDescriptorBinding> tma_descriptors;
   std::vector<uint32_t> zeroed_output_indices;
   bool use_pdl = false;
   std::optional<KernelMetrics> metrics;
@@ -663,6 +679,77 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
       err = "unknown KernelArgBinding tag";
       return false;
     }
+  }
+
+  size_t tma_count = 0;
+  if (!r.ReadBoundedCount(kMaxTensors, 27, tma_count, err)) return false;
+  out.tma_descriptors.clear();
+  out.tma_descriptors.reserve(tma_count);
+  for (size_t i = 0; i < tma_count; ++i) {
+    TmaDescriptorBinding desc;
+    if (!r.ReadBool(desc.is_result, err)) return false;
+    if (!r.ReadU32(desc.buffer_index, err)) return false;
+    if (!r.ReadU8(desc.rank, err)) return false;
+    if (!r.ReadU8(desc.element_byte_width, err)) return false;
+    if (desc.rank < 1 || desc.rank > 5) {
+      err = "TMA rank outside [1, 5]";
+      return false;
+    }
+    if (desc.element_byte_width != 1 && desc.element_byte_width != 2 &&
+        desc.element_byte_width != 4 && desc.element_byte_width != 8) {
+      err = "TMA element_byte_width not in {1, 2, 4, 8}";
+      return false;
+    }
+    desc.global_dims.resize(desc.rank);
+    for (uint8_t d = 0; d < desc.rank; ++d) {
+      if (!r.ReadU64(desc.global_dims[d], err)) return false;
+      if (desc.global_dims[d] == 0 || desc.global_dims[d] > (uint64_t{1} << 32)) {
+        err = "TMA global_dim outside [1, 2^32]";
+        return false;
+      }
+    }
+    desc.global_strides.resize(desc.rank - 1);
+    for (uint8_t d = 0; d + 1 < desc.rank; ++d) {
+      if (!r.ReadU64(desc.global_strides[d], err)) return false;
+      if (desc.global_strides[d] == 0 || (desc.global_strides[d] % 16) != 0 ||
+          desc.global_strides[d] >= (uint64_t{1} << 40)) {
+        err = "TMA global_stride must be nonzero 16B-aligned < 2^40";
+        return false;
+      }
+    }
+    desc.box_dims.resize(desc.rank);
+    for (uint8_t d = 0; d < desc.rank; ++d) {
+      if (!r.ReadU32(desc.box_dims[d], err)) return false;
+      if (desc.box_dims[d] == 0 || desc.box_dims[d] > 256) {
+        err = "TMA box_dim outside [1, 256]";
+        return false;
+      }
+    }
+    desc.element_strides.resize(desc.rank);
+    for (uint8_t d = 0; d < desc.rank; ++d) {
+      if (!r.ReadU32(desc.element_strides[d], err)) return false;
+      if (desc.element_strides[d] == 0 || desc.element_strides[d] > 8) {
+        err = "TMA element_stride outside [1, 8]";
+        return false;
+      }
+    }
+    if (!r.ReadU8(desc.interleave, err)) return false;
+    if (!r.ReadU8(desc.swizzle, err)) return false;
+    if (!r.ReadU8(desc.l2_promotion, err)) return false;
+    if (!r.ReadU8(desc.float_oob_fill, err)) return false;
+    if (desc.interleave > 2 || (desc.interleave != 0 && desc.rank < 3) ||
+        desc.swizzle > 3 || desc.l2_promotion > 3 || desc.float_oob_fill > 1) {
+      err = "invalid TMA descriptor enum field";
+      return false;
+    }
+    for (const auto& prev : out.tma_descriptors) {
+      if (prev.is_result == desc.is_result &&
+          prev.buffer_index == desc.buffer_index) {
+        err = "duplicate TMA descriptor for same buffer";
+        return false;
+      }
+    }
+    out.tma_descriptors.push_back(std::move(desc));
   }
 
   size_t zero_count = 0;

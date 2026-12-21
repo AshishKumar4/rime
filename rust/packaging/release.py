@@ -140,6 +140,43 @@ int main() {
   assert(bq_kresp.arg_bindings[3].value == 128);
   assert(bq_kresp.arg_bindings[4].kind == rime::xla_wire::KernelArgBindingKind::kScalarU32);
   assert(bq_kresp.arg_bindings[4].value == 256);
+
+  rime::xla_wire::RegionPlanRequest attn_req;
+  attn_req.composite_name = "rime.attention";
+  attn_req.composite_version = 1;
+  attn_req.target = req.target;
+  attn_req.operands = {
+      {rime::xla_wire::Dtype::kBf16, {4, 256, 64}, {2, 1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {4, 256, 64}, {2, 1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {4, 256, 64}, {2, 1, 0}},
+  };
+  attn_req.results = {
+      {rime::xla_wire::Dtype::kF32, {4, 256, 64}, {2, 1, 0}},
+      {rime::xla_wire::Dtype::kF32, {4, 256}, {1, 0}},
+  };
+  attn_req.attrs = {
+      {"direction", std::string("forward")},
+      {"mask", std::string("causal")},
+      {"block_q", int64_t{64}},
+      {"block_kv", int64_t{64}},
+      {"head_dim", int64_t{64}},
+      {"scale", double{0.125}},
+  };
+  rime::xla_wire::RegionPlanResponse attn_plan;
+  assert(rime::xla_wire::PlanRegion(attn_req, attn_plan, err) == RIME_XLA_STATUS_OK);
+  rime::xla_wire::CompileKernelRequest attn_creq;
+  attn_creq.backend_config = attn_plan.backend_config;
+  attn_creq.target = attn_req.target;
+  attn_creq.operands = attn_req.operands;
+  attn_creq.results = attn_req.results;
+  rime::xla_wire::CompileKernelResponse attn_kresp;
+  assert(rime::xla_wire::CompileKernel(attn_creq, attn_kresp, err) == RIME_XLA_STATUS_OK);
+  assert(attn_kresp.tma_descriptors.size() == 3);
+  assert(attn_kresp.tma_descriptors[0].rank == 3);
+  assert(attn_kresp.tma_descriptors[0].element_byte_width == 2);
+  assert(attn_kresp.tma_descriptors[0].global_dims[0] == 64);
+  assert(attn_kresp.tma_descriptors[0].global_dims[1] == 256);
+  assert(attn_kresp.tma_descriptors[0].global_dims[2] == 4);
   std::cout << "RIME_XLA_SMOKE_OK:" << kresp.entry_symbol << "\n";
   return 0;
 }

@@ -10,16 +10,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::{
-    FormalParamRole, GridDimRule, ScalarParamRule, eval_scalar_param_rule,
-    validate_stage4_launch_against_abi,
-};
 use rime_ptx::codegen::ir::GeneratedKernel;
-use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
@@ -30,14 +23,15 @@ use rime_ptx::codegen::rows::{
     emit_router_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_facts,
     emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
 };
-use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
-use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
 use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
 use crate::plan::{PlanOutcome, driver_ptx_supports_target};
+use crate::stage4_bridge::{
+    AttrMap, PlanCursor, driver_ptx_supports_version, evaluate_formal_abi_launch, io_dtype_from_u8,
+    io_dtype_to_u8, row_major_layout, wire_dtype_to_io_dtype,
+};
 use crate::wire::{
-    AttrValue, CompileKernelRequest, CompileKernelResponse, Dtype, KernelArgBinding, OutputAlias,
-    RegionPlanRequest, RegionPlanResponse, TensorDesc,
+    CompileKernelRequest, CompileKernelResponse, RegionPlanRequest, RegionPlanResponse, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
 
@@ -384,7 +378,7 @@ impl Stage4RowsPlan {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, u32, u32), XlaError> {
-        let mut cur = PlanCursor::new(bytes)?;
+        let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_ROWS_PLAN, "Stage4RowsPlan")?;
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code)
             .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
@@ -697,323 +691,6 @@ impl Stage4RowsPlan {
     }
 }
 
-struct PlanCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> PlanCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Result<Self, XlaError> {
-        let mut cur = Self { bytes, pos: 0 };
-        let magic = cur.read_exact::<4>()?;
-        if &magic != MAGIC_STAGE4_ROWS_PLAN {
-            return Err(XlaError::Wire("bad Stage4RowsPlan magic".into()));
-        }
-        let ver = cur.read_u32()?;
-        if ver != RIME_XLA_ABI_VERSION {
-            return Err(XlaError::Wire(format!(
-                "unsupported Stage4RowsPlan ABI version {ver} (expected {RIME_XLA_ABI_VERSION})"
-            )));
-        }
-        Ok(cur)
-    }
-
-    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], XlaError> {
-        let end = self
-            .pos
-            .checked_add(N)
-            .ok_or_else(|| XlaError::Wire("Stage4RowsPlan cursor overflow".into()))?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| XlaError::Wire("truncated Stage4RowsPlan".into()))?;
-        self.pos = end;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        Ok(out)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, XlaError> {
-        Ok(self.read_exact::<1>()?[0])
-    }
-
-    fn read_bool(&mut self) -> Result<bool, XlaError> {
-        match self.read_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            v => Err(XlaError::Wire(format!("invalid bool byte {v} in Stage4RowsPlan"))),
-        }
-    }
-
-    fn read_u16(&mut self) -> Result<u16, XlaError> {
-        Ok(u16::from_le_bytes(self.read_exact::<2>()?))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, XlaError> {
-        Ok(u32::from_le_bytes(self.read_exact::<4>()?))
-    }
-
-    fn finish(self) -> Result<(), XlaError> {
-        if self.pos != self.bytes.len() {
-            return Err(XlaError::Wire(format!(
-                "{} trailing bytes in Stage4RowsPlan",
-                self.bytes.len() - self.pos
-            )));
-        }
-        Ok(())
-    }
-}
-
-fn io_dtype_to_u8(dt: ReductionIoDType) -> u8 {
-    match dt {
-        ReductionIoDType::F32 => 0,
-        ReductionIoDType::Bf16 => 1,
-        ReductionIoDType::F16 => 2,
-    }
-}
-
-fn io_dtype_from_u8(v: u8) -> Result<ReductionIoDType, XlaError> {
-    match v {
-        0 => Ok(ReductionIoDType::F32),
-        1 => Ok(ReductionIoDType::Bf16),
-        2 => Ok(ReductionIoDType::F16),
-        other => Err(XlaError::Wire(format!("unknown ReductionIoDType tag {other}"))),
-    }
-}
-
-fn wire_dtype_to_buffer_dtype(dt: Dtype) -> Result<BufferDType, XlaError> {
-    match dt {
-        Dtype::Bf16 => Ok(BufferDType::Bf16),
-        Dtype::F16 => Ok(BufferDType::F16),
-        Dtype::F32 => Ok(BufferDType::F32),
-        Dtype::F64 => Ok(BufferDType::F64),
-        Dtype::F8E4M3Fn => Ok(BufferDType::F8E4M3Fn),
-        Dtype::F8E5M2 => Ok(BufferDType::F8E5M2),
-        Dtype::S32 => Ok(BufferDType::S32),
-        Dtype::U32 => Ok(BufferDType::U32),
-        Dtype::S64 => Ok(BufferDType::S64),
-        Dtype::U64 => Ok(BufferDType::U64),
-        Dtype::U8 => Ok(BufferDType::U8),
-        Dtype::Pred => Err(XlaError::Verification(
-            "PRED buffer dtype unsupported in Stage 4 FormalKernelAbi".into(),
-        )),
-    }
-}
-
-fn wire_dtype_to_io_dtype(dt: Dtype) -> Option<ReductionIoDType> {
-    match dt {
-        Dtype::F32 => Some(ReductionIoDType::F32),
-        Dtype::Bf16 => Some(ReductionIoDType::Bf16),
-        Dtype::F16 => Some(ReductionIoDType::F16),
-        _ => None,
-    }
-}
-
-fn row_major_layout(rank: usize) -> Vec<u32> {
-    (0..rank).rev().map(|d| d as u32).collect()
-}
-
-fn is_row_major(rank: usize, layout: &[u32]) -> bool {
-    layout.len() == rank && layout.iter().enumerate().all(|(i, &ax)| ax as usize == rank - 1 - i)
-}
-
-fn driver_ptx_supports_version(
-    driver_major: u16,
-    driver_minor: u16,
-    req_major: u32,
-    req_minor: u32,
-) -> bool {
-    if driver_major == 0 && driver_minor == 0 {
-        return true;
-    }
-    (u32::from(driver_major), u32::from(driver_minor)) >= (req_major, req_minor)
-}
-
-fn check_tensor_byte_span(desc: &TensorDesc) -> Result<(), XlaError> {
-    let mut bytes = desc.dtype.byte_width() as u64;
-    for &d in &desc.dims {
-        if d == 0 {
-            return Err(XlaError::Verification(
-                "Stage 4 rows requires strictly positive tensor extents".into(),
-            ));
-        }
-        bytes = bytes.checked_mul(d).ok_or_else(|| {
-            XlaError::Verification(format!(
-                "Stage 4 rows tensor byte size overflow for dims {:?}",
-                desc.dims
-            ))
-        })?;
-    }
-    if bytes > i64::MAX as u64 {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 rows tensor byte span {bytes} exceeds i64::MAX"
-        )));
-    }
-    Ok(())
-}
-
-fn tensor_to_buffer_contract(desc: &TensorDesc, require_layout: bool) -> Result<BufferContract, XlaError> {
-    if desc.dims.is_empty() || desc.dims.len() > 4 {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 rows requires tensor rank 1..=4, got rank {}",
-            desc.dims.len()
-        )));
-    }
-    check_tensor_byte_span(desc)?;
-    if require_layout && !is_row_major(desc.dims.len(), &desc.minor_to_major) {
-        return Err(XlaError::UnsupportedLayout(format!(
-            "Stage 4 rows requires contiguous row-major layout {:?}, got {:?}",
-            row_major_layout(desc.dims.len()),
-            desc.minor_to_major
-        )));
-    }
-    let dtype = wire_dtype_to_buffer_dtype(desc.dtype)?;
-    let mut dims = [1u64; 4];
-    for (i, &d) in desc.dims.iter().enumerate() {
-        dims[i] = d;
-    }
-    Ok(BufferContract {
-        dtype,
-        rank: desc.dims.len() as u8,
-        dims,
-    })
-}
-
-struct AttrMap<'a> {
-    composite: &'a str,
-    entries: BTreeMap<&'a str, &'a AttrValue>,
-}
-
-impl<'a> AttrMap<'a> {
-    fn build(composite: &'a str, raw: &'a [(String, AttrValue)]) -> Result<Self, XlaError> {
-        let mut entries = BTreeMap::new();
-        for (k, v) in raw {
-            if entries.insert(k.as_str(), v).is_some() {
-                return Err(XlaError::InvalidContract {
-                    composite: composite.into(),
-                    detail: format!("duplicate attribute {k:?}"),
-                });
-            }
-        }
-        Ok(Self { composite, entries })
-    }
-
-    fn take_bool(&mut self, key: &str, default: bool) -> Result<bool, XlaError> {
-        match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::Bool(v)) => Ok(*v),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be boolean"),
-            }),
-        }
-    }
-
-    fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
-        match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} value {v} out of u32 range"),
-            }),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be integer"),
-            }),
-        }
-    }
-
-    fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
-        match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Ok(*v as f32),
-            Some(AttrValue::I64(v)) => Ok(*v as f32),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be finite float"),
-            }),
-        }
-    }
-
-    fn take_req_f32(&mut self, key: &str) -> Result<f32, XlaError> {
-        match self.entries.remove(key) {
-            Some(AttrValue::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Ok(*v as f32),
-            Some(AttrValue::I64(v)) => Ok(*v as f32),
-            None => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("missing required float attribute {key:?}"),
-            }),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be finite float"),
-            }),
-        }
-    }
-
-    fn take_req_bool(&mut self, key: &str) -> Result<bool, XlaError> {
-        match self.entries.remove(key) {
-            Some(AttrValue::Bool(v)) => Ok(*v),
-            None => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("missing required boolean attribute {key:?}"),
-            }),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be boolean"),
-            }),
-        }
-    }
-
-    fn take_req_u32(&mut self, key: &str) -> Result<u32, XlaError> {
-        match self.entries.remove(key) {
-            Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} value {v} out of u32 range"),
-            }),
-            None => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("missing required integer attribute {key:?}"),
-            }),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be integer"),
-            }),
-        }
-    }
-
-    fn take_req_str(&mut self, key: &str) -> Result<&'a str, XlaError> {
-        match self.entries.remove(key) {
-            Some(AttrValue::Str(s)) => Ok(s.as_str()),
-            None => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("missing required string attribute {key:?}"),
-            }),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be string"),
-            }),
-        }
-    }
-
-    fn take_str(&mut self, key: &str) -> Result<Option<&'a str>, XlaError> {
-        match self.entries.remove(key) {
-            None => Ok(None),
-            Some(AttrValue::Str(s)) => Ok(Some(s.as_str())),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be string"),
-            }),
-        }
-    }
-
-    fn ensure_empty(self) -> Result<(), String> {
-        if let Some((unknown, _)) = self.entries.into_iter().next() {
-            return Err(format!("unrecognized attribute {unknown:?}"));
-        }
-        Ok(())
-    }
-}
-
 fn width_hint_from(operands: &[TensorDesc], divisor: u64, explicit: u32) -> u32 {
     if explicit > 0 {
         return explicit;
@@ -1317,143 +994,6 @@ fn build_rows_plan(
     Ok(Ok(plan))
 }
 
-fn evaluate_formal_abi_launch(
-    generated: &GeneratedKernel,
-    target_sm: TargetSm,
-    operands: &[TensorDesc],
-    results: &[TensorDesc],
-    output_aliases: &[OutputAlias],
-    scalar_f32_bits: Option<u32>,
-    require_finalized_layout: bool,
-) -> Result<([u32; 3], Vec<KernelArgBinding>), XlaError> {
-    let abi = &generated.formal_abi;
-    let arg_contracts = operands
-        .iter()
-        .map(|t| tensor_to_buffer_contract(t, require_finalized_layout))
-        .collect::<Result<Vec<_>, _>>()?;
-    let ret_contracts = results
-        .iter()
-        .map(|t| tensor_to_buffer_contract(t, require_finalized_layout))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if arg_contracts.len() != abi.arg_specs.len() || ret_contracts.len() != abi.ret_specs.len() {
-        return Err(XlaError::Verification(format!(
-            "tensor arity ({}, {}) != formal ABI ({}, {})",
-            arg_contracts.len(),
-            ret_contracts.len(),
-            abi.arg_specs.len(),
-            abi.ret_specs.len()
-        )));
-    }
-
-    let grid_caps = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
-    let mut grid = [1u32; 3];
-    for (axis, rule) in abi.grid_rules.iter().enumerate() {
-        let dim_u64 = match *rule {
-            GridDimRule::Fixed(n) => u64::from(n),
-            GridDimRule::EqArgDim { arg, dim } => arg_contracts[arg as usize].dims[dim as usize],
-            GridDimRule::CeilDivArgDim { arg, dim, div, mul } => arg_contracts[arg as usize].dims
-                [dim as usize]
-                .div_ceil(u64::from(div))
-                .checked_mul(u64::from(mul))
-                .ok_or_else(|| XlaError::Verification(format!("grid[{axis}] overflow")))?,
-            GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
-        };
-        let val = u32::try_from(dim_u64).map_err(|_| {
-            XlaError::Verification(format!("grid[{axis}]={dim_u64} exceeds u32 CUDA grid limit"))
-        })?;
-        if val == 0 || val > grid_caps[axis] {
-            return Err(XlaError::Verification(format!(
-                "grid[{axis}]={val} outside CUDA hardware range [1, {}]",
-                grid_caps[axis]
-            )));
-        }
-        grid[axis] = val;
-    }
-
-    let mut abi_bindings = Vec::with_capacity(abi.param_roles.len());
-    let mut wire_bindings = Vec::with_capacity(abi.param_roles.len());
-    let mut f32_remaining = scalar_f32_bits;
-    for (role, rule) in abi.param_roles.iter().zip(&abi.scalar_rules) {
-        match *role {
-            FormalParamRole::DeviceArg(idx) => {
-                abi_bindings.push(KernelParamBinding::DeviceArg(idx));
-                wire_bindings.push(KernelArgBinding::Operand(u32::from(idx)));
-            }
-            FormalParamRole::DeviceRet(idx) => {
-                abi_bindings.push(KernelParamBinding::DeviceRet(idx));
-                wire_bindings.push(KernelArgBinding::Result(u32::from(idx)));
-            }
-            FormalParamRole::ScalarU32 => {
-                let raw = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
-                let val = u32::try_from(raw).map_err(|_| {
-                    XlaError::Verification(format!("u32 scalar param value {raw} exceeds u32::MAX"))
-                })?;
-                abi_bindings.push(KernelParamBinding::ScalarU32(val));
-                wire_bindings.push(KernelArgBinding::ScalarU32(val));
-            }
-            FormalParamRole::ScalarU64 => {
-                let val = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
-                abi_bindings.push(KernelParamBinding::ScalarU64(val));
-                wire_bindings.push(KernelArgBinding::ScalarU64(val));
-            }
-            FormalParamRole::ScalarF32 => {
-                let bits = f32_remaining.take().ok_or_else(|| {
-                    XlaError::Verification("missing required f32 scalar parameter".into())
-                })?;
-                abi_bindings.push(KernelParamBinding::ScalarF32Bits(bits));
-                wire_bindings.push(KernelArgBinding::ScalarF32Bits(bits));
-            }
-            FormalParamRole::ScalarF64 | FormalParamRole::TmaInput(_) | FormalParamRole::TmaOutput(_) => {
-                return Err(XlaError::Verification(format!(
-                    "unsupported Stage 4 rows param role {role:?}"
-                )));
-            }
-        }
-    }
-
-    let mut aliases_u8 = Vec::with_capacity(output_aliases.len());
-    for a in output_aliases {
-        let arg_i = u8::try_from(a.operand_index).map_err(|_| {
-            XlaError::Verification(format!("alias operand_index {} > 255", a.operand_index))
-        })?;
-        let ret_i = u8::try_from(a.result_index).map_err(|_| {
-            XlaError::Verification(format!("alias result_index {} > 255", a.result_index))
-        })?;
-        aliases_u8.push((arg_i, ret_i));
-    }
-
-    validate_stage4_launch_against_abi(
-        abi,
-        &abi_bindings,
-        target_sm,
-        &arg_contracts,
-        &ret_contracts,
-        grid,
-        abi.required_block,
-        abi.required_cluster,
-        abi.smem_bytes,
-        Some(&aliases_u8),
-    )
-    .map_err(XlaError::Verification)?;
-
-    Ok((grid, wire_bindings))
-}
-
-fn eval_u64_scalar_rule(
-    rule: ScalarParamRule,
-    arg_contracts: &[BufferContract],
-    subbyte_fp4: bool,
-) -> Result<u64, XlaError> {
-    eval_scalar_param_rule(rule, arg_contracts, subbyte_fp4)
-        .map_err(XlaError::Verification)?
-        .ok_or_else(|| {
-            XlaError::Verification(
-                "unbound integer scalar parameter with ScalarParamRule::Any".into(),
-            )
-        })
-}
-
 /// Plans one Stage 4 `rows` `stablehlo.composite` request inside XLA:GPU's HLO pass.
 pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     if req.composite_version != 1 {
@@ -1526,14 +1066,19 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
     }
     // Certify full FormalKernelAbi contracts eagerly at plan time so XLA never lowers a composite
     // whose operand/result shapes or dtypes would fail after LayoutAssignment.
+    let f32_slice: &[u32] = match plan.scalar_f32_bits() {
+        Some(ref bits) => std::slice::from_ref(bits),
+        None => &[],
+    };
     if let Err(err) = evaluate_formal_abi_launch(
-        &generated,
+        &generated.formal_abi,
         target_sm,
         &req.operands,
         &req.results,
         &[],
-        plan.scalar_f32_bits(),
+        f32_slice,
         false,
+        "Stage 4 rows",
     ) {
         return Ok(PlanOutcome::Declined(format!("Stage 4 rows ABI contract declined: {err}")));
     }
@@ -1653,14 +1198,20 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         .map(|k| k.name.clone())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| XlaError::Verification("Stage 4 rows emitter returned empty PTX module".into()))?;
-    let (grid_dims, arg_bindings) = evaluate_formal_abi_launch(
-        &generated,
+    let f32_bits = plan.scalar_f32_bits();
+    let f32_slice: &[u32] = match f32_bits {
+        Some(ref bits) => std::slice::from_ref(bits),
+        None => &[],
+    };
+    let (grid_dims, arg_bindings, tma_descriptors) = evaluate_formal_abi_launch(
+        &generated.formal_abi,
         target_sm,
         &req.operands,
         &req.results,
         &req.output_aliases,
-        plan.scalar_f32_bits(),
+        f32_slice,
         true,
+        "Stage 4 rows",
     )?;
 
     let (payload, metrics) = assemble_or_wrap_ptx(generated.ptx_text, target_sm, &entry_symbol, req)?;
@@ -1683,6 +1234,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         cluster_dims,
         shared_memory_bytes,
         &arg_bindings,
+        &tma_descriptors,
         &zeroed_output_indices,
         use_pdl,
     );
@@ -1695,6 +1247,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         cluster_dims,
         shared_memory_bytes,
         arg_bindings,
+        tma_descriptors,
         zeroed_output_indices,
         use_pdl,
         metrics,

@@ -9,6 +9,7 @@
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
 
+use crate::stage4_families::{is_stage4_family_composite, plan_stage4_family_composite};
 use crate::stage4_rows::{is_rows_composite, plan_rows_composite};
 use crate::wire::{
     AccumulateMode, AttrValue, Dtype, KernelPlan, OutputAlias, RegionPlanRequest,
@@ -34,6 +35,7 @@ pub fn plan_region(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     match req.composite_name.as_str() {
         COMPOSITE_GEMM_BF16_LEAF => plan_gemm_bf16_leaf(req),
         name if is_rows_composite(name) => plan_rows_composite(req),
+        name if is_stage4_family_composite(name) => plan_stage4_family_composite(req),
         other => Ok(PlanOutcome::Declined(format!(
             "unsupported composite family {other:?}"
         ))),

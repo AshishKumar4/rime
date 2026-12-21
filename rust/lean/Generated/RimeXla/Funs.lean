@@ -120,7 +120,7 @@ def rime_ptx.leaf.gemm_leaf_grid_dims
         ok (Array.make 3#usize [ gx, gy, 1#u32 ])
 
 /-- [rime_xla::compile::parse_2d_col_major_opt]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 57:0-69:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 58:0-70:1
     Visibility: public -/
 def compile.parse_2d_col_major_opt
   (layout : Slice Std.U32) : Result (Option Bool) := do
@@ -150,7 +150,7 @@ def compile.parse_2d_col_major_opt
   else ok none
 
 /-- [rime_xla::compile::tensor_matches_bf16_2d]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 71:0-76:1 -/
+    Source: 'crates/rime-xla/src/compile.rs', lines 72:0-77:1 -/
 def compile.tensor_matches_bf16_2d
   (desc : wire.TensorDesc) (rows : Std.U64) (cols : Std.U64) :
   Result Bool
@@ -184,7 +184,7 @@ def compile.tensor_matches_bf16_2d
   | wire.Dtype.U8 => ok false
 
 /-- [rime_xla::compile::validate_finalized_gemm_contract]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 80:0-149:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 81:0-150:1
     Visibility: public -/
 def compile.validate_finalized_gemm_contract
   (operands : Slice wire.TensorDesc) (results : Slice wire.TensorDesc)
@@ -365,7 +365,7 @@ def compile.validate_finalized_gemm_contract
         ok (core.result.Result.Err compile.GemmContractFault.OperandAMismatch)
 
 /-- [rime_xla::compile::derive_gemm_leaf_meta]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 154:0-183:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 155:0-184:1
     Visibility: public -/
 def compile.derive_gemm_leaf_meta
   (m : Std.U64) (n : Std.U64) (k : Std.U64) (transpose_a : Bool)
@@ -399,12 +399,12 @@ def compile.derive_gemm_leaf_meta
   ok { m, n, k, lda := i, ldb := i1, ldc := n, flags := i3, _pad := a }
 
 /-- [rime_xla::RIME_XLA_ABI_VERSION]
-    Source: 'crates/rime-xla/src/lib.rs', lines 20:0-20:40
+    Source: 'crates/rime-xla/src/lib.rs', lines 22:0-22:40
     Visibility: public -/
 @[global_simps, irreducible] def RIME_XLA_ABI_VERSION : Std.U32 := 2#u32
 
 /-- [rime_xla::plan::driver_ptx_supports_target]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 281:0-297:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 283:0-299:1
     Visibility: public -/
 def plan.driver_ptx_supports_target
   (target : rime_facts.TargetSm) (driver_ptx_major : Std.U16)
@@ -443,7 +443,7 @@ def plan.driver_ptx_supports_target
            else ok false
 
 /-- [rime_xla::plan::validated_gemm_leaf_grid_dims_opt]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 300:0-305:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 302:0-307:1
     Visibility: public -/
 def plan.validated_gemm_leaf_grid_dims_opt
   (m : Std.U64) (n : Std.U64) : Result (Option (Array Std.U32 3#usize)) := do
@@ -456,7 +456,7 @@ def plan.validated_gemm_leaf_grid_dims_opt
          ok (some a)
 
 /-- [rime_xla::plan::bf16_tensor_bytes_fit]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 314:0-319:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 316:0-321:1
     Visibility: public -/
 def plan.bf16_tensor_bytes_fit
   (rows : Std.U64) (cols : Std.U64) : Result Bool := do
@@ -468,7 +468,7 @@ def plan.bf16_tensor_bytes_fit
     ok (core.option.Option.is_some o1)
 
 /-- [rime_xla::plan::first_bf16_matrix_byte_overflow]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 331:0-346:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 333:0-348:1
     Visibility: public -/
 def plan.first_bf16_matrix_byte_overflow
   (m : Std.U64) (n : Std.U64) (k : Std.U64) :
@@ -488,7 +488,7 @@ def plan.first_bf16_matrix_byte_overflow
   else ok (some plan.Bf16MatrixOverflow.MatrixA)
 
 /-- [rime_xla::plan::supports_bf16_gemm_leaf]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 368:0-388:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 370:0-390:1
     Visibility: public -/
 def plan.supports_bf16_gemm_leaf
   (target : rime_facts.TargetSm) : Result Bool := do
@@ -729,13 +729,13 @@ def wire.AccumulateMode.from_u8
   | _ => ok none
 
 /-- [rime_xla::wire::KERNEL_PLAN_GEMM_LEAF_BYTES]
-    Source: 'crates/rime-xla/src/wire.rs', lines 855:0-855:50
+    Source: 'crates/rime-xla/src/wire.rs', lines 856:0-856:50
     Visibility: public -/
 @[global_simps, irreducible]
 def wire.KERNEL_PLAN_GEMM_LEAF_BYTES : Std.Usize := 36#usize
 
 /-- [rime_xla::wire::put_u32_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 868:0-874:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 869:0-875:1 -/
 def wire.put_u32_le
   (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U32) :
   Result (Slice Std.U8)
@@ -754,7 +754,7 @@ def wire.put_u32_le
   Slice.update dst3 i6 i5
 
 /-- [rime_xla::wire::put_u64_le]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 879:4-882:5 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 880:4-883:5 -/
 @[rust_loop_body]
 def wire.put_u64_le_loop.body
   (off : Std.Usize) (b : Array Std.U8 8#usize) (dst : Slice Std.U8)
@@ -771,7 +771,7 @@ def wire.put_u64_le_loop.body
   else ok (done dst)
 
 /-- [rime_xla::wire::put_u64_le]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 879:4-882:5 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 880:4-883:5 -/
 @[rust_loop]
 def wire.put_u64_le_loop
   (dst : Slice Std.U8) (off : Std.Usize) (b : Array Std.U8 8#usize)
@@ -783,7 +783,7 @@ def wire.put_u64_le_loop
     (dst, i)
 
 /-- [rime_xla::wire::put_u64_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 876:0-883:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 877:0-884:1 -/
 def wire.put_u64_le
   (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64) :
   Result (Slice Std.U8)
@@ -792,7 +792,7 @@ def wire.put_u64_le
   wire.put_u64_le_loop dst off b 0#usize
 
 /-- [rime_xla::wire::get_u32_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 885:0-887:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 886:0-888:1 -/
 def wire.get_u32_le
   (src : Slice Std.U8) (off : Std.Usize) : Result Std.U32 := do
   let i ← Slice.index_usize src off
@@ -805,7 +805,7 @@ def wire.get_u32_le
   ok (core.num.U32.from_le_bytes (Array.make 4#usize [ i, i2, i4, i6 ]))
 
 /-- [rime_xla::wire::get_u64_le]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 889:0-900:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 890:0-901:1 -/
 def wire.get_u64_le
   (src : Slice Std.U8) (off : Std.Usize) : Result Std.U64 := do
   let i ← Slice.index_usize src off
@@ -827,7 +827,7 @@ def wire.get_u64_le
     (Array.make 8#usize [ i, i2, i4, i6, i8, i10, i12, i14 ]))
 
 /-- [rime_xla::wire::parse_wire_bool]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 902:0-908:1 -/
+    Source: 'crates/rime-xla/src/wire.rs', lines 903:0-909:1 -/
 def wire.parse_wire_bool
   (b : Std.U8) :
   Result (core.result.Result Bool wire.KernelPlanDecodeError)
@@ -838,7 +838,7 @@ def wire.parse_wire_bool
   | _ => ok (core.result.Result.Err (wire.KernelPlanDecodeError.InvalidBool b))
 
 /-- [rime_xla::wire::{rime_xla::wire::KernelPlan}::encode_fixed]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 912:4-935:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 913:4-936:5
     Visibility: public -/
 def wire.KernelPlan.encode_fixed
   (self : wire.KernelPlan) : Result (Array Std.U8 36#usize) := do
@@ -874,7 +874,7 @@ def wire.KernelPlan.encode_fixed
   Array.update out8 35#usize i2
 
 /-- [rime_xla::wire::{rime_xla::wire::KernelPlan}::decode_checked]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 938:4-977:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 939:4-978:5
     Visibility: public -/
 def wire.KernelPlan.decode_checked
   (bytes : Slice Std.U8) :
