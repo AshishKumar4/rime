@@ -19,7 +19,6 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales,
     TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
     emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     legalize_gemm_isa_request,
@@ -3476,6 +3475,7 @@ fn build_batched_mma_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::gemm::epilogue::GemmEpilogueScales;
     use crate::codegen::gemm::{
         GroupedGemmSpec, SplitKGemvSpec, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
         emit_splitk_gemv_ptx,

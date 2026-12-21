@@ -2033,6 +2033,15 @@ fn build_gmm_mma_sync(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                     body.push(format!("@!%p_store bra {tag};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body,
+                        &format!("%f{gi}"),
+                        &format!("%f{ui}"),
+                        "%r_gcol",
+                        "%r_ldo",
+                        spec.epilogue_scales,
+                        b_col_ptr,
+                    );
                     emit_gated_pair_f32(&mut body, req.epilogue, &format!("%f{gi}"), &format!("%f{ui}"), "%f_ep_tmp", req.accurate);
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                     body.push(format!("{tag}:"));
@@ -2049,6 +2058,13 @@ fn build_gmm_mma_sync(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                     body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                     body.push(format!("@!%p_store bra {tag};"));
+                    emit_apply_epilogue_input_scales_f32(
+                        &mut body,
+                        &reg,
+                        "%r_gcol",
+                        spec.epilogue_scales,
+                        b_col_ptr,
+                    );
                     emit_epilogue_elem_f32(
                         &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
                         bias_ptr, res_ptr, acc_in_ptr, rreg, "%r_gcol", "%r_ldo",

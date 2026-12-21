@@ -41,10 +41,9 @@ use rime_facts::TargetSm;
 
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, effective_local_swizzle,
-    emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc,
-    encode_tcgen05_idesc_major, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
-    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
+    encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
     IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, isa_family_for,
@@ -211,6 +210,8 @@ pub(super) fn emit_softcap_tanh_f32(
 
 /// Complete certified PTX artifact for Attention forward or backward.
 pub type GeneratedAttentionKernel = GeneratedKernel;
+
+pub(super) use crate::codegen::ir::effective_local_swizzle;
 
 impl AttentionCodegenSpec {
     /// Derives exact SMEM, TMEM, and thread budgets through `plan::validate_prefill_tiles` and
