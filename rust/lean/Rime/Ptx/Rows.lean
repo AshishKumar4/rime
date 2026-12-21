@@ -1108,8 +1108,151 @@ theorem validate_mixed_sources_spec_sound
           exact ⟨hlo, hhi, by omega,
             ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hex_mod, htot, by omega, htot_smem, h15⟩⟩
 
+@[step]
+private theorem check_block_quant_hw_spec
+    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.check_block_quant_hw spec facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok _ =>
+        (spec.uses_pdl = true → facts.supports_pdl = true) ∧
+        (spec.format = .MxFp8 → facts.supports_fp8 = true) ∧
+        (spec.format = .NvFp4 → facts.supports_fp4 = true) ⦄ := by
+  unfold codegen.rows.plan.check_block_quant_hw
+  cases hup : spec.uses_pdl <;> cases hsp : facts.supports_pdl <;>
+    cases hfmt : spec.format <;> cases hfp8 : facts.supports_fp8 <;>
+    cases hfp4 : facts.supports_fp4 <;>
+    simp_all [WP.spec_ok]
+
+@[step]
+private theorem check_block_quant_config_spec
+    (spec : codegen.rows.plan.BlockQuantizeSpec) :
+    codegen.rows.plan.check_block_quant_config spec ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok _ =>
+        (spec.keep_activation = true → spec.fused_gated_swiglu = true) ∧
+        (spec.fused_gated_swiglu = true →
+          spec.transpose = false ∧ spec.dual_orientation = false ∧ spec.format = .MxFp8) ∧
+        (spec.dual_orientation = true → spec.transpose = false ∧ spec.format = .MxFp8) ∧
+        (spec.tiled_scales_col = true → spec.dual_orientation = true) ∧
+        (spec.dynamic_tensor_scale = true → spec.format = .NvFp4) ⦄ := by
+  unfold codegen.rows.plan.check_block_quant_config
+  have hfmt :
+      (match spec.format with
+       | .MxFp8 => ok (codegen.rows.plan.BlockQuantFormat.MxFp8, true)
+       | .NvFp4 => ok (codegen.rows.plan.BlockQuantFormat.NvFp4, false)) ⦃ p =>
+        p.1 = spec.format ∧ (p.2 = true ↔ spec.format = .MxFp8) ⦄ := by
+    cases spec.format <;> simp
+  apply WP.spec_bind hfmt
+  rintro ⟨bqf, is_mx⟩ ⟨hbqf, his_mx⟩
+  dsimp only at hbqf his_mx
+  have hfp4 :
+      (match bqf with
+       | .MxFp8 => ok false | .NvFp4 => ok true) ⦃ b =>
+        b = true ↔ spec.format = .NvFp4 ⦄ := by
+    subst hbqf; cases spec.format <;> simp
+  apply WP.spec_bind hfp4
+  intro is_fp4 his_fp4
+  have hbk :
+      (if spec.keep_activation = true then ok (¬ spec.fused_gated_swiglu) else ok false) ⦃ b =>
+        b = false → (spec.keep_activation = true → spec.fused_gated_swiglu = true) ⦄ := by
+    cases spec.keep_activation <;> cases spec.fused_gated_swiglu <;> simp
+  apply WP.spec_bind hbk; intro bad_keep hkeep
+  cases bad_keep
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have hke := hkeep rfl
+    have hbs :
+        (if spec.fused_gated_swiglu = true then
+          if spec.transpose = true then ok true
+          else if spec.dual_orientation = true then ok true
+          else ok (¬ is_mx)
+         else ok false) ⦃ b =>
+          b = false → (spec.fused_gated_swiglu = true →
+            spec.transpose = false ∧ spec.dual_orientation = false ∧ spec.format = .MxFp8) ⦄ := by
+      cases spec.fused_gated_swiglu <;> cases spec.transpose <;>
+        cases spec.dual_orientation <;> cases is_mx <;> simp_all
+    apply WP.spec_bind hbs; intro bad_swiglu hsw
+    cases bad_swiglu
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hswe := hsw rfl
+      have hbd :
+          (if spec.dual_orientation = true then
+            if spec.transpose = true then ok true else ok (¬ is_mx)
+           else ok false) ⦃ b =>
+            b = false → (spec.dual_orientation = true → spec.transpose = false ∧ spec.format = .MxFp8) ⦄ := by
+        cases spec.dual_orientation <;> cases spec.transpose <;> cases is_mx <;> simp_all
+      apply WP.spec_bind hbd; intro bad_dual hdu
+      cases bad_dual
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        have hdue := hdu rfl
+        have hbt :
+            (if spec.tiled_scales_col = true then ok (¬ spec.dual_orientation) else ok false) ⦃ b =>
+              b = false → (spec.tiled_scales_col = true → spec.dual_orientation = true) ⦄ := by
+          cases spec.tiled_scales_col <;> cases spec.dual_orientation <;> simp
+        apply WP.spec_bind hbt; intro bad_tcol htc
+        cases bad_tcol
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          have htce := htc rfl
+          have hby :
+              (if spec.dynamic_tensor_scale = true then ok (¬ is_fp4) else ok false) ⦃ b =>
+                b = false → (spec.dynamic_tensor_scale = true → spec.format = .NvFp4) ⦄ := by
+            cases spec.dynamic_tensor_scale <;> cases is_fp4 <;> simp_all
+          apply WP.spec_bind hby; intro bad_dyn hdy
+          cases bad_dyn
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            exact ⟨hke, hswe, hdue, htce, hdy rfl⟩
+          · simp only [↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte, WP.spec_ok]
+  · simp only [↓reduceIte, WP.spec_ok]
+
+@[step]
+private theorem validate_block_quant_threads_spec
+    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.validate_block_quant_threads spec facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t =>
+        32 ≤ t.val ∧ t.val ≤ 1024 ∧
+        t.val ≤ facts.max_threads_per_block.val ∧
+        t.val % 32 = 0 ⦄ := by
+  unfold codegen.rows.plan.validate_block_quant_threads
+  cases spec.dual_orientation
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    by_cases ht0 : spec.threads_per_block = 0#u32 <;> simp only [ht0, ↓reduceIte, bind_ok]
+    all_goals
+      step as ⟨rw, hrw⟩
+      cases rw with
+      | Err _ => simp only [WP.spec_ok]
+      | Ok w =>
+        obtain ⟨hw_lo, hw_hi, hw_hw, hw_1024, _, _⟩ := hrw
+        step as ⟨t, ht⟩
+        exact ⟨by omega, by omega, by omega, by omega⟩
+  · simp only [↓reduceIte]
+    have hbt :
+        (if spec.threads_per_block != 0#u32
+         then ok (spec.threads_per_block != 128#u32)
+         else ok false) ⦃ _ => True ⦄ := by
+      cases (spec.threads_per_block != 0#u32) <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    apply WP.spec_bind hbt; intro bad_threads _
+    cases bad_threads
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases hsm : codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES > facts.max_smem_bytes
+      · simp only [hsm, ↓reduceIte, WP.spec_ok]
+      · simp only [hsm, ↓reduceIte]
+        by_cases hth : 128#u32 > facts.max_threads_per_block
+        · simp only [hth, ↓reduceIte, WP.spec_ok]
+        · simp only [hth, ↓reduceIte, WP.spec_ok]
+          have h128 : (128#u32).val = 128 := by decide
+          have hle : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
+          exact ⟨by omega, by omega, hle, by omega⟩
+    · simp only [↓reduceIte, WP.spec_ok]
+
 /-- `validate_block_quant_spec` never panics and certifies PDL, FP8/FP4 hardware support,
-gated-SwiGLU/keep-activation legality, and warp-aligned thread count within hardware limit. -/
+gated-SwiGLU/keep-activation/dual-orientation/dynamic-scale legality, and warp-aligned
+thread count within hardware limit. -/
 theorem validate_block_quant_spec_sound
     (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
     codegen.rows.plan.validate_block_quant_spec spec facts ⦃ r =>
@@ -1121,65 +1264,30 @@ theorem validate_block_quant_spec_sound
         (spec.format = .NvFp4 → facts.supports_fp4 = true) ∧
         (spec.keep_activation = true → spec.fused_gated_swiglu = true) ∧
         (spec.fused_gated_swiglu = true → spec.transpose = false ∧ spec.format = .MxFp8) ∧
+        (spec.dual_orientation = true → spec.transpose = false ∧ spec.format = .MxFp8) ∧
+        (spec.tiled_scales_col = true → spec.dual_orientation = true) ∧
+        (spec.dynamic_tensor_scale = true → spec.format = .NvFp4) ∧
         32 ≤ t.val ∧ t.val ≤ 1024 ∧
         t.val ≤ facts.max_threads_per_block.val ∧
         t.val % 32 = 0 ⦄ := by
   unfold codegen.rows.plan.validate_block_quant_spec
-  by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
-  · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
-  simp only [pdl_imp_true hfail, true_and]
-  have hok_body :
-      (do
-        let requested ← if spec.threads_per_block = 0#u32 then ok 128#u32 else ok spec.threads_per_block
-        let r ← codegen.rows.plan.derive_row_warps 0#u32 false requested facts
-        match r with
-        | core.result.Result.Ok w => let i ← w * 32#u32; ok (core.result.Result.Ok i)
-        | core.result.Result.Err _ => ok r) ⦃ r =>
-        match r with
-        | .Err _ => True
-        | .Ok t =>
-          32 ≤ t.val ∧ t.val ≤ 1024 ∧ t.val ≤ facts.max_threads_per_block.val ∧ t.val % 32 = 0 ⦄ := by
-    by_cases ht0 : spec.threads_per_block = 0#u32 <;> simp only [ht0, ↓reduceIte, bind_ok]
-    all_goals
-      step as ⟨rw, hrw⟩
-      cases rw with
-      | Err _ => simp only [WP.spec_ok]
-      | Ok w =>
-        obtain ⟨hw_lo, hw_hi, hw_hw, hw_1024, _, _⟩ := hrw
-        step as ⟨t, ht⟩
-        exact ⟨by omega, by omega, by omega, by omega⟩
-  cases hfmt : spec.format with
-  | MxFp8 =>
-    simp only [bind_ok]
-    show (if true = true then _ else _) ⦃ _ ⦄
-    simp only [↓reduceIte]
-    cases hfp8 : facts.supports_fp8 with
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    | true =>
-      simp only [↓reduceIte, bind_ok, Bool.false_eq_true]
-      cases hka : spec.keep_activation <;> cases hfg : spec.fused_gated_swiglu <;> cases htr : spec.transpose
-      all_goals simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      all_goals
-        apply WP.spec_mono hok_body; intro r hr; cases r with
-        | Err _ => trivial
-        | Ok t => exact ⟨by simp, by simp, by simp, by simp, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2⟩
-  | NvFp4 =>
-    simp only [bind_ok]
-    show (if false = true then _ else _) ⦃ _ ⦄
-    simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-    cases hfp4 : facts.supports_fp4 with
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    | true =>
-      simp only [↓reduceIte]
-      cases hka : spec.keep_activation <;> cases hfg : spec.fused_gated_swiglu <;> cases htr : spec.transpose
-      all_goals simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      all_goals
-        apply WP.spec_mono hok_body; intro r hr; cases r with
-        | Err _ => trivial
-        | Ok t => exact ⟨by simp, by simp, by simp, by simp, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2⟩
+  step as ⟨rhw, hhw⟩
+  cases rhw with
+  | Err _ => simp only [WP.spec_ok]
+  | Ok _ =>
+    step as ⟨rcfg, hcfg⟩
+    cases rcfg with
+    | Err _ => simp only [WP.spec_ok]
+    | Ok _ =>
+      apply WP.spec_mono (validate_block_quant_threads_spec spec facts)
+      intro r hr
+      cases r with
+      | Err _ => trivial
+      | Ok t =>
+        exact ⟨hhw.1, hhw.2.1, hhw.2.2, hcfg.1,
+          fun h => ⟨(hcfg.2.1 h).1, (hcfg.2.1 h).2.2⟩,
+          hcfg.2.2.1, hcfg.2.2.2.1, hcfg.2.2.2.2,
+          hr.1, hr.2.1, hr.2.2.1, hr.2.2.2⟩
 
 private theorem rows_spec_bind_prod2 {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
     {P : α × β → Prop} {Q : γ → Prop}
@@ -1668,8 +1776,78 @@ theorem validate_row_chain_spec_sound
             intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hne, hcap, hr⟩
   · rw [ite_eq_left rfl, WP.spec_ok]; trivial
 
+private theorem validate_topk_radix_plan_spec
+    (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
+    (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.validate_topk_radix_plan top_k uses_pdl requested_threads facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        (uses_pdl = true → facts.supports_pdl = true) ∧
+        1 ≤ top_k.val ∧
+        p.stage_smem_bytes.val = 8448 ∧
+        RowPlanOk p facts ⦄ := by
+  unfold codegen.rows.plan.validate_topk_radix_plan
+  by_cases hfail : uses_pdl = true ∧ facts.supports_pdl = false
+  · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  rw [pdl_ite_eq uses_pdl facts.supports_pdl _ _ hfail]
+  simp only [pdl_imp_true hfail, true_and]
+  by_cases h0 : top_k = 0#u32
+  · simp only [h0, ↓reduceIte, WP.spec_ok]
+  · simp only [h0, ↓reduceIte]
+    have hlo : 1 ≤ top_k.val := by scalar_tac
+    have hreq :
+        (if requested_threads = 0#u32 then ok 256#u32 else ok requested_threads) ⦃ _ => True ⦄ := by
+      split_ifs <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hreq
+    intro requested _
+    step as ⟨rp, hrp⟩
+    cases rp with
+    | Err _ => simp only [WP.spec_ok]
+    | Ok p =>
+      obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, _, _, _, _, _⟩ := hrp
+      have hex_val : codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES.val = 8448 := by
+        unfold codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES; decide
+      simp only [lift, bind_ok]
+      cases ha : U32.checked_add p.reduce_scratch_bytes codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES with
+      | none => dsimp only; simp only [WP.spec_ok]
+      | some v =>
+        dsimp only
+        have hv := u32_checked_add_some_rows ha
+        by_cases hgt : v > facts.max_smem_bytes
+        · simp only [hgt, ↓reduceIte, WP.spec_ok]
+        · simp only [hgt, ↓reduceIte]
+          have hv_le : v.val ≤ facts.max_smem_bytes.val := by scalar_tac
+          step as ⟨i, _⟩
+          have hfits :
+              (if v ≤ i then
+                if p.threads_per_block ≤ 512#u32 then do
+                  let i1 ← p.threads_per_block * 2#u32
+                  ok (decide (i1 ≤ facts.resident_threads))
+                else ok false
+              else ok false) ⦃ _ => True ⦄ := by
+            by_cases h1f : v ≤ i
+            · simp only [h1f, ↓reduceIte]
+              by_cases h2f : p.threads_per_block ≤ 512#u32
+              · simp only [h2f, ↓reduceIte]
+                have h2_fit : p.threads_per_block.val * 2 ≤ U32.max := by
+                  have : p.threads_per_block.val ≤ 512 := by scalar_tac
+                  rw [U32.max_eq]; omega
+                step as ⟨i1, _⟩
+              · simp only [h2f, ↓reduceIte, WP.spec_ok]
+            · simp only [h1f, ↓reduceIte, WP.spec_ok]
+          apply WP.spec_bind hfits
+          intro fits_two _
+          cases fits_two
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
+            exact ⟨hlo, hex_val,
+              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inl rfl⟩⟩
+          · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
+            exact ⟨hlo, hex_val,
+              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inr rfl⟩⟩
+
 /-- `validate_top_k_mask_spec` never panics and certifies PDL, `top_k >= 1`, 128B-aligned extra
-SMEM holding `warps * 8 + 8` bytes (warp scratch + 8B frontier for O(V*K) selection + O(V) mask),
+SMEM holding at least `warps * 8 + 8` bytes (and exact 8,448B SMEM radix workspace when mask-only),
 and `RowPlanOk` (zero artificial `K = 64` ceiling). -/
 theorem validate_top_k_mask_spec_sound
     (spec : codegen.rows.plan.TopKMaskSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
@@ -1682,12 +1860,33 @@ theorem validate_top_k_mask_spec_sound
         p.warps_per_block.val * 8 + 8 ≤ p.stage_smem_bytes.val ∧
         RowPlanOk p facts ⦄ := by
   unfold codegen.rows.plan.validate_top_k_mask_spec
-  apply WP.spec_mono
-    (validate_topk_workspace_plan_spec spec.top_k false spec.uses_pdl spec.threads_per_block facts)
-  intro r hr
-  cases r with
-  | Err _ => trivial
-  | Ok p => exact ⟨hr.1, hr.2.1, by simp only [Bool.false_eq_true, ↓reduceIte] at hr; omega, hr.2.2.2⟩
+  cases spec.emit_indices
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases spec.emit_values
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      apply WP.spec_mono
+        (validate_topk_radix_plan_spec spec.top_k spec.uses_pdl spec.threads_per_block facts)
+      intro r hr
+      cases r with
+      | Err _ => trivial
+      | Ok p =>
+        obtain ⟨hpdl, hlo, hstage, hok⟩ := hr
+        have hw32 : p.warps_per_block.val ≤ 32 := hok.2.2.2.2.2.2.1
+        exact ⟨hpdl, hlo, by omega, hok⟩
+    · simp only [↓reduceIte]
+      apply WP.spec_mono
+        (validate_topk_workspace_plan_spec spec.top_k false spec.uses_pdl spec.threads_per_block facts)
+      intro r hr
+      cases r with
+      | Err _ => trivial
+      | Ok p => exact ⟨hr.1, hr.2.1, by simp only [Bool.false_eq_true, ↓reduceIte] at hr; omega, hr.2.2.2⟩
+  · simp only [↓reduceIte]
+    apply WP.spec_mono
+      (validate_topk_workspace_plan_spec spec.top_k false spec.uses_pdl spec.threads_per_block facts)
+    intro r hr
+    cases r with
+    | Err _ => trivial
+    | Ok p => exact ⟨hr.1, hr.2.1, by simp only [Bool.false_eq_true, ↓reduceIte] at hr; omega, hr.2.2.2⟩
 
 /-- `validate_chunked_prefix_scan_spec` never panics and certifies PDL,
 128B-aligned per-warp prefix SMEM holding `warps * 8` bytes, and `RowPlanOk`. -/

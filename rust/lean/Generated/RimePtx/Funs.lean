@@ -7816,8 +7816,94 @@ def codegen.gemm.plan.is_grouped_unscaled_plain
     else ok false
   else ok false
 
+/-- [rime_ptx::codegen::gemm::plan::is_dense_2cta_256n]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1161:0-1207:1 -/
+def codegen.gemm.plan.is_dense_2cta_256n
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (facts : codegen.gemm.plan.GemmHardwareFacts) (eff_m : Std.U32)
+  (eff_n : Std.U32) (min_1cta_tn : Std.U32) :
+  Result Bool
+  := do
+  let (gkk, is_dense) ←
+    match req.kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense =>
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+  if is_dense
+  then
+    if facts.supports_cta_group_2
+    then
+      let (gsm, is_step) ←
+        match req.scale_mode with
+        | codegen.gemm.plan.GemmScaleMode.None =>
+          ok (codegen.gemm.plan.GemmScaleMode.None, false)
+        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+          ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+      if is_step
+      then ok false
+      else
+        let b ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+        if b
+        then ok false
+        else
+          if min_1cta_tn != 0#u32
+          then ok false
+          else
+            if eff_m < 256#u32
+            then ok false
+            else
+              if eff_n < 256#u32
+              then ok false
+              else
+                let b1 ←
+                  codegen.gemm.plan.is_block_scaled_dense_pairable
+                    { req with kind := gkk, scale_mode := gsm }
+                if b1
+                then ok true
+                else
+                  if eff_n < 512#u32
+                  then ok false
+                  else
+                    let b2 ←
+                      codegen.gemm.plan.is_odd_64_dense_m
+                        { req with kind := gkk, scale_mode := gsm }
+                    if b2
+                    then ok false
+                    else
+                      let i ← eff_m - 1#u32
+                      let i1 ← i / 256#u32
+                      let i2 ← i1 + 1#u32
+                      let tm ← lift (UScalar.cast .U64 i2)
+                      let i3 ← eff_n - 1#u32
+                      let i4 ← i3 / 256#u32
+                      let i5 ← i4 + 1#u32
+                      let tn ← lift (UScalar.cast .U64 i5)
+                      let i6 ← facts.multiprocessors / 2#u32
+                      let clusters ← lift (UScalar.cast .U64 i6)
+                      if clusters = 0#u64
+                      then ok false
+                      else let i7 ← tm * tn
+                           ok (i7 >= clusters)
+    else ok false
+  else ok false
+
 /-- [rime_ptx::codegen::gemm::plan::blackwell_can_pair]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1161:0-1203:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1209:0-1252:1 -/
 def codegen.gemm.plan.blackwell_can_pair
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) (tile_n : Std.U32) :
@@ -7854,7 +7940,22 @@ def codegen.gemm.plan.blackwell_can_pair
       if b1
       then ok false
       else
-        if req.uses_clc
+        let (gkk1, clc_blocked) ←
+          if req.uses_clc
+          then
+            do
+            let b2 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            ok (gkk, ¬ b2)
+          else ok (gkk, false)
+        if clc_blocked
         then ok false
         else
           let (gsm, b2) ←
@@ -7886,7 +7987,7 @@ def codegen.gemm.plan.blackwell_can_pair
                     {
                       req
                         with
-                        kind := gkk, scale_mode := gsm, gather_mode := ggm
+                        kind := gkk1, scale_mode := gsm, gather_mode := ggm
                     }
                 if b5
                 then
@@ -7895,7 +7996,7 @@ def codegen.gemm.plan.blackwell_can_pair
                       {
                         req
                           with
-                          kind := gkk, scale_mode := gsm, gather_mode := ggm
+                          kind := gkk1, scale_mode := gsm, gather_mode := ggm
                       }
                   if b6
                   then ok false
@@ -7916,7 +8017,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           if b8
                           then
                             let b9 ←
-                              match gkk with
+                              match gkk1 with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -7938,7 +8039,7 @@ def codegen.gemm.plan.blackwell_can_pair
                             then ok (req.n >= 256#u32)
                             else
                               let b10 ←
-                                match gkk with
+                                match gkk1 with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
                                 | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -7971,7 +8072,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           else ok false
                         else
                           let b8 ←
-                            match gkk with
+                            match gkk1 with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -7991,7 +8092,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           then ok (req.n >= 256#u32)
                           else
                             let b9 ←
-                              match gkk with
+                              match gkk1 with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8025,7 +8126,7 @@ def codegen.gemm.plan.blackwell_can_pair
                     {
                       req
                         with
-                        kind := gkk, scale_mode := gsm, gather_mode := ggm
+                        kind := gkk1, scale_mode := gsm, gather_mode := ggm
                     }
                 if b5
                 then ok false
@@ -8046,7 +8147,7 @@ def codegen.gemm.plan.blackwell_can_pair
                         if b7
                         then
                           let b8 ←
-                            match gkk with
+                            match gkk1 with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8066,7 +8167,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           then ok (req.n >= 256#u32)
                           else
                             let b9 ←
-                              match gkk with
+                              match gkk1 with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8095,7 +8196,7 @@ def codegen.gemm.plan.blackwell_can_pair
                         else ok false
                       else
                         let b7 ←
-                          match gkk with
+                          match gkk1 with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
                             ok false
@@ -8113,7 +8214,7 @@ def codegen.gemm.plan.blackwell_can_pair
                         then ok (req.n >= 256#u32)
                         else
                           let b8 ←
-                            match gkk with
+                            match gkk1 with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8140,7 +8241,10 @@ def codegen.gemm.plan.blackwell_can_pair
             else
               let b4 ←
                 codegen.gemm.plan.is_block_scaled_dense_pairable
-                  { req with kind := gkk, scale_mode := gsm, gather_mode := ggm
+                  {
+                    req
+                      with
+                      kind := gkk1, scale_mode := gsm, gather_mode := ggm
                   }
               if b4
               then
@@ -8154,7 +8258,7 @@ def codegen.gemm.plan.blackwell_can_pair
                         {
                           req
                             with
-                            kind := gkk, scale_mode := gsm, gather_mode := ggm
+                            kind := gkk1, scale_mode := gsm, gather_mode := ggm
                         }
                     if b6
                     then ok false
@@ -8175,7 +8279,7 @@ def codegen.gemm.plan.blackwell_can_pair
                             if b8
                             then
                               let b9 ←
-                                match gkk with
+                                match gkk1 with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
                                 | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -8201,7 +8305,7 @@ def codegen.gemm.plan.blackwell_can_pair
                               then ok (req.n >= 256#u32)
                               else
                                 let b10 ←
-                                  match gkk with
+                                  match gkk1 with
                                   | codegen.gemm.plan.GemmKernelKind.Dense =>
                                     ok false
                                   | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -8236,7 +8340,7 @@ def codegen.gemm.plan.blackwell_can_pair
                             else ok false
                           else
                             let b8 ←
-                              match gkk with
+                              match gkk1 with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8258,7 +8362,7 @@ def codegen.gemm.plan.blackwell_can_pair
                             then ok (req.n >= 256#u32)
                             else
                               let b9 ←
-                                match gkk with
+                                match gkk1 with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
                                 | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -8296,7 +8400,7 @@ def codegen.gemm.plan.blackwell_can_pair
                       {
                         req
                           with
-                          kind := gkk, scale_mode := gsm, gather_mode := ggm
+                          kind := gkk1, scale_mode := gsm, gather_mode := ggm
                       }
                   if b6
                   then ok false
@@ -8317,7 +8421,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           if b8
                           then
                             let b9 ←
-                              match gkk with
+                              match gkk1 with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8339,7 +8443,7 @@ def codegen.gemm.plan.blackwell_can_pair
                             then ok (req.n >= 256#u32)
                             else
                               let b10 ←
-                                match gkk with
+                                match gkk1 with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
                                 | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -8372,7 +8476,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           else ok false
                         else
                           let b8 ←
-                            match gkk with
+                            match gkk1 with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8392,7 +8496,7 @@ def codegen.gemm.plan.blackwell_can_pair
                           then ok (req.n >= 256#u32)
                           else
                             let b9 ←
-                              match gkk with
+                              match gkk1 with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
@@ -8424,7 +8528,7 @@ def codegen.gemm.plan.blackwell_can_pair
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1205:0-1296:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1254:0-1346:1 -/
 def codegen.gemm.plan.blackwell_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -8500,8 +8604,27 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     else ok tn
   if req.requested_tile_m > 0#u32
   then
+    let (gkk, clc_ok) ←
+      if req.uses_clc
+      then
+        match req.kind with
+        | codegen.gemm.plan.GemmKernelKind.Dense =>
+          ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+          ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+          ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+          ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+          ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+        | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+          ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+          ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+      else ok (req.kind, true)
     let b1 ←
-      match req.kind with
+      match gkk with
       | codegen.gemm.plan.GemmKernelKind.Dense => ok true
       | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
       | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
@@ -8516,9 +8639,8 @@ def codegen.gemm.plan.blackwell_select_raw_tile
         if gathered_rows
         then ok (req.requested_tile_m, tn1, 1#u32)
         else
-          if req.uses_clc
-          then ok (req.requested_tile_m, tn1, 1#u32)
-          else
+          if clc_ok
+          then
             if is_step_scaled
             then ok (req.requested_tile_m, tn1, 1#u32)
             else
@@ -8556,6 +8678,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                       else ok (req.requested_tile_m, tn1, 1#u32)
                   else ok (req.requested_tile_m, tn1, 1#u32)
                 else ok (req.requested_tile_m, tn1, 1#u32)
+          else ok (req.requested_tile_m, tn1, 1#u32)
       else ok (req.requested_tile_m, tn1, 1#u32)
     else ok (req.requested_tile_m, tn1, 1#u32)
   else
@@ -8594,230 +8717,32 @@ def codegen.gemm.plan.blackwell_select_raw_tile
       codegen.gemm.plan.is_grouped_unscaled_plain
         { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
         min_1cta_tn
-    let (facts1, eff_tn) ←
+    let eff_tn ←
       if req.requested_tile_n > 0#u32
-      then ok (facts, req.requested_tile_n)
+      then ok req.requested_tile_n
       else
-        if bs_pairable
-        then
-          do
-          let i ←
-            if facts.supports_cta_group_2
-            then
-              if req.uses_clc
-              then
-                do
-                let b3 ←
-                  codegen.gemm.plan.is_dense_odd_half_n
-                    {
-                      req
-                        with
-                        kind := gkk, scale_mode := gsm, gather_mode := ggm
-                    } eff_n min_1cta_tn
-                if b3
-                then eff_n / 2#u32
-                else
-                  if eff_n >= 128#u32
-                  then ok 128#u32
-                  else
-                    if grp_plain
-                    then
-                      if eff_n <= 16#u32
-                      then ok 16#u32
-                      else
-                        if grp_plain
-                        then
-                          if eff_n <= 32#u32
-                          then ok 32#u32
-                          else
-                            if min_1cta_tn > 64#u32
-                            then ok min_1cta_tn
-                            else ok 64#u32
-                        else
-                          if min_1cta_tn > 64#u32
-                          then ok min_1cta_tn
-                          else ok 64#u32
-                    else
-                      if grp_plain
-                      then
-                        if eff_n <= 32#u32
-                        then ok 32#u32
-                        else
-                          if min_1cta_tn > 64#u32
-                          then ok min_1cta_tn
-                          else ok 64#u32
-                      else
-                        if min_1cta_tn > 64#u32
-                        then ok min_1cta_tn
-                        else ok 64#u32
-              else
-                if eff_m >= 256#u32
-                then
-                  if eff_n >= 256#u32
-                  then ok 256#u32
-                  else
-                    do
-                    let b3 ←
-                      codegen.gemm.plan.is_dense_odd_half_n
-                        {
-                          req
-                            with
-                            kind := gkk, scale_mode := gsm, gather_mode := ggm
-                        } eff_n min_1cta_tn
-                    if b3
-                    then eff_n / 2#u32
-                    else
-                      if eff_n >= 128#u32
-                      then ok 128#u32
-                      else
-                        if grp_plain
-                        then
-                          if eff_n <= 16#u32
-                          then ok 16#u32
-                          else
-                            if grp_plain
-                            then
-                              if eff_n <= 32#u32
-                              then ok 32#u32
-                              else
-                                if min_1cta_tn > 64#u32
-                                then ok min_1cta_tn
-                                else ok 64#u32
-                            else
-                              if min_1cta_tn > 64#u32
-                              then ok min_1cta_tn
-                              else ok 64#u32
-                        else
-                          if grp_plain
-                          then
-                            if eff_n <= 32#u32
-                            then ok 32#u32
-                            else
-                              if min_1cta_tn > 64#u32
-                              then ok min_1cta_tn
-                              else ok 64#u32
-                          else
-                            if min_1cta_tn > 64#u32
-                            then ok min_1cta_tn
-                            else ok 64#u32
-                else
-                  do
-                  let b3 ←
-                    codegen.gemm.plan.is_dense_odd_half_n
-                      {
-                        req
-                          with
-                          kind := gkk, scale_mode := gsm, gather_mode := ggm
-                      } eff_n min_1cta_tn
-                  if b3
-                  then eff_n / 2#u32
-                  else
-                    if eff_n >= 128#u32
-                    then ok 128#u32
-                    else
-                      if grp_plain
-                      then
-                        if eff_n <= 16#u32
-                        then ok 16#u32
-                        else
-                          if grp_plain
-                          then
-                            if eff_n <= 32#u32
-                            then ok 32#u32
-                            else
-                              if min_1cta_tn > 64#u32
-                              then ok min_1cta_tn
-                              else ok 64#u32
-                          else
-                            if min_1cta_tn > 64#u32
-                            then ok min_1cta_tn
-                            else ok 64#u32
-                      else
-                        if grp_plain
-                        then
-                          if eff_n <= 32#u32
-                          then ok 32#u32
-                          else
-                            if min_1cta_tn > 64#u32
-                            then ok min_1cta_tn
-                            else ok 64#u32
-                        else
-                          if min_1cta_tn > 64#u32
-                          then ok min_1cta_tn
-                          else ok 64#u32
-            else
-              do
-              let b3 ←
-                codegen.gemm.plan.is_dense_odd_half_n
-                  { req with kind := gkk, scale_mode := gsm, gather_mode := ggm
-                  } eff_n min_1cta_tn
-              if b3
-              then eff_n / 2#u32
-              else
-                if eff_n >= 128#u32
-                then ok 128#u32
-                else
-                  if grp_plain
-                  then
-                    if eff_n <= 16#u32
-                    then ok 16#u32
-                    else
-                      if grp_plain
-                      then
-                        if eff_n <= 32#u32
-                        then ok 32#u32
-                        else
-                          if min_1cta_tn > 64#u32
-                          then ok min_1cta_tn
-                          else ok 64#u32
-                      else
-                        if min_1cta_tn > 64#u32
-                        then ok min_1cta_tn
-                        else ok 64#u32
-                  else
-                    if grp_plain
-                    then
-                      if eff_n <= 32#u32
-                      then ok 32#u32
-                      else
-                        if min_1cta_tn > 64#u32
-                        then ok min_1cta_tn
-                        else ok 64#u32
-                    else
-                      if min_1cta_tn > 64#u32
-                      then ok min_1cta_tn
-                      else ok 64#u32
-          ok (facts, i)
+        do
+        let b3 ←
+          codegen.gemm.plan.is_dense_2cta_256n
+            { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
+            facts eff_m eff_n min_1cta_tn
+        if b3
+        then ok 256#u32
         else
-          do
-          let b3 ←
+          let b4 ←
             codegen.gemm.plan.is_dense_odd_half_n
               { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
               eff_n min_1cta_tn
-          let i ←
-            if b3
-            then eff_n / 2#u32
+          if b4
+          then eff_n / 2#u32
+          else
+            if eff_n >= 128#u32
+            then ok 128#u32
             else
-              if eff_n >= 128#u32
-              then ok 128#u32
-              else
-                if grp_plain
-                then
-                  if eff_n <= 16#u32
-                  then ok 16#u32
-                  else
-                    if grp_plain
-                    then
-                      if eff_n <= 32#u32
-                      then ok 32#u32
-                      else
-                        if min_1cta_tn > 64#u32
-                        then ok min_1cta_tn
-                        else ok 64#u32
-                    else
-                      if min_1cta_tn > 64#u32
-                      then ok min_1cta_tn
-                      else ok 64#u32
+              if grp_plain
+              then
+                if eff_n <= 16#u32
+                then ok 16#u32
                 else
                   if grp_plain
                   then
@@ -8831,10 +8756,21 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                     if min_1cta_tn > 64#u32
                     then ok min_1cta_tn
                     else ok 64#u32
-          ok (facts, i)
+              else
+                if grp_plain
+                then
+                  if eff_n <= 32#u32
+                  then ok 32#u32
+                  else
+                    if min_1cta_tn > 64#u32
+                    then ok min_1cta_tn
+                    else ok 64#u32
+                else if min_1cta_tn > 64#u32
+                     then ok min_1cta_tn
+                     else ok 64#u32
     let b3 ←
       codegen.gemm.plan.blackwell_can_pair
-        { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } facts1
+        { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } facts
         eff_tn
     if b3
     then ok (256#u32, eff_tn, 2#u32)
@@ -8874,7 +8810,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                 else ok (64#u32, 64#u32, 1#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_dc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1298:0-1331:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1348:0-1381:1 -/
 def codegen.gemm.plan.derive_blackwell_dc_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -8943,7 +8879,7 @@ def codegen.gemm.plan.derive_blackwell_dc_tile
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1333:0-1361:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1383:0-1411:1 -/
 def codegen.gemm.plan.hopper_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest) : Result (Std.U32 × Std.U32) := do
   let (gkk, b) ←
@@ -9021,7 +8957,7 @@ def codegen.gemm.plan.hopper_select_raw_tile
     else ok (tm, 64#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_uses_pingpong]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1363:0-1374:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1413:0-1424:1 -/
 def codegen.gemm.plan.hopper_uses_pingpong
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) (cwg : Std.U32) :
@@ -9060,7 +8996,7 @@ def codegen.gemm.plan.hopper_uses_pingpong
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_cluster_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1376:0-1380:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1426:0-1430:1 -/
 def codegen.gemm.plan.hopper_cluster_ctas
   (_req : codegen.gemm.plan.GemmPlanRequest) (_cwg : Std.U32) (_pp : Bool) :
   Result Std.U32
@@ -9068,7 +9004,7 @@ def codegen.gemm.plan.hopper_cluster_ctas
   ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_hopper_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1382:0-1407:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1432:0-1457:1 -/
 def codegen.gemm.plan.derive_hopper_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -9182,7 +9118,7 @@ def codegen.gemm.plan.derive_hopper_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_mma_sync_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1409:0-1490:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1459:0-1540:1 -/
 def codegen.gemm.plan.derive_mma_sync_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -9547,7 +9483,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_family_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1492:0-1512:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1542:0-1562:1 -/
 def codegen.gemm.plan.derive_gemm_family_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -9604,7 +9540,7 @@ def codegen.gemm.plan.derive_gemm_family_tile
       codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1514:0-1557:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1564:0-1607:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_tile
   (family : codegen.legalize.NvidiaIsaFamily)
   (epilogue : codegen.gemm.plan.GemmEpilogue)
@@ -9661,7 +9597,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1580:0-1603:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1630:0-1653:1 -/
 def codegen.gemm.plan.derive_gemm_active_ctas
   (effective_persistent : Bool) (multiprocessors : Std.U32)
   (cluster_ctas : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32) :
@@ -9690,7 +9626,7 @@ def codegen.gemm.plan.derive_gemm_active_ctas
     else ok (UScalar.cast .U32 total_u64)
 
 /-- [rime_ptx::codegen::gemm::plan::plan_splitk_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1617:0-1699:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1667:0-1749:1 -/
 def codegen.gemm.plan.plan_splitk_gemv
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -10070,7 +10006,7 @@ def codegen.gemm.plan.plan_splitk_gemv
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::linear_ce_summary_scratch_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1703:0-1725:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1753:0-1775:1 -/
 def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   (kind : codegen.gemm.plan.GemmKernelKind)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
@@ -10111,7 +10047,7 @@ def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_plan_splits_and_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1728:0-1789:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1778:0-1839:1 -/
 def codegen.gemm.plan.derive_plan_splits_and_ctas
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -10300,7 +10236,7 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
     else ok (1#u32, base_active_ctas)
 
 /-- [rime_ptx::codegen::gemm::plan::plan_gemm_for_tma]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1792:0-1962:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1842:0-2012:1 -/
 def codegen.gemm.plan.plan_gemm_for_tma
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) (uses_tma : Bool) :
@@ -11667,7 +11603,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1964:0-1998:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2014:0-2048:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -18513,8 +18449,20 @@ def codegen.rows.plan.GateForm.is_gate_first
   | codegen.rows.plan.GateForm.GateFirst => ok true
   | codegen.rows.plan.GateForm.GateFirstRounded => ok true
 
+/-- [rime_ptx::codegen::rows::plan::BLOCK_QUANT_DUAL_SMEM_BYTES]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 385:0-385:50
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES : Std.U32 := 4352#u32
+
+/-- [rime_ptx::codegen::rows::plan::TOPK_RADIX_WORKSPACE_BYTES]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 388:0-388:49
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES : Std.U32 := 8448#u32
+
 /-- [rime_ptx::codegen::rows::plan::derive_row_warps]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 439:0-478:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 460:0-499:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_warps
   (width_hint : Std.U32) (gated : Bool) (requested_threads : Std.U32)
@@ -18579,7 +18527,7 @@ def codegen.rows.plan.derive_row_warps
       else ok (core.result.Result.Ok max_warps)
 
 /-- [rime_ptx::codegen::rows::plan::derive_row_launch_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 488:0-541:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 509:0-562:1
     Visibility: public -/
 def codegen.rows.plan.derive_row_launch_plan
   (io_dtype : codegen.reduction.ReductionIoDType) (width_hint : Std.U32)
@@ -18693,7 +18641,7 @@ def codegen.rows.plan.derive_row_launch_plan
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::derive_persistent_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 545:0-580:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 566:0-601:1
     Visibility: public -/
 def codegen.rows.plan.derive_persistent_ctas
   (rows : Std.U32) (warps : Std.U32) (period : Std.U32)
@@ -18759,7 +18707,7 @@ def codegen.rows.plan.derive_persistent_ctas
                 codegen.rows.plan.RowSpecError.ZeroRows)
 
 /-- [rime_ptx::codegen::rows::plan::derive_sinkhorn_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 604:0-674:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 625:0-695:1
     Visibility: public -/
 def codegen.rows.plan.derive_sinkhorn_plan
   (dim : Std.U32) (iters : Std.U32) (backward : Bool) (warps : Std.U32)
@@ -18903,7 +18851,7 @@ def codegen.rows.plan.derive_sinkhorn_plan
                         })
 
 /-- [rime_ptx::codegen::rows::plan::norm_stage_rows_count]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 676:0-682:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 697:0-703:1 -/
 def codegen.rows.plan.norm_stage_rows_count
   (gate_form : codegen.rows.plan.GateForm)
   (io_dtype : codegen.reduction.ReductionIoDType) :
@@ -18923,7 +18871,7 @@ def codegen.rows.plan.norm_stage_rows_count
   else ok 1#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_norm_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 685:0-714:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 706:0-735:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_norm_spec
   (spec : codegen.rows.plan.RowNormSpec)
@@ -19530,7 +19478,7 @@ def codegen.rows.plan.validate_row_norm_spec
                 spec.row_width_hint staged_rows b spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_swiglu_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 717:0-731:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 738:0-752:1
     Visibility: public -/
 def codegen.rows.plan.validate_swiglu_spec
   (spec : codegen.rows.plan.SwigluSpec)
@@ -19560,7 +19508,7 @@ def codegen.rows.plan.validate_swiglu_spec
       0#u32 false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_collapsed_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 734:0-753:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 755:0-774:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_collapsed_spec
   (spec : codegen.rows.plan.MhcCollapsedNormSpec)
@@ -19602,7 +19550,7 @@ def codegen.rows.plan.validate_mhc_collapsed_spec
           spec.row_width_hint 1#u32 false spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_stream_mix_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 756:0-772:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 777:0-793:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_stream_mix_spec
   (spec : codegen.rows.plan.MhcStreamMixSpec)
@@ -19652,7 +19600,7 @@ def codegen.rows.plan.validate_mhc_stream_mix_spec
           spec.row_width_hint 0#u32 false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_sinkhorn_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 775:0-801:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 796:0-822:1
     Visibility: public -/
 def codegen.rows.plan.validate_sinkhorn_spec
   (spec : codegen.rows.plan.SinkhornSpec)
@@ -19750,7 +19698,7 @@ def codegen.rows.plan.validate_sinkhorn_spec
                   spec.backward 1#u32 facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mixed_sources_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 804:0-837:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 825:0-858:1
     Visibility: public -/
 def codegen.rows.plan.validate_mixed_sources_spec
   (spec : codegen.rows.plan.MixedSourcesSpec)
@@ -19821,816 +19769,165 @@ def codegen.rows.plan.validate_mixed_sources_spec
               { p with stage_smem_bytes := extra, total_smem_bytes := total })
         | core.result.Result.Err _ => ok r
 
+/-- [rime_ptx::codegen::rows::plan::check_block_quant_hw]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 860:0-881:1 -/
+def codegen.rows.plan.check_block_quant_hw
+  (spec : codegen.rows.plan.BlockQuantizeSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result Unit codegen.rows.plan.RowSpecError)
+  := do
+  let (facts1, bad_pdl) ←
+    if spec.uses_pdl
+    then ok (facts, ¬ facts.supports_pdl)
+    else ok (facts, false)
+  if bad_pdl
+  then
+    ok (core.result.Result.Err
+      codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    match spec.format with
+    | codegen.rows.plan.BlockQuantFormat.MxFp8 =>
+      if facts1.supports_fp8
+      then ok (core.result.Result.Ok ())
+      else
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
+    | codegen.rows.plan.BlockQuantFormat.NvFp4 =>
+      if facts1.supports_fp4
+      then ok (core.result.Result.Ok ())
+      else
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
+
+/-- [rime_ptx::codegen::rows::plan::check_block_quant_config]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 883:0-907:1 -/
+def codegen.rows.plan.check_block_quant_config
+  (spec : codegen.rows.plan.BlockQuantizeSpec) :
+  Result (core.result.Result Unit codegen.rows.plan.RowSpecError)
+  := do
+  let (bqf, is_mx) ←
+    match spec.format with
+    | codegen.rows.plan.BlockQuantFormat.MxFp8 =>
+      ok (codegen.rows.plan.BlockQuantFormat.MxFp8, true)
+    | codegen.rows.plan.BlockQuantFormat.NvFp4 =>
+      ok (codegen.rows.plan.BlockQuantFormat.NvFp4, false)
+  let is_fp4 ←
+    match bqf with
+    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
+    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
+  let bad_keep ←
+    if spec.keep_activation
+    then ok (¬ spec.fused_gated_swiglu)
+    else ok false
+  if bad_keep
+  then
+    ok (core.result.Result.Err
+      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+  else
+    let bad_swiglu ←
+      if spec.fused_gated_swiglu
+      then
+        if spec.transpose
+        then ok true
+        else if spec.dual_orientation
+             then ok true
+             else ok (¬ is_mx)
+      else ok false
+    if bad_swiglu
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+    else
+      let bad_dual ←
+        if spec.dual_orientation
+        then if spec.transpose
+             then ok true
+             else ok (¬ is_mx)
+        else ok false
+      if bad_dual
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+      else
+        let bad_tcol ←
+          if spec.tiled_scales_col
+          then ok (¬ spec.dual_orientation)
+          else ok false
+        if bad_tcol
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+        else
+          let bad_dyn ←
+            if spec.dynamic_tensor_scale
+            then ok (¬ is_fp4)
+            else ok false
+          if bad_dyn
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
+          else ok (core.result.Result.Ok ())
+
+/-- [rime_ptx::codegen::rows::plan::validate_block_quant_threads]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 909:0-936:1 -/
+def codegen.rows.plan.validate_block_quant_threads
+  (spec : codegen.rows.plan.BlockQuantizeSpec)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result Std.U32 codegen.rows.plan.RowSpecError)
+  := do
+  if spec.dual_orientation
+  then
+    let bad_threads ←
+      if spec.threads_per_block != 0#u32
+      then ok (spec.threads_per_block != 128#u32)
+      else ok false
+    if bad_threads
+    then
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.InvalidThreadsPerBlock)
+    else
+      if codegen.rows.plan.BLOCK_QUANT_DUAL_SMEM_BYTES > facts.max_smem_bytes
+      then
+        ok (core.result.Result.Err
+          codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+      else
+        if 128#u32 > facts.max_threads_per_block
+        then
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.ThreadsExceedHardwareLimit)
+        else ok (core.result.Result.Ok 128#u32)
+  else
+    let requested ←
+      if spec.threads_per_block = 0#u32
+      then ok 128#u32
+      else ok spec.threads_per_block
+    let r ← codegen.rows.plan.derive_row_warps 0#u32 false requested facts
+    match r with
+    | core.result.Result.Ok w =>
+      let i ← w * 32#u32
+      ok (core.result.Result.Ok i)
+    | core.result.Result.Err _ => ok r
+
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 840:0-867:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 939:0-950:1
     Visibility: public -/
 def codegen.rows.plan.validate_block_quant_spec
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.rows.plan.RowHardwareFacts) :
   Result (core.result.Result Std.U32 codegen.rows.plan.RowSpecError)
   := do
-  if spec.uses_pdl
-  then
-    if facts.supports_pdl
-    then
-      let (bqf, b) ←
-        match spec.format with
-        | codegen.rows.plan.BlockQuantFormat.MxFp8 =>
-          ok (codegen.rows.plan.BlockQuantFormat.MxFp8, true)
-        | codegen.rows.plan.BlockQuantFormat.NvFp4 =>
-          ok (codegen.rows.plan.BlockQuantFormat.NvFp4, false)
-      if b
-      then
-        if facts.supports_fp8
-        then
-          let b1 ←
-            match bqf with
-            | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
-            | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
-          if b1
-          then
-            if facts.supports_fp4
-            then
-              if spec.keep_activation
-              then
-                if spec.fused_gated_swiglu
-                then
-                  if spec.fused_gated_swiglu
-                  then
-                    if spec.transpose
-                    then
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                    else
-                      let b2 ←
-                        match bqf with
-                        | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                        | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                      if b2
-                      then
-                        let requested ←
-                          if spec.threads_per_block = 0#u32
-                          then ok 128#u32
-                          else ok spec.threads_per_block
-                        let r ←
-                          codegen.rows.plan.derive_row_warps 0#u32 false
-                            requested facts
-                        match r with
-                        | core.result.Result.Ok w =>
-                          let i ← w * 32#u32
-                          ok (core.result.Result.Ok i)
-                        | core.result.Result.Err _ => ok r
-                      else
-                        ok (core.result.Result.Err
-                          codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                  else
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                if spec.fused_gated_swiglu
-                then
-                  if spec.transpose
-                  then
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                  else
-                    let b2 ←
-                      match bqf with
-                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                    if b2
-                    then
-                      let requested ←
-                        if spec.threads_per_block = 0#u32
-                        then ok 128#u32
-                        else ok spec.threads_per_block
-                      let r ←
-                        codegen.rows.plan.derive_row_warps 0#u32 false
-                          requested facts
-                      match r with
-                      | core.result.Result.Ok w =>
-                        let i ← w * 32#u32
-                        ok (core.result.Result.Ok i)
-                      | core.result.Result.Err _ => ok r
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-            else
-              ok (core.result.Result.Err
-                codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
-          else
-            if spec.keep_activation
-            then
-              if spec.fused_gated_swiglu
-              then
-                if spec.fused_gated_swiglu
-                then
-                  if spec.transpose
-                  then
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                  else
-                    let b2 ←
-                      match bqf with
-                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                    if b2
-                    then
-                      let requested ←
-                        if spec.threads_per_block = 0#u32
-                        then ok 128#u32
-                        else ok spec.threads_per_block
-                      let r ←
-                        codegen.rows.plan.derive_row_warps 0#u32 false
-                          requested facts
-                      match r with
-                      | core.result.Result.Ok w =>
-                        let i ← w * 32#u32
-                        ok (core.result.Result.Ok i)
-                      | core.result.Result.Err _ => ok r
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-              else
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              if spec.fused_gated_swiglu
-              then
-                if spec.transpose
-                then
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let b2 ←
-                    match bqf with
-                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                  if b2
-                  then
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-        else
-          ok (core.result.Result.Err
-            codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-      else
-        let b1 ←
-          match bqf with
-          | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
-          | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
-        if b1
-        then
-          if facts.supports_fp4
-          then
-            if spec.keep_activation
-            then
-              if spec.fused_gated_swiglu
-              then
-                if spec.fused_gated_swiglu
-                then
-                  if spec.transpose
-                  then
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                  else
-                    let b2 ←
-                      match bqf with
-                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                    if b2
-                    then
-                      let requested ←
-                        if spec.threads_per_block = 0#u32
-                        then ok 128#u32
-                        else ok spec.threads_per_block
-                      let r ←
-                        codegen.rows.plan.derive_row_warps 0#u32 false
-                          requested facts
-                      match r with
-                      | core.result.Result.Ok w =>
-                        let i ← w * 32#u32
-                        ok (core.result.Result.Ok i)
-                      | core.result.Result.Err _ => ok r
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-              else
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              if spec.fused_gated_swiglu
-              then
-                if spec.transpose
-                then
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let b2 ←
-                    match bqf with
-                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                  if b2
-                  then
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-          else
-            ok (core.result.Result.Err
-              codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
-        else
-          if spec.keep_activation
-          then
-            if spec.fused_gated_swiglu
-            then
-              if spec.fused_gated_swiglu
-              then
-                if spec.transpose
-                then
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let b2 ←
-                    match bqf with
-                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                  if b2
-                  then
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-            else
-              ok (core.result.Result.Err
-                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-          else
-            if spec.fused_gated_swiglu
-            then
-              if spec.transpose
-              then
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let b2 ←
-                  match bqf with
-                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                if b2
-                then
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              let requested ←
-                if spec.threads_per_block = 0#u32
-                then ok 128#u32
-                else ok spec.threads_per_block
-              let r ←
-                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
-              match r with
-              | core.result.Result.Ok w =>
-                let i ← w * 32#u32
-                ok (core.result.Result.Ok i)
-              | core.result.Result.Err _ => ok r
-    else
-      ok (core.result.Result.Err
-        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
-  else
-    let (bqf, b) ←
-      match spec.format with
-      | codegen.rows.plan.BlockQuantFormat.MxFp8 =>
-        ok (codegen.rows.plan.BlockQuantFormat.MxFp8, true)
-      | codegen.rows.plan.BlockQuantFormat.NvFp4 =>
-        ok (codegen.rows.plan.BlockQuantFormat.NvFp4, false)
-    if b
-    then
-      if facts.supports_fp8
-      then
-        let b1 ←
-          match bqf with
-          | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
-          | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
-        if b1
-        then
-          if facts.supports_fp4
-          then
-            if spec.keep_activation
-            then
-              if spec.fused_gated_swiglu
-              then
-                if spec.fused_gated_swiglu
-                then
-                  if spec.transpose
-                  then
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                  else
-                    let b2 ←
-                      match bqf with
-                      | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                      | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                    if b2
-                    then
-                      let requested ←
-                        if spec.threads_per_block = 0#u32
-                        then ok 128#u32
-                        else ok spec.threads_per_block
-                      let r ←
-                        codegen.rows.plan.derive_row_warps 0#u32 false
-                          requested facts
-                      match r with
-                      | core.result.Result.Ok w =>
-                        let i ← w * 32#u32
-                        ok (core.result.Result.Ok i)
-                      | core.result.Result.Err _ => ok r
-                    else
-                      ok (core.result.Result.Err
-                        codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-              else
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              if spec.fused_gated_swiglu
-              then
-                if spec.transpose
-                then
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let b2 ←
-                    match bqf with
-                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                  if b2
-                  then
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-          else
-            ok (core.result.Result.Err
-              codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
-        else
-          if spec.keep_activation
-          then
-            if spec.fused_gated_swiglu
-            then
-              if spec.fused_gated_swiglu
-              then
-                if spec.transpose
-                then
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let b2 ←
-                    match bqf with
-                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                  if b2
-                  then
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-            else
-              ok (core.result.Result.Err
-                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-          else
-            if spec.fused_gated_swiglu
-            then
-              if spec.transpose
-              then
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let b2 ←
-                  match bqf with
-                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                if b2
-                then
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              let requested ←
-                if spec.threads_per_block = 0#u32
-                then ok 128#u32
-                else ok spec.threads_per_block
-              let r ←
-                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
-              match r with
-              | core.result.Result.Ok w =>
-                let i ← w * 32#u32
-                ok (core.result.Result.Ok i)
-              | core.result.Result.Err _ => ok r
-      else
-        ok (core.result.Result.Err
-          codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-    else
-      let b1 ←
-        match bqf with
-        | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok false
-        | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok true
-      if b1
-      then
-        if facts.supports_fp4
-        then
-          if spec.keep_activation
-          then
-            if spec.fused_gated_swiglu
-            then
-              if spec.fused_gated_swiglu
-              then
-                if spec.transpose
-                then
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-                else
-                  let b2 ←
-                    match bqf with
-                    | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                    | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                  if b2
-                  then
-                    let requested ←
-                      if spec.threads_per_block = 0#u32
-                      then ok 128#u32
-                      else ok spec.threads_per_block
-                    let r ←
-                      codegen.rows.plan.derive_row_warps 0#u32 false requested
-                        facts
-                    match r with
-                    | core.result.Result.Ok w =>
-                      let i ← w * 32#u32
-                      ok (core.result.Result.Ok i)
-                    | core.result.Result.Err _ => ok r
-                  else
-                    ok (core.result.Result.Err
-                      codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-            else
-              ok (core.result.Result.Err
-                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-          else
-            if spec.fused_gated_swiglu
-            then
-              if spec.transpose
-              then
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let b2 ←
-                  match bqf with
-                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                if b2
-                then
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              let requested ←
-                if spec.threads_per_block = 0#u32
-                then ok 128#u32
-                else ok spec.threads_per_block
-              let r ←
-                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
-              match r with
-              | core.result.Result.Ok w =>
-                let i ← w * 32#u32
-                ok (core.result.Result.Ok i)
-              | core.result.Result.Err _ => ok r
-        else
-          ok (core.result.Result.Err
-            codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
-      else
-        if spec.keep_activation
-        then
-          if spec.fused_gated_swiglu
-          then
-            if spec.fused_gated_swiglu
-            then
-              if spec.transpose
-              then
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-              else
-                let b2 ←
-                  match bqf with
-                  | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                  | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-                if b2
-                then
-                  let requested ←
-                    if spec.threads_per_block = 0#u32
-                    then ok 128#u32
-                    else ok spec.threads_per_block
-                  let r ←
-                    codegen.rows.plan.derive_row_warps 0#u32 false requested
-                      facts
-                  match r with
-                  | core.result.Result.Ok w =>
-                    let i ← w * 32#u32
-                    ok (core.result.Result.Ok i)
-                  | core.result.Result.Err _ => ok r
-                else
-                  ok (core.result.Result.Err
-                    codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              let requested ←
-                if spec.threads_per_block = 0#u32
-                then ok 128#u32
-                else ok spec.threads_per_block
-              let r ←
-                codegen.rows.plan.derive_row_warps 0#u32 false requested facts
-              match r with
-              | core.result.Result.Ok w =>
-                let i ← w * 32#u32
-                ok (core.result.Result.Ok i)
-              | core.result.Result.Err _ => ok r
-          else
-            ok (core.result.Result.Err
-              codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-        else
-          if spec.fused_gated_swiglu
-          then
-            if spec.transpose
-            then
-              ok (core.result.Result.Err
-                codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-            else
-              let b2 ←
-                match bqf with
-                | codegen.rows.plan.BlockQuantFormat.MxFp8 => ok true
-                | codegen.rows.plan.BlockQuantFormat.NvFp4 => ok false
-              if b2
-              then
-                let requested ←
-                  if spec.threads_per_block = 0#u32
-                  then ok 128#u32
-                  else ok spec.threads_per_block
-                let r ←
-                  codegen.rows.plan.derive_row_warps 0#u32 false requested
-                    facts
-                match r with
-                | core.result.Result.Ok w =>
-                  let i ← w * 32#u32
-                  ok (core.result.Result.Ok i)
-                | core.result.Result.Err _ => ok r
-              else
-                ok (core.result.Result.Err
-                  codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
-          else
-            let requested ←
-              if spec.threads_per_block = 0#u32
-              then ok 128#u32
-              else ok spec.threads_per_block
-            let r ←
-              codegen.rows.plan.derive_row_warps 0#u32 false requested facts
-            match r with
-            | core.result.Result.Ok w =>
-              let i ← w * 32#u32
-              ok (core.result.Result.Ok i)
-            | core.result.Result.Err _ => ok r
+  let r ← codegen.rows.plan.check_block_quant_hw spec facts
+  match r with
+  | core.result.Result.Ok _ =>
+    let r1 ← codegen.rows.plan.check_block_quant_config spec
+    match r1 with
+    | core.result.Result.Ok _ =>
+      codegen.rows.plan.validate_block_quant_threads spec facts
+    | core.result.Result.Err e => ok (core.result.Result.Err e)
+  | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_workspace_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 872:0-944:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 955:0-1027:1 -/
 def codegen.rows.plan.validate_topk_workspace_plan
   (top_k : Std.U32) (needs_chosen_table : Bool) (uses_pdl : Bool)
   (requested_threads : Std.U32) (facts : codegen.rows.plan.RowHardwareFacts) :
@@ -20931,7 +20228,7 @@ def codegen.rows.plan.validate_topk_workspace_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_router_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 947:0-952:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1030:0-1035:1
     Visibility: public -/
 def codegen.rows.plan.validate_router_spec
   (spec : codegen.rows.plan.RouterSpec)
@@ -20943,7 +20240,7 @@ def codegen.rows.plan.validate_router_spec
     spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_gather_row_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 956:0-1019:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1039:0-1102:1
     Visibility: public -/
 def codegen.rows.plan.validate_gather_row_spec
   (spec : codegen.rows.plan.GatherRowSpec)
@@ -21320,13 +20617,13 @@ def codegen.rows.plan.validate_gather_row_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::ROW_CHAIN_MAX_ABI_PARAMS]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1022:0-1022:46
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1105:0-1105:46
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS : Std.U32 := 255#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_chain_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1125:0-1181:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1214:0-1270:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_chain_spec
   (spec : codegen.rows.plan.RowChainSpec)
@@ -21534,8 +20831,144 @@ def codegen.rows.plan.validate_row_chain_spec
               codegen.rows.plan.derive_row_launch_plan rid spec.row_width_hint
                 staged_rows false spec.threads_per_block facts
 
+/-- [rime_ptx::codegen::rows::plan::validate_topk_radix_plan]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1273:0-1319:1 -/
+def codegen.rows.plan.validate_topk_radix_plan
+  (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
+  (facts : codegen.rows.plan.RowHardwareFacts) :
+  Result (core.result.Result codegen.rows.plan.RowLaunchPlan
+    codegen.rows.plan.RowSpecError)
+  := do
+  if uses_pdl
+  then
+    if facts.supports_pdl
+    then
+      if top_k = 0#u32
+      then
+        ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InvalidTopK)
+      else
+        let requested ←
+          if requested_threads = 0#u32
+          then ok 256#u32
+          else ok requested_threads
+        let r ←
+          codegen.rows.plan.derive_row_launch_plan
+            codegen.reduction.ReductionIoDType.F32 0#u32 0#u32 false requested
+            facts
+        match r with
+        | core.result.Result.Ok p =>
+          let o ←
+            lift (U32.checked_add p.reduce_scratch_bytes
+              codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES)
+          match o with
+          | none =>
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+          | some v =>
+            if v > facts.max_smem_bytes
+            then
+              ok (core.result.Result.Err
+                codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+            else
+              let i ← facts.max_smem_bytes / 2#u32
+              let fits_two ←
+                if v <= i
+                then
+                  if p.threads_per_block <= 512#u32
+                  then
+                    do
+                    let i1 ← p.threads_per_block * 2#u32
+                    ok (i1 <= facts.resident_threads)
+                  else ok false
+                else ok false
+              if fits_two
+              then
+                ok (core.result.Result.Ok
+                  {
+                    p
+                      with
+                      stage_smem_bytes :=
+                        codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES,
+                      total_smem_bytes := v,
+                      min_cta_per_sm := 2#u32
+                  })
+              else
+                ok (core.result.Result.Ok
+                  {
+                    p
+                      with
+                      stage_smem_bytes :=
+                        codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES,
+                      total_smem_bytes := v,
+                      min_cta_per_sm := 1#u32
+                  })
+        | core.result.Result.Err _ => ok r
+    else
+      ok (core.result.Result.Err
+        codegen.rows.plan.RowSpecError.PdlUnsupportedOnTarget)
+  else
+    if top_k = 0#u32
+    then ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InvalidTopK)
+    else
+      let requested ←
+        if requested_threads = 0#u32
+        then ok 256#u32
+        else ok requested_threads
+      let r ←
+        codegen.rows.plan.derive_row_launch_plan
+          codegen.reduction.ReductionIoDType.F32 0#u32 0#u32 false requested
+          facts
+      match r with
+      | core.result.Result.Ok p =>
+        let o ←
+          lift (U32.checked_add p.reduce_scratch_bytes
+            codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES)
+        match o with
+        | none =>
+          ok (core.result.Result.Err
+            codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+        | some v =>
+          if v > facts.max_smem_bytes
+          then
+            ok (core.result.Result.Err
+              codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
+          else
+            let i ← facts.max_smem_bytes / 2#u32
+            let fits_two ←
+              if v <= i
+              then
+                if p.threads_per_block <= 512#u32
+                then
+                  do
+                  let i1 ← p.threads_per_block * 2#u32
+                  ok (i1 <= facts.resident_threads)
+                else ok false
+              else ok false
+            if fits_two
+            then
+              ok (core.result.Result.Ok
+                {
+                  p
+                    with
+                    stage_smem_bytes :=
+                      codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES,
+                    total_smem_bytes := v,
+                    min_cta_per_sm := 2#u32
+                })
+            else
+              ok (core.result.Result.Ok
+                {
+                  p
+                    with
+                    stage_smem_bytes :=
+                      codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES,
+                    total_smem_bytes := v,
+                    min_cta_per_sm := 1#u32
+                })
+      | core.result.Result.Err _ => ok r
+
 /-- [rime_ptx::codegen::rows::plan::validate_top_k_mask_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1185:0-1190:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1324:0-1333:1
     Visibility: public -/
 def codegen.rows.plan.validate_top_k_mask_spec
   (spec : codegen.rows.plan.TopKMaskSpec)
@@ -21543,11 +20976,21 @@ def codegen.rows.plan.validate_top_k_mask_spec
   Result (core.result.Result codegen.rows.plan.RowLaunchPlan
     codegen.rows.plan.RowSpecError)
   := do
-  codegen.rows.plan.validate_topk_workspace_plan spec.top_k false spec.uses_pdl
-    spec.threads_per_block facts
+  if spec.emit_indices
+  then
+    codegen.rows.plan.validate_topk_workspace_plan spec.top_k false
+      spec.uses_pdl spec.threads_per_block facts
+  else
+    if spec.emit_values
+    then
+      codegen.rows.plan.validate_topk_workspace_plan spec.top_k false
+        spec.uses_pdl spec.threads_per_block facts
+    else
+      codegen.rows.plan.validate_topk_radix_plan spec.top_k spec.uses_pdl
+        spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1193:0-1233:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1336:0-1376:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)

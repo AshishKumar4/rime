@@ -2667,6 +2667,8 @@ mod tests {
                 top_k: 16,
                 emit_indices: false,
                 emit_values: false,
+                has_keep: false,
+                mask_output: false,
                 uses_pdl: false,
                 threads_per_block: 0,
             },
