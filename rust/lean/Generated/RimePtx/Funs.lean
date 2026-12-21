@@ -2925,7 +2925,7 @@ def codegen.gemm.plan.derive_gemm_active_ctas
     else ok (UScalar.cast .U32 total_u64)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1240:0-1361:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1240:0-1366:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -3075,19 +3075,6 @@ def codegen.gemm.plan.derive_gemm_plan
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let i ← req.m - 1#u32
-                      let i1 ← i / tile_m
-                      let tiles_m ← i1 + 1#u32
-                      let i2 ← req.n - 1#u32
-                      let i3 ← i2 / tile_n
-                      let tiles_n ← i3 + 1#u32
-                      let i4 ← req.k - 1#u32
-                      let i5 ← i4 / val
-                      let k_tiles ← i5 + 1#u32
-                      let active_ctas ←
-                        codegen.gemm.plan.derive_gemm_active_ctas
-                          effective_persistent facts3.multiprocessors
-                          cluster_ctas tiles_m tiles_n
                       let b1 ←
                         match gkk with
                         | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3095,12 +3082,23 @@ def codegen.gemm.plan.derive_gemm_plan
                           ok false
                         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                           ok true
-                      let grid_block_n ←
+                      let (out_m, out_n, red_k) ←
                         if b1
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_planar_snake_band tiles_m
-                            tiles_n active_ctas req.gather_mode
+                        then ok (req.n, req.k, req.m)
+                        else ok (req.m, req.n, req.k)
+                      let i ← out_m - 1#u32
+                      let i1 ← i / tile_m
+                      let tiles_m ← i1 + 1#u32
+                      let i2 ← out_n - 1#u32
+                      let i3 ← i2 / tile_n
+                      let tiles_n ← i3 + 1#u32
+                      let i4 ← red_k - 1#u32
+                      let i5 ← i4 / val
+                      let k_tiles ← i5 + 1#u32
+                      let active_ctas ←
+                        codegen.gemm.plan.derive_gemm_active_ctas
+                          effective_persistent facts3.multiprocessors
+                          cluster_ctas tiles_m tiles_n
                       let b2 ←
                         match gkk with
                         | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3108,8 +3106,21 @@ def codegen.gemm.plan.derive_gemm_plan
                           ok false
                         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                           ok true
-                      let splits ←
+                      let grid_block_n ←
                         if b2
+                        then ok 1#u32
+                        else
+                          codegen.gemm.plan.derive_planar_snake_band tiles_m
+                            tiles_n active_ctas req.gather_mode
+                      let b3 ←
+                        match gkk with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok true
+                      let splits ←
+                        if b3
                         then
                           if has_step_scales
                           then ok 1#u32
@@ -3187,19 +3198,6 @@ def codegen.gemm.plan.derive_gemm_plan
                         match cf4 with
                         | core.ops.control_flow.ControlFlow.Continue val3 =>
                           let (stages, stage_stride_bytes, smem_bytes) := val3
-                          let i ← req.m - 1#u32
-                          let i1 ← i / tile_m
-                          let tiles_m ← i1 + 1#u32
-                          let i2 ← req.n - 1#u32
-                          let i3 ← i2 / tile_n
-                          let tiles_n ← i3 + 1#u32
-                          let i4 ← req.k - 1#u32
-                          let i5 ← i4 / val
-                          let k_tiles ← i5 + 1#u32
-                          let active_ctas ←
-                            codegen.gemm.plan.derive_gemm_active_ctas
-                              effective_persistent facts3.multiprocessors
-                              cluster_ctas tiles_m tiles_n
                           let b2 ←
                             match gkk with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -3208,12 +3206,23 @@ def codegen.gemm.plan.derive_gemm_plan
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                               ok true
-                          let grid_block_n ←
+                          let (out_m, out_n, red_k) ←
                             if b2
-                            then ok 1#u32
-                            else
-                              codegen.gemm.plan.derive_planar_snake_band
-                                tiles_m tiles_n active_ctas req.gather_mode
+                            then ok (req.n, req.k, req.m)
+                            else ok (req.m, req.n, req.k)
+                          let i ← out_m - 1#u32
+                          let i1 ← i / tile_m
+                          let tiles_m ← i1 + 1#u32
+                          let i2 ← out_n - 1#u32
+                          let i3 ← i2 / tile_n
+                          let tiles_n ← i3 + 1#u32
+                          let i4 ← red_k - 1#u32
+                          let i5 ← i4 / val
+                          let k_tiles ← i5 + 1#u32
+                          let active_ctas ←
+                            codegen.gemm.plan.derive_gemm_active_ctas
+                              effective_persistent facts3.multiprocessors
+                              cluster_ctas tiles_m tiles_n
                           let b3 ←
                             match gkk with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -3222,8 +3231,22 @@ def codegen.gemm.plan.derive_gemm_plan
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                               ok true
-                          let splits ←
+                          let grid_block_n ←
                             if b3
+                            then ok 1#u32
+                            else
+                              codegen.gemm.plan.derive_planar_snake_band
+                                tiles_m tiles_n active_ctas req.gather_mode
+                          let b4 ←
+                            match gkk with
+                            | codegen.gemm.plan.GemmKernelKind.Dense =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                              ok true
+                          let splits ←
+                            if b4
                             then
                               if has_step_scales
                               then ok 1#u32
@@ -3285,19 +3308,6 @@ def codegen.gemm.plan.derive_gemm_plan
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
                         let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let i ← req.m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← req.n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← req.k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
                         let b2 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3305,12 +3315,23 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let grid_block_n ←
+                        let (out_m, out_n, red_k) ←
                           if b2
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
+                          then ok (req.n, req.k, req.m)
+                          else ok (req.m, req.n, req.k)
+                        let i ← out_m - 1#u32
+                        let i1 ← i / tile_m
+                        let tiles_m ← i1 + 1#u32
+                        let i2 ← out_n - 1#u32
+                        let i3 ← i2 / tile_n
+                        let tiles_n ← i3 + 1#u32
+                        let i4 ← red_k - 1#u32
+                        let i5 ← i4 / val
+                        let k_tiles ← i5 + 1#u32
+                        let active_ctas ←
+                          codegen.gemm.plan.derive_gemm_active_ctas
+                            effective_persistent facts3.multiprocessors
+                            cluster_ctas tiles_m tiles_n
                         let b3 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3318,8 +3339,21 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let splits ←
+                        let grid_block_n ←
                           if b3
+                          then ok 1#u32
+                          else
+                            codegen.gemm.plan.derive_planar_snake_band tiles_m
+                              tiles_n active_ctas req.gather_mode
+                        let b4 ←
+                          match gkk with
+                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                            ok true
+                        let splits ←
+                          if b4
                           then
                             if has_step_scales
                             then ok 1#u32
@@ -3414,19 +3448,6 @@ def codegen.gemm.plan.derive_gemm_plan
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
                         let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let i ← req.m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← req.n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← req.k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
                         let b1 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3434,12 +3455,23 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let grid_block_n ←
+                        let (out_m, out_n, red_k) ←
                           if b1
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
+                          then ok (req.n, req.k, req.m)
+                          else ok (req.m, req.n, req.k)
+                        let i ← out_m - 1#u32
+                        let i1 ← i / tile_m
+                        let tiles_m ← i1 + 1#u32
+                        let i2 ← out_n - 1#u32
+                        let i3 ← i2 / tile_n
+                        let tiles_n ← i3 + 1#u32
+                        let i4 ← red_k - 1#u32
+                        let i5 ← i4 / val
+                        let k_tiles ← i5 + 1#u32
+                        let active_ctas ←
+                          codegen.gemm.plan.derive_gemm_active_ctas
+                            effective_persistent facts3.multiprocessors
+                            cluster_ctas tiles_m tiles_n
                         let b2 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3447,8 +3479,21 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let splits ←
+                        let grid_block_n ←
                           if b2
+                          then ok 1#u32
+                          else
+                            codegen.gemm.plan.derive_planar_snake_band tiles_m
+                              tiles_n active_ctas req.gather_mode
+                        let b3 ←
+                          match gkk with
+                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                            ok true
+                        let splits ←
+                          if b3
                           then
                             if has_step_scales
                             then ok 1#u32
@@ -3529,19 +3574,6 @@ def codegen.gemm.plan.derive_gemm_plan
                           | core.ops.control_flow.ControlFlow.Continue val3 =>
                             let (stages, stage_stride_bytes, smem_bytes) :=
                               val3
-                            let i ← req.m - 1#u32
-                            let i1 ← i / tile_m
-                            let tiles_m ← i1 + 1#u32
-                            let i2 ← req.n - 1#u32
-                            let i3 ← i2 / tile_n
-                            let tiles_n ← i3 + 1#u32
-                            let i4 ← req.k - 1#u32
-                            let i5 ← i4 / val
-                            let k_tiles ← i5 + 1#u32
-                            let active_ctas ←
-                              codegen.gemm.plan.derive_gemm_active_ctas
-                                effective_persistent facts3.multiprocessors
-                                cluster_ctas tiles_m tiles_n
                             let b2 ←
                               match gkk with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -3550,12 +3582,23 @@ def codegen.gemm.plan.derive_gemm_plan
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                                 ok true
-                            let grid_block_n ←
+                            let (out_m, out_n, red_k) ←
                               if b2
-                              then ok 1#u32
-                              else
-                                codegen.gemm.plan.derive_planar_snake_band
-                                  tiles_m tiles_n active_ctas req.gather_mode
+                              then ok (req.n, req.k, req.m)
+                              else ok (req.m, req.n, req.k)
+                            let i ← out_m - 1#u32
+                            let i1 ← i / tile_m
+                            let tiles_m ← i1 + 1#u32
+                            let i2 ← out_n - 1#u32
+                            let i3 ← i2 / tile_n
+                            let tiles_n ← i3 + 1#u32
+                            let i4 ← red_k - 1#u32
+                            let i5 ← i4 / val
+                            let k_tiles ← i5 + 1#u32
+                            let active_ctas ←
+                              codegen.gemm.plan.derive_gemm_active_ctas
+                                effective_persistent facts3.multiprocessors
+                                cluster_ctas tiles_m tiles_n
                             let b3 ←
                               match gkk with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -3564,8 +3607,22 @@ def codegen.gemm.plan.derive_gemm_plan
                                 ok false
                               | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                                 ok true
-                            let splits ←
+                            let grid_block_n ←
                               if b3
+                              then ok 1#u32
+                              else
+                                codegen.gemm.plan.derive_planar_snake_band
+                                  tiles_m tiles_n active_ctas req.gather_mode
+                            let b4 ←
+                              match gkk with
+                              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                                ok true
+                            let splits ←
+                              if b4
                               then
                                 if has_step_scales
                                 then ok 1#u32
@@ -3628,19 +3685,6 @@ def codegen.gemm.plan.derive_gemm_plan
                         match cf4 with
                         | core.ops.control_flow.ControlFlow.Continue val2 =>
                           let (stages, stage_stride_bytes, smem_bytes) := val2
-                          let i ← req.m - 1#u32
-                          let i1 ← i / tile_m
-                          let tiles_m ← i1 + 1#u32
-                          let i2 ← req.n - 1#u32
-                          let i3 ← i2 / tile_n
-                          let tiles_n ← i3 + 1#u32
-                          let i4 ← req.k - 1#u32
-                          let i5 ← i4 / val
-                          let k_tiles ← i5 + 1#u32
-                          let active_ctas ←
-                            codegen.gemm.plan.derive_gemm_active_ctas
-                              effective_persistent facts3.multiprocessors
-                              cluster_ctas tiles_m tiles_n
                           let b2 ←
                             match gkk with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -3649,12 +3693,23 @@ def codegen.gemm.plan.derive_gemm_plan
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                               ok true
-                          let grid_block_n ←
+                          let (out_m, out_n, red_k) ←
                             if b2
-                            then ok 1#u32
-                            else
-                              codegen.gemm.plan.derive_planar_snake_band
-                                tiles_m tiles_n active_ctas req.gather_mode
+                            then ok (req.n, req.k, req.m)
+                            else ok (req.m, req.n, req.k)
+                          let i ← out_m - 1#u32
+                          let i1 ← i / tile_m
+                          let tiles_m ← i1 + 1#u32
+                          let i2 ← out_n - 1#u32
+                          let i3 ← i2 / tile_n
+                          let tiles_n ← i3 + 1#u32
+                          let i4 ← red_k - 1#u32
+                          let i5 ← i4 / val
+                          let k_tiles ← i5 + 1#u32
+                          let active_ctas ←
+                            codegen.gemm.plan.derive_gemm_active_ctas
+                              effective_persistent facts3.multiprocessors
+                              cluster_ctas tiles_m tiles_n
                           let b3 ←
                             match gkk with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -3663,8 +3718,22 @@ def codegen.gemm.plan.derive_gemm_plan
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                               ok true
-                          let splits ←
+                          let grid_block_n ←
                             if b3
+                            then ok 1#u32
+                            else
+                              codegen.gemm.plan.derive_planar_snake_band
+                                tiles_m tiles_n active_ctas req.gather_mode
+                          let b4 ←
+                            match gkk with
+                            | codegen.gemm.plan.GemmKernelKind.Dense =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                              ok true
+                          let splits ←
+                            if b4
                             then
                               if has_step_scales
                               then ok 1#u32
@@ -3814,37 +3883,46 @@ def codegen.gemm.plan.derive_gemm_plan
                   match cf3 with
                   | core.ops.control_flow.ControlFlow.Continue val2 =>
                     let (stages, stage_stride_bytes, smem_bytes) := val2
-                    let i ← req.m - 1#u32
+                    let b1 ←
+                      match gkk with
+                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                    let (out_m, out_n, red_k) ←
+                      if b1
+                      then ok (req.n, req.k, req.m)
+                      else ok (req.m, req.n, req.k)
+                    let i ← out_m - 1#u32
                     let i1 ← i / tile_m
                     let tiles_m ← i1 + 1#u32
-                    let i2 ← req.n - 1#u32
+                    let i2 ← out_n - 1#u32
                     let i3 ← i2 / tile_n
                     let tiles_n ← i3 + 1#u32
-                    let i4 ← req.k - 1#u32
+                    let i4 ← red_k - 1#u32
                     let i5 ← i4 / val
                     let k_tiles ← i5 + 1#u32
                     let active_ctas ←
                       codegen.gemm.plan.derive_gemm_active_ctas
                         effective_persistent facts3.multiprocessors
                         cluster_ctas tiles_m tiles_n
-                    let b1 ←
-                      match gkk with
-                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                    let grid_block_n ←
-                      if b1
-                      then ok 1#u32
-                      else
-                        codegen.gemm.plan.derive_planar_snake_band tiles_m
-                          tiles_n active_ctas req.gather_mode
                     let b2 ←
                       match gkk with
                       | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                       | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
                       | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                    let splits ←
+                    let grid_block_n ←
                       if b2
+                      then ok 1#u32
+                      else
+                        codegen.gemm.plan.derive_planar_snake_band tiles_m
+                          tiles_n active_ctas req.gather_mode
+                    let b3 ←
+                      match gkk with
+                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                    let splits ←
+                      if b3
                       then
                         if has_step_scales
                         then ok 1#u32
@@ -3919,19 +3997,6 @@ def codegen.gemm.plan.derive_gemm_plan
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
                         let (stages, stage_stride_bytes, smem_bytes) := val3
-                        let i ← req.m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← req.n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← req.k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
                         let b2 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3939,12 +4004,23 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let grid_block_n ←
+                        let (out_m, out_n, red_k) ←
                           if b2
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
+                          then ok (req.n, req.k, req.m)
+                          else ok (req.m, req.n, req.k)
+                        let i ← out_m - 1#u32
+                        let i1 ← i / tile_m
+                        let tiles_m ← i1 + 1#u32
+                        let i2 ← out_n - 1#u32
+                        let i3 ← i2 / tile_n
+                        let tiles_n ← i3 + 1#u32
+                        let i4 ← red_k - 1#u32
+                        let i5 ← i4 / val
+                        let k_tiles ← i5 + 1#u32
+                        let active_ctas ←
+                          codegen.gemm.plan.derive_gemm_active_ctas
+                            effective_persistent facts3.multiprocessors
+                            cluster_ctas tiles_m tiles_n
                         let b3 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -3952,8 +4028,21 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let splits ←
+                        let grid_block_n ←
                           if b3
+                          then ok 1#u32
+                          else
+                            codegen.gemm.plan.derive_planar_snake_band tiles_m
+                              tiles_n active_ctas req.gather_mode
+                        let b4 ←
+                          match gkk with
+                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                            ok true
+                        let splits ←
+                          if b4
                           then
                             if has_step_scales
                             then ok 1#u32
@@ -4013,19 +4102,6 @@ def codegen.gemm.plan.derive_gemm_plan
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let i ← req.m - 1#u32
-                      let i1 ← i / tile_m
-                      let tiles_m ← i1 + 1#u32
-                      let i2 ← req.n - 1#u32
-                      let i3 ← i2 / tile_n
-                      let tiles_n ← i3 + 1#u32
-                      let i4 ← req.k - 1#u32
-                      let i5 ← i4 / val
-                      let k_tiles ← i5 + 1#u32
-                      let active_ctas ←
-                        codegen.gemm.plan.derive_gemm_active_ctas
-                          effective_persistent facts3.multiprocessors
-                          cluster_ctas tiles_m tiles_n
                       let b2 ←
                         match gkk with
                         | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -4033,12 +4109,23 @@ def codegen.gemm.plan.derive_gemm_plan
                           ok false
                         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                           ok true
-                      let grid_block_n ←
+                      let (out_m, out_n, red_k) ←
                         if b2
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_planar_snake_band tiles_m
-                            tiles_n active_ctas req.gather_mode
+                        then ok (req.n, req.k, req.m)
+                        else ok (req.m, req.n, req.k)
+                      let i ← out_m - 1#u32
+                      let i1 ← i / tile_m
+                      let tiles_m ← i1 + 1#u32
+                      let i2 ← out_n - 1#u32
+                      let i3 ← i2 / tile_n
+                      let tiles_n ← i3 + 1#u32
+                      let i4 ← red_k - 1#u32
+                      let i5 ← i4 / val
+                      let k_tiles ← i5 + 1#u32
+                      let active_ctas ←
+                        codegen.gemm.plan.derive_gemm_active_ctas
+                          effective_persistent facts3.multiprocessors
+                          cluster_ctas tiles_m tiles_n
                       let b3 ←
                         match gkk with
                         | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -4046,8 +4133,21 @@ def codegen.gemm.plan.derive_gemm_plan
                           ok false
                         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                           ok true
-                      let splits ←
+                      let grid_block_n ←
                         if b3
+                        then ok 1#u32
+                        else
+                          codegen.gemm.plan.derive_planar_snake_band tiles_m
+                            tiles_n active_ctas req.gather_mode
+                      let b4 ←
+                        match gkk with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok true
+                      let splits ←
+                        if b4
                         then
                           if has_step_scales
                           then ok 1#u32
@@ -4139,19 +4239,6 @@ def codegen.gemm.plan.derive_gemm_plan
                     match cf4 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let i ← req.m - 1#u32
-                      let i1 ← i / tile_m
-                      let tiles_m ← i1 + 1#u32
-                      let i2 ← req.n - 1#u32
-                      let i3 ← i2 / tile_n
-                      let tiles_n ← i3 + 1#u32
-                      let i4 ← req.k - 1#u32
-                      let i5 ← i4 / val
-                      let k_tiles ← i5 + 1#u32
-                      let active_ctas ←
-                        codegen.gemm.plan.derive_gemm_active_ctas
-                          effective_persistent facts3.multiprocessors
-                          cluster_ctas tiles_m tiles_n
                       let b1 ←
                         match gkk with
                         | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -4159,12 +4246,23 @@ def codegen.gemm.plan.derive_gemm_plan
                           ok false
                         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                           ok true
-                      let grid_block_n ←
+                      let (out_m, out_n, red_k) ←
                         if b1
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_planar_snake_band tiles_m
-                            tiles_n active_ctas req.gather_mode
+                        then ok (req.n, req.k, req.m)
+                        else ok (req.m, req.n, req.k)
+                      let i ← out_m - 1#u32
+                      let i1 ← i / tile_m
+                      let tiles_m ← i1 + 1#u32
+                      let i2 ← out_n - 1#u32
+                      let i3 ← i2 / tile_n
+                      let tiles_n ← i3 + 1#u32
+                      let i4 ← red_k - 1#u32
+                      let i5 ← i4 / val
+                      let k_tiles ← i5 + 1#u32
+                      let active_ctas ←
+                        codegen.gemm.plan.derive_gemm_active_ctas
+                          effective_persistent facts3.multiprocessors
+                          cluster_ctas tiles_m tiles_n
                       let b2 ←
                         match gkk with
                         | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -4172,8 +4270,21 @@ def codegen.gemm.plan.derive_gemm_plan
                           ok false
                         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                           ok true
-                      let splits ←
+                      let grid_block_n ←
                         if b2
+                        then ok 1#u32
+                        else
+                          codegen.gemm.plan.derive_planar_snake_band tiles_m
+                            tiles_n active_ctas req.gather_mode
+                      let b3 ←
+                        match gkk with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok true
+                      let splits ←
+                        if b3
                         then
                           if has_step_scales
                           then ok 1#u32
@@ -4251,19 +4362,6 @@ def codegen.gemm.plan.derive_gemm_plan
                         match cf5 with
                         | core.ops.control_flow.ControlFlow.Continue val3 =>
                           let (stages, stage_stride_bytes, smem_bytes) := val3
-                          let i ← req.m - 1#u32
-                          let i1 ← i / tile_m
-                          let tiles_m ← i1 + 1#u32
-                          let i2 ← req.n - 1#u32
-                          let i3 ← i2 / tile_n
-                          let tiles_n ← i3 + 1#u32
-                          let i4 ← req.k - 1#u32
-                          let i5 ← i4 / val
-                          let k_tiles ← i5 + 1#u32
-                          let active_ctas ←
-                            codegen.gemm.plan.derive_gemm_active_ctas
-                              effective_persistent facts3.multiprocessors
-                              cluster_ctas tiles_m tiles_n
                           let b2 ←
                             match gkk with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -4272,12 +4370,23 @@ def codegen.gemm.plan.derive_gemm_plan
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                               ok true
-                          let grid_block_n ←
+                          let (out_m, out_n, red_k) ←
                             if b2
-                            then ok 1#u32
-                            else
-                              codegen.gemm.plan.derive_planar_snake_band
-                                tiles_m tiles_n active_ctas req.gather_mode
+                            then ok (req.n, req.k, req.m)
+                            else ok (req.m, req.n, req.k)
+                          let i ← out_m - 1#u32
+                          let i1 ← i / tile_m
+                          let tiles_m ← i1 + 1#u32
+                          let i2 ← out_n - 1#u32
+                          let i3 ← i2 / tile_n
+                          let tiles_n ← i3 + 1#u32
+                          let i4 ← red_k - 1#u32
+                          let i5 ← i4 / val
+                          let k_tiles ← i5 + 1#u32
+                          let active_ctas ←
+                            codegen.gemm.plan.derive_gemm_active_ctas
+                              effective_persistent facts3.multiprocessors
+                              cluster_ctas tiles_m tiles_n
                           let b3 ←
                             match gkk with
                             | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -4286,8 +4395,22 @@ def codegen.gemm.plan.derive_gemm_plan
                               ok false
                             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                               ok true
-                          let splits ←
+                          let grid_block_n ←
                             if b3
+                            then ok 1#u32
+                            else
+                              codegen.gemm.plan.derive_planar_snake_band
+                                tiles_m tiles_n active_ctas req.gather_mode
+                          let b4 ←
+                            match gkk with
+                            | codegen.gemm.plan.GemmKernelKind.Dense =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                              ok true
+                          let splits ←
+                            if b4
                             then
                               if has_step_scales
                               then ok 1#u32
@@ -4349,19 +4472,6 @@ def codegen.gemm.plan.derive_gemm_plan
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
                         let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let i ← req.m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← req.n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← req.k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
                         let b2 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -4369,12 +4479,23 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let grid_block_n ←
+                        let (out_m, out_n, red_k) ←
                           if b2
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
+                          then ok (req.n, req.k, req.m)
+                          else ok (req.m, req.n, req.k)
+                        let i ← out_m - 1#u32
+                        let i1 ← i / tile_m
+                        let tiles_m ← i1 + 1#u32
+                        let i2 ← out_n - 1#u32
+                        let i3 ← i2 / tile_n
+                        let tiles_n ← i3 + 1#u32
+                        let i4 ← red_k - 1#u32
+                        let i5 ← i4 / val
+                        let k_tiles ← i5 + 1#u32
+                        let active_ctas ←
+                          codegen.gemm.plan.derive_gemm_active_ctas
+                            effective_persistent facts3.multiprocessors
+                            cluster_ctas tiles_m tiles_n
                         let b3 ←
                           match gkk with
                           | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -4382,8 +4503,21 @@ def codegen.gemm.plan.derive_gemm_plan
                             ok false
                           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                             ok true
-                        let splits ←
+                        let grid_block_n ←
                           if b3
+                          then ok 1#u32
+                          else
+                            codegen.gemm.plan.derive_planar_snake_band tiles_m
+                              tiles_n active_ctas req.gather_mode
+                        let b4 ←
+                          match gkk with
+                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                            ok true
+                        let splits ←
+                          if b4
                           then
                             if has_step_scales
                             then ok 1#u32

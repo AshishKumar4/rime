@@ -159,7 +159,7 @@ jobs:
           if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
             uv pip install --python "$py" packaging pytest \
               auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0 \
-              nvidia-cuda-nvcc-cu12==12.9.86
+              nvidia-cuda-nvcc==13.4.92
           elif [ "$IS_LINUX" = "true" ]; then
             uv pip install --python "$py" packaging pytest \
               auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0
@@ -184,12 +184,21 @@ jobs:
               if mac_target:
                   env_f.write(f"MACOSX_DEPLOYMENT_TARGET={mac_target}\n")
               if os.environ.get("MATRIX_NAME") == "linux-x86_64":
-                  spec = importlib.util.find_spec("nvidia.cuda_nvcc")
+                  spec = importlib.util.find_spec("nvidia.cu13")
                   assert spec is not None and spec.submodule_search_locations, (
-                      "nvidia-cuda-nvcc-cu12 not found in linux-x86_64 CI venv"
+                      "nvidia-cuda-nvcc (nvidia.cu13) not found in linux-x86_64 CI venv"
                   )
-                  ptxas = Path(os.path.abspath(next(iter(spec.submodule_search_locations)))) / "bin" / "ptxas"
-                  assert ptxas.is_file(), f"ptxas binary missing at {ptxas}"
+                  ptxas = next(
+                      (
+                          Path(os.path.abspath(loc)) / "bin" / "ptxas"
+                          for loc in spec.submodule_search_locations
+                          if (Path(os.path.abspath(loc)) / "bin" / "ptxas").is_file()
+                      ),
+                      None,
+                  )
+                  assert ptxas is not None, (
+                      f"ptxas binary missing under {list(spec.submodule_search_locations)}"
+                  )
                   subprocess.run([str(ptxas), "--version"], check=True)
                   env_f.write(f"DEW_PTXAS={ptxas}\n")
                   env_f.write("DEW_REQUIRE_PTXAS=1\n")

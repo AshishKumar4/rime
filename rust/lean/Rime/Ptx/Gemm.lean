@@ -2263,13 +2263,15 @@ theorem derive_gemm_plan_sound
                   match cf3 with
                   | core.ops.control_flow.ControlFlow.Continue val2 =>
                     let (stages, stage_stride_bytes, smem_bytes) := val2
-                    let i ← req.m - 1#u32
+                    let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                    let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                    let i ← out_m - 1#u32
                     let i1 ← i / tile_m
                     let tiles_m ← i1 + 1#u32
-                    let i2 ← req.n - 1#u32
+                    let i2 ← out_n - 1#u32
                     let i3 ← i2 / tile_n
                     let tiles_n ← i3 + 1#u32
-                    let i4 ← req.k - 1#u32
+                    let i4 ← red_k - 1#u32
                     let i5 ← i4 / val
                     let k_tiles ← i5 + 1#u32
                     let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2301,13 +2303,15 @@ theorem derive_gemm_plan_sound
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
                         let (stages, stage_stride_bytes, smem_bytes) := val3
-                        let i ← req.m - 1#u32
+                        let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                        let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                        let i ← out_m - 1#u32
                         let i1 ← i / tile_m
                         let tiles_m ← i1 + 1#u32
-                        let i2 ← req.n - 1#u32
+                        let i2 ← out_n - 1#u32
                         let i3 ← i2 / tile_n
                         let tiles_n ← i3 + 1#u32
-                        let i4 ← req.k - 1#u32
+                        let i4 ← red_k - 1#u32
                         let i5 ← i4 / val
                         let k_tiles ← i5 + 1#u32
                         let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2335,13 +2339,15 @@ theorem derive_gemm_plan_sound
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let i ← req.m - 1#u32
+                      let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                      let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                      let i ← out_m - 1#u32
                       let i1 ← i / tile_m
                       let tiles_m ← i1 + 1#u32
-                      let i2 ← req.n - 1#u32
+                      let i2 ← out_n - 1#u32
                       let i3 ← i2 / tile_n
                       let tiles_n ← i3 + 1#u32
-                      let i4 ← req.k - 1#u32
+                      let i4 ← red_k - 1#u32
                       let i5 ← i4 / val
                       let k_tiles ← i5 + 1#u32
                       let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2384,13 +2390,15 @@ theorem derive_gemm_plan_sound
                     match cf4 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
                       let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let i ← req.m - 1#u32
+                      let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                      let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                      let i ← out_m - 1#u32
                       let i1 ← i / tile_m
                       let tiles_m ← i1 + 1#u32
-                      let i2 ← req.n - 1#u32
+                      let i2 ← out_n - 1#u32
                       let i3 ← i2 / tile_n
                       let tiles_n ← i3 + 1#u32
-                      let i4 ← req.k - 1#u32
+                      let i4 ← red_k - 1#u32
                       let i5 ← i4 / val
                       let k_tiles ← i5 + 1#u32
                       let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2422,13 +2430,15 @@ theorem derive_gemm_plan_sound
                         match cf5 with
                         | core.ops.control_flow.ControlFlow.Continue val3 =>
                           let (stages, stage_stride_bytes, smem_bytes) := val3
-                          let i ← req.m - 1#u32
+                          let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                          let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                          let i ← out_m - 1#u32
                           let i1 ← i / tile_m
                           let tiles_m ← i1 + 1#u32
-                          let i2 ← req.n - 1#u32
+                          let i2 ← out_n - 1#u32
                           let i3 ← i2 / tile_n
                           let tiles_n ← i3 + 1#u32
-                          let i4 ← req.k - 1#u32
+                          let i4 ← red_k - 1#u32
                           let i5 ← i4 / val
                           let k_tiles ← i5 + 1#u32
                           let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2456,13 +2466,15 @@ theorem derive_gemm_plan_sound
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
                         let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let i ← req.m - 1#u32
+                        let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                        let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                        let i ← out_m - 1#u32
                         let i1 ← i / tile_m
                         let tiles_m ← i1 + 1#u32
-                        let i2 ← req.n - 1#u32
+                        let i2 ← out_n - 1#u32
                         let i3 ← i2 / tile_n
                         let tiles_n ← i3 + 1#u32
-                        let i4 ← req.k - 1#u32
+                        let i4 ← red_k - 1#u32
                         let i5 ← i4 / val
                         let k_tiles ← i5 + 1#u32
                         let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2598,13 +2610,15 @@ theorem derive_gemm_plan_sound
                 match cf_sb with
                 | core.ops.control_flow.ControlFlow.Continue val_sb =>
                   let (stages, stage_stride_bytes, smem_bytes) := val_sb
-                  let i ← req.m - 1#u32
+                  let b_ax ← match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+                  let (out_m, out_n, red_k) ← if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)
+                  let i ← out_m - 1#u32
                   let i1 ← i / tile_m
                   let tiles_m ← i1 + 1#u32
-                  let i2 ← req.n - 1#u32
+                  let i2 ← out_n - 1#u32
                   let i3 ← i2 / tile_n
                   let tiles_n ← i3 + 1#u32
-                  let i4 ← req.k - 1#u32
+                  let i4 ← red_k - 1#u32
                   let i5 ← i4 / tk
                   let k_tiles ← i5 + 1#u32
                   let active_ctas ← codegen.gemm.plan.derive_gemm_active_ctas effective_persistent facts2.multiprocessors cluster_ctas tiles_m tiles_n
@@ -2634,6 +2648,20 @@ theorem derive_gemm_plan_sound
               obtain ⟨hst1, hst6, _, _, hss_pos, hss_mod, hsmem_eq, hsmem_le, _, hst_req⟩ := hr_sb
               dsimp only at hst1 hst6 hss_pos hss_mod hsmem_eq hsmem_le hst_req
               rw [hf2] at hsmem_le
+              have hbax :
+                  (match gkk with | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true) ⦃ _ => True ⦄ := by
+                cases gkk <;> simp only [WP.spec_ok]
+              apply WP.spec_bind hbax
+              intro b_ax _
+              have haxes :
+                  (if b_ax = true then ok (req.n, req.k, req.m) else ok (req.m, req.n, req.k)) ⦃ p =>
+                    p.1.val > 0 ∧ p.2.1.val > 0 ∧ p.2.2.val > 0 ⦄ := by
+                cases b_ax
+                · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨hm_pos, hn_pos, hk_pos⟩
+                · simp only [↓reduceIte, WP.spec_ok]; exact ⟨hn_pos, hk_pos, hm_pos⟩
+              apply WP.spec_bind haxes
+              rintro ⟨out_m, out_n, red_k⟩ ⟨hout_m_pos, hout_n_pos, hred_k_pos⟩
+              dsimp only at hout_m_pos hout_n_pos hred_k_pos ⊢
               step as ⟨i, hi⟩
               step as ⟨i1, hi1⟩
               have hi1_hi : i1.val < 2 ^ 27 := by
@@ -2654,7 +2682,7 @@ theorem derive_gemm_plan_sound
               step as ⟨i5, hi5⟩
               have hi5_le : i5.val ≤ i4.val := by rw [hi5]; exact Nat.div_le_self _ _
               have hk_fit : i5.val + 1 ≤ U32.max := by
-                have : req.k.val ≤ U32.max := by scalar_tac
+                have : red_k.val ≤ U32.max := by scalar_tac
                 omega
               step as ⟨k_tiles, _⟩
               have htm1 : 1 ≤ tiles_m.val := by omega
