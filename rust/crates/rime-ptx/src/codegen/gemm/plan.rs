@@ -1165,28 +1165,45 @@ fn is_dense_2cta_256n(
     eff_n: u32,
     min_1cta_tn: u32,
 ) -> bool {
-    if !matches!(req.kind, GemmKernelKind::Dense) || !facts.supports_cta_group_2 {
+    let is_dense = matches!(req.kind, GemmKernelKind::Dense);
+    if !is_dense {
         return false;
     }
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
-        || req.epilogue.is_gated_packed()
-        || min_1cta_tn != 0
-    {
+    if !facts.supports_cta_group_2 {
         return false;
     }
-    if eff_m < 256 || eff_n < 256 {
+    let is_step = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    if is_step {
+        return false;
+    }
+    if req.epilogue.is_gated_packed() {
+        return false;
+    }
+    if min_1cta_tn != 0 {
+        return false;
+    }
+    if eff_m < 256 {
+        return false;
+    }
+    if eff_n < 256 {
         return false;
     }
     if is_block_scaled_dense_pairable(req) {
         return true;
     }
-    if eff_n < 512 || is_odd_64_dense_m(req) {
+    if eff_n < 512 {
+        return false;
+    }
+    if is_odd_64_dense_m(req) {
         return false;
     }
     let tm = ((eff_m - 1) / 256 + 1) as u64;
     let tn = ((eff_n - 1) / 256 + 1) as u64;
     let clusters = (facts.multiprocessors / 2) as u64;
-    clusters > 0 && tm * tn >= clusters
+    if clusters == 0 {
+        return false;
+    }
+    tm * tn >= clusters
 }
 
 fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u32) -> bool {
@@ -1202,7 +1219,8 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
     if matches!(req.gather_mode, GemmGatherMode::GatheredRows) {
         return false;
     }
-    if req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense) {
+    let clc_blocked = req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense);
+    if clc_blocked {
         return false;
     }
     if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
@@ -1264,13 +1282,14 @@ fn blackwell_select_raw_tile(
         tn_def
     };
     if req.requested_tile_m > 0 {
+        let clc_ok = !req.uses_clc || matches!(req.kind, GemmKernelKind::Dense);
         let cg_req = if matches!(
             req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
         )
             && req.requested_tile_m == 256
             && !gathered_rows
-            && (!req.uses_clc || matches!(req.kind, GemmKernelKind::Dense))
+            && clc_ok
             && !is_step_scaled
             && (!needs_m128 || bs_pairable)
             && tn >= 16

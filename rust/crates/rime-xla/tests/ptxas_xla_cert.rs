@@ -3092,7 +3092,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(16),
                 ScalarU32(16),
                 ScalarU32(32),
-                ScalarF32Bits((0.08838834764831845f32 * std::f32::consts::LOG2_E).to_bits()),
+                ScalarF32Bits((0.088_388_346_f32 * std::f32::consts::LOG2_E).to_bits()),
                 ScalarF32Bits(0),
             ],
         },

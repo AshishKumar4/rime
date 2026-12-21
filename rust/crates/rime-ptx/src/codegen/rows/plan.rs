@@ -857,47 +857,96 @@ pub const fn validate_mixed_sources_spec(
     }
 }
 
+const fn check_block_quant_hw(
+    spec: BlockQuantizeSpec,
+    facts: RowHardwareFacts,
+) -> Result<(), RowSpecError> {
+    let bad_pdl = spec.uses_pdl && !facts.supports_pdl;
+    if bad_pdl {
+        return Err(RowSpecError::PdlUnsupportedOnTarget);
+    }
+    match spec.format {
+        BlockQuantFormat::MxFp8 => {
+            if !facts.supports_fp8 {
+                return Err(RowSpecError::Fp8UnsupportedOnTarget);
+            }
+        }
+        BlockQuantFormat::NvFp4 => {
+            if !facts.supports_fp4 {
+                return Err(RowSpecError::Fp4UnsupportedOnTarget);
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn check_block_quant_config(spec: BlockQuantizeSpec) -> Result<(), RowSpecError> {
+    let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
+    let is_fp4 = matches!(spec.format, BlockQuantFormat::NvFp4);
+    let bad_keep = spec.keep_activation && !spec.fused_gated_swiglu;
+    if bad_keep {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let bad_swiglu = spec.fused_gated_swiglu && (spec.transpose || spec.dual_orientation || !is_mx);
+    if bad_swiglu {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let bad_dual = spec.dual_orientation && (spec.transpose || !is_mx);
+    if bad_dual {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let bad_tcol = spec.tiled_scales_col && !spec.dual_orientation;
+    if bad_tcol {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let bad_dyn = spec.dynamic_tensor_scale && !is_fp4;
+    if bad_dyn {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    Ok(())
+}
+
+const fn validate_block_quant_threads(
+    spec: BlockQuantizeSpec,
+    facts: RowHardwareFacts,
+) -> Result<u32, RowSpecError> {
+    if spec.dual_orientation {
+        let bad_threads = spec.threads_per_block != 0 && spec.threads_per_block != 128;
+        if bad_threads {
+            return Err(RowSpecError::InvalidThreadsPerBlock);
+        }
+        if BLOCK_QUANT_DUAL_SMEM_BYTES > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        if 128 > facts.max_threads_per_block {
+            return Err(RowSpecError::ThreadsExceedHardwareLimit);
+        }
+        return Ok(128);
+    }
+    let requested = if spec.threads_per_block == 0 {
+        128
+    } else {
+        spec.threads_per_block
+    };
+    let warps = match derive_row_warps(0, false, requested, facts) {
+        Ok(w) => w,
+        Err(e) => return Err(e),
+    };
+    Ok(warps * 32)
+}
+
 /// Certifies `BlockQuantizeSpec` against `facts` and derives `threads_per_block` (Aeneas-clean).
 pub const fn validate_block_quant_spec(
     spec: BlockQuantizeSpec,
     facts: RowHardwareFacts,
 ) -> Result<u32, RowSpecError> {
-    if spec.uses_pdl && !facts.supports_pdl {
-        Err(RowSpecError::PdlUnsupportedOnTarget)
-    } else if matches!(spec.format, BlockQuantFormat::MxFp8) && !facts.supports_fp8 {
-        Err(RowSpecError::Fp8UnsupportedOnTarget)
-    } else if matches!(spec.format, BlockQuantFormat::NvFp4) && !facts.supports_fp4 {
-        Err(RowSpecError::Fp4UnsupportedOnTarget)
-    } else if (spec.keep_activation && !spec.fused_gated_swiglu)
-        || (spec.fused_gated_swiglu
-            && (spec.transpose || spec.dual_orientation || !matches!(spec.format, BlockQuantFormat::MxFp8)))
-        || (spec.dual_orientation && (spec.transpose || !matches!(spec.format, BlockQuantFormat::MxFp8)))
-        || (spec.tiled_scales_col && !spec.dual_orientation)
-        || (spec.dynamic_tensor_scale && !matches!(spec.format, BlockQuantFormat::NvFp4))
-    {
-        Err(RowSpecError::InvalidBlockQuantConfig)
-    } else if spec.dual_orientation {
-        if spec.threads_per_block != 0 && spec.threads_per_block != 128 {
-            Err(RowSpecError::InvalidThreadsPerBlock)
-        } else if BLOCK_QUANT_DUAL_SMEM_BYTES > facts.max_smem_bytes {
-            Err(RowSpecError::SmemBudgetInsufficient)
-        } else if 128 > facts.max_threads_per_block {
-            Err(RowSpecError::ThreadsExceedHardwareLimit)
-        } else {
-            Ok(128)
-        }
-    } else {
-        let requested = if spec.threads_per_block == 0 {
-            128
-        } else {
-            spec.threads_per_block
-        };
-        let warps = match derive_row_warps(0, false, requested, facts) {
-            Ok(w) => w,
-            Err(e) => return Err(e),
-        };
-        Ok(warps * 32)
+    if let Err(e) = check_block_quant_hw(spec, facts) {
+        return Err(e);
     }
+    if let Err(e) = check_block_quant_config(spec) {
+        return Err(e);
+    }
+    validate_block_quant_threads(spec, facts)
 }
 
 /// Shared checked SMEM workspace planner for Top-K selection kernels (`RouterSpec` and
