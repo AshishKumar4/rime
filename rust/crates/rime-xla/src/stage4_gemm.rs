@@ -2423,7 +2423,7 @@ mod tests {
         assert_eq!(dec_gkn.encode(), gmm_kn_plan.backend_config);
 
         // Reject invalid `b_layout`, block-scaled `b_layout=kn`, and `b_kn` on non-GEMM/GMM wire.
-        let bad_layout = plan_stage4_gemm(
+        let bad_layout = build_gemm_plan(
             &RegionPlanRequest {
                 composite_name: COMPOSITE_STAGE4_GEMM.into(),
                 composite_version: 1,

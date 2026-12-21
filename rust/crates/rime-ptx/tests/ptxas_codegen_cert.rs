@@ -15,12 +15,12 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHookKernelSpec,
-    GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec,
-    LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_gemm_hook_epilogue_ptx,
-    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
-    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
-    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
+    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx,
+    emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
+    emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
