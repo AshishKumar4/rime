@@ -23,6 +23,140 @@ use crate::codegen::rows::primitives::{
 };
 use crate::codegen::tma::{check_tma_swizzle_row, tma_atom_bytes};
 
+/// Optional device-buffer epilogue scale operands (for traced delayed-scaling NVFP4/MXFP8
+/// training and joined per-column banks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GemmEpilogueScales {
+    /// Multiply FP32 accumulator by device scalar `a_tensor_scale: F32[1]` before bias/activation.
+    pub has_a_tensor_scale: bool,
+    /// Multiply FP32 accumulator by device scalar `b_tensor_scale: F32[1]` before bias/activation.
+    pub has_b_tensor_scale: bool,
+    /// Multiply FP32 accumulator by `b_column_scales: F32[N]` (dense) or `F32[G, N]` (grouped)
+    /// before bias/activation (for packed SwiGLU/GeGLU, gate uses `col` and up uses `N_out + col`).
+    pub has_b_column_scales: bool,
+    /// Read NVFP4 output quantization tensor scale from device buffer `out_tensor_scale_buf: F32[1]`
+    /// instead of static scalar parameter `p_out_tscale`.
+    pub has_out_tensor_scale_buf: bool,
+}
+
+impl GemmEpilogueScales {
+    pub const fn has_tensor_scale(self) -> bool {
+        self.has_a_tensor_scale || self.has_b_tensor_scale
+    }
+
+    pub const fn has_input_scales(self) -> bool {
+        self.has_a_tensor_scale || self.has_b_tensor_scale || self.has_b_column_scales
+    }
+
+    pub const fn any(self) -> bool {
+        self.has_input_scales() || self.has_out_tensor_scale_buf
+    }
+
+    pub const fn to_mask(self) -> u8 {
+        (self.has_a_tensor_scale as u8)
+            | ((self.has_b_tensor_scale as u8) << 1)
+            | ((self.has_b_column_scales as u8) << 2)
+            | ((self.has_out_tensor_scale_buf as u8) << 3)
+    }
+
+    pub const fn from_mask(mask: u8) -> Option<Self> {
+        if (mask & !0x0F) != 0 {
+            return None;
+        }
+        Some(Self {
+            has_a_tensor_scale: (mask & 1) != 0,
+            has_b_tensor_scale: (mask & 2) != 0,
+            has_b_column_scales: (mask & 4) != 0,
+            has_out_tensor_scale_buf: (mask & 8) != 0,
+        })
+    }
+}
+
+/// Loads optional device-buffer epilogue tensor/column scale pointers and scalar products once at
+/// kernel entry: `%f_ab_ts` (`a_ts * b_ts`), `%rd_b_col_s` (dense) / `%rd_b_col_all` (grouped),
+/// and `%f_otscale` (when `has_out_tensor_scale_buf` replaces static scalar `p_out_tscale`).
+pub fn emit_load_epilogue_scales(
+    body: &mut Vec<String>,
+    scales: GemmEpilogueScales,
+    grouped: bool,
+) {
+    if scales.has_a_tensor_scale && scales.has_b_tensor_scale {
+        body.push("ld.param.u64 %rd_ep_ptr, [p_a_tscale];".into());
+        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
+        body.push("ld.global.f32 %f_ab_ts, [%rd_ep_ptr];".into());
+        body.push("ld.param.u64 %rd_ep_ptr, [p_b_tscale];".into());
+        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
+        body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
+        body.push("mul.f32 %f_ab_ts, %f_ab_ts, %f_ep_tmp;".into());
+    } else if scales.has_a_tensor_scale {
+        body.push("ld.param.u64 %rd_ep_ptr, [p_a_tscale];".into());
+        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
+        body.push("ld.global.f32 %f_ab_ts, [%rd_ep_ptr];".into());
+    } else if scales.has_b_tensor_scale {
+        body.push("ld.param.u64 %rd_ep_ptr, [p_b_tscale];".into());
+        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
+        body.push("ld.global.f32 %f_ab_ts, [%rd_ep_ptr];".into());
+    }
+    if scales.has_b_column_scales {
+        let reg = if grouped { "%rd_b_col_all" } else { "%rd_b_col_s" };
+        body.push(format!("ld.param.u64 {reg}, [p_b_col_scales];"));
+        body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
+    }
+    if scales.has_out_tensor_scale_buf {
+        body.push("ld.param.u64 %rd_ep_ptr, [p_out_tscale_buf];".into());
+        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
+        body.push("ld.global.f32 %f_otscale, [%rd_ep_ptr];".into());
+    }
+}
+
+/// Applies optional traced `a_tensor_scale * b_tensor_scale` (`%f_ab_ts`) and `b_column_scales[col]`
+/// to FP32 register `val_f32` BEFORE bias, activation, residual, accumulate, or output cast.
+/// Caller guarantees `col_u32 < N` when `b_col_ptr` is `Some`.
+pub fn emit_apply_epilogue_input_scales_f32(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    col_u32: &str,
+    scales: GemmEpilogueScales,
+    b_col_ptr: Option<&str>,
+) {
+    if scales.has_tensor_scale() {
+        body.push(format!("mul.f32 {val_f32}, {val_f32}, %f_ab_ts;"));
+    }
+    if let Some(cptr) = b_col_ptr.filter(|_| scales.has_b_column_scales) {
+        body.push(format!("mul.wide.u32 %rd_ep_off, {col_u32}, 4;"));
+        body.push(format!("add.u64 %rd_ep_ptr, {cptr}, %rd_ep_off;"));
+        body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
+        body.push(format!("mul.f32 {val_f32}, {val_f32}, %f_ep_tmp;"));
+    }
+}
+
+/// Applies optional traced tensor/column scales to a packed SwiGLU/GeGLU `(gate, up)` pair
+/// (`gate` at `col_u32`, `up` at `col_u32 + ldo_u32`) BEFORE activation.
+/// Caller guarantees `col_u32 < ldo_u32` (so `col_u32 + ldo_u32 < N`) when `b_col_ptr` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_apply_gated_input_scales_f32(
+    body: &mut Vec<String>,
+    gate_f32: &str,
+    up_f32: &str,
+    col_u32: &str,
+    ldo_u32: &str,
+    scales: GemmEpilogueScales,
+    b_col_ptr: Option<&str>,
+) {
+    emit_apply_epilogue_input_scales_f32(body, gate_f32, col_u32, scales, b_col_ptr);
+    if scales.has_tensor_scale() {
+        body.push(format!("mul.f32 {up_f32}, {up_f32}, %f_ab_ts;"));
+    }
+    if let Some(cptr) = b_col_ptr.filter(|_| scales.has_b_column_scales) {
+        body.push(format!("mul.wide.u32 %rd_ep_off, {col_u32}, 4;"));
+        body.push(format!("mul.wide.u32 %rd_ep_ptr, {ldo_u32}, 4;"));
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push(format!("add.u64 %rd_ep_ptr, {cptr}, %rd_ep_off;"));
+        body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
+        body.push(format!("mul.f32 {up_f32}, {up_f32}, %f_ep_tmp;"));
+    }
+}
+
 /// Number of 4-column `tcgen05.st.x4` B-scale chunks required for `tile_n` (`1` for `<= 128`, `2` for `129..=256`).
 pub const fn tcgen05_sfb_panel_chunks(tile_n: u32) -> u32 {
     if tile_n > 128 { 2 } else { 1 }

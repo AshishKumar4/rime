@@ -7,9 +7,9 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
-    GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind,
-    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec,
-    Stage4GemmSpec, derive_gemm_plan, emit_grouped_gmm_ptx_with_facts,
+    GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmHardwareFacts,
+    GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
+    SplitKGemvSpec, Stage4GemmSpec, derive_gemm_plan, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
     emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts,
@@ -225,7 +225,24 @@ fn validate_out_tensor_scale(
     output_dtype: GemmOutputDType,
     scale_mode: GemmScaleMode,
     bits_opt: Option<u32>,
+    has_out_tensor_scale_buf: bool,
 ) -> Result<(), String> {
+    if has_out_tensor_scale_buf {
+        if !(matches!(kind, GemmKernelKind::Dense)
+            && matches!(output_dtype, GemmOutputDType::NvFp4))
+        {
+            return Err(
+                "has_out_tensor_scale_buf is only valid for dense GEMM with nvfp4 output".into(),
+            );
+        }
+        if bits_opt.is_some() {
+            return Err(
+                "out_tensor_scale static attribute and has_out_tensor_scale_buf are mutually exclusive"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
     let needs_scale = (matches!(kind, GemmKernelKind::Dense)
         && matches!(output_dtype, GemmOutputDType::NvFp4))
         || (matches!(kind, GemmKernelKind::SplitKGemv)
@@ -281,6 +298,7 @@ pub struct Stage4GemmPlan {
     pub emit_best: bool,
     pub keep_oob_logsumexp: bool,
     pub b_kn: bool,
+    pub epilogue_scales: GemmEpilogueScales,
 }
 
 impl Stage4GemmPlan {
@@ -302,6 +320,7 @@ impl Stage4GemmPlan {
             self.req.output_dtype,
             self.req.scale_mode,
             self.out_tensor_scale_bits,
+            self.epilogue_scales.has_out_tensor_scale_buf,
         )?;
         match self.req.kind {
             GemmKernelKind::Dense => {
@@ -339,9 +358,14 @@ impl Stage4GemmPlan {
                     return Err("grouped GEMM plan carries unsupported dense-only fields".into());
                 }
                 if matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
-                    && (!matches!(self.req.epilogue, GemmEpilogue::Plain) || self.b_kn)
+                    && (!matches!(self.req.epilogue, GemmEpilogue::Plain)
+                        || self.b_kn
+                        || self.epilogue_scales.any())
                 {
-                    return Err("GroupedTgmm requires plain epilogue and default b_layout=nk".into());
+                    return Err(
+                        "GroupedTgmm requires plain epilogue, default b_layout=nk, and no epilogue scales"
+                            .into(),
+                    );
                 }
                 if self.round_pre_act
                     || self.requested_splits != 0
@@ -379,8 +403,13 @@ impl Stage4GemmPlan {
                 {
                     return Err("SplitKGemv plan has invalid gather_mode/groups combination".into());
                 }
-                if self.round_logits || self.emit_best || self.keep_oob_logsumexp || self.b_kn {
-                    return Err("SplitKGemv plan carries LinearCe/b_layout-only fields".into());
+                if self.round_logits
+                    || self.emit_best
+                    || self.keep_oob_logsumexp
+                    || self.b_kn
+                    || self.epilogue_scales.any()
+                {
+                    return Err("SplitKGemv plan carries LinearCe/b_layout/epilogue-scale fields".into());
                 }
                 if self.round_pre_act && !self.req.epilogue.is_gated_packed() {
                     return Err(
@@ -450,6 +479,7 @@ impl Stage4GemmPlan {
                     || self.requested_splits != 0
                     || self.keep_oob_logsumexp
                     || self.b_kn
+                    || self.epilogue_scales.any()
                 {
                     return Err("LinearCe plan carries unsupported fields".into());
                 }
@@ -473,6 +503,7 @@ impl Stage4GemmPlan {
                     || self.requested_splits != 0
                     || self.round_logits
                     || self.b_kn
+                    || self.epilogue_scales.any()
                 {
                     return Err("LinearCeMerge plan carries unsupported fields".into());
                 }
@@ -489,6 +520,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: self.b_kn,
+                    epilogue_scales: self.epilogue_scales,
                 },
                 facts,
             ),
@@ -497,6 +529,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: self.b_kn,
+                    epilogue_scales: self.epilogue_scales,
                 },
                 facts,
             ),
@@ -505,6 +538,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
                 },
                 facts,
             ),
@@ -598,6 +632,7 @@ impl Stage4GemmPlan {
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
         out.push(u8::from(self.b_kn));
+        out.push(self.epilogue_scales.to_mask());
         match self.req.kind {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
                 out.push(io_dtype_to_u8(self.io_dtype));
@@ -647,6 +682,10 @@ impl Stage4GemmPlan {
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
         let b_kn = cur.read_bool()?;
+        let scale_mask = cur.read_u8()?;
+        let epilogue_scales = GemmEpilogueScales::from_mask(scale_mask).ok_or_else(|| {
+            XlaError::Wire(format!("unknown Stage4GemmPlan epilogue_scales mask {scale_mask:#x}"))
+        })?;
         let (io_dtype, round_pre_act, requested_splits, round_logits, emit_best, keep_oob_logsumexp) =
             match kind {
                 GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
@@ -704,6 +743,7 @@ impl Stage4GemmPlan {
             emit_best,
             keep_oob_logsumexp,
             b_kn,
+            epilogue_scales,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -991,8 +1031,19 @@ fn build_gemm_plan(
                     }
                 },
             };
+            let has_a_tensor_scale = attrs.take_bool("has_a_tensor_scale", false)?;
+            let has_b_tensor_scale = attrs.take_bool("has_b_tensor_scale", false)?;
+            let has_b_column_scales = attrs.take_bool("has_b_column_scales", false)?;
+            let has_out_tensor_scale_buf = attrs.take_bool("has_out_tensor_scale_buf", false)?;
+            let epilogue_scales = GemmEpilogueScales {
+                has_a_tensor_scale,
+                has_b_tensor_scale,
+                has_b_column_scales,
+                has_out_tensor_scale_buf,
+            };
             let out_tensor_scale_bits = if matches!(kind, GemmKernelKind::Dense)
                 && matches!(output_dtype, GemmOutputDType::NvFp4)
+                && !has_out_tensor_scale_buf
             {
                 Some(attrs.take_req_f32("out_tensor_scale")?.to_bits())
             } else {
@@ -1032,6 +1083,7 @@ fn build_gemm_plan(
                 emit_best: false,
                 keep_oob_logsumexp: false,
                 b_kn,
+                epilogue_scales,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1208,6 +1260,7 @@ fn build_gemm_plan(
                 emit_best: false,
                 keep_oob_logsumexp: false,
                 b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1347,6 +1400,7 @@ fn build_gemm_plan(
                 emit_best: false,
                 keep_oob_logsumexp: false,
                 b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             }
         }
         GemmKernelKind::LinearCe => {
@@ -1418,6 +1472,7 @@ fn build_gemm_plan(
                 emit_best,
                 keep_oob_logsumexp: false,
                 b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -1472,6 +1527,7 @@ fn build_gemm_plan(
                 emit_best,
                 keep_oob_logsumexp,
                 b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             }
         }
     };
@@ -2392,5 +2448,70 @@ mod tests {
         let mut bad_lce_kn = Stage4GemmPlan::decode(&lce_plan.backend_config).unwrap();
         bad_lce_kn.b_kn = true;
         assert!(Stage4GemmPlan::decode(&bad_lce_kn.encode()).is_err());
+
+        // Traced device-buffer epilogue scales (`has_a_tensor_scale`, `has_b_tensor_scale`,
+        // `has_b_column_scales`, `has_out_tensor_scale_buf`) on NVFP4-output `rime.gemm` + `rime.grouped_gmm`.
+        let (sc_plan, sc_comp) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::F32, &[256], false),
+                tensor(Dtype::F32, &[1], false),
+            ],
+            vec![
+                tensor(Dtype::U8, &[256, 64], false),
+                tensor(Dtype::U8, &[256, 8], false),
+            ],
+            vec![
+                ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                ("output_dtype".into(), AttrValue::Str("nvfp4".into())),
+                ("has_a_tensor_scale".into(), AttrValue::Bool(true)),
+                ("has_b_tensor_scale".into(), AttrValue::Bool(true)),
+                ("has_b_column_scales".into(), AttrValue::Bool(true)),
+                ("has_out_tensor_scale_buf".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(sc_comp.entry_symbol.contains("_scf"));
+        let dec_sc = Stage4GemmPlan::decode(&sc_plan.backend_config).unwrap();
+        assert_eq!(dec_sc.epilogue_scales.to_mask(), 0x0F);
+        assert!(dec_sc.out_tensor_scale_bits.is_none());
+        assert_eq!(dec_sc.encode(), sc_plan.backend_config);
+
+        // Mutually exclusive `out_tensor_scale` static attr + `has_out_tensor_scale_buf=true` rejected.
+        let mut bad_both = dec_sc.clone();
+        bad_both.out_tensor_scale_bits = Some(0.5f32.to_bits());
+        assert!(Stage4GemmPlan::decode(&bad_both.encode()).is_err());
+
+        // Grouped `gmm` with `b_layout="kn"` + traced device scales `[1], [1], [G, N]`.
+        let (gsc_plan, gsc_comp) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::Bf16, &[4, 256, 256], false),
+                tensor(Dtype::S32, &[5], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::F32, &[4, 256], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[256, 128], false)],
+            vec![
+                ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("has_a_tensor_scale".into(), AttrValue::Bool(true)),
+                ("has_b_tensor_scale".into(), AttrValue::Bool(true)),
+                ("has_b_column_scales".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(gsc_comp.entry_symbol.contains("_kn_sc7"));
+        let dec_gsc = Stage4GemmPlan::decode(&gsc_plan.backend_config).unwrap();
+        assert_eq!(dec_gsc.epilogue_scales.to_mask(), 0x07);
+        assert_eq!(dec_gsc.encode(), gsc_plan.backend_config);
     }
 }

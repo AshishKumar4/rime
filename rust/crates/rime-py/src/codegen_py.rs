@@ -22,13 +22,13 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHardwareFacts,
-    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, derive_gemm_plan,
-    derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx,
-    emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_stage4_gemm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
+    GemmHardwareFacts, GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    derive_gemm_plan, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
+    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
+    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
@@ -1589,6 +1589,10 @@ fn codegen_plan_gemm_launch<'py>(
     requested_tile_k=0,
     requested_stages=0,
     b_layout="nk",
+    has_a_tensor_scale=false,
+    has_b_tensor_scale=false,
+    has_b_column_scales=false,
+    has_out_tensor_scale_buf=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_stage4_gemm_ptx<'py>(
@@ -1612,6 +1616,10 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     requested_tile_k: u32,
     requested_stages: u32,
     b_layout: &str,
+    has_a_tensor_scale: bool,
+    has_b_tensor_scale: bool,
+    has_b_column_scales: bool,
+    has_out_tensor_scale_buf: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1644,6 +1652,12 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn,
+        epilogue_scales: GemmEpilogueScales {
+            has_a_tensor_scale,
+            has_b_tensor_scale,
+            has_b_column_scales,
+            has_out_tensor_scale_buf,
+        },
     })
     .map_err(|err| val_err(format!("stage4 gemm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1666,6 +1680,9 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     uses_pdl=false,
     accurate=false,
     b_layout="nk",
+    has_a_tensor_scale=false,
+    has_b_tensor_scale=false,
+    has_b_column_scales=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_grouped_gmm_ptx<'py>(
@@ -1683,6 +1700,9 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     uses_pdl: bool,
     accurate: bool,
     b_layout: &str,
+    has_a_tensor_scale: bool,
+    has_b_tensor_scale: bool,
+    has_b_column_scales: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1715,6 +1735,12 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn,
+        epilogue_scales: GemmEpilogueScales {
+            has_a_tensor_scale,
+            has_b_tensor_scale,
+            has_b_column_scales,
+            has_out_tensor_scale_buf: false,
+        },
     })
     .map_err(|err| val_err(format!("grouped gmm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1777,6 +1803,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn: false,
+        epilogue_scales: GemmEpilogueScales::default(),
     })
     .map_err(|err| val_err(format!("grouped tgmm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)

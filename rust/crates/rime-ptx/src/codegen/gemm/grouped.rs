@@ -26,8 +26,10 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    TileRowSource, derive_kn_mma_fallback_plan, emit_epilogue_elem_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_planar_snake_coords, emit_stage_kn_b_tile_to_smem,
+    GemmEpilogueScales, TileRowSource, derive_kn_mma_fallback_plan,
+    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
+    emit_load_epilogue_scales, emit_planar_snake_coords, emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
     format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, gemm_kn_b_tma_swizzle,
     legalize_gemm_isa_request,
@@ -55,6 +57,8 @@ pub struct GroupedGemmSpec {
     pub req: GemmPlanRequest,
     /// When `true` (on `GroupedGmm`), `W` is N-minor `[G, K, N]` instead of K-minor `[G, N, K]`.
     pub b_kn: bool,
+    /// Optional traced device-buffer tensor/column epilogue scale operands (on `GroupedGmm`).
+    pub epilogue_scales: GemmEpilogueScales,
 }
 
 fn grouped_output_mask(out: GemmOutputDType) -> u16 {
@@ -307,6 +311,40 @@ fn build_gmm_abi_and_params(
         });
         scalar_rules.push(ScalarParamRule::Any);
     }
+    let scales = spec.epilogue_scales;
+    if scales.has_a_tensor_scale {
+        params.push(PtxParam { name: "p_a_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_b_tensor_scale {
+        params.push(PtxParam { name: "p_b_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_b_column_scales {
+        params.push(PtxParam { name: "p_b_col_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(2),
+            dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, eq_n, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
     if req.epilogue.has_bias() {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
@@ -505,6 +543,7 @@ fn build_gmm_blackwell(
         body.push("ld.param.u64 %rd_bias_all, [p_bias];".into());
         body.push("cvta.to.global.u64 %rd_bias_all, %rd_bias_all;".into());
     }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
     if req.epilogue.has_residual() {
         body.push("ld.param.u64 %rd_res, [p_residual];".into());
         body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
@@ -625,6 +664,11 @@ fn build_gmm_blackwell(
         body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
         body.push("add.u64 %rd_bias, %rd_bias_all, %rd_ep_off;".into());
+    }
+    if spec.epilogue_scales.has_b_column_scales {
+        body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
     }
 
     let out_tile_n = if is_gated { tile_n / 2 } else { tile_n };
@@ -805,6 +849,7 @@ fn build_gmm_blackwell(
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
 
     if is_gated {
         let seg = local_n / 2;
@@ -825,6 +870,10 @@ fn build_gmm_blackwell(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_GSW_{p}_{ch}_{c};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body, &format!("%f{c}"), &format!("%f{}", 8 + c),
+                        "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                    );
                     emit_gated_pair_f32(&mut body, req.epilogue, &format!("%f{c}"), &format!("%f{}", 8 + c), "%f_ep_tmp", req.accurate);
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
                     body.push(format!("L_GSW_{p}_{ch}_{c}:"));
@@ -842,6 +891,10 @@ fn build_gmm_blackwell(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_GSWT_{p}_{c};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body, &format!("%f{c}"), &format!("%f{}", 8 + c),
+                        "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                    );
                     emit_gated_pair_f32(&mut body, req.epilogue, &format!("%f{c}"), &format!("%f{}", 8 + c), "%f_ep_tmp", req.accurate);
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
                     body.push(format!("L_GSWT_{p}_{c}:"));
@@ -862,6 +915,9 @@ fn build_gmm_blackwell(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_GEP_{cc}_{c};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
                     bias_ptr, res_ptr, acc_in_ptr, "%r_grow", "%r_gcol", "%r_ldo",
@@ -881,6 +937,9 @@ fn build_gmm_blackwell(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_GEPT_{c};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
                     bias_ptr, res_ptr, acc_in_ptr, "%r_grow", "%r_gcol", "%r_ldo",
@@ -956,16 +1015,16 @@ fn build_gmm_blackwell(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
-                "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_smem", "%rd_ep_off",
-                "%rd_ep_ptr",
+                "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out",
+                "%rd_smem", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", 16),
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2", "%f_hk_t0",
-                "%f_hk_t1", "%f_hk_sig",
+                "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2",
+                "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -1064,6 +1123,7 @@ fn build_gmm_hopper(
         body.push("ld.param.u64 %rd_bias_all, [p_bias];".into());
         body.push("cvta.to.global.u64 %rd_bias_all, %rd_bias_all;".into());
     }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
     if req.epilogue.has_residual() {
         body.push("ld.param.u64 %rd_res, [p_residual];".into());
         body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
@@ -1343,6 +1403,11 @@ fn build_gmm_hopper(
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
         body.push("add.u64 %rd_bias, %rd_bias_all, %rd_ep_off;".into());
     }
+    if spec.epilogue_scales.has_b_column_scales {
+        body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
+    }
 
     body.push("L_CT_LOOP:".into());
     body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
@@ -1416,6 +1481,7 @@ fn build_gmm_hopper(
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_groups = if is_gated { n_groups / 2 } else { n_groups };
     for g in 0..eff_groups {
         let br = g * 4;
@@ -1431,6 +1497,10 @@ fn build_gmm_hopper(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                 body.push(format!("@!%p_store bra {tag};"));
+                emit_apply_gated_input_scales_f32(
+                    &mut body, &format!("%f{gi}"), &format!("%f{ui}"),
+                    "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_gated_pair_f32(&mut body, req.epilogue, &format!("%f{gi}"), &format!("%f{ui}"), "%f_ep_tmp", req.accurate);
                 emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", rreg, "%r_gcol", "%r_ldo");
                 body.push(format!("{tag}:"));
@@ -1447,6 +1517,9 @@ fn build_gmm_hopper(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                 body.push(format!("@!%p_store bra {tag};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body, &reg, req.epilogue, req.output_dtype, req.accurate,
                     bias_ptr, res_ptr, acc_in_ptr, rreg, "%r_gcol", "%r_ldo",
@@ -1503,16 +1576,16 @@ fn build_gmm_hopper(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
-                "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_smem", "%rd_da", "%rd_db",
-                "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out",
+                "%rd_smem", "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2", "%f_hk_t0",
-                "%f_hk_t1", "%f_hk_sig",
+                "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2",
+                "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -1611,6 +1684,7 @@ fn build_gmm_mma_sync(
         body.push("ld.param.u64 %rd_bias_all, [p_bias];".into());
         body.push("cvta.to.global.u64 %rd_bias_all, %rd_bias_all;".into());
     }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
     if req.epilogue.has_residual() {
         body.push("ld.param.u64 %rd_res, [p_residual];".into());
         body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
@@ -1718,6 +1792,11 @@ fn build_gmm_mma_sync(
         body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
         body.push("add.u64 %rd_bias, %rd_bias_all, %rd_ep_off;".into());
+    }
+    if spec.epilogue_scales.has_b_column_scales {
+        body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_N;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
     }
 
     body.push("L_TILE_IN_GRP:".into());
@@ -1933,6 +2012,7 @@ fn build_gmm_mma_sync(
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_atoms = if is_gated { n_atoms / 2 } else { n_atoms };
     for mi in 0..m_atoms {
         body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
@@ -2033,16 +2113,16 @@ fn build_gmm_mma_sync(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_a", "%rd_w", "%rd_wg", "%rd_off", "%rd_gath",
-                "%rd_bias_all", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_smem",
-                "%rd_w_stride", "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_bias_all", "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in",
+                "%rd_out", "%rd_smem", "%rd_w_stride", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2", "%f_hk_t0",
-                "%f_hk_t1", "%f_hk_sig",
+                "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2",
+                "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -2076,7 +2156,10 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     spec: GroupedGemmSpec,
     facts: GemmHardwareFacts,
 ) -> Result<GeneratedKernel, GemmPlanError> {
-    if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm) || facts.target_sm != spec.target_sm {
+    if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm)
+        || spec.epilogue_scales.has_out_tensor_scale_buf
+        || facts.target_sm != spec.target_sm
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let mut plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
@@ -2103,14 +2186,20 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     };
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, uses_tma)?;
 
+    let sc_tag = if spec.epilogue_scales.any() {
+        format!("_sc{:x}", spec.epilogue_scales.to_mask())
+    } else {
+        String::new()
+    };
     let kernel_name = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
         if has_gather { "gath" } else { "seq" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         if spec.b_kn { "_kn" } else { "" },
+        sc_tag,
         if req.uses_pdl { "_pdl" } else { "" },
         plan.tile_m,
         plan.tile_n,
@@ -3247,6 +3336,7 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
 ) -> Result<GeneratedKernel, GemmPlanError> {
     if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm)
         || spec.b_kn
+        || spec.epilogue_scales.any()
         || facts.target_sm != spec.target_sm
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);

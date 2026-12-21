@@ -14,7 +14,9 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    TileRowSource, derive_kn_mma_fallback_plan, emit_epilogue_elem_f32, emit_epilogue_store_f32,
+    GemmEpilogueScales, TileRowSource, derive_kn_mma_fallback_plan,
+    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tcgen05_unit_scale_panels,
     emit_thread_block_quantize_store, emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major,
@@ -56,6 +58,8 @@ pub struct Stage4GemmSpec {
     pub req: GemmPlanRequest,
     /// When `true`, operand `B` is N-minor `[K, N]` (`C = A @ B`) instead of K-minor `[N, K]`.
     pub b_kn: bool,
+    /// Optional traced device-buffer tensor/column epilogue scale operands.
+    pub epilogue_scales: GemmEpilogueScales,
 }
 
 fn output_buffer_dtype_mask(out: GemmOutputDType) -> u16 {
@@ -336,6 +340,54 @@ fn build_stage4_gemm_abi_and_params(
         }
     }
 
+    // Optional traced device-buffer epilogue scales (`a_tensor_scale`, `b_tensor_scale`,
+    // `b_column_scales`, `out_tensor_scale_buf`).
+    let scales = spec.epilogue_scales;
+    if scales.has_a_tensor_scale {
+        params.push(PtxParam { name: "p_a_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_b_tensor_scale {
+        params.push(PtxParam { name: "p_b_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_b_column_scales {
+        params.push(PtxParam { name: "p_b_col_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [eq_n, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_out_tensor_scale_buf {
+        params.push(PtxParam { name: "p_out_tscale_buf".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+
     // Optional epilogue side inputs (`bias[N]`, `residual[M, N_out]`, `acc_in[M, N_out]`).
     let is_swiglu = req.epilogue.is_gated_packed();
     let out_n_dim = if is_swiglu {
@@ -447,7 +499,7 @@ fn build_stage4_gemm_abi_and_params(
             ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
         },
     ]);
-    if matches!(req.output_dtype, GemmOutputDType::NvFp4) {
+    if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !scales.has_out_tensor_scale_buf {
         params.push(PtxParam {
             name: "p_out_tscale".into(),
             kind: PtxParamKind::Scalar(PtxType::F32),
@@ -713,9 +765,12 @@ fn build_stage4_blackwell_tcgen05(
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
-    if matches!(req.output_dtype, GemmOutputDType::NvFp4) {
+    if matches!(req.output_dtype, GemmOutputDType::NvFp4)
+        && !spec.epilogue_scales.has_out_tensor_scale_buf
+    {
         body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
     }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
     if is_swiglu {
         body.push("shr.u32 %r_ldo, %r_N, 1;".into());
     } else {
@@ -1450,6 +1505,7 @@ fn build_stage4_blackwell_tcgen05(
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let out_tscale = matches!(req.output_dtype, GemmOutputDType::NvFp4).then_some("%f_otscale");
 
     // Emit chunked epilogue (32 cols/chunk for MXFP8 block quant, else 16 cols/chunk).
@@ -1481,6 +1537,9 @@ fn build_stage4_blackwell_tcgen05(
             for c in 0..32u32 {
                 let reg = format!("%f{c}");
                 body.push(format!("add.u32 %r_c1, %r_gcol, {c};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_c1", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body,
                     &reg,
@@ -1532,6 +1591,9 @@ fn build_stage4_blackwell_tcgen05(
             for c in 0..16u32 {
                 let reg = format!("%f{c}");
                 body.push(format!("add.u32 %r_c1, %r_gcol, {c};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_c1", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body,
                     &reg,
@@ -1593,6 +1655,16 @@ fn build_stage4_blackwell_tcgen05(
                     for c in 0..8u32 {
                         let g_reg = format!("%f{}", q * 8 + c);
                         let u_reg = format!("%f{}", base_u + c);
+                        if spec.epilogue_scales.has_input_scales() {
+                            body.push(format!("add.u32 %r_c1, %r_dcol, {};", out_seg + q_off + c));
+                            body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
+                            body.push(format!("@!%p_col_ok bra L_BSWQSC_{p}_{b}_{q}_{c};"));
+                            emit_apply_gated_input_scales_f32(
+                                &mut body, &g_reg, &u_reg, "%r_c1", "%r_ldo",
+                                spec.epilogue_scales, b_col_ptr,
+                            );
+                            body.push(format!("L_BSWQSC_{p}_{b}_{q}_{c}:"));
+                        }
                         emit_gated_act_f32(&mut body, req.epilogue, &g_reg, "%f_ep_tmp", req.accurate);
                         body.push(format!("mul.f32 {g_reg}, %f_ep_tmp, {u_reg};"));
                     }
@@ -1645,6 +1717,10 @@ fn build_stage4_blackwell_tcgen05(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_EPSW_{p}_{ch}_{c};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body, &format!("%f{c}"), &format!("%f{}", 8 + c),
+                        "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                    );
                     emit_gated_act_f32(&mut body, req.epilogue, &format!("%f{c}"), "%f_ep_tmp", req.accurate);
                     body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f{};", 8 + c));
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
@@ -1670,6 +1746,10 @@ fn build_stage4_blackwell_tcgen05(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_EPSWT_{p}_{c};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body, &format!("%f{c}"), &format!("%f{}", 8 + c),
+                        "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                    );
                     emit_gated_act_f32(&mut body, req.epilogue, &format!("%f{c}"), "%f_ep_tmp", req.accurate);
                     body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f{};", 8 + c));
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
@@ -1699,6 +1779,9 @@ fn build_stage4_blackwell_tcgen05(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_EP_{cc}_{c};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body,
                     &reg,
@@ -1753,6 +1836,9 @@ fn build_stage4_blackwell_tcgen05(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_EPT_{c};"));
+                emit_apply_epilogue_input_scales_f32(
+                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                );
                 emit_epilogue_elem_f32(
                     &mut body,
                     &reg,
@@ -1918,17 +2004,17 @@ fn build_stage4_blackwell_tcgen05(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_sfa", "%rd_sfb", "%rd_bias",
-                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_ep_off",
-                "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", ep_f_count),
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_rs",
-                "%f_cs", "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qdec",
-                "%f_qden", "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
+                "%f_ab_ts", "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
+                "%f_rs", "%f_cs", "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6",
+                "%f_qdec", "%f_qden", "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -2032,6 +2118,7 @@ fn build_stage4_hopper_wgmma(
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
     }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -2386,6 +2473,7 @@ fn build_stage4_hopper_wgmma(
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_groups = if is_swiglu { n_groups / 2 } else { n_groups };
     if is_swiglu {
         // Concatenated halves `[gate | up]`: group `g` holds gate and `eff_groups + g` holds up
@@ -2396,6 +2484,16 @@ fn build_stage4_hopper_wgmma(
             for sub in 0..4u32 {
                 let gr = format!("%f{}", gb + sub);
                 let ur = format!("%f{}", ub + sub);
+                if spec.epilogue_scales.has_input_scales() {
+                    let coff = g * 8 + (sub & 1);
+                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
+                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+                    body.push(format!("@!%p_col_ok bra L_HSWSC_{g}_{sub};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body, &gr, &ur, "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                    );
+                    body.push(format!("L_HSWSC_{g}_{sub}:"));
+                }
                 emit_gated_act_f32(&mut body, req.epilogue, &gr, "%f_ep_tmp", req.accurate);
                 body.push(format!("mul.f32 {gr}, %f_ep_tmp, {ur};"));
             }
@@ -2416,10 +2514,10 @@ fn build_stage4_hopper_wgmma(
                 r1_regs.push(format!("%f{}", br + 2));
                 r1_regs.push(format!("%f{}", br + 3));
             }
-            if !matches!(
-                req.epilogue,
-                GemmEpilogue::Plain | GemmEpilogue::SwigluPacked | GemmEpilogue::GegluPacked
-            ) {
+            if !is_swiglu
+                && (!matches!(req.epilogue, GemmEpilogue::Plain)
+                    || spec.epilogue_scales.has_input_scales())
+            {
                 for (row_reg, rok, regs, rtag) in [
                     ("%r_gr0", "%p_r0_ok", &r0_regs, "r0"),
                     ("%r_gr1", "%p_r1_ok", &r1_regs, "r1"),
@@ -2435,6 +2533,9 @@ fn build_stage4_hopper_wgmma(
                             body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                             body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                             body.push(format!("@!%p_store bra L_HMQE_{blk}_{rtag}_{sg}_{sub};"));
+                            emit_apply_epilogue_input_scales_f32(
+                                &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                            );
                             emit_epilogue_elem_f32(
                                 &mut body,
                                 reg,
@@ -2499,6 +2600,9 @@ fn build_stage4_hopper_wgmma(
                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                 body.push(format!("@!%p_store bra {tag};"));
                 if !is_swiglu {
+                    emit_apply_epilogue_input_scales_f32(
+                        &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                    );
                     emit_epilogue_elem_f32(
                         &mut body,
                         &reg,
@@ -2565,17 +2669,18 @@ fn build_stage4_hopper_wgmma(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_tmap_a", "%rd_tmap_b", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_res",
-                "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_da", "%rd_db", "%rd_ep_off",
-                "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_tmap_a", "%rd_tmap_b", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
+                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_da", "%rd_db",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_rs0", "%f_rs1",
-                "%f_cs", "%f_qinv", "%f_qsc", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
+                "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_rs0",
+                "%f_rs1", "%f_cs", "%f_qinv", "%f_qsc", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1",
+                "%f_hk_sig",
             ],
         ),
     ];
@@ -2686,9 +2791,12 @@ fn build_stage4_mma_sync(
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
-    if matches!(req.output_dtype, GemmOutputDType::NvFp4) {
+    if matches!(req.output_dtype, GemmOutputDType::NvFp4)
+        && !spec.epilogue_scales.has_out_tensor_scale_buf
+    {
         body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
     }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
     if is_swiglu {
         body.push("shr.u32 %r_ldo, %r_N, 1;".into());
     } else {
@@ -3155,6 +3263,7 @@ fn build_stage4_mma_sync(
     let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
     let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let out_tscale = matches!(req.output_dtype, GemmOutputDType::NvFp4).then_some("%f_otscale");
     let eff_atoms = if is_swiglu { n_atoms / 2 } else { n_atoms };
     for mi in 0..m_atoms {
@@ -3171,6 +3280,17 @@ fn build_stage4_mma_sync(
                 for sub in 0..4u32 {
                     let gr = format!("%f{}", gb + sub);
                     let ur = format!("%f{}", ub + sub);
+                    if spec.epilogue_scales.has_input_scales() {
+                        let coff = ni * 8 + (sub & 1);
+                        body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
+                        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+                        body.push(format!("@!%p_col_ok bra L_MSWSC_{mi}_{ni}_{sub};"));
+                        emit_apply_gated_input_scales_f32(
+                            &mut body, &gr, &ur, "%r_gcol", "%r_ldo",
+                            spec.epilogue_scales, b_col_ptr,
+                        );
+                        body.push(format!("L_MSWSC_{mi}_{ni}_{sub}:"));
+                    }
                     emit_gated_act_f32(&mut body, req.epilogue, &gr, "%f_ep_tmp", req.accurate);
                     body.push(format!("mul.f32 {gr}, %f_ep_tmp, {ur};"));
                 }
@@ -3192,10 +3312,10 @@ fn build_stage4_mma_sync(
                     r1_regs.push(format!("%f{}", fb + 2));
                     r1_regs.push(format!("%f{}", fb + 3));
                 }
-                if !matches!(
-                req.epilogue,
-                GemmEpilogue::Plain | GemmEpilogue::SwigluPacked | GemmEpilogue::GegluPacked
-            ) {
+                if !is_swiglu
+                    && (!matches!(req.epilogue, GemmEpilogue::Plain)
+                        || spec.epilogue_scales.has_input_scales())
+                {
                     for (row_reg, rok, regs, rtag) in [
                         ("%r_gr0", "%p_r0_ok", &r0_regs, "r0"),
                         ("%r_gr1", "%p_r1_ok", &r1_regs, "r1"),
@@ -3211,6 +3331,9 @@ fn build_stage4_mma_sync(
                                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                                 body.push(format!("@!%p_store bra L_MMQE_{mi}_{blk}_{rtag}_{sg}_{sub};"));
+                                emit_apply_epilogue_input_scales_f32(
+                                    &mut body, reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                                );
                                 emit_epilogue_elem_f32(
                                     &mut body,
                                     reg,
@@ -3276,6 +3399,9 @@ fn build_stage4_mma_sync(
                 body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                 body.push(format!("@!%p_store bra {tag};"));
                 if !is_swiglu {
+                    emit_apply_epilogue_input_scales_f32(
+                        &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                    );
                     emit_epilogue_elem_f32(
                         &mut body,
                         &reg,
@@ -3348,8 +3474,8 @@ fn build_stage4_mma_sync(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_a", "%rd_b", "%rd_sfa", "%rd_sfb", "%rd_bias",
-                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_ep_off",
-                "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -3357,7 +3483,7 @@ fn build_stage4_mma_sync(
             PtxType::F32,
             &[
                 "%f_p0", "%f_p1", "%f_p2", "%f_p3", "%f_rs0", "%f_rs1", "%f_cs0", "%f_cs1",
-                "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
+                "%f_ab_ts", "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
                 "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qdec", "%f_qden",
                 "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
@@ -3402,6 +3528,11 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    if spec.epilogue_scales.has_out_tensor_scale_buf
+        && !matches!(spec.req.output_dtype, GemmOutputDType::NvFp4)
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let mut plan = derive_gemm_plan(spec.req, facts)?;
     let b_kn_swz = if spec.b_kn {
         gemm_kn_b_tma_swizzle(spec.req, plan)
@@ -3417,8 +3548,13 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     } else {
         plan.uses_tma
     };
+    let sc_tag = if spec.epilogue_scales.any() {
+        format!("_sc{:x}", spec.epilogue_scales.to_mask())
+    } else {
+        String::new()
+    };
     let kernel_name = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -3433,6 +3569,7 @@ pub fn emit_stage4_gemm_ptx_with_facts(
             "grid"
         },
         if spec.b_kn { "_kn" } else { "" },
+        sc_tag,
         if spec.req.uses_pdl { "_pdl" } else { "" },
         arch,
     );

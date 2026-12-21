@@ -19,6 +19,7 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
+    GemmEpilogueScales,
     TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
     emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     legalize_gemm_isa_request,
@@ -3979,6 +3980,8 @@ mod tests {
         let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec {
             target_sm: TargetSm::Sm103a,
             req: gmm_req,
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         assert_eq!(gmm_k.formal_abi.required_cluster, [2, 1, 1]);
@@ -4002,6 +4005,8 @@ mod tests {
         let tgmm_k = emit_grouped_tgmm_ptx(GroupedGemmSpec {
             target_sm: TargetSm::Sm103a,
             req: tgmm_req,
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         assert_eq!(tgmm_k.formal_abi.required_cluster, [2, 1, 1]);
