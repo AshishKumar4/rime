@@ -5507,6 +5507,7 @@ mod tests {
 
     #[test]
     fn behavioral_witness_kv_head_major_paged_decode_matches_page_major_bit_for_bit() {
+        use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::rows::ptx_eval::{
             ParamVal, bf16_bytes, read_bf16s, read_f32s, run_ptx_grid_3d, s32_bytes,
         };
