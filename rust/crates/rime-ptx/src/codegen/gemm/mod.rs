@@ -17,10 +17,16 @@ pub mod hooks;
 pub mod linear_ce;
 pub mod persistent;
 pub mod plan;
+pub mod specialized;
 
 pub use gemv::{
     SplitKGemvSpec, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_merge_ptx_with_facts,
     emit_splitk_gemv_ptx, emit_splitk_gemv_ptx_with_facts,
+};
+pub use specialized::{
+    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx,
+    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx, emit_chained_gemm_ptx_with_facts,
+    emit_syrk_ptx, emit_syrk_ptx_with_facts,
 };
 pub use grouped::{
     GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
@@ -521,7 +527,12 @@ fn emit_tma_2d_gemm_atoms(
     let k_row_bytes = spec.dtype.checked_tile_bytes(spec.tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
-    let atom_elems = spec.tile_k / num_atoms.max(1);
+    let tma_k_step = if spec.dtype.is_block_scaled_fp4() {
+        spec.tile_k / 2
+    } else {
+        spec.tile_k
+    };
+    let atom_elems = tma_k_step / num_atoms.max(1);
     let a_atom_bytes = rows_a * atom_bytes;
     let b_atom_bytes = rows_b * atom_bytes;
     body.push(format!("add.u32 {b_base_reg}, {a_base_reg}, {a_bytes};"));
@@ -696,7 +707,12 @@ fn build_blackwell_tcgen05_kernel(
     body.push(format!(
         "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_tma_bar], {tx_bytes};"
     ));
-    body.push(format!("mul.lo.u32 %r17, %r13, {};", spec.tile_k)); // k coord
+    let tma_k_step = if spec.dtype.is_block_scaled_fp4() {
+        spec.tile_k / 2
+    } else {
+        spec.tile_k
+    };
+    body.push(format!("mul.lo.u32 %r17, %r13, {tma_k_step};")); // k coord
     emit_tma_2d_gemm_atoms(
         &mut body,
         spec,
@@ -2141,10 +2157,15 @@ mod tests {
         target: TargetSm,
         swizzle: SwizzleMode,
     ) -> Result<crate::codegen::tma::TmaTiledSpec, crate::codegen::tma::TmaSpecError> {
+        let (tma_cols, tma_tile_cols) = if dtype.is_block_scaled_fp4() {
+            (cols / 2, tile_cols / 2)
+        } else {
+            (cols, tile_cols)
+        };
         crate::codegen::tma::derive_tma_2d_plan_with_swizzle(
-            [rows, cols],
+            [rows, tma_cols],
             row_major,
-            [tile_rows, tile_cols],
+            [tile_rows, tma_tile_cols],
             crate::codegen::abi::mma_dtype_to_tma_dtype(dtype),
             target,
             Some(crate::codegen::abi::swizzle_mode_to_tma_swizzle(swizzle)),
@@ -3886,8 +3907,8 @@ mod tests {
             }
         }
 
-        // Stage 4 block-scaled NVFP4 `M=128, N=192, K=128, requested_tile_n=192` with nonuniform
-        // A and B UE4M3 scales across column 128 and across both K=64 subtiles (`ks=0,1`).
+        // Stage 4 block-scaled NVFP4 `M=128, N=192, K=256` (two K=128 TMA tiles, exercising
+        // byte-addressed `Uint8` TMA `%r_kcoord` across `k_idx=0,1` and nonuniform UE4M3 scales).
         let bs_nv_req = GemmPlanRequest {
             dtype: MmaDType::NvFp4,
             scale_mode: GemmScaleMode::BlockScaledNvFp4,
@@ -3895,7 +3916,7 @@ mod tests {
             epilogue: GemmEpilogue::Plain,
             m: 128,
             n: 192,
-            k: 128,
+            k: 256,
             requested_tile_n: 192,
             persistent: false,
             uses_pdl: false,
@@ -3919,31 +3940,32 @@ mod tests {
             }
         };
         let sf_pool: [u8; 5] = [0x38, 0x3C, 0x40, 0x34, 0x30]; // 1.0, 1.5, 2.0, 0.75, 0.5 (prime period 5)
-        let mut bs_a = vec![0u8; 128 * 64];
-        let mut bs_b = vec![0u8; 192 * 64];
-        let mut bs_sfa = vec![0u8; 128 * 8];
-        let mut bs_sfb = vec![0u8; 192 * 8];
-        let mut bs_a_ref = vec![0.0f64; 128 * 128];
-        let mut bs_b_ref = vec![0.0f64; 192 * 128];
+        let mut bs_a = vec![0u8; 128 * 128];
+        let mut bs_b = vec![0u8; 192 * 128];
+        let mut bs_sfa = vec![0u8; 128 * 16];
+        let mut bs_sfb = vec![0u8; 192 * 16];
+        let mut bs_a_ref = vec![0.0f64; 128 * 256];
+        let mut bs_b_ref = vec![0.0f64; 192 * 256];
+        let active_ks = [0usize, 16, 64, 80, 112, 128, 144, 192, 208, 240];
         for r in 0..128 {
-            for kb in 0..8 {
-                bs_sfa[r * 8 + kb] = sf_pool[(r + kb + (kb / 4) * 3) % sf_pool.len()];
+            for kb in 0..16 {
+                bs_sfa[r * 16 + kb] = sf_pool[(r + kb + (kb / 4) * 3) % sf_pool.len()];
             }
-            for kk in [0usize, 16, 64, 80, 112] {
+            for kk in active_ks {
                 let nib = if (r + kk) % 2 == 0 { 0x2u8 } else { 0x3u8 }; // 1.0 or 1.5
-                bs_a[r * 64 + (kk >> 1)] |= nib << ((kk & 1) * 4);
-                bs_a_ref[r * 128 + kk] = decode_e2m1(nib) * decode_ue4m3(bs_sfa[r * 8 + kk / 16]);
+                bs_a[r * 128 + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                bs_a_ref[r * 256 + kk] = decode_e2m1(nib) * decode_ue4m3(bs_sfa[r * 16 + kk / 16]);
             }
         }
         for c in 0..192 {
-            for kb in 0..8 {
-                bs_sfb[c * 8 + kb] =
+            for kb in 0..16 {
+                bs_sfb[c * 16 + kb] =
                     sf_pool[(c * 3 + (c / 128) * 2 + kb + (kb / 4) * 3 + 1) % sf_pool.len()];
             }
-            for kk in [0usize, 16, 64, 80, 112] {
+            for kk in active_ks {
                 let nib = if (c + kk) % 3 == 0 { 0xAu8 } else { 0x2u8 }; // -1.0 or 1.0
-                bs_b[c * 64 + (kk >> 1)] |= nib << ((kk & 1) * 4);
-                bs_b_ref[c * 128 + kk] = decode_e2m1(nib) * decode_ue4m3(bs_sfb[c * 8 + kk / 16]);
+                bs_b[c * 128 + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                bs_b_ref[c * 256 + kk] = decode_e2m1(nib) * decode_ue4m3(bs_sfb[c * 16 + kk / 16]);
             }
         }
         let bs_res = run_ptx_grid(
@@ -3957,7 +3979,7 @@ mod tests {
                     ParamVal::Tma2d {
                         buf: 0,
                         rows: 128,
-                        cols: 64,
+                        cols: 128,
                         box_rows: 128,
                         box_cols: 64,
                         elem_bytes: 1,
@@ -3968,7 +3990,7 @@ mod tests {
                     ParamVal::Tma2d {
                         buf: 1,
                         rows: 192,
-                        cols: 64,
+                        cols: 128,
                         box_rows: 192,
                         box_cols: 64,
                         elem_bytes: 1,
@@ -3979,7 +4001,7 @@ mod tests {
                 ("p_out", ParamVal::Buf(4)),
                 ("p_m", ParamVal::U32(128)),
                 ("p_n", ParamVal::U32(192)),
-                ("p_k", ParamVal::U32(128)),
+                ("p_k", ParamVal::U32(256)),
             ],
             vec![bs_a, bs_b, bs_sfa, bs_sfb, vec![0u8; 128 * 192 * 4]],
         );
@@ -3987,13 +4009,13 @@ mod tests {
         for r in 0..128 {
             for c in 0..192 {
                 let mut exp = 0.0f64;
-                for kk in [0usize, 16, 64, 80, 112] {
-                    exp += bs_a_ref[r * 128 + kk] * bs_b_ref[c * 128 + kk];
+                for kk in active_ks {
+                    exp += bs_a_ref[r * 256 + kk] * bs_b_ref[c * 256 + kk];
                 }
                 let err = (bs_out[r * 192 + c] as f64 - exp).abs();
                 assert!(
                     err < 1e-4,
-                    "sm_100a BlockScaledNvFp4 N=192 mismatch at ({r},{c}): got {} vs exp {exp}",
+                    "sm_100a BlockScaledNvFp4 K=256 N=192 mismatch at ({r},{c}): got {} vs exp {exp}",
                     bs_out[r * 192 + c]
                 );
             }

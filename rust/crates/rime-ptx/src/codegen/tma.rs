@@ -1234,6 +1234,24 @@ impl BufferDType {
             _ => None,
         }
     }
+
+    /// Expected TMA innermost global extent (`global_dim[0]`) for a row-major buffer whose inner
+    /// storage dimension is `storage_inner`, supporting both direct scalar/sub-byte encodings and
+    /// byte-addressed `TmaDataType::Uint8` over native `F4E2M1Fn` (2 FP4 values per byte).
+    #[inline]
+    pub const fn tma_inner_extent(self, storage_inner: u64, tma: TmaDataType) -> Option<u64> {
+        if matches!((self, tma), (Self::F4E2M1Fn, TmaDataType::Uint8)) {
+            if storage_inner.is_multiple_of(2) {
+                Some(storage_inner / 2)
+            } else {
+                None
+            }
+        } else if let Some(pack) = self.logical_elems_per_storage(tma) {
+            storage_inner.checked_mul(pack)
+        } else {
+            None
+        }
+    }
 }
 
 /// Fixed wire size of one encoded `BufferContract` (`[dtype: u8, rank: u8, dims: [u64; 4]]`).
@@ -1414,12 +1432,6 @@ pub fn reconcile_bindings_with_contracts(
             }
             _ => continue,
         };
-        let Some(pack) = contract.dtype.logical_elems_per_storage(spec.data_type) else {
-            return Err(format!(
-                "{label} dtype mismatch: buffer is {:?}, TMA spec is {:?}",
-                contract.dtype, spec.data_type
-            ));
-        };
         let rank = contract.rank as usize;
         if spec.rank as usize != rank || !(2..=4).contains(&rank) {
             return Err(format!(
@@ -1427,12 +1439,20 @@ pub fn reconcile_bindings_with_contracts(
                 spec.rank
             ));
         }
-        let expected_inner = contract.dims[rank - 1]
-            .checked_mul(pack)
-            .ok_or_else(|| format!("{label} logical inner extent overflow"))?;
+        let Some(expected_inner) = contract
+            .dtype
+            .tma_inner_extent(contract.dims[rank - 1], spec.data_type)
+        else {
+            return Err(format!(
+                "{label} dtype/extent mismatch: buffer is {:?} (inner={}), TMA spec is {:?}",
+                contract.dtype,
+                contract.dims[rank - 1],
+                spec.data_type
+            ));
+        };
         if spec.global_dim[0] != expected_inner {
             return Err(format!(
-                "{label} TMA global_dim[0]={} != expected logical inner extent {expected_inner} (storage={}, pack={pack})",
+                "{label} TMA global_dim[0]={} != expected inner extent {expected_inner} (storage={})",
                 spec.global_dim[0],
                 contract.dims[rank - 1]
             ));

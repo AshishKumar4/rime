@@ -22,6 +22,7 @@ use crate::plan::{
 };
 use crate::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, compile_stage4_family_kernel};
 use crate::stage4_gemm::{MAGIC_STAGE4_GEMM_PLAN, compile_stage4_gemm_kernel};
+use crate::stage4_gemm_ext::{MAGIC_STAGE4_GEMM_EXT_PLAN, compile_stage4_gemm_ext_kernel};
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
 use crate::XlaError;
 use crate::wire::{
@@ -194,6 +195,9 @@ pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRespons
     }
     if req.backend_config.starts_with(MAGIC_STAGE4_GEMM_PLAN) {
         return compile_stage4_gemm_kernel(req);
+    }
+    if req.backend_config.starts_with(MAGIC_STAGE4_GEMM_EXT_PLAN) {
+        return compile_stage4_gemm_ext_kernel(req);
     }
     if req
         .backend_config

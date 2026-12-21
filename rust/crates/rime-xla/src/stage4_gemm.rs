@@ -223,21 +223,29 @@ fn parse_io_dtype_str(s: &str) -> Result<ReductionIoDType, String> {
 fn validate_out_tensor_scale(
     kind: GemmKernelKind,
     output_dtype: GemmOutputDType,
+    scale_mode: GemmScaleMode,
     bits_opt: Option<u32>,
 ) -> Result<(), String> {
-    let needs_scale =
-        matches!(kind, GemmKernelKind::Dense) && matches!(output_dtype, GemmOutputDType::NvFp4);
+    let needs_scale = (matches!(kind, GemmKernelKind::Dense)
+        && matches!(output_dtype, GemmOutputDType::NvFp4))
+        || (matches!(kind, GemmKernelKind::SplitKGemv)
+            && matches!(scale_mode, GemmScaleMode::BlockScaledNvFp4));
     match (needs_scale, bits_opt) {
         (true, Some(bits)) => {
             let val = f32::from_bits(bits);
             if !val.is_finite() || val <= 0.0 {
-                return Err("GEMM NvFp4 out_tensor_scale must be finite and strictly positive".into());
+                return Err(
+                    "GEMM/GEMV NvFp4 tensor scale must be finite and strictly positive".into(),
+                );
             }
             Ok(())
         }
-        (true, None) => Err("GEMM NvFp4 output requires explicit out_tensor_scale attribute".into()),
+        (true, None) => {
+            Err("GEMM/GEMV NvFp4 requires explicit tensor_scale attribute".into())
+        }
         (false, Some(_)) => Err(
-            "out_tensor_scale attribute is only valid for dense GEMM with nvfp4 output_dtype".into(),
+            "tensor scale attribute is only valid for dense GEMM nvfp4 output or SplitKGemv nvfp4 weights"
+                .into(),
         ),
         (false, None) => Ok(()),
     }
@@ -290,6 +298,7 @@ impl Stage4GemmPlan {
         validate_out_tensor_scale(
             self.req.kind,
             self.req.output_dtype,
+            self.req.scale_mode,
             self.out_tensor_scale_bits,
         )?;
         match self.req.kind {
@@ -332,7 +341,12 @@ impl Stage4GemmPlan {
                 if self.io_dtype.to_mma_dtype() != self.req.dtype {
                     return Err("SplitKGemv io_dtype disagrees with req.dtype".into());
                 }
-                if !matches!(self.req.scale_mode, GemmScaleMode::None)
+                let bad_scale = if matches!(self.req.kind, GemmKernelKind::SplitKGemv) {
+                    matches!(self.req.scale_mode, GemmScaleMode::StepScales1x128)
+                } else {
+                    !matches!(self.req.scale_mode, GemmScaleMode::None)
+                };
+                if bad_scale
                     || self.req.tiled_scales
                     || self.req.persistent
                     || self.req.uses_clc
@@ -728,11 +742,37 @@ fn build_gemm_plan(
     let plan = match kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
             let accurate = attrs.take_bool("accurate", false)?;
-            let Some(dtype) = wire_dtype_to_mma_dtype(req.operands[0].dtype) else {
-                return Ok(Err(format!(
-                    "unsupported GEMM operand dtype {:?}",
-                    req.operands[0].dtype
-                )));
+            let scale_mode = match attrs.take_str("scale_mode")? {
+                Some(s) => match GemmScaleMode::from_str_name(s) {
+                    Ok(sm) => sm,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmScaleMode::None,
+            };
+            let explicit_input_dtype = match attrs.take_str("input_dtype")? {
+                Some("nvfp4") => Some(MmaDType::NvFp4),
+                Some("mxfp4") => Some(MmaDType::MxFp4),
+                Some(other) => {
+                    return Ok(Err(format!("unsupported GEMM input_dtype {other:?}")));
+                }
+                None => None,
+            };
+            let dtype = match (req.operands[0].dtype, explicit_input_dtype, scale_mode) {
+                (Dtype::U8, Some(fp4), _) => fp4,
+                (Dtype::U8, None, GemmScaleMode::BlockScaledNvFp4) => MmaDType::NvFp4,
+                (op_dt, None, _) => match wire_dtype_to_mma_dtype(op_dt) {
+                    Some(dt) => dt,
+                    None => {
+                        return Ok(Err(format!(
+                            "unsupported GEMM operand dtype {op_dt:?}"
+                        )));
+                    }
+                },
+                (op_dt, Some(fp4), _) => {
+                    return Ok(Err(format!(
+                        "GEMM input_dtype {fp4:?} requires U8 packed operand, got {op_dt:?}"
+                    )));
+                }
             };
             let explicit_output_dtype = match attrs.take_str("output_dtype")? {
                 Some(s) => match GemmOutputDType::from_str_name(s) {
@@ -747,13 +787,6 @@ fn build_gemm_plan(
                     Err(reason) => return Ok(Err(reason)),
                 },
                 None => GemmEpilogue::Plain,
-            };
-            let scale_mode = match attrs.take_str("scale_mode")? {
-                Some(s) => match GemmScaleMode::from_str_name(s) {
-                    Ok(sm) => sm,
-                    Err(reason) => return Ok(Err(reason)),
-                },
-                None => GemmScaleMode::None,
             };
             let gather_mode = match attrs.take_str("gather_mode")? {
                 Some(s) => match GemmGatherMode::from_str_name(s) {
@@ -786,10 +819,22 @@ fn build_gemm_plan(
                                 .into(),
                         });
                     }
+                    let raw_k = if dtype.is_block_scaled_fp4()
+                        && req.operands[0].dtype == Dtype::U8
+                    {
+                        match req.operands[0].dims[1].checked_mul(2) {
+                            Some(v) => v,
+                            None => {
+                                return Ok(Err("rime.gemm logical FP4 K overflows u64".into()));
+                            }
+                        }
+                    } else {
+                        req.operands[0].dims[1]
+                    };
                     let (Ok(m), Ok(n), Ok(k)) = (
                         positive_u32_dim(req.operands[0].dims[0], "M"),
                         positive_u32_dim(req.operands[1].dims[0], "N"),
-                        positive_u32_dim(req.operands[0].dims[1], "K"),
+                        positive_u32_dim(raw_k, "K"),
                     ) else {
                         return Ok(Err("rime.gemm dimensions exceed u32 or are zero".into()));
                     };
@@ -927,6 +972,18 @@ fn build_gemm_plan(
                     req.operands[0].dtype
                 )));
             };
+            let scale_mode = match attrs.take_str("scale_mode")? {
+                Some(s) => match GemmScaleMode::from_str_name(s) {
+                    Ok(sm) => sm,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmScaleMode::None,
+            };
+            let w_tensor_scale_bits = if matches!(scale_mode, GemmScaleMode::BlockScaledNvFp4) {
+                Some(attrs.take_req_f32("w_tensor_scale")?.to_bits())
+            } else {
+                None
+            };
             let epilogue = match attrs.take_str("epilogue")? {
                 Some(s) => match GemmEpilogue::from_str_name(s) {
                     Ok(ep) => ep,
@@ -1054,7 +1111,7 @@ fn build_gemm_plan(
                     dtype: io_dtype.to_mma_dtype(),
                     output_dtype,
                     epilogue,
-                    scale_mode: GemmScaleMode::None,
+                    scale_mode,
                     gather_mode,
                     m,
                     n,
@@ -1071,7 +1128,7 @@ fn build_gemm_plan(
                     requested_tile_k,
                     requested_stages: 0,
                 },
-                out_tensor_scale_bits: None,
+                out_tensor_scale_bits: w_tensor_scale_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 io_dtype,

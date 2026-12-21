@@ -29,6 +29,10 @@ use rime_xla::stage4_gemm::{
     COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE, COMPOSITE_LINEAR_CE_MERGE,
     COMPOSITE_SPLITK_GEMV, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_STAGE4_GEMM,
 };
+use rime_xla::stage4_gemm_ext::{
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_CHAINED_GEMM, COMPOSITE_GEMM_HOOK_EPILOGUE,
+    COMPOSITE_GEMM_HOOK_EPILOGUE_VJP, COMPOSITE_SYRK,
+};
 use rime_xla::stage4_recurrence::{
     COMPOSITE_DEPTHWISE_CONV1D_BWD, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_BWD,
     COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH, COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
@@ -290,6 +294,48 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
             ));
             return;
         }
+    }
+    match case.label {
+        "gemm_s4_nvfp4_b300_tma" => {
+            if compiled.tma_descriptors[0].element_byte_width != 1
+                || compiled.tma_descriptors[0].box_dims[0] != 64
+                || compiled.tma_descriptors[0].global_dims[0] != 128
+            {
+                failures.push(format!(
+                    "{}: unexpected NVFP4 packed-U8 TMA descriptor {:?}",
+                    case.label, compiled.tma_descriptors[0]
+                ));
+                return;
+            }
+        }
+        "grouped_gmm_2cta_b300" | "grouped_tgmm_2cta_b300" => {
+            if compiled.cluster_dims != [2, 1, 1] {
+                failures.push(format!(
+                    "{}: expected 2-CTA cluster [2, 1, 1], got {:?}",
+                    case.label, compiled.cluster_dims
+                ));
+                return;
+            }
+        }
+        "syrk_bf16_b300_tma" => {
+            if compiled.grid_dims != [2, 2, 1] {
+                failures.push(format!(
+                    "{}: expected SYRK grid [2, 2, 1], got {:?}",
+                    case.label, compiled.grid_dims
+                ));
+                return;
+            }
+        }
+        "batched_gemm_bf16_b300_tma" => {
+            if compiled.grid_dims != [1, 1, 4] {
+                failures.push(format!(
+                    "{}: expected BatchedGemm grid [1, 1, 4], got {:?}",
+                    case.label, compiled.grid_dims
+                ));
+                return;
+            }
+        }
+        _ => {}
     }
     eprintln!(
         "[XLA PTXAS OK] {:<32} sm_{}.{} sym={:<40} regs={:>3} frame={}B smem={}B grid={:?} tma={} pdl={} args={} cubin={}B",
@@ -2326,6 +2372,332 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(3),
                 ScalarU32(4),
                 ScalarU32(256),
+            ],
+        },
+        // Stage 5.4 Gaps #1-#4: NVFP4 packed-U8 TMA, quantized MXFP8/NVFP4 decode GEMV,
+        // 2-CTA grouped_gmm/grouped_tgmm, gemm_hook_epilogue+VJP, SYRK, Chained QKV, Batched GEMM.
+        CertCase {
+            label: "gemm_s4_nvfp4_b300_tma",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::U8, &[128, 128]),
+                tensor(Dtype::U8, &[192, 128]),
+                tensor(Dtype::U8, &[128, 16]),
+                tensor(Dtype::U8, &[192, 16]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[128, 192])],
+            attrs: vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                ("requested_tile_n".into(), AttrValue::I64(192)),
+                ("persistent".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(128),
+                ScalarU32(192),
+                ScalarU32(256),
+            ],
+        },
+        CertCase {
+            label: "splitk_gemv_mxfp8_b300",
+            composite: COMPOSITE_SPLITK_GEMV,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 256]),
+                tensor(Dtype::F8E4M3Fn, &[64, 256]),
+                tensor(Dtype::U8, &[64, 8]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[4, 64])],
+            attrs: vec![
+                ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(4),
+                ScalarU32(4),
+                ScalarU32(64),
+                ScalarU32(256),
+                ScalarU32(1),
+            ],
+        },
+        CertCase {
+            label: "splitk_gemv_nvfp4_routed_swiglu_b300",
+            composite: COMPOSITE_SPLITK_GEMV,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 256]),
+                tensor(Dtype::U8, &[8, 64, 128]),
+                tensor(Dtype::S32, &[4]),
+                tensor(Dtype::U8, &[8, 64, 16]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[4, 32])],
+            attrs: vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                ("w_tensor_scale".into(), AttrValue::F64(0.5)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(2),
+                ScalarU32(4),
+                ScalarU32(64),
+                ScalarU32(256),
+                ScalarU32(8),
+                ScalarF32Bits((0.5_f32).to_bits()),
+            ],
+        },
+        CertCase {
+            label: "grouped_gmm_2cta_b300",
+            composite: COMPOSITE_GROUPED_GMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1024, 128]),
+                tensor(Dtype::Bf16, &[4, 256, 128]),
+                tensor(Dtype::S32, &[5]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[1024, 128])],
+            attrs: vec![
+                ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(4),
+                ScalarU32(256),
+                ScalarU32(128),
+                ScalarU32(1024),
+                ScalarU32(1024),
+            ],
+        },
+        CertCase {
+            label: "grouped_tgmm_2cta_b300",
+            composite: COMPOSITE_GROUPED_TGMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1024, 256]),
+                tensor(Dtype::Bf16, &[1024, 128]),
+                tensor(Dtype::S32, &[5]),
+            ],
+            results: vec![tensor(Dtype::F32, &[32, 256, 128])],
+            attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(4),
+                ScalarU32(256),
+                ScalarU32(128),
+                ScalarU32(1024),
+                ScalarU32(1024),
+            ],
+        },
+        CertCase {
+            label: "gemm_hook_epilogue_b300",
+            composite: COMPOSITE_GEMM_HOOK_EPILOGUE,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[64, 128]),
+                tensor(Dtype::F32, &[64, 128]),
+                tensor(Dtype::F32, &[128]),
+                tensor(Dtype::Bf16, &[64, 128]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[64, 128])],
+            attrs: vec![
+                (
+                    "ops".into(),
+                    AttrValue::Str("gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16".into()),
+                ),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(64),
+                ScalarU32(128),
+            ],
+        },
+        CertCase {
+            label: "gemm_hook_epilogue_vjp_b300",
+            composite: COMPOSITE_GEMM_HOOK_EPILOGUE_VJP,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[64, 128]),
+                tensor(Dtype::F32, &[64, 128]),
+                tensor(Dtype::Bf16, &[64, 128]),
+                tensor(Dtype::F32, &[128]),
+                tensor(Dtype::Bf16, &[64, 128]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[64, 128]),
+                tensor(Dtype::F32, &[64, 128]),
+            ],
+            attrs: vec![
+                (
+                    "ops".into(),
+                    AttrValue::Str("gated_mul:silu:bf16,bias_col:0,residual_add:1:bf16".into()),
+                ),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Res(0),
+                Res(1),
+                ScalarU32(64),
+                ScalarU32(128),
+            ],
+        },
+        CertCase {
+            label: "syrk_bf16_b300_tma",
+            composite: COMPOSITE_SYRK,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[256, 128]),
+                tensor(Dtype::Bf16, &[256, 256]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[256, 256])],
+            attrs: vec![
+                ("accumulate".into(), AttrValue::Bool(true)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: true,
+            expect_tma: 1,
+            expect_pdl: true,
+            expect_aliases: vec![OutputAlias {
+                result_index: 0,
+                operand_index: 1,
+            }],
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(256),
+                ScalarU32(128),
+            ],
+        },
+        CertCase {
+            label: "chained_qkv_bf16_b300_tma",
+            composite: COMPOSITE_CHAINED_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[128, 128]),
+                tensor(Dtype::Bf16, &[256, 128]),
+                tensor(Dtype::Bf16, &[128, 128]),
+                tensor(Dtype::Bf16, &[128, 128]),
+                tensor(Dtype::F32, &[256]),
+                tensor(Dtype::F32, &[128]),
+                tensor(Dtype::F32, &[128]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[128, 256]),
+                tensor(Dtype::Bf16, &[128, 128]),
+                tensor(Dtype::Bf16, &[128, 128]),
+            ],
+            attrs: vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 4,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(128),
+                ScalarU32(128),
+                ScalarU32(256),
+                ScalarU32(128),
+                ScalarU32(128),
+            ],
+        },
+        CertCase {
+            label: "batched_gemm_bf16_b300_tma",
+            composite: COMPOSITE_BATCHED_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 128, 128]),
+                tensor(Dtype::Bf16, &[4, 128, 128]),
+                tensor(Dtype::F32, &[4, 128]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[4, 128, 128])],
+            attrs: vec![
+                ("epilogue".into(), AttrValue::Str("bias".into())),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(4),
+                ScalarU32(128),
+                ScalarU32(128),
+                ScalarU32(128),
             ],
         },
     ];

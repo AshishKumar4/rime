@@ -96,7 +96,12 @@ fn emit_tma_2d_atoms_stage4(
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
-    let atom_elems = tile_k / num_atoms.max(1);
+    let tma_k_step = if dtype.is_block_scaled_fp4() {
+        tile_k / 2
+    } else {
+        tile_k
+    };
+    let atom_elems = tma_k_step / num_atoms.max(1);
     let a_atom_bytes = rows_a * atom_bytes;
     let b_atom_bytes = rows_b * atom_bytes;
     body.push(format!("add.u32 {b_base_reg}, {a_base_reg}, {a_bytes};"));
@@ -954,7 +959,12 @@ fn build_stage4_blackwell_tcgen05(
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_tma_bar], {tx_bytes};"
         ));
-        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {};", plan.tile_k));
+        let tma_k_step = if req.dtype.is_block_scaled_fp4() {
+            plan.tile_k / 2
+        } else {
+            plan.tile_k
+        };
+        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
         emit_tma_2d_atoms_stage4(
             &mut body,
             req.dtype,
@@ -2564,7 +2574,12 @@ fn build_stage4_mma_sync(
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
         ));
-        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {};", plan.tile_k));
+        let tma_k_step = if req.dtype.is_block_scaled_fp4() {
+            plan.tile_k / 2
+        } else {
+            plan.tile_k
+        };
+        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
         emit_tma_2d_atoms_stage4(
             &mut body,
             req.dtype,

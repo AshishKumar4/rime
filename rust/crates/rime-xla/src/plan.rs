@@ -11,6 +11,7 @@ use rime_facts::TargetSm;
 
 use crate::stage4_families::{is_stage4_family_composite, plan_stage4_family_composite};
 use crate::stage4_gemm::{is_stage4_gemm_composite, plan_stage4_gemm_composite};
+use crate::stage4_gemm_ext::{is_stage4_gemm_ext_composite, plan_stage4_gemm_ext_composite};
 use crate::stage4_rows::{is_rows_composite, plan_rows_composite};
 use crate::wire::{
     AccumulateMode, AttrValue, Dtype, KernelPlan, OutputAlias, RegionPlanRequest,
@@ -38,6 +39,7 @@ pub fn plan_region(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
         name if is_rows_composite(name) => plan_rows_composite(req),
         name if is_stage4_family_composite(name) => plan_stage4_family_composite(req),
         name if is_stage4_gemm_composite(name) => plan_stage4_gemm_composite(req),
+        name if is_stage4_gemm_ext_composite(name) => plan_stage4_gemm_ext_composite(req),
         other => Ok(PlanOutcome::Declined(format!(
             "unsupported composite family {other:?}"
         ))),

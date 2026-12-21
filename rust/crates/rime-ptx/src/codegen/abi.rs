@@ -34,14 +34,18 @@ pub fn compute_ptx_blake3(ptx_text: &str) -> [u8; 32] {
 }
 
 /// Maps an MMA operand dtype to its hardware TMA tensor-map data encoding.
+/// Packed sub-byte FP4 (`NvFp4` / `MxFp4`, 2 contiguous nibbles per byte) uses byte-addressed
+/// `Uint8` TMA with halved inner box/global extents so TMA swizzle atoms match `U4x16Align8B`
+/// byte-for-byte while staying natively representable in XLA `se::gpu::TmaDescriptor`.
 #[inline]
 pub const fn mma_dtype_to_tma_dtype(dt: MmaDType) -> TmaDataType {
     match dt {
         MmaDType::Bf16 => TmaDataType::BFloat16,
         MmaDType::F16 => TmaDataType::Float16,
         MmaDType::Tf32 => TmaDataType::TFloat32,
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => TmaDataType::Uint8,
-        MmaDType::NvFp4 | MmaDType::MxFp4 => TmaDataType::U4x16Align8B,
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => {
+            TmaDataType::Uint8
+        }
     }
 }
 
@@ -85,8 +89,18 @@ pub fn derive_expected_tma_spec(
     }
     let data_type = mma_dtype_to_tma_dtype(mma_dtype);
     let swz = swizzle_mode_to_tma_swizzle(swizzle);
+    let req_inner_box = if mma_dtype.is_block_scaled_fp4() {
+        if !inner_box.is_multiple_of(2) {
+            return Err(format!(
+                "sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"
+            ));
+        }
+        inner_box / 2
+    } else {
+        inner_box
+    };
     let (eff_inner_box, _subtiles, eff_swz) =
-        select_inner_box_swizzle_with_override(inner_box, data_type, Some(swz))
+        select_inner_box_swizzle_with_override(req_inner_box, data_type, Some(swz))
             .map_err(|e| format!("failed to derive FormalTmaExpectation for param #{param_index}: {e:?}"))?;
     Ok(FormalTmaExpectation {
         param_index,

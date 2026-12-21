@@ -488,9 +488,22 @@ fn derive_tma_spec_for_expectation(
             exp.param_index, exp.rank, contract.rank
         )));
     }
+    let rank = contract.rank as usize;
+    let tma_inner = contract
+        .dtype
+        .tma_inner_extent(contract.dims[rank - 1], exp.data_type)
+        .ok_or_else(|| {
+            XlaError::Verification(format!(
+                "TMA param #{} dtype {:?} (inner={}) incompatible with {:?}",
+                exp.param_index,
+                contract.dtype,
+                contract.dims[rank - 1],
+                exp.data_type
+            ))
+        })?;
     let plan = match exp.rank {
         2 => derive_tma_2d_plan_with_swizzle(
-            [contract.dims[0], contract.dims[1]],
+            [contract.dims[0], tma_inner],
             true,
             [exp.box_dim[1], exp.box_dim[0]],
             exp.data_type,
@@ -498,7 +511,7 @@ fn derive_tma_spec_for_expectation(
             Some(exp.swizzle),
         ),
         3 => derive_tma_3d_plan_with_swizzle(
-            [contract.dims[0], contract.dims[1], contract.dims[2]],
+            [contract.dims[0], contract.dims[1], tma_inner],
             [exp.box_dim[1], exp.box_dim[0]],
             exp.data_type,
             target_sm,
@@ -605,11 +618,6 @@ pub(crate) fn evaluate_formal_abi_launch(
     require_finalized_layout: bool,
     family_label: &str,
 ) -> Result<EvaluatedAbiLaunch, XlaError> {
-    if abi.subbyte_fp4 {
-        return Err(XlaError::Verification(format!(
-            "{family_label} subbyte FP4 TMA layout is not yet supported by XLA TmaDescriptor"
-        )));
-    }
     let arg_contracts = operands
         .iter()
         .map(|t| tensor_to_buffer_contract(t, require_finalized_layout, family_label))

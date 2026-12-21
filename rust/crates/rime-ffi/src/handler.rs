@@ -2011,8 +2011,8 @@ mod tests {
         let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0] };
         let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0] };
         let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0] };
-        let tma_a_buggy = derive_tma_2d_plan(128, 64, true, 128, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
-        let tma_b_buggy = derive_tma_2d_plan(64, 64, true, 64, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let tma_a_buggy = derive_tma_2d_plan(128, 32, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
+        let tma_b_buggy = derive_tma_2d_plan(64, 32, true, 64, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         let buggy_bindings = [
             KernelParamBinding::TmaInput { arg_index: 0, spec: tma_a_buggy },
             KernelParamBinding::TmaInput { arg_index: 1, spec: tma_b_buggy },
@@ -2025,8 +2025,8 @@ mod tests {
             &[a_packed, b_packed], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_err());
-        let tma_a_ok = derive_tma_2d_plan(128, 128, true, 128, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
-        let tma_b_ok = derive_tma_2d_plan(64, 128, true, 64, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let tma_a_ok = derive_tma_2d_plan(128, 64, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
+        let tma_b_ok = derive_tma_2d_plan(64, 64, true, 64, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         assert_eq!(tma_a_ok.global_stride_bytes[0], 64);
         assert_eq!(tma_b_ok.global_stride_bytes[0], 64);
         let ok_bindings = [
