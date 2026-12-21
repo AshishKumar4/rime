@@ -3736,7 +3736,7 @@ mod tests {
             let params = if gk.uses_tma {
                 let tma_a = &gk.formal_abi.tma_expectations[0];
                 vec![
-                    ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: tma_a.box_dims[1], box_cols: tma_a.box_dims[0], elem_bytes: 2 }),
+                    ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: tma_a.box_dim[1], box_cols: tma_a.box_dim[0], elem_bytes: 2 }),
                     ("p_acc_in", ParamVal::Buf(1)),
                     ("p_out", ParamVal::Buf(2)),
                     ("p_m", ParamVal::U32(m as u32)),
@@ -3809,10 +3809,10 @@ mod tests {
                 let tw1 = &gk.formal_abi.tma_expectations[2];
                 let tw2 = &gk.formal_abi.tma_expectations[3];
                 vec![
-                    ("tmap_x", ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: tx.box_dims[1], box_cols: tx.box_dims[0], elem_bytes: 2 }),
-                    ("tmap_w0", ParamVal::Tma2d { buf: 1, rows: nq as u32, cols: k as u32, box_rows: tw0.box_dims[1], box_cols: tw0.box_dims[0], elem_bytes: 2 }),
-                    ("tmap_w1", ParamVal::Tma2d { buf: 2, rows: nk as u32, cols: k as u32, box_rows: tw1.box_dims[1], box_cols: tw1.box_dims[0], elem_bytes: 2 }),
-                    ("tmap_w2", ParamVal::Tma2d { buf: 3, rows: nv as u32, cols: k as u32, box_rows: tw2.box_dims[1], box_cols: tw2.box_dims[0], elem_bytes: 2 }),
+                    ("tmap_x", ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: tx.box_dim[1], box_cols: tx.box_dim[0], elem_bytes: 2 }),
+                    ("tmap_w0", ParamVal::Tma2d { buf: 1, rows: nq as u32, cols: k as u32, box_rows: tw0.box_dim[1], box_cols: tw0.box_dim[0], elem_bytes: 2 }),
+                    ("tmap_w1", ParamVal::Tma2d { buf: 2, rows: nk as u32, cols: k as u32, box_rows: tw1.box_dim[1], box_cols: tw1.box_dim[0], elem_bytes: 2 }),
+                    ("tmap_w2", ParamVal::Tma2d { buf: 3, rows: nv as u32, cols: k as u32, box_rows: tw2.box_dim[1], box_cols: tw2.box_dim[0], elem_bytes: 2 }),
                     ("p_bias0", ParamVal::Buf(4)),
                     ("p_bias1", ParamVal::Buf(5)),
                     ("p_bias2", ParamVal::Buf(6)),
