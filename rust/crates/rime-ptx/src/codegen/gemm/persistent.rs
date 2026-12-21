@@ -3092,10 +3092,19 @@ fn build_stage4_mma_sync(
 
 /// Emits a complete, hardware-certified Stage 4 dense/persistent GEMM kernel across `sm_80`..`sm_120a`.
 pub fn emit_stage4_gemm_ptx(spec: Stage4GemmSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    if !matches!(spec.req.kind, GemmKernelKind::Dense) {
+    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_stage4_gemm_ptx_with_facts(spec, facts)
+}
+
+/// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`GemmHardwareFacts`]
+/// (e.g., tighter device `max_smem_bytes` or exact `multiprocessors` reported by XLA).
+pub fn emit_stage4_gemm_ptx_with_facts(
+    spec: Stage4GemmSpec,
+    facts: GemmHardwareFacts,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     let plan = derive_gemm_plan(spec.req, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let uses_tma = plan.uses_tma;

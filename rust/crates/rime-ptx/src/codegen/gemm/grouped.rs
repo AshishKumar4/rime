@@ -53,10 +53,18 @@ fn grouped_output_mask(out: GemmOutputDType) -> u16 {
 /// optional zero-copy `gather_indices[M_total]` (`GatheredRows`), arbitrary ragged token counts,
 /// and fused epilogues across `sm_80`..`sm_120a`.
 pub fn emit_grouped_gmm_ptx(spec: GroupedGemmSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm) {
+    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_grouped_gmm_ptx_with_facts(spec, facts)
+}
+
+/// Emits a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel under explicit [`GemmHardwareFacts`].
+pub fn emit_grouped_gmm_ptx_with_facts(
+    spec: GroupedGemmSpec,
+    facts: GemmHardwareFacts,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -669,10 +677,19 @@ pub fn emit_grouped_gmm_ptx(spec: GroupedGemmSpec) -> Result<GeneratedKernel, Ge
 /// with optional zero-copy `gather_indices` (`GatheredSteps`), hardware-derived split-K
 /// (`plan.splits`), and `grid_block_n = 1` column-major band walk across `sm_80`..`sm_120a`.
 pub fn emit_grouped_tgmm_ptx(spec: GroupedGemmSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm) {
+    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_grouped_tgmm_ptx_with_facts(spec, facts)
+}
+
+/// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
+/// [`GemmHardwareFacts`].
+pub fn emit_grouped_tgmm_ptx_with_facts(
+    spec: GroupedGemmSpec,
+    facts: GemmHardwareFacts,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

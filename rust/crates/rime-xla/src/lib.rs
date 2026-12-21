@@ -13,6 +13,7 @@ pub mod compile;
 pub mod plan;
 pub(crate) mod stage4_bridge;
 pub mod stage4_families;
+pub mod stage4_gemm;
 pub mod stage4_rows;
 pub mod wire;
 

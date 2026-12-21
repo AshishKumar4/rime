@@ -21,6 +21,7 @@ use crate::plan::{
     supports_bf16_gemm_leaf, validated_gemm_leaf_grid_dims,
 };
 use crate::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, compile_stage4_family_kernel};
+use crate::stage4_gemm::{MAGIC_STAGE4_GEMM_PLAN, compile_stage4_gemm_kernel};
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
 use crate::XlaError;
 use crate::wire::{
@@ -190,6 +191,9 @@ pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRespons
     }
     if req.backend_config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
         return compile_stage4_family_kernel(req);
+    }
+    if req.backend_config.starts_with(MAGIC_STAGE4_GEMM_PLAN) {
+        return compile_stage4_gemm_kernel(req);
     }
     let target_sm = req.target.to_target_sm().ok_or_else(|| {
         XlaError::Verification(format!(
