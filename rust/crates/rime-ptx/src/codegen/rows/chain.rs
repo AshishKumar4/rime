@@ -87,12 +87,15 @@ impl RowChainOp {
     }
 }
 
-fn validate_ops(
+/// Validates elementwise `RowChainOp` prologue/epilogue list invariants against `spec`.
+/// Launch/ABI-param constraints (`ROW_CHAIN_MAX_ABI_PARAMS`, `weight_offset`, PDL, SMEM) are owned
+/// by `validate_row_chain_spec`; both PTX emission and `rime-xla` wire encode/decode reuse both.
+pub fn validate_row_chain_ops(
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
     spec: RowChainSpec,
 ) -> Result<(), RowSpecError> {
-    if matches!(spec.reduce, RowChainReduce::RmsNorm { has_weight: false, weight_offset: true }) {
+    if spec.num_aux_outs > u32::from(u8::MAX) + 1 {
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut aux_written = vec![false; spec.num_aux_outs as usize];
@@ -105,6 +108,11 @@ fn validate_ops(
         match op {
             RowChainOp::AddSide(i) | RowChainOp::SubSide(i) | RowChainOp::MulSide(i) => {
                 if u32::from(i) >= spec.num_sides {
+                    return Err(RowSpecError::InvalidChainConfig);
+                }
+            }
+            RowChainOp::ScaleConst(b) | RowChainOp::BiasConst(b) => {
+                if !f32::from_bits(b).is_finite() {
                     return Err(RowSpecError::InvalidChainConfig);
                 }
             }
@@ -266,7 +274,7 @@ pub fn emit_row_chain_ptx_with_facts(
     facts: RowHardwareFacts,
 ) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_row_chain_spec(spec, facts)?;
-    validate_ops(pre_ops, post_ops, spec)?;
+    validate_row_chain_ops(pre_ops, post_ops, spec)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let in_eb = spec.io_dtype.element_bytes();
     let out_eb = spec.out_dtype.element_bytes();

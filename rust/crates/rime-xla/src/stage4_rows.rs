@@ -12,15 +12,19 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
-    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
-    RouterSpec, RowHardwareFacts, RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError,
-    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, emit_block_quantize_ptx_with_facts,
+    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec,
+    RowChainOp, RowChainReduce, RowChainSpec, RowHardwareFacts, RowNormEpilogue, RowNormKind,
+    RowNormSpec, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    emit_block_quantize_ptx_with_facts, emit_chunked_prefix_scan_ptx_with_facts,
     emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_facts,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_facts,
-    emit_router_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_facts,
-    emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
+    emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts,
+    emit_row_norm_fwd_ptx_with_facts, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
+    emit_top_k_mask_ptx_with_facts, validate_row_chain_ops, validate_row_chain_spec,
 };
 
 use crate::plan::PlanOutcome;
@@ -45,6 +49,9 @@ pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
 pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
 pub const COMPOSITE_ROUTER: &str = "rime.router";
 pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
+pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
+pub const COMPOSITE_CHUNKED_PREFIX_SCAN: &str = "rime.chunked_prefix_scan";
+pub const COMPOSITE_ROW_CHAIN: &str = "rime.row_chain";
 
 /// Returns whether `composite_name` belongs to the Stage 4 `rows` XLA composite family.
 pub fn is_rows_composite(composite_name: &str) -> bool {
@@ -60,11 +67,203 @@ pub fn is_rows_composite(composite_name: &str) -> bool {
             | COMPOSITE_BLOCK_QUANTIZE
             | COMPOSITE_ROUTER
             | COMPOSITE_GATHER_ROW
+            | COMPOSITE_TOP_K_MASK
+            | COMPOSITE_CHUNKED_PREFIX_SCAN
+            | COMPOSITE_ROW_CHAIN
     )
 }
 
+fn parse_io_dtype_attr(s: &str) -> Result<ReductionIoDType, String> {
+    match s {
+        "bf16" | "bfloat16" => Ok(ReductionIoDType::Bf16),
+        "f16" | "float16" => Ok(ReductionIoDType::F16),
+        "f32" | "float32" => Ok(ReductionIoDType::F32),
+        other => Err(format!("unsupported row_chain dtype {other:?}")),
+    }
+}
+
+fn parse_finite_f32(s: &str, label: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {label} float {s:?}"))?;
+    if !val.is_finite() {
+        return Err(format!("{label} must be finite f32, got {s:?}"));
+    }
+    Ok(val)
+}
+
+fn parse_non_nan_f32(s: &str, label: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {label} float {s:?}"))?;
+    if val.is_nan() {
+        return Err(format!("{label} must be non-NaN f32, got {s:?}"));
+    }
+    Ok(val)
+}
+
+fn parse_row_chain_ops_str(raw: &str) -> Result<Vec<RowChainOp>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ops = Vec::new();
+    for token in trimmed.split(';') {
+        let item = token.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let op = if let Some((name, arg)) = item.split_once(':') {
+            let arg = arg.trim();
+            match name.trim() {
+                "add_side" => RowChainOp::AddSide(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid add_side index {arg:?}"))?,
+                ),
+                "sub_side" => RowChainOp::SubSide(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid sub_side index {arg:?}"))?,
+                ),
+                "mul_side" => RowChainOp::MulSide(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid mul_side index {arg:?}"))?,
+                ),
+                "tee_aux_out" => RowChainOp::TeeAuxOut(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid tee_aux_out index {arg:?}"))?,
+                ),
+                "scale_const" => RowChainOp::ScaleConst(parse_finite_f32(arg, "scale_const")?.to_bits()),
+                "bias_const" => RowChainOp::BiasConst(parse_finite_f32(arg, "bias_const")?.to_bits()),
+                "clamp" => {
+                    let Some((lo_s, hi_s)) = arg.split_once(',') else {
+                        return Err(format!("clamp requires 'clamp:lo,hi', got {item:?}"));
+                    };
+                    let lo = parse_non_nan_f32(lo_s, "clamp lo")?;
+                    let hi = parse_non_nan_f32(hi_s, "clamp hi")?;
+                    if lo > hi {
+                        return Err(format!("clamp requires lo <= hi, got {lo} > {hi}"));
+                    }
+                    RowChainOp::Clamp {
+                        lo_bits: lo.to_bits(),
+                        hi_bits: hi.to_bits(),
+                    }
+                }
+                other => return Err(format!("unknown RowChainOp {other:?}")),
+            }
+        } else {
+            match item {
+                "silu" => RowChainOp::Silu,
+                "sigmoid" => RowChainOp::Sigmoid,
+                "gelu" => RowChainOp::Gelu,
+                "tanh" => RowChainOp::Tanh,
+                "relu_sq" => RowChainOp::ReluSq,
+                "neg" => RowChainOp::Neg,
+                "abs" => RowChainOp::Abs,
+                "exp2" => RowChainOp::Exp2,
+                "cast_round_io" => RowChainOp::CastRoundIo,
+                "pre_sub_red" => RowChainOp::PreSubRed,
+                "pre_div_red" => RowChainOp::PreDivRed,
+                other => return Err(format!("unknown RowChainOp {other:?}")),
+            }
+        };
+        ops.push(op);
+    }
+    if u16::try_from(ops.len()).is_err() {
+        return Err(format!("row_chain op count {} exceeds u16::MAX", ops.len()));
+    }
+    Ok(ops)
+}
+
+fn encode_row_chain_ops(out: &mut Vec<u8>, ops: &[RowChainOp]) -> Result<(), XlaError> {
+    let count = u16::try_from(ops.len())
+        .map_err(|_| XlaError::Wire(format!("RowChain op count {} exceeds u16::MAX", ops.len())))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for &op in ops {
+        match op {
+            RowChainOp::AddSide(i) => {
+                out.push(0);
+                out.push(i);
+            }
+            RowChainOp::SubSide(i) => {
+                out.push(1);
+                out.push(i);
+            }
+            RowChainOp::MulSide(i) => {
+                out.push(2);
+                out.push(i);
+            }
+            RowChainOp::ScaleConst(b) => {
+                out.push(3);
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            RowChainOp::BiasConst(b) => {
+                out.push(4);
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            RowChainOp::Silu => out.push(5),
+            RowChainOp::Sigmoid => out.push(6),
+            RowChainOp::Gelu => out.push(7),
+            RowChainOp::Tanh => out.push(8),
+            RowChainOp::ReluSq => out.push(9),
+            RowChainOp::Neg => out.push(10),
+            RowChainOp::Abs => out.push(11),
+            RowChainOp::Exp2 => out.push(12),
+            RowChainOp::Clamp { lo_bits, hi_bits } => {
+                out.push(13);
+                out.extend_from_slice(&lo_bits.to_le_bytes());
+                out.extend_from_slice(&hi_bits.to_le_bytes());
+            }
+            RowChainOp::CastRoundIo => out.push(14),
+            RowChainOp::TeeAuxOut(i) => {
+                out.push(15);
+                out.push(i);
+            }
+            RowChainOp::PreSubRed => out.push(16),
+            RowChainOp::PreDivRed => out.push(17),
+        }
+    }
+    Ok(())
+}
+
+/// Structurally decodes a wire `RowChainOp` sequence without allocating from an untrusted count.
+/// Semantic invariants are enforced once via `validate_row_chain_ops`.
+fn decode_row_chain_ops(cur: &mut PlanCursor<'_>) -> Result<Vec<RowChainOp>, XlaError> {
+    let count = usize::from(cur.read_u16()?);
+    let mut ops = Vec::new();
+    for _ in 0..count {
+        let op = match cur.read_u8()? {
+            0 => RowChainOp::AddSide(cur.read_u8()?),
+            1 => RowChainOp::SubSide(cur.read_u8()?),
+            2 => RowChainOp::MulSide(cur.read_u8()?),
+            3 => RowChainOp::ScaleConst(cur.read_u32()?),
+            4 => RowChainOp::BiasConst(cur.read_u32()?),
+            5 => RowChainOp::Silu,
+            6 => RowChainOp::Sigmoid,
+            7 => RowChainOp::Gelu,
+            8 => RowChainOp::Tanh,
+            9 => RowChainOp::ReluSq,
+            10 => RowChainOp::Neg,
+            11 => RowChainOp::Abs,
+            12 => RowChainOp::Exp2,
+            13 => RowChainOp::Clamp {
+                lo_bits: cur.read_u32()?,
+                hi_bits: cur.read_u32()?,
+            },
+            14 => RowChainOp::CastRoundIo,
+            15 => RowChainOp::TeeAuxOut(cur.read_u8()?),
+            16 => RowChainOp::PreSubRed,
+            17 => RowChainOp::PreDivRed,
+            other => return Err(XlaError::Wire(format!("unknown RowChainOp tag {other}"))),
+        };
+        ops.push(op);
+    }
+    Ok(ops)
+}
+
 /// Canonical serialized Stage 4 `rows` kernel plan carried inside `backend_config` (`"RXS4"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4RowsPlan {
     RowNorm {
         spec: RowNormSpec,
@@ -99,10 +298,21 @@ pub enum Stage4RowsPlan {
     GatherRow {
         spec: GatherRowSpec,
     },
+    TopKMask {
+        spec: TopKMaskSpec,
+    },
+    ChunkedPrefixScan {
+        spec: ChunkedPrefixScanSpec,
+    },
+    RowChain {
+        spec: RowChainSpec,
+        pre_ops: Vec<RowChainOp>,
+        post_ops: Vec<RowChainOp>,
+    },
 }
 
 impl Stage4RowsPlan {
-    pub const fn composite_name(self) -> &'static str {
+    pub const fn composite_name(&self) -> &'static str {
         match self {
             Self::RowNorm { backward: false, .. } => COMPOSITE_ROW_NORM_FWD,
             Self::RowNorm { backward: true, .. } => COMPOSITE_ROW_NORM_BWD,
@@ -114,10 +324,13 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { .. } => COMPOSITE_BLOCK_QUANTIZE,
             Self::Router { .. } => COMPOSITE_ROUTER,
             Self::GatherRow { .. } => COMPOSITE_GATHER_ROW,
+            Self::TopKMask { .. } => COMPOSITE_TOP_K_MASK,
+            Self::ChunkedPrefixScan { .. } => COMPOSITE_CHUNKED_PREFIX_SCAN,
+            Self::RowChain { .. } => COMPOSITE_ROW_CHAIN,
         }
     }
 
-    pub const fn target_sm(self) -> TargetSm {
+    pub const fn target_sm(&self) -> TargetSm {
         match self {
             Self::RowNorm { spec, .. } => spec.target_sm,
             Self::Swiglu { spec } => spec.target_sm,
@@ -128,10 +341,13 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { spec, .. } => spec.target_sm,
             Self::Router { spec } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
+            Self::TopKMask { spec } => spec.target_sm,
+            Self::ChunkedPrefixScan { spec } => spec.target_sm,
+            Self::RowChain { spec, .. } => spec.target_sm,
         }
     }
 
-    pub const fn uses_pdl(self) -> bool {
+    pub const fn uses_pdl(&self) -> bool {
         match self {
             Self::RowNorm { spec, .. } => spec.uses_pdl,
             Self::Swiglu { spec } => spec.uses_pdl,
@@ -142,10 +358,13 @@ impl Stage4RowsPlan {
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
             Self::Router { spec } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
+            Self::TopKMask { spec } => spec.uses_pdl,
+            Self::ChunkedPrefixScan { spec } => spec.uses_pdl,
+            Self::RowChain { spec, .. } => spec.uses_pdl,
         }
     }
 
-    pub const fn scalar_f32_bits(self) -> Option<u32> {
+    pub const fn scalar_f32_bits(&self) -> Option<u32> {
         match self {
             Self::RowNorm {
                 backward: false,
@@ -157,39 +376,123 @@ impl Stage4RowsPlan {
                 eps_bits,
             }
             | Self::Sinkhorn { eps_bits, .. }
-            | Self::MixedSources { eps_bits, .. } => Some(eps_bits),
+            | Self::MixedSources { eps_bits, .. } => Some(*eps_bits),
             Self::BlockQuantize {
                 tensor_scale_bits, ..
-            } => tensor_scale_bits,
+            } => *tensor_scale_bits,
             _ => None,
         }
     }
 
-    fn emit_kernel_with_facts(self, facts: RowHardwareFacts) -> Result<GeneratedKernel, RowSpecError> {
+    fn emit_kernel_with_facts(
+        &self,
+        facts: RowHardwareFacts,
+    ) -> Result<GeneratedKernel, RowSpecError> {
         match self {
             Self::RowNorm {
                 spec,
                 backward: false,
                 ..
-            } => emit_row_norm_fwd_ptx_with_facts(spec, facts),
+            } => emit_row_norm_fwd_ptx_with_facts(*spec, facts),
             Self::RowNorm {
                 spec,
                 backward: true,
                 ..
-            } => emit_row_norm_bwd_ptx_with_facts(spec, facts),
-            Self::Swiglu { spec } => emit_swiglu_ptx_with_facts(spec, facts),
-            Self::MhcCollapsedNorm { spec, .. } => emit_mhc_collapsed_norm_ptx_with_facts(spec, facts),
-            Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(spec, facts),
-            Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(spec, facts),
-            Self::MixedSources { spec, .. } => emit_mixed_sources_ptx_with_facts(spec, facts),
-            Self::BlockQuantize { spec, .. } => emit_block_quantize_ptx_with_facts(spec, facts),
-            Self::Router { spec } => emit_router_ptx_with_facts(spec, facts),
-            Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(spec, facts),
+            } => emit_row_norm_bwd_ptx_with_facts(*spec, facts),
+            Self::Swiglu { spec } => emit_swiglu_ptx_with_facts(*spec, facts),
+            Self::MhcCollapsedNorm { spec, .. } => {
+                emit_mhc_collapsed_norm_ptx_with_facts(*spec, facts)
+            }
+            Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(*spec, facts),
+            Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(*spec, facts),
+            Self::MixedSources { spec, .. } => emit_mixed_sources_ptx_with_facts(*spec, facts),
+            Self::BlockQuantize { spec, .. } => emit_block_quantize_ptx_with_facts(*spec, facts),
+            Self::Router { spec } => emit_router_ptx_with_facts(*spec, facts),
+            Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
+            Self::TopKMask { spec } => emit_top_k_mask_ptx_with_facts(*spec, facts),
+            Self::ChunkedPrefixScan { spec } => {
+                emit_chunked_prefix_scan_ptx_with_facts(*spec, facts)
+            }
+            Self::RowChain {
+                spec,
+                pre_ops,
+                post_ops,
+            } => emit_row_chain_ptx_with_facts(*spec, pre_ops, post_ops, facts),
         }
     }
 
-    pub fn encode(self, max_smem_bytes: u32, sm_count: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(72);
+    fn validate_self(&self) -> Result<(), String> {
+        match self {
+            Self::RowNorm { eps_bits, .. }
+            | Self::MhcCollapsedNorm { eps_bits, .. }
+            | Self::Sinkhorn { eps_bits, .. }
+            | Self::MixedSources { eps_bits, .. } => {
+                if !f32::from_bits(*eps_bits).is_finite() {
+                    return Err("rows plan eps must be finite f32".into());
+                }
+            }
+            Self::BlockQuantize {
+                spec,
+                tensor_scale_bits,
+            } => {
+                if tensor_scale_bits.is_some() != matches!(spec.format, BlockQuantFormat::NvFp4) {
+                    return Err("BlockQuantize tensor_scale presence disagrees with format".into());
+                }
+                if let Some(bits) = tensor_scale_bits
+                    && !f32::from_bits(*bits).is_finite()
+                {
+                    return Err("BlockQuantize tensor_scale must be finite f32".into());
+                }
+            }
+            Self::Router { spec } => {
+                if spec.top_k == 0 {
+                    return Err("Router top_k must be positive".into());
+                }
+            }
+            Self::TopKMask { spec } => {
+                if spec.top_k == 0 {
+                    return Err("TopKMask top_k must be positive".into());
+                }
+            }
+            Self::RowChain {
+                spec,
+                pre_ops,
+                post_ops,
+            } => {
+                if matches!(
+                    spec.reduce,
+                    RowChainReduce::RmsNorm { .. } | RowChainReduce::LayerNorm { .. }
+                ) {
+                    let eps = f32::from_bits(spec.eps_bits);
+                    if !eps.is_finite() || eps < 0.0 {
+                        return Err("RowChain norm eps must be finite and non-negative".into());
+                    }
+                } else if spec.eps_bits != 0 {
+                    return Err(
+                        "RowChain non-norm reduce must carry canonical eps_bits == 0".into(),
+                    );
+                }
+                if u16::try_from(pre_ops.len()).is_err() || u16::try_from(post_ops.len()).is_err() {
+                    return Err("RowChain op count exceeds u16::MAX".into());
+                }
+                let facts = RowHardwareFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("RowChain target unsupported: {err:?}"))?;
+                validate_row_chain_spec(*spec, facts)
+                    .map_err(|err| format!("RowChain spec validation failed: {err:?}"))?;
+                validate_row_chain_ops(pre_ops, post_ops, *spec)
+                    .map_err(|err| format!("RowChain op validation failed: {err:?}"))?;
+            }
+            Self::Swiglu { .. }
+            | Self::MhcStreamMix { .. }
+            | Self::GatherRow { .. }
+            | Self::ChunkedPrefixScan { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, max_smem_bytes: u32, sm_count: u32) -> Result<Vec<u8>, XlaError> {
+        self.validate_self().map_err(XlaError::Wire)?;
+        let mut out = Vec::with_capacity(80);
         out.extend_from_slice(MAGIC_STAGE4_ROWS_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&self.target_sm().as_u16().to_le_bytes());
@@ -203,7 +506,7 @@ impl Stage4RowsPlan {
                 eps_bits,
             } => {
                 out.push(1);
-                out.push(u8::from(backward));
+                out.push(u8::from(*backward));
                 out.push(match spec.kind {
                     RowNormKind::RmsNorm => 0,
                     RowNormKind::LayerNorm => 1,
@@ -243,7 +546,7 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, spec.inject_group_size);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
-                push_u32(&mut out, eps_bits);
+                push_u32(&mut out, *eps_bits);
             }
             Self::Swiglu { spec } => {
                 out.push(2);
@@ -273,7 +576,7 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, spec.streams);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
-                push_u32(&mut out, eps_bits);
+                push_u32(&mut out, *eps_bits);
             }
             Self::MhcStreamMix { spec } => {
                 out.push(4);
@@ -298,7 +601,7 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, spec.dim);
                 push_u32(&mut out, spec.iters);
                 push_u32(&mut out, spec.threads_per_block);
-                push_u32(&mut out, eps_bits);
+                push_u32(&mut out, *eps_bits);
             }
             Self::MixedSources { spec, eps_bits } => {
                 out.push(6);
@@ -317,7 +620,7 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, spec.sources);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
-                push_u32(&mut out, eps_bits);
+                push_u32(&mut out, *eps_bits);
             }
             Self::Router { spec } => {
                 out.push(7);
@@ -365,13 +668,74 @@ impl Stage4RowsPlan {
                 match tensor_scale_bits {
                     Some(bits) => {
                         out.push(1);
-                        push_u32(&mut out, bits);
+                        push_u32(&mut out, *bits);
                     }
                     None => out.push(0),
                 }
             }
+            Self::TopKMask { spec } => {
+                out.push(10);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                let flags: u8 = u8::from(spec.emit_indices)
+                    | (u8::from(spec.emit_values) << 1)
+                    | (u8::from(spec.uses_pdl) << 2);
+                out.push(flags);
+                push_u32(&mut out, spec.top_k);
+                push_u32(&mut out, spec.threads_per_block);
+            }
+            Self::ChunkedPrefixScan { spec } => {
+                out.push(11);
+                out.push(match spec.op {
+                    PrefixScanOp::Add => 0,
+                    PrefixScanOp::Mul => 1,
+                    PrefixScanOp::LogSumExp => 2,
+                    PrefixScanOp::Affine => 3,
+                });
+                let flags: u8 = u8::from(spec.exclusive)
+                    | (u8::from(spec.reverse) << 1)
+                    | (u8::from(spec.emit_chunk_totals) << 2)
+                    | (u8::from(spec.has_carry_in) << 3)
+                    | (u8::from(spec.uses_pdl) << 4);
+                out.push(flags);
+                push_u32(&mut out, spec.threads_per_block);
+            }
+            Self::RowChain {
+                spec,
+                pre_ops,
+                post_ops,
+            } => {
+                out.push(12);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(io_dtype_to_u8(spec.out_dtype));
+                let (red_tag, red_flags): (u8, u8) = match spec.reduce {
+                    RowChainReduce::None => (0, 0),
+                    RowChainReduce::Sum => (1, 0),
+                    RowChainReduce::Max => (2, 0),
+                    RowChainReduce::Mean => (3, 0),
+                    RowChainReduce::RmsNorm {
+                        has_weight,
+                        weight_offset,
+                    } => (4, u8::from(has_weight) | (u8::from(weight_offset) << 1)),
+                    RowChainReduce::LayerNorm {
+                        has_weight,
+                        has_bias,
+                    } => (5, u8::from(has_weight) | (u8::from(has_bias) << 1)),
+                    RowChainReduce::Softmax => (6, 0),
+                };
+                out.push(red_tag);
+                out.push(red_flags);
+                let flags: u8 = u8::from(spec.accurate) | (u8::from(spec.uses_pdl) << 1);
+                out.push(flags);
+                push_u32(&mut out, spec.num_sides);
+                push_u32(&mut out, spec.num_aux_outs);
+                push_u32(&mut out, spec.eps_bits);
+                push_u32(&mut out, spec.threads_per_block);
+                push_u32(&mut out, spec.row_width_hint);
+                encode_row_chain_ops(&mut out, pre_ops)?;
+                encode_row_chain_ops(&mut out, post_ops)?;
+            }
         }
-        out
+        Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, u32, u32), XlaError> {
@@ -681,9 +1045,156 @@ impl Stage4RowsPlan {
                     tensor_scale_bits,
                 }
             }
+            10 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let flags = cur.read_u8()?;
+                if (flags >> 3) != 0 {
+                    return Err(XlaError::Wire(format!("unknown TopKMask flags {flags:#x}")));
+                }
+                let top_k = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                Self::TopKMask {
+                    spec: TopKMaskSpec {
+                        target_sm,
+                        io_dtype,
+                        top_k,
+                        emit_indices: (flags & 1) != 0,
+                        emit_values: (flags & (1 << 1)) != 0,
+                        uses_pdl: (flags & (1 << 2)) != 0,
+                        threads_per_block,
+                    },
+                }
+            }
+            11 => {
+                let op = match cur.read_u8()? {
+                    0 => PrefixScanOp::Add,
+                    1 => PrefixScanOp::Mul,
+                    2 => PrefixScanOp::LogSumExp,
+                    3 => PrefixScanOp::Affine,
+                    v => return Err(XlaError::Wire(format!("unknown PrefixScanOp {v}"))),
+                };
+                let flags = cur.read_u8()?;
+                if (flags >> 5) != 0 {
+                    return Err(XlaError::Wire(format!(
+                        "unknown ChunkedPrefixScan flags {flags:#x}"
+                    )));
+                }
+                let threads_per_block = cur.read_u32()?;
+                Self::ChunkedPrefixScan {
+                    spec: ChunkedPrefixScanSpec {
+                        target_sm,
+                        op,
+                        exclusive: (flags & 1) != 0,
+                        reverse: (flags & (1 << 1)) != 0,
+                        emit_chunk_totals: (flags & (1 << 2)) != 0,
+                        has_carry_in: (flags & (1 << 3)) != 0,
+                        uses_pdl: (flags & (1 << 4)) != 0,
+                        threads_per_block,
+                    },
+                }
+            }
+            12 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let out_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let red_tag = cur.read_u8()?;
+                let red_flags = cur.read_u8()?;
+                let reduce = match red_tag {
+                    0 => {
+                        if red_flags != 0 {
+                            return Err(XlaError::Wire("RowChain None has nonzero reduce flags".into()));
+                        }
+                        RowChainReduce::None
+                    }
+                    1 => {
+                        if red_flags != 0 {
+                            return Err(XlaError::Wire("RowChain Sum has nonzero reduce flags".into()));
+                        }
+                        RowChainReduce::Sum
+                    }
+                    2 => {
+                        if red_flags != 0 {
+                            return Err(XlaError::Wire("RowChain Max has nonzero reduce flags".into()));
+                        }
+                        RowChainReduce::Max
+                    }
+                    3 => {
+                        if red_flags != 0 {
+                            return Err(XlaError::Wire("RowChain Mean has nonzero reduce flags".into()));
+                        }
+                        RowChainReduce::Mean
+                    }
+                    4 => {
+                        if (red_flags >> 2) != 0 {
+                            return Err(XlaError::Wire(format!(
+                                "unknown RowChain RmsNorm flags {red_flags:#x}"
+                            )));
+                        }
+                        let has_weight = (red_flags & 1) != 0;
+                        let weight_offset = (red_flags & (1 << 1)) != 0;
+                        if weight_offset && !has_weight {
+                            return Err(XlaError::Wire(
+                                "RowChain RmsNorm weight_offset requires has_weight".into(),
+                            ));
+                        }
+                        RowChainReduce::RmsNorm {
+                            has_weight,
+                            weight_offset,
+                        }
+                    }
+                    5 => {
+                        if (red_flags >> 2) != 0 {
+                            return Err(XlaError::Wire(format!(
+                                "unknown RowChain LayerNorm flags {red_flags:#x}"
+                            )));
+                        }
+                        RowChainReduce::LayerNorm {
+                            has_weight: (red_flags & 1) != 0,
+                            has_bias: (red_flags & (1 << 1)) != 0,
+                        }
+                    }
+                    6 => {
+                        if red_flags != 0 {
+                            return Err(XlaError::Wire(
+                                "RowChain Softmax has nonzero reduce flags".into(),
+                            ));
+                        }
+                        RowChainReduce::Softmax
+                    }
+                    v => return Err(XlaError::Wire(format!("unknown RowChainReduce tag {v}"))),
+                };
+                let flags = cur.read_u8()?;
+                if (flags >> 2) != 0 {
+                    return Err(XlaError::Wire(format!("unknown RowChain flags {flags:#x}")));
+                }
+                let num_sides = cur.read_u32()?;
+                let num_aux_outs = cur.read_u32()?;
+                let eps_bits = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                let pre_ops = decode_row_chain_ops(&mut cur)?;
+                let post_ops = decode_row_chain_ops(&mut cur)?;
+                Self::RowChain {
+                    spec: RowChainSpec {
+                        target_sm,
+                        io_dtype,
+                        out_dtype,
+                        reduce,
+                        num_sides,
+                        num_aux_outs,
+                        eps_bits,
+                        accurate: (flags & 1) != 0,
+                        uses_pdl: (flags & (1 << 1)) != 0,
+                        threads_per_block,
+                        row_width_hint,
+                    },
+                    pre_ops,
+                    post_ops,
+                }
+            }
             v => return Err(XlaError::Wire(format!("unknown Stage4RowsPlan tag {v}"))),
         };
         cur.finish()?;
+        plan.validate_self().map_err(XlaError::Wire)?;
         Ok((plan, max_smem_bytes, sm_count))
     }
 }
@@ -983,6 +1494,143 @@ fn build_rows_plan(
                 },
             }
         }
+        COMPOSITE_TOP_K_MASK => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for top_k_mask".into()));
+            };
+            Stage4RowsPlan::TopKMask {
+                spec: TopKMaskSpec {
+                    target_sm,
+                    io_dtype,
+                    top_k: attrs.take_req_u32("top_k")?,
+                    emit_indices: attrs.take_bool("emit_indices", false)?,
+                    emit_values: attrs.take_bool("emit_values", false)?,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+            }
+        }
+        COMPOSITE_CHUNKED_PREFIX_SCAN => {
+            let op = match attrs.take_req_str("op")? {
+                "add" => PrefixScanOp::Add,
+                "mul" => PrefixScanOp::Mul,
+                "logsumexp" | "lse" => PrefixScanOp::LogSumExp,
+                "affine" => PrefixScanOp::Affine,
+                other => return Ok(Err(format!("unsupported chunked_prefix_scan op {other:?}"))),
+            };
+            Stage4RowsPlan::ChunkedPrefixScan {
+                spec: ChunkedPrefixScanSpec {
+                    target_sm,
+                    op,
+                    exclusive: attrs.take_bool("exclusive", false)?,
+                    reverse: attrs.take_bool("reverse", false)?,
+                    emit_chunk_totals: attrs.take_bool("emit_chunk_totals", false)?,
+                    has_carry_in: attrs.take_bool("has_carry_in", false)?,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+            }
+        }
+        COMPOSITE_ROW_CHAIN => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for row_chain".into()));
+            };
+            let out_dtype = match attrs.take_str("out_dtype")? {
+                Some(s) => match parse_io_dtype_attr(s) {
+                    Ok(dt) => dt,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => match req.results.first().and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => io_dtype,
+                },
+            };
+            let (reduce, has_weight, has_bias, eps_bits) = match attrs
+                .take_str("reduce")?
+                .unwrap_or("none")
+            {
+                "none" => (RowChainReduce::None, false, false, 0u32),
+                "sum" => (RowChainReduce::Sum, false, false, 0u32),
+                "max" => (RowChainReduce::Max, false, false, 0u32),
+                "mean" => (RowChainReduce::Mean, false, false, 0u32),
+                "softmax" => (RowChainReduce::Softmax, false, false, 0u32),
+                "rmsnorm" => {
+                    let hw = attrs.take_bool("has_weight", true)?;
+                    let wo = attrs.take_bool("weight_offset", false)?;
+                    if wo && !hw {
+                        return Ok(Err("row_chain rmsnorm weight_offset requires has_weight=true".into()));
+                    }
+                    let eps = attrs.take_f32("eps", 1e-6)?;
+                    if eps < 0.0 {
+                        return Ok(Err("row_chain rmsnorm eps must be non-negative".into()));
+                    }
+                    (
+                        RowChainReduce::RmsNorm {
+                            has_weight: hw,
+                            weight_offset: wo,
+                        },
+                        hw,
+                        false,
+                        eps.to_bits(),
+                    )
+                }
+                "layernorm" => {
+                    let hw = attrs.take_bool("has_weight", true)?;
+                    let hb = attrs.take_bool("has_bias", false)?;
+                    let eps = attrs.take_f32("eps", 1e-6)?;
+                    if eps < 0.0 {
+                        return Ok(Err("row_chain layernorm eps must be non-negative".into()));
+                    }
+                    (
+                        RowChainReduce::LayerNorm {
+                            has_weight: hw,
+                            has_bias: hb,
+                        },
+                        hw,
+                        hb,
+                        eps.to_bits(),
+                    )
+                }
+                other => return Ok(Err(format!("unsupported row_chain reduce {other:?}"))),
+            };
+            let fixed_ops = 1usize + usize::from(has_weight) + usize::from(has_bias);
+            let inferred_sides = req.operands.len().saturating_sub(fixed_ops) as u32;
+            let inferred_aux = req.results.len().saturating_sub(1) as u32;
+            let num_sides = attrs.take_u32("num_sides", inferred_sides)?;
+            let num_aux_outs = attrs.take_u32("num_aux_outs", inferred_aux)?;
+            let pre_ops = match attrs.take_str("pre_ops")? {
+                Some(s) => match parse_row_chain_ops_str(s) {
+                    Ok(ops) => ops,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => Vec::new(),
+            };
+            let post_ops = match attrs.take_str("post_ops")? {
+                Some(s) => match parse_row_chain_ops_str(s) {
+                    Ok(ops) => ops,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => Vec::new(),
+            };
+            let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
+            Stage4RowsPlan::RowChain {
+                spec: RowChainSpec {
+                    target_sm,
+                    io_dtype,
+                    out_dtype,
+                    reduce,
+                    num_sides,
+                    num_aux_outs,
+                    eps_bits,
+                    accurate: attrs.take_bool("accurate", false)?,
+                    uses_pdl,
+                    threads_per_block: threads,
+                    row_width_hint: hint,
+                },
+                pre_ops,
+                post_ops,
+            }
+        }
         other => return Ok(Err(format!("unsupported rows composite {other:?}"))),
     };
     if let Err(reason) = attrs.ensure_empty() {
@@ -1035,7 +1683,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors);
+    let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     finalize_stage4_plan(
         req,
         target_sm,
@@ -1635,5 +2283,482 @@ mod tests {
             ..b300
         };
         assert!(matches!(plan_region(&hopper_fp4), Ok(PlanOutcome::Declined(_))));
+    }
+
+    #[test]
+    fn stage4_top_k_mask_prefix_scan_and_row_chain_roundtrip_and_rejections() {
+        let b300 = b300_target();
+
+        // 1. Streaming Top-K logit masking with indices + values + PDL.
+        let topk = plan_and_compile(
+            COMPOSITE_TOP_K_MASK,
+            vec![tensor(Dtype::Bf16, &[32, 4096], false)],
+            vec![
+                tensor(Dtype::Bf16, &[32, 4096], false),
+                tensor(Dtype::S32, &[32, 16], false),
+                tensor(Dtype::Bf16, &[32, 16], false),
+            ],
+            vec![
+                ("top_k", AttrValue::I64(16)),
+                ("emit_indices", AttrValue::Bool(true)),
+                ("emit_values", AttrValue::Bool(true)),
+                ("uses_pdl", AttrValue::Bool(true)),
+            ],
+        );
+        assert_eq!(topk.grid_dims, [32, 1, 1]);
+        assert!(topk.use_pdl);
+        assert_eq!(
+            topk.arg_bindings,
+            vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::Result(1),
+                KernelArgBinding::Result(2),
+                KernelArgBinding::ScalarU32(32),
+                KernelArgBinding::ScalarU32(4096),
+            ]
+        );
+
+        // 2. Hierarchical chunked affine prefix scan with carry-in, chunk totals, and PDL.
+        //    Default threads_per_block=256 -> tile_elems = 1024 -> 4096 / 1024 = 4 tiles.
+        let scan = plan_and_compile(
+            COMPOSITE_CHUNKED_PREFIX_SCAN,
+            vec![
+                tensor(Dtype::F32, &[8, 4096], false),
+                tensor(Dtype::F32, &[8, 4096], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::F32, &[8, 4], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[8, 4096], false),
+                tensor(Dtype::F32, &[8, 4096], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::F32, &[8, 4], false),
+            ],
+            vec![
+                ("op", AttrValue::Str("affine".into())),
+                ("emit_chunk_totals", AttrValue::Bool(true)),
+                ("has_carry_in", AttrValue::Bool(true)),
+                ("uses_pdl", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(scan.entry_symbol.starts_with("rime_rows_scan_affine_incl_fwd"));
+        assert!(scan.use_pdl);
+        assert_eq!(scan.grid_dims, [8, 4, 1]);
+
+        // 3. Composable row chain: residual add + tee aux out -> RMSNorm -> SiLU + scale + clamp.
+        let chain_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_CHAIN.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 1024], false),
+                tensor(Dtype::Bf16, &[64, 1024], false),
+                tensor(Dtype::Bf16, &[1024], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 1024], false),
+                tensor(Dtype::Bf16, &[64, 1024], false),
+            ],
+            attrs: vec![
+                ("reduce".into(), AttrValue::Str("rmsnorm".into())),
+                ("has_weight".into(), AttrValue::Bool(true)),
+                ("eps".into(), AttrValue::F64(1e-6)),
+                ("pre_ops".into(), AttrValue::Str("add_side:0;tee_aux_out:0".into())),
+                (
+                    "post_ops".into(),
+                    AttrValue::Str("silu;scale_const:0.5;clamp:-2.0,2.0".into()),
+                ),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(chain_plan) = plan_region(&chain_req).unwrap() else {
+            panic!("expected composable row_chain accepted on B300");
+        };
+        let (decoded, max_smem, sms) = Stage4RowsPlan::decode(&chain_plan.backend_config).unwrap();
+        assert_eq!(decoded.encode(max_smem, sms).unwrap(), chain_plan.backend_config);
+        let expected_pre = vec![RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)];
+        let expected_post = vec![
+            RowChainOp::Silu,
+            RowChainOp::ScaleConst(0.5_f32.to_bits()),
+            RowChainOp::Clamp {
+                lo_bits: (-2.0_f32).to_bits(),
+                hi_bits: (2.0_f32).to_bits(),
+            },
+        ];
+        let Stage4RowsPlan::RowChain {
+            spec: dec_spec,
+            pre_ops: dec_pre,
+            post_ops: dec_post,
+        } = decoded
+        else {
+            panic!("expected decoded Stage4RowsPlan::RowChain");
+        };
+        assert_eq!(dec_pre, expected_pre);
+        assert_eq!(dec_post, expected_post);
+        assert_eq!(
+            dec_spec.reduce,
+            RowChainReduce::RmsNorm {
+                has_weight: true,
+                weight_offset: false,
+            }
+        );
+
+        let chain_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: chain_plan.backend_config.clone(),
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 1024], true),
+                tensor(Dtype::Bf16, &[64, 1024], true),
+                tensor(Dtype::Bf16, &[1024], true),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 1024], true),
+                tensor(Dtype::Bf16, &[64, 1024], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        let mut expected_facts = RowHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        expected_facts.max_smem_bytes = expected_facts.max_smem_bytes.min(max_smem);
+        expected_facts.multiprocessors = sms;
+        let expected_ptx = emit_row_chain_ptx_with_facts(
+            dec_spec,
+            &expected_pre,
+            &expected_post,
+            expected_facts,
+        )
+        .unwrap()
+        .ptx_text;
+        assert_eq!(chain_compiled.payload, CompiledKernelPayload::Ptx(expected_ptx));
+        assert!(chain_compiled.use_pdl);
+        assert_eq!(chain_compiled.grid_dims, [64, 1, 1]);
+
+        // 4. Rejections: unused `eps` on `reduce="none"`, inverted clamp bounds, invalid typed
+        //    RXS4 encodes, AND malformed raw RXS4 wire bytes independently.
+        let bad_eps = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_CHAIN.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            attrs: vec![
+                ("reduce".into(), AttrValue::Str("none".into())),
+                ("eps".into(), AttrValue::F64(1e-5)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_eps).unwrap(), PlanOutcome::Declined(_)));
+
+        let bad_clamp = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_CHAIN.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            attrs: vec![("pre_ops".into(), AttrValue::Str("clamp:2.0,-1.0".into()))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_clamp).unwrap(), PlanOutcome::Declined(_)));
+
+        let bad_wire = Stage4RowsPlan::RowChain {
+            spec: RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::None,
+                num_sides: 0,
+                num_aux_outs: 0,
+                eps_bits: (1e-6_f32).to_bits(),
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 256,
+            },
+            pre_ops: Vec::new(),
+            post_ops: Vec::new(),
+        };
+        assert!(bad_wire.encode(232_448, 148).is_err());
+
+        // Unwritten aux output, zero top_k, and invalid PreSubRed/PreDivRed rejected at encode().
+        let unwritten_aux_wire = Stage4RowsPlan::RowChain {
+            spec: RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::None,
+                num_sides: 0,
+                num_aux_outs: 1,
+                eps_bits: 0,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 256,
+            },
+            pre_ops: Vec::new(),
+            post_ops: Vec::new(),
+        };
+        assert!(unwritten_aux_wire.encode(232_448, 148).is_err());
+
+        let zero_topk_wire = Stage4RowsPlan::TopKMask {
+            spec: TopKMaskSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                top_k: 0,
+                emit_indices: false,
+                emit_values: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+            },
+        };
+        assert!(zero_topk_wire.encode(232_448, 148).is_err());
+
+        let zero_router_wire = Stage4RowsPlan::Router {
+            spec: RouterSpec {
+                target_sm: TargetSm::Sm103a,
+                top_k: 0,
+                renormalize: true,
+                emit_counts: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+            },
+        };
+        assert!(zero_router_wire.encode(232_448, 148).is_err());
+
+        let bad_pre_red = Stage4RowsPlan::RowChain {
+            spec: RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::Max,
+                num_sides: 0,
+                num_aux_outs: 0,
+                eps_bits: 0,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 256,
+            },
+            pre_ops: vec![RowChainOp::PreSubRed],
+            post_ops: Vec::new(),
+        };
+        assert!(bad_pre_red.encode(232_448, 148).is_err());
+
+        let bad_none_red = Stage4RowsPlan::RowChain {
+            spec: RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::None,
+                num_sides: 0,
+                num_aux_outs: 0,
+                eps_bits: 0,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 256,
+            },
+            pre_ops: Vec::new(),
+            post_ops: vec![RowChainOp::PreDivRed],
+        };
+        assert!(bad_none_red.encode(232_448, 148).is_err());
+
+        // Malformed raw RXS4 wire bytes tested independently of typed encode():
+        // (a) valid TopKMask bytes mutated to top_k=0
+        let valid_topk_bytes = Stage4RowsPlan::TopKMask {
+            spec: TopKMaskSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                top_k: 16,
+                emit_indices: false,
+                emit_values: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+            },
+        }
+        .encode(232_448, 148)
+        .unwrap();
+        let mut raw_zero_topk = valid_topk_bytes;
+        // Header (4 magic + 4 abi + 2 sm + 4 smem + 4 sms = 18) + tag(1) + dtype(1) + flags(1) = 21
+        raw_zero_topk[21..25].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Stage4RowsPlan::decode(&raw_zero_topk).is_err());
+
+        let mut raw_zero_router = Stage4RowsPlan::Router {
+            spec: RouterSpec {
+                target_sm: TargetSm::Sm103a,
+                top_k: 8,
+                renormalize: true,
+                emit_counts: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+            },
+        }
+        .encode(232_448, 148)
+        .unwrap();
+        // Header (18) + tag(1) + flags(1) = 20
+        raw_zero_router[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Stage4RowsPlan::decode(&raw_zero_router).is_err());
+
+        // (b) valid RowChain bytes mutated so pre_ops carries tag 16 (PreSubRed) or untrusted huge op count
+        let valid_plain_bytes = Stage4RowsPlan::RowChain {
+            spec: RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::Max,
+                num_sides: 0,
+                num_aux_outs: 0,
+                eps_bits: 0,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: 256,
+            },
+            pre_ops: vec![RowChainOp::Silu],
+            post_ops: Vec::new(),
+        }
+        .encode(232_448, 148)
+        .unwrap();
+        // Tail layout: pre_count(2) + op(1) + post_count(2) -> op byte is at len - 3
+        let mut raw_pre_sub = valid_plain_bytes.clone();
+        let op_pos = raw_pre_sub.len() - 3;
+        raw_pre_sub[op_pos] = 16;
+        assert!(Stage4RowsPlan::decode(&raw_pre_sub).is_err());
+        let mut raw_huge_count = valid_plain_bytes;
+        let cnt_pos = raw_huge_count.len() - 5;
+        raw_huge_count[cnt_pos..cnt_pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(Stage4RowsPlan::decode(&raw_huge_count).is_err());
+
+        // 5. Positive coverage of BOTH `pre_sub_red` (tag 16) and `pre_div_red` (tag 17),
+        //    ordered infinite clamp endpoints (`clamp:0,inf`, `clamp:-inf,6`), and a 65-side
+        //    addition chain (69 ABI params, exceeding the removed 64-op ceiling).
+        let mut many_ops = vec![tensor(Dtype::Bf16, &[16, 256], false)];
+        let mut pre_expr = Vec::new();
+        let mut expected_many_pre = Vec::new();
+        for i in 0..65u8 {
+            many_ops.push(tensor(Dtype::Bf16, &[16, 256], false));
+            pre_expr.push(format!("add_side:{i}"));
+            expected_many_pre.push(RowChainOp::AddSide(i));
+        }
+        let centered_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_CHAIN.into(),
+            composite_version: 1,
+            target: b300,
+            operands: many_ops.clone(),
+            results: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            attrs: vec![
+                ("reduce".into(), AttrValue::Str("max".into())),
+                ("pre_ops".into(), AttrValue::Str(pre_expr.join(";"))),
+                ("post_ops".into(), AttrValue::Str("pre_sub_red;clamp:0,inf".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(centered_plan) = plan_region(&centered_req).unwrap() else {
+            panic!("expected 65-side max + pre_sub_red + clamp:0,inf row_chain accepted");
+        };
+        let (dec_c, smem_c, sms_c) = Stage4RowsPlan::decode(&centered_plan.backend_config).unwrap();
+        assert_eq!(dec_c.encode(smem_c, sms_c).unwrap(), centered_plan.backend_config);
+        let expected_c_post = vec![
+            RowChainOp::PreSubRed,
+            RowChainOp::Clamp {
+                lo_bits: (0.0_f32).to_bits(),
+                hi_bits: f32::INFINITY.to_bits(),
+            },
+        ];
+        let Stage4RowsPlan::RowChain {
+            spec: dec_c_spec,
+            pre_ops: dec_c_pre,
+            post_ops: dec_c_post,
+        } = dec_c
+        else {
+            panic!("expected decoded RowChain for 65-side centered chain");
+        };
+        assert_eq!(dec_c_pre, expected_many_pre);
+        assert_eq!(dec_c_post, expected_c_post);
+        let centered_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: centered_plan.backend_config,
+            target: b300,
+            operands: many_ops
+                .iter()
+                .map(|t| tensor(t.dtype, &t.dims, true))
+                .collect(),
+            results: vec![tensor(Dtype::Bf16, &[16, 256], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        let expected_c_ptx = emit_row_chain_ptx_with_facts(
+            dec_c_spec,
+            &expected_many_pre,
+            &expected_c_post,
+            expected_facts,
+        )
+        .unwrap()
+        .ptx_text;
+        assert_eq!(
+            centered_compiled.payload,
+            CompiledKernelPayload::Ptx(expected_c_ptx)
+        );
+
+        // Positive wire tag 17 (`pre_div_red`) + negative-infinity clamp (`clamp:-inf,6`).
+        let div_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_CHAIN.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            attrs: vec![
+                ("reduce".into(), AttrValue::Str("sum".into())),
+                ("post_ops".into(), AttrValue::Str("pre_div_red;clamp:-inf,6".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(div_plan) = plan_region(&div_req).unwrap() else {
+            panic!("expected sum + pre_div_red + clamp:-inf,6 row_chain accepted");
+        };
+        let (dec_d, smem_d, sms_d) = Stage4RowsPlan::decode(&div_plan.backend_config).unwrap();
+        assert_eq!(dec_d.encode(smem_d, sms_d).unwrap(), div_plan.backend_config);
+        let expected_d_post = vec![
+            RowChainOp::PreDivRed,
+            RowChainOp::Clamp {
+                lo_bits: f32::NEG_INFINITY.to_bits(),
+                hi_bits: (6.0_f32).to_bits(),
+            },
+        ];
+        let Stage4RowsPlan::RowChain {
+            spec: dec_d_spec,
+            pre_ops: dec_d_pre,
+            post_ops: dec_d_post,
+        } = dec_d
+        else {
+            panic!("expected decoded RowChain for pre_div_red");
+        };
+        assert!(dec_d_pre.is_empty());
+        assert_eq!(dec_d_post, expected_d_post);
+        let div_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: div_plan.backend_config,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[16, 256], true)],
+            results: vec![tensor(Dtype::Bf16, &[16, 256], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        let expected_d_ptx = emit_row_chain_ptx_with_facts(
+            dec_d_spec,
+            &[],
+            &expected_d_post,
+            expected_facts,
+        )
+        .unwrap()
+        .ptx_text;
+        assert_eq!(div_compiled.payload, CompiledKernelPayload::Ptx(expected_d_ptx));
     }
 }

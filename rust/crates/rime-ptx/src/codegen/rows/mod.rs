@@ -25,7 +25,9 @@ pub(crate) mod ptx_eval;
 pub mod quantize;
 pub mod scan;
 
-pub use chain::{RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts};
+pub use chain::{
+    RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, validate_row_chain_ops,
+};
 pub use norm::{
     emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_facts,
