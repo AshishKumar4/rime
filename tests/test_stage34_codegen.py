@@ -674,8 +674,30 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
     assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
+    # H100 grouped GEMM now dispatches natively to Hopper warp-specialized WGMMA + 3D TMA
+    # (`128x128`, 384 threads, `uses_tma=True`, `swizzle=b128`), and Blackwell B300 `M=64, N=192`
+    # applies `Tcgen05Rings64` `halves_swizzle` (`b64`, not `b128`).
     plan_h100_gmm = rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, kind="gmm", groups=8)
-    assert plan_h100_gmm["threads_per_block"] == 128 and (plan_h100_gmm["tile_m"], plan_h100_gmm["tile_n"]) == (64, 64)
+    assert plan_h100_gmm["threads_per_block"] == 384 and plan_h100_gmm["uses_tma"] is True
+    assert (plan_h100_gmm["tile_m"], plan_h100_gmm["tile_n"]) == (128, 128)
+    plan_b300_gmm = rime.codegen_plan_gemm_launch(
+        "sm_103a", 512, 256, 256, kind="gmm", gather_mode="rows", groups=8
+    )
+    assert plan_b300_gmm["tmem_columns"] > 0 and plan_b300_gmm["tmem_turns"] == 2 and plan_b300_gmm["uses_tma"] is True
+    plan_b300_tgmm = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4096, 256, 256, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4
+    )
+    assert plan_b300_tgmm["tmem_columns"] > 0 and plan_b300_tgmm["tmem_turns"] == 2
+    plan_halves = rime.codegen_plan_gemm_launch(
+        "sm_103a", 64, 192, 128, requested_tile_m=64, requested_tile_n=192, requested_tile_k=128
+    )
+    assert plan_halves["swizzle"] == "b64"
+    plan_gemv_unp = rime.codegen_plan_gemm_launch("sm_103a", 4, 2560, 5120, kind="gemv", persistent=False)
+    assert (plan_gemv_unp["tile_k"], plan_gemv_unp["tile_n"], plan_gemv_unp["threads_per_block"]) == (128, 16, 64)
+    plan_gemv_pair = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4, 5120, 2560, kind="gemv", epilogue="geglu", persistent=False
+    )
+    assert (plan_gemv_pair["tile_k"], plan_gemv_pair["tile_n"], plan_gemv_pair["threads_per_block"]) == (64, 16, 64)
 
     # Emit & validate Stage 4 dense, CLC, MXFP8/NVFP4, Hopper ping-pong, and MoE gmm/tgmm kernels.
     clc_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 512, 256, 256, epilogue="swiglu", uses_clc=True, uses_pdl=True)
@@ -729,9 +751,57 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
             "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", requested_tile_m=128
         ),
         rime.codegen_emit_stage4_gemm_ptx("sm_80", 137, 260, 65, epilogue="swiglu"),
+        rime.codegen_emit_stage4_gemm_ptx("sm_103a", 256, 256, 128, epilogue="geglu", uses_pdl=True),
+        rime.codegen_emit_grouped_gmm_ptx("sm_103a", 512, 256, 256, 8, epilogue="geglu", gathered_rows=False, uses_pdl=True),
+        rime.codegen_emit_grouped_gmm_ptx("sm_90a", 512, 256, 256, 8, epilogue="swiglu", gathered_rows=True),
+        rime.codegen_emit_grouped_tgmm_ptx("sm_90a", 1024, 128, 128, 4, gathered_steps=True),
+        rime.codegen_emit_splitk_gemv_ptx("sm_103a", 4, 2560, 5120, output_dtype="bf16", uses_pdl=True),
+        rime.codegen_emit_splitk_gemv_ptx(
+            "sm_103a", 4, 5120, 2560, epilogue="swiglu", groups=8, routed=True, round_pre_act=True, output_dtype="f8e4m3"
+        ),
+        rime.codegen_emit_splitk_gemv_ptx(
+            "sm_103a", 4, 5120, 2560, epilogue="geglu", merge=True, round_pre_act=True, output_dtype="bf16"
+        ),
+        rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, has_bias=True, round_logits=True, emit_best=True),
+        rime.codegen_emit_linear_ce_ptx("sm_90a", 128, 50257, 1024, has_bias=True, emit_best=True),
+        rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, merge=True, emit_best=True),
+        rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, merge=True, accurate=True, emit_best=True),
         gmm_k,
         tgmm_k,
     ]
+    assert "ex2.approx.ftz.f32" in kernels[-4]["ptx_text"]
+    assert "ex2.approx.f32" in kernels[-3]["ptx_text"]
+    assert "lg2.approx.f32" in kernels[-3]["ptx_text"]
+    with pytest.raises(ValueError):
+        rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, merge=True, has_bias=True)
+    with pytest.raises(ValueError):
+        rime.codegen_emit_linear_ce_ptx("sm_103a", 128, 151936, 2560, merge=True, round_logits=True)
+    assert gmm_k["tmem_columns"] > 0 and gmm_k["uses_tma"] is True
+    assert tgmm_k["tmem_columns"] > 0
+    hook_fwd = rime.codegen_emit_gemm_hook_epilogue_ptx(
+        "sm_103a",
+        [{"op": "round_to", "io_dtype": "bf16"}, {"op": "bias_col", "side": 0}, {"op": "silu"}],
+        out_dtype="bf16",
+        cotangent_dtype="bf16",
+        num_sides=1,
+    )
+    assert hook_fwd["read_rounded_alone"] is True and hook_fwd["passes_cotangent_narrow"] is True
+    hook_vjp = rime.codegen_emit_gemm_hook_epilogue_ptx(
+        "sm_103a",
+        [{"op": "gated_mul", "gate_act": "gelu", "pre_round": "bf16"}, {"op": "scale_const", "scale": 0.5}],
+        out_dtype="bf16",
+        cotangent_dtype="bf16",
+        backward=True,
+    )
+    assert hook_vjp["read_rounded_alone"] is True and hook_vjp["accumulators"] == 2
+    assert (
+        rime.codegen_validate_generated_ptx(hook_fwd["ptx_text"], hook_fwd["symbol"], hook_fwd["abi_spec"])[0]
+        == hook_fwd["ptx_blake3"]
+    )
+    assert (
+        rime.codegen_validate_generated_ptx(hook_vjp["ptx_text"], hook_vjp["symbol"], hook_vjp["abi_spec"])[0]
+        == hook_vjp["ptx_blake3"]
+    )
     assert kernels[5]["ptx_version"] == (8, 4)
     assert not kernels[6]["uses_tma"]
     assert not kernels[11]["uses_tma"]

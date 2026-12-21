@@ -16,9 +16,10 @@ use crate::codegen::abi::{
 use crate::codegen::gemm::epilogue::{
     TileRowSource, emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_rowmajor_tile_to_smem,
-    emit_tcgen05_unit_scale_panels, emit_thread_block_quantize_store, resolve_gemm_ptx_version,
-    tcgen05_sfb_panel_chunks,
+    emit_tcgen05_unit_scale_panels, emit_thread_block_quantize_store, format_hopper_wgmma_ss_inst,
+    legalize_gemm_isa_request, tcgen05_sfb_panel_chunks,
 };
+use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan, derive_gemm_tma_box_mn,
@@ -29,10 +30,23 @@ use crate::codegen::ir::{
     encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_smem_desc,
     hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, legalize_nvidia_request};
+use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::emit_gate_act_f32;
 use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
+
+fn emit_gated_act_f32(
+    body: &mut Vec<String>,
+    epilogue: GemmEpilogue,
+    src: &str,
+    dst: &str,
+    accurate: bool,
+) {
+    match epilogue {
+        GemmEpilogue::GegluPacked => emit_gelu_f32(body, src, dst, None, accurate),
+        _ => emit_gate_act_f32(body, src, dst, None, GateActivation::Silu, accurate),
+    }
+}
 
 /// Complete Stage 4 dense/persistent GEMM lowering request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +295,7 @@ fn build_stage4_gemm_abi_and_params(
     }
 
     // Optional epilogue side inputs (`bias[N]`, `residual[M, N_out]`, `acc_in[M, N_out]`).
-    let is_swiglu = matches!(req.epilogue, GemmEpilogue::SwigluPacked);
+    let is_swiglu = req.epilogue.is_gated_packed();
     let out_n_dim = if is_swiglu {
         DimConstraint::DivArgDim { arg: 1, dim: 0, div: 2 }
     } else {
@@ -582,7 +596,7 @@ fn build_stage4_blackwell_tcgen05(
         }
     };
     let single_tmem_cols = plan.tmem_columns / plan.tmem_turns.max(1);
-    let is_swiglu = matches!(req.epilogue, GemmEpilogue::SwigluPacked);
+    let is_swiglu = req.epilogue.is_gated_packed();
     let per_subtile_scales = is_block_scaled_tc && matches!(req.dtype, MmaDType::NvFp4) && k_subtiles > 1;
 
     let mut body = Vec::with_capacity(512);
@@ -1392,7 +1406,7 @@ fn build_stage4_blackwell_tcgen05(
                     for c in 0..8u32 {
                         let g_reg = format!("%f{}", q * 8 + c);
                         let u_reg = format!("%f{}", base_u + c);
-                        emit_gate_act_f32(&mut body, &g_reg, "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
+                        emit_gated_act_f32(&mut body, req.epilogue, &g_reg, "%f_ep_tmp", req.accurate);
                         body.push(format!("mul.f32 {g_reg}, %f_ep_tmp, {u_reg};"));
                     }
                 }
@@ -1444,7 +1458,7 @@ fn build_stage4_blackwell_tcgen05(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_EPSW_{p}_{ch}_{c};"));
-                    emit_gate_act_f32(&mut body, &format!("%f{c}"), "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
+                    emit_gated_act_f32(&mut body, req.epilogue, &format!("%f{c}"), "%f_ep_tmp", req.accurate);
                     body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f{};", 8 + c));
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
                     body.push(format!("L_EPSW_{p}_{ch}_{c}:"));
@@ -1469,7 +1483,7 @@ fn build_stage4_blackwell_tcgen05(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_EPSWT_{p}_{c};"));
-                    emit_gate_act_f32(&mut body, &format!("%f{c}"), "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
+                    emit_gated_act_f32(&mut body, req.epilogue, &format!("%f{c}"), "%f_ep_tmp", req.accurate);
                     body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f{};", 8 + c));
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
                     body.push(format!("L_EPSWT_{p}_{c}:"));
@@ -1687,7 +1701,7 @@ fn build_stage4_blackwell_tcgen05(
             &[
                 "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_rs",
                 "%f_cs", "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qdec",
-                "%f_qden", "%f_qodd",
+                "%f_qden", "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -1745,7 +1759,7 @@ fn build_stage4_hopper_wgmma(
     let n_acc_regs = wgmma_n / 2;
     let n_groups = wgmma_n / 8;
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    let is_swiglu = matches!(req.epilogue, GemmEpilogue::SwigluPacked);
+    let is_swiglu = req.epilogue.is_gated_packed();
 
     let mut body = Vec::with_capacity(416);
     body.push("// Stage 4 Hopper warp-specialized persistent/ping-pong WGMMA GEMM".into());
@@ -1998,7 +2012,6 @@ fn build_stage4_hopper_wgmma(
         }
     }
     body.push("wgmma.fence.sync.aligned;".into());
-    let dt = req.dtype.ptx_elem();
     let acc_list: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     for ks in 0..k_subtiles {
         let a_sub_off = tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks);
@@ -2016,15 +2029,14 @@ fn build_stage4_hopper_wgmma(
         body.push(format!("or.b64 %rd_da, %rd_da, {desc_template};"));
         body.push("cvt.u64.u32 %rd_db, %r_db;".into());
         body.push(format!("or.b64 %rd_db, %rd_db, {desc_template};"));
-        let wgmma_op = match req.dtype {
-            MmaDType::Bf16 | MmaDType::F16 => format!(
-                "wgmma.mma_async.sync.aligned.m64n{wgmma_n}k{wk}.f32.{dt}.{dt} {{{acc_list}}}, %rd_da, %rd_db, 1, 1, 1, 0, 0;"
-            ),
-            _ => format!(
-                "wgmma.mma_async.sync.aligned.m64n{wgmma_n}k{wk}.f32.{dt}.{dt} {{{acc_list}}}, %rd_da, %rd_db, 1, 1, 1;"
-            ),
-        };
-        body.push(wgmma_op);
+        body.push(format_hopper_wgmma_ss_inst(
+            req.dtype,
+            wgmma_n,
+            wk,
+            &acc_list,
+            "%rd_da",
+            "%rd_db",
+        ));
     }
     body.push("wgmma.commit_group.sync.aligned;".into());
     body.push("wgmma.wait_group.sync.aligned 0;".into());
@@ -2139,7 +2151,7 @@ fn build_stage4_hopper_wgmma(
             for sub in 0..4u32 {
                 let gr = format!("%f{}", gb + sub);
                 let ur = format!("%f{}", ub + sub);
-                emit_gate_act_f32(&mut body, &gr, "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
+                emit_gated_act_f32(&mut body, req.epilogue, &gr, "%f_ep_tmp", req.accurate);
                 body.push(format!("mul.f32 {gr}, %f_ep_tmp, {ur};"));
             }
         }
@@ -2159,7 +2171,10 @@ fn build_stage4_hopper_wgmma(
                 r1_regs.push(format!("%f{}", br + 2));
                 r1_regs.push(format!("%f{}", br + 3));
             }
-            if !matches!(req.epilogue, GemmEpilogue::Plain | GemmEpilogue::SwigluPacked) {
+            if !matches!(
+                req.epilogue,
+                GemmEpilogue::Plain | GemmEpilogue::SwigluPacked | GemmEpilogue::GegluPacked
+            ) {
                 for (row_reg, rok, regs, rtag) in [
                     ("%r_gr0", "%p_r0_ok", &r0_regs, "r0"),
                     ("%r_gr1", "%p_r1_ok", &r1_regs, "r1"),
@@ -2315,7 +2330,7 @@ fn build_stage4_hopper_wgmma(
             PtxType::F32,
             &[
                 "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_rs0", "%f_rs1",
-                "%f_cs", "%f_qinv", "%f_qsc",
+                "%f_cs", "%f_qinv", "%f_qsc", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -2375,7 +2390,7 @@ fn build_stage4_mma_sync(
     let warp_n = (plan.tile_n / 2).max(8);
     let warp_m_bytes = warp_m * atom_bytes;
     let warp_n_bytes = warp_n * atom_bytes;
-    let is_swiglu = matches!(req.epilogue, GemmEpilogue::SwigluPacked);
+    let is_swiglu = req.epilogue.is_gated_packed();
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     let is_block_scaled_in = matches!(
@@ -2885,7 +2900,7 @@ fn build_stage4_mma_sync(
                 for sub in 0..4u32 {
                     let gr = format!("%f{}", gb + sub);
                     let ur = format!("%f{}", ub + sub);
-                    emit_gate_act_f32(&mut body, &gr, "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
+                    emit_gated_act_f32(&mut body, req.epilogue, &gr, "%f_ep_tmp", req.accurate);
                     body.push(format!("mul.f32 {gr}, %f_ep_tmp, {ur};"));
                 }
             }
@@ -2906,7 +2921,10 @@ fn build_stage4_mma_sync(
                     r1_regs.push(format!("%f{}", fb + 2));
                     r1_regs.push(format!("%f{}", fb + 3));
                 }
-                if !matches!(req.epilogue, GemmEpilogue::Plain | GemmEpilogue::SwigluPacked) {
+                if !matches!(
+                req.epilogue,
+                GemmEpilogue::Plain | GemmEpilogue::SwigluPacked | GemmEpilogue::GegluPacked
+            ) {
                     for (row_reg, rok, regs, rtag) in [
                         ("%r_gr0", "%p_r0_ok", &r0_regs, "r0"),
                         ("%r_gr1", "%p_r1_ok", &r1_regs, "r1"),
@@ -3070,7 +3088,7 @@ fn build_stage4_mma_sync(
                 "%f_p0", "%f_p1", "%f_p2", "%f_p3", "%f_rs0", "%f_rs1", "%f_cs0", "%f_cs1",
                 "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
                 "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qdec", "%f_qden",
-                "%f_qodd",
+                "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
     ];
@@ -3129,36 +3147,17 @@ pub fn emit_stage4_gemm_ptx_with_facts(
 
     let uses_tcgen05 = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && (uses_tma || spec.req.dtype.is_block_scaled_fp4());
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.req.dtype,
-        tile_m: plan.tile_m,
-        tile_n: plan.tile_n,
-        tile_k: plan.tile_k,
-        stages: plan.stages,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        cluster_ctas: plan.cluster_ctas,
-        allow_nonportable_cluster: false,
-        uses_tma,
-        uses_mma: uses_tcgen05
-            || uses_tma
-            || matches!(
-                plan.family,
-                NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
-            ),
-        uses_cta_group_2: plan.uses_cta_group_2,
-        uses_clc: plan.uses_clc,
-        uses_pdl: spec.req.uses_pdl,
+    let exec_family = if uses_tcgen05 {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem
+    } else if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) && uses_tma {
+        NvidiaIsaFamily::HopperWgmmaTma
+    } else if matches!(plan.family, NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+        NvidiaIsaFamily::BlackwellConsumerMmaTma
+    } else {
+        NvidiaIsaFamily::AmpereAdaMmaSync
     };
-    let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
-    isa_plan.ptx_version = resolve_gemm_ptx_version(
-        spec.target_sm,
-        isa_plan.ptx_version,
-        spec.req.dtype,
-        spec.req.output_dtype,
-    );
+    let isa_plan =
+        legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, uses_tma)?;
     let (params, mut formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, uses_tma)?;
 
     let kernel = if uses_tcgen05 {

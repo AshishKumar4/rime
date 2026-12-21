@@ -30,9 +30,12 @@
 --start-from=rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns
 --start-from=rime_ptx::codegen::gemm::plan::derive_planar_snake_band
 --start-from=rime_ptx::codegen::gemm::plan::derive_tgmm_splits
+--start-from=rime_ptx::codegen::gemm::plan::derive_gemv_splits
 --start-from=rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget
 --start-from=rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales
+--start-from=rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle
 --start-from=rime_ptx::codegen::gemm::plan::derive_gemm_swizzle
+--start-from=rime_ptx::codegen::gemm::plan::derive_gemm_swizzle_for_tile
 --start-from=rime_ptx::codegen::gemm::plan::derive_gemm_plan
 --start-from=rime_ptx::codegen::attention::plan::derive_attention_gqa_ratio
 --start-from=rime_ptx::codegen::attention::plan::validate_paged_kv_alignment

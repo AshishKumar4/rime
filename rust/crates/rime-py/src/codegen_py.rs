@@ -21,10 +21,12 @@ use rime_ptx::codegen::attention::{
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind,
-    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec,
-    derive_gemm_plan, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
-    emit_grouped_tgmm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHardwareFacts,
+    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, derive_gemm_plan,
+    derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx,
+    emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
     emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
@@ -1735,6 +1737,318 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+/// Emits Stage 4 skinny-M / decode Split-K GEMV (`merge=False`) or companion merge (`merge=True`)
+/// with `(block_k=128, block_n=16, 2 warps)` unpaired / `(block_k=64, block_n=16, 2 warps)` paired
+/// `SwiGLU`/`GeGLU`, `LDG.E.128` coalescing, routed active-expert banks, exact compute-dtype
+/// pre-activation rounding, and direct narrow-dtype stores.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    m,
+    n,
+    k,
+    *,
+    io_dtype="bf16",
+    output_dtype="bf16",
+    epilogue="plain",
+    groups=1,
+    routed=false,
+    merge=false,
+    round_pre_act=false,
+    accumulate=false,
+    uses_pdl=false,
+    accurate=false,
+    requested_tile_k=0,
+    requested_splits=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_splitk_gemv_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    m: u32,
+    n: u32,
+    k: u32,
+    io_dtype: &str,
+    output_dtype: &str,
+    epilogue: &str,
+    groups: u32,
+    routed: bool,
+    merge: bool,
+    round_pre_act: bool,
+    accumulate: bool,
+    uses_pdl: bool,
+    accurate: bool,
+    requested_tile_k: u32,
+    requested_splits: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let req = build_gemm_plan_request(
+        if merge { "gemv_merge" } else { "gemv" },
+        match io {
+            ReductionIoDType::Bf16 => "bf16",
+            ReductionIoDType::F16 => "f16",
+            ReductionIoDType::F32 => "tf32",
+        },
+        output_dtype,
+        epilogue,
+        "none",
+        if routed { "rows" } else { "none" },
+        m,
+        n,
+        k,
+        groups,
+        accumulate,
+        false,
+        false,
+        uses_pdl,
+        false,
+        accurate,
+        0,
+        0,
+        requested_tile_k,
+        0,
+    )?;
+    let spec = SplitKGemvSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req,
+        round_pre_act,
+        requested_splits,
+    };
+    let generated = if merge {
+        emit_splitk_gemv_merge_ptx(spec)
+    } else {
+        emit_splitk_gemv_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("splitk gemv codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits Stage 4 vocab-tiled fused `linear_ce` forward (`merge=False`) or deterministic merge
+/// (`merge=True`) across `sm_80`..`sm_120a` (Blackwell TMEM zero-shuffle / Hopper WGMMA / SM120-Ampere).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    m,
+    v,
+    k,
+    *,
+    dtype="bf16",
+    has_bias=false,
+    round_logits=false,
+    emit_best=false,
+    merge=false,
+    uses_pdl=false,
+    accurate=false,
+    requested_tile_m=0,
+    requested_tile_n=0,
+    requested_tile_k=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_linear_ce_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    m: u32,
+    v: u32,
+    k: u32,
+    dtype: &str,
+    has_bias: bool,
+    round_logits: bool,
+    emit_best: bool,
+    merge: bool,
+    uses_pdl: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    if merge && (has_bias || round_logits) {
+        return Err(val_err(
+            "linear_ce merge=True does not accept has_bias or round_logits",
+        ));
+    }
+    let req = build_gemm_plan_request(
+        if merge { "linear_ce_merge" } else { "linear_ce" },
+        dtype,
+        "f32",
+        if has_bias { "bias" } else { "plain" },
+        "none",
+        "none",
+        m,
+        v,
+        k,
+        1,
+        false,
+        false,
+        false,
+        uses_pdl,
+        false,
+        accurate,
+        requested_tile_m,
+        requested_tile_n,
+        requested_tile_k,
+        0,
+    )?;
+    let spec = LinearCeSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        req,
+        round_logits,
+        emit_best,
+    };
+    let generated = if merge {
+        emit_linear_ce_merge_ptx(spec)
+    } else {
+        emit_linear_ce_fwd_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("linear_ce codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+fn parse_hook_ops(raw: &Bound<'_, PyList>) -> PyResult<Vec<GemmHookOp>> {
+    let mut ops = Vec::with_capacity(raw.len());
+    for item in raw.iter() {
+        let d = item
+            .downcast::<PyDict>()
+            .map_err(|_| val_err("each hook op must be a dict with 'op' key"))?;
+        let kind: String = d
+            .get_item("op")?
+            .ok_or_else(|| val_err("hook op dict missing 'op'"))?
+            .extract()?;
+        let op = match kind.as_str() {
+            "scale_const" => {
+                let s: f32 = d
+                    .get_item("scale")?
+                    .ok_or_else(|| val_err("scale_const requires 'scale' float"))?
+                    .extract()?;
+                GemmHookOp::ScaleConst { scale_bits: s.to_bits() }
+            }
+            "bias_col" => {
+                let idx: u8 = d
+                    .get_item("side")?
+                    .ok_or_else(|| val_err("bias_col requires 'side' index"))?
+                    .extract()?;
+                GemmHookOp::BiasCol { side_idx: idx }
+            }
+            "residual_add" => {
+                let idx: u8 = d
+                    .get_item("side")?
+                    .ok_or_else(|| val_err("residual_add requires 'side' index"))?
+                    .extract()?;
+                let dt_str: String = match d.get_item("io_dtype")? {
+                    Some(v) => v.extract()?,
+                    None => "f32".into(),
+                };
+                GemmHookOp::ResidualAdd {
+                    side_idx: idx,
+                    io_dtype: parse_io_dtype(&dt_str)?,
+                }
+            }
+            "row_scale" => {
+                let idx: u8 = d
+                    .get_item("side")?
+                    .ok_or_else(|| val_err("row_scale requires 'side' index"))?
+                    .extract()?;
+                GemmHookOp::RowScale { side_idx: idx }
+            }
+            "col_scale" => {
+                let idx: u8 = d
+                    .get_item("side")?
+                    .ok_or_else(|| val_err("col_scale requires 'side' index"))?
+                    .extract()?;
+                GemmHookOp::ColScale { side_idx: idx }
+            }
+            "round_to" => {
+                let dt_str: String = d
+                    .get_item("io_dtype")?
+                    .ok_or_else(|| val_err("round_to requires 'io_dtype'"))?
+                    .extract()?;
+                GemmHookOp::RoundTo {
+                    io_dtype: parse_io_dtype(&dt_str)?,
+                }
+            }
+            "silu" => GemmHookOp::Silu,
+            "gelu" => GemmHookOp::Gelu,
+            "sigmoid" => GemmHookOp::Sigmoid,
+            "relu_sq" => GemmHookOp::ReluSq,
+            "gated_mul" => {
+                let act_str: String = match d.get_item("gate_act")? {
+                    Some(v) => v.extract()?,
+                    None => "silu".into(),
+                };
+                let gate_act = match act_str.as_str() {
+                    "silu" => GemmGateActivation::Silu,
+                    "gelu" => GemmGateActivation::Gelu,
+                    "sigmoid" => GemmGateActivation::Sigmoid,
+                    other => return Err(val_err(format!("unknown gate_act {other:?}"))),
+                };
+                let pre_round = match d.get_item("pre_round")? {
+                    Some(v) if !v.is_none() => {
+                        let s: String = v.extract()?;
+                        Some(parse_io_dtype(&s)?)
+                    }
+                    _ => None,
+                };
+                GemmHookOp::GatedMul { gate_act, pre_round }
+            }
+            other => return Err(val_err(format!("unknown GEMM hook op {other:?}"))),
+        };
+        ops.push(op);
+    }
+    Ok(ops)
+}
+
+/// Emits a composable Stage 4 GEMM epilogue chain (`backward=False`) or its symbolically derived
+/// reverse-mode VJP kernel (`backward=True`), returning the kernel dict plus `read_rounded_alone`
+/// and `passes_cotangent_narrow` storage analysis flags.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    ops,
+    *,
+    out_dtype="bf16",
+    cotangent_dtype="bf16",
+    num_sides=0,
+    backward=false,
+    accurate=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_gemm_hook_epilogue_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    ops: &Bound<'_, PyList>,
+    out_dtype: &str,
+    cotangent_dtype: &str,
+    num_sides: u8,
+    backward: bool,
+    accurate: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let parsed_ops = parse_hook_ops(ops)?;
+    let out_io = parse_io_dtype(out_dtype)?;
+    let cot_io = parse_io_dtype(cotangent_dtype)?;
+    let spec = GemmHookKernelSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        ops: parsed_ops,
+        out_dtype: out_io,
+        cotangent_dtype: cot_io,
+        num_sides,
+        accurate,
+        uses_pdl,
+    };
+    let (generated, vjp) = if backward {
+        emit_gemm_hook_epilogue_vjp_ptx(&spec)
+    } else {
+        emit_gemm_hook_epilogue_ptx(&spec)
+    }
+    .map_err(|err| val_err(format!("gemm hook codegen rejected: {err:?}")))?;
+    let d = kernel_to_py(py, &generated)?;
+    d.set_item("read_rounded_alone", vjp.read_rounded_alone)?;
+    d.set_item("passes_cotangent_narrow", vjp.passes_cotangent_narrow)?;
+    d.set_item("accumulators", vjp.accumulators)?;
+    Ok(d)
+}
+
 fn parse_attention_schedule_kind(s: &str) -> PyResult<AttentionScheduleKind> {
     AttentionScheduleKind::from_str_name(s).map_err(val_err)
 }
@@ -2298,6 +2612,9 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_stage4_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_grouped_gmm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_grouped_tgmm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_splitk_gemv_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_linear_ce_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_gemm_hook_epilogue_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_attention_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_flash_decode_ptx, m)?)?;

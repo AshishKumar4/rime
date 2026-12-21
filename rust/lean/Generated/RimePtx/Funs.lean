@@ -2077,7 +2077,7 @@ def codegen.attention.plan.check_prefill_caps
                 else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 776:0-796:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 904:0-924:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -2373,8 +2373,14 @@ def codegen.attention.plan.derive_attention_plan
 @[global_simps, irreducible]
 def codegen.gemm.plan.GEMM_MAX_STAGES : Std.U32 := 6#u32
 
+/-- [rime_ptx::codegen::gemm::plan::GEMV_MAX_SPLITS]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 24:0-24:36
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.gemm.plan.GEMV_MAX_SPLITS : Std.U32 := 16#u32
+
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmOutputDType}::is_block_quant]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 68:4-70:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 76:4-78:5
     Visibility: public -/
 def codegen.gemm.plan.GemmOutputDType.is_block_quant
   (self : codegen.gemm.plan.GemmOutputDType) : Result Bool := do
@@ -2386,8 +2392,24 @@ def codegen.gemm.plan.GemmOutputDType.is_block_quant
   | codegen.gemm.plan.GemmOutputDType.MxFp8 => ok true
   | codegen.gemm.plan.GemmOutputDType.NvFp4 => ok true
 
+/-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmEpilogue}::is_gated_packed]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 120:4-122:5
+    Visibility: public -/
+def codegen.gemm.plan.GemmEpilogue.is_gated_packed
+  (self : codegen.gemm.plan.GemmEpilogue) : Result Bool := do
+  match self with
+  | codegen.gemm.plan.GemmEpilogue.Plain => ok false
+  | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+  | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+  | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+  | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+  | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+  | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+  | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok true
+  | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok true
+
 /-- [rime_ptx::codegen::gemm::plan::next_tmem_pow2]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 272:0-287:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 287:0-302:1
     Visibility: public -/
 def codegen.gemm.plan.next_tmem_pow2
   (cols : Std.U32) :
@@ -2417,7 +2439,7 @@ def codegen.gemm.plan.next_tmem_pow2
             else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 293:0-317:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 308:0-332:1
     Visibility: public -/
 def codegen.gemm.plan.derive_blackwell_tmem_turns
   (tile_n : Std.U32) (needs_tmem_scales : Bool) (max_tmem_cols : Std.U32) :
@@ -2474,7 +2496,7 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_planar_snake_band]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 324:0-357:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 339:0-372:1
     Visibility: public -/
 def codegen.gemm.plan.derive_planar_snake_band
   (tiles_m : Std.U32) (tiles_n : Std.U32) (active_ctas : Std.U32)
@@ -2520,7 +2542,7 @@ def codegen.gemm.plan.derive_planar_snake_band
         else ok desired
 
 /-- [rime_ptx::codegen::gemm::plan::derive_tgmm_splits]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 361:0-393:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 376:0-408:1
     Visibility: public -/
 def codegen.gemm.plan.derive_tgmm_splits
   (groups : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32)
@@ -2612,8 +2634,202 @@ def codegen.gemm.plan.derive_tgmm_splits
                        then ok 2#u32
                        else ok 1#u32
 
+/-- [rime_ptx::codegen::gemm::plan::derive_gemv_splits]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 413:0-462:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_gemv_splits
+  (m : Std.U32) (out_n : Std.U32) (k : Std.U32) (block_k : Std.U32)
+  (block_n : Std.U32) (multiprocessors : Std.U32) (paired : Bool) :
+  Result Std.U32
+  := do
+  if m = 0#u32
+  then ok 1#u32
+  else
+    if out_n = 0#u32
+    then ok 1#u32
+    else
+      if k = 0#u32
+      then ok 1#u32
+      else
+        if block_k = 0#u32
+        then ok 1#u32
+        else
+          if block_n = 0#u32
+          then ok 1#u32
+          else
+            if multiprocessors = 0#u32
+            then ok 1#u32
+            else
+              let i ← out_n - 1#u32
+              let i1 ← i / block_n
+              let n_tiles ← i1 + 1#u32
+              let i2 ← k - 1#u32
+              let i3 ← i2 / block_k
+              let k_steps ← i3 + 1#u32
+              if k_steps < 2#u32
+              then ok 1#u32
+              else
+                let i4 ← lift (UScalar.cast .U64 m)
+                let i5 ← lift (UScalar.cast .U64 n_tiles)
+                let blocks ← i4 * i5
+                let i6 ← lift (UScalar.cast .U64 multiprocessors)
+                let target ← i6 * 4#u64
+                if blocks >= target
+                then ok 1#u32
+                else
+                  let mult ← if paired
+                               then ok 8#u64
+                               else ok 4#u64
+                  let i7 ← lift (UScalar.cast .U64 m)
+                  let i8 ← lift (UScalar.cast .U64 out_n)
+                  let i9 ← i7 * i8
+                  let o ← lift (U64.checked_mul i9 mult)
+                  match o with
+                  | none => ok 1#u32
+                  | some v =>
+                    let max_by_l2 ←
+                      if v >= 4#u64
+                      then 16777216#u64 / v
+                      else
+                        ok (UScalar.cast .U64
+                          codegen.gemm.plan.GEMV_MAX_SPLITS)
+                    let i10 ← lift (UScalar.cast .U64 k_steps)
+                    let limit ←
+                      if i10 < max_by_l2
+                      then ok (UScalar.cast .U64 k_steps)
+                      else ok max_by_l2
+                    if limit >= 16#u64
+                    then
+                      let o1 ← lift (U64.checked_mul blocks 16#u64)
+                      let b ←
+                        match o1 with
+                        | none => ok false
+                        | some v1 =>
+                          do
+                          let i11 ← target * 2#u64
+                          if v1 <= i11
+                          then ok true
+                          else ok false
+                      if b
+                      then ok 16#u32
+                      else
+                        if limit >= 8#u64
+                        then
+                          let o2 ← lift (U64.checked_mul blocks 8#u64)
+                          let b1 ←
+                            match o2 with
+                            | none => ok false
+                            | some v1 =>
+                              do
+                              let i11 ← target * 2#u64
+                              if v1 <= i11
+                              then ok true
+                              else ok false
+                          if b1
+                          then ok 8#u32
+                          else
+                            if limit >= 4#u64
+                            then
+                              let o3 ← lift (U64.checked_mul blocks 4#u64)
+                              let b2 ←
+                                match o3 with
+                                | none => ok false
+                                | some v1 =>
+                                  do
+                                  let i11 ← target * 2#u64
+                                  if v1 <= i11
+                                  then ok true
+                                  else ok false
+                              if b2
+                              then ok 4#u32
+                              else
+                                if limit >= 2#u64
+                                then ok 2#u32
+                                else ok 1#u32
+                            else if limit >= 2#u64
+                                 then ok 2#u32
+                                 else ok 1#u32
+                        else
+                          if limit >= 4#u64
+                          then
+                            let o2 ← lift (U64.checked_mul blocks 4#u64)
+                            let b1 ←
+                              match o2 with
+                              | none => ok false
+                              | some v1 =>
+                                do
+                                let i11 ← target * 2#u64
+                                if v1 <= i11
+                                then ok true
+                                else ok false
+                            if b1
+                            then ok 4#u32
+                            else if limit >= 2#u64
+                                 then ok 2#u32
+                                 else ok 1#u32
+                          else if limit >= 2#u64
+                               then ok 2#u32
+                               else ok 1#u32
+                    else
+                      if limit >= 8#u64
+                      then
+                        let o1 ← lift (U64.checked_mul blocks 8#u64)
+                        let b ←
+                          match o1 with
+                          | none => ok false
+                          | some v1 =>
+                            do
+                            let i11 ← target * 2#u64
+                            if v1 <= i11
+                            then ok true
+                            else ok false
+                        if b
+                        then ok 8#u32
+                        else
+                          if limit >= 4#u64
+                          then
+                            let o2 ← lift (U64.checked_mul blocks 4#u64)
+                            let b1 ←
+                              match o2 with
+                              | none => ok false
+                              | some v1 =>
+                                do
+                                let i11 ← target * 2#u64
+                                if v1 <= i11
+                                then ok true
+                                else ok false
+                            if b1
+                            then ok 4#u32
+                            else if limit >= 2#u64
+                                 then ok 2#u32
+                                 else ok 1#u32
+                          else if limit >= 2#u64
+                               then ok 2#u32
+                               else ok 1#u32
+                      else
+                        if limit >= 4#u64
+                        then
+                          let o1 ← lift (U64.checked_mul blocks 4#u64)
+                          let b ←
+                            match o1 with
+                            | none => ok false
+                            | some v1 =>
+                              do
+                              let i11 ← target * 2#u64
+                              if v1 <= i11
+                              then ok true
+                              else ok false
+                          if b
+                          then ok 4#u32
+                          else if limit >= 2#u64
+                               then ok 2#u32
+                               else ok 1#u32
+                        else if limit >= 2#u64
+                             then ok 2#u32
+                             else ok 1#u32
+
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 399:0-495:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 468:0-564:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_stage_budget
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -2861,7 +3077,7 @@ def codegen.gemm.plan.derive_gemm_stage_budget
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_dims_groups]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 497:0-528:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 566:0-603:1 -/
 def codegen.gemm.plan.check_gemm_dims_groups
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -2900,6 +3116,14 @@ def codegen.gemm.plan.check_gemm_dims_groups
                   ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
                 | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                   ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                  ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                  ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                  ok (codegen.gemm.plan.GemmKernelKind.LinearCe, true)
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                  ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, true)
               if b2
               then
                 if req.groups != 1#u32
@@ -2924,6 +3148,10 @@ def codegen.gemm.plan.check_gemm_dims_groups
                   | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                   | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
                   | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+                  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
                 if b3
                 then
                   let b4 ←
@@ -2965,6 +3193,14 @@ def codegen.gemm.plan.check_gemm_dims_groups
                 ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
               | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
                 ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                ok (codegen.gemm.plan.GemmKernelKind.LinearCe, true)
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, true)
             if b1
             then
               if req.groups != 1#u32
@@ -2988,6 +3224,10 @@ def codegen.gemm.plan.check_gemm_dims_groups
                 | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                 | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
                 | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
               if b2
               then
                 let b3 ←
@@ -3013,7 +3253,7 @@ def codegen.gemm.plan.check_gemm_dims_groups
                 else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_pdl]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 530:0-535:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 605:0-610:1 -/
 def codegen.gemm.plan.check_gemm_pdl
   (uses_pdl : Bool) (supports_pdl : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -3028,7 +3268,7 @@ def codegen.gemm.plan.check_gemm_pdl
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_clc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 537:0-542:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 612:0-617:1 -/
 def codegen.gemm.plan.check_gemm_clc
   (uses_clc : Bool) (supports_clc : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -3043,7 +3283,7 @@ def codegen.gemm.plan.check_gemm_clc
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_target_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 544:0-554:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 619:0-629:1 -/
 def codegen.gemm.plan.check_gemm_target_caps
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -3073,7 +3313,7 @@ def codegen.gemm.plan.check_gemm_target_caps
       codegen.gemm.plan.GemmPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_output_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 556:0-575:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 631:0-650:1 -/
 def codegen.gemm.plan.check_gemm_output_caps
   (out : codegen.gemm.plan.GemmOutputDType) (supports_fp8 : Bool)
   (supports_fp4 : Bool) :
@@ -3103,21 +3343,12 @@ def codegen.gemm.plan.check_gemm_output_caps
         codegen.gemm.plan.GemmPlanError.Fp4OutputUnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_epilogue_and_acc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 577:0-593:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 652:0-694:1 -/
 def codegen.gemm.plan.check_gemm_epilogue_and_acc
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
   := do
-  let b ←
-    match req.epilogue with
-    | codegen.gemm.plan.GemmEpilogue.Plain => ok false
-    | codegen.gemm.plan.GemmEpilogue.Bias => ok false
-    | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
-    | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
-    | codegen.gemm.plan.GemmEpilogue.Silu => ok false
-    | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
-    | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
-    | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok true
+  let b ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
   if b
   then
     let b1 ← core.num.U32.is_multiple_of req.n 2#u32
@@ -3128,11 +3359,22 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.SwigluIncompatibleWithAccumulateOrTgmm)
       else
-        let b2 ←
+        let (gkk, b2) ←
           match req.kind with
-          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+          | codegen.gemm.plan.GemmKernelKind.Dense =>
+            ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+            ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+            ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+            ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+            ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+          | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+            ok (codegen.gemm.plan.GemmKernelKind.LinearCe, true)
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+            ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, true)
         if b2
         then
           ok (core.result.Result.Err
@@ -3146,8 +3388,883 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
             then
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.AccumulateIncompatibleWithQuantOutput)
-            else ok (core.result.Result.Ok ())
-          else ok (core.result.Result.Ok ())
+            else
+              let b4 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok true
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+              if b4
+              then
+                if req.accumulate
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  if req.uses_clc
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    let (god, b5) ←
+                      match req.output_dtype with
+                      | codegen.gemm.plan.GemmOutputDType.F32 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F32, true)
+                      | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, false)
+                      | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                      | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                    if b5
+                    then
+                      let (ge, b6) ←
+                        match req.epilogue with
+                        | codegen.gemm.plan.GemmEpilogue.Plain =>
+                          ok (codegen.gemm.plan.GemmEpilogue.Plain, true)
+                        | codegen.gemm.plan.GemmEpilogue.Bias =>
+                          ok (codegen.gemm.plan.GemmEpilogue.Bias, true)
+                        | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                          ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd,
+                            false)
+                        | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                          ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd,
+                            false)
+                        | codegen.gemm.plan.GemmEpilogue.Silu =>
+                          ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
+                        | codegen.gemm.plan.GemmEpilogue.Gelu =>
+                          ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
+                        | codegen.gemm.plan.GemmEpilogue.ReluSq =>
+                          ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
+                        | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                          ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked,
+                            false)
+                        | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                          ok (codegen.gemm.plan.GemmEpilogue.GegluPacked,
+                            false)
+                      if b6
+                      then
+                        let (gsm, b7) ←
+                          match req.scale_mode with
+                          | codegen.gemm.plan.GemmScaleMode.None =>
+                            ok (codegen.gemm.plan.GemmScaleMode.None, true)
+                          | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                            ok
+                              (codegen.gemm.plan.GemmScaleMode.StepScales1x128,
+                              false)
+                          | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                            ok
+                              (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
+                              false)
+                          | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                            ok
+                              (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
+                              false)
+                        if b7
+                        then
+                          let (md, b8) ←
+                            match req.dtype with
+                            | codegen.ir.MmaDType.Bf16 =>
+                              ok (codegen.ir.MmaDType.Bf16, true)
+                            | codegen.ir.MmaDType.F16 =>
+                              ok (codegen.ir.MmaDType.F16, true)
+                            | codegen.ir.MmaDType.Tf32 =>
+                              ok (codegen.ir.MmaDType.Tf32, true)
+                            | codegen.ir.MmaDType.F8E4M3 =>
+                              ok (codegen.ir.MmaDType.F8E4M3, false)
+                            | codegen.ir.MmaDType.F8E5M2 =>
+                              ok (codegen.ir.MmaDType.F8E5M2, false)
+                            | codegen.ir.MmaDType.NvFp4 =>
+                              ok (codegen.ir.MmaDType.NvFp4, false)
+                            | codegen.ir.MmaDType.MxFp4 =>
+                              ok (codegen.ir.MmaDType.MxFp4, false)
+                          if b8
+                          then
+                            let b9 ←
+                              match gkk with
+                              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                =>
+                                ok true
+                            if b9
+                            then
+                              let b10 ←
+                                match ge with
+                                | codegen.gemm.plan.GemmEpilogue.Plain =>
+                                  ok true
+                                | codegen.gemm.plan.GemmEpilogue.Bias =>
+                                  ok false
+                                | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmEpilogue.BiasResidualAdd
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmEpilogue.Silu =>
+                                  ok false
+                                | codegen.gemm.plan.GemmEpilogue.Gelu =>
+                                  ok false
+                                | codegen.gemm.plan.GemmEpilogue.ReluSq =>
+                                  ok false
+                                | codegen.gemm.plan.GemmEpilogue.SwigluPacked
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                                  ok false
+                              if b10
+                              then
+                                let b11 ←
+                                  match gkk with
+                                  | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                    =>
+                                    ok true
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                    =>
+                                    ok true
+                                  | codegen.gemm.plan.GemmKernelKind.LinearCe
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                    =>
+                                    ok false
+                                if b11
+                                then
+                                  let b12 ←
+                                    match md with
+                                    | codegen.ir.MmaDType.Bf16 => ok true
+                                    | codegen.ir.MmaDType.F16 => ok true
+                                    | codegen.ir.MmaDType.Tf32 => ok true
+                                    | codegen.ir.MmaDType.F8E4M3 => ok false
+                                    | codegen.ir.MmaDType.F8E5M2 => ok false
+                                    | codegen.ir.MmaDType.NvFp4 => ok false
+                                    | codegen.ir.MmaDType.MxFp4 => ok false
+                                  if b12
+                                  then
+                                    let b13 ←
+                                      match gsm with
+                                      | codegen.gemm.plan.GemmScaleMode.None =>
+                                        ok true
+                                      |
+                                        codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                        =>
+                                        ok false
+                                      |
+                                        codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                        =>
+                                        ok false
+                                      |
+                                        codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                        =>
+                                        ok false
+                                    if b13
+                                    then
+                                      let b14 ←
+                                        codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                          god
+                                      if b14
+                                      then
+                                        ok (core.result.Result.Err
+                                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                      else
+                                        if req.uses_clc
+                                        then
+                                          ok (core.result.Result.Err
+                                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                        else ok (core.result.Result.Ok ())
+                                    else
+                                      ok (core.result.Result.Err
+                                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                  else
+                                    ok (core.result.Result.Err
+                                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                else ok (core.result.Result.Ok ())
+                              else
+                                ok (core.result.Result.Err
+                                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                            else
+                              let b10 ←
+                                match gkk with
+                                | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                  =>
+                                  ok true
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                  =>
+                                  ok true
+                                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                  =>
+                                  ok false
+                              if b10
+                              then
+                                let b11 ←
+                                  match md with
+                                  | codegen.ir.MmaDType.Bf16 => ok true
+                                  | codegen.ir.MmaDType.F16 => ok true
+                                  | codegen.ir.MmaDType.Tf32 => ok true
+                                  | codegen.ir.MmaDType.F8E4M3 => ok false
+                                  | codegen.ir.MmaDType.F8E5M2 => ok false
+                                  | codegen.ir.MmaDType.NvFp4 => ok false
+                                  | codegen.ir.MmaDType.MxFp4 => ok false
+                                if b11
+                                then
+                                  let b12 ←
+                                    match gsm with
+                                    | codegen.gemm.plan.GemmScaleMode.None =>
+                                      ok true
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                      =>
+                                      ok false
+                                  if b12
+                                  then
+                                    let b13 ←
+                                      codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                        god
+                                    if b13
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                    else
+                                      if req.uses_clc
+                                      then
+                                        ok (core.result.Result.Err
+                                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                      else ok (core.result.Result.Ok ())
+                                  else
+                                    ok (core.result.Result.Err
+                                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                else
+                                  ok (core.result.Result.Err
+                                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                              else ok (core.result.Result.Ok ())
+                          else
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let b5 ←
+                  match gkk with
+                  | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                    ok false
+                  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+                if b5
+                then
+                  let b6 ←
+                    match req.epilogue with
+                    | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                    | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                    | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+                    | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                      ok false
+                    | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                    | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                    | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                    | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+                    | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+                  if b6
+                  then
+                    let b7 ←
+                      match gkk with
+                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                        ok false
+                      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                        ok true
+                      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                        ok false
+                    if b7
+                    then
+                      let b8 ←
+                        match req.dtype with
+                        | codegen.ir.MmaDType.Bf16 => ok true
+                        | codegen.ir.MmaDType.F16 => ok true
+                        | codegen.ir.MmaDType.Tf32 => ok true
+                        | codegen.ir.MmaDType.F8E4M3 => ok false
+                        | codegen.ir.MmaDType.F8E5M2 => ok false
+                        | codegen.ir.MmaDType.NvFp4 => ok false
+                        | codegen.ir.MmaDType.MxFp4 => ok false
+                      if b8
+                      then
+                        let b9 ←
+                          match req.scale_mode with
+                          | codegen.gemm.plan.GemmScaleMode.None => ok true
+                          | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                            ok false
+                          | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                            ok false
+                          | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                            ok false
+                        if b9
+                        then
+                          if b3
+                          then
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else
+                            if req.uses_clc
+                            then
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                            else ok (core.result.Result.Ok ())
+                        else
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else ok (core.result.Result.Ok ())
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let b6 ←
+                    match gkk with
+                    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                      ok true
+                    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                      ok false
+                  if b6
+                  then
+                    let b7 ←
+                      match req.dtype with
+                      | codegen.ir.MmaDType.Bf16 => ok true
+                      | codegen.ir.MmaDType.F16 => ok true
+                      | codegen.ir.MmaDType.Tf32 => ok true
+                      | codegen.ir.MmaDType.F8E4M3 => ok false
+                      | codegen.ir.MmaDType.F8E5M2 => ok false
+                      | codegen.ir.MmaDType.NvFp4 => ok false
+                      | codegen.ir.MmaDType.MxFp4 => ok false
+                    if b7
+                    then
+                      let b8 ←
+                        match req.scale_mode with
+                        | codegen.gemm.plan.GemmScaleMode.None => ok true
+                        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                          ok false
+                      if b8
+                      then
+                        if b3
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else
+                          if req.uses_clc
+                          then
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else ok (core.result.Result.Ok ())
+                      else
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else ok (core.result.Result.Ok ())
+          else
+            let b3 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok true
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+            if b3
+            then
+              if req.accumulate
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                if req.uses_clc
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let (god, b4) ←
+                    match req.output_dtype with
+                    | codegen.gemm.plan.GemmOutputDType.F32 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F32, true)
+                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                    | codegen.gemm.plan.GemmOutputDType.F16 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                    | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, false)
+                    | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                    | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                  if b4
+                  then
+                    let (ge, b5) ←
+                      match req.epilogue with
+                      | codegen.gemm.plan.GemmEpilogue.Plain =>
+                        ok (codegen.gemm.plan.GemmEpilogue.Plain, true)
+                      | codegen.gemm.plan.GemmEpilogue.Bias =>
+                        ok (codegen.gemm.plan.GemmEpilogue.Bias, true)
+                      | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                        ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd, false)
+                      | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                        ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd,
+                          false)
+                      | codegen.gemm.plan.GemmEpilogue.Silu =>
+                        ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
+                      | codegen.gemm.plan.GemmEpilogue.Gelu =>
+                        ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
+                      | codegen.gemm.plan.GemmEpilogue.ReluSq =>
+                        ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
+                      | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                        ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked, false)
+                      | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                        ok (codegen.gemm.plan.GemmEpilogue.GegluPacked, false)
+                    if b5
+                    then
+                      let (gsm, b6) ←
+                        match req.scale_mode with
+                        | codegen.gemm.plan.GemmScaleMode.None =>
+                          ok (codegen.gemm.plan.GemmScaleMode.None, true)
+                        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                          ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128,
+                            false)
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
+                            false)
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
+                            false)
+                      if b6
+                      then
+                        let (md, b7) ←
+                          match req.dtype with
+                          | codegen.ir.MmaDType.Bf16 =>
+                            ok (codegen.ir.MmaDType.Bf16, true)
+                          | codegen.ir.MmaDType.F16 =>
+                            ok (codegen.ir.MmaDType.F16, true)
+                          | codegen.ir.MmaDType.Tf32 =>
+                            ok (codegen.ir.MmaDType.Tf32, true)
+                          | codegen.ir.MmaDType.F8E4M3 =>
+                            ok (codegen.ir.MmaDType.F8E4M3, false)
+                          | codegen.ir.MmaDType.F8E5M2 =>
+                            ok (codegen.ir.MmaDType.F8E5M2, false)
+                          | codegen.ir.MmaDType.NvFp4 =>
+                            ok (codegen.ir.MmaDType.NvFp4, false)
+                          | codegen.ir.MmaDType.MxFp4 =>
+                            ok (codegen.ir.MmaDType.MxFp4, false)
+                        if b7
+                        then
+                          let b8 ←
+                            match gkk with
+                            | codegen.gemm.plan.GemmKernelKind.Dense =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                              =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                              ok true
+                          if b8
+                          then
+                            let b9 ←
+                              match ge with
+                              | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                              | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                              | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                                ok false
+                              | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd
+                                =>
+                                ok false
+                              | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                              | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                              | codegen.gemm.plan.GemmEpilogue.ReluSq =>
+                                ok false
+                              | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                                ok false
+                              | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                                ok false
+                            if b9
+                            then
+                              let b10 ←
+                                match gkk with
+                                | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                  =>
+                                  ok true
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                  =>
+                                  ok true
+                                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                  =>
+                                  ok false
+                              if b10
+                              then
+                                let b11 ←
+                                  match md with
+                                  | codegen.ir.MmaDType.Bf16 => ok true
+                                  | codegen.ir.MmaDType.F16 => ok true
+                                  | codegen.ir.MmaDType.Tf32 => ok true
+                                  | codegen.ir.MmaDType.F8E4M3 => ok false
+                                  | codegen.ir.MmaDType.F8E5M2 => ok false
+                                  | codegen.ir.MmaDType.NvFp4 => ok false
+                                  | codegen.ir.MmaDType.MxFp4 => ok false
+                                if b11
+                                then
+                                  let b12 ←
+                                    match gsm with
+                                    | codegen.gemm.plan.GemmScaleMode.None =>
+                                      ok true
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                      =>
+                                      ok false
+                                  if b12
+                                  then
+                                    let b13 ←
+                                      codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                        god
+                                    if b13
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                    else
+                                      if req.uses_clc
+                                      then
+                                        ok (core.result.Result.Err
+                                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                      else ok (core.result.Result.Ok ())
+                                  else
+                                    ok (core.result.Result.Err
+                                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                else
+                                  ok (core.result.Result.Err
+                                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                              else ok (core.result.Result.Ok ())
+                            else
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else
+                            let b9 ←
+                              match gkk with
+                              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                                ok true
+                              |
+                                codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                =>
+                                ok true
+                              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                =>
+                                ok false
+                            if b9
+                            then
+                              let b10 ←
+                                match md with
+                                | codegen.ir.MmaDType.Bf16 => ok true
+                                | codegen.ir.MmaDType.F16 => ok true
+                                | codegen.ir.MmaDType.Tf32 => ok true
+                                | codegen.ir.MmaDType.F8E4M3 => ok false
+                                | codegen.ir.MmaDType.F8E5M2 => ok false
+                                | codegen.ir.MmaDType.NvFp4 => ok false
+                                | codegen.ir.MmaDType.MxFp4 => ok false
+                              if b10
+                              then
+                                let b11 ←
+                                  match gsm with
+                                  | codegen.gemm.plan.GemmScaleMode.None =>
+                                    ok true
+                                  |
+                                    codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                    =>
+                                    ok false
+                                if b11
+                                then
+                                  let b12 ←
+                                    codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                      god
+                                  if b12
+                                  then
+                                    ok (core.result.Result.Err
+                                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                  else
+                                    if req.uses_clc
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                    else ok (core.result.Result.Ok ())
+                                else
+                                  ok (core.result.Result.Err
+                                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                              else
+                                ok (core.result.Result.Err
+                                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                            else ok (core.result.Result.Ok ())
+                        else
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let b4 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+              if b4
+              then
+                let b5 ←
+                  match req.epilogue with
+                  | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                  | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                  | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+                  | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+                  | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                  | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                  | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                  | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+                  | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+                if b5
+                then
+                  let b6 ←
+                    match gkk with
+                    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                      ok true
+                    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                      ok false
+                  if b6
+                  then
+                    let b7 ←
+                      match req.dtype with
+                      | codegen.ir.MmaDType.Bf16 => ok true
+                      | codegen.ir.MmaDType.F16 => ok true
+                      | codegen.ir.MmaDType.Tf32 => ok true
+                      | codegen.ir.MmaDType.F8E4M3 => ok false
+                      | codegen.ir.MmaDType.F8E5M2 => ok false
+                      | codegen.ir.MmaDType.NvFp4 => ok false
+                      | codegen.ir.MmaDType.MxFp4 => ok false
+                    if b7
+                    then
+                      let b8 ←
+                        match req.scale_mode with
+                        | codegen.gemm.plan.GemmScaleMode.None => ok true
+                        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                          ok false
+                      if b8
+                      then
+                        let b9 ←
+                          codegen.gemm.plan.GemmOutputDType.is_block_quant
+                            req.output_dtype
+                        if b9
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else
+                          if req.uses_clc
+                          then
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else ok (core.result.Result.Ok ())
+                      else
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else ok (core.result.Result.Ok ())
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let b5 ←
+                  match gkk with
+                  | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+                  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+                if b5
+                then
+                  let b6 ←
+                    match req.dtype with
+                    | codegen.ir.MmaDType.Bf16 => ok true
+                    | codegen.ir.MmaDType.F16 => ok true
+                    | codegen.ir.MmaDType.Tf32 => ok true
+                    | codegen.ir.MmaDType.F8E4M3 => ok false
+                    | codegen.ir.MmaDType.F8E5M2 => ok false
+                    | codegen.ir.MmaDType.NvFp4 => ok false
+                    | codegen.ir.MmaDType.MxFp4 => ok false
+                  if b6
+                  then
+                    let b7 ←
+                      match req.scale_mode with
+                      | codegen.gemm.plan.GemmScaleMode.None => ok true
+                      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                        ok false
+                      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                        ok false
+                      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                        ok false
+                    if b7
+                    then
+                      let b8 ←
+                        codegen.gemm.plan.GemmOutputDType.is_block_quant
+                          req.output_dtype
+                      if b8
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else
+                        if req.uses_clc
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else ok (core.result.Result.Ok ())
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else ok (core.result.Result.Ok ())
     else
       ok (core.result.Result.Err
         codegen.gemm.plan.GemmPlanError.SwigluRequiresEvenN)
@@ -3160,11 +4277,820 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
       then
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.AccumulateIncompatibleWithQuantOutput)
-      else ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Ok ())
+      else
+        let (gkk, b2) ←
+          match req.kind with
+          | codegen.gemm.plan.GemmKernelKind.Dense =>
+            ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+            ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+            ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+            ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+            ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+          | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+            ok (codegen.gemm.plan.GemmKernelKind.LinearCe, true)
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+            ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, true)
+        if b2
+        then
+          if req.accumulate
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            if req.uses_clc
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let (god, b3) ←
+                match req.output_dtype with
+                | codegen.gemm.plan.GemmOutputDType.F32 =>
+                  ok (codegen.gemm.plan.GemmOutputDType.F32, true)
+                | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                  ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                | codegen.gemm.plan.GemmOutputDType.F16 =>
+                  ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                  ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, false)
+                | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                  ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                  ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+              if b3
+              then
+                let (ge, b4) ←
+                  match req.epilogue with
+                  | codegen.gemm.plan.GemmEpilogue.Plain =>
+                    ok (codegen.gemm.plan.GemmEpilogue.Plain, true)
+                  | codegen.gemm.plan.GemmEpilogue.Bias =>
+                    ok (codegen.gemm.plan.GemmEpilogue.Bias, true)
+                  | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                    ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd, false)
+                  | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                    ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd, false)
+                  | codegen.gemm.plan.GemmEpilogue.Silu =>
+                    ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
+                  | codegen.gemm.plan.GemmEpilogue.Gelu =>
+                    ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
+                  | codegen.gemm.plan.GemmEpilogue.ReluSq =>
+                    ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
+                  | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                    ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked, false)
+                  | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                    ok (codegen.gemm.plan.GemmEpilogue.GegluPacked, false)
+                if b4
+                then
+                  let (gsm, b5) ←
+                    match req.scale_mode with
+                    | codegen.gemm.plan.GemmScaleMode.None =>
+                      ok (codegen.gemm.plan.GemmScaleMode.None, true)
+                    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                      ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128,
+                        false)
+                    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                      ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
+                        false)
+                    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                      ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
+                        false)
+                  if b5
+                  then
+                    let (md, b6) ←
+                      match req.dtype with
+                      | codegen.ir.MmaDType.Bf16 =>
+                        ok (codegen.ir.MmaDType.Bf16, true)
+                      | codegen.ir.MmaDType.F16 =>
+                        ok (codegen.ir.MmaDType.F16, true)
+                      | codegen.ir.MmaDType.Tf32 =>
+                        ok (codegen.ir.MmaDType.Tf32, true)
+                      | codegen.ir.MmaDType.F8E4M3 =>
+                        ok (codegen.ir.MmaDType.F8E4M3, false)
+                      | codegen.ir.MmaDType.F8E5M2 =>
+                        ok (codegen.ir.MmaDType.F8E5M2, false)
+                      | codegen.ir.MmaDType.NvFp4 =>
+                        ok (codegen.ir.MmaDType.NvFp4, false)
+                      | codegen.ir.MmaDType.MxFp4 =>
+                        ok (codegen.ir.MmaDType.MxFp4, false)
+                    if b6
+                    then
+                      let b7 ←
+                        match gkk with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                          ok true
+                      if b7
+                      then
+                        let b8 ←
+                          match ge with
+                          | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                          | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                          | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                            ok false
+                          | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                            ok false
+                          | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                          | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                          | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                          | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                            ok false
+                          | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                            ok false
+                        if b8
+                        then
+                          let b9 ←
+                            match gkk with
+                            | codegen.gemm.plan.GemmKernelKind.Dense =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                              ok true
+                            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                              =>
+                              ok true
+                            | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                              ok false
+                          if b9
+                          then
+                            let b10 ←
+                              match md with
+                              | codegen.ir.MmaDType.Bf16 => ok true
+                              | codegen.ir.MmaDType.F16 => ok true
+                              | codegen.ir.MmaDType.Tf32 => ok true
+                              | codegen.ir.MmaDType.F8E4M3 => ok false
+                              | codegen.ir.MmaDType.F8E5M2 => ok false
+                              | codegen.ir.MmaDType.NvFp4 => ok false
+                              | codegen.ir.MmaDType.MxFp4 => ok false
+                            if b10
+                            then
+                              let b11 ←
+                                match gsm with
+                                | codegen.gemm.plan.GemmScaleMode.None =>
+                                  ok true
+                                |
+                                  codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                  =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                  =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                  =>
+                                  ok false
+                              if b11
+                              then
+                                let b12 ←
+                                  codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                    god
+                                if b12
+                                then
+                                  ok (core.result.Result.Err
+                                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                else
+                                  if req.uses_clc
+                                  then
+                                    ok (core.result.Result.Err
+                                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                  else ok (core.result.Result.Ok ())
+                              else
+                                ok (core.result.Result.Err
+                                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                            else
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else ok (core.result.Result.Ok ())
+                        else
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else
+                        let b8 ←
+                          match gkk with
+                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                            ok true
+                          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                            ok true
+                          | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                            ok false
+                        if b8
+                        then
+                          let b9 ←
+                            match md with
+                            | codegen.ir.MmaDType.Bf16 => ok true
+                            | codegen.ir.MmaDType.F16 => ok true
+                            | codegen.ir.MmaDType.Tf32 => ok true
+                            | codegen.ir.MmaDType.F8E4M3 => ok false
+                            | codegen.ir.MmaDType.F8E5M2 => ok false
+                            | codegen.ir.MmaDType.NvFp4 => ok false
+                            | codegen.ir.MmaDType.MxFp4 => ok false
+                          if b9
+                          then
+                            let b10 ←
+                              match gsm with
+                              | codegen.gemm.plan.GemmScaleMode.None => ok true
+                              | codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                =>
+                                ok false
+                            if b10
+                            then
+                              let b11 ←
+                                codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                  god
+                              if b11
+                              then
+                                ok (core.result.Result.Err
+                                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                              else
+                                if req.uses_clc
+                                then
+                                  ok (core.result.Result.Err
+                                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                else ok (core.result.Result.Ok ())
+                            else
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else ok (core.result.Result.Ok ())
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          let b3 ←
+            match gkk with
+            | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+          if b3
+          then
+            let b4 ←
+              match req.epilogue with
+              | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+              | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+              | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+              | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+              | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+              | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+              | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+              | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+              | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+            if b4
+            then
+              let b5 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+              if b5
+              then
+                let b6 ←
+                  match req.dtype with
+                  | codegen.ir.MmaDType.Bf16 => ok true
+                  | codegen.ir.MmaDType.F16 => ok true
+                  | codegen.ir.MmaDType.Tf32 => ok true
+                  | codegen.ir.MmaDType.F8E4M3 => ok false
+                  | codegen.ir.MmaDType.F8E5M2 => ok false
+                  | codegen.ir.MmaDType.NvFp4 => ok false
+                  | codegen.ir.MmaDType.MxFp4 => ok false
+                if b6
+                then
+                  let b7 ←
+                    match req.scale_mode with
+                    | codegen.gemm.plan.GemmScaleMode.None => ok true
+                    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                      ok false
+                    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                      ok false
+                    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                      ok false
+                  if b7
+                  then
+                    if b1
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else
+                      if req.uses_clc
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else ok (core.result.Result.Ok ())
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else ok (core.result.Result.Ok ())
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let b4 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            if b4
+            then
+              let b5 ←
+                match req.dtype with
+                | codegen.ir.MmaDType.Bf16 => ok true
+                | codegen.ir.MmaDType.F16 => ok true
+                | codegen.ir.MmaDType.Tf32 => ok true
+                | codegen.ir.MmaDType.F8E4M3 => ok false
+                | codegen.ir.MmaDType.F8E5M2 => ok false
+                | codegen.ir.MmaDType.NvFp4 => ok false
+                | codegen.ir.MmaDType.MxFp4 => ok false
+              if b5
+              then
+                let b6 ←
+                  match req.scale_mode with
+                  | codegen.gemm.plan.GemmScaleMode.None => ok true
+                  | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                    ok false
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                    ok false
+                if b6
+                then
+                  if b1
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    if req.uses_clc
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else ok (core.result.Result.Ok ())
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else ok (core.result.Result.Ok ())
+    else
+      let (gkk, b1) ←
+        match req.kind with
+        | codegen.gemm.plan.GemmKernelKind.Dense =>
+          ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+          ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+          ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+          ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+          ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+        | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+          ok (codegen.gemm.plan.GemmKernelKind.LinearCe, true)
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+          ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, true)
+      if b1
+      then
+        if req.accumulate
+        then
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          if req.uses_clc
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let (god, b2) ←
+              match req.output_dtype with
+              | codegen.gemm.plan.GemmOutputDType.F32 =>
+                ok (codegen.gemm.plan.GemmOutputDType.F32, true)
+              | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+              | codegen.gemm.plan.GemmOutputDType.F16 =>
+                ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+              | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, false)
+              | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+              | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+            if b2
+            then
+              let (ge, b3) ←
+                match req.epilogue with
+                | codegen.gemm.plan.GemmEpilogue.Plain =>
+                  ok (codegen.gemm.plan.GemmEpilogue.Plain, true)
+                | codegen.gemm.plan.GemmEpilogue.Bias =>
+                  ok (codegen.gemm.plan.GemmEpilogue.Bias, true)
+                | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                  ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd, false)
+                | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                  ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd, false)
+                | codegen.gemm.plan.GemmEpilogue.Silu =>
+                  ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
+                | codegen.gemm.plan.GemmEpilogue.Gelu =>
+                  ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
+                | codegen.gemm.plan.GemmEpilogue.ReluSq =>
+                  ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
+                | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                  ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked, false)
+                | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                  ok (codegen.gemm.plan.GemmEpilogue.GegluPacked, false)
+              if b3
+              then
+                let (gsm, b4) ←
+                  match req.scale_mode with
+                  | codegen.gemm.plan.GemmScaleMode.None =>
+                    ok (codegen.gemm.plan.GemmScaleMode.None, true)
+                  | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                    ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, false)
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                    ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
+                      false)
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                    ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
+                      false)
+                if b4
+                then
+                  let (md, b5) ←
+                    match req.dtype with
+                    | codegen.ir.MmaDType.Bf16 =>
+                      ok (codegen.ir.MmaDType.Bf16, true)
+                    | codegen.ir.MmaDType.F16 =>
+                      ok (codegen.ir.MmaDType.F16, true)
+                    | codegen.ir.MmaDType.Tf32 =>
+                      ok (codegen.ir.MmaDType.Tf32, true)
+                    | codegen.ir.MmaDType.F8E4M3 =>
+                      ok (codegen.ir.MmaDType.F8E4M3, false)
+                    | codegen.ir.MmaDType.F8E5M2 =>
+                      ok (codegen.ir.MmaDType.F8E5M2, false)
+                    | codegen.ir.MmaDType.NvFp4 =>
+                      ok (codegen.ir.MmaDType.NvFp4, false)
+                    | codegen.ir.MmaDType.MxFp4 =>
+                      ok (codegen.ir.MmaDType.MxFp4, false)
+                  if b5
+                  then
+                    let b6 ←
+                      match gkk with
+                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                        ok false
+                      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                        ok false
+                      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                        ok true
+                    if b6
+                    then
+                      let b7 ←
+                        match ge with
+                        | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                        | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                        | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
+                          ok false
+                        | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                          ok false
+                        | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                        | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                        | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                        | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
+                          ok false
+                        | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
+                          ok false
+                      if b7
+                      then
+                        let b8 ←
+                          match gkk with
+                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                            ok true
+                          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                            ok true
+                          | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                            ok false
+                          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                            ok false
+                        if b8
+                        then
+                          let b9 ←
+                            match md with
+                            | codegen.ir.MmaDType.Bf16 => ok true
+                            | codegen.ir.MmaDType.F16 => ok true
+                            | codegen.ir.MmaDType.Tf32 => ok true
+                            | codegen.ir.MmaDType.F8E4M3 => ok false
+                            | codegen.ir.MmaDType.F8E5M2 => ok false
+                            | codegen.ir.MmaDType.NvFp4 => ok false
+                            | codegen.ir.MmaDType.MxFp4 => ok false
+                          if b9
+                          then
+                            let b10 ←
+                              match gsm with
+                              | codegen.gemm.plan.GemmScaleMode.None => ok true
+                              | codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                                =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                                =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                =>
+                                ok false
+                            if b10
+                            then
+                              let b11 ←
+                                codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                  god
+                              if b11
+                              then
+                                ok (core.result.Result.Err
+                                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                              else
+                                if req.uses_clc
+                                then
+                                  ok (core.result.Result.Err
+                                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                                else ok (core.result.Result.Ok ())
+                            else
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                          else
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else ok (core.result.Result.Ok ())
+                      else
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else
+                      let b7 ←
+                        match gkk with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                          ok true
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                          ok true
+                        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                          ok false
+                      if b7
+                      then
+                        let b8 ←
+                          match md with
+                          | codegen.ir.MmaDType.Bf16 => ok true
+                          | codegen.ir.MmaDType.F16 => ok true
+                          | codegen.ir.MmaDType.Tf32 => ok true
+                          | codegen.ir.MmaDType.F8E4M3 => ok false
+                          | codegen.ir.MmaDType.F8E5M2 => ok false
+                          | codegen.ir.MmaDType.NvFp4 => ok false
+                          | codegen.ir.MmaDType.MxFp4 => ok false
+                        if b8
+                        then
+                          let b9 ←
+                            match gsm with
+                            | codegen.gemm.plan.GemmScaleMode.None => ok true
+                            | codegen.gemm.plan.GemmScaleMode.StepScales1x128
+                              =>
+                              ok false
+                            | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
+                              =>
+                              ok false
+                            | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                              =>
+                              ok false
+                          if b9
+                          then
+                            let b10 ←
+                              codegen.gemm.plan.GemmOutputDType.is_block_quant
+                                god
+                            if b10
+                            then
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                            else
+                              if req.uses_clc
+                              then
+                                ok (core.result.Result.Err
+                                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                              else ok (core.result.Result.Ok ())
+                          else
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                      else ok (core.result.Result.Ok ())
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        let b2 ←
+          match gkk with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+        if b2
+        then
+          let b3 ←
+            match req.epilogue with
+            | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+            | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+            | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+            | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+            | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+            | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+            | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+            | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+            | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+          if b3
+          then
+            let b4 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            if b4
+            then
+              let b5 ←
+                match req.dtype with
+                | codegen.ir.MmaDType.Bf16 => ok true
+                | codegen.ir.MmaDType.F16 => ok true
+                | codegen.ir.MmaDType.Tf32 => ok true
+                | codegen.ir.MmaDType.F8E4M3 => ok false
+                | codegen.ir.MmaDType.F8E5M2 => ok false
+                | codegen.ir.MmaDType.NvFp4 => ok false
+                | codegen.ir.MmaDType.MxFp4 => ok false
+              if b5
+              then
+                let b6 ←
+                  match req.scale_mode with
+                  | codegen.gemm.plan.GemmScaleMode.None => ok true
+                  | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                    ok false
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                    ok false
+                if b6
+                then
+                  let b7 ←
+                    codegen.gemm.plan.GemmOutputDType.is_block_quant
+                      req.output_dtype
+                  if b7
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    if req.uses_clc
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    else ok (core.result.Result.Ok ())
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else ok (core.result.Result.Ok ())
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          let b3 ←
+            match gkk with
+            | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok true
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+            | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+          if b3
+          then
+            let b4 ←
+              match req.dtype with
+              | codegen.ir.MmaDType.Bf16 => ok true
+              | codegen.ir.MmaDType.F16 => ok true
+              | codegen.ir.MmaDType.Tf32 => ok true
+              | codegen.ir.MmaDType.F8E4M3 => ok false
+              | codegen.ir.MmaDType.F8E5M2 => ok false
+              | codegen.ir.MmaDType.NvFp4 => ok false
+              | codegen.ir.MmaDType.MxFp4 => ok false
+            if b4
+            then
+              let b5 ←
+                match req.scale_mode with
+                | codegen.gemm.plan.GemmScaleMode.None => ok true
+                | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+                | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
+                | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+              if b5
+              then
+                let b6 ←
+                  codegen.gemm.plan.GemmOutputDType.is_block_quant
+                    req.output_dtype
+                if b6
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  if req.uses_clc
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else ok (core.result.Result.Ok ())
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_align]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 595:0-634:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 696:0-735:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_align
   (m : Std.U32) (out_cols : Std.U32) (out : codegen.gemm.plan.GemmOutputDType)
   (tiled_scales : Bool) :
@@ -3221,7 +5147,7 @@ def codegen.gemm.plan.check_gemm_block_quant_align
         codegen.gemm.plan.GemmPlanError.BlockQuantOutputAlignment)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_scale_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 636:0-682:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 737:0-783:1 -/
 def codegen.gemm.plan.check_gemm_scale_mode
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -3308,7 +5234,7 @@ def codegen.gemm.plan.check_gemm_scale_mode
         codegen.gemm.plan.GemmPlanError.BlockScaledRequiresMatchingDTypeAndTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_grouped_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 684:0-712:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 785:0-807:1 -/
 def codegen.gemm.plan.check_gemm_grouped_caps
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -3316,14 +5242,21 @@ def codegen.gemm.plan.check_gemm_grouped_caps
   let (gkk, b) ←
     match req.kind with
     | codegen.gemm.plan.GemmKernelKind.Dense =>
-      ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
     | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
     | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
   if b
-  then ok (core.result.Result.Ok ())
-  else
+  then
     let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
     if b1
     then
@@ -3345,78 +5278,51 @@ def codegen.gemm.plan.check_gemm_grouped_caps
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
-          if req.uses_clc
+          if req.persistent
           then
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            if req.persistent
+            if req.uses_clc
             then
-              if req.requested_stages > 0#u32
-              then
-                if req.requested_stages != 2#u32
-                then
-                  ok (core.result.Result.Err
-                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                else
-                  let b4 ←
-                    match gkk with
-                    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                  if b4
-                  then
-                    let b5 ←
-                      match req.epilogue with
-                      | codegen.gemm.plan.GemmEpilogue.Plain => ok true
-                      | codegen.gemm.plan.GemmEpilogue.Bias => ok false
-                      | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
-                      | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
-                        ok false
-                      | codegen.gemm.plan.GemmEpilogue.Silu => ok false
-                      | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
-                      | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
-                      | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
-                    if b5
-                    then ok (core.result.Result.Ok ())
-                    else
-                      ok (core.result.Result.Err
-                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Ok ())
-              else
-                let b4 ←
-                  match gkk with
-                  | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                if b4
-                then
-                  let b5 ←
-                    match req.epilogue with
-                    | codegen.gemm.plan.GemmEpilogue.Plain => ok true
-                    | codegen.gemm.plan.GemmEpilogue.Bias => ok false
-                    | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
-                    | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
-                      ok false
-                    | codegen.gemm.plan.GemmEpilogue.Silu => ok false
-                    | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
-                    | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
-                    | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
-                  if b5
-                  then ok (core.result.Result.Ok ())
-                  else
-                    ok (core.result.Result.Err
-                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                else ok (core.result.Result.Ok ())
-            else
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let b4 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+              if b4
+              then
+                let b5 ←
+                  match req.epilogue with
+                  | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                  | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                  | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+                  | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+                  | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                  | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                  | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                  | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+                  | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+                if b5
+                then ok (core.result.Result.Ok ())
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else ok (core.result.Result.Ok ())
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+  else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_row_stride_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 715:0-723:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 810:0-818:1 -/
 def codegen.gemm.plan.gemm_row_stride_tma_aligned
   (dtype : codegen.ir.MmaDType) (k : Std.U32) : Result Bool := do
   let b ← codegen.ir.MmaDType.is_block_scaled_fp4 dtype
@@ -3443,7 +5349,7 @@ def codegen.gemm.plan.gemm_row_stride_tma_aligned
       else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::bq_min_tile_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 728:0-752:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 823:0-847:1 -/
 def codegen.gemm.plan.bq_min_tile_n
   (epilogue : codegen.gemm.plan.GemmEpilogue)
   (output_dtype : codegen.gemm.plan.GemmOutputDType) (is_mma_sync : Bool)
@@ -3464,16 +5370,7 @@ def codegen.gemm.plan.bq_min_tile_n
     let blk ← if b1
                 then ok 16#u32
                 else ok 32#u32
-    let is_swiglu ←
-      match epilogue with
-      | codegen.gemm.plan.GemmEpilogue.Plain => ok false
-      | codegen.gemm.plan.GemmEpilogue.Bias => ok false
-      | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
-      | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
-      | codegen.gemm.plan.GemmEpilogue.Silu => ok false
-      | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
-      | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
-      | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok true
+    let is_swiglu ← codegen.gemm.plan.GemmEpilogue.is_gated_packed epilogue
     if is_mma_sync
     then if is_swiglu
          then blk * 4#u32
@@ -3489,7 +5386,7 @@ def codegen.gemm.plan.bq_min_tile_n
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 756:0-773:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 851:0-868:1
     Visibility: public -/
 def codegen.gemm.plan.validate_gemm_epilogue_and_scales
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -3518,24 +5415,8 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
           let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
-            let (ge, b) ←
-              match req.epilogue with
-              | codegen.gemm.plan.GemmEpilogue.Plain =>
-                ok (codegen.gemm.plan.GemmEpilogue.Plain, false)
-              | codegen.gemm.plan.GemmEpilogue.Bias =>
-                ok (codegen.gemm.plan.GemmEpilogue.Bias, false)
-              | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
-                ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd, false)
-              | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
-                ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd, false)
-              | codegen.gemm.plan.GemmEpilogue.Silu =>
-                ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
-              | codegen.gemm.plan.GemmEpilogue.Gelu =>
-                ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
-              | codegen.gemm.plan.GemmEpilogue.ReluSq =>
-                ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
-              | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
-                ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked, true)
+            let b ←
+              codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
             let out_cols ← if b
                              then req.n / 2#u32
                              else ok req.n
@@ -3546,8 +5427,7 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
             match cf5 with
             | core.ops.control_flow.ControlFlow.Continue _ =>
               let r6 ←
-                codegen.gemm.plan.check_gemm_scale_mode
-                  { req with epilogue := ge } facts.family
+                codegen.gemm.plan.check_gemm_scale_mode req facts.family
               let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
               match cf6 with
               | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -3578,6 +5458,147 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Unit (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
+/-- [rime_ptx::codegen::gemm::plan::swizzle_rank]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 870:0-877:1 -/
+def codegen.gemm.plan.swizzle_rank
+  (s : codegen.ir.SwizzleMode) : Result Std.U32 := do
+  match s with
+  | codegen.ir.SwizzleMode.None => ok 0#u32
+  | codegen.ir.SwizzleMode.B32 => ok 1#u32
+  | codegen.ir.SwizzleMode.B64 => ok 2#u32
+  | codegen.ir.SwizzleMode.B128 => ok 3#u32
+
+/-- [rime_ptx::codegen::gemm::plan::min_swizzle_mode]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 879:0-881:1 -/
+def codegen.gemm.plan.min_swizzle_mode
+  (a : codegen.ir.SwizzleMode) (b : codegen.ir.SwizzleMode) :
+  Result codegen.ir.SwizzleMode
+  := do
+  let i ← codegen.gemm.plan.swizzle_rank a
+  let i1 ← codegen.gemm.plan.swizzle_rank b
+  if i <= i1
+  then ok a
+  else ok b
+
+/-- [rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 886:0-901:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_tcgen05_halves_swizzle
+  (dtype : codegen.ir.MmaDType) (extent : Std.U32) :
+  Result codegen.ir.SwizzleMode
+  := do
+  let half ← extent / 2#u32
+  let o ← codegen.ir.MmaDType.checked_tile_bytes dtype half
+  match o with
+  | none => ok codegen.ir.SwizzleMode.None
+  | some v =>
+    if v >= 128#u32
+    then
+      let b ← core.num.U32.is_multiple_of v 128#u32
+      if b
+      then ok codegen.ir.SwizzleMode.B128
+      else
+        if v >= 64#u32
+        then
+          let b1 ← core.num.U32.is_multiple_of v 64#u32
+          if b1
+          then ok codegen.ir.SwizzleMode.B64
+          else
+            if v >= 32#u32
+            then
+              let b2 ← core.num.U32.is_multiple_of v 32#u32
+              if b2
+              then ok codegen.ir.SwizzleMode.B32
+              else ok codegen.ir.SwizzleMode.None
+            else ok codegen.ir.SwizzleMode.None
+        else
+          if v >= 32#u32
+          then
+            let b1 ← core.num.U32.is_multiple_of v 32#u32
+            if b1
+            then ok codegen.ir.SwizzleMode.B32
+            else ok codegen.ir.SwizzleMode.None
+          else ok codegen.ir.SwizzleMode.None
+    else
+      if v >= 64#u32
+      then
+        let b ← core.num.U32.is_multiple_of v 64#u32
+        if b
+        then ok codegen.ir.SwizzleMode.B64
+        else
+          if v >= 32#u32
+          then
+            let b1 ← core.num.U32.is_multiple_of v 32#u32
+            if b1
+            then ok codegen.ir.SwizzleMode.B32
+            else ok codegen.ir.SwizzleMode.None
+          else ok codegen.ir.SwizzleMode.None
+      else
+        if v >= 32#u32
+        then
+          let b ← core.num.U32.is_multiple_of v 32#u32
+          if b
+          then ok codegen.ir.SwizzleMode.B32
+          else ok codegen.ir.SwizzleMode.None
+        else ok codegen.ir.SwizzleMode.None
+
+/-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle_for_tile]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 929:0-944:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_gemm_swizzle_for_tile
+  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (local_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32) :
+  Result codegen.ir.SwizzleMode
+  := do
+  let base ← codegen.gemm.plan.derive_gemm_swizzle family dtype tile_k
+  let b ←
+    match family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  if b
+  then
+    if local_m = 64#u32
+    then
+      let hk ← codegen.gemm.plan.derive_tcgen05_halves_swizzle dtype tile_k
+      let hn ← codegen.gemm.plan.derive_tcgen05_halves_swizzle dtype tile_n
+      let sm ← codegen.gemm.plan.min_swizzle_mode hk hn
+      codegen.gemm.plan.min_swizzle_mode base sm
+    else ok base
+  else ok base
+
+/-- [rime_ptx::codegen::gemm::plan::gemm_tma_swizzle_legal]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 950:0-969:1
+    Visibility: public -/
+def codegen.gemm.plan.gemm_tma_swizzle_legal
+  (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+  (tile_k : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+  Result Bool
+  := do
+  let b ←
+    match family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  if b
+  then
+    let b1 ←
+      match swizzle with
+      | codegen.ir.SwizzleMode.None => ok true
+      | codegen.ir.SwizzleMode.B32 => ok false
+      | codegen.ir.SwizzleMode.B64 => ok false
+      | codegen.ir.SwizzleMode.B128 => ok false
+    if b1
+    then
+      let o ← codegen.ir.MmaDType.checked_tile_bytes dtype tile_k
+      match o with
+      | none => ok false
+      | some b2 => ok (b2 <= 16#u32)
+    else ok true
+  else ok true
+
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::wgmma_k]:
     Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 250:4-256:5
     Visibility: public -/
@@ -3607,17 +5628,12 @@ def codegen.ir.MmaDType.mma_sync_k
   | codegen.ir.MmaDType.MxFp4 => ok 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_tile_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 798:0-853:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 971:0-1037:1 -/
 def codegen.gemm.plan.derive_gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
   Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
   := do
-  let b ←
-    match req.kind with
-    | codegen.gemm.plan.GemmKernelKind.Dense => ok true
-    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
   let is_fp4 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
   let (md, is_fp8) ←
     match req.dtype with
@@ -3628,157 +5644,126 @@ def codegen.gemm.plan.derive_gemm_tile_k
     | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, true)
     | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
     | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
-  if ¬ b
-  then
-    let grouped_k ← if is_fp8
-                      then ok 64#u32
-                      else ok 32#u32
+  let (gsm, has_step_scales) ←
+    match req.scale_mode with
+    | codegen.gemm.plan.GemmScaleMode.None =>
+      ok (codegen.gemm.plan.GemmScaleMode.None, false)
+    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+      ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+      ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+      ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+  let (gkk, b) ←
+    match req.kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense =>
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+  let red_k ← if b
+                then ok req.m
+                else ok req.k
+  let (family1, tile_k) ←
     if req.requested_tile_k > 0#u32
-    then
-      if req.requested_tile_k != grouped_k
-      then
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else ok (core.result.Result.Ok grouped_k)
-    else ok (core.result.Result.Ok grouped_k)
-  else
-    let (gsm, has_step_scales) ←
-      match req.scale_mode with
-      | codegen.gemm.plan.GemmScaleMode.None =>
-        ok (codegen.gemm.plan.GemmScaleMode.None, false)
-      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
-        ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
-      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
-        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
-      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
-        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
-    let (family1, tile_k) ←
-      if req.requested_tile_k > 0#u32
-      then ok (family, req.requested_tile_k)
+    then ok (family, req.requested_tile_k)
+    else
+      if has_step_scales
+      then ok (family, 128#u32)
       else
-        if has_step_scales
-        then ok (family, 128#u32)
+        if is_fp4
+        then
+          do
+          let b1 ←
+            match family with
+            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+              ok false
+          let i ←
+            if b1
+            then if red_k >= 128#u32
+                 then ok 128#u32
+                 else ok 64#u32
+            else ok 64#u32
+          ok (family, i)
         else
-          if is_fp4
+          if is_fp8
           then
             do
-            let b1 ←
-              match family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok true
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok false
             let i ←
-              if b1
-              then if req.k >= 128#u32
-                   then ok 128#u32
-                   else ok 64#u32
+              if red_k >= 128#u32
+              then
+                do
+                let b1 ←
+                  match gkk with
+                  | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                    ok false
+                  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+                if b1
+                then ok 64#u32
+                else ok 128#u32
               else ok 64#u32
             ok (family, i)
           else
             do
-            let i ←
-              if is_fp8
-              then if req.k >= 128#u32
-                   then ok 128#u32
-                   else ok 64#u32
-              else if req.k >= 64#u32
-                   then ok 64#u32
-                   else ok 32#u32
-            ok (family, i)
-    if tile_k = 0#u32
+            let b1 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            if b1
+            then
+              let b2 ←
+                match family with
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  ok true
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  ok false
+              let i ←
+                if b2
+                then if red_k >= 64#u32
+                     then ok 64#u32
+                     else ok 32#u32
+                else ok 32#u32
+              ok (family, i)
+            else
+              let i ← if red_k >= 64#u32
+                        then ok 64#u32
+                        else ok 32#u32
+              ok (family, i)
+  if tile_k = 0#u32
+  then
+    ok (core.result.Result.Err
+      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+  else
+    if has_step_scales
     then
-      ok (core.result.Result.Err
-        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-    else
-      if has_step_scales
+      if tile_k != 128#u32
       then
-        if tile_k != 128#u32
-        then
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else
-          let b1 ←
-            match gsm with
-            | codegen.gemm.plan.GemmScaleMode.None => ok false
-            | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
-            | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
-            | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
-          if b1
-          then
-            if tile_k > 128#u32
-            then
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
-              let k_unit ←
-                match family1 with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  codegen.ir.MmaDType.mma_sync_k md
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                  codegen.ir.MmaDType.wgmma_k md
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  codegen.ir.MmaDType.tcgen05_k md
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  codegen.ir.MmaDType.mma_sync_k md
-              let b2 ← core.num.U32.is_multiple_of tile_k k_unit
-              if b2
-              then ok (core.result.Result.Ok tile_k)
-              else
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            let b2 ←
-              match md with
-              | codegen.ir.MmaDType.Bf16 => ok false
-              | codegen.ir.MmaDType.F16 => ok false
-              | codegen.ir.MmaDType.Tf32 => ok false
-              | codegen.ir.MmaDType.F8E4M3 => ok false
-              | codegen.ir.MmaDType.F8E5M2 => ok false
-              | codegen.ir.MmaDType.NvFp4 => ok false
-              | codegen.ir.MmaDType.MxFp4 => ok true
-            if b2
-            then
-              if tile_k > 128#u32
-              then
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else
-                let k_unit ←
-                  match family1 with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    codegen.ir.MmaDType.mma_sync_k md
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                    codegen.ir.MmaDType.wgmma_k md
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    codegen.ir.MmaDType.tcgen05_k md
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    codegen.ir.MmaDType.mma_sync_k md
-                let b3 ← core.num.U32.is_multiple_of tile_k k_unit
-                if b3
-                then ok (core.result.Result.Ok tile_k)
-                else
-                  ok (core.result.Result.Err
-                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
-              let k_unit ←
-                match family1 with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  codegen.ir.MmaDType.mma_sync_k md
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                  codegen.ir.MmaDType.wgmma_k md
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  codegen.ir.MmaDType.tcgen05_k md
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  codegen.ir.MmaDType.mma_sync_k md
-              let b3 ← core.num.U32.is_multiple_of tile_k k_unit
-              if b3
-              then ok (core.result.Result.Ok tile_k)
-              else
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         let b1 ←
           match gsm with
@@ -3859,61 +5844,153 @@ def codegen.gemm.plan.derive_gemm_tile_k
             else
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+    else
+      let b1 ←
+        match gsm with
+        | codegen.gemm.plan.GemmScaleMode.None => ok false
+        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+      if b1
+      then
+        if tile_k > 128#u32
+        then
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          let k_unit ←
+            match family1 with
+            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+              codegen.ir.MmaDType.mma_sync_k md
+            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+              codegen.ir.MmaDType.wgmma_k md
+            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+              codegen.ir.MmaDType.tcgen05_k md
+            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+              codegen.ir.MmaDType.mma_sync_k md
+          let b2 ← core.num.U32.is_multiple_of tile_k k_unit
+          if b2
+          then ok (core.result.Result.Ok tile_k)
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        let b2 ←
+          match md with
+          | codegen.ir.MmaDType.Bf16 => ok false
+          | codegen.ir.MmaDType.F16 => ok false
+          | codegen.ir.MmaDType.Tf32 => ok false
+          | codegen.ir.MmaDType.F8E4M3 => ok false
+          | codegen.ir.MmaDType.F8E5M2 => ok false
+          | codegen.ir.MmaDType.NvFp4 => ok false
+          | codegen.ir.MmaDType.MxFp4 => ok true
+        if b2
+        then
+          if tile_k > 128#u32
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let k_unit ←
+              match family1 with
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                codegen.ir.MmaDType.mma_sync_k md
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                codegen.ir.MmaDType.wgmma_k md
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                codegen.ir.MmaDType.tcgen05_k md
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                codegen.ir.MmaDType.mma_sync_k md
+            let b3 ← core.num.U32.is_multiple_of tile_k k_unit
+            if b3
+            then ok (core.result.Result.Ok tile_k)
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          let k_unit ←
+            match family1 with
+            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+              codegen.ir.MmaDType.mma_sync_k md
+            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+              codegen.ir.MmaDType.wgmma_k md
+            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+              codegen.ir.MmaDType.tcgen05_k md
+            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+              codegen.ir.MmaDType.mma_sync_k md
+          let b3 ← core.num.U32.is_multiple_of tile_k k_unit
+          if b3
+          then ok (core.result.Result.Ok tile_k)
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_can_pair]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 855:0-879:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1039:0-1066:1 -/
 def codegen.gemm.plan.blackwell_can_pair
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) (tile_n : Std.U32) :
   Result Bool
   := do
-  if facts.supports_cta_group_2
+  let b ←
+    match req.kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+  if b
   then
-    let b ←
-      match req.gather_mode with
-      | codegen.gemm.plan.GemmGatherMode.None => ok false
-      | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
-      | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
-    if b
-    then ok false
-    else
-      if req.uses_clc
+    if facts.supports_cta_group_2
+    then
+      let b1 ←
+        match req.gather_mode with
+        | codegen.gemm.plan.GemmGatherMode.None => ok false
+        | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
+        | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
+      if b1
       then ok false
       else
-        let b1 ←
-          match req.scale_mode with
-          | codegen.gemm.plan.GemmScaleMode.None => ok true
-          | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
-          | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
-          | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
-        if b1
-        then
-          let b2 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
+        if req.uses_clc
+        then ok false
+        else
+          let b2 ←
+            match req.scale_mode with
+            | codegen.gemm.plan.GemmScaleMode.None => ok true
+            | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
           if b2
-          then ok false
-          else
-            if tile_n < 16#u32
+          then
+            let b3 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
+            if b3
             then ok false
             else
-              let b3 ← core.num.U32.is_multiple_of tile_n 16#u32
-              if b3
-              then
-                let min_2cta_tn ←
-                  codegen.gemm.plan.bq_min_tile_n req.epilogue req.output_dtype
-                    false true
-                if min_2cta_tn > 0#u32
+              if tile_n < 16#u32
+              then ok false
+              else
+                let b4 ← core.num.U32.is_multiple_of tile_n 16#u32
+                if b4
                 then
-                  let b4 ← core.num.U32.is_multiple_of tile_n min_2cta_tn
-                  if b4
-                  then ok (req.m >= 256#u32)
-                  else ok false
-                else ok (req.m >= 256#u32)
-              else ok false
-        else ok false
+                  let min_2cta_tn ←
+                    codegen.gemm.plan.bq_min_tile_n req.epilogue
+                      req.output_dtype false true
+                  if min_2cta_tn > 0#u32
+                  then
+                    let b5 ← core.num.U32.is_multiple_of tile_n min_2cta_tn
+                    if b5
+                    then ok (req.m >= 256#u32)
+                    else ok false
+                  else ok (req.m >= 256#u32)
+                else ok false
+          else ok false
+    else ok false
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 881:0-935:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1068:0-1142:1 -/
 def codegen.gemm.plan.blackwell_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -3967,57 +6044,110 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     else ok tn
   if req.requested_tile_m > 0#u32
   then
-    if req.requested_tile_m = 256#u32
+    let b2 ←
+      match req.kind with
+      | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+    if b2
     then
-      if gathered_rows
-      then ok (req.requested_tile_m, tn1, 1#u32)
-      else
-        if req.uses_clc
+      if req.requested_tile_m = 256#u32
+      then
+        if gathered_rows
         then ok (req.requested_tile_m, tn1, 1#u32)
         else
-          if needs_m128
+          if req.uses_clc
           then ok (req.requested_tile_m, tn1, 1#u32)
           else
-            if ¬ b1
+            if needs_m128
             then ok (req.requested_tile_m, tn1, 1#u32)
             else
-              if tn1 >= 16#u32
-              then
-                let b2 ← core.num.U32.is_multiple_of tn1 16#u32
-                if b2
+              if ¬ b1
+              then ok (req.requested_tile_m, tn1, 1#u32)
+              else
+                if tn1 >= 16#u32
                 then
-                  if min_2cta_tn = 0#u32
-                  then ok (req.requested_tile_m, tn1, 2#u32)
-                  else
-                    let b3 ← core.num.U32.is_multiple_of tn1 min_2cta_tn
-                    if b3
+                  let b3 ← core.num.U32.is_multiple_of tn1 16#u32
+                  if b3
+                  then
+                    if min_2cta_tn = 0#u32
                     then ok (req.requested_tile_m, tn1, 2#u32)
-                    else ok (req.requested_tile_m, tn1, 1#u32)
+                    else
+                      let b4 ← core.num.U32.is_multiple_of tn1 min_2cta_tn
+                      if b4
+                      then ok (req.requested_tile_m, tn1, 2#u32)
+                      else ok (req.requested_tile_m, tn1, 1#u32)
+                  else ok (req.requested_tile_m, tn1, 1#u32)
                 else ok (req.requested_tile_m, tn1, 1#u32)
-              else ok (req.requested_tile_m, tn1, 1#u32)
+      else ok (req.requested_tile_m, tn1, 1#u32)
     else ok (req.requested_tile_m, tn1, 1#u32)
   else
-    let b2 ←
+    let (gkk, b2) ←
+      match req.kind with
+      | codegen.gemm.plan.GemmKernelKind.Dense =>
+        ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+        ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+        ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+        ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+        ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+      | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+        ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+        ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+    let eff_m ← if b2
+                  then ok req.n
+                  else ok req.m
+    let b3 ←
+      match gkk with
+      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+    let eff_n ← if b3
+                  then ok req.k
+                  else ok req.n
+    let eff_tn ←
+      if req.requested_tile_n > 0#u32
+      then ok req.requested_tile_n
+      else
+        if eff_n >= 128#u32
+        then ok 128#u32
+        else if min_1cta_tn > 64#u32
+             then ok min_1cta_tn
+             else ok 64#u32
+    let b4 ←
       codegen.gemm.plan.blackwell_can_pair
-        { req with scale_mode := gsm, gather_mode := ggm } facts tn1
-    if b2
-    then ok (256#u32, tn1, 2#u32)
+        { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } facts
+        eff_tn
+    if b4
+    then ok (256#u32, eff_tn, 2#u32)
     else
-      if req.m >= 128#u32
-      then ok (128#u32, tn1, 1#u32)
+      if eff_m >= 128#u32
+      then ok (128#u32, eff_tn, 1#u32)
       else
         if needs_m128
-        then ok (128#u32, tn1, 1#u32)
+        then ok (128#u32, eff_tn, 1#u32)
         else
           if req.requested_tile_n > 0#u32
-          then ok (64#u32, tn1, 1#u32)
+          then ok (64#u32, eff_tn, 1#u32)
           else
             if min_1cta_tn > 64#u32
             then ok (64#u32, min_1cta_tn, 1#u32)
             else ok (64#u32, 64#u32, 1#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_dc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 937:0-970:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1144:0-1177:1 -/
 def codegen.gemm.plan.derive_blackwell_dc_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -4086,26 +6216,85 @@ def codegen.gemm.plan.derive_blackwell_dc_tile
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 972:0-988:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1179:0-1207:1 -/
 def codegen.gemm.plan.hopper_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest) : Result (Std.U32 × Std.U32) := do
-  let tm ←
+  let (gkk, b) ←
+    match req.kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense =>
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+  let eff_m ← if b
+                then ok req.n
+                else ok req.m
+  let b1 ←
+    match gkk with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+  let eff_n ← if b1
+                then ok req.k
+                else ok req.n
+  let (gkk1, tm) ←
     if req.requested_tile_m > 0#u32
-    then ok req.requested_tile_m
-    else if req.m >= 128#u32
-         then ok 128#u32
-         else ok 64#u32
+    then ok (gkk, req.requested_tile_m)
+    else
+      do
+      let b2 ←
+        match gkk with
+        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+      let i ←
+        if b2
+        then ok 64#u32
+        else if eff_m >= 128#u32
+             then ok 128#u32
+             else ok 64#u32
+      ok (gkk, i)
   if req.requested_tile_n > 0#u32
   then ok (tm, req.requested_tile_n)
   else
-    if req.m >= 128#u32
-    then if req.n >= 128#u32
-         then ok (tm, 128#u32)
-         else ok (tm, 64#u32)
+    if eff_n >= 128#u32
+    then
+      if eff_m >= 128#u32
+      then ok (tm, 128#u32)
+      else
+        let b2 ←
+          match gkk1 with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+        if b2
+        then ok (tm, 128#u32)
+        else ok (tm, 64#u32)
     else ok (tm, 64#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_uses_pingpong]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 990:0-1001:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1209:0-1220:1 -/
 def codegen.gemm.plan.hopper_uses_pingpong
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) (cwg : Std.U32) :
@@ -4118,29 +6307,33 @@ def codegen.gemm.plan.hopper_uses_pingpong
       if cwg != 2#u32
       then ok false
       else
-        let b ←
-          match req.kind with
-          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-        ok (¬ b)
+        match req.kind with
+        | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
     else
       if req.uses_clc
       then
         if cwg != 2#u32
         then ok false
         else
-          let b ←
-            match req.kind with
-            | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-            | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-          ok (¬ b)
+          match req.kind with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
       else ok false
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_cluster_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1003:0-1007:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1222:0-1226:1 -/
 def codegen.gemm.plan.hopper_cluster_ctas
   (_req : codegen.gemm.plan.GemmPlanRequest) (_cwg : Std.U32) (_pp : Bool) :
   Result Std.U32
@@ -4148,7 +6341,7 @@ def codegen.gemm.plan.hopper_cluster_ctas
   ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_hopper_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1009:0-1030:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1228:0-1253:1 -/
 def codegen.gemm.plan.derive_hopper_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -4156,73 +6349,113 @@ def codegen.gemm.plan.derive_hopper_tile
     Std.U32 × Bool) codegen.gemm.plan.GemmPlanError)
   := do
   let (tm, tn) ← codegen.gemm.plan.hopper_select_raw_tile req
-  if tm = 0#u32
+  let (gkk, b) ←
+    match req.kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense =>
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+  if b
   then
-    ok (core.result.Result.Err
-      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-  else
-    if tm > 128#u32
+    if tm != 64#u32
     then
       ok (core.result.Result.Err
         codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
     else
-      let b ← core.num.U32.is_multiple_of tm 64#u32
-      if b
+      let b1 ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+      let n_align ← if b1
+                      then ok 16#u32
+                      else ok 8#u32
+      if tn = 0#u32
       then
-        let (ge, b1) ←
-          match req.epilogue with
-          | codegen.gemm.plan.GemmEpilogue.Plain =>
-            ok (codegen.gemm.plan.GemmEpilogue.Plain, false)
-          | codegen.gemm.plan.GemmEpilogue.Bias =>
-            ok (codegen.gemm.plan.GemmEpilogue.Bias, false)
-          | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
-            ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd, false)
-          | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
-            ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd, false)
-          | codegen.gemm.plan.GemmEpilogue.Silu =>
-            ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
-          | codegen.gemm.plan.GemmEpilogue.Gelu =>
-            ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
-          | codegen.gemm.plan.GemmEpilogue.ReluSq =>
-            ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
-          | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
-            ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked, true)
-        let n_align ← if b1
-                        then ok 16#u32
-                        else ok 8#u32
-        if tn = 0#u32
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        if tn > 256#u32
         then
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
-          if tn > 256#u32
+          let b2 ← core.num.U32.is_multiple_of tn n_align
+          if b2
+          then
+            let cwg ← tm / 64#u32
+            let pp ←
+              codegen.gemm.plan.hopper_uses_pingpong { req with kind := gkk }
+                facts cwg
+            let eff_tm ← if pp
+                           then ok 64#u32
+                           else ok tm
+            let cluster ←
+              codegen.gemm.plan.hopper_cluster_ctas { req with kind := gkk }
+                cwg pp
+            ok (core.result.Result.Ok (eff_tm, tn, 1#u32, cluster, cwg, pp))
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+  else
+    if tm = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+    else
+      if tm > 128#u32
+      then
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        let b1 ← core.num.U32.is_multiple_of tm 64#u32
+        if b1
+        then
+          let b2 ←
+            codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+          let n_align ← if b2
+                          then ok 16#u32
+                          else ok 8#u32
+          if tn = 0#u32
           then
             ok (core.result.Result.Err
               codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
           else
-            let b2 ← core.num.U32.is_multiple_of tn n_align
-            if b2
+            if tn > 256#u32
             then
-              let cwg ← tm / 64#u32
-              let pp ←
-                codegen.gemm.plan.hopper_uses_pingpong
-                  { req with epilogue := ge } facts cwg
-              let eff_tm ← if pp
-                             then ok 64#u32
-                             else ok tm
-              let cluster ←
-                codegen.gemm.plan.hopper_cluster_ctas
-                  { req with epilogue := ge } cwg pp
-              ok (core.result.Result.Ok (eff_tm, tn, 1#u32, cluster, cwg, pp))
-            else
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let b3 ← core.num.U32.is_multiple_of tn n_align
+              if b3
+              then
+                let cwg ← tm / 64#u32
+                let pp ←
+                  codegen.gemm.plan.hopper_uses_pingpong
+                    { req with kind := gkk } facts cwg
+                let eff_tm ← if pp
+                               then ok 64#u32
+                               else ok tm
+                let cluster ←
+                  codegen.gemm.plan.hopper_cluster_ctas
+                    { req with kind := gkk } cwg pp
+                ok (core.result.Result.Ok (eff_tm, tn, 1#u32, cluster, cwg,
+                  pp))
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_mma_sync_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1032:0-1113:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1255:0-1336:1 -/
 def codegen.gemm.plan.derive_mma_sync_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
@@ -4236,28 +6469,12 @@ def codegen.gemm.plan.derive_mma_sync_tile
     | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
     | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
-  let (ge, b) ←
-    match req.epilogue with
-    | codegen.gemm.plan.GemmEpilogue.Plain =>
-      ok (codegen.gemm.plan.GemmEpilogue.Plain, false)
-    | codegen.gemm.plan.GemmEpilogue.Bias =>
-      ok (codegen.gemm.plan.GemmEpilogue.Bias, false)
-    | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
-      ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd, false)
-    | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
-      ok (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd, false)
-    | codegen.gemm.plan.GemmEpilogue.Silu =>
-      ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
-    | codegen.gemm.plan.GemmEpilogue.Gelu =>
-      ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
-    | codegen.gemm.plan.GemmEpilogue.ReluSq =>
-      ok (codegen.gemm.plan.GemmEpilogue.ReluSq, false)
-    | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
-      ok (codegen.gemm.plan.GemmEpilogue.SwigluPacked, true)
+  let b ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
   let base_n_align ← if b
                        then ok 32#u32
                        else ok 16#u32
-  let bq_tn ← codegen.gemm.plan.bq_min_tile_n ge req.output_dtype true false
+  let bq_tn ←
+    codegen.gemm.plan.bq_min_tile_n req.epilogue req.output_dtype true false
   let n_align ← if bq_tn > base_n_align
                   then ok bq_tn
                   else ok base_n_align
@@ -4603,7 +6820,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_family_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1115:0-1135:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1338:0-1358:1 -/
 def codegen.gemm.plan.derive_gemm_family_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -4614,13 +6831,41 @@ def codegen.gemm.plan.derive_gemm_family_tile
   let (gkk, b) ←
     match req.kind with
     | codegen.gemm.plan.GemmKernelKind.Dense =>
-      ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
     | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
     | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
   if b
   then
+    let b1 ←
+      match exec_family with
+      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
+      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+    if b1
+    then codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
+    else
+      match exec_family with
+      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+        codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
+      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+        codegen.gemm.plan.derive_hopper_tile { req with kind := gkk } facts
+      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+        codegen.gemm.plan.derive_blackwell_dc_tile { req with kind := gkk }
+          facts
+      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+        codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
+  else
     match exec_family with
     | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
       codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
@@ -4630,41 +6875,9 @@ def codegen.gemm.plan.derive_gemm_family_tile
       codegen.gemm.plan.derive_blackwell_dc_tile { req with kind := gkk } facts
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
       codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
-  else
-    if req.requested_tile_m > 0#u32
-    then
-      if req.requested_tile_m != 64#u32
-      then
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else
-        if req.requested_tile_n > 0#u32
-        then
-          if req.requested_tile_n != 64#u32
-          then
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            ok (core.result.Result.Ok (64#u32, 64#u32, 1#u32, 1#u32, 1#u32,
-              false))
-        else
-          ok (core.result.Result.Ok (64#u32, 64#u32, 1#u32, 1#u32, 1#u32,
-            false))
-    else
-      if req.requested_tile_n > 0#u32
-      then
-        if req.requested_tile_n != 64#u32
-        then
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else
-          ok (core.result.Result.Ok (64#u32, 64#u32, 1#u32, 1#u32, 1#u32,
-            false))
-      else
-        ok (core.result.Result.Ok (64#u32, 64#u32, 1#u32, 1#u32, 1#u32, false))
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1137:0-1180:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1360:0-1403:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_tile
   (family : codegen.legalize.NvidiaIsaFamily)
   (epilogue : codegen.gemm.plan.GemmEpilogue)
@@ -4675,16 +6888,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
   let b ← codegen.gemm.plan.GemmOutputDType.is_block_quant output_dtype
   if b
   then
-    let is_swiglu ←
-      match epilogue with
-      | codegen.gemm.plan.GemmEpilogue.Plain => ok false
-      | codegen.gemm.plan.GemmEpilogue.Bias => ok false
-      | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
-      | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
-      | codegen.gemm.plan.GemmEpilogue.Silu => ok false
-      | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
-      | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
-      | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok true
+    let is_swiglu ← codegen.gemm.plan.GemmEpilogue.is_gated_packed epilogue
     let b1 ←
       match output_dtype with
       | codegen.gemm.plan.GemmOutputDType.F32 => ok false
@@ -4730,7 +6934,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1203:0-1226:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1426:0-1449:1 -/
 def codegen.gemm.plan.derive_gemm_active_ctas
   (effective_persistent : Bool) (multiprocessors : Std.U32)
   (cluster_ctas : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32) :
@@ -4758,247 +6962,474 @@ def codegen.gemm.plan.derive_gemm_active_ctas
     then ok core.num.U32.MAX
     else ok (UScalar.cast .U32 total_u64)
 
-/-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1240:0-1366:1
-    Visibility: public -/
-def codegen.gemm.plan.derive_gemm_plan
+/-- [rime_ptx::codegen::gemm::plan::plan_splitk_gemv]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1463:0-1542:1 -/
+def codegen.gemm.plan.plan_splitk_gemv
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.gemm.plan.GemmHardwareFacts) :
   Result (core.result.Result codegen.gemm.plan.GemmLaunchPlan
     codegen.gemm.plan.GemmPlanError)
   := do
-  let r ← codegen.gemm.plan.validate_gemm_epilogue_and_scales req facts
+  let paired ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+  let out_n ← if paired
+                then req.n / 2#u32
+                else ok req.n
+  let block_k ←
+    if req.requested_tile_k > 0#u32
+    then ok req.requested_tile_k
+    else if paired
+         then ok 64#u32
+         else ok 128#u32
+  let block_n ←
+    if req.requested_tile_n > 0#u32
+    then ok req.requested_tile_n
+    else ok 16#u32
+  if block_k < 16#u32
+  then
+    ok (core.result.Result.Err
+      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+  else
+    if block_k > 256#u32
+    then
+      ok (core.result.Result.Err
+        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+    else
+      let b ← core.num.U32.is_multiple_of block_k 16#u32
+      if b
+      then
+        if block_n != 16#u32
+        then
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          let (gkk, b1) ←
+            match req.kind with
+            | codegen.gemm.plan.GemmKernelKind.Dense =>
+              ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+              ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+              ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+              ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+              ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, true)
+            | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+              ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+              ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+          let threads_per_block ← if b1
+                                    then ok 128#u32
+                                    else ok 64#u32
+          if threads_per_block > facts.max_threads_per_block
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let splits ←
+              codegen.gemm.plan.derive_gemv_splits req.m out_n req.k block_k
+                block_n facts.multiprocessors paired
+            let i ← out_n - 1#u32
+            let i1 ← i / block_n
+            let n_tiles ← i1 + 1#u32
+            let b2 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            if b2
+            then
+              let i2 ← i / 128#u32
+              let m_ctas ← i2 + 1#u32
+              let i3 ← lift (UScalar.cast .U64 req.m)
+              let i4 ← lift (UScalar.cast .U64 m_ctas)
+              let tot ← i3 * i4
+              let i5 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+              if tot > i5
+              then
+                ok (core.result.Result.Ok
+                  {
+                    family := facts.family,
+                    tile_m := 1#u32,
+                    tile_n := block_n,
+                    tile_k := block_k,
+                    stages := 1#u32,
+                    cluster_ctas := 1#u32,
+                    uses_cta_group_2 := false,
+                    warpgroups := 1#u32,
+                    threads_per_block,
+                    stage_stride_bytes := 0#u32,
+                    smem_bytes := 0#u32,
+                    tmem_columns := 0#u32,
+                    tmem_turns := 1#u32,
+                    grid_block_n := 1#u32,
+                    pingpong := false,
+                    persistent := false,
+                    uses_clc := false,
+                    uses_tma := false,
+                    splits,
+                    swizzle := codegen.ir.SwizzleMode.None,
+                    active_ctas := core.num.U32.MAX
+                  })
+              else
+                let active_ctas ← lift (UScalar.cast .U32 tot)
+                ok (core.result.Result.Ok
+                  {
+                    family := facts.family,
+                    tile_m := 1#u32,
+                    tile_n := block_n,
+                    tile_k := block_k,
+                    stages := 1#u32,
+                    cluster_ctas := 1#u32,
+                    uses_cta_group_2 := false,
+                    warpgroups := 1#u32,
+                    threads_per_block,
+                    stage_stride_bytes := 0#u32,
+                    smem_bytes := 0#u32,
+                    tmem_columns := 0#u32,
+                    tmem_turns := 1#u32,
+                    grid_block_n := 1#u32,
+                    pingpong := false,
+                    persistent := false,
+                    uses_clc := false,
+                    uses_tma := false,
+                    splits,
+                    swizzle := codegen.ir.SwizzleMode.None,
+                    active_ctas
+                  })
+            else
+              let i2 ← lift (UScalar.cast .U64 req.m)
+              let i3 ← lift (UScalar.cast .U64 n_tiles)
+              let i4 ← i2 * i3
+              let i5 ← lift (UScalar.cast .U64 splits)
+              let tot ← i4 * i5
+              let i6 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+              if tot > i6
+              then
+                ok (core.result.Result.Ok
+                  {
+                    family := facts.family,
+                    tile_m := 1#u32,
+                    tile_n := block_n,
+                    tile_k := block_k,
+                    stages := 1#u32,
+                    cluster_ctas := 1#u32,
+                    uses_cta_group_2 := false,
+                    warpgroups := 1#u32,
+                    threads_per_block,
+                    stage_stride_bytes := 0#u32,
+                    smem_bytes := 0#u32,
+                    tmem_columns := 0#u32,
+                    tmem_turns := 1#u32,
+                    grid_block_n := 1#u32,
+                    pingpong := false,
+                    persistent := false,
+                    uses_clc := false,
+                    uses_tma := false,
+                    splits,
+                    swizzle := codegen.ir.SwizzleMode.None,
+                    active_ctas := core.num.U32.MAX
+                  })
+              else
+                let active_ctas ← lift (UScalar.cast .U32 tot)
+                ok (core.result.Result.Ok
+                  {
+                    family := facts.family,
+                    tile_m := 1#u32,
+                    tile_n := block_n,
+                    tile_k := block_k,
+                    stages := 1#u32,
+                    cluster_ctas := 1#u32,
+                    uses_cta_group_2 := false,
+                    warpgroups := 1#u32,
+                    threads_per_block,
+                    stage_stride_bytes := 0#u32,
+                    smem_bytes := 0#u32,
+                    tmem_columns := 0#u32,
+                    tmem_turns := 1#u32,
+                    grid_block_n := 1#u32,
+                    pingpong := false,
+                    persistent := false,
+                    uses_clc := false,
+                    uses_tma := false,
+                    splits,
+                    swizzle := codegen.ir.SwizzleMode.None,
+                    active_ctas
+                  })
+      else
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+
+/-- [rime_ptx::codegen::gemm::plan::linear_ce_summary_scratch_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1546:0-1568:1 -/
+def codegen.gemm.plan.linear_ce_summary_scratch_bytes
+  (kind : codegen.gemm.plan.GemmKernelKind)
+  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
+  Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
+  := do
+  let b ←
+    match kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok true
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+  if b
+  then
+    let b1 ←
+      match exec_family with
+      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
+      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+    if b1
+    then
+      let o ← lift (U32.checked_mul tile_m 40#u32)
+      match o with
+      | none =>
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+      | some v =>
+        let o1 ← codegen.ir.checked_align_up v 1024#u32
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+        | some v1 => ok (core.result.Result.Ok v1)
+    else ok (core.result.Result.Ok 0#u32)
+  else ok (core.result.Result.Ok 0#u32)
+
+/-- [rime_ptx::codegen::gemm::plan::plan_gemm_for_tma]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1571:0-1742:1 -/
+def codegen.gemm.plan.plan_gemm_for_tma
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (facts : codegen.gemm.plan.GemmHardwareFacts) (uses_tma : Bool) :
+  Result (core.result.Result (Option codegen.gemm.plan.GemmLaunchPlan)
+    codegen.gemm.plan.GemmPlanError)
+  := do
+  let (gkk, is_grouped) ←
+    match req.kind with
+    | codegen.gemm.plan.GemmKernelKind.Dense =>
+      ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+      ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+  let is_tgmm ←
+    match gkk with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+  let is_linear_ce_merge ←
+    match gkk with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+  let is_fp4 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
+  let (gsm, needs_tmem_scales) ←
+    if is_fp4
+    then ok (req.scale_mode, true)
+    else
+      match req.scale_mode with
+      | codegen.gemm.plan.GemmScaleMode.None =>
+        ok (codegen.gemm.plan.GemmScaleMode.None, false)
+      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+        ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, false)
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, true)
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+  let has_step_scales ←
+    match gsm with
+    | codegen.gemm.plan.GemmScaleMode.None => ok false
+    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+  let b ←
+    match gkk with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok true
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+  let effective_persistent ←
+    if b
+    then ok false
+    else if req.persistent
+         then ok true
+         else ok req.uses_clc
+  let (nif, b1) ←
+    match facts.family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+      ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+      ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+      ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+      ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
+  let keep_dc_tcgen05 ←
+    if b1
+    then
+      if is_tgmm
+      then ok true
+      else if is_grouped
+           then ok false
+           else ok is_fp4
+    else ok false
+  let b2 ←
+    match nif with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  let keep_hopper_wgmma ← if b2
+                            then ok is_tgmm
+                            else ok false
+  let exec_family ←
+    if is_linear_ce_merge
+    then ok nif
+    else
+      if uses_tma
+      then ok nif
+      else
+        if keep_dc_tcgen05
+        then ok nif
+        else
+          if keep_hopper_wgmma
+          then ok nif
+          else ok codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+  let r ←
+    codegen.gemm.plan.derive_gemm_tile_k
+      { req with kind := gkk, scale_mode := gsm } exec_family
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
-  | core.ops.control_flow.ControlFlow.Continue _ =>
-    let (gkk, b) ←
-      match req.kind with
-      | codegen.gemm.plan.GemmKernelKind.Dense =>
-        ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
-      | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-        ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
-      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-        ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
-    let is_fp4 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
-    let (gsm, needs_tmem_scales) ←
-      if is_fp4
-      then ok (req.scale_mode, true)
-      else
-        match req.scale_mode with
-        | codegen.gemm.plan.GemmScaleMode.None =>
-          ok (codegen.gemm.plan.GemmScaleMode.None, false)
-        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
-          ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, false)
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
-          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, true)
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
-          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
-    let has_step_scales ←
-      match gsm with
-      | codegen.gemm.plan.GemmScaleMode.None => ok false
-      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
-      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
-      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
-    let effective_persistent ←
-      if req.persistent
-      then ok true
-      else ok req.uses_clc
-    let (facts1, uses_tma) ←
-      if ¬ b
-      then ok (facts, false)
-      else
-        do
-        let b1 ←
-          if facts.supports_tma
-          then codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
-          else ok false
-        ok (facts, b1)
-    if req.uses_clc
-    then
-      if uses_tma
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ←
+      codegen.gemm.plan.derive_gemm_family_tile
+        { req with kind := gkk, scale_mode := gsm } exec_family
+        { facts with family := nif }
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (tile_m, tile_n, cta_group, cluster_ctas, warpgroups, pingpong) :=
+        val1
+      let b3 ←
+        match gkk with
+        | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+      if b3
       then
-        let (facts2, keep_dc_tcgen05) ←
-          if ¬ b
-          then ok (facts1, false)
-          else
-            if is_fp4
+        let r2 ←
+          codegen.gemm.plan.check_gemm_block_quant_tile exec_family
+            req.epilogue req.output_dtype tile_n cta_group
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          if is_linear_ce_merge
+          then
+            if 128#u32 > facts.max_threads_per_block
             then
-              do
-              let (nif, b1) ←
-                match facts1.family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                  ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                    true)
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                    false)
-              ok ({ facts1 with family := nif }, b1)
-            else ok (facts1, false)
-        let (facts3, exec_family) ←
-          if ¬ b
-          then ok (facts2, facts2.family)
-          else
-            if uses_tma
-            then ok (facts2, facts2.family)
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
             else
-              if keep_dc_tcgen05
-              then ok (facts2, facts2.family)
-              else
-                ok (facts2, codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
-        let r1 ←
-          codegen.gemm.plan.derive_gemm_tile_k
-            { req with kind := gkk, scale_mode := gsm } exec_family
-        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-        match cf1 with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          let r2 ←
-            codegen.gemm.plan.derive_gemm_family_tile
-              { req with kind := gkk, scale_mode := gsm } exec_family facts3
-          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-          match cf2 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            let (tile_m, tile_n, cta_group, cluster_ctas, warpgroups, pingpong)
-              :=
-              val1
-            if ¬ b
-            then
-              let (exec_family1, threads_per_block) ←
-                if ¬ b
-                then ok (exec_family, 128#u32)
-                else
-                  do
-                  let i ←
-                    match exec_family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok 128#u32
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      do
-                      let i1 ← 1#u32 + warpgroups
-                      i1 * 128#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok 128#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok 128#u32
-                  ok (exec_family, i)
-              if threads_per_block > facts3.max_threads_per_block
+              let i ← req.m - 1#u32
+              let i1 ← i / 128#u32
+              let m_ctas ← i1 + 1#u32
+              ok (core.result.Result.Ok (some
+                {
+                  family := nif,
+                  tile_m,
+                  tile_n,
+                  tile_k := val,
+                  stages := 1#u32,
+                  cluster_ctas := 1#u32,
+                  uses_cta_group_2 := false,
+                  warpgroups := 1#u32,
+                  threads_per_block := 128#u32,
+                  stage_stride_bytes := 0#u32,
+                  smem_bytes := 0#u32,
+                  tmem_columns := 0#u32,
+                  tmem_turns := 1#u32,
+                  grid_block_n := 1#u32,
+                  pingpong := false,
+                  persistent := false,
+                  uses_clc := false,
+                  uses_tma := false,
+                  splits := 1#u32,
+                  swizzle := codegen.ir.SwizzleMode.None,
+                  active_ctas := m_ctas
+                }))
+          else
+            let local_m ← tile_m / cta_group
+            let swizzle ←
+              if uses_tma
               then
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else
-                if threads_per_block > 1024#u32
+                codegen.gemm.plan.derive_gemm_swizzle_for_tile exec_family
+                  req.dtype local_m tile_n val
+              else ok codegen.ir.SwizzleMode.None
+            if uses_tma
+            then
+              let b4 ←
+                codegen.gemm.plan.gemm_tma_swizzle_legal exec_family 
+                  req.dtype val swizzle
+              if b4
+              then
+                let threads_per_block ←
+                  match exec_family with
+                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                    ok 128#u32
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                    if is_tgmm
+                    then ok 128#u32
+                    else do
+                         let i ← 1#u32 + warpgroups
+                         i * 128#u32
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    ok 128#u32
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    ok 128#u32
+                if threads_per_block > facts.max_threads_per_block
                 then
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else
-                  if ¬ b
+                  if threads_per_block > 1024#u32
                   then
-                    let req_stages ←
-                      if ¬ b
-                      then ok 2#u32
-                      else ok req.requested_stages
-                    let r3 ←
-                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                        tile_m tile_n val cta_group has_step_scales
-                        facts3.max_smem_bytes req_stages
-                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                    match cf3 with
-                    | core.ops.control_flow.ControlFlow.Continue val2 =>
-                      let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let b1 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let (out_m, out_n, red_k) ←
-                        if b1
-                        then ok (req.n, req.k, req.m)
-                        else ok (req.m, req.n, req.k)
-                      let i ← out_m - 1#u32
-                      let i1 ← i / tile_m
-                      let tiles_m ← i1 + 1#u32
-                      let i2 ← out_n - 1#u32
-                      let i3 ← i2 / tile_n
-                      let tiles_n ← i3 + 1#u32
-                      let i4 ← red_k - 1#u32
-                      let i5 ← i4 / val
-                      let k_tiles ← i5 + 1#u32
-                      let active_ctas ←
-                        codegen.gemm.plan.derive_gemm_active_ctas
-                          effective_persistent facts3.multiprocessors
-                          cluster_ctas tiles_m tiles_n
-                      let b2 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let grid_block_n ←
-                        if b2
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_planar_snake_band tiles_m
-                            tiles_n active_ctas req.gather_mode
-                      let b3 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let splits ←
-                        if b3
-                        then
-                          if has_step_scales
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_tgmm_splits req.groups
-                              tiles_m tiles_n k_tiles active_ctas
-                        else ok 1#u32
-                      let swizzle ←
-                        if uses_tma
-                        then
-                          codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                            req.dtype val
-                        else ok codegen.ir.SwizzleMode.None
-                      ok (core.result.Result.Ok
-                        {
-                          family := facts3.family,
-                          tile_m,
-                          tile_n,
-                          tile_k := val,
-                          stages,
-                          cluster_ctas,
-                          uses_cta_group_2 := (cta_group = 2#u32),
-                          warpgroups,
-                          threads_per_block,
-                          stage_stride_bytes,
-                          smem_bytes,
-                          tmem_columns := 0#u32,
-                          tmem_turns := 1#u32,
-                          grid_block_n,
-                          pingpong,
-                          persistent := effective_persistent,
-                          uses_clc := req.uses_clc,
-                          uses_tma,
-                          splits,
-                          swizzle,
-                          active_ctas
-                        })
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                        codegen.gemm.plan.GemmPlanError) residual
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else
-                    let b1 ←
-                      match exec_family1 with
+                    let b5 ←
+                      match exec_family with
                       | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                         ok false
                       | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
@@ -5010,414 +7441,174 @@ def codegen.gemm.plan.derive_gemm_plan
                         codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                         =>
                         ok false
-                    if b1
+                    if b5
                     then
                       let r3 ←
                         codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                          needs_tmem_scales facts3.max_tmem_columns
+                          needs_tmem_scales facts.max_tmem_columns
                       let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
                         let (tmem_turns, tmem_columns) := val2
-                        let req_stages ←
-                          if ¬ b
-                          then ok 2#u32
-                          else ok req.requested_stages
                         let r4 ←
                           codegen.gemm.plan.derive_gemm_stage_budget 
                             req.dtype tile_m tile_n val cta_group
-                            has_step_scales facts3.max_smem_bytes req_stages
+                            has_step_scales facts.max_smem_bytes
+                            req.requested_stages
                         let cf4 ←
                           core.result.Result.Insts.CoreOpsTry.branch r4
                         match cf4 with
                         | core.ops.control_flow.ControlFlow.Continue val3 =>
-                          let (stages, stage_stride_bytes, smem_bytes) := val3
-                          let b2 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
-                          let (out_m, out_n, red_k) ←
-                            if b2
-                            then ok (req.n, req.k, req.m)
-                            else ok (req.m, req.n, req.k)
-                          let i ← out_m - 1#u32
-                          let i1 ← i / tile_m
-                          let tiles_m ← i1 + 1#u32
-                          let i2 ← out_n - 1#u32
-                          let i3 ← i2 / tile_n
-                          let tiles_n ← i3 + 1#u32
-                          let i4 ← red_k - 1#u32
-                          let i5 ← i4 / val
-                          let k_tiles ← i5 + 1#u32
-                          let active_ctas ←
-                            codegen.gemm.plan.derive_gemm_active_ctas
-                              effective_persistent facts3.multiprocessors
-                              cluster_ctas tiles_m tiles_n
-                          let b3 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
-                          let grid_block_n ←
-                            if b3
-                            then ok 1#u32
+                          let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                            val3
+                          let r5 ←
+                            codegen.gemm.plan.linear_ce_summary_scratch_bytes
+                              gkk exec_family tile_m
+                          let cf5 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r5
+                          match cf5 with
+                          | core.ops.control_flow.ControlFlow.Continue val4 =>
+                            if val4 > facts.max_smem_bytes
+                            then
+                              ok (core.result.Result.Err
+                                codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                             else
-                              codegen.gemm.plan.derive_planar_snake_band
-                                tiles_m tiles_n active_ctas req.gather_mode
-                          let b4 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
-                          let splits ←
-                            if b4
-                            then
-                              if has_step_scales
-                              then ok 1#u32
-                              else
-                                codegen.gemm.plan.derive_tgmm_splits 
-                                  req.groups tiles_m tiles_n k_tiles
+                              let smem_bytes ←
+                                if val4 > stage_smem_bytes
+                                then ok val4
+                                else ok stage_smem_bytes
+                              let (out_m, out_n, red_k) ←
+                                if is_tgmm
+                                then ok (req.n, req.k, req.m)
+                                else ok (req.m, req.n, req.k)
+                              let i ← out_m - 1#u32
+                              let i1 ← i / tile_m
+                              let tiles_m ← i1 + 1#u32
+                              let i2 ← out_n - 1#u32
+                              let i3 ← i2 / tile_n
+                              let tiles_n ← i3 + 1#u32
+                              let i4 ← red_k - 1#u32
+                              let i5 ← i4 / val
+                              let k_tiles ← i5 + 1#u32
+                              let active_ctas ←
+                                codegen.gemm.plan.derive_gemm_active_ctas
+                                  effective_persistent facts.multiprocessors
+                                  cluster_ctas tiles_m tiles_n
+                              let grid_block_n ←
+                                if is_tgmm
+                                then ok 1#u32
+                                else
+                                  do
+                                  let b6 ←
+                                    match gkk with
+                                    | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                      =>
+                                      ok false
+                                    | codegen.gemm.plan.GemmKernelKind.LinearCe
+                                      =>
+                                      ok true
+                                    |
+                                      codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                      =>
+                                      ok false
+                                  if b6
+                                  then ok 1#u32
+                                  else
+                                    codegen.gemm.plan.derive_planar_snake_band
+                                      tiles_m tiles_n active_ctas
+                                      req.gather_mode
+                              let splits ←
+                                if is_tgmm
+                                then
+                                  if has_step_scales
+                                  then ok 1#u32
+                                  else
+                                    codegen.gemm.plan.derive_tgmm_splits
+                                      req.groups tiles_m tiles_n k_tiles
+                                      active_ctas
+                                else ok 1#u32
+                              ok (core.result.Result.Ok (some
+                                {
+                                  family := nif,
+                                  tile_m,
+                                  tile_n,
+                                  tile_k := val,
+                                  stages,
+                                  cluster_ctas,
+                                  uses_cta_group_2 := (cta_group = 2#u32),
+                                  warpgroups,
+                                  threads_per_block,
+                                  stage_stride_bytes,
+                                  smem_bytes,
+                                  tmem_columns,
+                                  tmem_turns,
+                                  grid_block_n,
+                                  pingpong,
+                                  persistent := effective_persistent,
+                                  uses_clc := req.uses_clc,
+                                  uses_tma,
+                                  splits,
+                                  swizzle,
                                   active_ctas
-                            else ok 1#u32
-                          let swizzle ←
-                            if uses_tma
-                            then
-                              codegen.gemm.plan.derive_gemm_swizzle
-                                exec_family1 req.dtype val
-                            else ok codegen.ir.SwizzleMode.None
-                          ok (core.result.Result.Ok
-                            {
-                              family := facts3.family,
-                              tile_m,
-                              tile_n,
-                              tile_k := val,
-                              stages,
-                              cluster_ctas,
-                              uses_cta_group_2 := (cta_group = 2#u32),
-                              warpgroups,
-                              threads_per_block,
-                              stage_stride_bytes,
-                              smem_bytes,
-                              tmem_columns,
-                              tmem_turns,
-                              grid_block_n,
-                              pingpong,
-                              persistent := effective_persistent,
-                              uses_clc := req.uses_clc,
-                              uses_tma,
-                              splits,
-                              swizzle,
-                              active_ctas
-                            })
+                                }))
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              (Option codegen.gemm.plan.GemmLaunchPlan)
+                              (core.convert.FromSame
+                              codegen.gemm.plan.GemmPlanError) residual
                         | core.ops.control_flow.ControlFlow.Break residual =>
                           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                            codegen.gemm.plan.GemmLaunchPlan
+                            (Option codegen.gemm.plan.GemmLaunchPlan)
                             (core.convert.FromSame
                             codegen.gemm.plan.GemmPlanError) residual
                       | core.ops.control_flow.ControlFlow.Break residual =>
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.gemm.plan.GemmLaunchPlan
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
                           (core.convert.FromSame
                           codegen.gemm.plan.GemmPlanError) residual
                     else
-                      let req_stages ←
-                        if ¬ b
-                        then ok 2#u32
-                        else ok req.requested_stages
                       let r3 ←
                         codegen.gemm.plan.derive_gemm_stage_budget req.dtype
                           tile_m tile_n val cta_group has_step_scales
-                          facts3.max_smem_bytes req_stages
+                          facts.max_smem_bytes req.requested_stages
                       let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
-                        let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let b2 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let (out_m, out_n, red_k) ←
-                          if b2
-                          then ok (req.n, req.k, req.m)
-                          else ok (req.m, req.n, req.k)
-                        let i ← out_m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← out_n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← red_k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
-                        let b3 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let grid_block_n ←
-                          if b3
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
-                        let b4 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let splits ←
-                          if b4
-                          then
-                            if has_step_scales
-                            then ok 1#u32
-                            else
-                              codegen.gemm.plan.derive_tgmm_splits req.groups
-                                tiles_m tiles_n k_tiles active_ctas
-                          else ok 1#u32
-                        let swizzle ←
-                          if uses_tma
-                          then
-                            codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                              req.dtype val
-                          else ok codegen.ir.SwizzleMode.None
-                        ok (core.result.Result.Ok
-                          {
-                            family := facts3.family,
-                            tile_m,
-                            tile_n,
-                            tile_k := val,
-                            stages,
-                            cluster_ctas,
-                            uses_cta_group_2 := (cta_group = 2#u32),
-                            warpgroups,
-                            threads_per_block,
-                            stage_stride_bytes,
-                            smem_bytes,
-                            tmem_columns := 0#u32,
-                            tmem_turns := 1#u32,
-                            grid_block_n,
-                            pingpong,
-                            persistent := effective_persistent,
-                            uses_clc := req.uses_clc,
-                            uses_tma,
-                            splits,
-                            swizzle,
-                            active_ctas
-                          })
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.gemm.plan.GemmLaunchPlan
-                          (core.convert.FromSame
-                          codegen.gemm.plan.GemmPlanError) residual
-            else
-              let r3 ←
-                codegen.gemm.plan.check_gemm_block_quant_tile exec_family
-                  req.epilogue req.output_dtype tile_n cta_group
-              let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-              match cf3 with
-              | core.ops.control_flow.ControlFlow.Continue _ =>
-                let (exec_family1, threads_per_block) ←
-                  if ¬ b
-                  then ok (exec_family, 128#u32)
-                  else
-                    do
-                    let i ←
-                      match exec_family with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok 128#u32
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        do
-                        let i1 ← 1#u32 + warpgroups
-                        i1 * 128#u32
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok 128#u32
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok 128#u32
-                    ok (exec_family, i)
-                if threads_per_block > facts3.max_threads_per_block
-                then
-                  ok (core.result.Result.Err
-                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                else
-                  if threads_per_block > 1024#u32
-                  then
-                    ok (core.result.Result.Err
-                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else
-                    if ¬ b
-                    then
-                      let req_stages ←
-                        if ¬ b
-                        then ok 2#u32
-                        else ok req.requested_stages
-                      let r4 ←
-                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                          tile_m tile_n val cta_group has_step_scales
-                          facts3.max_smem_bytes req_stages
-                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                      match cf4 with
-                      | core.ops.control_flow.ControlFlow.Continue val2 =>
-                        let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let b1 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let (out_m, out_n, red_k) ←
-                          if b1
-                          then ok (req.n, req.k, req.m)
-                          else ok (req.m, req.n, req.k)
-                        let i ← out_m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← out_n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← red_k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
-                        let b2 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let grid_block_n ←
-                          if b2
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
-                        let b3 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let splits ←
-                          if b3
-                          then
-                            if has_step_scales
-                            then ok 1#u32
-                            else
-                              codegen.gemm.plan.derive_tgmm_splits req.groups
-                                tiles_m tiles_n k_tiles active_ctas
-                          else ok 1#u32
-                        let swizzle ←
-                          if uses_tma
-                          then
-                            codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                              req.dtype val
-                          else ok codegen.ir.SwizzleMode.None
-                        ok (core.result.Result.Ok
-                          {
-                            family := facts3.family,
-                            tile_m,
-                            tile_n,
-                            tile_k := val,
-                            stages,
-                            cluster_ctas,
-                            uses_cta_group_2 := (cta_group = 2#u32),
-                            warpgroups,
-                            threads_per_block,
-                            stage_stride_bytes,
-                            smem_bytes,
-                            tmem_columns := 0#u32,
-                            tmem_turns := 1#u32,
-                            grid_block_n,
-                            pingpong,
-                            persistent := effective_persistent,
-                            uses_clc := req.uses_clc,
-                            uses_tma,
-                            splits,
-                            swizzle,
-                            active_ctas
-                          })
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.gemm.plan.GemmLaunchPlan
-                          (core.convert.FromSame
-                          codegen.gemm.plan.GemmPlanError) residual
-                    else
-                      let b1 ←
-                        match exec_family1 with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
-                      if b1
-                      then
+                        let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                          val2
                         let r4 ←
-                          codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                            needs_tmem_scales facts3.max_tmem_columns
+                          codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                            exec_family tile_m
                         let cf4 ←
                           core.result.Result.Insts.CoreOpsTry.branch r4
                         match cf4 with
-                        | core.ops.control_flow.ControlFlow.Continue val2 =>
-                          let (tmem_turns, tmem_columns) := val2
-                          let req_stages ←
-                            if ¬ b
-                            then ok 2#u32
-                            else ok req.requested_stages
-                          let r5 ←
-                            codegen.gemm.plan.derive_gemm_stage_budget
-                              req.dtype tile_m tile_n val cta_group
-                              has_step_scales facts3.max_smem_bytes req_stages
-                          let cf5 ←
-                            core.result.Result.Insts.CoreOpsTry.branch r5
-                          match cf5 with
-                          | core.ops.control_flow.ControlFlow.Continue val3 =>
-                            let (stages, stage_stride_bytes, smem_bytes) :=
-                              val3
-                            let b2 ←
-                              match gkk with
-                              | codegen.gemm.plan.GemmKernelKind.Dense =>
-                                ok false
-                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                                ok false
-                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                                ok true
+                        | core.ops.control_flow.ControlFlow.Continue val3 =>
+                          if val3 > facts.max_smem_bytes
+                          then
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                          else
+                            let smem_bytes ←
+                              if val3 > stage_smem_bytes
+                              then ok val3
+                              else ok stage_smem_bytes
                             let (out_m, out_n, red_k) ←
-                              if b2
+                              if is_tgmm
                               then ok (req.n, req.k, req.m)
                               else ok (req.m, req.n, req.k)
                             let i ← out_m - 1#u32
@@ -5431,32 +7622,45 @@ def codegen.gemm.plan.derive_gemm_plan
                             let k_tiles ← i5 + 1#u32
                             let active_ctas ←
                               codegen.gemm.plan.derive_gemm_active_ctas
-                                effective_persistent facts3.multiprocessors
+                                effective_persistent facts.multiprocessors
                                 cluster_ctas tiles_m tiles_n
-                            let b3 ←
-                              match gkk with
-                              | codegen.gemm.plan.GemmKernelKind.Dense =>
-                                ok false
-                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                                ok false
-                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                                ok true
                             let grid_block_n ←
-                              if b3
+                              if is_tgmm
                               then ok 1#u32
                               else
-                                codegen.gemm.plan.derive_planar_snake_band
-                                  tiles_m tiles_n active_ctas req.gather_mode
-                            let b4 ←
-                              match gkk with
-                              | codegen.gemm.plan.GemmKernelKind.Dense =>
-                                ok false
-                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                                ok false
-                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                                ok true
+                                do
+                                let b6 ←
+                                  match gkk with
+                                  | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.LinearCe
+                                    =>
+                                    ok true
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                    =>
+                                    ok false
+                                if b6
+                                then ok 1#u32
+                                else
+                                  codegen.gemm.plan.derive_planar_snake_band
+                                    tiles_m tiles_n active_ctas req.gather_mode
                             let splits ←
-                              if b4
+                              if is_tgmm
                               then
                                 if has_step_scales
                                 then ok 1#u32
@@ -5465,15 +7669,181 @@ def codegen.gemm.plan.derive_gemm_plan
                                     req.groups tiles_m tiles_n k_tiles
                                     active_ctas
                               else ok 1#u32
-                            let swizzle ←
-                              if uses_tma
-                              then
-                                codegen.gemm.plan.derive_gemm_swizzle
-                                  exec_family1 req.dtype val
-                              else ok codegen.ir.SwizzleMode.None
-                            ok (core.result.Result.Ok
+                            ok (core.result.Result.Ok (some
                               {
-                                family := facts3.family,
+                                family := nif,
+                                tile_m,
+                                tile_n,
+                                tile_k := val,
+                                stages,
+                                cluster_ctas,
+                                uses_cta_group_2 := (cta_group = 2#u32),
+                                warpgroups,
+                                threads_per_block,
+                                stage_stride_bytes,
+                                smem_bytes,
+                                tmem_columns := 0#u32,
+                                tmem_turns := 1#u32,
+                                grid_block_n,
+                                pingpong,
+                                persistent := effective_persistent,
+                                uses_clc := req.uses_clc,
+                                uses_tma,
+                                splits,
+                                swizzle,
+                                active_ctas
+                              }))
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            (Option codegen.gemm.plan.GemmLaunchPlan)
+                            (core.convert.FromSame
+                            codegen.gemm.plan.GemmPlanError) residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
+                          (core.convert.FromSame
+                          codegen.gemm.plan.GemmPlanError) residual
+              else
+                if req.uses_clc
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else ok (core.result.Result.Ok none)
+            else
+              let threads_per_block ←
+                match exec_family with
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                  ok 128#u32
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                  if is_tgmm
+                  then ok 128#u32
+                  else do
+                       let i ← 1#u32 + warpgroups
+                       i * 128#u32
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  ok 128#u32
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  ok 128#u32
+              if threads_per_block > facts.max_threads_per_block
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                if threads_per_block > 1024#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let b4 ←
+                    match exec_family with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok true
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok false
+                  if b4
+                  then
+                    let r3 ←
+                      codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
+                        needs_tmem_scales facts.max_tmem_columns
+                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                    match cf3 with
+                    | core.ops.control_flow.ControlFlow.Continue val2 =>
+                      let (tmem_turns, tmem_columns) := val2
+                      let r4 ←
+                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
+                          tile_m tile_n val cta_group has_step_scales
+                          facts.max_smem_bytes req.requested_stages
+                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                      match cf4 with
+                      | core.ops.control_flow.ControlFlow.Continue val3 =>
+                        let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                          val3
+                        let r5 ←
+                          codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                            exec_family tile_m
+                        let cf5 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r5
+                        match cf5 with
+                        | core.ops.control_flow.ControlFlow.Continue val4 =>
+                          if val4 > facts.max_smem_bytes
+                          then
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                          else
+                            let smem_bytes ←
+                              if val4 > stage_smem_bytes
+                              then ok val4
+                              else ok stage_smem_bytes
+                            let (out_m, out_n, red_k) ←
+                              if is_tgmm
+                              then ok (req.n, req.k, req.m)
+                              else ok (req.m, req.n, req.k)
+                            let i ← out_m - 1#u32
+                            let i1 ← i / tile_m
+                            let tiles_m ← i1 + 1#u32
+                            let i2 ← out_n - 1#u32
+                            let i3 ← i2 / tile_n
+                            let tiles_n ← i3 + 1#u32
+                            let i4 ← red_k - 1#u32
+                            let i5 ← i4 / val
+                            let k_tiles ← i5 + 1#u32
+                            let active_ctas ←
+                              codegen.gemm.plan.derive_gemm_active_ctas
+                                effective_persistent facts.multiprocessors
+                                cluster_ctas tiles_m tiles_n
+                            let grid_block_n ←
+                              if is_tgmm
+                              then ok 1#u32
+                              else
+                                do
+                                let b5 ←
+                                  match gkk with
+                                  | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.LinearCe
+                                    =>
+                                    ok true
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                    =>
+                                    ok false
+                                if b5
+                                then ok 1#u32
+                                else
+                                  codegen.gemm.plan.derive_planar_snake_band
+                                    tiles_m tiles_n active_ctas req.gather_mode
+                            let splits ←
+                              if is_tgmm
+                              then
+                                if has_step_scales
+                                then ok 1#u32
+                                else
+                                  codegen.gemm.plan.derive_tgmm_splits
+                                    req.groups tiles_m tiles_n k_tiles
+                                    active_ctas
+                              else ok 1#u32
+                            ok (core.result.Result.Ok (some
+                              {
+                                family := nif,
                                 tile_m,
                                 tile_n,
                                 tile_k := val,
@@ -5494,41 +7864,49 @@ def codegen.gemm.plan.derive_gemm_plan
                                 splits,
                                 swizzle,
                                 active_ctas
-                              })
-                          | core.ops.control_flow.ControlFlow.Break residual =>
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                              codegen.gemm.plan.GemmLaunchPlan
-                              (core.convert.FromSame
-                              codegen.gemm.plan.GemmPlanError) residual
+                              }))
                         | core.ops.control_flow.ControlFlow.Break residual =>
                           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                            codegen.gemm.plan.GemmLaunchPlan
+                            (Option codegen.gemm.plan.GemmLaunchPlan)
                             (core.convert.FromSame
                             codegen.gemm.plan.GemmPlanError) residual
-                      else
-                        let req_stages ←
-                          if ¬ b
-                          then ok 2#u32
-                          else ok req.requested_stages
-                        let r4 ←
-                          codegen.gemm.plan.derive_gemm_stage_budget 
-                            req.dtype tile_m tile_n val cta_group
-                            has_step_scales facts3.max_smem_bytes req_stages
-                        let cf4 ←
-                          core.result.Result.Insts.CoreOpsTry.branch r4
-                        match cf4 with
-                        | core.ops.control_flow.ControlFlow.Continue val2 =>
-                          let (stages, stage_stride_bytes, smem_bytes) := val2
-                          let b2 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
+                          (core.convert.FromSame
+                          codegen.gemm.plan.GemmPlanError) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        (Option codegen.gemm.plan.GemmLaunchPlan)
+                        (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                        residual
+                  else
+                    let r3 ←
+                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
+                        tile_m tile_n val cta_group has_step_scales
+                        facts.max_smem_bytes req.requested_stages
+                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                    match cf3 with
+                    | core.ops.control_flow.ControlFlow.Continue val2 =>
+                      let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                        val2
+                      let r4 ←
+                        codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                          exec_family tile_m
+                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                      match cf4 with
+                      | core.ops.control_flow.ControlFlow.Continue val3 =>
+                        if val3 > facts.max_smem_bytes
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                        else
+                          let smem_bytes ←
+                            if val3 > stage_smem_bytes
+                            then ok val3
+                            else ok stage_smem_bytes
                           let (out_m, out_n, red_k) ←
-                            if b2
+                            if is_tgmm
                             then ok (req.n, req.k, req.m)
                             else ok (req.m, req.n, req.k)
                           let i ← out_m - 1#u32
@@ -5542,32 +7920,43 @@ def codegen.gemm.plan.derive_gemm_plan
                           let k_tiles ← i5 + 1#u32
                           let active_ctas ←
                             codegen.gemm.plan.derive_gemm_active_ctas
-                              effective_persistent facts3.multiprocessors
+                              effective_persistent facts.multiprocessors
                               cluster_ctas tiles_m tiles_n
-                          let b3 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
                           let grid_block_n ←
-                            if b3
+                            if is_tgmm
                             then ok 1#u32
                             else
-                              codegen.gemm.plan.derive_planar_snake_band
-                                tiles_m tiles_n active_ctas req.gather_mode
-                          let b4 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
+                              do
+                              let b5 ←
+                                match gkk with
+                                | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                  =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                  ok true
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                  =>
+                                  ok false
+                              if b5
+                              then ok 1#u32
+                              else
+                                codegen.gemm.plan.derive_planar_snake_band
+                                  tiles_m tiles_n active_ctas req.gather_mode
                           let splits ←
-                            if b4
+                            if is_tgmm
                             then
                               if has_step_scales
                               then ok 1#u32
@@ -5576,15 +7965,9 @@ def codegen.gemm.plan.derive_gemm_plan
                                   req.groups tiles_m tiles_n k_tiles
                                   active_ctas
                             else ok 1#u32
-                          let swizzle ←
-                            if uses_tma
-                            then
-                              codegen.gemm.plan.derive_gemm_swizzle
-                                exec_family1 req.dtype val
-                            else ok codegen.ir.SwizzleMode.None
-                          ok (core.result.Result.Ok
+                          ok (core.result.Result.Ok (some
                             {
-                              family := facts3.family,
+                              family := nif,
                               tile_m,
                               tile_n,
                               tile_k := val,
@@ -5605,451 +7988,86 @@ def codegen.gemm.plan.derive_gemm_plan
                               splits,
                               swizzle,
                               active_ctas
-                            })
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                            codegen.gemm.plan.GemmLaunchPlan
-                            (core.convert.FromSame
-                            codegen.gemm.plan.GemmPlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                  codegen.gemm.plan.GemmPlanError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-              codegen.gemm.plan.GemmPlanError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-            codegen.gemm.plan.GemmPlanError) residual
-      else
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-    else
-      let (facts2, keep_dc_tcgen05) ←
-        if ¬ b
-        then ok (facts1, false)
-        else
-          if is_fp4
-          then
-            do
-            let (nif, b1) ←
-              match facts1.family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem,
-                  true)
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma,
-                  false)
-            ok ({ facts1 with family := nif }, b1)
-          else ok (facts1, false)
-      let (facts3, exec_family) ←
-        if ¬ b
-        then ok (facts2, facts2.family)
-        else
-          if uses_tma
-          then ok (facts2, facts2.family)
-          else
-            if keep_dc_tcgen05
-            then ok (facts2, facts2.family)
-            else ok (facts2, codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
-      let r1 ←
-        codegen.gemm.plan.derive_gemm_tile_k
-          { req with kind := gkk, scale_mode := gsm } exec_family
-      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let r2 ←
-          codegen.gemm.plan.derive_gemm_family_tile
-            { req with kind := gkk, scale_mode := gsm } exec_family facts3
-        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let (tile_m, tile_n, cta_group, cluster_ctas, warpgroups, pingpong)
-            :=
-            val1
-          if ¬ b
-          then
-            let (exec_family1, threads_per_block) ←
-              if ¬ b
-              then ok (exec_family, 128#u32)
-              else
-                do
-                let i ←
-                  match exec_family with
-                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok 128#u32
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                    do
-                    let i1 ← 1#u32 + warpgroups
-                    i1 * 128#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok 128#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok 128#u32
-                ok (exec_family, i)
-            if threads_per_block > facts3.max_threads_per_block
-            then
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
-              if threads_per_block > 1024#u32
-              then
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else
-                if ¬ b
-                then
-                  let req_stages ←
-                    if ¬ b
-                    then ok 2#u32
-                    else ok req.requested_stages
-                  let r3 ←
-                    codegen.gemm.plan.derive_gemm_stage_budget req.dtype tile_m
-                      tile_n val cta_group has_step_scales
-                      facts3.max_smem_bytes req_stages
-                  let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                  match cf3 with
-                  | core.ops.control_flow.ControlFlow.Continue val2 =>
-                    let (stages, stage_stride_bytes, smem_bytes) := val2
-                    let b1 ←
-                      match gkk with
-                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                    let (out_m, out_n, red_k) ←
-                      if b1
-                      then ok (req.n, req.k, req.m)
-                      else ok (req.m, req.n, req.k)
-                    let i ← out_m - 1#u32
-                    let i1 ← i / tile_m
-                    let tiles_m ← i1 + 1#u32
-                    let i2 ← out_n - 1#u32
-                    let i3 ← i2 / tile_n
-                    let tiles_n ← i3 + 1#u32
-                    let i4 ← red_k - 1#u32
-                    let i5 ← i4 / val
-                    let k_tiles ← i5 + 1#u32
-                    let active_ctas ←
-                      codegen.gemm.plan.derive_gemm_active_ctas
-                        effective_persistent facts3.multiprocessors
-                        cluster_ctas tiles_m tiles_n
-                    let b2 ←
-                      match gkk with
-                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                    let grid_block_n ←
-                      if b2
-                      then ok 1#u32
-                      else
-                        codegen.gemm.plan.derive_planar_snake_band tiles_m
-                          tiles_n active_ctas req.gather_mode
-                    let b3 ←
-                      match gkk with
-                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                    let splits ←
-                      if b3
-                      then
-                        if has_step_scales
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_tgmm_splits req.groups
-                            tiles_m tiles_n k_tiles active_ctas
-                      else ok 1#u32
-                    let swizzle ←
-                      if uses_tma
-                      then
-                        codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                          req.dtype val
-                      else ok codegen.ir.SwizzleMode.None
-                    ok (core.result.Result.Ok
-                      {
-                        family := facts3.family,
-                        tile_m,
-                        tile_n,
-                        tile_k := val,
-                        stages,
-                        cluster_ctas,
-                        uses_cta_group_2 := (cta_group = 2#u32),
-                        warpgroups,
-                        threads_per_block,
-                        stage_stride_bytes,
-                        smem_bytes,
-                        tmem_columns := 0#u32,
-                        tmem_turns := 1#u32,
-                        grid_block_n,
-                        pingpong,
-                        persistent := effective_persistent,
-                        uses_clc := req.uses_clc,
-                        uses_tma,
-                        splits,
-                        swizzle,
-                        active_ctas
-                      })
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                      codegen.gemm.plan.GemmPlanError) residual
-                else
-                  let b1 ←
-                    match exec_family1 with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
-                  if b1
-                  then
-                    let r3 ←
-                      codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                        needs_tmem_scales facts3.max_tmem_columns
-                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                    match cf3 with
-                    | core.ops.control_flow.ControlFlow.Continue val2 =>
-                      let (tmem_turns, tmem_columns) := val2
-                      let req_stages ←
-                        if ¬ b
-                        then ok 2#u32
-                        else ok req.requested_stages
-                      let r4 ←
-                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                          tile_m tile_n val cta_group has_step_scales
-                          facts3.max_smem_bytes req_stages
-                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                      match cf4 with
-                      | core.ops.control_flow.ControlFlow.Continue val3 =>
-                        let (stages, stage_stride_bytes, smem_bytes) := val3
-                        let b2 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let (out_m, out_n, red_k) ←
-                          if b2
-                          then ok (req.n, req.k, req.m)
-                          else ok (req.m, req.n, req.k)
-                        let i ← out_m - 1#u32
-                        let i1 ← i / tile_m
-                        let tiles_m ← i1 + 1#u32
-                        let i2 ← out_n - 1#u32
-                        let i3 ← i2 / tile_n
-                        let tiles_n ← i3 + 1#u32
-                        let i4 ← red_k - 1#u32
-                        let i5 ← i4 / val
-                        let k_tiles ← i5 + 1#u32
-                        let active_ctas ←
-                          codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
-                            cluster_ctas tiles_m tiles_n
-                        let b3 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let grid_block_n ←
-                          if b3
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
-                        let b4 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
-                        let splits ←
-                          if b4
-                          then
-                            if has_step_scales
-                            then ok 1#u32
-                            else
-                              codegen.gemm.plan.derive_tgmm_splits req.groups
-                                tiles_m tiles_n k_tiles active_ctas
-                          else ok 1#u32
-                        let swizzle ←
-                          if uses_tma
-                          then
-                            codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                              req.dtype val
-                          else ok codegen.ir.SwizzleMode.None
-                        ok (core.result.Result.Ok
-                          {
-                            family := facts3.family,
-                            tile_m,
-                            tile_n,
-                            tile_k := val,
-                            stages,
-                            cluster_ctas,
-                            uses_cta_group_2 := (cta_group = 2#u32),
-                            warpgroups,
-                            threads_per_block,
-                            stage_stride_bytes,
-                            smem_bytes,
-                            tmem_columns,
-                            tmem_turns,
-                            grid_block_n,
-                            pingpong,
-                            persistent := effective_persistent,
-                            uses_clc := req.uses_clc,
-                            uses_tma,
-                            splits,
-                            swizzle,
-                            active_ctas
-                          })
+                            }))
                       | core.ops.control_flow.ControlFlow.Break residual =>
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.gemm.plan.GemmLaunchPlan
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
                           (core.convert.FromSame
                           codegen.gemm.plan.GemmPlanError) residual
                     | core.ops.control_flow.ControlFlow.Break residual =>
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                        codegen.gemm.plan.GemmPlanError) residual
-                  else
-                    let req_stages ←
-                      if ¬ b
-                      then ok 2#u32
-                      else ok req.requested_stages
-                    let r3 ←
-                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                        tile_m tile_n val cta_group has_step_scales
-                        facts3.max_smem_bytes req_stages
-                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                    match cf3 with
-                    | core.ops.control_flow.ControlFlow.Continue val2 =>
-                      let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let b2 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let (out_m, out_n, red_k) ←
-                        if b2
-                        then ok (req.n, req.k, req.m)
-                        else ok (req.m, req.n, req.k)
-                      let i ← out_m - 1#u32
-                      let i1 ← i / tile_m
-                      let tiles_m ← i1 + 1#u32
-                      let i2 ← out_n - 1#u32
-                      let i3 ← i2 / tile_n
-                      let tiles_n ← i3 + 1#u32
-                      let i4 ← red_k - 1#u32
-                      let i5 ← i4 / val
-                      let k_tiles ← i5 + 1#u32
-                      let active_ctas ←
-                        codegen.gemm.plan.derive_gemm_active_ctas
-                          effective_persistent facts3.multiprocessors
-                          cluster_ctas tiles_m tiles_n
-                      let b3 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let grid_block_n ←
-                        if b3
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_planar_snake_band tiles_m
-                            tiles_n active_ctas req.gather_mode
-                      let b4 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let splits ←
-                        if b4
-                        then
-                          if has_step_scales
-                          then ok 1#u32
-                          else
-                            codegen.gemm.plan.derive_tgmm_splits req.groups
-                              tiles_m tiles_n k_tiles active_ctas
-                        else ok 1#u32
-                      let swizzle ←
-                        if uses_tma
-                        then
-                          codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                            req.dtype val
-                        else ok codegen.ir.SwizzleMode.None
-                      ok (core.result.Result.Ok
-                        {
-                          family := facts3.family,
-                          tile_m,
-                          tile_n,
-                          tile_k := val,
-                          stages,
-                          cluster_ctas,
-                          uses_cta_group_2 := (cta_group = 2#u32),
-                          warpgroups,
-                          threads_per_block,
-                          stage_stride_bytes,
-                          smem_bytes,
-                          tmem_columns := 0#u32,
-                          tmem_turns := 1#u32,
-                          grid_block_n,
-                          pingpong,
-                          persistent := effective_persistent,
-                          uses_clc := req.uses_clc,
-                          uses_tma,
-                          splits,
-                          swizzle,
-                          active_ctas
-                        })
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                        codegen.gemm.plan.GemmPlanError) residual
+                        (Option codegen.gemm.plan.GemmLaunchPlan)
+                        (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                        residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            (Option codegen.gemm.plan.GemmLaunchPlan) (core.convert.FromSame
+            codegen.gemm.plan.GemmPlanError) residual
+      else
+        if is_linear_ce_merge
+        then
+          if 128#u32 > facts.max_threads_per_block
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
           else
-            let r3 ←
-              codegen.gemm.plan.check_gemm_block_quant_tile exec_family
-                req.epilogue req.output_dtype tile_n cta_group
-            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue _ =>
-              let (exec_family1, threads_per_block) ←
-                if ¬ b
-                then ok (exec_family, 128#u32)
-                else
-                  do
-                  let i ←
-                    match exec_family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok 128#u32
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      do
-                      let i1 ← 1#u32 + warpgroups
-                      i1 * 128#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok 128#u32
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok 128#u32
-                  ok (exec_family, i)
-              if threads_per_block > facts3.max_threads_per_block
+            let i ← req.m - 1#u32
+            let i1 ← i / 128#u32
+            let m_ctas ← i1 + 1#u32
+            ok (core.result.Result.Ok (some
+              {
+                family := nif,
+                tile_m,
+                tile_n,
+                tile_k := val,
+                stages := 1#u32,
+                cluster_ctas := 1#u32,
+                uses_cta_group_2 := false,
+                warpgroups := 1#u32,
+                threads_per_block := 128#u32,
+                stage_stride_bytes := 0#u32,
+                smem_bytes := 0#u32,
+                tmem_columns := 0#u32,
+                tmem_turns := 1#u32,
+                grid_block_n := 1#u32,
+                pingpong := false,
+                persistent := false,
+                uses_clc := false,
+                uses_tma := false,
+                splits := 1#u32,
+                swizzle := codegen.ir.SwizzleMode.None,
+                active_ctas := m_ctas
+              }))
+        else
+          let local_m ← tile_m / cta_group
+          let swizzle ←
+            if uses_tma
+            then
+              codegen.gemm.plan.derive_gemm_swizzle_for_tile exec_family
+                req.dtype local_m tile_n val
+            else ok codegen.ir.SwizzleMode.None
+          if uses_tma
+          then
+            let b4 ←
+              codegen.gemm.plan.gemm_tma_swizzle_legal exec_family req.dtype
+                val swizzle
+            if b4
+            then
+              let threads_per_block ←
+                match exec_family with
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                  ok 128#u32
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                  if is_tgmm
+                  then ok 128#u32
+                  else do
+                       let i ← 1#u32 + warpgroups
+                       i * 128#u32
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  ok 128#u32
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  ok 128#u32
+              if threads_per_block > facts.max_threads_per_block
               then
                 ok (core.result.Result.Err
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -6059,153 +8077,179 @@ def codegen.gemm.plan.derive_gemm_plan
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else
-                  if ¬ b
+                  let b5 ←
+                    match exec_family with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok true
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok false
+                  if b5
                   then
-                    let req_stages ←
-                      if ¬ b
-                      then ok 2#u32
-                      else ok req.requested_stages
-                    let r4 ←
-                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                        tile_m tile_n val cta_group has_step_scales
-                        facts3.max_smem_bytes req_stages
-                    let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                    match cf4 with
+                    let r2 ←
+                      codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
+                        needs_tmem_scales facts.max_tmem_columns
+                    let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                    match cf2 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
-                      let (stages, stage_stride_bytes, smem_bytes) := val2
-                      let b1 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let (out_m, out_n, red_k) ←
-                        if b1
-                        then ok (req.n, req.k, req.m)
-                        else ok (req.m, req.n, req.k)
-                      let i ← out_m - 1#u32
-                      let i1 ← i / tile_m
-                      let tiles_m ← i1 + 1#u32
-                      let i2 ← out_n - 1#u32
-                      let i3 ← i2 / tile_n
-                      let tiles_n ← i3 + 1#u32
-                      let i4 ← red_k - 1#u32
-                      let i5 ← i4 / val
-                      let k_tiles ← i5 + 1#u32
-                      let active_ctas ←
-                        codegen.gemm.plan.derive_gemm_active_ctas
-                          effective_persistent facts3.multiprocessors
-                          cluster_ctas tiles_m tiles_n
-                      let b2 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let grid_block_n ←
-                        if b2
-                        then ok 1#u32
-                        else
-                          codegen.gemm.plan.derive_planar_snake_band tiles_m
-                            tiles_n active_ctas req.gather_mode
-                      let b3 ←
-                        match gkk with
-                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                          ok false
-                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                          ok true
-                      let splits ←
-                        if b3
-                        then
-                          if has_step_scales
-                          then ok 1#u32
+                      let (tmem_turns, tmem_columns) := val2
+                      let r3 ←
+                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
+                          tile_m tile_n val cta_group has_step_scales
+                          facts.max_smem_bytes req.requested_stages
+                      let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                      match cf3 with
+                      | core.ops.control_flow.ControlFlow.Continue val3 =>
+                        let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                          val3
+                        let r4 ←
+                          codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                            exec_family tile_m
+                        let cf4 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r4
+                        match cf4 with
+                        | core.ops.control_flow.ControlFlow.Continue val4 =>
+                          if val4 > facts.max_smem_bytes
+                          then
+                            ok (core.result.Result.Err
+                              codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                           else
-                            codegen.gemm.plan.derive_tgmm_splits req.groups
-                              tiles_m tiles_n k_tiles active_ctas
-                        else ok 1#u32
-                      let swizzle ←
-                        if uses_tma
-                        then
-                          codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                            req.dtype val
-                        else ok codegen.ir.SwizzleMode.None
-                      ok (core.result.Result.Ok
-                        {
-                          family := facts3.family,
-                          tile_m,
-                          tile_n,
-                          tile_k := val,
-                          stages,
-                          cluster_ctas,
-                          uses_cta_group_2 := (cta_group = 2#u32),
-                          warpgroups,
-                          threads_per_block,
-                          stage_stride_bytes,
-                          smem_bytes,
-                          tmem_columns := 0#u32,
-                          tmem_turns := 1#u32,
-                          grid_block_n,
-                          pingpong,
-                          persistent := effective_persistent,
-                          uses_clc := req.uses_clc,
-                          uses_tma,
-                          splits,
-                          swizzle,
-                          active_ctas
-                        })
+                            let smem_bytes ←
+                              if val4 > stage_smem_bytes
+                              then ok val4
+                              else ok stage_smem_bytes
+                            let (out_m, out_n, red_k) ←
+                              if is_tgmm
+                              then ok (req.n, req.k, req.m)
+                              else ok (req.m, req.n, req.k)
+                            let i ← out_m - 1#u32
+                            let i1 ← i / tile_m
+                            let tiles_m ← i1 + 1#u32
+                            let i2 ← out_n - 1#u32
+                            let i3 ← i2 / tile_n
+                            let tiles_n ← i3 + 1#u32
+                            let i4 ← red_k - 1#u32
+                            let i5 ← i4 / val
+                            let k_tiles ← i5 + 1#u32
+                            let active_ctas ←
+                              codegen.gemm.plan.derive_gemm_active_ctas
+                                effective_persistent facts.multiprocessors
+                                cluster_ctas tiles_m tiles_n
+                            let grid_block_n ←
+                              if is_tgmm
+                              then ok 1#u32
+                              else
+                                do
+                                let b6 ←
+                                  match gkk with
+                                  | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                    =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmKernelKind.LinearCe
+                                    =>
+                                    ok true
+                                  |
+                                    codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                    =>
+                                    ok false
+                                if b6
+                                then ok 1#u32
+                                else
+                                  codegen.gemm.plan.derive_planar_snake_band
+                                    tiles_m tiles_n active_ctas req.gather_mode
+                            let splits ←
+                              if is_tgmm
+                              then
+                                if has_step_scales
+                                then ok 1#u32
+                                else
+                                  codegen.gemm.plan.derive_tgmm_splits
+                                    req.groups tiles_m tiles_n k_tiles
+                                    active_ctas
+                              else ok 1#u32
+                            ok (core.result.Result.Ok (some
+                              {
+                                family := nif,
+                                tile_m,
+                                tile_n,
+                                tile_k := val,
+                                stages,
+                                cluster_ctas,
+                                uses_cta_group_2 := (cta_group = 2#u32),
+                                warpgroups,
+                                threads_per_block,
+                                stage_stride_bytes,
+                                smem_bytes,
+                                tmem_columns,
+                                tmem_turns,
+                                grid_block_n,
+                                pingpong,
+                                persistent := effective_persistent,
+                                uses_clc := req.uses_clc,
+                                uses_tma,
+                                splits,
+                                swizzle,
+                                active_ctas
+                              }))
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            (Option codegen.gemm.plan.GemmLaunchPlan)
+                            (core.convert.FromSame
+                            codegen.gemm.plan.GemmPlanError) residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
+                          (core.convert.FromSame
+                          codegen.gemm.plan.GemmPlanError) residual
                     | core.ops.control_flow.ControlFlow.Break residual =>
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                        codegen.gemm.plan.GemmPlanError) residual
+                        (Option codegen.gemm.plan.GemmLaunchPlan)
+                        (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                        residual
                   else
-                    let b1 ←
-                      match exec_family1 with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
-                    if b1
-                    then
-                      let r4 ←
-                        codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                          needs_tmem_scales facts3.max_tmem_columns
-                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                      match cf4 with
-                      | core.ops.control_flow.ControlFlow.Continue val2 =>
-                        let (tmem_turns, tmem_columns) := val2
-                        let req_stages ←
-                          if ¬ b
-                          then ok 2#u32
-                          else ok req.requested_stages
-                        let r5 ←
-                          codegen.gemm.plan.derive_gemm_stage_budget 
-                            req.dtype tile_m tile_n val cta_group
-                            has_step_scales facts3.max_smem_bytes req_stages
-                        let cf5 ←
-                          core.result.Result.Insts.CoreOpsTry.branch r5
-                        match cf5 with
-                        | core.ops.control_flow.ControlFlow.Continue val3 =>
-                          let (stages, stage_stride_bytes, smem_bytes) := val3
-                          let b2 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
+                    let r2 ←
+                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
+                        tile_m tile_n val cta_group has_step_scales
+                        facts.max_smem_bytes req.requested_stages
+                    let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                    match cf2 with
+                    | core.ops.control_flow.ControlFlow.Continue val2 =>
+                      let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                        val2
+                      let r3 ←
+                        codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                          exec_family tile_m
+                      let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                      match cf3 with
+                      | core.ops.control_flow.ControlFlow.Continue val3 =>
+                        if val3 > facts.max_smem_bytes
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                        else
+                          let smem_bytes ←
+                            if val3 > stage_smem_bytes
+                            then ok val3
+                            else ok stage_smem_bytes
                           let (out_m, out_n, red_k) ←
-                            if b2
+                            if is_tgmm
                             then ok (req.n, req.k, req.m)
                             else ok (req.m, req.n, req.k)
                           let i ← out_m - 1#u32
@@ -6219,32 +8263,43 @@ def codegen.gemm.plan.derive_gemm_plan
                           let k_tiles ← i5 + 1#u32
                           let active_ctas ←
                             codegen.gemm.plan.derive_gemm_active_ctas
-                              effective_persistent facts3.multiprocessors
+                              effective_persistent facts.multiprocessors
                               cluster_ctas tiles_m tiles_n
-                          let b3 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
                           let grid_block_n ←
-                            if b3
+                            if is_tgmm
                             then ok 1#u32
                             else
-                              codegen.gemm.plan.derive_planar_snake_band
-                                tiles_m tiles_n active_ctas req.gather_mode
-                          let b4 ←
-                            match gkk with
-                            | codegen.gemm.plan.GemmKernelKind.Dense =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                              ok false
-                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                              ok true
+                              do
+                              let b6 ←
+                                match gkk with
+                                | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                  =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                  ok true
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                  =>
+                                  ok false
+                              if b6
+                              then ok 1#u32
+                              else
+                                codegen.gemm.plan.derive_planar_snake_band
+                                  tiles_m tiles_n active_ctas req.gather_mode
                           let splits ←
-                            if b4
+                            if is_tgmm
                             then
                               if has_step_scales
                               then ok 1#u32
@@ -6253,15 +8308,175 @@ def codegen.gemm.plan.derive_gemm_plan
                                   req.groups tiles_m tiles_n k_tiles
                                   active_ctas
                             else ok 1#u32
-                          let swizzle ←
-                            if uses_tma
-                            then
-                              codegen.gemm.plan.derive_gemm_swizzle
-                                exec_family1 req.dtype val
-                            else ok codegen.ir.SwizzleMode.None
-                          ok (core.result.Result.Ok
+                          ok (core.result.Result.Ok (some
                             {
-                              family := facts3.family,
+                              family := nif,
+                              tile_m,
+                              tile_n,
+                              tile_k := val,
+                              stages,
+                              cluster_ctas,
+                              uses_cta_group_2 := (cta_group = 2#u32),
+                              warpgroups,
+                              threads_per_block,
+                              stage_stride_bytes,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n,
+                              pingpong,
+                              persistent := effective_persistent,
+                              uses_clc := req.uses_clc,
+                              uses_tma,
+                              splits,
+                              swizzle,
+                              active_ctas
+                            }))
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
+                          (core.convert.FromSame
+                          codegen.gemm.plan.GemmPlanError) residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        (Option codegen.gemm.plan.GemmLaunchPlan)
+                        (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                        residual
+            else
+              if req.uses_clc
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else ok (core.result.Result.Ok none)
+          else
+            let threads_per_block ←
+              match exec_family with
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 128#u32
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                if is_tgmm
+                then ok 128#u32
+                else do
+                     let i ← 1#u32 + warpgroups
+                     i * 128#u32
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                ok 128#u32
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                ok 128#u32
+            if threads_per_block > facts.max_threads_per_block
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              if threads_per_block > 1024#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let b4 ←
+                  match exec_family with
+                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    ok true
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    ok false
+                if b4
+                then
+                  let r2 ←
+                    codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
+                      needs_tmem_scales facts.max_tmem_columns
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                  match cf2 with
+                  | core.ops.control_flow.ControlFlow.Continue val2 =>
+                    let (tmem_turns, tmem_columns) := val2
+                    let r3 ←
+                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
+                        tile_m tile_n val cta_group has_step_scales
+                        facts.max_smem_bytes req.requested_stages
+                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                    match cf3 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let (stages, stage_stride_bytes, stage_smem_bytes) :=
+                        val3
+                      let r4 ←
+                        codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                          exec_family tile_m
+                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                      match cf4 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        if val4 > facts.max_smem_bytes
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                        else
+                          let smem_bytes ←
+                            if val4 > stage_smem_bytes
+                            then ok val4
+                            else ok stage_smem_bytes
+                          let (out_m, out_n, red_k) ←
+                            if is_tgmm
+                            then ok (req.n, req.k, req.m)
+                            else ok (req.m, req.n, req.k)
+                          let i ← out_m - 1#u32
+                          let i1 ← i / tile_m
+                          let tiles_m ← i1 + 1#u32
+                          let i2 ← out_n - 1#u32
+                          let i3 ← i2 / tile_n
+                          let tiles_n ← i3 + 1#u32
+                          let i4 ← red_k - 1#u32
+                          let i5 ← i4 / val
+                          let k_tiles ← i5 + 1#u32
+                          let active_ctas ←
+                            codegen.gemm.plan.derive_gemm_active_ctas
+                              effective_persistent facts.multiprocessors
+                              cluster_ctas tiles_m tiles_n
+                          let grid_block_n ←
+                            if is_tgmm
+                            then ok 1#u32
+                            else
+                              do
+                              let b5 ←
+                                match gkk with
+                                | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                  =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                  ok true
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                  =>
+                                  ok false
+                              if b5
+                              then ok 1#u32
+                              else
+                                codegen.gemm.plan.derive_planar_snake_band
+                                  tiles_m tiles_n active_ctas req.gather_mode
+                          let splits ←
+                            if is_tgmm
+                            then
+                              if has_step_scales
+                              then ok 1#u32
+                              else
+                                codegen.gemm.plan.derive_tgmm_splits 
+                                  req.groups tiles_m tiles_n k_tiles
+                                  active_ctas
+                            else ok 1#u32
+                          ok (core.result.Result.Ok (some
+                            {
+                              family := nif,
                               tile_m,
                               tile_n,
                               tile_k := val,
@@ -6282,39 +8497,48 @@ def codegen.gemm.plan.derive_gemm_plan
                               splits,
                               swizzle,
                               active_ctas
-                            })
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                            codegen.gemm.plan.GemmLaunchPlan
-                            (core.convert.FromSame
-                            codegen.gemm.plan.GemmPlanError) residual
+                            }))
                       | core.ops.control_flow.ControlFlow.Break residual =>
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.gemm.plan.GemmLaunchPlan
+                          (Option codegen.gemm.plan.GemmLaunchPlan)
                           (core.convert.FromSame
                           codegen.gemm.plan.GemmPlanError) residual
-                    else
-                      let req_stages ←
-                        if ¬ b
-                        then ok 2#u32
-                        else ok req.requested_stages
-                      let r4 ←
-                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                          tile_m tile_n val cta_group has_step_scales
-                          facts3.max_smem_bytes req_stages
-                      let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                      match cf4 with
-                      | core.ops.control_flow.ControlFlow.Continue val2 =>
-                        let (stages, stage_stride_bytes, smem_bytes) := val2
-                        let b2 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        (Option codegen.gemm.plan.GemmLaunchPlan)
+                        (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                        residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      (Option codegen.gemm.plan.GemmLaunchPlan)
+                      (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                      residual
+                else
+                  let r2 ←
+                    codegen.gemm.plan.derive_gemm_stage_budget req.dtype tile_m
+                      tile_n val cta_group has_step_scales facts.max_smem_bytes
+                      req.requested_stages
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                  match cf2 with
+                  | core.ops.control_flow.ControlFlow.Continue val2 =>
+                    let (stages, stage_stride_bytes, stage_smem_bytes) := val2
+                    let r3 ←
+                      codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
+                        exec_family tile_m
+                    let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                    match cf3 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      if val3 > facts.max_smem_bytes
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let smem_bytes ←
+                          if val3 > stage_smem_bytes
+                          then ok val3
+                          else ok stage_smem_bytes
                         let (out_m, out_n, red_k) ←
-                          if b2
+                          if is_tgmm
                           then ok (req.n, req.k, req.m)
                           else ok (req.m, req.n, req.k)
                         let i ← out_m - 1#u32
@@ -6328,30 +8552,39 @@ def codegen.gemm.plan.derive_gemm_plan
                         let k_tiles ← i5 + 1#u32
                         let active_ctas ←
                           codegen.gemm.plan.derive_gemm_active_ctas
-                            effective_persistent facts3.multiprocessors
+                            effective_persistent facts.multiprocessors
                             cluster_ctas tiles_m tiles_n
-                        let b3 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
                         let grid_block_n ←
-                          if b3
+                          if is_tgmm
                           then ok 1#u32
                           else
-                            codegen.gemm.plan.derive_planar_snake_band tiles_m
-                              tiles_n active_ctas req.gather_mode
-                        let b4 ←
-                          match gkk with
-                          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                            ok false
-                          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                            ok true
+                            do
+                            let b5 ←
+                              match gkk with
+                              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                ok true
+                              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                =>
+                                ok false
+                            if b5
+                            then ok 1#u32
+                            else
+                              codegen.gemm.plan.derive_planar_snake_band
+                                tiles_m tiles_n active_ctas req.gather_mode
                         let splits ←
-                          if b4
+                          if is_tgmm
                           then
                             if has_step_scales
                             then ok 1#u32
@@ -6359,15 +8592,9 @@ def codegen.gemm.plan.derive_gemm_plan
                               codegen.gemm.plan.derive_tgmm_splits req.groups
                                 tiles_m tiles_n k_tiles active_ctas
                           else ok 1#u32
-                        let swizzle ←
-                          if uses_tma
-                          then
-                            codegen.gemm.plan.derive_gemm_swizzle exec_family1
-                              req.dtype val
-                          else ok codegen.ir.SwizzleMode.None
-                        ok (core.result.Result.Ok
+                        ok (core.result.Result.Ok (some
                           {
-                            family := facts3.family,
+                            family := nif,
                             tile_m,
                             tile_n,
                             tile_k := val,
@@ -6388,24 +8615,190 @@ def codegen.gemm.plan.derive_gemm_plan
                             splits,
                             swizzle,
                             active_ctas
-                          })
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                          codegen.gemm.plan.GemmLaunchPlan
-                          (core.convert.FromSame
-                          codegen.gemm.plan.GemmPlanError) residual
+                          }))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        (Option codegen.gemm.plan.GemmLaunchPlan)
+                        (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                        residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      (Option codegen.gemm.plan.GemmLaunchPlan)
+                      (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
+                      residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        (Option codegen.gemm.plan.GemmLaunchPlan) (core.convert.FromSame
+        codegen.gemm.plan.GemmPlanError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Option codegen.gemm.plan.GemmLaunchPlan) (core.convert.FromSame
+      codegen.gemm.plan.GemmPlanError) residual
+
+/-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1744:0-1778:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_gemm_plan
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (facts : codegen.gemm.plan.GemmHardwareFacts) :
+  Result (core.result.Result codegen.gemm.plan.GemmLaunchPlan
+    codegen.gemm.plan.GemmPlanError)
+  := do
+  let r ← codegen.gemm.plan.validate_gemm_epilogue_and_scales req facts
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let (gkk, b) ←
+      match req.kind with
+      | codegen.gemm.plan.GemmKernelKind.Dense =>
+        ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+        ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+        ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+        ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, true)
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+        ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, true)
+      | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+        ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+        ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+    if b
+    then codegen.gemm.plan.plan_splitk_gemv { req with kind := gkk } facts
+    else
+      let is_tgmm ←
+        match gkk with
+        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+      let is_linear_ce_merge ←
+        match gkk with
+        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+      let (facts1, base_uses_tma) ←
+        if is_tgmm
+        then ok (facts, false)
+        else
+          if is_linear_ce_merge
+          then ok (facts, false)
+          else
+            do
+            let b1 ←
+              if facts.supports_tma
+              then
+                codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
+              else ok false
+            ok (facts, b1)
+      if req.uses_clc
+      then
+        if base_uses_tma
+        then
+          if base_uses_tma
+          then
+            let r1 ←
+              codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
+                facts1 true
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              match val with
+              | none =>
+                let r2 ←
+                  codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
+                    facts1 false
+                let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                match cf2 with
+                | core.ops.control_flow.ControlFlow.Continue val1 =>
+                  match val1 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  | some plan => ok (core.result.Result.Ok plan)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                    codegen.gemm.plan.GemmPlanError) residual
+              | some plan => ok (core.result.Result.Ok plan)
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
                 codegen.gemm.plan.GemmPlanError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-            codegen.gemm.plan.GemmPlanError) residual
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-          codegen.gemm.plan.GemmPlanError) residual
+          else
+            let r1 ←
+              codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
+                facts1 false
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              match val with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              | some plan => ok (core.result.Result.Ok plan)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                codegen.gemm.plan.GemmPlanError) residual
+        else
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        if base_uses_tma
+        then
+          let r1 ←
+            codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk } facts1
+              true
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            match val with
+            | none =>
+              let r2 ←
+                codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
+                  facts1 false
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                match val1 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                | some plan => ok (core.result.Result.Ok plan)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                  codegen.gemm.plan.GemmPlanError) residual
+            | some plan => ok (core.result.Result.Ok plan)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+              codegen.gemm.plan.GemmPlanError) residual
+        else
+          let r1 ←
+            codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk } facts1
+              false
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            match val with
+            | none =>
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            | some plan => ok (core.result.Result.Ok plan)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+              codegen.gemm.plan.GemmPlanError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame

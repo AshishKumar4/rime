@@ -1,0 +1,1137 @@
+//! Stage 4 Skinny-M / Decode Split-K GEMV & Routed-Expert Vector Decode Direct PTX Emitters
+//! (`sm_80`..`sm_120a`, `#![forbid(unsafe_code)]`).
+//!
+//! Hardware-derived geometry:
+//! - Unpaired (`Plain`/`Bias`/`Residual`/`Silu`/`Gelu`/`ReluSq`): `(block_k = 128, block_n = 16, num_warps = 2)`
+//!   (`64` threads: 16 K-lanes × 4 N-groups × 4 cols/thread), 16-byte `ld.global.v4.b32` (`LDG.E.128`)
+//!   coalesced vector loads across 128-byte cache lines, hoisted 2D register K-loop reduction with
+//!   ONE 4-step warp-butterfly reduction per CTA (`smem_bytes = 0`, 0 spills).
+//! - Paired (`SwigluPacked`/`GegluPacked` fused `gate/up` projections `[G, 2N, K] -> [M, N]`):
+//!   `(block_k = 64, block_n = 16, num_warps = 2)` (`64` threads: 8 K-lanes × 8 N-groups × 2 cols/thread),
+//!   16-byte `LDG.E.128` coalesced loads, 3-step warp-butterfly reduction, exact compute-dtype
+//!   pre-activation rounding (`round_pre_act`), and direct narrow-dtype stores (`bf16`/`f16`/`f8e4m3`).
+//! - Supports both dense (`G = 1`, rank-2 `W[N, K]`) and routed active-expert decode
+//!   (`W[G, N, K]` + `routes[M]` with zero-copy `src_row = m / slots` and dropped-route skipping).
+
+use rime_facts::TargetSm;
+
+use crate::codegen::abi::{
+    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
+    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+};
+use crate::codegen::gemm::epilogue::{
+    emit_epilogue_elem_f32, emit_epilogue_store_f32, resolve_gemm_ptx_version,
+};
+use crate::codegen::gemm::hooks::{emit_gelu_f32, emit_round_to_io_f32};
+use crate::codegen::gemm::plan::{
+    GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan,
+    GemmOutputDType, GemmPlanError, GemmPlanRequest, derive_gemm_plan,
+};
+use crate::codegen::ir::{
+    GeneratedKernel, KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl,
+    PtxType, audit_kernel_ir,
+};
+use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
+use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::rows::plan::GateActivation;
+use crate::codegen::rows::primitives::{
+    emit_gate_act_f32, emit_scalar_load_to_f32, io_to_buffer_dtype,
+};
+use crate::codegen::tma::BufferDType;
+
+/// Complete specification for Stage 4 skinny-M / routed-vector Split-K GEMV and merge kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitKGemvSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub req: GemmPlanRequest,
+    /// When true, rounds FP32 dot sums to `io_dtype` (BF16/F16) before gated activation
+    /// (`SwigluPacked`/`GegluPacked`), preserving exact reference compute-dtype rounding points.
+    pub round_pre_act: bool,
+    /// Optional explicit split-K override (`0` = hardware-derived via `derive_gemv_splits`).
+    pub requested_splits: u32,
+}
+
+fn gemv_output_mask(out: GemmOutputDType) -> u16 {
+    match out {
+        GemmOutputDType::F32 => dtype_bit(BufferDType::F32),
+        GemmOutputDType::Bf16 => dtype_bit(BufferDType::Bf16),
+        GemmOutputDType::F16 => dtype_bit(BufferDType::F16),
+        GemmOutputDType::F8E4M3 | GemmOutputDType::MxFp8 => {
+            dtype_bit(BufferDType::F8E4M3Fn) | dtype_bit(BufferDType::U8)
+        }
+        GemmOutputDType::NvFp4 => dtype_bit(BufferDType::U8),
+    }
+}
+
+/// Emits 16-byte `ld.global.v4.b32` (`LDG.E.128`) unpack + FMA of `vec_elems` (`8` BF16/F16 or
+/// `4` F32) elements into FP32 accumulator `acc_reg` from preloaded X words `%b_x0..3` and W ptr.
+fn emit_v4_dot_acc(
+    body: &mut Vec<String>,
+    io_dtype: ReductionIoDType,
+    w_ptr_reg: &str,
+    acc_reg: &str,
+) {
+    body.push(format!(
+        "ld.global.v4.b32 {{%b_w0, %b_w1, %b_w2, %b_w3}}, [{w_ptr_reg}];"
+    ));
+    match io_dtype {
+        ReductionIoDType::Bf16 => {
+            for i in 0..4usize {
+                body.push(format!("shl.b32 %r_tmp, %b_x{i}, 16;"));
+                body.push("mov.b32 %f_x0, %r_tmp;".into());
+                body.push(format!("and.b32 %r_tmp, %b_x{i}, 0xFFFF0000;"));
+                body.push("mov.b32 %f_x1, %r_tmp;".into());
+                body.push(format!("shl.b32 %r_tmp, %b_w{i}, 16;"));
+                body.push("mov.b32 %f_w0, %r_tmp;".into());
+                body.push(format!("and.b32 %r_tmp, %b_w{i}, 0xFFFF0000;"));
+                body.push("mov.b32 %f_w1, %r_tmp;".into());
+                body.push(format!("fma.rn.f32 {acc_reg}, %f_x0, %f_w0, {acc_reg};"));
+                body.push(format!("fma.rn.f32 {acc_reg}, %f_x1, %f_w1, {acc_reg};"));
+            }
+        }
+        ReductionIoDType::F16 => {
+            for i in 0..4usize {
+                body.push(format!("mov.b32 {{%h0, %h1}}, %b_x{i};"));
+                body.push("cvt.f32.f16 %f_x0, %h0;".into());
+                body.push("cvt.f32.f16 %f_x1, %h1;".into());
+                body.push(format!("mov.b32 {{%h0, %h1}}, %b_w{i};"));
+                body.push("cvt.f32.f16 %f_w0, %h0;".into());
+                body.push("cvt.f32.f16 %f_w1, %h1;".into());
+                body.push(format!("fma.rn.f32 {acc_reg}, %f_x0, %f_w0, {acc_reg};"));
+                body.push(format!("fma.rn.f32 {acc_reg}, %f_x1, %f_w1, {acc_reg};"));
+            }
+        }
+        ReductionIoDType::F32 => {
+            for i in 0..4usize {
+                body.push(format!("mov.b32 %f_x0, %b_x{i};"));
+                body.push(format!("mov.b32 %f_w0, %b_w{i};"));
+                body.push(format!("fma.rn.f32 {acc_reg}, %f_x0, %f_w0, {acc_reg};"));
+            }
+        }
+    }
+}
+
+/// Emits Stage 4 skinny-M / decode Split-K GEMV (`emit_splitk_gemv_ptx`) across `sm_80`..`sm_120a`.
+///
+/// Grid: `(M_out, ceil(out_n / 16), splits)`, block: `(64, 1, 1)` (`num_warps = 2`, `smem = 0`).
+/// When `splits == 1`, fuses gated SwiGLU/GeGLU + bias + residual + direct narrow-dtype store in
+/// one launch; when `splits > 1`, emits FP32 partials consumed by [`emit_splitk_gemv_merge_ptx`].
+pub fn emit_splitk_gemv_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, GemmPlanError> {
+    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_splitk_gemv_ptx_with_facts(spec, facts)
+}
+
+/// Emits Stage 4 skinny-M / decode Split-K GEMV under explicit [`GemmHardwareFacts`].
+pub fn emit_splitk_gemv_ptx_with_facts(
+    spec: SplitKGemvSpec,
+    facts: GemmHardwareFacts,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    if !matches!(spec.req.kind, GemmKernelKind::SplitKGemv) || facts.target_sm != spec.target_sm {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
+        return Err(GemmPlanError::UnsupportedDTypeOnTarget);
+    }
+    let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
+    let req = spec.req;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let paired = req.epilogue.is_gated_packed();
+    let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
+    let splits = if spec.requested_splits > 0 {
+        if spec.requested_splits > 16 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        spec.requested_splits
+    } else {
+        plan.splits.max(1)
+    };
+    let fused_epilogue = splits == 1;
+    let block_k = plan.tile_k;
+    let block_n = plan.tile_n; // 16
+    let threads = plan.threads_per_block; // 64
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let vec_elems = 16 / elem_bytes; // 8 for BF16/F16, 4 for F32
+    let k_lanes: u32 = if paired { 8 } else { 16 };
+    let cols_per_thread: u32 = if paired { 2 } else { 4 };
+    let vec_step_k = k_lanes * vec_elems; // 128 unpaired BF16, 64 paired BF16
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: req.dtype,
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
+    isa_plan.ptx_version = resolve_gemm_ptx_version(
+        spec.target_sm,
+        isa_plan.ptx_version,
+        req.dtype,
+        req.output_dtype,
+    );
+
+    let kernel_name = format!(
+        "rime_gemv_{}_{}_{}_bk{}_sp{}{}{}{}{}_{}",
+        spec.io_dtype.tag(),
+        req.output_dtype.tag(),
+        req.epilogue.tag(),
+        block_k,
+        splits,
+        if has_routes { "_rout" } else { "_dense" },
+        if spec.round_pre_act { "_rpa" } else { "" },
+        if req.accurate { "_acc" } else { "" },
+        if req.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
+
+    let in_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let out_mask = gemv_output_mask(req.output_dtype);
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let s32_mask = dtype_bit(BufferDType::S32);
+    let d_any = DimConstraint::AnyPos;
+    let eq_k = DimConstraint::EqArgDim { arg: 0, dim: 1 };
+    let w_n_dim: u8 = if has_routes { 1 } else { 0 };
+    let eq_n = DimConstraint::EqArgDim { arg: 1, dim: w_n_dim };
+    let out_n_dim = if paired {
+        DimConstraint::DivArgDim { arg: 1, dim: w_n_dim, div: 2 }
+    } else {
+        eq_n
+    };
+
+    let mut params = vec![
+        PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+    ];
+    let mut arg_specs = vec![
+        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
+        if has_routes {
+            FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, eq_k, d_any], same_dtype_as_arg: Some(0) }
+        } else {
+            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, eq_k, d_any, d_any], same_dtype_as_arg: Some(0) }
+        },
+    ];
+    let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1)];
+    let mut scalar_rules = vec![ScalarParamRule::Any; 2];
+    let mut allowed_aliases = Vec::new();
+
+    if has_routes {
+        params.push(PtxParam { name: "p_routes".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: s32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::MultipleOfArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    let m_out_arg: u8 = if has_routes { 2 } else { 0 };
+    let eq_m_out = DimConstraint::EqArgDim { arg: m_out_arg, dim: 0 };
+
+    if fused_epilogue && req.epilogue.has_bias() {
+        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(if has_routes {
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(2),
+                dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, eq_n, d_any, d_any],
+                same_dtype_as_arg: None,
+            }
+        } else {
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(1),
+                dims: [eq_n, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            }
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if fused_epilogue && req.epilogue.has_residual() {
+        params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m_out, out_n_dim, d_any, d_any], same_dtype_as_arg: None });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if fused_epilogue && req.accumulate {
+        let acc_idx = arg_specs.len() as u8;
+        params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(acc_idx));
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m_out, out_n_dim, d_any, d_any], same_dtype_as_arg: None });
+        scalar_rules.push(ScalarParamRule::Any);
+        allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
+    }
+
+    let ret_specs = if splits == 1 {
+        vec![FormalBufferSpec {
+            dtype_mask: out_mask,
+            rank: Some(2),
+            dims: [eq_m_out, out_n_dim, d_any, d_any],
+            same_dtype_as_arg: None,
+        }]
+    } else if paired {
+        vec![FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(4),
+            dims: [eq_m_out, DimConstraint::Fixed(splits), DimConstraint::Fixed(2), out_n_dim],
+            same_dtype_as_arg: None,
+        }]
+    } else {
+        vec![FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(3),
+            dims: [eq_m_out, DimConstraint::Fixed(splits), out_n_dim, d_any],
+            same_dtype_as_arg: None,
+        }]
+    };
+    params.extend([
+        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        PtxParam { name: "p_m_src".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        PtxParam { name: "p_m_out".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        PtxParam { name: "p_groups".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+    ]);
+    param_roles.extend([
+        FormalParamRole::DeviceRet(0),
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+    ]);
+    scalar_rules.extend([
+        ScalarParamRule::Any,
+        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+        ScalarParamRule::EqArgDim { arg: m_out_arg, dim: 0 },
+        ScalarParamRule::EqArgDim { arg: 1, dim: w_n_dim },
+        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+        if has_routes {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
+        } else {
+            ScalarParamRule::Fixed(1)
+        },
+    ]);
+
+    let grid_n_div = if paired { block_n * 2 } else { block_n };
+    let mut formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases,
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 },
+            GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
+            GridDimRule::Fixed(splits),
+        ],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        ptx_blake3: [0u8; 32],
+    };
+
+    let mut body = Vec::with_capacity(288);
+    body.push("// Stage 4 Skinny-M / Routed-Vector Split-K GEMV (LDG.E.128, 2 warps, 0 SMEM, 0 spills)".into());
+    if req.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    body.push("ld.param.u64 %rd_x, [p_x];".into());
+    body.push("cvta.to.global.u64 %rd_x, %rd_x;".into());
+    body.push("ld.param.u64 %rd_w, [p_w];".into());
+    body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
+    if has_routes {
+        body.push("ld.param.u64 %rd_routes, [p_routes];".into());
+        body.push("cvta.to.global.u64 %rd_routes, %rd_routes;".into());
+    }
+    if fused_epilogue && req.epilogue.has_bias() {
+        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
+        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
+    }
+    if fused_epilogue && req.epilogue.has_residual() {
+        body.push("ld.param.u64 %rd_res, [p_residual];".into());
+        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+    }
+    if fused_epilogue && req.accumulate {
+        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+    }
+    body.push("ld.param.u64 %rd_out, [p_out];".into());
+    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
+    body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
+    body.push("ld.param.u32 %r_N, [p_n];".into());
+    body.push("ld.param.u32 %r_K, [p_k];".into());
+    body.push("ld.param.u32 %r_G, [p_groups];".into());
+
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("mov.u32 %r_m, %ctaid.x;".into());
+    body.push("mov.u32 %r_nt, %ctaid.y;".into());
+    body.push("mov.u32 %r_sp, %ctaid.z;".into());
+    body.push("setp.ge.u32 %p_oob, %r_m, %r_M_out;".into());
+    body.push("@%p_oob bra L_EXIT;".into());
+
+    if paired {
+        body.push("shr.u32 %r_ldo, %r_N, 1;".into());
+        body.push("and.b32 %r_kl, %r_tid, 7;".into());
+        body.push("shr.u32 %r_nl, %r_tid, 3;".into());
+    } else {
+        body.push("mov.u32 %r_ldo, %r_N;".into());
+        body.push("and.b32 %r_kl, %r_tid, 15;".into());
+        body.push("shr.u32 %r_nl, %r_tid, 4;".into());
+    }
+    body.push(format!("mul.lo.u32 %r_cbase, %r_nt, {block_n};"));
+    body.push(format!("mad.lo.u32 %r_cbase, %r_nl, {cols_per_thread}, %r_cbase;"));
+
+    // Resolve source token row and active expert bank (dropped routes `expert >= G` skip K-loop).
+    body.push("mov.u32 %r_exp, 0;".into());
+    body.push("setp.eq.u32 %p_dropped, %r_tid, 0xFFFFFFFF;".into()); // false
+    if has_routes {
+        // Shared launch ABI guarantees `M_out = slots * M_src` with integral `slots >= 1`, so
+        // `0 <= src_row = m / slots < M_src` for every `m < M_out`.
+        body.push("div.u32 %r_slots, %r_M_out, %r_M_src;".into());
+        body.push("div.u32 %r_src_row, %r_m, %r_slots;".into());
+        body.push("mul.wide.u32 %rd_off, %r_m, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_routes, %rd_off;".into());
+        body.push("ld.global.u32 %r_exp, [%rd_ptr];".into());
+        body.push("setp.ge.u32 %p_dropped, %r_exp, %r_G;".into());
+    } else {
+        body.push("mov.u32 %r_src_row, %r_m;".into());
+    }
+
+    // Compute exact split-K range `[k_start, k_end)`.
+    body.push(format!("add.u32 %r_ksteps, %r_K, {};", block_k - 1));
+    body.push(format!("div.u32 %r_ksteps, %r_ksteps, {block_k};"));
+    if splits == 1 {
+        body.push("mov.u32 %r_ks, 0;".into());
+        body.push("mov.u32 %r_ke, %r_K;".into());
+    } else {
+        body.push("mul.lo.u32 %r_tmp, %r_sp, %r_ksteps;".into());
+        body.push(format!("div.u32 %r_ks, %r_tmp, {splits};"));
+        body.push(format!("mul.lo.u32 %r_ks, %r_ks, {block_k};"));
+        body.push("add.u32 %r_tmp, %r_sp, 1;".into());
+        body.push("mul.lo.u32 %r_tmp, %r_tmp, %r_ksteps;".into());
+        body.push(format!("div.u32 %r_ke, %r_tmp, {splits};"));
+        body.push(format!("mul.lo.u32 %r_ke, %r_ke, {block_k};"));
+        body.push("min.u32 %r_ks, %r_ks, %r_K;".into());
+        body.push("min.u32 %r_ke, %r_ke, %r_K;".into());
+    }
+    body.push("selp.u32 %r_ke, %r_ks, %r_ke, %p_dropped;".into());
+
+    // Base pointers for `X[src_row, 0]` and `W[exp, 0, 0]` (+ optional `bias[exp, 0]`).
+    body.push(format!("mul.lo.u32 %r_kbytes, %r_K, {elem_bytes};"));
+    body.push("mul.wide.u32 %rd_off, %r_src_row, %r_kbytes;".into());
+    body.push("add.u64 %rd_xrow, %rd_x, %rd_off;".into());
+    if has_routes {
+        body.push("selp.u32 %r_exp_safe, 0, %r_exp, %p_dropped;".into());
+        body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_kbytes;".into());
+        body.push("cvt.u64.u32 %rd_off, %r_exp_safe;".into());
+        body.push("mul.lo.u64 %rd_off, %rd_off, %rd_w_stride;".into());
+        body.push("add.u64 %rd_wg, %rd_w, %rd_off;".into());
+        if fused_epilogue && req.epilogue.has_bias() {
+            body.push("mul.wide.u32 %rd_off, %r_exp_safe, %r_N;".into());
+            body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+            body.push("add.u64 %rd_bias, %rd_bias, %rd_off;".into());
+        }
+    } else {
+        body.push("mov.u64 %rd_wg, %rd_w;".into());
+    }
+
+    // Precompute column valid predicates & W row pointers once outside the K-loop.
+    for c in 0..cols_per_thread {
+        body.push(format!("mov.f32 %f_g{c}, 0f00000000;"));
+        if paired {
+            body.push(format!("mov.f32 %f_u{c}, 0f00000000;"));
+        }
+        body.push(format!("add.u32 %r_col, %r_cbase, {c};"));
+        body.push(format!("setp.lt.u32 %p_c{c}, %r_col, %r_ldo;"));
+        body.push(format!("selp.u32 %r_tmp, %r_col, 0, %p_c{c};"));
+        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_kbytes;".into());
+        body.push(format!("add.u64 %rd_wg{c}, %rd_wg, %rd_off;"));
+        if paired {
+            body.push("add.u32 %r_tmp, %r_tmp, %r_ldo;".into());
+            body.push("mul.wide.u32 %rd_off, %r_tmp, %r_kbytes;".into());
+            body.push(format!("add.u64 %rd_wu{c}, %rd_wg, %rd_off;"));
+        }
+    }
+
+    // Runtime alignment dispatch: `LDG.E.128` (`v4.b32`) when row stride is 16B-aligned (`k_bytes & 15 == 0`),
+    // cleanly partitioning `[k_start, k_vec_end)` (vector) and `[k_vec_end, k_end)` (scalar tail) with zero overlap.
+    body.push("and.b32 %r_tmp, %r_kbytes, 15;".into());
+    body.push("setp.ne.u32 %p_unaligned, %r_tmp, 0;".into());
+    body.push("@%p_unaligned bra L_SCAL_LOOP_INIT;".into());
+    body.push("sub.u32 %r_tmp, %r_ke, %r_ks;".into());
+    body.push(format!("and.b32 %r_tmp, %r_tmp, 0x{:08X};", !(vec_elems - 1)));
+    body.push("add.u32 %r_k_vec_end, %r_ks, %r_tmp;".into());
+    body.push("mov.u32 %r_k, %r_ks;".into());
+    body.push(format!("mad.lo.u32 %r_k, %r_kl, {vec_elems}, %r_k;"));
+    body.push("L_VEC_LOOP:".into());
+    body.push(".pragma \"nounroll\";".into());
+    body.push("setp.ge.u32 %p_kdone, %r_k, %r_k_vec_end;".into());
+    body.push("@%p_kdone bra L_SCAL_TAIL_CHECK;".into());
+    body.push(format!("mul.wide.u32 %rd_koff, %r_k, {elem_bytes};"));
+    body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
+    body.push("ld.global.v4.b32 {%b_x0, %b_x1, %b_x2, %b_x3}, [%rd_ptr];".into());
+    for c in 0..cols_per_thread {
+        body.push(format!("@!%p_c{c} bra L_VC_{c};"));
+        body.push(format!("add.u64 %rd_ptr, %rd_wg{c}, %rd_koff;"));
+        emit_v4_dot_acc(&mut body, spec.io_dtype, "%rd_ptr", &format!("%f_g{c}"));
+        if paired {
+            body.push(format!("add.u64 %rd_ptr, %rd_wu{c}, %rd_koff;"));
+            emit_v4_dot_acc(&mut body, spec.io_dtype, "%rd_ptr", &format!("%f_u{c}"));
+        }
+        body.push(format!("L_VC_{c}:"));
+    }
+    body.push(format!("add.u32 %r_k, %r_k, {vec_step_k};"));
+    body.push("bra L_VEC_LOOP;".into());
+
+    // Scalar tail covers strictly `[k_vec_end, k_end)` with zero double-counting of vector lanes.
+    body.push("L_SCAL_TAIL_CHECK:".into());
+    body.push("add.u32 %r_k, %r_k_vec_end, %r_kl;".into());
+    body.push("bra L_SCAL_LOOP;".into());
+
+    body.push("L_SCAL_LOOP_INIT:".into());
+    body.push("add.u32 %r_k, %r_ks, %r_kl;".into());
+    body.push("L_SCAL_LOOP:".into());
+    body.push(".pragma \"nounroll\";".into());
+    body.push("setp.ge.u32 %p_kdone, %r_k, %r_ke;".into());
+    body.push("@%p_kdone bra L_REDUCE;".into());
+    body.push(format!("mul.wide.u32 %rd_koff, %r_k, {elem_bytes};"));
+    body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
+    emit_scalar_load_to_f32(&mut body, "%f_x0", "%rd_ptr", spec.io_dtype);
+    for c in 0..cols_per_thread {
+        body.push(format!("@!%p_c{c} bra L_SC_{c};"));
+        body.push(format!("add.u64 %rd_ptr, %rd_wg{c}, %rd_koff;"));
+        emit_scalar_load_to_f32(&mut body, "%f_w0", "%rd_ptr", spec.io_dtype);
+        body.push(format!("fma.rn.f32 %f_g{c}, %f_x0, %f_w0, %f_g{c};"));
+        if paired {
+            body.push(format!("add.u64 %rd_ptr, %rd_wu{c}, %rd_koff;"));
+            emit_scalar_load_to_f32(&mut body, "%f_w0", "%rd_ptr", spec.io_dtype);
+            body.push(format!("fma.rn.f32 %f_u{c}, %f_x0, %f_w0, %f_u{c};"));
+        }
+        body.push(format!("L_SC_{c}:"));
+    }
+    body.push(format!("add.u32 %r_k, %r_k, {k_lanes};"));
+    body.push("bra L_SCAL_LOOP;".into());
+
+    // ONE warp-butterfly reduction across `k_lanes` (all inside the same warp -> 0 SMEM, 0 bar.sync!).
+    body.push("L_REDUCE:".into());
+    let deltas: &[u32] = if paired { &[4, 2, 1] } else { &[8, 4, 2, 1] };
+    for c in 0..cols_per_thread {
+        for &d in deltas {
+            body.push(format!("mov.b32 %b_si, %f_g{c};"));
+            body.push(format!("shfl.sync.bfly.b32 %b_so, %b_si, {d}, 31, 0xffffffff;"));
+            body.push("mov.b32 %f_tmp, %b_so;".into());
+            body.push(format!("add.f32 %f_g{c}, %f_g{c}, %f_tmp;"));
+        }
+        if paired {
+            for &d in deltas {
+                body.push(format!("mov.b32 %b_si, %f_u{c};"));
+                body.push(format!("shfl.sync.bfly.b32 %b_so, %b_si, {d}, 31, 0xffffffff;"));
+                body.push("mov.b32 %f_tmp, %b_so;".into());
+                body.push(format!("add.f32 %f_u{c}, %f_u{c}, %f_tmp;"));
+            }
+        }
+    }
+
+    // Only `k_lane == 0` writes the finalized output or split-K FP32 partials.
+    body.push("setp.ne.u32 %p_not_k0, %r_kl, 0;".into());
+    body.push("@%p_not_k0 bra L_EXIT;".into());
+    let bias_ptr = (fused_epilogue && req.epilogue.has_bias()).then_some("%rd_bias");
+    let res_ptr = (fused_epilogue && req.epilogue.has_residual()).then_some("%rd_res");
+    let acc_in_ptr = (fused_epilogue && req.accumulate).then_some("%rd_acc_in");
+
+    for c in 0..cols_per_thread {
+        body.push(format!("@!%p_c{c} bra L_ST_{c};"));
+        body.push(format!("add.u32 %r_col, %r_cbase, {c};"));
+        if splits == 1 {
+            if paired {
+                if spec.round_pre_act {
+                    emit_round_to_io_f32(&mut body, &format!("%f_g{c}"), spec.io_dtype);
+                    emit_round_to_io_f32(&mut body, &format!("%f_u{c}"), spec.io_dtype);
+                }
+                match req.epilogue {
+                    GemmEpilogue::GegluPacked => {
+                        emit_gelu_f32(&mut body, &format!("%f_g{c}"), "%f_ep_tmp", None, req.accurate);
+                    }
+                    _ => {
+                        emit_gate_act_f32(
+                            &mut body,
+                            &format!("%f_g{c}"),
+                            "%f_ep_tmp",
+                            None,
+                            GateActivation::Silu,
+                            req.accurate,
+                        );
+                    }
+                }
+                body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f_u{c};"));
+                emit_epilogue_store_f32(
+                    &mut body,
+                    "%f_ep_tmp",
+                    req.output_dtype,
+                    "%rd_out",
+                    "%r_m",
+                    "%r_col",
+                    "%r_ldo",
+                );
+            } else {
+                let reg = format!("%f_g{c}");
+                if has_routes && req.epilogue.has_bias() {
+                    body.push(format!("@%p_dropped bra L_SKIP_B_{c};"));
+                    body.push("mul.wide.u32 %rd_ep_off, %r_col, 4;".into());
+                    body.push("add.u64 %rd_ep_ptr, %rd_bias, %rd_ep_off;".into());
+                    body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
+                    body.push(format!("add.f32 {reg}, {reg}, %f_ep_tmp;"));
+                    body.push(format!("L_SKIP_B_{c}:"));
+                }
+                emit_epilogue_elem_f32(
+                    &mut body,
+                    &reg,
+                    req.epilogue,
+                    req.output_dtype,
+                    req.accurate,
+                    if has_routes { None } else { bias_ptr },
+                    res_ptr,
+                    acc_in_ptr,
+                    "%r_m",
+                    "%r_col",
+                    "%r_ldo",
+                );
+                emit_epilogue_store_f32(
+                    &mut body,
+                    &reg,
+                    req.output_dtype,
+                    "%rd_out",
+                    "%r_m",
+                    "%r_col",
+                    "%r_ldo",
+                );
+            }
+        } else if paired {
+            // Layout: `[M_out, splits, 2, out_n]` FP32.
+            body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
+            body.push("shl.b32 %r_tmp, %r_tmp, 1;".into());
+            body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
+            body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
+            body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+            body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+            body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+            body.push(format!("st.global.f32 [%rd_ptr], %f_g{c};"));
+            body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+            body.push(format!("st.global.f32 [%rd_ptr], %f_u{c};"));
+        } else {
+            // Layout: `[M_out, splits, out_n]` FP32.
+            body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
+            body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
+            body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
+            body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+            body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+            body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+            body.push(format!("st.global.f32 [%rd_ptr], %f_g{c};"));
+        }
+        body.push(format!("L_ST_{c}:"));
+    }
+
+    body.push("L_EXIT:".into());
+    if req.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+
+    let mut pred_names: Vec<String> = vec![
+        "%p_oob".into(),
+        "%p_dropped".into(),
+        "%p_unaligned".into(),
+        "%p_kdone".into(),
+        "%p_not_k0".into(),
+        "%p_sig_zero".into(),
+    ];
+    let mut u64_names: Vec<String> = vec![
+        "%rd_x".into(),
+        "%rd_w".into(),
+        "%rd_routes".into(),
+        "%rd_bias".into(),
+        "%rd_res".into(),
+        "%rd_acc_in".into(),
+        "%rd_out".into(),
+        "%rd_xrow".into(),
+        "%rd_wg".into(),
+        "%rd_w_stride".into(),
+        "%rd_off".into(),
+        "%rd_koff".into(),
+        "%rd_ptr".into(),
+        "%rd_ep_off".into(),
+        "%rd_ep_ptr".into(),
+    ];
+    let mut f32_names: Vec<String> = vec![
+        "%f_x0".into(),
+        "%f_x1".into(),
+        "%f_w0".into(),
+        "%f_w1".into(),
+        "%f_tmp".into(),
+        "%f_ep_tmp".into(),
+        "%f_ep_tmp2".into(),
+        "%f_sig_tmp".into(),
+        "%f_one_m_sig".into(),
+        "%f_hk_x2".into(),
+        "%f_hk_t0".into(),
+        "%f_hk_t1".into(),
+        "%f_hk_sig".into(),
+    ];
+    for c in 0..cols_per_thread {
+        pred_names.push(format!("%p_c{c}"));
+        u64_names.push(format!("%rd_wg{c}"));
+        f32_names.push(format!("%f_g{c}"));
+        if paired {
+            u64_names.push(format!("%rd_wu{c}"));
+            f32_names.push(format!("%f_u{c}"));
+        }
+    }
+
+    let reg_decls = vec![
+        PtxRegDecl::Named { ty: PtxType::Pred, names: pred_names },
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::named(
+            PtxType::B32,
+            &[
+                "%b_x0", "%b_x1", "%b_x2", "%b_x3", "%b_w0", "%b_w1", "%b_w2", "%b_w3",
+                "%b_si", "%b_so", "%b_qf16x2",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_M_src", "%r_M_out", "%r_N", "%r_K", "%r_G", "%r_ldo", "%r_tid", "%r_m",
+                "%r_nt", "%r_sp", "%r_kl", "%r_nl", "%r_cbase", "%r_col", "%r_exp", "%r_exp_safe",
+                "%r_slots", "%r_src_row", "%r_ksteps", "%r_ks", "%r_ke", "%r_k_vec_end",
+                "%r_kbytes", "%r_k", "%r_tmp", "%r_cvt",
+            ],
+        ),
+        PtxRegDecl::Named { ty: PtxType::U64, names: u64_names },
+        PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
+    ];
+
+    let kernel = PtxKernel {
+        name: kernel_name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(4),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls,
+        body,
+    };
+    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    let module = PtxModule {
+        ptx_version: isa_plan.ptx_version,
+        target_sm: spec.target_sm,
+        kernels: vec![kernel],
+    };
+    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
+        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    Ok(GeneratedKernel {
+        plan: isa_plan,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        uses_tma: false,
+        formal_abi,
+        module,
+        ptx_text,
+    })
+}
+
+/// Emits the companion Split-K GEMV reduction + fused gated activation + direct narrow-dtype
+/// store kernel (`emit_splitk_gemv_merge_ptx`) when `splits > 1`.
+pub fn emit_splitk_gemv_merge_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, GemmPlanError> {
+    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+    emit_splitk_gemv_merge_ptx_with_facts(spec, facts)
+}
+
+/// Emits the companion Split-K GEMV reduction kernel under explicit [`GemmHardwareFacts`].
+pub fn emit_splitk_gemv_merge_ptx_with_facts(
+    spec: SplitKGemvSpec,
+    facts: GemmHardwareFacts,
+) -> Result<GeneratedKernel, GemmPlanError> {
+    if facts.target_sm != spec.target_sm {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let merge_req = GemmPlanRequest {
+        kind: GemmKernelKind::SplitKGemvMerge,
+        ..spec.req
+    };
+    let plan = derive_gemm_plan(merge_req, facts)?;
+    let req = merge_req;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let paired = req.epilogue.is_gated_packed();
+    let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
+    let splits = if spec.requested_splits > 0 {
+        if spec.requested_splits < 2 || spec.requested_splits > 16 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        spec.requested_splits
+    } else {
+        plan.splits.max(2)
+    };
+    let threads = plan.threads_per_block; // 128
+
+    let legalize_req = IsaRequest {
+        target_sm: spec.target_sm,
+        mma_dtype: req.dtype,
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: req.uses_pdl,
+    };
+    let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
+    isa_plan.ptx_version = resolve_gemm_ptx_version(
+        spec.target_sm,
+        isa_plan.ptx_version,
+        req.dtype,
+        req.output_dtype,
+    );
+
+    let kernel_name = format!(
+        "rime_gemv_merge_{}_{}_{}_sp{}{}{}{}{}_{}",
+        spec.io_dtype.tag(),
+        req.output_dtype.tag(),
+        req.epilogue.tag(),
+        splits,
+        if has_routes { "_rout" } else { "_dense" },
+        if spec.round_pre_act { "_rpa" } else { "" },
+        if req.accurate { "_acc" } else { "" },
+        if req.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
+
+    let out_mask = gemv_output_mask(req.output_dtype);
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let s32_mask = dtype_bit(BufferDType::S32);
+    let d_any = DimConstraint::AnyPos;
+    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let out_n_dim_idx: u8 = if paired { 3 } else { 2 };
+    let eq_out_n = DimConstraint::EqArgDim { arg: 0, dim: out_n_dim_idx };
+
+    let mut params = vec![PtxParam { name: "p_partials".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
+    let mut arg_specs = vec![if paired {
+        FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(4),
+            dims: [d_any, DimConstraint::Fixed(splits), DimConstraint::Fixed(2), d_any],
+            same_dtype_as_arg: None,
+        }
+    } else {
+        FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(3),
+            dims: [d_any, DimConstraint::Fixed(splits), d_any, d_any],
+            same_dtype_as_arg: None,
+        }
+    }];
+    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
+    let mut scalar_rules = vec![ScalarParamRule::Any];
+    let mut allowed_aliases = Vec::new();
+
+    if has_routes && req.epilogue.has_bias() {
+        params.push(PtxParam { name: "p_routes".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any], same_dtype_as_arg: None });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    let mut bias_arg_idx: Option<u8> = None;
+    if req.epilogue.has_bias() {
+        let idx = arg_specs.len() as u8;
+        bias_arg_idx = Some(idx);
+        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(idx));
+        arg_specs.push(if has_routes {
+            FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, eq_out_n, d_any, d_any], same_dtype_as_arg: None }
+        } else {
+            FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_out_n, d_any, d_any, d_any], same_dtype_as_arg: None }
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if req.epilogue.has_residual() {
+        params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, eq_out_n, d_any, d_any], same_dtype_as_arg: None });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if req.accumulate {
+        let acc_idx = arg_specs.len() as u8;
+        params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(acc_idx));
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, eq_out_n, d_any, d_any], same_dtype_as_arg: None });
+        scalar_rules.push(ScalarParamRule::Any);
+        allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
+    }
+
+    let ret_specs = vec![FormalBufferSpec {
+        dtype_mask: out_mask,
+        rank: Some(2),
+        dims: [eq_m, eq_out_n, d_any, d_any],
+        same_dtype_as_arg: None,
+    }];
+    params.extend([
+        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        PtxParam { name: "p_out_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+    ]);
+    param_roles.extend([
+        FormalParamRole::DeviceRet(0),
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+    ]);
+    scalar_rules.extend([
+        ScalarParamRule::Any,
+        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+        ScalarParamRule::EqArgDim { arg: 0, dim: out_n_dim_idx },
+    ]);
+    if has_routes && req.epilogue.has_bias() {
+        let b_arg = bias_arg_idx.unwrap_or(2);
+        params.push(PtxParam { name: "p_groups".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: b_arg, dim: 0 });
+    }
+
+    let mut formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases,
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: out_n_dim_idx, div: threads, mul: 1 },
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        ptx_blake3: [0u8; 32],
+    };
+
+    let mut body = Vec::with_capacity(144);
+    if req.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    body.push("ld.param.u64 %rd_part, [p_partials];".into());
+    body.push("cvta.to.global.u64 %rd_part, %rd_part;".into());
+    if has_routes && req.epilogue.has_bias() {
+        body.push("ld.param.u64 %rd_routes, [p_routes];".into());
+        body.push("cvta.to.global.u64 %rd_routes, %rd_routes;".into());
+    }
+    if req.epilogue.has_bias() {
+        body.push("ld.param.u64 %rd_bias, [p_bias];".into());
+        body.push("cvta.to.global.u64 %rd_bias, %rd_bias;".into());
+    }
+    if req.epilogue.has_residual() {
+        body.push("ld.param.u64 %rd_res, [p_residual];".into());
+        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+    }
+    if req.accumulate {
+        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+    }
+    body.push("ld.param.u64 %rd_out, [p_out];".into());
+    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+    body.push("ld.param.u32 %r_M, [p_m];".into());
+    body.push("ld.param.u32 %r_ldo, [p_out_n];".into());
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("mov.u32 %r_cx, %ctaid.x;".into());
+    body.push("mov.u32 %r_m, %ctaid.y;".into());
+    body.push(format!("mad.lo.u32 %r_col, %r_cx, {threads}, %r_tid;"));
+    body.push("setp.ge.u32 %p_oob, %r_m, %r_M;".into());
+    body.push("@%p_oob bra L_EXIT;".into());
+    body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
+    body.push("@%p_oob bra L_EXIT;".into());
+
+    if has_routes && req.epilogue.has_bias() {
+        body.push("ld.param.u32 %r_G, [p_groups];".into());
+        body.push("mul.wide.u32 %rd_off, %r_m, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_routes, %rd_off;".into());
+        body.push("ld.global.u32 %r_exp, [%rd_ptr];".into());
+        body.push("setp.ge.u32 %p_dropped, %r_exp, %r_G;".into());
+        body.push("selp.u32 %r_tmp, 0, %r_exp, %p_dropped;".into());
+        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
+        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+        body.push("add.u64 %rd_bias, %rd_bias, %rd_off;".into());
+    }
+
+    body.push("mov.f32 %f_g, 0f00000000;".into());
+    if paired {
+        body.push("mov.f32 %f_u, 0f00000000;".into());
+    }
+    body.push("mov.u32 %r_sp, 0;".into());
+    body.push("L_SP:".into());
+    body.push(format!("setp.ge.u32 %p_done, %r_sp, {splits};"));
+    body.push("@%p_done bra L_SP_END;".into());
+    if paired {
+        body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
+        body.push("shl.b32 %r_tmp, %r_tmp, 1;".into());
+        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
+        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+        body.push("add.u64 %rd_ptr, %rd_part, %rd_off;".into());
+        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
+        body.push("add.f32 %f_g, %f_g, %f_v;".into());
+        body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
+        body.push("add.f32 %f_u, %f_u, %f_v;".into());
+    } else {
+        body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
+        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
+        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+        body.push("add.u64 %rd_ptr, %rd_part, %rd_off;".into());
+        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
+        body.push("add.f32 %f_g, %f_g, %f_v;".into());
+    }
+    body.push("add.u32 %r_sp, %r_sp, 1;".into());
+    body.push("bra L_SP;".into());
+    body.push("L_SP_END:".into());
+
+    if paired {
+        if spec.round_pre_act {
+            emit_round_to_io_f32(&mut body, "%f_g", spec.io_dtype);
+            emit_round_to_io_f32(&mut body, "%f_u", spec.io_dtype);
+        }
+        match req.epilogue {
+            GemmEpilogue::GegluPacked => {
+                emit_gelu_f32(&mut body, "%f_g", "%f_ep_tmp", None, req.accurate);
+            }
+            _ => {
+                emit_gate_act_f32(&mut body, "%f_g", "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
+            }
+        }
+        body.push("mul.f32 %f_g, %f_ep_tmp, %f_u;".into());
+    } else {
+        if has_routes && req.epilogue.has_bias() {
+            body.push("@%p_dropped bra L_SKIP_B;".into());
+            body.push("mul.wide.u32 %rd_ep_off, %r_col, 4;".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_bias, %rd_ep_off;".into());
+            body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
+            body.push("add.f32 %f_g, %f_g, %f_ep_tmp;".into());
+            body.push("L_SKIP_B:".into());
+        }
+        let bias_ptr = (!has_routes && req.epilogue.has_bias()).then_some("%rd_bias");
+        let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
+        let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+        emit_epilogue_elem_f32(
+            &mut body,
+            "%f_g",
+            req.epilogue,
+            req.output_dtype,
+            req.accurate,
+            bias_ptr,
+            res_ptr,
+            acc_in_ptr,
+            "%r_m",
+            "%r_col",
+            "%r_ldo",
+        );
+    }
+    emit_epilogue_store_f32(&mut body, "%f_g", req.output_dtype, "%rd_out", "%r_m", "%r_col", "%r_ldo");
+
+    body.push("L_EXIT:".into());
+    if req.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+
+    let reg_decls = vec![
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_dropped", "%p_sig_zero"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_M", "%r_ldo", "%r_G", "%r_tid", "%r_cx", "%r_m", "%r_col", "%r_exp", "%r_sp", "%r_tmp", "%r_cvt"],
+        ),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &["%rd_part", "%rd_routes", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_off", "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr"],
+        ),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &[
+                "%f_g", "%f_u", "%f_v", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
+                "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
+            ],
+        ),
+    ];
+
+    let kernel = PtxKernel {
+        name: kernel_name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(2),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls,
+        body,
+    };
+    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    let module = PtxModule {
+        ptx_version: isa_plan.ptx_version,
+        target_sm: spec.target_sm,
+        kernels: vec![kernel],
+    };
+    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
+    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
+        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    Ok(GeneratedKernel {
+        plan: isa_plan,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        uses_tma: false,
+        formal_abi,
+        module,
+        ptx_text,
+    })
+}

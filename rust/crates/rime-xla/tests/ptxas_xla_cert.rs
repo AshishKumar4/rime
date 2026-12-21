@@ -413,7 +413,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("epilogue".into(), AttrValue::Str("bias".into())),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 0,
+            expect_tma: 1,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -1592,7 +1592,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[128, 128])],
             attrs: vec![("epilogue".into(), AttrValue::Str("residual_add".into()))],
             has_inplace_accumulator: false,
-            expect_tma: 0,
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![

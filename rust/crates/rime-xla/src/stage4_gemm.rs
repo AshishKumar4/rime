@@ -43,6 +43,10 @@ fn kind_to_u8(kind: GemmKernelKind) -> u8 {
         GemmKernelKind::Dense => 0,
         GemmKernelKind::GroupedGmm => 1,
         GemmKernelKind::GroupedTgmm => 2,
+        GemmKernelKind::SplitKGemv => 3,
+        GemmKernelKind::SplitKGemvMerge => 4,
+        GemmKernelKind::LinearCe => 5,
+        GemmKernelKind::LinearCeMerge => 6,
     }
 }
 
@@ -90,6 +94,7 @@ fn epilogue_to_u8(ep: GemmEpilogue) -> u8 {
         GemmEpilogue::Gelu => 5,
         GemmEpilogue::ReluSq => 6,
         GemmEpilogue::SwigluPacked => 7,
+        GemmEpilogue::GegluPacked => 8,
     }
 }
 
@@ -103,6 +108,7 @@ fn epilogue_from_u8(v: u8) -> Result<GemmEpilogue, XlaError> {
         5 => Ok(GemmEpilogue::Gelu),
         6 => Ok(GemmEpilogue::ReluSq),
         7 => Ok(GemmEpilogue::SwigluPacked),
+        8 => Ok(GemmEpilogue::GegluPacked),
         other => Err(XlaError::Wire(format!("unknown GemmEpilogue tag {other}"))),
     }
 }
@@ -231,6 +237,7 @@ impl Stage4GemmPlan {
             GemmKernelKind::Dense => COMPOSITE_STAGE4_GEMM,
             GemmKernelKind::GroupedGmm => COMPOSITE_GROUPED_GMM,
             GemmKernelKind::GroupedTgmm => COMPOSITE_GROUPED_TGMM,
+            _ => COMPOSITE_STAGE4_GEMM,
         }
     }
 
@@ -258,6 +265,11 @@ impl Stage4GemmPlan {
                 },
                 facts,
             ),
+            other => {
+                return Err(format!(
+                    "Stage4GemmPlan::emit_kernel does not support kind {other:?}"
+                ));
+            }
         };
         let generated = res.map_err(|err| format!("{err:?}"))?;
         EmittedStage4Kernel::from_generated(generated, self.composite_name())
@@ -525,6 +537,11 @@ fn build_gemm_plan(
                 ));
             };
             (m, n, k, g)
+        }
+        other => {
+            return Ok(Err(format!(
+                "Stage 5.2 GEMM bridge does not plan kind {other:?}"
+            )));
         }
     };
 
@@ -937,7 +954,10 @@ mod tests {
             false,
         );
         assert!(gmm.entry_symbol.contains("rime_gmm_bf16"));
-        assert!(gmm.tma_descriptors.is_empty());
+        // Upgraded Blackwell `gmm` (`GatheredRows`) loads W[G, N, K] via rank-3 hardware TMA!
+        assert_eq!(gmm.tma_descriptors.len(), 1);
+        assert_eq!(gmm.tma_descriptors[0].rank, 3);
+        assert_eq!(gmm.tma_descriptors[0].buffer_index, 1);
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8)));
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(384)));
 

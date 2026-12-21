@@ -15,9 +15,12 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType,
-    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, emit_gemm_ptx,
-    emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_stage4_gemm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHookKernelSpec,
+    GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec,
+    LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_gemm_hook_epilogue_ptx,
+    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
+    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
@@ -1648,6 +1651,400 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             &scratch,
             &mut failures,
         );
+
+        let gmm_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                epilogue: GemmEpilogue::GegluPacked,
+                groups: 8,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_moe_gmm_seq_geglu",
+            &gmm_geglu.ptx_text,
+            sm,
+            &gmm_geglu.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        // Theme #6: Split-K GEMV (unpaired 128x16, paired routed GeGLU 64x16 + narrow FP8/BF16,
+        // and companion merge), LinearCe fwd + merge, and composable hooks fwd + derived VJP.
+        let gemv_unp = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                epilogue: GemmEpilogue::Bias,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 4,
+                n: 2560,
+                k: 5120,
+                persistent: false,
+                ..base_req
+            },
+            round_pre_act: false,
+            requested_splits: 0,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_splitk_gemv_unpaired",
+            &gemv_unp.ptx_text,
+            sm,
+            &gemv_unp.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let gemv_routed = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                gather_mode: GemmGatherMode::GatheredRows,
+                epilogue: GemmEpilogue::GegluPacked,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 4,
+                n: 5120,
+                k: 2560,
+                groups: 8,
+                persistent: false,
+                ..base_req
+            },
+            round_pre_act: true,
+            requested_splits: 1,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_splitk_gemv_routed_geglu",
+            &gemv_routed.ptx_text,
+            sm,
+            &gemv_routed.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let gemv_merge = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemvMerge,
+                epilogue: GemmEpilogue::SwigluPacked,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 4,
+                n: 5120,
+                k: 2560,
+                persistent: false,
+                ..base_req
+            },
+            round_pre_act: true,
+            requested_splits: 4,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_splitk_gemv_merge_swiglu",
+            &gemv_merge.ptx_text,
+            sm,
+            &gemv_merge.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let gemv_merge_rbias = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemvMerge,
+                gather_mode: GemmGatherMode::GatheredRows,
+                epilogue: GemmEpilogue::Bias,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 8,
+                n: 2560,
+                k: 2560,
+                groups: 8,
+                persistent: false,
+                ..base_req
+            },
+            round_pre_act: false,
+            requested_splits: 4,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_splitk_gemv_merge_routed_bias",
+            &gemv_merge_rbias.ptx_text,
+            sm,
+            &gemv_merge_rbias.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let lce_fwd = emit_linear_ce_fwd_ptx(LinearCeSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::LinearCe,
+                epilogue: GemmEpilogue::Bias,
+                output_dtype: GemmOutputDType::F32,
+                m: 128,
+                n: 151_936,
+                k: 2560,
+                persistent: false,
+                ..base_req
+            },
+            round_logits: true,
+            emit_best: true,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_linear_ce_fwd_bias_best",
+            &lce_fwd.ptx_text,
+            sm,
+            &lce_fwd.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let lce_merge = emit_linear_ce_merge_ptx(LinearCeSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::LinearCeMerge,
+                epilogue: GemmEpilogue::Plain,
+                output_dtype: GemmOutputDType::F32,
+                m: 128,
+                n: 151_936,
+                k: 2560,
+                persistent: false,
+                ..base_req
+            },
+            round_logits: false,
+            emit_best: true,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_linear_ce_merge_best",
+            &lce_merge.ptx_text,
+            sm,
+            &lce_merge.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let hook_spec = GemmHookKernelSpec {
+            target_sm: sm,
+            ops: vec![
+                GemmHookOp::GatedMul {
+                    gate_act: GemmGateActivation::Gelu,
+                    pre_round: Some(ReductionIoDType::Bf16),
+                },
+                GemmHookOp::BiasCol { side_idx: 0 },
+                GemmHookOp::ScaleConst { scale_bits: 0.5f32.to_bits() },
+            ],
+            out_dtype: ReductionIoDType::Bf16,
+            cotangent_dtype: ReductionIoDType::Bf16,
+            num_sides: 1,
+            accurate: false,
+            uses_pdl: pdl,
+        };
+        let (hk_fwd, _) = emit_gemm_hook_epilogue_ptx(&hook_spec).unwrap();
+        check_clean_cubin(
+            "gemm_s4_hook_epilogue_fwd",
+            &hk_fwd.ptx_text,
+            sm,
+            &hk_fwd.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+        let (hk_vjp, _) = emit_gemm_hook_epilogue_vjp_ptx(&hook_spec).unwrap();
+        check_clean_cubin(
+            "gemm_s4_hook_epilogue_vjp",
+            &hk_vjp.ptx_text,
+            sm,
+            &hk_vjp.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        if matches!(sm, TargetSm::Sm90a) {
+            // Non-16-bit Hopper WGMMA (`F8E4M3` GMM/TGMM and `Tf32` LinearCe) must emit the exact
+            // 3-scale-operand WGMMA form (no trailing `0, 0` transpose flags).
+            for (label, k_gen) in [
+                (
+                    "gemm_s4_hopper_f8e4m3_gmm",
+                    emit_grouped_gmm_ptx(GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedGmm,
+                            dtype: MmaDType::F8E4M3,
+                            output_dtype: GemmOutputDType::Bf16,
+                            epilogue: GemmEpilogue::Plain,
+                            m: 128,
+                            n: 256,
+                            k: 128,
+                            groups: 4,
+                            ..base_req
+                        },
+                    })
+                    .unwrap(),
+                ),
+                (
+                    "gemm_s4_hopper_f8e4m3_tgmm",
+                    emit_grouped_tgmm_ptx(GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            dtype: MmaDType::F8E4M3,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            m: 128,
+                            n: 256,
+                            k: 128,
+                            groups: 4,
+                            ..base_req
+                        },
+                    })
+                    .unwrap(),
+                ),
+                (
+                    "gemm_s4_hopper_tf32_linear_ce",
+                    emit_linear_ce_fwd_ptx(LinearCeSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::LinearCe,
+                            dtype: MmaDType::Tf32,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            m: 128,
+                            n: 256,
+                            k: 128,
+                            persistent: false,
+                            ..base_req
+                        },
+                        round_logits: false,
+                        emit_best: true,
+                    })
+                    .unwrap(),
+                ),
+            ] {
+                check_clean_cubin(
+                    label,
+                    &k_gen.ptx_text,
+                    sm,
+                    &k_gen.module.kernels[0].name,
+                    &ptxas,
+                    &scratch,
+                    &mut failures,
+                );
+            }
+        }
+
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            // `Tcgen05Rings64` 2D stream `halves_swizzle` (`M=64, N=192, K=128` -> `B64`).
+            let halves = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    m: 64,
+                    n: 192,
+                    k: 128,
+                    requested_tile_m: 64,
+                    requested_tile_n: 192,
+                    requested_tile_k: 128,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_tcgen05_rings64_halves_swizzle_192",
+                &halves.ptx_text,
+                sm,
+                &halves.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+            // Odd-K (`K=65`) non-TMA `mma.sync` fallback on Blackwell DC for both `GroupedGmm` & `LinearCe`.
+            let odd_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    m: 128,
+                    n: 256,
+                    k: 65,
+                    groups: 4,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_dc_odd_k65_gmm",
+                &odd_gmm.ptx_text,
+                sm,
+                &odd_gmm.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+            let odd_lce = emit_linear_ce_fwd_ptx(LinearCeSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::LinearCe,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    m: 128,
+                    n: 256,
+                    k: 65,
+                    persistent: false,
+                    ..base_req
+                },
+                round_logits: false,
+                emit_best: false,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_dc_odd_k65_linear_ce",
+                &odd_lce.ptx_text,
+                sm,
+                &odd_lce.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+            let m64_n48 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    m: 64,
+                    n: 48,
+                    k: 64,
+                    output_dtype: GemmOutputDType::F32,
+                    persistent: false,
+                    requested_tile_m: 64,
+                    requested_tile_n: 48,
+                    requested_tile_k: 64,
+                    ..base_req
+                },
+            })
+            .unwrap();
+            assert!(!m64_n48.uses_tma && m64_n48.formal_abi.tma_expectations.is_empty());
+            check_clean_cubin(
+                "gemm_s4_dc_m64_n48_k64_non_tma",
+                &m64_n48.ptx_text,
+                sm,
+                &m64_n48.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
     }
     assert!(failures.is_empty(), "Stage 4 GEMM/MoE ptxas failures:\n{}", failures.join("\n"));
 }

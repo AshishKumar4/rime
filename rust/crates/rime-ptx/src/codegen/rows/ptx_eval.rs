@@ -1672,7 +1672,7 @@ fn exec_scalar(
         "rsqrt.approx.ftz.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx).sqrt()),
         "rcp.approx.ftz.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx)),
         "ex2.approx.f32" | "ex2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).exp2()),
-        "lg2.approx.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).log2()),
+        "lg2.approx.f32" | "lg2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).log2()),
         "red.global.add.f32" => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let delta = st.get_f32(&a[1], t, cx, cy, nx);
@@ -1686,6 +1686,7 @@ fn exec_scalar(
         "cvt.u16.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u16) as u64),
         "cvt.rn.f32.u32" => st.set_f32(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as f32),
         "cvt.rn.bf16.f32" => st.set(&a[0], f32_to_bf16(st.get_f32(&a[1], t, cx, cy, nx)) as u64),
+        "cvt.f32.bf16" => st.set_f32(&a[0], bf16_to_f32(st.get(&a[1], t, cx, cy, nx) as u16)),
         "cvt.rn.f16.f32" => st.set(&a[0], f32_to_f16(st.get_f32(&a[1], t, cx, cy, nx)) as u64),
         "cvt.f32.f16" => st.set_f32(&a[0], f16_to_f32(st.get(&a[1], t, cx, cy, nx) as u16)),
         "cvt.rn.satfinite.e4m3x2.f32" => {

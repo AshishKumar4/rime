@@ -194,6 +194,12 @@ pub enum DimConstraint {
     /// Exact `arg[arg].dim[dim] > sub` and `val == (arg[arg].dim[dim] - sub) * mul`
     /// (e.g., `dW[splits * G, N, K]` where `G = offsets.len() - 1`).
     SubMulArgDim { arg: u8, dim: u8, sub: u16, mul: u16 },
+    /// Exact `val == ceil(arg[arg].dim[dim] / div)` (e.g., vocab-tiled `LinearCe` summaries
+    /// `[ceil(V / tile_n), M]`).
+    CeilDivArgDim { arg: u8, dim: u8, div: u16 },
+    /// Exact `val > 0 && arg[arg].dim[dim] > 0 && val % arg[arg].dim[dim] == 0`
+    /// (e.g., routed decode `routes[M_out]` requiring integral positive `slots = M_out / M_src`).
+    MultipleOfArgDim { arg: u8, dim: u8 },
 }
 
 /// Formal contract on one operand or result buffer.
@@ -445,6 +451,16 @@ impl FormalKernelAbi {
                             return Err("DimConstraint::SubMulArgDim out of range".into());
                         }
                     }
+                    DimConstraint::CeilDivArgDim { arg, dim, div } => {
+                        if arg >= n_args || dim >= 4 || div == 0 {
+                            return Err("DimConstraint::CeilDivArgDim out of range".into());
+                        }
+                    }
+                    DimConstraint::MultipleOfArgDim { arg, dim } => {
+                        if arg >= n_args || dim >= 4 {
+                            return Err("DimConstraint::MultipleOfArgDim out of range".into());
+                        }
+                    }
                     DimConstraint::AnyPos => {}
                 }
             }
@@ -546,6 +562,17 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
             out.push(dim);
             out.extend_from_slice(&sub.to_le_bytes());
             out.extend_from_slice(&mul.to_le_bytes());
+        }
+        DimConstraint::CeilDivArgDim { arg, dim, div } => {
+            out.push(13);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&div.to_le_bytes());
+        }
+        DimConstraint::MultipleOfArgDim { arg, dim } => {
+            out.push(14);
+            out.push(arg);
+            out.push(dim);
         }
     }
 }
@@ -772,6 +799,15 @@ impl<'a> AbiCursor<'a> {
                 dim: self.read_u8()?,
                 sub: self.read_u16()?,
                 mul: self.read_u16()?,
+            }),
+            13 => Ok(DimConstraint::CeilDivArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                div: self.read_u16()?,
+            }),
+            14 => Ok(DimConstraint::MultipleOfArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
             }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
@@ -1349,6 +1385,29 @@ fn check_buffer_against_spec(
                         if val != expected {
                             return Err(format!(
                                 "{label} dim[{d}]={val} != (arg[{arg}].dim[{dim}] - {sub}) * {mul} ({expected})"
+                            ));
+                        }
+                    }
+                    DimConstraint::CeilDivArgDim { arg, dim, div } => {
+                        let base = arg_contracts[arg as usize].dims[dim as usize];
+                        let expected = base.div_ceil(u64::from(div));
+                        if val != expected {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} != ceil(arg[{arg}].dim[{dim}] / {div}) ({expected})"
+                            ));
+                        }
+                    }
+                    DimConstraint::MultipleOfArgDim { arg, dim } => {
+                        let a = &arg_contracts[arg as usize];
+                        if dim >= a.rank {
+                            return Err(format!(
+                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
+                            ));
+                        }
+                        let base = a.dims[dim as usize];
+                        if base == 0 || val == 0 || !val.is_multiple_of(base) {
+                            return Err(format!(
+                                "{label} dim[{d}]={val} must be a positive multiple of arg[{arg}].dim[{dim}] ({base})"
                             ));
                         }
                     }

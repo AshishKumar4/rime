@@ -247,16 +247,20 @@ structure codegen.attention.plan.PrefillResources where
   pv_k : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmKernelKind]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 26:0-30:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 30:0-38:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmKernelKind where
 | Dense : codegen.gemm.plan.GemmKernelKind
 | GroupedGmm : codegen.gemm.plan.GemmKernelKind
 | GroupedTgmm : codegen.gemm.plan.GemmKernelKind
+| SplitKGemv : codegen.gemm.plan.GemmKernelKind
+| SplitKGemvMerge : codegen.gemm.plan.GemmKernelKind
+| LinearCe : codegen.gemm.plan.GemmKernelKind
+| LinearCeMerge : codegen.gemm.plan.GemmKernelKind
 
 /-- [rime_ptx::codegen::gemm::plan::GemmGatherMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 39:0-43:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 47:0-51:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmGatherMode where
@@ -265,7 +269,7 @@ inductive codegen.gemm.plan.GemmGatherMode where
 | GatheredSteps : codegen.gemm.plan.GemmGatherMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmOutputDType]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 47:0-54:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 55:0-62:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmOutputDType where
@@ -277,7 +281,7 @@ inductive codegen.gemm.plan.GemmOutputDType where
 | NvFp4 : codegen.gemm.plan.GemmOutputDType
 
 /-- [rime_ptx::codegen::gemm::plan::GemmEpilogue]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 83:0-93:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 91:0-103:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmEpilogue where
@@ -289,9 +293,10 @@ inductive codegen.gemm.plan.GemmEpilogue where
 | Gelu : codegen.gemm.plan.GemmEpilogue
 | ReluSq : codegen.gemm.plan.GemmEpilogue
 | SwigluPacked : codegen.gemm.plan.GemmEpilogue
+| GegluPacked : codegen.gemm.plan.GemmEpilogue
 
 /-- [rime_ptx::codegen::gemm::plan::GemmScaleMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 120:0-128:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 135:0-143:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmScaleMode where
@@ -301,7 +306,7 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | BlockScaledNvFp4 : codegen.gemm.plan.GemmScaleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 143:0-161:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 158:0-176:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmPlanError where
@@ -326,7 +331,7 @@ inductive codegen.gemm.plan.GemmPlanError where
   codegen.gemm.plan.GemmPlanError
 
 /-- [rime_ptx::codegen::gemm::plan::GemmHardwareFacts]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 165:0-179:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 180:0-194:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmHardwareFacts where
   target_sm : rime_facts.TargetSm
@@ -344,7 +349,7 @@ structure codegen.gemm.plan.GemmHardwareFacts where
   supports_pingpong : Bool
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 220:0-242:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 235:0-257:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmPlanRequest where
   kind : codegen.gemm.plan.GemmKernelKind
@@ -369,7 +374,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_stages : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 246:0-268:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 261:0-283:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily

@@ -7,14 +7,21 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType};
+use crate::codegen::gemm::hooks::emit_gelu_f32;
+use crate::codegen::gemm::plan::{
+    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
+};
 use crate::codegen::ir::MmaDType;
+use crate::codegen::legalize::{
+    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, legalize_nvidia_request,
+};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
     emit_gate_act_f32, emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
 };
+use crate::codegen::tma::check_tma_swizzle_row;
 
 /// Number of 4-column `tcgen05.st.x4` B-scale chunks required for `tile_n` (`1` for `<= 128`, `2` for `129..=256`).
 pub const fn tcgen05_sfb_panel_chunks(tile_n: u32) -> u32 {
@@ -59,6 +66,77 @@ pub(crate) fn emit_tcgen05_unit_scale_panels(
         body.push("bar.sync 0;".into());
     }
     body.push("tcgen05.fence::after_thread_sync;".into());
+}
+
+/// Formats a Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction with dtype-exact trailing
+/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, 0, 0)`,
+/// whereas FP8 and TF32 take only `(1, 1, 1)`.
+pub fn format_hopper_wgmma_ss_inst(
+    dtype: MmaDType,
+    n: u32,
+    k: u32,
+    acc_list: &str,
+    desc_a: &str,
+    desc_b: &str,
+) -> String {
+    let dt = dtype.ptx_elem();
+    match dtype {
+        MmaDType::Bf16 | MmaDType::F16 => format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, 0, 0;"
+        ),
+        _ => format!(
+            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1;"
+        ),
+    }
+}
+
+/// Shared ISA legalization for Stage 4 GEMM, Grouped GEMM, and LinearCe kernels: honors the
+/// effective execution family (`exec_family`) when odd-K non-TMA fallbacks emit `mma.sync` on
+/// Hopper/Blackwell targets with `tmem_columns == 0`, while keeping strict native MMA legalization
+/// for every `tcgen05`, `wgmma`, and native `mma.sync` kernel.
+pub fn legalize_gemm_isa_request(
+    target_sm: TargetSm,
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    uses_tma: bool,
+) -> Result<LegalizedIsaPlan, GemmPlanError> {
+    let uses_mma = exec_family == plan.family
+        || matches!(
+            plan.family,
+            NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+        );
+    let legalize_req = IsaRequest {
+        target_sm,
+        mma_dtype: req.dtype,
+        tile_m: plan.tile_m,
+        tile_n: plan.tile_n,
+        tile_k: plan.tile_k,
+        stages: plan.stages,
+        smem_bytes: plan.smem_bytes,
+        tmem_columns: plan.tmem_columns,
+        threads_per_block: plan.threads_per_block,
+        cluster_ctas: plan.cluster_ctas,
+        allow_nonportable_cluster: false,
+        uses_tma,
+        uses_mma,
+        uses_cta_group_2: plan.uses_cta_group_2,
+        uses_clc: plan.uses_clc,
+        uses_pdl: req.uses_pdl,
+    };
+    let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
+    if uses_tma
+        && matches!(
+            exec_family,
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+        )
+    {
+        check_tma_swizzle_row(target_sm, req.dtype, plan.tile_k, plan.swizzle)
+            .map_err(GemmPlanError::Legalize)?;
+    }
+    isa_plan.ptx_version =
+        resolve_gemm_ptx_version(target_sm, isa_plan.ptx_version, req.dtype, req.output_dtype);
+    Ok(isa_plan)
 }
 
 /// Single-source-of-truth PTX ISA version resolution for Stage 4 dense and grouped GEMM kernels
@@ -443,27 +521,13 @@ pub fn emit_epilogue_elem_f32(
         | GemmEpilogue::Bias
         | GemmEpilogue::ResidualAdd
         | GemmEpilogue::BiasResidualAdd
-        | GemmEpilogue::SwigluPacked => {}
+        | GemmEpilogue::SwigluPacked
+        | GemmEpilogue::GegluPacked => {}
         GemmEpilogue::Silu => {
             emit_gate_act_f32(body, val_f32, val_f32, None, GateActivation::Silu, accurate);
         }
         GemmEpilogue::Gelu => {
-            body.push(format!("mul.f32 %f_ep_tmp, {val_f32}, {val_f32};"));
-            body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, {val_f32};"));
-            body.push(format!(
-                "fma.rn.f32 %f_ep_tmp, %f_ep_tmp, 0f3d372713, {val_f32};"
-            ));
-            body.push("mul.f32 %f_ep_tmp, %f_ep_tmp, 0f3f4c422a;".into());
-            body.push("mul.f32 %f_ep_tmp, %f_ep_tmp, 0f40000000;".into());
-            emit_gate_act_f32(
-                body,
-                "%f_ep_tmp",
-                "%f_ep_tmp2",
-                None,
-                GateActivation::Sigmoid,
-                accurate,
-            );
-            body.push(format!("mul.f32 {val_f32}, {val_f32}, %f_ep_tmp2;"));
+            emit_gelu_f32(body, val_f32, val_f32, None, accurate);
         }
         GemmEpilogue::ReluSq => {
             body.push(format!("max.f32 {val_f32}, {val_f32}, 0f00000000;"));
