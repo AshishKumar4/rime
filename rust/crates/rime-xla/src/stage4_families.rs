@@ -8,10 +8,12 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest,
-    AttentionScheduleKind, derive_attention_plan, emit_attention_ptx,
+    AttentionScheduleKind, PrefillTileConfig, derive_attention_plan, derive_prefill_resources,
+    emit_attention_ptx, validate_prefill_tiles,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
+use rime_ptx::codegen::legalize::NvidiaIsaFamily;
 use rime_ptx::codegen::recurrence::{
     DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
 };
@@ -750,6 +752,10 @@ fn build_family_plan(
                         Ok(f) => f,
                         Err(reason) => return Ok(Err(reason)),
                     };
+                    // Factor flattened `BH_q = BH_kv * gqa_ratio` as `batch = BH_kv`,
+                    // `num_q_heads = gqa_ratio`, `num_kv_heads = 1` so both forward
+                    // (`batch * num_q_heads = BH_q`) and backward (`batch * num_kv_heads = BH_kv`)
+                    // grid.y checks and GQA ratio derivation remain exact.
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
                             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
@@ -758,11 +764,11 @@ fn build_family_plan(
                             }
                         },
                         dtype,
-                        batch: 1,
+                        batch: bh_kv,
                         seq_q,
                         seq_kv,
-                        num_q_heads: bh_q,
-                        num_kv_heads: bh_kv,
+                        num_q_heads: gqa_ratio,
+                        num_kv_heads: 1,
                         head_dim,
                         value_dim: head_dim,
                         page_size: 0,
@@ -800,32 +806,107 @@ fn build_family_plan(
                     )
                 }
             } else {
-                if req_block_q == 0 || req_block_kv == 0 {
+                let is_bwd = matches!(direction, AttentionDirection::BackwardDkvDq);
+                if is_bwd && uses_cta_group_2 {
                     return Ok(Err(
-                        "clustered or 2-CTA rime.attention requires explicit block_q and block_kv"
-                            .into(),
+                        "Attention backward does not support uses_cta_group_2".into(),
                     ));
                 }
-                let sw = match req_swizzle {
-                    Some(sw) => sw,
-                    None => {
-                        let facts = match effective_attention_facts(
-                            target_sm,
-                            req.target.smem_per_block_optin,
-                            req.target.sm_count,
-                        ) {
-                            Ok(f) => f,
-                            Err(reason) => return Ok(Err(reason)),
-                        };
-                        derive_gemm_swizzle(facts.family, dtype, head_dim)
-                    }
+                let facts = match effective_attention_facts(
+                    target_sm,
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                ) {
+                    Ok(f) => f,
+                    Err(reason) => return Ok(Err(reason)),
                 };
-                (
-                    req_block_q,
-                    req_block_kv,
-                    if req_stages > 0 { req_stages } else { 2 },
-                    sw,
-                )
+                let is_blackwell_dc =
+                    matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+                let cta_div = if is_blackwell_dc && uses_cta_group_2 {
+                    2u32
+                } else {
+                    1u32
+                };
+                let sw = req_swizzle
+                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, head_dim));
+                if req_block_q > 0 && req_block_kv > 0 && req_stages > 0 {
+                    (req_block_q, req_block_kv, req_stages, sw)
+                } else {
+                    let stage_cands: &[u32] = if req_stages > 0 {
+                        std::slice::from_ref(&req_stages)
+                    } else {
+                        &[2, 1]
+                    };
+                    let bq_cands: &[u32] = if req_block_q > 0 {
+                        std::slice::from_ref(&req_block_q)
+                    } else if is_blackwell_dc && uses_cta_group_2 {
+                        &[256, 128]
+                    } else if is_blackwell_dc && !is_bwd {
+                        &[128, 64]
+                    } else {
+                        &[64]
+                    };
+                    let bkv_cands: &[u32] = if req_block_kv > 0 {
+                        std::slice::from_ref(&req_block_kv)
+                    } else if is_bwd {
+                        &[64]
+                    } else {
+                        &[64, 32, 16]
+                    };
+                    let mut picked: Option<(u32, u32, u32)> = None;
+                    'search: for &st in stage_cands {
+                        for &bq in bq_cands {
+                            if cluster_ctas > 1 {
+                                let grid_x =
+                                    u64::from(seq_q.div_ceil(bq)).saturating_mul(u64::from(cta_div));
+                                if !grid_x.is_multiple_of(u64::from(cluster_ctas)) {
+                                    continue;
+                                }
+                            }
+                            for &bkv in bkv_cands {
+                                if validate_prefill_tiles(
+                                    facts.family,
+                                    is_bwd,
+                                    dtype,
+                                    bq,
+                                    bkv,
+                                    head_dim,
+                                    uses_cta_group_2,
+                                )
+                                .is_err()
+                                {
+                                    continue;
+                                }
+                                let Ok(res) = derive_prefill_resources(PrefillTileConfig {
+                                    family: facts.family,
+                                    is_bwd,
+                                    dtype,
+                                    block_q: bq,
+                                    block_kv: bkv,
+                                    head_dim,
+                                    stages: st,
+                                    cta_div,
+                                }) else {
+                                    continue;
+                                };
+                                if res.smem_bytes <= facts.max_smem_bytes
+                                    && res.tmem_columns <= facts.max_tmem_columns
+                                    && res.threads_per_block <= facts.max_threads_per_block
+                                {
+                                    picked = Some((bq, bkv, st));
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                    let Some((bq, bkv, st)) = picked else {
+                        return Ok(Err(format!(
+                            "Stage 4 clustered prefill attention planner found no legal tiles within SMEM {} B for {target_sm}",
+                            facts.max_smem_bytes
+                        )));
+                    };
+                    (bq, bkv, st, sw)
+                }
             };
             return Ok(Ok(Stage4FamilyPlan::Attention {
                 target_sm,
@@ -1567,5 +1648,161 @@ mod tests {
         .unwrap();
         assert!(tight_compiled.shared_memory_bytes <= tighter_limit);
         assert!(tight_compiled.shared_memory_bytes < full_compiled.shared_memory_bytes);
+
+        // 4. High-batch GQA backward (`B=1024, Hq=64, Hkv=8` => `BH_q=65536, BH_kv=8192`) must
+        //    succeed with `grid.y = 8192 <= 65535` instead of failing on `BH_q > 65535`.
+        let big_bwd_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[65_536, 64, 64], laid),
+                tensor(Dtype::Bf16, &[8_192, 64, 64], laid),
+                tensor(Dtype::Bf16, &[8_192, 64, 64], laid),
+                tensor(Dtype::Bf16, &[65_536, 64, 64], laid),
+                tensor(Dtype::F32, &[65_536, 64], laid),
+                tensor(Dtype::F32, &[65_536, 64], laid),
+                tensor(Dtype::F32, &[65_536, 64, 64], laid),
+            ]
+        };
+        let big_bwd_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[65_536, 64, 64], laid),
+                tensor(Dtype::F32, &[8_192, 64, 64], laid),
+                tensor(Dtype::F32, &[8_192, 64, 64], laid),
+            ]
+        };
+        let big_bwd_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b300,
+            operands: big_bwd_ops(false),
+            results: big_bwd_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(big_bwd_plan) = plan_region(&big_bwd_req).unwrap() else {
+            panic!("expected BH_q=65536/BH_kv=8192 GQA backward accepted");
+        };
+        let big_bwd_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: big_bwd_plan.backend_config,
+            target: b300,
+            operands: big_bwd_ops(true),
+            results: big_bwd_rets(true),
+            output_aliases: big_bwd_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(big_bwd_compiled.grid_dims[1], 8_192);
+
+        // 5. Clustered H100 forward (`cluster_ctas=2`, NO manual tile attrs) derives `64x64, stages=2`.
+        let cl_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::Bf16, &[4, 256, 64], laid),
+            ]
+        };
+        let cl_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 256], laid),
+            ]
+        };
+        let h100_cluster_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: cl_ops(false),
+            results: cl_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(h100_cl_plan) = plan_region(&h100_cluster_req).unwrap() else {
+            panic!("expected clustered H100 forward without manual tiles accepted");
+        };
+        let Stage4FamilyPlan::Attention {
+            block_q: cl_bq,
+            block_kv: cl_bkv,
+            stages: cl_st,
+            ..
+        } = Stage4FamilyPlan::decode(&h100_cl_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert_eq!((cl_bq, cl_bkv, cl_st), (64, 64, 2));
+        let h100_cl_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: h100_cl_plan.backend_config,
+            target: h100,
+            operands: cl_ops(true),
+            results: cl_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(h100_cl_compiled.cluster_dims, [2, 1, 1]);
+
+        // 6. B300 2-CTA `256x64, D=256` under `131_072 B` opt-in SMEM without explicit `stages`
+        //    steps down from 2 stages (`148_480 B`) to 1 stage (`115_712 B <= 131_072 B`).
+        let b300_tight_2cta = target(10, 3, true, 131_072, 8);
+        let d256_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[2, 256, 256], laid),
+                tensor(Dtype::Bf16, &[2, 256, 256], laid),
+                tensor(Dtype::Bf16, &[2, 256, 256], laid),
+            ]
+        };
+        let d256_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[2, 256, 256], laid),
+                tensor(Dtype::F32, &[2, 256], laid),
+            ]
+        };
+        let b300_2cta_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b300_tight_2cta,
+            operands: d256_ops(false),
+            results: d256_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.0625)),
+                ("block_q".into(), AttrValue::I64(256)),
+                ("block_kv".into(), AttrValue::I64(64)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+                ("uses_cta_group_2".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(b300_2cta_plan) = plan_region(&b300_2cta_req).unwrap() else {
+            panic!("expected B300 2-CTA 256x64 D=256 under 131072 B opt-in to step down to 1 stage");
+        };
+        let Stage4FamilyPlan::Attention { stages: st_2cta, .. } =
+            Stage4FamilyPlan::decode(&b300_2cta_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert_eq!(st_2cta, 1);
+        let b300_2cta_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: b300_2cta_plan.backend_config,
+            target: b300_tight_2cta,
+            operands: d256_ops(true),
+            results: d256_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(b300_2cta_compiled.cluster_dims, [2, 1, 1]);
+        assert!(b300_2cta_compiled.shared_memory_bytes <= 131_072);
     }
 }

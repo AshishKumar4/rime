@@ -686,6 +686,8 @@ pub fn compile_stage4_attention_kernel(
 // skip under Miri so `rime-xla` Miri UB checks stay within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use rime_ptx::codegen::attention::AttentionHardwareFacts;
+
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;

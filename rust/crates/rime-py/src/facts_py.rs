@@ -2964,8 +2964,9 @@ impl PyTargetHandle {
         Ok(d)
     }
 
-    /// Reconstructs and validates a `TargetHandle` from a named state mapping produced by
-    /// `to_state_dict()` (rejecting unknown keys and unsupported `schema_version` values).
+    /// Reconstructs and validates a `TargetHandle` from a complete, schema-versioned named state
+    /// mapping produced by `to_state_dict()` (rejecting unknown or missing keys, unsupported
+    /// `schema_version`, and Python `bool` values in numeric slots).
     #[staticmethod]
     fn from_state_dict<'py>(state: &Bound<'py, PyAny>) -> PyResult<Self> {
         if state.downcast::<PyMapping>().is_err() {
@@ -2973,6 +2974,40 @@ impl PyTargetHandle {
                 "TargetHandle.from_state_dict() expects a mapping",
             ));
         }
+        const REQUIRED_KEYS: [&str; 22] = [
+            "schema_version",
+            "generation",
+            "device_kind",
+            "shared_limit",
+            "dense_peaks",
+            "aliases",
+            "multiprocessors",
+            "clock_hz",
+            "memory_bandwidth",
+            "memory",
+            "l2_bytes",
+            "l2_partitions",
+            "measured",
+            "clocked",
+            "int8_triton_gemm",
+            "triton_gemm_fusions",
+            "dot_merger",
+            "vmem_rate",
+            "compile_topology",
+            "host_links",
+            "provenance",
+            "provenance_deps",
+        ];
+        let reject_bool = |v: &Bound<'py, PyAny>, field: &str| -> PyResult<()> {
+            if v.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(format!(
+                    "TargetHandle state field {field:?} must be numeric or None, not bool"
+                )));
+            }
+            Ok(())
+        };
+
+        let mut seen_mask: u32 = 0;
         let mut generation: Option<String> = None;
         let mut device_kind: Option<String> = None;
         let mut shared_limit: Option<i64> = None;
@@ -2997,13 +3032,15 @@ impl PyTargetHandle {
 
         for pair in state.call_method0("items")?.try_iter()? {
             let (k, v): (String, Bound<'py, PyAny>) = pair?.extract()?;
+            let Some(bit) = REQUIRED_KEYS.iter().position(|&name| name == k.as_str()) else {
+                return Err(PyValueError::new_err(format!(
+                    "TargetHandle.from_state_dict() got unexpected key {k:?}"
+                )));
+            };
+            seen_mask |= 1u32 << bit;
             match k.as_str() {
                 "schema_version" => {
-                    if v.is_instance_of::<PyBool>() {
-                        return Err(PyValueError::new_err(
-                            "TargetHandle state 'schema_version' must be an int, not bool",
-                        ));
-                    }
+                    reject_bool(&v, "schema_version")?;
                     let ver: u32 = v.extract()?;
                     if ver != Self::STATE_SCHEMA_VERSION {
                         return Err(PyValueError::new_err(format!(
@@ -3014,7 +3051,10 @@ impl PyTargetHandle {
                 }
                 "generation" => generation = Some(v.extract()?),
                 "device_kind" => device_kind = Some(v.extract()?),
-                "shared_limit" => shared_limit = v.extract()?,
+                "shared_limit" => {
+                    reject_bool(&v, "shared_limit")?;
+                    shared_limit = v.extract()?;
+                }
                 "dense_peaks" => dense_peaks = (!v.is_none()).then_some(v),
                 "aliases" => {
                     aliases = if v.is_none() {
@@ -3023,38 +3063,63 @@ impl PyTargetHandle {
                         v.extract()?
                     };
                 }
-                "multiprocessors" => multiprocessors = v.extract()?,
-                "clock_hz" => clock_hz = v.extract()?,
-                "memory_bandwidth" => memory_bandwidth = v.extract()?,
-                "memory" => memory = v.extract()?,
-                "l2_bytes" => l2_bytes = v.extract()?,
-                "l2_partitions" => l2_partitions = v.extract()?,
+                "multiprocessors" => {
+                    reject_bool(&v, "multiprocessors")?;
+                    multiprocessors = v.extract()?;
+                }
+                "clock_hz" => {
+                    reject_bool(&v, "clock_hz")?;
+                    clock_hz = v.extract()?;
+                }
+                "memory_bandwidth" => {
+                    reject_bool(&v, "memory_bandwidth")?;
+                    memory_bandwidth = v.extract()?;
+                }
+                "memory" => {
+                    reject_bool(&v, "memory")?;
+                    memory = v.extract()?;
+                }
+                "l2_bytes" => {
+                    reject_bool(&v, "l2_bytes")?;
+                    l2_bytes = v.extract()?;
+                }
+                "l2_partitions" => {
+                    reject_bool(&v, "l2_partitions")?;
+                    l2_partitions = v.extract()?;
+                }
                 "measured" => measured = (!v.is_none()).then_some(v),
                 "clocked" => clocked = (!v.is_none()).then_some(v),
                 "int8_triton_gemm" => int8_triton_gemm = v.extract()?,
                 "triton_gemm_fusions" => triton_gemm_fusions = v.extract()?,
                 "dot_merger" => dot_merger = v.extract()?,
-                "vmem_rate" => vmem_rate = v.extract()?,
+                "vmem_rate" => {
+                    reject_bool(&v, "vmem_rate")?;
+                    vmem_rate = v.extract()?;
+                }
                 "compile_topology" => compile_topology = v.extract()?,
                 "host_links" => host_links = (!v.is_none()).then_some(v),
                 "provenance" => provenance = v.extract()?,
                 "provenance_deps" => provenance_deps = v.extract()?,
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "TargetHandle.from_state_dict() got unexpected key {other:?}"
-                    )));
-                }
+                _ => unreachable!(),
             }
         }
-        let generation = generation.ok_or_else(|| {
-            PyValueError::new_err("TargetHandle state dict missing required key 'generation'")
-        })?;
-        let device_kind = device_kind.ok_or_else(|| {
-            PyValueError::new_err("TargetHandle state dict missing required key 'device_kind'")
-        })?;
+        let expected_mask = (1u32 << REQUIRED_KEYS.len()) - 1;
+        if seen_mask != expected_mask {
+            let missing: Vec<&str> = REQUIRED_KEYS
+                .iter()
+                .enumerate()
+                .filter(|&(bit, _)| (seen_mask & (1u32 << bit)) == 0)
+                .map(|(_, &name)| name)
+                .collect();
+            return Err(PyValueError::new_err(format!(
+                "TargetHandle state dict missing required v{} key(s): {}",
+                Self::STATE_SCHEMA_VERSION,
+                missing.join(", ")
+            )));
+        }
         Self::new(
-            generation,
-            device_kind,
+            generation.expect("checked in seen_mask"),
+            device_kind.expect("checked in seen_mask"),
             shared_limit,
             dense_peaks.as_ref(),
             aliases,
