@@ -51,14 +51,26 @@ fn decay_tag(decay: DecayKind) -> &'static str {
 pub fn emit_recurrence_step_ptx(
     spec: RecurrenceStepSpec,
 ) -> Result<GeneratedKernel, RecurrencePlanError> {
+    let facts =
+        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+    emit_recurrence_step_ptx_with_facts(spec, facts)
+}
+
+/// Emits fused single-step recurrent decode kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
+pub fn emit_recurrence_step_ptx_with_facts(
+    spec: RecurrenceStepSpec,
+    facts: RecurrenceHardwareFacts,
+) -> Result<GeneratedKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentStep) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -502,14 +514,26 @@ pub fn emit_recurrence_step_ptx(
 pub fn emit_recurrence_bwd_ptx(
     spec: RecurrenceStepSpec,
 ) -> Result<GeneratedKernel, RecurrencePlanError> {
+    let facts =
+        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+    emit_recurrence_bwd_ptx_with_facts(spec, facts)
+}
+
+/// Emits reverse state-carry recurrence backward kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
+pub fn emit_recurrence_bwd_ptx_with_facts(
+    spec: RecurrenceStepSpec,
+    facts: RecurrenceHardwareFacts,
+) -> Result<GeneratedKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentBackward) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -560,7 +584,7 @@ pub fn emit_recurrence_bwd_ptx(
         PtxParam { name: "p_h_states".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::Fixed(dk), d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [DimConstraint::MultipleOf(heads), d_any, DimConstraint::Fixed(dk), d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any], same_dtype_as_arg: Some(0) },

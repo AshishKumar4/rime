@@ -1810,22 +1810,7 @@ private theorem pick_chunked_for_stages_spec
   unfold codegen.recurrence.plan.pick_chunked_for_stages
   by_cases hreq : req.requested_chunk_size > 0#u32
   · simp only [hreq, ↓reduceIte]
-    by_cases h16 : req.requested_chunk_size != 16#u32
-    · simp only [h16, ↓reduceIte]
-      by_cases h32 : req.requested_chunk_size != 32#u32
-      · simp only [h32, ↓reduceIte]
-        by_cases h64 : req.requested_chunk_size != 64#u32
-        · simp only [h64, ↓reduceIte]
-          by_cases h128 : req.requested_chunk_size != 128#u32
-          · simp only [h128, ↓reduceIte, WP.spec_ok]
-          · simp only [h128]
-            exact try_chunk_divisor_spec req facts stage stages req.requested_chunk_size
-        · simp only [h64]
-          exact try_chunk_divisor_spec req facts stage stages req.requested_chunk_size
-      · simp only [h32]
-        exact try_chunk_divisor_spec req facts stage stages req.requested_chunk_size
-    · simp only [h16]
-      exact try_chunk_divisor_spec req facts stage stages req.requested_chunk_size
+    exact try_chunk_divisor_spec req facts stage stages req.requested_chunk_size
   · simp only [hreq, ↓reduceIte]
     step as ⟨r128, hr128⟩
     cases r128 with

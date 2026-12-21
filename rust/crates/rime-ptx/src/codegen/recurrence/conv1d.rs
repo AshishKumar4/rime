@@ -101,14 +101,26 @@ fn emit_state_addr_reg(body: &mut Vec<String>, base_reg: &str, s_reg: &str, elem
 pub fn emit_depthwise_conv1d_fwd_ptx(
     spec: DepthwiseConv1dSpec,
 ) -> Result<GeneratedKernel, RecurrencePlanError> {
+    let facts =
+        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+    emit_depthwise_conv1d_fwd_ptx_with_facts(spec, facts)
+}
+
+/// Emits causal depthwise conv1d forward kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm`).
+pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
+    spec: DepthwiseConv1dSpec,
+    facts: RecurrenceHardwareFacts,
+) -> Result<GeneratedKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::DepthwiseConv1dFwd) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -506,14 +518,26 @@ pub fn emit_depthwise_conv1d_fwd_ptx(
 pub fn emit_depthwise_conv1d_bwd_ptx(
     spec: DepthwiseConv1dSpec,
 ) -> Result<GeneratedKernel, RecurrencePlanError> {
+    let facts =
+        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+    emit_depthwise_conv1d_bwd_ptx_with_facts(spec, facts)
+}
+
+/// Emits causal depthwise conv1d backward kernel against explicit hardware `facts`
+/// (validating `facts.target_sm == spec.target_sm`).
+pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
+    spec: DepthwiseConv1dSpec,
+    facts: RecurrenceHardwareFacts,
+) -> Result<GeneratedKernel, RecurrencePlanError> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::DepthwiseConv1dBwd) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
-    let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

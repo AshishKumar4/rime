@@ -711,13 +711,6 @@ fn pick_chunked_for_stages(
     stages: u32,
 ) -> Result<(u32, u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
     if req.requested_chunk_size > 0 {
-        if req.requested_chunk_size != 16
-            && req.requested_chunk_size != 32
-            && req.requested_chunk_size != 64
-            && req.requested_chunk_size != 128
-        {
-            return Err(RecurrencePlanError::InvalidChunkSize);
-        }
         return try_chunk_divisor(req, facts, stage, stages, req.requested_chunk_size);
     }
     // Auto-select the widest legal chunk divisor of `req.seq_len` (callers pad real tails explicitly).

@@ -17,7 +17,7 @@ use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, effective_attention_facts, finalize_stage4_compile,
     finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, parse_attention_mask_attr,
-    parse_attention_scale_softcap_attrs, validate_attention_scale_softcap_bits,
+    parse_attention_scale_softcap_attrs, positive_u32_dim, validate_attention_scale_softcap_bits,
     wire_dtype_to_io_dtype,
 };
 use crate::wire::{
@@ -83,13 +83,6 @@ impl Stage4AttentionKind {
             ))),
         }
     }
-}
-
-fn dim_to_u32(val: u64, label: &str) -> Result<u32, String> {
-    if val == 0 {
-        return Err(format!("{label} must be positive"));
-    }
-    u32::try_from(val).map_err(|_| format!("{label}={val} exceeds u32::MAX"))
 }
 
 /// Canonical lossless plan record persisted in `RXA4` backend configs (every field is encoded and
@@ -410,13 +403,13 @@ fn build_attention_plan(
                 Ok(value_dim),
                 Ok(seq_kv),
             ) = (
-                dim_to_u32(req.operands[0].dims[0], "batch"),
-                dim_to_u32(req.operands[0].dims[1], "seq_q"),
-                dim_to_u32(req.operands[0].dims[2], "num_q_heads"),
-                dim_to_u32(req.operands[0].dims[3], "head_dim"),
-                dim_to_u32(req.operands[1].dims[2], "num_kv_heads"),
-                dim_to_u32(req.operands[2].dims[3], "value_dim"),
-                dim_to_u32(seq_kv_raw, "seq_kv"),
+                positive_u32_dim(req.operands[0].dims[0], "batch"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_q"),
+                positive_u32_dim(req.operands[0].dims[2], "num_q_heads"),
+                positive_u32_dim(req.operands[0].dims[3], "head_dim"),
+                positive_u32_dim(req.operands[1].dims[2], "num_kv_heads"),
+                positive_u32_dim(req.operands[2].dims[3], "value_dim"),
+                positive_u32_dim(seq_kv_raw, "seq_kv"),
             )
             else {
                 return Ok(Err(
@@ -473,10 +466,10 @@ fn build_attention_plan(
                 return Ok(Err(reason));
             }
             let (Ok(bh), Ok(seq_q), Ok(splits), Ok(dv)) = (
-                dim_to_u32(req.operands[0].dims[0], "bh"),
-                dim_to_u32(req.operands[0].dims[1], "seq_q"),
-                dim_to_u32(req.operands[0].dims[2], "splits"),
-                dim_to_u32(req.operands[0].dims[3], "value_dim"),
+                positive_u32_dim(req.operands[0].dims[0], "bh"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_q"),
+                positive_u32_dim(req.operands[0].dims[2], "splits"),
+                positive_u32_dim(req.operands[0].dims[3], "value_dim"),
             ) else {
                 return Ok(Err(
                     "decode merge dimensions exceed u32 or are zero".into(),
@@ -558,13 +551,13 @@ fn build_attention_plan(
                 Ok(num_kv_heads),
                 Ok(value_dim),
             ) = (
-                dim_to_u32(req.operands[0].dims[0], "batch"),
-                dim_to_u32(req.operands[0].dims[1], "seq_q"),
-                dim_to_u32(req.operands[0].dims[2], "num_q_heads"),
-                dim_to_u32(req.operands[0].dims[3], "head_dim"),
-                dim_to_u32(req.operands[1].dims[1], "seq_kv"),
-                dim_to_u32(req.operands[1].dims[2], "num_kv_heads"),
-                dim_to_u32(req.operands[2].dims[3], "value_dim"),
+                positive_u32_dim(req.operands[0].dims[0], "batch"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_q"),
+                positive_u32_dim(req.operands[0].dims[2], "num_q_heads"),
+                positive_u32_dim(req.operands[0].dims[3], "head_dim"),
+                positive_u32_dim(req.operands[1].dims[1], "seq_kv"),
+                positive_u32_dim(req.operands[1].dims[2], "num_kv_heads"),
+                positive_u32_dim(req.operands[2].dims[3], "value_dim"),
             )
             else {
                 return Ok(Err(

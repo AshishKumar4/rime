@@ -23,6 +23,7 @@ use thiserror::Error;
 pub const RIME_XLA_ABI_VERSION: u32 = 3;
 
 pub mod stage4_attention;
+pub mod stage4_recurrence;
 
 /// XLA `HloCustomCallInstruction` target lowered by Rime and folded into `CustomKernelThunk`.
 pub const RIME_XLA_CUSTOM_CALL_TARGET: &str = "__rime$kernel";

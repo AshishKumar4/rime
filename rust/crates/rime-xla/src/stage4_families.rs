@@ -15,7 +15,9 @@ use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaIsaFamily;
 use rime_ptx::codegen::recurrence::{
-    DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
+    ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
+    RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
+    derive_chunked_v_swizzle, derive_recurrence_plan, emit_recurrence_ptx, tma_row_swizzle_ok,
 };
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
@@ -24,11 +26,12 @@ use rime_ptx::codegen::reduction::{
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
-    check_compile_target, check_plan_target, effective_attention_facts, finalize_stage4_compile,
+    check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
+    effective_attention_facts, effective_recurrence_facts, finalize_stage4_compile,
     finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
-    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_swizzle_str,
-    swizzle_from_u8, swizzle_to_u8, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
-    wire_dtype_to_mma_dtype,
+    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
+    parse_swizzle_str, positive_u32_dim, swizzle_from_u8, swizzle_to_u8,
+    validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, OutputAlias, RegionPlanRequest,
@@ -70,6 +73,7 @@ pub fn is_stage4_family_composite(composite_name: &str) -> bool {
         composite_name,
         COMPOSITE_REDUCTION | COMPOSITE_ATTENTION | COMPOSITE_RECURRENCE
     ) || crate::stage4_attention::is_stage4_attention_composite(composite_name)
+        || crate::stage4_recurrence::is_stage4_recurrence_composite(composite_name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,11 +426,7 @@ impl Stage4FamilyPlan {
                     RecurrenceStage::InterChunkState => 1,
                     RecurrenceStage::ChunkOutput => 2,
                 });
-                out.push(match decay {
-                    DecayKind::None => 0,
-                    DecayKind::PerHead => 1,
-                    DecayKind::PerKeyDim => 2,
-                });
+                out.push(decay_kind_to_u8(decay));
                 out.push(mma_dtype_to_u8(dtype));
                 out.push(swizzle_to_u8(swizzle));
                 let flags: u8 = u8::from(delta_rule) | (u8::from(uses_pdl) << 1);
@@ -543,12 +543,7 @@ impl Stage4FamilyPlan {
                     2 => RecurrenceStage::ChunkOutput,
                     v => return Err(XlaError::Wire(format!("unknown RecurrenceStage {v}"))),
                 };
-                let decay = match cur.read_u8()? {
-                    0 => DecayKind::None,
-                    1 => DecayKind::PerHead,
-                    2 => DecayKind::PerKeyDim,
-                    v => return Err(XlaError::Wire(format!("unknown DecayKind {v}"))),
-                };
+                let decay = decay_kind_from_u8(cur.read_u8()?)?;
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
                 let swizzle = swizzle_from_u8(cur.read_u8()?)?;
                 let flags = cur.read_u8()?;
@@ -943,24 +938,167 @@ fn build_family_plan(
                 "chunk_output" => RecurrenceStage::ChunkOutput,
                 other => return Ok(Err(format!("unsupported recurrence stage {other:?}"))),
             };
-            let decay = match attrs.take_req_str("decay")? {
-                "none" => DecayKind::None,
-                "per_head" => DecayKind::PerHead,
-                "per_key_dim" => DecayKind::PerKeyDim,
-                other => return Ok(Err(format!("unsupported recurrence decay {other:?}"))),
+            let decay = match parse_recurrence_decay_attr(attrs.take_req_str("decay")?) {
+                Ok(d) => d,
+                Err(reason) => return Ok(Err(reason)),
             };
             let delta_rule = attrs.take_req_bool("delta_rule")?;
-            let chunk_size = attrs.take_req_u32("chunk_size")?;
-            let key_dim = attrs.take_req_u32("key_dim")?;
-            let value_block = attrs.take_req_u32("value_block")?;
-            let stages = attrs.take_u32("stages", 2)?;
-            let swizzle = match attrs.take_str("swizzle")? {
-                None => SwizzleMode::B128,
+            let req_chunk_size = attrs.take_u32("chunk_size", 0)?;
+            let req_key_dim = attrs.take_u32("key_dim", 0)?;
+            let req_value_block = attrs.take_u32("value_block", 0)?;
+            let req_stages = attrs.take_u32("stages", 0)?;
+            let req_swizzle = match attrs.take_str("swizzle")? {
+                None => None,
                 Some(s) => match parse_swizzle_str(s) {
-                    Ok(sw) => sw,
+                    Ok(sw) => Some(sw),
                     Err(msg) => return Ok(Err(msg)),
                 },
             };
+            if req.operands.len() < 2
+                || req.operands[0].dims.len() != 3
+                || req.operands[1].dims.len() != 3
+            {
+                return Ok(Err(
+                    "rime.recurrence requires rank-3 operand 0 [BH, T, Dk] and operand 1 [BH, *, Bv]"
+                        .into(),
+                ));
+            }
+            let (Ok(bh), Ok(seq_len), Ok(inferred_dk), Ok(inferred_bv)) = (
+                positive_u32_dim(req.operands[0].dims[0], "bh"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_len"),
+                positive_u32_dim(req.operands[0].dims[2], "key_dim"),
+                positive_u32_dim(req.operands[1].dims[2], "value_block"),
+            ) else {
+                return Ok(Err("rime.recurrence dimensions exceed u32 or are zero".into()));
+            };
+            let key_dim = if req_key_dim > 0 {
+                if req_key_dim != inferred_dk {
+                    return Ok(Err(format!(
+                        "rime.recurrence key_dim={req_key_dim} != operand 0 dim 2 ({inferred_dk})"
+                    )));
+                }
+                req_key_dim
+            } else {
+                inferred_dk
+            };
+            let value_block = if req_value_block > 0 {
+                if req_value_block != inferred_bv {
+                    return Ok(Err(format!(
+                        "rime.recurrence value_block={req_value_block} != operand 1 dim 2 ({inferred_bv})"
+                    )));
+                }
+                req_value_block
+            } else {
+                inferred_bv
+            };
+            let requested_chunk_size = if req_chunk_size > 0 {
+                req_chunk_size
+            } else if let Some(res0) = req.results.first().filter(|r| r.dims.len() == 4) {
+                match stage {
+                    RecurrenceStage::IntraChunkSolve | RecurrenceStage::ChunkOutput => {
+                        u32::try_from(res0.dims[2]).unwrap_or(0)
+                    }
+                    RecurrenceStage::InterChunkState => {
+                        let num_chunks = res0.dims[1];
+                        if num_chunks > 0 && u64::from(seq_len).is_multiple_of(num_chunks) {
+                            u32::try_from(u64::from(seq_len) / num_chunks).unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    }
+                }
+            } else {
+                0
+            };
+            let facts = match effective_recurrence_facts(
+                target_sm,
+                req.target.smem_per_block_optin,
+                req.target.sm_count,
+            ) {
+                Ok(f) => f,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let kernel_kind = match stage {
+                RecurrenceStage::IntraChunkSolve => RecurrenceKernelKind::ChunkIntra,
+                RecurrenceStage::InterChunkState => RecurrenceKernelKind::ChunkState,
+                RecurrenceStage::ChunkOutput => RecurrenceKernelKind::ChunkOutput,
+            };
+            let derived = match derive_recurrence_plan(
+                RecurrencePlanRequest {
+                    kind: kernel_kind,
+                    dtype,
+                    decay,
+                    delta_rule,
+                    batch: bh,
+                    seq_len,
+                    num_heads: 1,
+                    key_dim,
+                    value_dim: value_block,
+                    conv_width: 0,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: false,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: false,
+                    uses_pdl,
+                    requested_chunk_size,
+                    requested_value_block: value_block,
+                },
+                facts,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return Ok(Err(format!(
+                        "rime.recurrence hardware planner declined: {err:?}"
+                    )));
+                }
+            };
+            let chunk_size = derived.chunk_size;
+            let stages = if req_stages > 0 { req_stages } else { derived.stages };
+            let swizzle = req_swizzle.unwrap_or(derived.swizzle);
+            if req_stages > 0 || req_swizzle.is_some() {
+                if facts.supports_tma {
+                    let v_swz =
+                        derive_chunked_v_swizzle(facts.family, dtype, value_block, swizzle);
+                    if !tma_row_swizzle_ok(facts.family, dtype, key_dim, swizzle)
+                        || !tma_row_swizzle_ok(facts.family, dtype, value_block, v_swz)
+                    {
+                        return Ok(Err(format!(
+                            "rime.recurrence swizzle {swizzle:?} illegal for key_dim={key_dim}, value_block={value_block} on {target_sm}"
+                        )));
+                    }
+                }
+                let res = match derive_chunked_recurrence_resources(ChunkedRecurrenceConfig {
+                    family: facts.family,
+                    stage,
+                    decay,
+                    dtype,
+                    chunk_size,
+                    key_dim,
+                    value_block,
+                    stages,
+                }) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Ok(Err(format!(
+                            "rime.recurrence explicit config rejected: {err:?}"
+                        )));
+                    }
+                };
+                if res.smem_bytes > facts.max_smem_bytes {
+                    return Ok(Err(format!(
+                        "rime.recurrence explicit stages={stages} SMEM {} B exceeds {} B",
+                        res.smem_bytes, facts.max_smem_bytes
+                    )));
+                }
+                if res.tmem_columns > facts.max_tmem_columns {
+                    return Ok(Err(format!(
+                        "rime.recurrence explicit TMEM {} cols exceeds {}",
+                        res.tmem_columns, facts.max_tmem_columns
+                    )));
+                }
+            }
             Stage4FamilyPlan::Recurrence {
                 target_sm,
                 stage,
@@ -987,6 +1125,9 @@ fn build_family_plan(
 pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) {
         return crate::stage4_attention::plan_stage4_attention_composite(req);
+    }
+    if crate::stage4_recurrence::is_stage4_recurrence_composite(&req.composite_name) {
+        return crate::stage4_recurrence::plan_stage4_recurrence_composite(req);
     }
     if req.has_inplace_accumulator {
         return Ok(PlanOutcome::Declined(
@@ -1808,5 +1949,149 @@ mod tests {
         .unwrap();
         assert_eq!(b300_2cta_compiled.cluster_dims, [2, 1, 1]);
         assert!(b300_2cta_compiled.shared_memory_bytes <= 131_072);
+    }
+
+    #[test]
+    fn stage4_recurrence_chunked_autoderive_b300_a100_and_tight_smem() {
+        let b300 = target(10, 3, true, 232_448, 8);
+        let a100 = target(8, 0, false, 166_912, 8);
+
+        // 1. B300 chunked intra_chunk_solve with ZERO manual tile/stage/swizzle attrs.
+        let ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::Bf16, &[4, 256, 64], laid),
+                tensor(Dtype::F32, &[4, 4, 64, 64], laid),
+                tensor(Dtype::F32, &[4, 4, 64], laid),
+            ]
+        };
+        let rets = |laid: bool| vec![tensor(Dtype::F32, &[4, 4, 64, 64], laid)];
+        let b300_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: ops(false),
+            results: rets(false),
+            attrs: vec![
+                ("stage".into(), AttrValue::Str("intra_chunk_solve".into())),
+                ("decay".into(), AttrValue::Str("per_key_dim".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(b300_plan) = plan_region(&b300_req).unwrap() else {
+            panic!("expected B300 auto-derived chunked recurrence accepted");
+        };
+        let Stage4FamilyPlan::Recurrence {
+            chunk_size,
+            key_dim,
+            value_block,
+            stages,
+            swizzle,
+            ..
+        } = Stage4FamilyPlan::decode(&b300_plan.backend_config).unwrap()
+        else {
+            panic!("expected Recurrence plan");
+        };
+        assert_eq!(
+            (chunk_size, key_dim, value_block, stages, swizzle),
+            (64, 64, 64, 2, SwizzleMode::B128)
+        );
+        let b300_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: b300_plan.backend_config,
+            target: b300,
+            operands: ops(true),
+            results: rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(b300_compiled.tma_descriptors.len(), 2);
+
+        // 2. Legal non-power-of-two chunk C=96 (SM103a inter_chunk_state 64x64x96, 50,176 B)
+        // succeeds for both result-derived omitted chunk_size and explicit chunk_size=96.
+        let c96_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[4, 192, 64], laid),
+                tensor(Dtype::Bf16, &[4, 192, 64], laid),
+                tensor(Dtype::F32, &[4, 2, 96], laid),
+            ]
+        };
+        let c96_rets = |laid: bool| vec![tensor(Dtype::F32, &[4, 2, 64, 64], laid)];
+        for extra_attr in [None, Some(("chunk_size".into(), AttrValue::I64(96)))] {
+            let mut attrs = vec![
+                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(false)),
+            ];
+            if let Some(a) = extra_attr {
+                attrs.push(a);
+            }
+            let c96_req = RegionPlanRequest {
+                composite_name: COMPOSITE_RECURRENCE.into(),
+                composite_version: 1,
+                target: b300,
+                operands: c96_ops(false),
+                results: c96_rets(false),
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(c96_plan) = plan_region(&c96_req).unwrap() else {
+                panic!("expected SM103a inter_chunk_state C=96 accepted");
+            };
+            let Stage4FamilyPlan::Recurrence {
+                chunk_size: c96_c,
+                stages: c96_st,
+                swizzle: c96_swz,
+                ..
+            } = Stage4FamilyPlan::decode(&c96_plan.backend_config).unwrap()
+            else {
+                panic!("expected Recurrence plan");
+            };
+            assert_eq!((c96_c, c96_st, c96_swz), (96, 2, SwizzleMode::B128));
+            let c96_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: c96_plan.backend_config,
+                target: b300,
+                operands: c96_ops(true),
+                results: c96_rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(c96_compiled.tma_descriptors.len(), 2);
+            assert_eq!(c96_compiled.shared_memory_bytes, 50_176);
+        }
+
+        // 3. A100 non-TMA auto-derives SwizzleMode::None cleanly.
+        let mut a100_req = b300_req.clone();
+        a100_req.target = a100;
+        let PlanOutcome::Accepted(a100_plan) = plan_region(&a100_req).unwrap() else {
+            panic!("expected A100 auto-derived chunked recurrence accepted");
+        };
+        let Stage4FamilyPlan::Recurrence { swizzle: a100_swz, .. } =
+            Stage4FamilyPlan::decode(&a100_plan.backend_config).unwrap()
+        else {
+            panic!("expected Recurrence plan");
+        };
+        assert_eq!(a100_swz, SwizzleMode::None);
+
+        // 4. Tight SMEM budget forces auto-derived stage downgrade (2 -> 1) and explicit over-budget
+        // stages=2 is rejected cleanly.
+        let b300_tight = target(10, 3, true, 30_720, 8);
+        let mut tight_req = b300_req;
+        tight_req.target = b300_tight;
+        let PlanOutcome::Accepted(tight_plan) = plan_region(&tight_req).unwrap() else {
+            panic!("expected tight-SMEM auto-derived recurrence to step down to stages=1");
+        };
+        let Stage4FamilyPlan::Recurrence { stages: tight_st, .. } =
+            Stage4FamilyPlan::decode(&tight_plan.backend_config).unwrap()
+        else {
+            panic!("expected Recurrence plan");
+        };
+        assert_eq!(tight_st, 1);
+        tight_req.attrs.push(("stages".into(), AttrValue::I64(2)));
+        assert!(matches!(plan_region(&tight_req).unwrap(), PlanOutcome::Declined(_)));
     }
 }

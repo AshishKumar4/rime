@@ -10470,7 +10470,7 @@ def codegen.recurrence.plan.try_chunk_divisor
       codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 707:0-741:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 707:0-734:1 -/
 def codegen.recurrence.plan.pick_chunked_for_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
@@ -10482,28 +10482,8 @@ def codegen.recurrence.plan.pick_chunked_for_stages
   := do
   if req.requested_chunk_size > 0#u32
   then
-    if req.requested_chunk_size != 16#u32
-    then
-      if req.requested_chunk_size != 32#u32
-      then
-        if req.requested_chunk_size != 64#u32
-        then
-          if req.requested_chunk_size != 128#u32
-          then
-            ok (core.result.Result.Err
-              codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
-          else
-            codegen.recurrence.plan.try_chunk_divisor req facts stage stages
-              req.requested_chunk_size
-        else
-          codegen.recurrence.plan.try_chunk_divisor req facts stage stages
-            req.requested_chunk_size
-      else
-        codegen.recurrence.plan.try_chunk_divisor req facts stage stages
-          req.requested_chunk_size
-    else
-      codegen.recurrence.plan.try_chunk_divisor req facts stage stages
-        req.requested_chunk_size
+    codegen.recurrence.plan.try_chunk_divisor req facts stage stages
+      req.requested_chunk_size
   else
     let r ←
       codegen.recurrence.plan.try_chunk_divisor req facts stage stages 128#u32
@@ -10529,7 +10509,7 @@ def codegen.recurrence.plan.pick_chunked_for_stages
           | core.result.Result.Err _ => ok r64
 
 /-- [rime_ptx::codegen::recurrence::plan::check_conv1d_caps]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 743:0-763:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 736:0-756:1 -/
 def codegen.recurrence.plan.check_conv1d_caps
   (req : codegen.recurrence.plan.RecurrencePlanRequest) :
   Result (core.result.Result Unit codegen.recurrence.plan.RecurrencePlanError)
@@ -10638,7 +10618,7 @@ def codegen.recurrence.plan.check_conv1d_caps
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_conv1d]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 765:0-794:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 758:0-787:1 -/
 def codegen.recurrence.plan.plan_conv1d
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) :
@@ -10731,7 +10711,7 @@ def codegen.recurrence.plan.plan_conv1d
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_step_or_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 796:0-864:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 789:0-857:1 -/
 def codegen.recurrence.plan.plan_step_or_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) :
@@ -11432,7 +11412,7 @@ def codegen.recurrence.plan.plan_step_or_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunked]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 866:0-921:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 859:0-914:1 -/
 def codegen.recurrence.plan.plan_chunked
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
@@ -11583,7 +11563,7 @@ def codegen.recurrence.plan.plan_chunked
                             ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 924:0-948:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 917:0-941:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)

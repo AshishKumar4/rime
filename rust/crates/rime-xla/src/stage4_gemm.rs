@@ -16,7 +16,7 @@ use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
     finalize_stage4_compile, finalize_stage4_plan, mma_dtype_from_u8, mma_dtype_to_u8,
-    wire_dtype_to_mma_dtype,
+    positive_u32_dim, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest,
@@ -143,13 +143,36 @@ fn gather_mode_from_u8(v: u8) -> Result<GemmGatherMode, XlaError> {
     }
 }
 
-fn infer_output_dtype(results: &[crate::wire::TensorDesc]) -> Option<GemmOutputDType> {
-    match (results.first()?.dtype, results.len()) {
+fn infer_output_dtype(
+    results: &[crate::wire::TensorDesc],
+    logical_n: u32,
+    epilogue: GemmEpilogue,
+) -> Option<GemmOutputDType> {
+    let first = results.first()?;
+    match (first.dtype, results.len()) {
         (Dtype::F32, 1) => Some(GemmOutputDType::F32),
         (Dtype::Bf16, 1) => Some(GemmOutputDType::Bf16),
         (Dtype::F16, 1) => Some(GemmOutputDType::F16),
         (Dtype::F8E4M3Fn, 1) => Some(GemmOutputDType::F8E4M3),
         (Dtype::F8E4M3Fn, 2) => Some(GemmOutputDType::MxFp8),
+        (Dtype::U8, 2) if first.dims.len() == 2 => {
+            let post_n = if matches!(epilogue, GemmEpilogue::SwigluPacked) {
+                if !logical_n.is_multiple_of(2) {
+                    return None;
+                }
+                u64::from(logical_n / 2)
+            } else {
+                u64::from(logical_n)
+            };
+            let code_cols = first.dims[1];
+            if code_cols == post_n {
+                Some(GemmOutputDType::MxFp8)
+            } else if code_cols.checked_mul(2) == Some(post_n) {
+                Some(GemmOutputDType::NvFp4)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -343,13 +366,6 @@ impl Stage4GemmPlan {
     }
 }
 
-fn dim_to_u32(val: u64, label: &str) -> Result<u32, String> {
-    if val == 0 {
-        return Err(format!("{label} must be positive"));
-    }
-    u32::try_from(val).map_err(|_| format!("{label}={val} exceeds u32::MAX"))
-}
-
 fn build_gemm_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
@@ -380,21 +396,12 @@ fn build_gemm_plan(
             req.operands[0].dtype
         )));
     };
-    let output_dtype = match attrs.take_str("output_dtype")? {
+    let explicit_output_dtype = match attrs.take_str("output_dtype")? {
         Some(s) => match GemmOutputDType::from_str_name(s) {
-            Ok(dt) => dt,
+            Ok(dt) => Some(dt),
             Err(reason) => return Ok(Err(reason)),
         },
-        None => match infer_output_dtype(&req.results) {
-            Some(dt) => dt,
-            None => {
-                return Ok(Err(format!(
-                    "cannot infer GEMM output_dtype from result[0]={:?} (results={}); specify output_dtype explicitly",
-                    req.results[0].dtype,
-                    req.results.len()
-                )));
-            }
-        },
+        None => None,
     };
     let epilogue = match attrs.take_str("epilogue")? {
         Some(s) => match GemmEpilogue::from_str_name(s) {
@@ -433,20 +440,6 @@ fn build_gemm_plan(
     let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
     let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
     let requested_stages = attrs.take_u32("requested_stages", 0)?;
-    let out_tensor_scale_bits = if matches!(kind, GemmKernelKind::Dense)
-        && matches!(output_dtype, GemmOutputDType::NvFp4)
-    {
-        Some(attrs.take_req_f32("out_tensor_scale")?.to_bits())
-    } else {
-        None
-    };
-
-    if let Err(reason) = attrs.ensure_empty() {
-        return Ok(Err(reason));
-    }
-    if let Err(reason) = validate_out_tensor_scale(kind, output_dtype, out_tensor_scale_bits) {
-        return Ok(Err(reason));
-    }
 
     let (m, n, k, groups) = match kind {
         GemmKernelKind::Dense => {
@@ -457,9 +450,9 @@ fn build_gemm_plan(
                 });
             }
             let (Ok(m), Ok(n), Ok(k)) = (
-                dim_to_u32(req.operands[0].dims[0], "M"),
-                dim_to_u32(req.operands[1].dims[0], "N"),
-                dim_to_u32(req.operands[0].dims[1], "K"),
+                positive_u32_dim(req.operands[0].dims[0], "M"),
+                positive_u32_dim(req.operands[1].dims[0], "N"),
+                positive_u32_dim(req.operands[0].dims[1], "K"),
             ) else {
                 return Ok(Err("rime.gemm dimensions exceed u32 or are zero".into()));
             };
@@ -496,10 +489,10 @@ fn build_gemm_plan(
                 req.operands[0].dims[0]
             };
             let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
-                dim_to_u32(m_raw, "M"),
-                dim_to_u32(req.operands[1].dims[0], "G"),
-                dim_to_u32(req.operands[1].dims[1], "N"),
-                dim_to_u32(req.operands[0].dims[1], "K"),
+                positive_u32_dim(m_raw, "M"),
+                positive_u32_dim(req.operands[1].dims[0], "G"),
+                positive_u32_dim(req.operands[1].dims[1], "N"),
+                positive_u32_dim(req.operands[0].dims[1], "K"),
             ) else {
                 return Ok(Err(
                     "rime.grouped_gmm dimensions exceed u32 or are zero".into(),
@@ -522,10 +515,10 @@ fn build_gemm_plan(
             }
             let g_raw = req.operands[2].dims[0] - 1;
             let (Ok(m), Ok(n), Ok(k), Ok(g)) = (
-                dim_to_u32(req.operands[0].dims[0], "M"),
-                dim_to_u32(req.operands[0].dims[1], "N"),
-                dim_to_u32(req.operands[1].dims[1], "K"),
-                dim_to_u32(g_raw, "G"),
+                positive_u32_dim(req.operands[0].dims[0], "M"),
+                positive_u32_dim(req.operands[0].dims[1], "N"),
+                positive_u32_dim(req.operands[1].dims[1], "K"),
+                positive_u32_dim(g_raw, "G"),
             ) else {
                 return Ok(Err(
                     "rime.grouped_tgmm dimensions exceed u32 or are zero".into(),
@@ -534,6 +527,35 @@ fn build_gemm_plan(
             (m, n, k, g)
         }
     };
+
+    let output_dtype = match explicit_output_dtype {
+        Some(dt) => dt,
+        None => match infer_output_dtype(&req.results, n, epilogue) {
+            Some(dt) => dt,
+            None => {
+                return Ok(Err(format!(
+                    "cannot infer GEMM output_dtype from result[0]={:?} {:?} (results={}); specify output_dtype explicitly",
+                    req.results[0].dtype,
+                    req.results[0].dims,
+                    req.results.len()
+                )));
+            }
+        },
+    };
+    let out_tensor_scale_bits = if matches!(kind, GemmKernelKind::Dense)
+        && matches!(output_dtype, GemmOutputDType::NvFp4)
+    {
+        Some(attrs.take_req_f32("out_tensor_scale")?.to_bits())
+    } else {
+        None
+    };
+
+    if let Err(reason) = attrs.ensure_empty() {
+        return Ok(Err(reason));
+    }
+    if let Err(reason) = validate_out_tensor_scale(kind, output_dtype, out_tensor_scale_bits) {
+        return Ok(Err(reason));
+    }
 
     Ok(Ok(Stage4GemmPlan {
         target_sm,
@@ -970,5 +992,45 @@ mod tests {
             has_inplace_accumulator: true,
         };
         assert!(matches!(plan_region(&bad_alias).unwrap(), PlanOutcome::Declined(_)));
+
+        // Raw U8 two-result pair disambiguates MXFP8 (`[M, N]`) vs packed NVFP4 (`[M, N/2]`),
+        // declining cleanly on unrecognized widths rather than misclassifying MXFP8 as NVFP4.
+        let (u8_mxfp8_plan, _) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+            ],
+            vec![
+                tensor(Dtype::U8, &[256, 256], false),
+                tensor(Dtype::U8, &[256, 8], false),
+            ],
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            Stage4GemmPlan::decode(&u8_mxfp8_plan.backend_config)
+                .unwrap()
+                .req
+                .output_dtype,
+            GemmOutputDType::MxFp8
+        );
+        let bad_u8 = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+            ],
+            results: vec![
+                tensor(Dtype::U8, &[256, 64], false),
+                tensor(Dtype::U8, &[256, 8], false),
+            ],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_u8).unwrap(), PlanOutcome::Declined(_)));
     }
 }

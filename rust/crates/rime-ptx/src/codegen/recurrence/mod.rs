@@ -74,6 +74,11 @@ pub enum DecayKind {
     PerKeyDim,
 }
 
+pub use conv1d::{
+    emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
+};
+pub use step::{emit_recurrence_bwd_ptx_with_facts, emit_recurrence_step_ptx_with_facts};
+
 /// Unified Recurrence lowering specification shared across ALL NVIDIA generations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecurrenceCodegenSpec {
@@ -3147,6 +3152,45 @@ mod tests {
             )
             .unwrap_err(),
             RecurrencePlanError::InvalidChunkSize
+        );
+        // Explicit legal non-power-of-two chunk C=96 (SM103a ChunkState 64x64x96, 50,176 B)
+        // is accepted by the shared planner without an artificial 16/32/64/128 whitelist.
+        let c96_plan = derive_recurrence_plan(
+            RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkState,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerHead,
+                delta_rule: false,
+                batch: 4,
+                seq_len: 192,
+                num_heads: 1,
+                key_dim: 64,
+                value_dim: 64,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 96,
+                requested_value_block: 64,
+            },
+            b300,
+        )
+        .expect("SM103a ChunkState C=96 must succeed in shared planner");
+        assert_eq!(
+            (
+                c96_plan.chunk_size,
+                c96_plan.value_block,
+                c96_plan.stages,
+                c96_plan.smem_bytes,
+                c96_plan.tmem_columns,
+                c96_plan.swizzle,
+                c96_plan.k_outer_box,
+            ),
+            (96, 64, 2, 50_176, 128, SwizzleMode::B128, 96)
         );
         assert_eq!(
             emit_recurrence_step_ptx(RecurrenceStepSpec {

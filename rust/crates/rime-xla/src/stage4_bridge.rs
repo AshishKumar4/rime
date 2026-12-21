@@ -17,6 +17,7 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{AttentionHardwareFacts, AttentionMask};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
+use rime_ptx::codegen::recurrence::{DecayKind, RecurrenceHardwareFacts};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaInterleave, TmaL2Promotion, TmaOobFill,
@@ -1012,6 +1013,39 @@ pub(crate) fn validate_attention_scale_softcap_bits(
     }
 }
 
+pub(crate) fn positive_u32_dim(val: u64, label: &str) -> Result<u32, String> {
+    if val == 0 {
+        return Err(format!("{label} must be positive"));
+    }
+    u32::try_from(val).map_err(|_| format!("{label}={val} exceeds u32::MAX"))
+}
+
+pub(crate) fn decay_kind_to_u8(decay: DecayKind) -> u8 {
+    match decay {
+        DecayKind::None => 0,
+        DecayKind::PerHead => 1,
+        DecayKind::PerKeyDim => 2,
+    }
+}
+
+pub(crate) fn decay_kind_from_u8(tag: u8) -> Result<DecayKind, XlaError> {
+    match tag {
+        0 => Ok(DecayKind::None),
+        1 => Ok(DecayKind::PerHead),
+        2 => Ok(DecayKind::PerKeyDim),
+        other => Err(XlaError::Wire(format!("unknown DecayKind tag {other}"))),
+    }
+}
+
+pub(crate) fn parse_recurrence_decay_attr(s: &str) -> Result<DecayKind, String> {
+    match s {
+        "none" => Ok(DecayKind::None),
+        "per_head" => Ok(DecayKind::PerHead),
+        "per_key_dim" => Ok(DecayKind::PerKeyDim),
+        other => Err(format!("unsupported recurrence decay {other:?}")),
+    }
+}
+
 /// Builds target-bound `AttentionHardwareFacts` honoring nonzero `smem_per_block_optin` and
 /// `sm_count` ceilings from XLA's `DeviceTarget`. Shared by prefill (`stage4_families`) and
 /// FlashDecoding/QSA (`stage4_attention`).
@@ -1022,6 +1056,25 @@ pub(crate) fn effective_attention_facts(
 ) -> Result<AttentionHardwareFacts, String> {
     let mut facts = AttentionHardwareFacts::for_sm(target_sm)
         .map_err(|err| format!("unsupported attention target {target_sm}: {err:?}"))?;
+    if max_smem_bytes > 0 {
+        facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
+    }
+    if sm_count > 0 {
+        facts.multiprocessors = sm_count.clamp(1, 4096);
+    }
+    Ok(facts)
+}
+
+/// Builds target-bound `RecurrenceHardwareFacts` honoring nonzero `smem_per_block_optin` and
+/// `sm_count` ceilings from XLA's `DeviceTarget`. Shared by chunked (`stage4_families`) and
+/// step/backward/conv1d (`stage4_recurrence`) composites.
+pub(crate) fn effective_recurrence_facts(
+    target_sm: TargetSm,
+    max_smem_bytes: u32,
+    sm_count: u32,
+) -> Result<RecurrenceHardwareFacts, String> {
+    let mut facts = RecurrenceHardwareFacts::for_sm(target_sm)
+        .map_err(|err| format!("unsupported recurrence target {target_sm}: {err:?}"))?;
     if max_smem_bytes > 0 {
         facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
     }
