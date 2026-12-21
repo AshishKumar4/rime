@@ -319,8 +319,12 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
         stages=2,
         swizzle="b32",
     )
-    tma_ok_a = rime.codegen_derive_tma_2d(128, 128, True, 128, 64, "nvfp4", "sm_100a", "b32")
-    tma_ok_b = rime.codegen_derive_tma_2d(64, 128, True, 64, 64, "nvfp4", "sm_100a", "b32")
+    # Sub-byte U4x16Align8B TMA derivation still computes exact 64B row stride, while Stage 4 FP4
+    # GEMMs use byte-addressed `u8` TMA descriptors with halved inner extents for XLA compatibility.
+    tma_u4_a = rime.codegen_derive_tma_2d(128, 128, True, 128, 64, "nvfp4", "sm_100a", "b32")
+    assert tma_u4_a["global_stride_bytes"][0] == 64
+    tma_ok_a = rime.codegen_derive_tma_2d(128, 64, True, 128, 32, "u8", "sm_100a", "b32")
+    tma_ok_b = rime.codegen_derive_tma_2d(64, 64, True, 64, 32, "u8", "sm_100a", "b32")
     assert tma_ok_a["global_stride_bytes"][0] == 64
     assert tma_ok_b["global_stride_bytes"][0] == 64
     rime.codegen_validate_stage4_launch(
@@ -342,8 +346,8 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
         [],
     )
     # F1/F2 TMA box mismatch: changing ONLY A's tile_rows from 128 to 64 while keeping global
-    # shape (128, 128), stride 64 B, B, buffers, and scalars identical MUST fail!
-    tma_bad_box_a = rime.codegen_derive_tma_2d(128, 128, True, 64, 64, "nvfp4", "sm_100a", "b32")
+    # shape (128, 64), stride 64 B, B, buffers, and scalars identical MUST fail!
+    tma_bad_box_a = rime.codegen_derive_tma_2d(128, 64, True, 64, 32, "u8", "sm_100a", "b32")
     assert tma_bad_box_a["global_stride_bytes"][0] == 64
     with pytest.raises(ValueError):
         rime.codegen_validate_stage4_launch(
@@ -365,7 +369,7 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
             [],
         )
 
-    tma_bad = rime.codegen_derive_tma_2d(128, 64, True, 128, 64, "nvfp4", "sm_100a", "b32")
+    tma_bad = rime.codegen_derive_tma_2d(128, 32, True, 128, 32, "u8", "sm_100a", "b32")
     assert tma_bad["global_stride_bytes"][0] == 32
     with pytest.raises(ValueError):
         rime.codegen_validate_stage4_launch(
@@ -824,10 +828,10 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     nv_grid = (plan_nv["active_ctas"], 1, 1)
     tma_a = rime.codegen_derive_tma_2d(
-        512, 256, True, plan_nv["tma_box_m"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+        512, 128, True, plan_nv["tma_box_m"], plan_nv["tile_k"] // 2, "u8", "sm_100a", plan_nv["swizzle"]
     )
     tma_b = rime.codegen_derive_tma_2d(
-        256, 256, True, plan_nv["tma_box_n"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+        256, 128, True, plan_nv["tma_box_n"], plan_nv["tile_k"] // 2, "u8", "sm_100a", plan_nv["swizzle"]
     )
     nv_bindings = [
         {"kind": "tma_input", "index": 0, "spec": tma_a},
