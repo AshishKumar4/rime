@@ -476,6 +476,23 @@ pub const fn encode_tcgen05_smem_desc(
     ) | (1u64 << 46)
 }
 
+/// Emits a 14-bit masked SMEM matrix descriptor (`((addr >> 4) & 0x3FFF) | desc_base`) per PTX ISA
+/// §9.7.14.5.11 so high generic/shared address bits never bleed into LBO bits `[29:16]`.
+pub(crate) fn emit_smem_desc_addr(
+    body: &mut Vec<String>,
+    desc_reg: &str,
+    desc_base_expr: &str,
+    step_reg: &str,
+    tmp64_reg: &str,
+) {
+    body.extend([
+        format!("shr.u32 {step_reg}, {step_reg}, 4;"),
+        format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
+        format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
+        format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
+    ]);
+}
+
 /// Encodes the 32-bit Blackwell `tcgen05.mma` instruction descriptor (`idesc`) for `f32`
 /// accumulation across:
 /// - unscaled `kind::f16` (`f16=0`, `bf16=1`), `kind::tf32` (`tf32=2`), `kind::f8f6f4` (`e4m3=0`, `e5m2=1`)

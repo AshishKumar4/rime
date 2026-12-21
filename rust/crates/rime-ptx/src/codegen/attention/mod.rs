@@ -125,22 +125,7 @@ pub(super) fn attention_mask_tag(mask: AttentionMask) -> String {
     }
 }
 
-/// Emits 14-bit masked SMEM matrix descriptor (`(addr >> 4) & 0x3FFF | desc_base`) per PTX ISA
-/// §9.7.14.5.11 so high generic/shared bits never bleed into LBO bits `[29:16]`.
-pub(super) fn emit_smem_desc_addr(
-    body: &mut Vec<String>,
-    desc_reg: &str,
-    desc_base_expr: &str,
-    step_reg: &str,
-    tmp64_reg: &str,
-) {
-    body.extend([
-        format!("shr.u32 {step_reg}, {step_reg}, 4;"),
-        format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
-        format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
-        format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
-    ]);
-}
+pub(super) use crate::codegen::ir::emit_smem_desc_addr;
 
 /// Hoists softcap constants once per CTA before the KV loop:
 /// - `%f_cap_log2e = cap * log2(e)`

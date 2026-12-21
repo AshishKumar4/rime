@@ -30,7 +30,10 @@ use rime_ptx::codegen::gemm::{
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
 use rime_ptx::codegen::recurrence::{
-    DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
+    DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec, RecurrenceHardwareFacts,
+    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
+    derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
+    emit_recurrence_bwd_ptx, emit_recurrence_ptx, emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
@@ -279,12 +282,7 @@ fn codegen_emit_recurrence_ptx<'py>(
         "chunk_output" => RecurrenceStage::ChunkOutput,
         other => return Err(val_err(format!("unknown RecurrenceStage {other:?}"))),
     };
-    let dec = match decay {
-        "none" => DecayKind::None,
-        "per_head" => DecayKind::PerHead,
-        "per_key_dim" => DecayKind::PerKeyDim,
-        other => return Err(val_err(format!("unknown DecayKind {other:?}"))),
-    };
+    let dec = parse_decay_kind_str(decay)?;
     let spec = RecurrenceCodegenSpec {
         symbol,
         target_sm: parse_target_sm(target_sm)?,
@@ -2012,6 +2010,288 @@ fn codegen_emit_qsa_attention_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+fn parse_recurrence_kind(s: &str) -> PyResult<RecurrenceKernelKind> {
+    match s {
+        "chunk_intra" => Ok(RecurrenceKernelKind::ChunkIntra),
+        "chunk_state" => Ok(RecurrenceKernelKind::ChunkState),
+        "chunk_out" => Ok(RecurrenceKernelKind::ChunkOutput),
+        "step" => Ok(RecurrenceKernelKind::RecurrentStep),
+        "bwd" => Ok(RecurrenceKernelKind::RecurrentBackward),
+        "conv1d_fwd" => Ok(RecurrenceKernelKind::DepthwiseConv1dFwd),
+        "conv1d_bwd" => Ok(RecurrenceKernelKind::DepthwiseConv1dBwd),
+        other => Err(val_err(format!("unknown RecurrenceKernelKind {other:?}"))),
+    }
+}
+
+fn parse_decay_kind_str(s: &str) -> PyResult<DecayKind> {
+    match s {
+        "none" => Ok(DecayKind::None),
+        "per_head" => Ok(DecayKind::PerHead),
+        "per_key_dim" => Ok(DecayKind::PerKeyDim),
+        other => Err(val_err(format!("unknown DecayKind {other:?}"))),
+    }
+}
+
+/// Hardware-derived Stage 4 recurrence & depthwise conv1d launch planner.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    kind="chunk_intra",
+    dtype="bf16",
+    decay=None,
+    delta_rule=None,
+    conv_width=0,
+    has_skip=false,
+    has_state_in=None,
+    has_state_out=false,
+    has_silu=false,
+    has_bias=false,
+    accurate=false,
+    uses_pdl=false,
+    requested_chunk_size=0,
+    requested_value_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_recurrence_launch<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    kind: &str,
+    dtype: &str,
+    decay: Option<&str>,
+    delta_rule: Option<bool>,
+    conv_width: u32,
+    has_skip: bool,
+    has_state_in: Option<bool>,
+    has_state_out: bool,
+    has_silu: bool,
+    has_bias: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_chunk_size: u32,
+    requested_value_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = RecurrenceHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let parsed_kind = parse_recurrence_kind(kind)?;
+    let is_conv = matches!(
+        parsed_kind,
+        RecurrenceKernelKind::DepthwiseConv1dFwd | RecurrenceKernelKind::DepthwiseConv1dBwd
+    );
+    let parsed_decay = match decay {
+        Some(s) => parse_decay_kind_str(s)?,
+        None if is_conv => DecayKind::None,
+        None => DecayKind::PerHead,
+    };
+    let resolved_delta = delta_rule.unwrap_or(!is_conv);
+    let resolved_state_in = has_state_in.unwrap_or(matches!(
+        parsed_kind,
+        RecurrenceKernelKind::RecurrentBackward
+    ));
+    let req = RecurrencePlanRequest {
+        kind: parsed_kind,
+        dtype: parse_mma_dtype(dtype)?,
+        decay: parsed_decay,
+        delta_rule: resolved_delta,
+        batch,
+        seq_len,
+        num_heads,
+        key_dim,
+        value_dim,
+        conv_width,
+        has_skip,
+        has_state_in: resolved_state_in,
+        has_state_out,
+        has_silu,
+        has_bias,
+        accurate,
+        uses_pdl,
+        requested_chunk_size,
+        requested_value_block,
+    };
+    let plan = derive_recurrence_plan(req, facts)
+        .map_err(|err| val_err(format!("recurrence launch plan rejected: {err:?}")))?;
+    let d = PyDict::new(py);
+    d.set_item("family", format!("{:?}", plan.family))?;
+    d.set_item("chunk_size", plan.chunk_size)?;
+    d.set_item("key_dim", plan.key_dim)?;
+    d.set_item("value_block", plan.value_block)?;
+    d.set_item("conv_width", plan.conv_width)?;
+    d.set_item("stages", plan.stages)?;
+    d.set_item("threads_per_block", plan.threads_per_block)?;
+    d.set_item("smem_bytes", plan.smem_bytes)?;
+    d.set_item("tmem_columns", plan.tmem_columns)?;
+    d.set_item("swizzle", plan.swizzle.tag())?;
+    d.set_item("v_swizzle", plan.v_swizzle.tag())?;
+    d.set_item("k_outer_box", plan.k_outer_box)?;
+    d.set_item("v_outer_box", plan.v_outer_box)?;
+    Ok(d)
+}
+
+/// Emits fused single-step recurrent decode (`backward=False`) or reverse state-carry backward
+/// (`backward=True`) direct PTX kernel for GDN / KDA / SSD / GLA.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    backward=false,
+    io_dtype="bf16",
+    decay="per_head",
+    delta_rule=true,
+    has_skip=false,
+    has_state_in=true,
+    has_state_out=None,
+    accurate=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_recurrence_step_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    backward: bool,
+    io_dtype: &str,
+    decay: &str,
+    delta_rule: bool,
+    has_skip: bool,
+    has_state_in: bool,
+    has_state_out: Option<bool>,
+    accurate: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = RecurrenceStepSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: RecurrencePlanRequest {
+            kind: if backward {
+                RecurrenceKernelKind::RecurrentBackward
+            } else {
+                RecurrenceKernelKind::RecurrentStep
+            },
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip,
+            has_state_in,
+            has_state_out: has_state_out.unwrap_or(!backward),
+            has_silu: false,
+            has_bias: false,
+            accurate,
+            uses_pdl,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        },
+    };
+    let generated = if backward {
+        emit_recurrence_bwd_ptx(spec)
+    } else {
+        emit_recurrence_step_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("recurrence step/bwd codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits causal depthwise conv1d forward (`backward=False`) or backward (`backward=True`) PTX
+/// with optional SiLU activation, bias, and streaming state carry.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    channels,
+    conv_width,
+    *,
+    backward=false,
+    io_dtype="bf16",
+    has_bias=true,
+    has_silu=true,
+    has_state_in=false,
+    has_state_out=false,
+    accurate=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_depthwise_conv1d_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    conv_width: u32,
+    backward: bool,
+    io_dtype: &str,
+    has_bias: bool,
+    has_silu: bool,
+    has_state_in: bool,
+    has_state_out: bool,
+    accurate: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = DepthwiseConv1dSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: RecurrencePlanRequest {
+            kind: if backward {
+                RecurrenceKernelKind::DepthwiseConv1dBwd
+            } else {
+                RecurrenceKernelKind::DepthwiseConv1dFwd
+            },
+            dtype: io.to_mma_dtype(),
+            decay: DecayKind::None,
+            delta_rule: false,
+            batch,
+            seq_len,
+            num_heads: 1,
+            key_dim: 1,
+            value_dim: channels,
+            conv_width,
+            has_skip: false,
+            has_state_in,
+            has_state_out,
+            has_silu,
+            has_bias,
+            accurate,
+            uses_pdl,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        },
+    };
+    let generated = if backward {
+        emit_depthwise_conv1d_bwd_ptx(spec)
+    } else {
+        emit_depthwise_conv1d_fwd_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("depthwise conv1d codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
@@ -2023,6 +2303,9 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_flash_decode_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_qsa_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_plan_recurrence_launch, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_row_norm_ptx, m)?)?;

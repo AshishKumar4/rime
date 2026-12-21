@@ -1643,14 +1643,11 @@ pub(crate) fn emit_tma_3d_atoms_offset(
     let num_atoms = row_bytes.checked_div(atom_bytes).unwrap_or(1);
     let atom_elems = inner_elems / num_atoms.max(1);
     let atom_tile_bytes = rows * atom_bytes;
+    let outer_box = crate::codegen::recurrence::plan::tma_outer_box_dim(rows).max(1);
+    let outer_subtiles = rows.checked_div(outer_box).unwrap_or(1).max(1);
+    let outer_tile_bytes = outer_box * atom_bytes;
     for atom in 0..num_atoms {
         let col_off = atom * atom_elems;
-        let smem_off = atom * atom_tile_bytes;
-        let dst = if smem_off == 0 {
-            format!("[{dst_reg}]")
-        } else {
-            format!("[{dst_reg} + {smem_off}]")
-        };
         let col_expr = match col_base_reg {
             None => format!("{col_off}"),
             Some(base) if col_off == 0 => base.to_string(),
@@ -1659,9 +1656,26 @@ pub(crate) fn emit_tma_3d_atoms_offset(
                 tmp_col_reg.to_string()
             }
         };
-        body.push(format!(
-            "@%p_w0 cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{col_expr}, {row_reg}, {bh_reg}}}], [{bar_expr}];"
-        ));
+        for os in 0..outer_subtiles {
+            let smem_off = atom * atom_tile_bytes + os * outer_tile_bytes;
+            let dst = if smem_off == 0 {
+                format!("[{dst_reg}]")
+            } else {
+                format!("[{dst_reg} + {smem_off}]")
+            };
+            let row_expr = if os == 0 {
+                row_reg.to_string()
+            } else {
+                body.push(format!(
+                    "@%p_w0 add.u32 %r_tma_row, {row_reg}, {};",
+                    os * outer_box
+                ));
+                "%r_tma_row".to_string()
+            };
+            body.push(format!(
+                "@%p_w0 cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{col_expr}, {row_expr}, {bh_reg}}}], [{bar_expr}];"
+            ));
+        }
     }
 }
 

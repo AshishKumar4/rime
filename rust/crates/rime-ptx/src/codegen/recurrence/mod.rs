@@ -22,16 +22,33 @@
 //! - Supports per-head decay (GDN / Mamba-2 SSD), per-key-dim decay (KDA), and zero decay.
 //! - Every variant passes `legalize_nvidia_request` with derived SMEM, TMEM, and thread budgets.
 
+pub mod conv1d;
+pub mod plan;
+pub mod step;
+
+pub use conv1d::{
+    DepthwiseConv1dSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
+};
+pub use plan::{
+    CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkedRecurrenceConfig, ChunkedRecurrenceResources,
+    MAX_RECURRENCE_CHUNK, RecurrenceHardwareFacts, RecurrenceKernelKind, RecurrenceLaunchPlan,
+    RecurrencePlanError, RecurrencePlanRequest, compute_step_smem,
+    derive_chunked_recurrence_resources, derive_chunked_swizzle, derive_chunked_v_swizzle,
+    derive_recurrence_plan, tma_outer_box_dim, tma_row_swizzle_ok,
+    validate_chunked_recurrence_tiles, validate_conv1d_spec,
+};
+pub use step::{RecurrenceStepSpec, emit_recurrence_bwd_ptx, emit_recurrence_step_ptx};
+
 use rime_facts::TargetSm;
 
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, checked_align_up,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_smem_desc_addr,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
-    IsaLegalityError, IsaRequest, NvidiaIsaFamily, legalize_nvidia_request,
+    IsaLegalityError, IsaRequest, NvidiaIsaFamily, isa_family_for, legalize_nvidia_request,
 };
 use crate::codegen::tma::{
     check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms, target_supports_tma,
@@ -78,205 +95,103 @@ pub struct RecurrenceCodegenSpec {
 pub type GeneratedRecurrenceKernel = GeneratedKernel;
 
 impl RecurrenceCodegenSpec {
-    /// Derives exact SMEM, TMEM, and thread budgets from `(target_sm, stage, chunk_size, key_dim, value_block)`.
-    pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
-        let ck_bytes = self
-            .chunk_size
-            .checked_mul(self.key_dim)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let cv_bytes = self
-            .chunk_size
-            .checked_mul(self.value_block)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let kv_bytes = self
-            .key_dim
-            .checked_mul(self.value_block)
-            .and_then(|e| self.dtype.checked_tile_bytes(e))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let tri_bytes = match self.stage {
-            RecurrenceStage::IntraChunkSolve => {
-                let tri_mat = self
-                    .chunk_size
-                    .checked_mul(self.chunk_size)
-                    .and_then(|e| e.checked_mul(4))
-                    .and_then(|b| checked_align_up(b, 1024))
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-                let g_vec = self
-                    .chunk_size
-                    .checked_mul(4)
-                    .and_then(|b| checked_align_up(b, 128))
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-                // Reserve both `g_vec` (`g[0..C]`) and `row_tmp` (race-free row snapshot for forward substitution).
-                let aux_vecs = g_vec
-                    .checked_mul(2)
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-                tri_mat
-                    .checked_add(aux_vecs)
-                    .and_then(|b| checked_align_up(b, 1024))
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?
-            }
-            RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => 0,
-        };
-        let stage_bytes = match self.stage {
-            RecurrenceStage::IntraChunkSolve => {
-                checked_align_up(ck_bytes, 1024).ok_or(IsaLegalityError::ArithmeticOverflow)?
-            }
-            RecurrenceStage::InterChunkState => ck_bytes
-                .checked_add(cv_bytes)
-                .and_then(|b| checked_align_up(b, 1024))
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?,
-            RecurrenceStage::ChunkOutput => ck_bytes
-                .checked_add(kv_bytes)
-                .and_then(|b| checked_align_up(b, 1024))
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?,
-        };
-        let trailer_bytes = self
-            .stages
-            .checked_mul(16)
-            .and_then(|v| v.checked_add(128))
-            .and_then(|v| checked_align_up(v, 1024))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
-        let smem_bytes = stage_bytes
-            .checked_mul(self.stages)
-            .and_then(|v| v.checked_add(tri_bytes))
-            .and_then(|v| v.checked_add(trailer_bytes))
-            .ok_or(IsaLegalityError::ArithmeticOverflow)?;
+    /// Derives the hardware-legal TMA swizzle for the V/H operand (`tmap_v`), preserving
+    /// `self.swizzle` when legal for `self.value_block` and otherwise deriving `value_block`'s
+    /// own widest legal swizzle.
+    pub fn v_swizzle(&self, family: NvidiaIsaFamily) -> SwizzleMode {
+        derive_chunked_v_swizzle(family, self.dtype, self.value_block, self.swizzle)
+    }
 
-        let is_blackwell_dc = matches!(self.target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
-        let is_hopper = matches!(self.target_sm, TargetSm::Sm90a);
+    /// Derives exact SMEM, TMEM, and thread budgets from `(target_sm, stage, chunk_size, key_dim, value_block)`
+    /// via the shared Aeneas-verified `plan::derive_chunked_recurrence_resources` single source of truth.
+    pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
+        let family = isa_family_for(self.target_sm)?;
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
+            let v_outer = match self.stage {
+                RecurrenceStage::ChunkOutput => self.key_dim,
+                RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => {
+                    self.chunk_size
+                }
+            };
+            if tma_outer_box_dim(self.chunk_size) == 0 || tma_outer_box_dim(v_outer) == 0 {
+                return Err(IsaLegalityError::TileAlignmentInvalid {
+                    tile_m: self.chunk_size,
+                    tile_n: self.value_block,
+                    tile_k: self.key_dim,
+                });
+            }
             check_tma_swizzle_row(self.target_sm, self.dtype, self.key_dim, self.swizzle)?;
-            if !matches!(self.stage, RecurrenceStage::IntraChunkSolve) {
-                check_tma_swizzle_row(self.target_sm, self.dtype, self.value_block, self.swizzle)?;
-            }
+            check_tma_swizzle_row(
+                self.target_sm,
+                self.dtype,
+                self.value_block,
+                self.v_swizzle(family),
+            )?;
         }
-
-        if self.dtype.is_block_scaled_fp4() && matches!(self.decay, DecayKind::PerKeyDim) {
-            return Err(IsaLegalityError::UnsupportedDTypeForTarget);
-        }
-        let (tile_m, tile_n, tile_k) = match self.stage {
-            RecurrenceStage::IntraChunkSolve => (self.chunk_size, self.chunk_size, self.key_dim),
-            RecurrenceStage::InterChunkState => (self.key_dim, self.value_block, self.chunk_size),
-            RecurrenceStage::ChunkOutput => (self.chunk_size, self.value_block, self.key_dim),
+        let cfg = ChunkedRecurrenceConfig {
+            family,
+            stage: self.stage,
+            decay: self.decay,
+            dtype: self.dtype,
+            chunk_size: self.chunk_size,
+            key_dim: self.key_dim,
+            value_block: self.value_block,
+            stages: self.stages,
         };
-        if is_blackwell_dc {
-            if self.dtype.is_block_scaled_fp4()
-                && (!matches!(self.stage, RecurrenceStage::IntraChunkSolve) || tile_m != 128)
-            {
-                return Err(IsaLegalityError::UnsupportedDTypeForTarget);
+        let res = derive_chunked_recurrence_resources(cfg).map_err(|err| match err {
+            RecurrencePlanError::UnsupportedDTypeOnTarget => {
+                IsaLegalityError::UnsupportedDTypeForTarget
             }
-            let tc_k = self.dtype.tcgen05_k();
-            // 1-CTA Blackwell `tcgen05.mma` supports Layout F (`M=64`) and Layout D (`M=128`).
-            if (tile_m != 64 && tile_m != 128)
-                || tile_n == 0
-                || tile_n > 256
-                || !tile_n.is_multiple_of(8)
-                || tile_k == 0
-                || !tile_k.is_multiple_of(tc_k)
-            {
-                return Err(IsaLegalityError::TileAlignmentInvalid {
+            RecurrencePlanError::SmemBudgetExceeded | RecurrencePlanError::TmemBudgetExceeded => {
+                IsaLegalityError::ArithmeticOverflow
+            }
+            RecurrencePlanError::Legalize(e) => e,
+            _ => {
+                let (tile_m, tile_n, tile_k) = match self.stage {
+                    RecurrenceStage::IntraChunkSolve => {
+                        (self.chunk_size, self.chunk_size, self.key_dim)
+                    }
+                    RecurrenceStage::InterChunkState => {
+                        (self.key_dim, self.value_block, self.chunk_size)
+                    }
+                    RecurrenceStage::ChunkOutput => {
+                        (self.chunk_size, self.value_block, self.key_dim)
+                    }
+                };
+                IsaLegalityError::TileAlignmentInvalid {
                     tile_m,
                     tile_n,
                     tile_k,
-                });
+                }
             }
-        } else if is_hopper {
-            let wk = self.dtype.wgmma_k();
-            // Hopper MN-major (`imm-trans-a/b = 1`) requires 16-bit BF16/F16 when `InterChunkState`/`ChunkOutput`.
-            if !matches!(self.stage, RecurrenceStage::IntraChunkSolve)
-                && !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16)
-            {
-                return Err(IsaLegalityError::UnsupportedDTypeForTarget);
-            }
-            // `InterChunkState` holds both `%f_acc` (`tile_n / 2`) and carried `%f_h` (`tile_n / 2`)
-            // live simultaneously inside the consumer warpgroup's `<= 232` register budget.
-            let max_n = if matches!(self.stage, RecurrenceStage::InterChunkState) {
-                128
-            } else {
-                256
-            };
-            if tile_m != 64
-                || tile_n == 0
-                || tile_n > max_n
-                || !tile_n.is_multiple_of(8)
-                || tile_k == 0
-                || !tile_k.is_multiple_of(wk)
-            {
-                return Err(IsaLegalityError::TileAlignmentInvalid {
-                    tile_m,
-                    tile_n,
-                    tile_k,
-                });
-            }
-        } else {
-            // Ampere/Ada/SM120 `mma.sync`: 4 warps × 16 rows = 64 rows; `ldmatrix.x4/x2[.trans].b16` needs BF16/F16.
-            if !matches!(self.dtype, MmaDType::Bf16 | MmaDType::F16) {
-                return Err(IsaLegalityError::UnsupportedDTypeForTarget);
-            }
-            let mk = self.dtype.mma_sync_k();
-            if tile_m != 64
-                || tile_n == 0
-                || tile_n > 128
-                || !tile_n.is_multiple_of(8)
-                || tile_k == 0
-                || !tile_k.is_multiple_of(mk)
-            {
-                return Err(IsaLegalityError::TileAlignmentInvalid {
-                    tile_m,
-                    tile_n,
-                    tile_k,
-                });
-            }
-        }
-
-        let direct_pkd_gram = uses_direct_pkd_intra_gram(self);
-        let tmem_columns = if is_blackwell_dc && !direct_pkd_gram {
-            // `InterChunkState` keeps BOTH `delta_H` (`0..value_block`) and carried `H`
-            // (`value_block..2*value_block`) in TMEM across chunks.
-            let base = match self.stage {
-                RecurrenceStage::IntraChunkSolve => self.chunk_size,
-                RecurrenceStage::InterChunkState => self
-                    .value_block
-                    .checked_mul(2)
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?,
-                RecurrenceStage::ChunkOutput => self.value_block,
-            };
-            let raw = if self.dtype.is_block_scaled_fp4() {
-                base.checked_add(8)
-                    .ok_or(IsaLegalityError::ArithmeticOverflow)?
-            } else {
-                base
-            };
-            raw.checked_next_power_of_two()
-                .ok_or(IsaLegalityError::ArithmeticOverflow)?
-                .max(32)
-        } else {
-            0
-        };
-        let threads_per_block = if is_hopper { 256 } else { 128 };
+        })?;
 
         let req = IsaRequest {
             target_sm: self.target_sm,
             mma_dtype: self.dtype,
-            tile_m,
-            tile_n,
-            tile_k,
+            tile_m: res.tile_m,
+            tile_n: res.tile_n,
+            tile_k: res.tile_k,
             stages: self.stages,
-            smem_bytes,
-            tmem_columns,
-            threads_per_block,
+            smem_bytes: res.smem_bytes,
+            tmem_columns: res.tmem_columns,
+            threads_per_block: res.threads_per_block,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_tma,
-            uses_mma: !direct_pkd_gram,
+            uses_mma: !res.direct_pkd_gram,
             uses_cta_group_2: false,
             uses_clc: false,
             uses_pdl: self.uses_pdl,
         };
-        Ok((req, smem_bytes, tmem_columns, threads_per_block, uses_tma))
+        Ok((
+            req,
+            res.smem_bytes,
+            res.tmem_columns,
+            res.threads_per_block,
+            uses_tma,
+        ))
     }
 }
 
@@ -326,15 +241,21 @@ pub fn emit_recurrence_ptx(spec: &RecurrenceCodegenSpec) -> Result<GeneratedRecu
     } else {
         k_tile_bytes + b_tile_bytes
     });
+    let v_swz = spec.v_swizzle(plan.family);
     let tma_loads = if uses_tma {
         let atom_k = tma_atom_bytes(spec.dtype, spec.swizzle, spec.key_dim);
+        let k_outer_box = tma_outer_box_dim(spec.chunk_size);
         let mut loads = vec![(
             "%rd_tmap_k".into(),
-            u64::from(spec.chunk_size) * u64::from(atom_k),
+            u64::from(k_outer_box) * u64::from(atom_k),
         )];
         if !matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-            let atom_b = tma_atom_bytes(spec.dtype, spec.swizzle, b_cols);
-            loads.push(("%rd_tmap_v".into(), u64::from(b_rows) * u64::from(atom_b)));
+            let atom_b = tma_atom_bytes(spec.dtype, v_swz, b_cols);
+            let b_outer_box = tma_outer_box_dim(b_rows);
+            loads.push((
+                "%rd_tmap_v".into(),
+                u64::from(b_outer_box) * u64::from(atom_b),
+            ));
         }
         loads
     } else {
@@ -370,8 +291,14 @@ pub fn emit_recurrence_ptx(spec: &RecurrenceCodegenSpec) -> Result<GeneratedRecu
     };
     let ptx_text = module.emit_text()?;
     let ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
-    let formal_abi =
-        build_recurrence_formal_abi(spec, smem_bytes, threads_per_block, uses_tma, ptx_blake3)?;
+    let formal_abi = build_recurrence_formal_abi(
+        spec,
+        plan.family,
+        smem_bytes,
+        threads_per_block,
+        uses_tma,
+        ptx_blake3,
+    )?;
     crate::codegen::abi::verify_ptx_header_matches_abi(&ptx_text, &spec.symbol, &formal_abi)?;
     Ok(GeneratedRecurrenceKernel {
         plan,
@@ -387,6 +314,7 @@ pub fn emit_recurrence_ptx(spec: &RecurrenceCodegenSpec) -> Result<GeneratedRecu
 
 fn build_recurrence_formal_abi(
     spec: &RecurrenceCodegenSpec,
+    family: NvidiaIsaFamily,
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
@@ -524,14 +452,17 @@ fn build_recurrence_formal_abi(
         same_dtype_as_arg: None,
     }];
 
+    let v_swz = spec.v_swizzle(family);
     let tma_expectations = if uses_tma {
         let v_outer = match spec.stage {
             RecurrenceStage::ChunkOutput => spec.key_dim,
             RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
         };
+        let k_outer_box = tma_outer_box_dim(spec.chunk_size);
+        let v_outer_box = tma_outer_box_dim(v_outer);
         vec![
-            derive_expected_tma_spec(0, 3, spec.chunk_size, spec.key_dim, spec.dtype, spec.swizzle)?,
-            derive_expected_tma_spec(1, 3, v_outer, spec.value_block, spec.dtype, spec.swizzle)?,
+            derive_expected_tma_spec(0, 3, k_outer_box, spec.key_dim, spec.dtype, spec.swizzle)?,
+            derive_expected_tma_spec(1, 3, v_outer_box, spec.value_block, spec.dtype, v_swz)?,
         ]
     } else {
         Vec::new()
@@ -1289,6 +1220,8 @@ fn build_blackwell_tcgen05_rec_kernel(
     };
     let k_steps = (mma_k / tc_k).max(1);
     let idesc = encode_tcgen05_idesc_major(spec.dtype, mma_m, mma_n, a_mn_major, b_mn_major);
+    let v_swz = spec.v_swizzle(NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let b_swz = if loads_b { v_swz } else { spec.swizzle };
     let (lbo_k, sbo_k) = swizzle_lbo_sbo(spec.swizzle);
     let (lbo_a, sbo_a) = if a_mn_major {
         swizzle_mn_major_lbo_sbo(spec.swizzle, spec.chunk_size)
@@ -1296,12 +1229,12 @@ fn build_blackwell_tcgen05_rec_kernel(
         (lbo_k, sbo_k)
     };
     let (lbo_b, sbo_b) = if b_mn_major {
-        swizzle_mn_major_lbo_sbo(spec.swizzle, b_rows)
+        swizzle_mn_major_lbo_sbo(b_swz, b_rows)
     } else {
-        (lbo_k, sbo_k)
+        swizzle_lbo_sbo(b_swz)
     };
     let desc_a_hi = encode_tcgen05_smem_desc(0, lbo_a, sbo_a, 0, spec.swizzle);
-    let desc_b_hi = encode_tcgen05_smem_desc(0, lbo_b, sbo_b, 0, spec.swizzle);
+    let desc_b_hi = encode_tcgen05_smem_desc(0, lbo_b, sbo_b, 0, b_swz);
     let col_chunks = (mma_n / 8).max(1);
     let h_tmem_off = spec.value_block;
     let total_out_bytes = mma_m * mma_n * 4;
@@ -1432,7 +1365,7 @@ fn build_blackwell_tcgen05_rec_kernel(
         emit_tma_3d_atoms(
             &mut body,
             spec.dtype,
-            spec.swizzle,
+            v_swz,
             spec.value_block,
             b_rows,
             "%r_v_addr",
@@ -1473,7 +1406,7 @@ fn build_blackwell_tcgen05_rec_kernel(
         let tc_k_bytes = spec.dtype.checked_tile_bytes(tc_k).unwrap_or(16);
         let k_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.key_dim);
         let b_atom_bytes = if loads_b {
-            tma_atom_bytes(spec.dtype, spec.swizzle, spec.value_block)
+            tma_atom_bytes(spec.dtype, v_swz, spec.value_block)
         } else {
             k_atom_bytes
         };
@@ -1492,20 +1425,14 @@ fn build_blackwell_tcgen05_rec_kernel(
             body.extend([
                 format!("add.u32 %r_step_a, %r_k_addr, {a_off};"),
                 format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
-                format!("mov.u64 %rd_da, {desc_a_hi};"),
-                format!("mov.u64 %rd_db, {desc_b_hi};"),
-                "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-                "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-                "or.b64 %rd_da, %rd_da, %rd_tmp;".into(),
-                "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-                "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-                "or.b64 %rd_db, %rd_db, %rd_tmp;".into(),
-                if spec.dtype.is_block_scaled_fp4() {
-                    format!("@%p_w0 tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], {acc_pred};")
-                } else {
-                    format!("@%p_w0 tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], %rd_da, %rd_db, %r_idesc, {acc_pred};")
-                },
             ]);
+            emit_smem_desc_addr(&mut body, "%rd_da", &format!("{desc_a_hi}"), "%r_step_a", "%rd_tmp");
+            emit_smem_desc_addr(&mut body, "%rd_db", &format!("{desc_b_hi}"), "%r_step_b", "%rd_tmp");
+            body.push(if spec.dtype.is_block_scaled_fp4() {
+                format!("@%p_w0 tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], {acc_pred};")
+            } else {
+                format!("@%p_w0 tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], %rd_da, %rd_db, %r_idesc, {acc_pred};")
+            });
         }
         body.extend([
             format!("@%p_w0 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {mma_bar_off}];"),
@@ -1747,6 +1674,7 @@ fn build_blackwell_tcgen05_rec_kernel(
                     "%r_chunk",
                     "%r_chunk_row",
                     "%r_b_row",
+                    "%r_tma_row",
                     "%r_tok_last",
                     "%r_stage",
                     "%r_phase",
@@ -1867,6 +1795,8 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         RecurrenceStage::InterChunkState => (spec.key_dim, spec.value_block, spec.chunk_size, true, true),
         RecurrenceStage::ChunkOutput => (spec.chunk_size, spec.value_block, spec.key_dim, false, true),
     };
+    let v_swz = spec.v_swizzle(NvidiaIsaFamily::HopperWgmmaTma);
+    let b_swz = if loads_b { v_swz } else { spec.swizzle };
     let (lbo_k, sbo_k) = swizzle_lbo_sbo(spec.swizzle);
     let (lbo_a, sbo_a) = if a_mn_major {
         swizzle_mn_major_lbo_sbo(spec.swizzle, spec.chunk_size)
@@ -1874,12 +1804,12 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         (lbo_k, sbo_k)
     };
     let (lbo_b, sbo_b) = if b_mn_major {
-        swizzle_mn_major_lbo_sbo(spec.swizzle, b_rows)
+        swizzle_mn_major_lbo_sbo(b_swz, b_rows)
     } else {
-        (lbo_k, sbo_k)
+        swizzle_lbo_sbo(b_swz)
     };
     let desc_a_base = encode_smem_matrix_desc(0, lbo_a, sbo_a, 0, spec.swizzle);
-    let desc_b_base = encode_smem_matrix_desc(0, lbo_b, sbo_b, 0, spec.swizzle);
+    let desc_b_base = encode_smem_matrix_desc(0, lbo_b, sbo_b, 0, b_swz);
     let n_groups = (mma_n / 8).max(1);
     let acc_regs = n_groups * 4;
     let h_regs = if matches!(spec.stage, RecurrenceStage::InterChunkState) {
@@ -2002,7 +1932,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         emit_tma_3d_atoms(
             &mut body,
             spec.dtype,
-            spec.swizzle,
+            v_swz,
             spec.value_block,
             b_rows,
             "%r_v_addr",
@@ -2101,7 +2031,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         let wk_bytes = spec.dtype.checked_tile_bytes(wk).unwrap_or(16);
         let k_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.key_dim);
         let b_atom_bytes = if loads_b {
-            tma_atom_bytes(spec.dtype, spec.swizzle, spec.value_block)
+            tma_atom_bytes(spec.dtype, v_swz, spec.value_block)
         } else {
             k_atom_bytes
         };
@@ -2124,18 +2054,12 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             body.extend([
                 format!("add.u32 %r_step_a, %r_k_addr, {a_off};"),
                 format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
-                format!("mov.u64 %rd_da, {desc_a_base};"),
-                format!("mov.u64 %rd_db, {desc_b_base};"),
-                "cvt.u64.u32 %rd_tmp, %r_step_a;".into(),
-                "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-                "or.b64 %rd_da, %rd_da, %rd_tmp;".into(),
-                "cvt.u64.u32 %rd_tmp, %r_step_b;".into(),
-                "shr.u64 %rd_tmp, %rd_tmp, 4;".into(),
-                "or.b64 %rd_db, %rd_db, %rd_tmp;".into(),
-                format!(
-                    "wgmma.mma_async.sync.aligned.m64n{mma_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{acc_list}}}, %rd_da, %rd_db, {tail}"
-                ),
             ]);
+            emit_smem_desc_addr(&mut body, "%rd_da", &format!("{desc_a_base}"), "%r_step_a", "%rd_tmp");
+            emit_smem_desc_addr(&mut body, "%rd_db", &format!("{desc_b_base}"), "%r_step_b", "%rd_tmp");
+            body.push(format!(
+                "wgmma.mma_async.sync.aligned.m64n{mma_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{acc_list}}}, %rd_da, %rd_db, {tail}"
+            ));
         }
         body.extend([
             "wgmma.commit_group.sync.aligned;".into(),
@@ -2221,6 +2145,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                     "%r_chunk",
                     "%r_chunk_row",
                     "%r_b_row",
+                    "%r_tma_row",
                     "%r_tok_last",
                     "%r_stage",
                     "%r_phase",
@@ -2434,6 +2359,12 @@ fn build_mma_sync_rec_kernel(
         format!("add.u32 %r_k_addr, %r_k_addr, {header_bytes};"),
         format!("add.u32 %r_v_addr, %r_k_addr, {k_tile_bytes};"),
     ]);
+    let v_swz = spec.v_swizzle(if uses_tma {
+        NvidiaIsaFamily::BlackwellConsumerMmaTma
+    } else {
+        NvidiaIsaFamily::AmpereAdaMmaSync
+    });
+    let b_swz = if loads_b { v_swz } else { spec.swizzle };
     if uses_tma {
         body.extend([
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
@@ -2461,7 +2392,7 @@ fn build_mma_sync_rec_kernel(
             emit_tma_3d_atoms(
                 &mut body,
                 spec.dtype,
-                spec.swizzle,
+                v_swz,
                 spec.value_block,
                 b_rows,
                 "%r_v_addr",
@@ -2578,7 +2509,7 @@ fn build_mma_sync_rec_kernel(
         let n8_bytes = spec.dtype.checked_tile_bytes(8).unwrap_or(16);
         let k_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.key_dim);
         let b_atom_bytes = if loads_b {
-            tma_atom_bytes(spec.dtype, spec.swizzle, spec.value_block)
+            tma_atom_bytes(spec.dtype, v_swz, spec.value_block)
         } else {
             k_atom_bytes
         };
@@ -2666,7 +2597,7 @@ fn build_mma_sync_rec_kernel(
                         b_atom_bytes,
                         g * n8_bytes,
                         uses_tma,
-                        spec.swizzle,
+                        b_swz,
                         "%r_swz",
                     );
                     body.push("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
@@ -2688,7 +2619,7 @@ fn build_mma_sync_rec_kernel(
                         b_atom_bytes,
                         k_byte,
                         uses_tma,
-                        spec.swizzle,
+                        b_swz,
                         "%r_swz",
                     );
                     body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
@@ -2768,6 +2699,7 @@ fn build_mma_sync_rec_kernel(
                     "%r_chunk",
                     "%r_chunk_row",
                     "%r_b_row",
+                    "%r_tma_row",
                     "%r_tok_last",
                     "%r_stage",
                     "%r_phase",
@@ -3055,6 +2987,1002 @@ mod tests {
         )
         .expect_err("delayed non-issuing warps must deadlock when polling empty_bar");
         assert!(err.contains("deadlock"), "expected deadlock, got: {err}");
+    }
+
+    #[test]
+    fn stage4_recurrence_planner_step_bwd_and_conv1d_emit_cleanly() {
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let b300 = RecurrenceHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let step_req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStep,
+            dtype: MmaDType::Bf16,
+            decay: DecayKind::PerKeyDim,
+            delta_rule: true,
+            batch: 2,
+            seq_len: 1,
+            num_heads: 16,
+            key_dim: 128,
+            value_dim: 128,
+            conv_width: 0,
+            has_skip: true,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate: false,
+            uses_pdl: true,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
+        let p_step = derive_recurrence_plan(step_req, b300).unwrap();
+        assert_eq!(p_step.threads_per_block, 128);
+        assert!(p_step.smem_bytes <= b300.max_smem_bytes);
+
+        // No arbitrary 512 cap on step/bwd: Dk=768, Dv=768 fits SMEM cleanly.
+        let wide_step = derive_recurrence_plan(
+            RecurrencePlanRequest {
+                key_dim: 768,
+                value_dim: 768,
+                ..step_req
+            },
+            b300,
+        )
+        .unwrap();
+        assert!(wide_step.smem_bytes <= b300.max_smem_bytes);
+
+        // Reject dropped/invalid configs explicitly (and accept arbitrary long-tap conv1d W=31 + bwd d_final_state).
+        assert_eq!(
+            derive_recurrence_plan(RecurrencePlanRequest { seq_len: 2, ..step_req }, b300).unwrap_err(),
+            RecurrencePlanError::InvalidDimensions
+        );
+        assert_eq!(validate_conv1d_spec(31, 2560, false, b300).unwrap(), 256);
+        assert_eq!(
+            validate_conv1d_spec(0, 2560, false, b300).unwrap_err(),
+            RecurrencePlanError::InvalidConvWidth
+        );
+        let conv_base = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::DepthwiseConv1dFwd,
+            dtype: MmaDType::Bf16,
+            decay: DecayKind::None,
+            delta_rule: false,
+            batch: 2,
+            seq_len: 256,
+            num_heads: 1,
+            key_dim: 1,
+            value_dim: 2560,
+            conv_width: 4,
+            has_skip: false,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: true,
+            has_bias: true,
+            accurate: false,
+            uses_pdl: true,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
+        assert_eq!(
+            derive_recurrence_plan(RecurrencePlanRequest { conv_width: 1, ..conv_base }, b300).unwrap_err(),
+            RecurrencePlanError::InvalidConvWidth
+        );
+        let conv31_bwd = derive_recurrence_plan(
+            RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                conv_width: 31,
+                has_state_out: true,
+                ..conv_base
+            },
+            b300,
+        )
+        .unwrap();
+        assert_eq!(conv31_bwd.conv_width, 31);
+        assert_eq!(
+            derive_recurrence_plan(
+                RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::RecurrentBackward,
+                    seq_len: 64,
+                    has_state_in: false,
+                    ..step_req
+                },
+                b300
+            )
+            .unwrap_err(),
+            RecurrencePlanError::TileUnsupportedOnFamily
+        );
+        for bad_chunk in [
+            RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkState,
+                seq_len: 2048,
+                has_skip: false,
+                has_state_in: true,
+                has_state_out: false,
+                ..step_req
+            },
+            RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkState,
+                seq_len: 2048,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: true,
+                ..step_req
+            },
+            RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkState,
+                seq_len: 2048,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                accurate: true,
+                ..step_req
+            },
+            RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkIntra,
+                dtype: MmaDType::F8E4M3,
+                seq_len: 2048,
+                key_dim: 48,
+                value_dim: 128,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                ..step_req
+            },
+        ] {
+            assert_eq!(
+                derive_recurrence_plan(bad_chunk, b300).unwrap_err(),
+                RecurrencePlanError::TileUnsupportedOnFamily
+            );
+        }
+        assert_eq!(
+            derive_recurrence_plan(
+                RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkIntra,
+                    seq_len: 100,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: false,
+                    ..step_req
+                },
+                b300
+            )
+            .unwrap_err(),
+            RecurrencePlanError::InvalidChunkSize
+        );
+        assert_eq!(
+            emit_recurrence_step_ptx(RecurrenceStepSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                req: step_req, // dtype=Bf16 != F32
+            })
+            .unwrap_err(),
+            RecurrencePlanError::UnsupportedDTypeOnTarget
+        );
+
+        // Shared single-source-of-truth plan -> emit -> FULL FormalKernelAbi launch validation
+        // across SMs, unpadded divisor T=192 -> C=64, asymmetric K/V TMA swizzles (Dk=128, Dv=32
+        // and Dk=128, Dv=8 -> v_swizzle=None), and non-pow2 value_block=96 on Hopper.
+        for (sm, kind, stage, seq_len, dk, dv, exp_c, exp_vb, exp_kswz, exp_vswz) in [
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048u32, 128u32, 128u32, 128u32, 128u32, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 192, 128, 128, 64, 128, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 128, 32, 128, 32, SwizzleMode::B128, SwizzleMode::B64),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 8, 128, 8, SwizzleMode::B128, SwizzleMode::None),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 64, 384, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm100a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 128, 128, 128, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm90a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 64, 96, 128, 96, SwizzleMode::B128, SwizzleMode::B64),
+            (TargetSm::Sm89, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 2048, 64, 64, 64, 64, SwizzleMode::None, SwizzleMode::None),
+            (TargetSm::Sm80, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 64, 64, 64, 64, SwizzleMode::None, SwizzleMode::None),
+            (TargetSm::Sm120a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 2048, 64, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
+        ] {
+            let f = RecurrenceHardwareFacts::for_sm(sm).unwrap();
+            let pdl = !matches!(sm, TargetSm::Sm80 | TargetSm::Sm89);
+            let p = derive_recurrence_plan(
+                RecurrencePlanRequest {
+                    kind,
+                    seq_len,
+                    key_dim: dk,
+                    value_dim: dv,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: false,
+                    uses_pdl: pdl,
+                    ..step_req
+                },
+                f,
+            )
+            .unwrap();
+            assert_eq!(p.chunk_size, exp_c);
+            assert_eq!(p.value_block, exp_vb);
+            assert_eq!(p.swizzle, exp_kswz);
+            assert_eq!(p.v_swizzle, exp_vswz);
+            assert_eq!(seq_len % p.chunk_size, 0);
+            assert_eq!(dv % p.value_block, 0);
+            let emitted = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                symbol: format!("rec_rt_{}_{}_{}_{}", sm.ptx_arch_name().unwrap(), kind.tag(), seq_len, dv),
+                target_sm: sm,
+                stage,
+                decay: DecayKind::PerKeyDim,
+                delta_rule: true,
+                dtype: MmaDType::Bf16,
+                chunk_size: p.chunk_size,
+                key_dim: p.key_dim,
+                value_block: p.value_block,
+                stages: p.stages,
+                uses_pdl: pdl,
+                swizzle: p.swizzle,
+            })
+            .unwrap();
+            assert_eq!(emitted.smem_bytes, p.smem_bytes);
+            assert_eq!(emitted.tmem_columns, p.tmem_columns);
+            assert_eq!(emitted.threads_per_block, p.threads_per_block);
+
+            // Exercise full ABI + TMA descriptor acceptance on the EXACT requested shape!
+            let bh = u64::from(step_req.batch) * u64::from(step_req.num_heads);
+            let nchunks = u64::from(seq_len / p.chunk_size);
+            let v_seq = if matches!(stage, RecurrenceStage::ChunkOutput) {
+                nchunks * u64::from(p.key_dim)
+            } else {
+                u64::from(seq_len)
+            };
+            let (out_d2, out_d3) = match stage {
+                RecurrenceStage::IntraChunkSolve => (u64::from(p.chunk_size), u64::from(p.chunk_size)),
+                RecurrenceStage::InterChunkState => (u64::from(p.key_dim), u64::from(p.value_block)),
+                RecurrenceStage::ChunkOutput => (u64::from(p.chunk_size), u64::from(p.value_block)),
+            };
+            let arg_contracts = [
+                crate::codegen::tma::BufferContract {
+                    dtype: crate::codegen::tma::BufferDType::Bf16,
+                    rank: 3,
+                    dims: [bh, u64::from(seq_len), u64::from(p.key_dim), 1],
+                },
+                crate::codegen::tma::BufferContract {
+                    dtype: crate::codegen::tma::BufferDType::Bf16,
+                    rank: 3,
+                    dims: [bh, v_seq, u64::from(p.value_block), 1],
+                },
+                crate::codegen::tma::BufferContract {
+                    dtype: crate::codegen::tma::BufferDType::F32,
+                    rank: 4,
+                    dims: [bh, nchunks, u64::from(p.chunk_size), u64::from(p.key_dim)],
+                },
+                crate::codegen::tma::BufferContract {
+                    dtype: crate::codegen::tma::BufferDType::F32,
+                    rank: 3,
+                    dims: [bh, nchunks, u64::from(p.chunk_size), 1],
+                },
+            ];
+            let ret_contracts = [crate::codegen::tma::BufferContract {
+                dtype: crate::codegen::tma::BufferDType::F32,
+                rank: 4,
+                dims: [bh, nchunks, out_d2, out_d3],
+            }];
+            let bindings = if emitted.uses_tma {
+                let k_tma = crate::codegen::tma::derive_tma_3d_plan_with_swizzle(
+                    [bh, u64::from(seq_len), u64::from(p.key_dim)],
+                    [p.k_outer_box, p.key_dim],
+                    crate::codegen::tma::TmaDataType::BFloat16,
+                    sm,
+                    Some(crate::codegen::abi::swizzle_mode_to_tma_swizzle(p.swizzle)),
+                )
+                .unwrap()
+                .spec;
+                let v_tma = crate::codegen::tma::derive_tma_3d_plan_with_swizzle(
+                    [bh, v_seq, u64::from(p.value_block)],
+                    [p.v_outer_box, p.value_block],
+                    crate::codegen::tma::TmaDataType::BFloat16,
+                    sm,
+                    Some(crate::codegen::abi::swizzle_mode_to_tma_swizzle(p.v_swizzle)),
+                )
+                .unwrap()
+                .spec;
+                vec![
+                    crate::codegen::tma::KernelParamBinding::TmaInput { arg_index: 0, spec: k_tma },
+                    crate::codegen::tma::KernelParamBinding::TmaInput { arg_index: 1, spec: v_tma },
+                    crate::codegen::tma::KernelParamBinding::DeviceArg(2),
+                    crate::codegen::tma::KernelParamBinding::DeviceRet(0),
+                    crate::codegen::tma::KernelParamBinding::ScalarU32(nchunks as u32),
+                    crate::codegen::tma::KernelParamBinding::DeviceArg(3),
+                ]
+            } else {
+                vec![
+                    crate::codegen::tma::KernelParamBinding::DeviceArg(0),
+                    crate::codegen::tma::KernelParamBinding::DeviceArg(1),
+                    crate::codegen::tma::KernelParamBinding::DeviceArg(2),
+                    crate::codegen::tma::KernelParamBinding::DeviceRet(0),
+                    crate::codegen::tma::KernelParamBinding::ScalarU32(nchunks as u32),
+                    crate::codegen::tma::KernelParamBinding::DeviceArg(3),
+                ]
+            };
+            crate::codegen::abi::validate_stage4_launch_against_abi(
+                &emitted.formal_abi,
+                &bindings,
+                sm,
+                &arg_contracts,
+                &ret_contracts,
+                [1, bh as u32, 1],
+                [emitted.threads_per_block, 1, 1],
+                [1, 1, 1],
+                emitted.smem_bytes,
+                None,
+            )
+            .unwrap();
+            if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a)
+                && !matches!(stage, RecurrenceStage::IntraChunkSolve)
+            {
+                assert!(emitted.ptx_text.contains("0x3FFF"));
+            }
+        }
+
+        for sm in [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let pdl = !matches!(sm, TargetSm::Sm80 | TargetSm::Sm89);
+            for (decay, delta) in [
+                (DecayKind::PerHead, true),
+                (DecayKind::PerKeyDim, true),
+                (DecayKind::PerHead, false),
+            ] {
+                let g = emit_recurrence_step_ptx(RecurrenceStepSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: RecurrencePlanRequest {
+                        decay,
+                        delta_rule: delta,
+                        uses_pdl: pdl,
+                        ..step_req
+                    },
+                })
+                .unwrap();
+                assert_eq!(
+                    g.formal_abi.arg_specs[0].dims[1],
+                    crate::codegen::abi::DimConstraint::Fixed(16)
+                );
+                assert_eq!(
+                    g.formal_abi.arg_specs[0].dims[2],
+                    crate::codegen::abi::DimConstraint::Fixed(128)
+                );
+                assert_eq!(g.formal_abi.ret_specs.len(), 2);
+            }
+
+            let stateless = emit_recurrence_step_ptx(RecurrenceStepSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    has_state_in: false,
+                    has_state_out: false,
+                    uses_pdl: pdl,
+                    ..step_req
+                },
+            })
+            .unwrap();
+            assert_eq!(stateless.formal_abi.ret_specs.len(), 1);
+            assert!(!stateless.ptx_text.contains("p_state_in"));
+            assert!(!stateless.ptx_text.contains("p_state_out"));
+
+            let bwd = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::RecurrentBackward,
+                    seq_len: 64,
+                    has_skip: true,
+                    has_state_out: true,
+                    uses_pdl: pdl,
+                    ..step_req
+                },
+            })
+            .unwrap();
+            assert_eq!(
+                bwd.formal_abi.arg_specs[4].dims[2],
+                crate::codegen::abi::DimConstraint::Fixed(128 * 128)
+            );
+            assert_eq!(bwd.formal_abi.ret_specs.len(), 7); // dQ, dK, dV, dH0, dG, dBeta, dSkip
+
+            let cf = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    uses_pdl: pdl,
+                    ..conv_base
+                },
+            })
+            .unwrap();
+            assert_eq!(cf.formal_abi.ret_specs.len(), 2);
+
+            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                    has_state_out: false,
+                    uses_pdl: pdl,
+                    ..conv_base
+                },
+            })
+            .unwrap();
+            assert_eq!(cb.formal_abi.ret_specs.len(), 4); // dx, dw, dbias, d_state_in
+            assert!(!cb.ptx_text.contains("red.global"), "conv1d_bwd must be zero-atomic");
+        }
+    }
+
+    /// End-to-end multi-thread PTX behavioral witness for Stage 4 recurrence step & backward
+    /// (multi-batch/multi-head delta-rule `PerKeyDim` with `has_skip` + nonzero `p_dh_final`
+    /// checking `y`, `H_T`, `dQ`, `dK`, `dV`, `dG`, `d_beta`, `dH0`, `d_skip`; stateless step)
+    /// plus zero-atomic single-pass register-shift causal depthwise conv1d fwd/bwd (+ SiLU +
+    /// streaming `state_in`/`state_out`/`d_state_in` at both `T < W-1` and `T > W-1`) against
+    /// exact f64 forward & central finite-difference gradients.
+    #[test]
+    fn behavioral_witness_recurrence_step_bwd_and_conv1d_vs_f64() {
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, f32_bytes, read_f32s, run_ptx_grid,
+        };
+
+        // 1. Multi-batch/multi-head (`B=2, H=2 => BH=4`) delta-rule PerKeyDim 3-step rollout +
+        // exact reverse backward with `has_skip=true` and nonzero `p_dh_final` vs f64 finite-diff.
+        let batch = 2usize;
+        let heads = 2usize;
+        let bh = batch * heads;
+        let dk = 6usize;
+        let dv = 5usize;
+        let steps = 3usize;
+        let base_step_req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStep,
+            dtype: MmaDType::Tf32,
+            decay: DecayKind::PerKeyDim,
+            delta_rule: true,
+            batch: batch as u32,
+            seq_len: 1,
+            num_heads: heads as u32,
+            key_dim: dk as u32,
+            value_dim: dv as u32,
+            conv_width: 0,
+            has_skip: true,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate: true,
+            uses_pdl: false,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
+        let step_k = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: base_step_req,
+        })
+        .unwrap();
+        let bwd_k = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentBackward,
+                seq_len: steps as u32,
+                ..base_step_req
+            },
+        })
+        .unwrap();
+
+        let qs: Vec<f32> = (0..bh * steps * dk).map(|i| ((i as f32) * 0.29).sin() * 0.45).collect();
+        let ks: Vec<f32> = (0..bh * steps * dk).map(|i| ((i as f32) * 0.37 + 0.2).cos() * 0.35).collect();
+        let vs: Vec<f32> = (0..bh * steps * dv).map(|i| ((i as f32) * 0.41 - 0.1).sin() * 0.65).collect();
+        let gs: Vec<f32> = (0..bh * steps * dk).map(|i| -0.15 - 0.07 * ((i % 5) as f32)).collect();
+        let betas: Vec<f32> = (0..bh * steps).map(|i| 0.2 + 0.12 * ((i % 4) as f32)).collect();
+        let skips: Vec<f32> = vec![0.45, -0.30];
+        let h0: Vec<f32> = (0..bh * dk * dv).map(|i| ((i as f32) * 0.17).cos() * 0.25).collect();
+        let d_o: Vec<f32> = (0..bh * steps * dv).map(|i| ((i as f32) * 0.51 + 0.3).sin() * 0.55).collect();
+        let dh_final: Vec<f32> = (0..bh * dk * dv).map(|i| ((i as f32) * 0.23 - 0.4).cos() * 0.3).collect();
+
+        // Roll out forward step-by-step across all `bh` lanes, collecting `h_prev_all[bh, t, dk*dv]`.
+        let mut h_cur = h0.clone();
+        let mut h_prev_all = vec![0.0f32; bh * steps * dk * dv];
+        let mut ys_got = vec![0.0f32; bh * steps * dv];
+        for t in 0..steps {
+            let mut q_t = Vec::with_capacity(bh * dk);
+            let mut k_t = Vec::with_capacity(bh * dk);
+            let mut v_t = Vec::with_capacity(bh * dv);
+            let mut g_t = Vec::with_capacity(bh * dk);
+            let mut b_t = Vec::with_capacity(bh);
+            for lane in 0..bh {
+                let dst = (lane * steps + t) * dk * dv;
+                h_prev_all[dst..dst + dk * dv].copy_from_slice(&h_cur[lane * dk * dv..(lane + 1) * dk * dv]);
+                let qoff = (lane * steps + t) * dk;
+                q_t.extend_from_slice(&qs[qoff..qoff + dk]);
+                k_t.extend_from_slice(&ks[qoff..qoff + dk]);
+                g_t.extend_from_slice(&gs[qoff..qoff + dk]);
+                let voff = (lane * steps + t) * dv;
+                v_t.extend_from_slice(&vs[voff..voff + dv]);
+                b_t.push(betas[lane * steps + t]);
+            }
+            let res = run_ptx_grid(
+                &step_k.ptx_text,
+                [bh as u32, 1],
+                step_k.threads_per_block,
+                step_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_beta", ParamVal::Buf(5)),
+                    ("p_skip", ParamVal::Buf(6)),
+                    ("p_out", ParamVal::Buf(7)),
+                    ("p_state_out", ParamVal::Buf(8)),
+                    ("p_batch", ParamVal::U32(batch as u32)),
+                ],
+                vec![
+                    f32_bytes(&q_t),
+                    f32_bytes(&k_t),
+                    f32_bytes(&v_t),
+                    f32_bytes(&h_cur),
+                    f32_bytes(&g_t),
+                    f32_bytes(&b_t),
+                    f32_bytes(&skips),
+                    vec![0u8; bh * dv * 4],
+                    vec![0u8; bh * dk * dv * 4],
+                ],
+            );
+            let y_t = read_f32s(&res.buffers[7]);
+            for lane in 0..bh {
+                let dst = (lane * steps + t) * dv;
+                ys_got[dst..dst + dv].copy_from_slice(&y_t[lane * dv..(lane + 1) * dv]);
+            }
+            h_cur = read_f32s(&res.buffers[8]);
+        }
+
+        let bwd_res = run_ptx_grid(
+            &bwd_k.ptx_text,
+            [bh as u32, 1],
+            bwd_k.threads_per_block,
+            bwd_k.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_do", ParamVal::Buf(3)),
+                ("p_h_states", ParamVal::Buf(4)),
+                ("p_dh_final", ParamVal::Buf(5)),
+                ("p_g", ParamVal::Buf(6)),
+                ("p_beta", ParamVal::Buf(7)),
+                ("p_skip", ParamVal::Buf(8)),
+                ("p_dq", ParamVal::Buf(9)),
+                ("p_dk", ParamVal::Buf(10)),
+                ("p_dv", ParamVal::Buf(11)),
+                ("p_dh", ParamVal::Buf(12)),
+                ("p_dg", ParamVal::Buf(13)),
+                ("p_dbeta", ParamVal::Buf(14)),
+                ("p_dskip", ParamVal::Buf(15)),
+                ("p_bh", ParamVal::U32(bh as u32)),
+                ("p_seq", ParamVal::U32(steps as u32)),
+            ],
+            vec![
+                f32_bytes(&qs),
+                f32_bytes(&ks),
+                f32_bytes(&vs),
+                f32_bytes(&d_o),
+                f32_bytes(&h_prev_all),
+                f32_bytes(&dh_final),
+                f32_bytes(&gs),
+                f32_bytes(&betas),
+                f32_bytes(&skips),
+                vec![0u8; bh * steps * dk * 4],
+                vec![0u8; bh * steps * dk * 4],
+                vec![0u8; bh * steps * dv * 4],
+                vec![0u8; bh * dk * dv * 4],
+                vec![0u8; bh * steps * dk * 4],
+                vec![0u8; bh * steps * 4],
+                vec![0u8; bh * 4],
+            ],
+        );
+
+        let delta_loss_f64 = |qf: &[f64], kf: &[f64], vf: &[f64], gf: &[f64], bf: &[f64], skf: &[f64], h0f: &[f64]| -> (Vec<f64>, Vec<f64>, f64) {
+            let mut h_all = h0f.to_vec();
+            let mut ys = vec![0.0f64; bh * steps * dv];
+            let mut loss = 0.0f64;
+            for lane in 0..bh {
+                let h_idx = lane % heads;
+                let sk = skf[h_idx];
+                let h_base = lane * dk * dv;
+                for t in 0..steps {
+                    let mut h_dec = vec![0.0f64; dk * dv];
+                    for i in 0..dk {
+                        let dec = gf[(lane * steps + t) * dk + i].exp2();
+                        for j in 0..dv {
+                            h_dec[i * dv + j] = h_all[h_base + i * dv + j] * dec;
+                        }
+                    }
+                    for j in 0..dv {
+                        let mut vhat = 0.0f64;
+                        for i in 0..dk {
+                            vhat += kf[(lane * steps + t) * dk + i] * h_dec[i * dv + j];
+                        }
+                        let v_val = vf[(lane * steps + t) * dv + j];
+                        let u = bf[lane * steps + t] * (v_val - vhat);
+                        let mut y = sk * v_val;
+                        for i in 0..dk {
+                            let hn = h_dec[i * dv + j] + kf[(lane * steps + t) * dk + i] * u;
+                            h_all[h_base + i * dv + j] = hn;
+                            y += qf[(lane * steps + t) * dk + i] * hn;
+                        }
+                        let y_pos = (lane * steps + t) * dv + j;
+                        ys[y_pos] = y;
+                        loss += y * (d_o[y_pos] as f64);
+                    }
+                }
+            }
+            for (h_val, &dhf_val) in h_all.iter().zip(&dh_final) {
+                loss += h_val * (dhf_val as f64);
+            }
+            (ys, h_all, loss)
+        };
+
+        let qf: Vec<f64> = qs.iter().map(|&x| x as f64).collect();
+        let kf: Vec<f64> = ks.iter().map(|&x| x as f64).collect();
+        let vf: Vec<f64> = vs.iter().map(|&x| x as f64).collect();
+        let gf: Vec<f64> = gs.iter().map(|&x| x as f64).collect();
+        let bf: Vec<f64> = betas.iter().map(|&x| x as f64).collect();
+        let skf: Vec<f64> = skips.iter().map(|&x| x as f64).collect();
+        let h0f: Vec<f64> = h0.iter().map(|&x| x as f64).collect();
+        let (ys_ref, ht_ref, _) = delta_loss_f64(&qf, &kf, &vf, &gf, &bf, &skf, &h0f);
+        for (i, (&g, &r)) in ys_got.iter().zip(&ys_ref).enumerate() {
+            assert!(((g as f64) - r).abs() < 2e-4, "delta step y[{i}]={g}, ref={r}");
+        }
+        for (i, (&g, &r)) in h_cur.iter().zip(&ht_ref).enumerate() {
+            assert!(((g as f64) - r).abs() < 2e-4, "delta step H_T[{i}]={g}, ref={r}");
+        }
+
+        let got_dq = read_f32s(&bwd_res.buffers[9]);
+        let got_dk = read_f32s(&bwd_res.buffers[10]);
+        let got_dv = read_f32s(&bwd_res.buffers[11]);
+        let got_dh0 = read_f32s(&bwd_res.buffers[12]);
+        let got_dg = read_f32s(&bwd_res.buffers[13]);
+        let got_db = read_f32s(&bwd_res.buffers[14]);
+        let got_dskip = read_f32s(&bwd_res.buffers[15]);
+        let eps = 1e-6f64;
+        for h_idx in 0..heads {
+            let mut sp = skf.clone();
+            let mut sm = skf.clone();
+            sp[h_idx] += eps;
+            sm[h_idx] -= eps;
+            let fd = (delta_loss_f64(&qf, &kf, &vf, &gf, &bf, &sp, &h0f).2
+                - delta_loss_f64(&qf, &kf, &vf, &gf, &bf, &sm, &h0f).2)
+                / (2.0 * eps);
+            let got_sum: f64 = (0..batch).map(|b| got_dskip[b * heads + h_idx] as f64).sum();
+            assert!((got_sum - fd).abs() < 5e-4, "dSkip[{h_idx}]={got_sum}, fd={fd}");
+        }
+        for idx in [0usize, 4, 7, 11] {
+            let mut bp = bf.clone(); let mut bm = bf.clone(); bp[idx] += eps; bm[idx] -= eps;
+            let fd = (delta_loss_f64(&qf, &kf, &vf, &gf, &bp, &skf, &h0f).2
+                - delta_loss_f64(&qf, &kf, &vf, &gf, &bm, &skf, &h0f).2) / (2.0 * eps);
+            assert!(((got_db[idx] as f64) - fd).abs() < 5e-4, "dBeta[{idx}]={}, fd={fd}", got_db[idx]);
+        }
+        for i in [0usize, 11, 37, 71] {
+            let mut qp = qf.clone(); let mut qm = qf.clone(); qp[i] += eps; qm[i] -= eps;
+            let fdq = (delta_loss_f64(&qp, &kf, &vf, &gf, &bf, &skf, &h0f).2 - delta_loss_f64(&qm, &kf, &vf, &gf, &bf, &skf, &h0f).2) / (2.0 * eps);
+            assert!(((got_dq[i] as f64) - fdq).abs() < 5e-4, "dQ[{i}]={}, fd={fdq}", got_dq[i]);
+            let mut kp = kf.clone(); let mut km = kf.clone(); kp[i] += eps; km[i] -= eps;
+            let fdk = (delta_loss_f64(&qf, &kp, &vf, &gf, &bf, &skf, &h0f).2 - delta_loss_f64(&qf, &km, &vf, &gf, &bf, &skf, &h0f).2) / (2.0 * eps);
+            assert!(((got_dk[i] as f64) - fdk).abs() < 5e-4, "dK[{i}]={}, fd={fdk}", got_dk[i]);
+            let mut gp = gf.clone(); let mut gm = gf.clone(); gp[i] += eps; gm[i] -= eps;
+            let fdg = (delta_loss_f64(&qf, &kf, &vf, &gp, &bf, &skf, &h0f).2 - delta_loss_f64(&qf, &kf, &vf, &gm, &bf, &skf, &h0f).2) / (2.0 * eps);
+            assert!(((got_dg[i] as f64) - fdg).abs() < 5e-4, "dG[{i}]={}, fd={fdg}", got_dg[i]);
+        }
+        for i in [0usize, 9, 27, 59] {
+            let mut vp = vf.clone(); let mut vm = vf.clone(); vp[i] += eps; vm[i] -= eps;
+            let fdv = (delta_loss_f64(&qf, &kf, &vp, &gf, &bf, &skf, &h0f).2 - delta_loss_f64(&qf, &kf, &vm, &gf, &bf, &skf, &h0f).2) / (2.0 * eps);
+            assert!(((got_dv[i] as f64) - fdv).abs() < 5e-4, "dV[{i}]={}, fd={fdv}", got_dv[i]);
+        }
+        for i in [0usize, 17, 63, 119] {
+            let mut hp = h0f.clone(); let mut hm = h0f.clone(); hp[i] += eps; hm[i] -= eps;
+            let fdh = (delta_loss_f64(&qf, &kf, &vf, &gf, &bf, &skf, &hp).2 - delta_loss_f64(&qf, &kf, &vf, &gf, &bf, &skf, &hm).2) / (2.0 * eps);
+            assert!(((got_dh0[i] as f64) - fdh).abs() < 5e-4, "dH0[{i}]={}, fd={fdh}", got_dh0[i]);
+        }
+
+        // 2. Stateless `RecurrentStep` (`has_state_in=false, has_state_out=false`).
+        let stateless_k = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            req: RecurrencePlanRequest {
+                has_state_in: false,
+                has_state_out: false,
+                ..base_step_req
+            },
+        })
+        .unwrap();
+        let q0 = &qs[..bh * dk];
+        let k0 = &ks[..bh * dk];
+        let v0 = &vs[..bh * dv];
+        let g0 = &gs[..bh * dk];
+        let b0 = &betas[..bh];
+        let sl_res = run_ptx_grid(
+            &stateless_k.ptx_text,
+            [bh as u32, 1],
+            stateless_k.threads_per_block,
+            stateless_k.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_g", ParamVal::Buf(3)),
+                ("p_beta", ParamVal::Buf(4)),
+                ("p_skip", ParamVal::Buf(5)),
+                ("p_out", ParamVal::Buf(6)),
+                ("p_batch", ParamVal::U32(batch as u32)),
+            ],
+            vec![
+                f32_bytes(q0),
+                f32_bytes(k0),
+                f32_bytes(v0),
+                f32_bytes(g0),
+                f32_bytes(b0),
+                f32_bytes(&skips),
+                vec![0u8; bh * dv * 4],
+            ],
+        );
+        let sl_y = read_f32s(&sl_res.buffers[6]);
+        for lane in 0..bh {
+            let dot_qk: f64 = (0..dk).map(|i| (q0[lane * dk + i] as f64) * (k0[lane * dk + i] as f64)).sum();
+            let sk = skips[lane % heads] as f64;
+            let bt = b0[lane] as f64;
+            for j in 0..dv {
+                let v = v0[lane * dv + j] as f64;
+                let expect = (dot_qk * bt + sk) * v;
+                assert!(((sl_y[lane * dv + j] as f64) - expect).abs() < 2e-4);
+            }
+        }
+
+        // 3. Zero-atomic Causal Depthwise Conv1D Fwd & Bwd:
+        //    (a) Exact boundary-state cotangent witness (`W=4, T=2, dy=0, d_final_state=[1,2,3]` ->
+        //        `d_state_in=[0,0,1], dx=[2,3]`), and
+        //    (b) Finite-difference verification of `(dx, dw, dbias, d_state_in)` with BOTH nonzero
+        //        `dy` and nonzero `d_final_state` across BOTH the short-tap register-shift path
+        //        (`W=4`, `T=2 < 3` and `T=5 > 3`) AND the long-tap streaming loop (`W=31`,
+        //        `T=5 < 30` and `T=35 > 30`)!
+        {
+            let bwd_only_sout = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                    dtype: MmaDType::Tf32,
+                    decay: DecayKind::None,
+                    delta_rule: false,
+                    batch: 1,
+                    seq_len: 2,
+                    num_heads: 1,
+                    key_dim: 1,
+                    value_dim: 1,
+                    conv_width: 4,
+                    has_skip: false,
+                    has_state_in: true,
+                    has_state_out: true,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: true,
+                    uses_pdl: false,
+                    requested_chunk_size: 0,
+                    requested_value_block: 0,
+                },
+            })
+            .unwrap();
+            let res_b = run_ptx_grid(
+                &bwd_only_sout.ptx_text,
+                [1, 1],
+                bwd_only_sout.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_dy", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_dstate_out", ParamVal::Buf(4)),
+                    ("p_dx", ParamVal::Buf(5)),
+                    ("p_dw", ParamVal::Buf(6)),
+                    ("p_dstate_in", ParamVal::Buf(7)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(2)),
+                    ("p_channels", ParamVal::U32(1)),
+                ],
+                vec![
+                    f32_bytes(&[4.0, 5.0]),
+                    f32_bytes(&[0.5, -0.25, 0.75, 1.0]),
+                    f32_bytes(&[0.0, 0.0]),
+                    f32_bytes(&[1.0, 2.0, 3.0]),
+                    f32_bytes(&[1.0, 2.0, 3.0]),
+                    vec![0u8; 2 * 4],
+                    vec![0u8; 4 * 4],
+                    vec![0u8; 3 * 4],
+                ],
+            );
+            assert_eq!(read_f32s(&res_b.buffers[5]), vec![2.0, 3.0]);
+            assert_eq!(read_f32s(&res_b.buffers[7]), vec![0.0, 0.0, 1.0]);
+        }
+
+        for (w_len, seq_t, b_dim, c_dim) in [
+            (4usize, 2usize, batch, 5usize),
+            (4, 5, batch, 5),
+            (31, 5, 1, 2),
+            (31, 35, 1, 2),
+        ] {
+            let s_len = w_len - 1;
+            let cw: Vec<f32> = (0..c_dim * w_len).map(|i| ((i as f32) * 0.43 + 0.1).cos() * 0.2).collect();
+            let cbias: Vec<f32> = (0..c_dim).map(|i| (i as f32) * 0.1 - 0.2).collect();
+            let s_init: Vec<f32> = (0..b_dim * s_len * c_dim).map(|i| ((i as f32) * 0.23).sin() * 0.4).collect();
+            let ds_out: Vec<f32> = (0..b_dim * s_len * c_dim).map(|i| ((i as f32) * 0.37 + 0.2).cos() * 0.5).collect();
+            let wf: Vec<f64> = cw.iter().map(|&v| v as f64).collect();
+            let cbf: Vec<f64> = cbias.iter().map(|&v| v as f64).collect();
+            let sif: Vec<f64> = s_init.iter().map(|&v| v as f64).collect();
+
+            let conv_req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dFwd,
+                dtype: MmaDType::Tf32,
+                decay: DecayKind::None,
+                delta_rule: false,
+                batch: b_dim as u32,
+                seq_len: seq_t as u32,
+                num_heads: 1,
+                key_dim: 1,
+                value_dim: c_dim as u32,
+                conv_width: w_len as u32,
+                has_skip: false,
+                has_state_in: true,
+                has_state_out: true,
+                has_silu: true,
+                has_bias: true,
+                accurate: true,
+                uses_pdl: false,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            };
+            let cf_k = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: conv_req,
+            })
+            .unwrap();
+            let cb_k = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                    has_state_out: true,
+                    ..conv_req
+                },
+            })
+            .unwrap();
+
+            let cx_in: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.31).sin()).collect();
+            let cdy: Vec<f32> = (0..b_dim * seq_t * c_dim).map(|i| ((i as f32) * 0.57).cos() * 0.7).collect();
+            let xf: Vec<f64> = cx_in.iter().map(|&v| v as f64).collect();
+
+            let fwd_res = run_ptx_grid(
+                &cf_k.ptx_text,
+                [b_dim as u32, 1],
+                cf_k.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_bias", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_state_out", ParamVal::Buf(5)),
+                    ("p_batch", ParamVal::U32(b_dim as u32)),
+                    ("p_seq", ParamVal::U32(seq_t as u32)),
+                    ("p_channels", ParamVal::U32(c_dim as u32)),
+                ],
+                vec![
+                    f32_bytes(&cx_in),
+                    f32_bytes(&cw),
+                    f32_bytes(&cbias),
+                    f32_bytes(&s_init),
+                    vec![0u8; b_dim * seq_t * c_dim * 4],
+                    vec![0u8; b_dim * s_len * c_dim * 4],
+                ],
+            );
+            let got_out = read_f32s(&fwd_res.buffers[4]);
+            let got_sout = read_f32s(&fwd_res.buffers[5]);
+
+            let conv_fwd_and_loss = |xv: &[f64], wv: &[f64], bv: &[f64], siv: &[f64]| -> (Vec<f64>, Vec<f64>, f64) {
+                let mut outs = vec![0.0f64; b_dim * seq_t * c_dim];
+                let mut souts = vec![0.0f64; b_dim * s_len * c_dim];
+                let mut loss = 0.0f64;
+                for b in 0..b_dim {
+                    for c in 0..c_dim {
+                        let pad = |pos: isize| -> f64 {
+                            if pos < 0 {
+                                siv[(b * s_len + (pos + s_len as isize) as usize) * c_dim + c]
+                            } else {
+                                xv[(b * seq_t + pos as usize) * c_dim + c]
+                            }
+                        };
+                        for t in 0..seq_t {
+                            let mut pre = bv[c];
+                            for k in 0..w_len {
+                                let pos = t as isize - (s_len - k) as isize;
+                                pre += pad(pos) * wv[c * w_len + k];
+                            }
+                            let y = pre / (1.0 + (-pre).exp());
+                            let idx = (b * seq_t + t) * c_dim + c;
+                            outs[idx] = y;
+                            loss += y * (cdy[idx] as f64);
+                        }
+                        for s in 0..s_len {
+                            let pos = seq_t as isize - s_len as isize + s as isize;
+                            let val = pad(pos);
+                            let sidx = (b * s_len + s) * c_dim + c;
+                            souts[sidx] = val;
+                            loss += val * (ds_out[sidx] as f64);
+                        }
+                    }
+                }
+                (outs, souts, loss)
+            };
+            let (ref_out, ref_sout, _) = conv_fwd_and_loss(&xf, &wf, &cbf, &sif);
+            for (i, (&g, &r)) in got_out.iter().zip(&ref_out).enumerate() {
+                assert!(((g as f64) - r).abs() < 2e-4, "conv W={w_len} T={seq_t} out[{i}]={g}, ref={r}");
+            }
+            for (i, (&g, &r)) in got_sout.iter().zip(&ref_sout).enumerate() {
+                assert!(((g as f64) - r).abs() < 1e-6, "conv W={w_len} T={seq_t} sout[{i}]={g}, ref={r}");
+            }
+
+            let cb_res = run_ptx_grid(
+                &cb_k.ptx_text,
+                [1, 1],
+                cb_k.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_dy", ParamVal::Buf(2)),
+                    ("p_bias", ParamVal::Buf(3)),
+                    ("p_state_in", ParamVal::Buf(4)),
+                    ("p_dstate_out", ParamVal::Buf(5)),
+                    ("p_dx", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_dbias", ParamVal::Buf(8)),
+                    ("p_dstate_in", ParamVal::Buf(9)),
+                    ("p_batch", ParamVal::U32(b_dim as u32)),
+                    ("p_seq", ParamVal::U32(seq_t as u32)),
+                    ("p_channels", ParamVal::U32(c_dim as u32)),
+                ],
+                vec![
+                    f32_bytes(&cx_in),
+                    f32_bytes(&cw),
+                    f32_bytes(&cdy),
+                    f32_bytes(&cbias),
+                    f32_bytes(&s_init),
+                    f32_bytes(&ds_out),
+                    vec![0u8; b_dim * seq_t * c_dim * 4],
+                    vec![0u8; c_dim * w_len * 4],
+                    vec![0u8; c_dim * 4],
+                    vec![0u8; b_dim * s_len * c_dim * 4],
+                ],
+            );
+            let got_dx = read_f32s(&cb_res.buffers[6]);
+            let got_dw = read_f32s(&cb_res.buffers[7]);
+            let got_dbias = read_f32s(&cb_res.buffers[8]);
+            let got_dsin = read_f32s(&cb_res.buffers[9]);
+            for (i, &g) in got_dx.iter().enumerate() {
+                let mut xp = xf.clone(); let mut xm = xf.clone(); xp[i] += eps; xm[i] -= eps;
+                let fd = (conv_fwd_and_loss(&xp, &wf, &cbf, &sif).2 - conv_fwd_and_loss(&xm, &wf, &cbf, &sif).2) / (2.0 * eps);
+                assert!(((g as f64) - fd).abs() < 5e-4, "conv W={w_len} T={seq_t} dx[{i}]={g}, fd={fd}");
+            }
+            for (i, &g) in got_dw.iter().enumerate() {
+                let mut wp = wf.clone(); let mut wm = wf.clone(); wp[i] += eps; wm[i] -= eps;
+                let fd = (conv_fwd_and_loss(&xf, &wp, &cbf, &sif).2 - conv_fwd_and_loss(&xf, &wm, &cbf, &sif).2) / (2.0 * eps);
+                assert!(((g as f64) - fd).abs() < 5e-4, "conv W={w_len} T={seq_t} dw[{i}]={g}, fd={fd}");
+            }
+            for (i, &g) in got_dbias.iter().enumerate() {
+                let mut bp = cbf.clone(); let mut bm = cbf.clone(); bp[i] += eps; bm[i] -= eps;
+                let fd = (conv_fwd_and_loss(&xf, &wf, &bp, &sif).2 - conv_fwd_and_loss(&xf, &wf, &bm, &sif).2) / (2.0 * eps);
+                assert!(((g as f64) - fd).abs() < 5e-4, "conv W={w_len} T={seq_t} dbias[{i}]={g}, fd={fd}");
+            }
+            for (i, &g) in got_dsin.iter().enumerate() {
+                let mut sp = sif.clone(); let mut sm = sif.clone(); sp[i] += eps; sm[i] -= eps;
+                let fd = (conv_fwd_and_loss(&xf, &wf, &cbf, &sp).2 - conv_fwd_and_loss(&xf, &wf, &cbf, &sm).2) / (2.0 * eps);
+                assert!(((g as f64) - fd).abs() < 5e-4, "conv W={w_len} T={seq_t} d_state_in[{i}]={g}, fd={fd}");
+            }
+        }
     }
 }
 

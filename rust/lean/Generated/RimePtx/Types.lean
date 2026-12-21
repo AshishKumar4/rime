@@ -441,6 +441,134 @@ structure codegen.legalize.LegalizedIsaPlan where
   warp_group_threads : Std.U32
   cta_group_size : Std.U32
 
+/-- [rime_ptx::codegen::recurrence::RecurrenceStage]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 60:0-67:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.RecurrenceStage where
+| IntraChunkSolve : codegen.recurrence.RecurrenceStage
+| InterChunkState : codegen.recurrence.RecurrenceStage
+| ChunkOutput : codegen.recurrence.RecurrenceStage
+
+/-- [rime_ptx::codegen::recurrence::DecayKind]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 71:0-75:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.DecayKind where
+| None : codegen.recurrence.DecayKind
+| PerHead : codegen.recurrence.DecayKind
+| PerKeyDim : codegen.recurrence.DecayKind
+
+/-- [rime_ptx::codegen::recurrence::plan::RecurrenceKernelKind]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 29:0-37:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.plan.RecurrenceKernelKind where
+| ChunkIntra : codegen.recurrence.plan.RecurrenceKernelKind
+| ChunkState : codegen.recurrence.plan.RecurrenceKernelKind
+| ChunkOutput : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentStep : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentBackward : codegen.recurrence.plan.RecurrenceKernelKind
+| DepthwiseConv1dFwd : codegen.recurrence.plan.RecurrenceKernelKind
+| DepthwiseConv1dBwd : codegen.recurrence.plan.RecurrenceKernelKind
+
+/-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanError]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 55:0-65:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.plan.RecurrencePlanError where
+| InvalidDimensions : codegen.recurrence.plan.RecurrencePlanError
+| InvalidChunkSize : codegen.recurrence.plan.RecurrencePlanError
+| InvalidConvWidth : codegen.recurrence.plan.RecurrencePlanError
+| UnsupportedDTypeOnTarget : codegen.recurrence.plan.RecurrencePlanError
+| PdlUnsupportedOnTarget : codegen.recurrence.plan.RecurrencePlanError
+| SmemBudgetExceeded : codegen.recurrence.plan.RecurrencePlanError
+| TmemBudgetExceeded : codegen.recurrence.plan.RecurrencePlanError
+| TileUnsupportedOnFamily : codegen.recurrence.plan.RecurrencePlanError
+| Legalize :
+  codegen.legalize.IsaLegalityError →
+  codegen.recurrence.plan.RecurrencePlanError
+
+/-- [rime_ptx::codegen::recurrence::plan::RecurrenceHardwareFacts]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 69:0-78:1
+    Visibility: public -/
+structure codegen.recurrence.plan.RecurrenceHardwareFacts where
+  target_sm : rime_facts.TargetSm
+  family : codegen.legalize.NvidiaIsaFamily
+  max_smem_bytes : Std.U32
+  max_tmem_columns : Std.U32
+  max_threads_per_block : Std.U32
+  multiprocessors : Std.U32
+  supports_tma : Bool
+  supports_pdl : Bool
+
+/-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanRequest]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 112:0-132:1
+    Visibility: public -/
+structure codegen.recurrence.plan.RecurrencePlanRequest where
+  kind : codegen.recurrence.plan.RecurrenceKernelKind
+  dtype : codegen.ir.MmaDType
+  decay : codegen.recurrence.DecayKind
+  delta_rule : Bool
+  batch : Std.U32
+  seq_len : Std.U32
+  num_heads : Std.U32
+  key_dim : Std.U32
+  value_dim : Std.U32
+  conv_width : Std.U32
+  has_skip : Bool
+  has_state_in : Bool
+  has_state_out : Bool
+  has_silu : Bool
+  has_bias : Bool
+  accurate : Bool
+  uses_pdl : Bool
+  requested_chunk_size : Std.U32
+  requested_value_block : Std.U32
+
+/-- [rime_ptx::codegen::recurrence::plan::RecurrenceLaunchPlan]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 136:0-154:1
+    Visibility: public -/
+structure codegen.recurrence.plan.RecurrenceLaunchPlan where
+  family : codegen.legalize.NvidiaIsaFamily
+  chunk_size : Std.U32
+  key_dim : Std.U32
+  value_block : Std.U32
+  conv_width : Std.U32
+  stages : Std.U32
+  threads_per_block : Std.U32
+  smem_bytes : Std.U32
+  tmem_columns : Std.U32
+  swizzle : codegen.ir.SwizzleMode
+  v_swizzle : codegen.ir.SwizzleMode
+  k_outer_box : Std.U32
+  v_outer_box : Std.U32
+
+/-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceConfig]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 158:0-167:1
+    Visibility: public -/
+structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
+  family : codegen.legalize.NvidiaIsaFamily
+  stage : codegen.recurrence.RecurrenceStage
+  decay : codegen.recurrence.DecayKind
+  dtype : codegen.ir.MmaDType
+  chunk_size : Std.U32
+  key_dim : Std.U32
+  value_block : Std.U32
+  stages : Std.U32
+
+/-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceResources]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 171:0-179:1
+    Visibility: public -/
+structure codegen.recurrence.plan.ChunkedRecurrenceResources where
+  tile_m : Std.U32
+  tile_n : Std.U32
+  tile_k : Std.U32
+  smem_bytes : Std.U32
+  tmem_columns : Std.U32
+  threads_per_block : Std.U32
+  direct_pkd_gram : Bool
+
 /-- [rime_ptx::codegen::reduction::ReductionKind]
     Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 25:0-36:1
     Visibility: public -/

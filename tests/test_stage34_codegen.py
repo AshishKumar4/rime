@@ -977,3 +977,95 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, backward=True
     )
     assert mla576_gen["smem_bytes"] == 6784
+
+
+def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
+    # Canonical lowercase swizzle + plan -> emit chunked recurrence round-trip across SMs,
+    # including unpadded T=192 divisor selection (C=64) and asymmetric K/V TMA swizzles.
+    for sm, stage, seq_len, dk, dv, exp_c, exp_swz, exp_vswz in (
+        ("sm_103a", "chunk_intra", 2048, 128, 128, 128, "b128", "b128"),
+        ("sm_103a", "chunk_intra", 192, 128, 128, 64, "b128", "b128"),
+        ("sm_103a", "chunk_intra", 2048, 128, 32, 128, "b128", "b64"),
+        ("sm_103a", "chunk_state", 2048, 128, 8, 128, "b128", "none"),
+        ("sm_103a", "chunk_out", 64, 384, 64, 64, "b128", "b128"),
+        ("sm_90a", "chunk_state", 2048, 64, 96, 128, "b128", "b64"),
+        ("sm_89", "chunk_out", 2048, 64, 64, 64, "none", "none"),
+    ):
+        plan_rec = rime.codegen_plan_recurrence_launch(
+            sm, 2, seq_len, 16, dk, dv, kind=stage, decay="per_key_dim"
+        )
+        assert plan_rec["chunk_size"] == exp_c
+        assert plan_rec["swizzle"] == exp_swz
+        assert plan_rec["v_swizzle"] == exp_vswz
+        assert 1 <= plan_rec["k_outer_box"] <= 256
+        assert 1 <= plan_rec["v_outer_box"] <= 256
+        if stage == "chunk_out" and dk == 384:
+            assert plan_rec["v_outer_box"] == 128
+        assert seq_len % plan_rec["chunk_size"] == 0
+        assert dv % plan_rec["value_block"] == 0
+        stage_name = {
+            "chunk_intra": "intra_chunk_solve",
+            "chunk_state": "inter_chunk_state",
+            "chunk_out": "chunk_output",
+        }[stage]
+        rec_gen = rime.codegen_emit_recurrence_ptx(
+            f"rime_rec_rt_{sm}_{stage}_{seq_len}_{dv}",
+            sm,
+            stage=stage_name,
+            decay="per_key_dim",
+            dtype="bf16",
+            chunk_size=plan_rec["chunk_size"],
+            key_dim=plan_rec["key_dim"],
+            value_block=plan_rec["value_block"],
+            stages=plan_rec["stages"],
+            swizzle=plan_rec["swizzle"],
+        )
+        assert rec_gen["smem_bytes"] == plan_rec["smem_bytes"]
+        assert rec_gen["tmem_columns"] == plan_rec["tmem_columns"]
+
+    # Explicit scope enforcement (no silent flag drops) & arbitrary long-tap conv1d (W=31).
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True)
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True)
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True)
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False)
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
+
+    conv31_plan = rime.codegen_plan_recurrence_launch(
+        "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True
+    )
+    assert conv31_plan["conv_width"] == 31
+
+    kernels = [
+        rime.codegen_emit_recurrence_step_ptx(
+            "sm_103a", 2, 1, 16, 128, 128, decay="per_key_dim", delta_rule=True, has_skip=True, uses_pdl=True
+        ),
+        rime.codegen_emit_recurrence_step_ptx(
+            "sm_103a", 2, 1, 16, 128, 128, decay="per_key_dim", delta_rule=True, has_state_in=False, has_state_out=False
+        ),
+        rime.codegen_emit_recurrence_step_ptx(
+            "sm_100a", 2, 64, 16, 128, 128, backward=True, decay="per_key_dim", has_skip=True, has_state_out=True, uses_pdl=True
+        ),
+        rime.codegen_emit_depthwise_conv1d_ptx(
+            "sm_103a", 2, 256, 2560, 4, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
+        ),
+        rime.codegen_emit_depthwise_conv1d_ptx(
+            "sm_100a", 2, 256, 2560, 4, backward=True, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
+        ),
+        rime.codegen_emit_depthwise_conv1d_ptx(
+            "sm_103a", 2, 256, 2560, 31, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
+        ),
+        rime.codegen_emit_depthwise_conv1d_ptx(
+            "sm_103a", 2, 256, 2560, 31, backward=True, has_bias=True, has_silu=True, has_state_in=True, has_state_out=True, uses_pdl=True
+        ),
+    ]
+    assert "red.global" not in kernels[-1]["ptx_text"]
+    for gen in kernels:
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )

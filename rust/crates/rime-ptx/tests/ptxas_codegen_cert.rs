@@ -21,7 +21,10 @@ use rime_ptx::codegen::gemm::{
 };
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
-    DecayKind, RecurrenceCodegenSpec, RecurrenceStage, emit_recurrence_ptx,
+    DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec, RecurrenceKernelKind,
+    RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx,
+    emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_ptx,
+    emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
@@ -1900,6 +1903,227 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
     assert!(
         failures.is_empty(),
         "Stage 4 FlashDecoding/QSA ptxas failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_zero_spills() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
+    require_blackwell_targets_if_enforced(fp.version);
+    let scratch = scratch_root();
+    let mut failures = Vec::new();
+
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let pdl = matches!(
+            sm,
+            TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+        );
+        let base_req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStep,
+            dtype: MmaDType::Bf16,
+            decay: DecayKind::PerKeyDim,
+            delta_rule: true,
+            batch: 2,
+            seq_len: 1,
+            num_heads: 16,
+            key_dim: 128,
+            value_dim: 128,
+            conv_width: 0,
+            has_skip: true,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate: false,
+            uses_pdl: pdl,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        };
+        let step_k = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: base_req,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_step_pkd_delta_skip",
+            &step_k.ptx_text,
+            sm,
+            &step_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let step_stateless = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                has_state_in: false,
+                has_state_out: false,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_step_pkd_delta_stateless",
+            &step_stateless.ptx_text,
+            sm,
+            &step_stateless.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let bwd_k = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentBackward,
+                seq_len: 64,
+                has_skip: true,
+                has_state_out: true,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_bwd_pkd_delta_skip_dhf",
+            &bwd_k.ptx_text,
+            sm,
+            &bwd_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let bwd_lin = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentBackward,
+                decay: DecayKind::PerHead,
+                delta_rule: false,
+                seq_len: 64,
+                has_skip: true,
+                has_state_out: false,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_bwd_phd_linear_skip",
+            &bwd_lin.ptx_text,
+            sm,
+            &bwd_lin.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        for w in [4u32, 16u32, 31u32] {
+            let conv_base = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::DepthwiseConv1dFwd,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::None,
+                delta_rule: false,
+                batch: 2,
+                seq_len: 256,
+                num_heads: 1,
+                key_dim: 1,
+                value_dim: 2560,
+                conv_width: w,
+                has_skip: false,
+                has_state_in: true,
+                has_state_out: true,
+                has_silu: true,
+                has_bias: true,
+                accurate: false,
+                uses_pdl: pdl,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            };
+            let cf = emit_depthwise_conv1d_fwd_ptx(DepthwiseConv1dSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: conv_base,
+            })
+            .unwrap();
+            check_clean_cubin(
+                &format!("rec_s4_conv1d_fwd_w{w}_silu_state_2560"),
+                &cf.ptx_text,
+                sm,
+                &cf.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+
+            let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::DepthwiseConv1dBwd,
+                    has_state_out: true,
+                    ..conv_base
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                &format!("rec_s4_conv1d_bwd_w{w}_silu_dsin_dsout_2560"),
+                &cb.ptx_text,
+                sm,
+                &cb.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        // Asymmetric V-swizzle & unpadded T=192 chunked recurrence certs on Blackwell DC.
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            for (tag, stage, c, dk, vb, swz) in [
+                ("rec_s4_intra_t192_c64_dk128", RecurrenceStage::IntraChunkSolve, 64u32, 128u32, 128u32, SwizzleMode::B128),
+                ("rec_s4_intra_dk128_dv32", RecurrenceStage::IntraChunkSolve, 128, 128, 32, SwizzleMode::B128),
+                ("rec_s4_state_dk128_dv8", RecurrenceStage::InterChunkState, 64, 128, 8, SwizzleMode::B128),
+                ("rec_s4_out_dk384_dv64", RecurrenceStage::ChunkOutput, 64, 384, 64, SwizzleMode::B128),
+            ] {
+                let g = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                    symbol: format!("{tag}_{}", sm.ptx_arch_name().unwrap()),
+                    target_sm: sm,
+                    stage,
+                    decay: DecayKind::PerHead,
+                    delta_rule: true,
+                    dtype: MmaDType::Bf16,
+                    chunk_size: c,
+                    key_dim: dk,
+                    value_block: vb,
+                    stages: 2,
+                    uses_pdl: pdl,
+                    swizzle: swz,
+                })
+                .unwrap();
+                check_clean_cubin(tag, &g.ptx_text, sm, &g.module.kernels[0].name, &ptxas, &scratch, &mut failures);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Stage 4 Recurrence/Conv1d ptxas failures:\n{}",
         failures.join("\n")
     );
 }
