@@ -380,8 +380,16 @@ pub enum BlockQuantFormat {
     NvFp4,
 }
 
+/// SMEM bytes required by single-read dual-orientation `[32×32]` MXFP8 quantization
+/// (`32 × 33 × 4 = 4,224` B padded f32 tile for bank-conflict-free transpose, 128B-aligned = `4,352` B).
+pub const BLOCK_QUANT_DUAL_SMEM_BYTES: u32 = 4352;
+/// SMEM workspace for `O(V)` 3-pass 11/11/10-bit SMEM radix-select Top-K
+/// (`2048 × 4` histogram + `128` warp prefix + `32` broadcast state = `8,352` B, 128B-aligned = `8,448` B).
+pub const TOPK_RADIX_WORKSPACE_BYTES: u32 = 8448;
+
 /// Complete specification for warp-native block-scaled quantization (row-major, transposed,
-/// optional Blackwell 128×4 tiled scales, optional fused gated SwiGLU + kept activation).
+/// dual-orientation single-read MXFP8, 3D `[B, R, D]` batching, `live` row masking, in-register
+/// pre-rounding, Blackwell 128×4 tiled scales, dynamic NVFP4 tensor scale, and fused gated SwiGLU).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockQuantizeSpec {
     pub target_sm: TargetSm,
@@ -389,6 +397,19 @@ pub struct BlockQuantizeSpec {
     pub format: BlockQuantFormat,
     pub transpose: bool,
     pub tiled_scales: bool,
+    /// MXFP8 single-read dual-orientation: reads each `[32×32]` tile once into padded SMEM and
+    /// emits `(codes_row, scales_row, codes_col, scales_col)`.
+    pub dual_orientation: bool,
+    /// With `dual_orientation`, stores the transposed (column) scales in Blackwell 128×4 tiles.
+    pub tiled_scales_col: bool,
+    /// Accepts rank-3 `[B, R, D]` inputs (e.g. expert banks `[E, K, N]`) with `grid.z` stride.
+    pub batched: bool,
+    /// Accepts `S32 [1]` device buffer `p_live`; rows `r >= max(0, live[0])` read as `0.0`.
+    pub has_live: bool,
+    /// Optional in-register pre-rounding dtype (e.g. FP32 master -> BF16 before quantization).
+    pub rounded_to: Option<ReductionIoDType>,
+    /// With `NvFp4`, reads `F32 [1]` device buffer `p_tensor_scale_buf` instead of host scalar.
+    pub dynamic_tensor_scale: bool,
     /// Reads `[rows, 2 * width]` gate+up in place, applies SwiGLU, and quantizes (MXFP8 row-major).
     pub fused_gated_swiglu: bool,
     /// With `fused_gated_swiglu`, also writes unquantized activation `[rows, width]` in `io_dtype`.
@@ -849,9 +870,22 @@ pub const fn validate_block_quant_spec(
         Err(RowSpecError::Fp4UnsupportedOnTarget)
     } else if (spec.keep_activation && !spec.fused_gated_swiglu)
         || (spec.fused_gated_swiglu
-            && (spec.transpose || !matches!(spec.format, BlockQuantFormat::MxFp8)))
+            && (spec.transpose || spec.dual_orientation || !matches!(spec.format, BlockQuantFormat::MxFp8)))
+        || (spec.dual_orientation && (spec.transpose || !matches!(spec.format, BlockQuantFormat::MxFp8)))
+        || (spec.tiled_scales_col && !spec.dual_orientation)
+        || (spec.dynamic_tensor_scale && !matches!(spec.format, BlockQuantFormat::NvFp4))
     {
         Err(RowSpecError::InvalidBlockQuantConfig)
+    } else if spec.dual_orientation {
+        if spec.threads_per_block != 0 && spec.threads_per_block != 128 {
+            Err(RowSpecError::InvalidThreadsPerBlock)
+        } else if BLOCK_QUANT_DUAL_SMEM_BYTES > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else if 128 > facts.max_threads_per_block {
+            Err(RowSpecError::ThreadsExceedHardwareLimit)
+        } else {
+            Ok(128)
+        }
     } else {
         let requested = if spec.threads_per_block == 0 {
             128
@@ -1070,7 +1104,9 @@ pub struct RowChainSpec {
     pub row_width_hint: u32,
 }
 
-/// Complete specification for high-occupancy streaming Top-K logit masking (`top_k_mask`).
+/// Complete specification for high-occupancy Top-K logit/mask selection (`top_k_mask`):
+/// uses `O(V)` 3-pass SMEM radix-select when `!emit_indices && !emit_values`, and exact descending
+/// `O(V * K)` frontier selection when sorted `indices`/`values` are requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TopKMaskSpec {
     pub target_sm: TargetSm,
@@ -1078,6 +1114,10 @@ pub struct TopKMaskSpec {
     pub top_k: u32,
     pub emit_indices: bool,
     pub emit_values: bool,
+    /// Optional `U8 [R, V]` eligibility mask (`0` = forbidden, nonzero = allowed).
+    pub has_keep: bool,
+    /// When `true`, writes `U8 [R, V]` (`1` selected, `0` masked) instead of `-inf`-masked logits.
+    pub mask_output: bool,
     pub uses_pdl: bool,
     pub threads_per_block: u32,
 }
@@ -1180,13 +1220,67 @@ pub const fn validate_row_chain_spec(
     }
 }
 
+/// Certifies SMEM workspace for `O(V)` 3-pass 11/11/10-bit SMEM radix-select Top-K (Aeneas-clean).
+const fn validate_topk_radix_plan(
+    top_k: u32,
+    uses_pdl: bool,
+    requested_threads: u32,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if top_k == 0 {
+        Err(RowSpecError::InvalidTopK)
+    } else {
+        let requested = if requested_threads == 0 {
+            256
+        } else {
+            requested_threads
+        };
+        let plan = match derive_row_launch_plan(
+            ReductionIoDType::F32,
+            0,
+            0,
+            false,
+            requested,
+            facts,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        let extra = TOPK_RADIX_WORKSPACE_BYTES;
+        let total = match plan.reduce_scratch_bytes.checked_add(extra) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        if total > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else {
+            let fits_two = total <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads;
+            Ok(RowLaunchPlan {
+                stage_smem_bytes: extra,
+                total_smem_bytes: total,
+                min_cta_per_sm: if fits_two { 2 } else { 1 },
+                ..plan
+            })
+        }
+    }
+}
+
 /// Certifies `TopKMaskSpec` against `facts` and derives its launch & SMEM workspace plan (Aeneas-clean).
-/// Shares `validate_topk_workspace_plan` with `RouterSpec`; zero artificial `K = 64` ceiling.
+/// Uses `O(V)` 3-pass SMEM radix workspace (`TOPK_RADIX_WORKSPACE_BYTES = 8448` B) when neither
+/// sorted indices nor values are requested, and the shared frontier workspace otherwise.
 pub const fn validate_top_k_mask_spec(
     spec: TopKMaskSpec,
     facts: RowHardwareFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
-    validate_topk_workspace_plan(spec.top_k, false, spec.uses_pdl, spec.threads_per_block, facts)
+    if !spec.emit_indices && !spec.emit_values {
+        validate_topk_radix_plan(spec.top_k, spec.uses_pdl, spec.threads_per_block, facts)
+    } else {
+        validate_topk_workspace_plan(spec.top_k, false, spec.uses_pdl, spec.threads_per_block, facts)
+    }
 }
 
 /// Certifies `ChunkedPrefixScanSpec` against `facts` and derives its launch & SMEM plan (Aeneas-clean).

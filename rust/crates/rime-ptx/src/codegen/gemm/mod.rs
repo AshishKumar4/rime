@@ -4162,6 +4162,12 @@ mod tests {
             format: BlockQuantFormat::NvFp4,
             transpose: false,
             tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
             fused_gated_swiglu: false,
             keep_activation: false,
             accurate: false,
@@ -5167,6 +5173,7 @@ mod tests {
             req: lce_req,
             round_logits: true,
             emit_best: true,
+            keep_oob_logsumexp: false,
         })
         .unwrap();
         let k_mg = emit_linear_ce_merge_ptx(LinearCeSpec {
@@ -5178,6 +5185,7 @@ mod tests {
             },
             round_logits: false,
             emit_best: true,
+            keep_oob_logsumexp: false,
         })
         .unwrap();
 
@@ -5750,6 +5758,7 @@ mod tests {
                 req: GemmPlanRequest { kind: GemmKernelKind::LinearCe, ..req48 },
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             }).unwrap();
             assert!(!l48.uses_tma && l48.formal_abi.tma_expectations.is_empty());
             // Contrast: `tile_n=192` keeps legal `B64` TMA descriptor contract (`64B` atoms).
@@ -5798,7 +5807,7 @@ mod tests {
             l_req.m = 128;
             l_req.n = 256;
             l_req.k = 65;
-            let kl = emit_linear_ce_fwd_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: l_req, round_logits: false, emit_best: false }).unwrap();
+            let kl = emit_linear_ce_fwd_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: l_req, round_logits: false, emit_best: false, keep_oob_logsumexp: false }).unwrap();
             assert!(!kl.uses_tma && kl.tmem_columns == 0);
             // `accurate=true` switches LinearCe forward & merge from `.ftz.` to IEEE-subnormal `ex2`/`lg2`.
             assert!(kl.ptx_text.contains("ex2.approx.ftz.f32"));
@@ -5807,18 +5816,165 @@ mod tests {
                 req: GemmPlanRequest { accurate: true, ..l_req },
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             }).unwrap();
             assert!(kl_acc.ptx_text.contains("ex2.approx.f32"));
             assert!(!kl_acc.ptx_text.contains("ex2.approx.ftz.f32"));
             // `LinearCeMerge` rejects `has_bias` and `round_logits`.
             let m_req = GemmPlanRequest { kind: GemmKernelKind::LinearCeMerge, ..l_req };
-            assert!(emit_linear_ce_merge_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: m_req, round_logits: true, emit_best: false }).is_err());
+            assert!(emit_linear_ce_merge_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: m_req, round_logits: true, emit_best: false, keep_oob_logsumexp: false }).is_err());
             assert!(emit_linear_ce_merge_ptx(LinearCeSpec {
                 target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest { epilogue: GemmEpilogue::Bias, ..m_req },
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             }).is_err());
+        }
+    }
+
+    #[test]
+    fn behavioral_witness_v015_linear_ce_oob_lse_and_dense_4096_2cta_256x256_clc() {
+        use crate::codegen::rows::ptx_eval::{ParamVal, f32_bytes, read_f32s, run_ptx_grid, s32_bytes};
+
+        // 1. LinearCeMerge `keep_oob_logsumexp=true` vs `false` on out-of-range targets `-1` and `V`.
+        let m_req = GemmPlanRequest {
+            kind: GemmKernelKind::LinearCeMerge,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 3,
+            n: 100,
+            k: 128,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: false,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: true,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+        };
+        let k_zero = emit_linear_ce_merge_ptx(LinearCeSpec {
+            target_sm: TargetSm::Sm103a,
+            req: m_req,
+            round_logits: false,
+            emit_best: false,
+            keep_oob_logsumexp: false,
+        })
+        .unwrap();
+        let k_lse = emit_linear_ce_merge_ptx(LinearCeSpec {
+            target_sm: TargetSm::Sm103a,
+            req: m_req,
+            round_logits: false,
+            emit_best: false,
+            keep_oob_logsumexp: true,
+        })
+        .unwrap();
+        // Forward rejects `keep_oob_logsumexp=true`.
+        assert!(emit_linear_ce_fwd_ptx(LinearCeSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest { kind: GemmKernelKind::LinearCe, ..m_req },
+            round_logits: false,
+            emit_best: false,
+            keep_oob_logsumexp: true,
+        }).is_err());
+
+        // 1 tile, 3 rows: row 0 valid target=5 (`tsum=1.5`), row 1 target=-1 (`tsum=0`), row 2 target=100 (`tsum=0`).
+        let run_merge = |k: &GeneratedKernel| {
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [1, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_in_m", ParamVal::Buf(0)),
+                    ("p_in_l", ParamVal::Buf(1)),
+                    ("p_in_t", ParamVal::Buf(2)),
+                    ("p_in_r", ParamVal::Buf(3)),
+                    ("p_targets", ParamVal::Buf(4)),
+                    ("p_loss", ParamVal::Buf(5)),
+                    ("p_peak", ParamVal::Buf(6)),
+                    ("p_l", ParamVal::Buf(7)),
+                    ("p_rest", ParamVal::Buf(8)),
+                    ("p_col_tiles", ParamVal::U32(1)),
+                    ("p_m", ParamVal::U32(3)),
+                    ("p_v", ParamVal::U32(100)),
+                ],
+                vec![
+                    f32_bytes(&[2.0, 3.0, 4.0]),
+                    f32_bytes(&[2.0, 4.0, 8.0]),
+                    f32_bytes(&[1.5, 0.0, 0.0]),
+                    f32_bytes(&[1.0, 4.0, 8.0]),
+                    s32_bytes(&[5, -1, 100]),
+                    vec![0u8; 12],
+                    vec![0u8; 12],
+                    vec![0u8; 12],
+                    vec![0u8; 12],
+                ],
+            );
+            read_f32s(&res.buffers[5])
+        };
+        let loss_zero = run_merge(&k_zero);
+        let loss_lse = run_merge(&k_lse);
+        let exp0 = 2.0 + 2.0f32.ln() - 1.5;
+        let exp1 = 3.0 + 4.0f32.ln();
+        let exp2 = 4.0 + 8.0f32.ln();
+        assert!((loss_zero[0] - exp0).abs() < 1e-4);
+        assert_eq!(loss_zero[1], 0.0);
+        assert_eq!(loss_zero[2], 0.0);
+        assert!((loss_lse[0] - exp0).abs() < 1e-4);
+        assert!((loss_lse[1] - exp1).abs() < 1e-4, "got {} exp {exp1}", loss_lse[1]);
+        assert!((loss_lse[2] - exp2).abs() < 1e-4, "got {} exp {exp2}", loss_lse[2]);
+
+        // 2. Dense 4096-class B300 `sm103a` BF16 (fwd/dX/dW) auto-derives 2-CTA `256x256x64`
+        //    with double-buffered TMEM (`turns=2, 512 cols`) and supports 2-CTA persistent CLC!
+        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for (m, n, k, clc) in [
+            (4096, 4096, 4096, false),
+            (8192, 4096, 4096, false),
+            (4096, 4096, 4096, true),
+            (12288, 4096, 12288, true),
+        ] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m,
+                n,
+                k,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: true,
+                uses_clc: clc,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+            };
+            let plan = derive_gemm_plan(req, b300).unwrap();
+            assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (256, 256, 64));
+            assert!(plan.uses_cta_group_2 && plan.cluster_ctas == 2);
+            assert_eq!(plan.tmem_turns, 2);
+            assert_eq!(plan.tmem_columns, 512);
+            assert_eq!(plan.uses_clc, clc);
+            let gen = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req }).unwrap();
+            if clc {
+                assert!(gen.ptx_text.contains(
+                    "clusterlaunchcontrol.try_cancel.async.shared::cluster.mbarrier::complete_tx::bytes.multicast::cluster::all.b128"
+                ));
+            }
         }
     }
 }

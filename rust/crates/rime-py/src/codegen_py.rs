@@ -1247,6 +1247,12 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     format="mxfp8",
     transpose=false,
     tiled_scales=false,
+    dual_orientation=false,
+    tiled_scales_col=false,
+    batched=false,
+    has_live=false,
+    rounded_to=None,
+    dynamic_tensor_scale=false,
     fused_gated_swiglu=false,
     keep_activation=false,
     accurate=false,
@@ -1261,6 +1267,12 @@ fn codegen_emit_block_quantize_ptx<'py>(
     format: &str,
     transpose: bool,
     tiled_scales: bool,
+    dual_orientation: bool,
+    tiled_scales_col: bool,
+    batched: bool,
+    has_live: bool,
+    rounded_to: Option<&str>,
+    dynamic_tensor_scale: bool,
     fused_gated_swiglu: bool,
     keep_activation: bool,
     accurate: bool,
@@ -1272,12 +1284,22 @@ fn codegen_emit_block_quantize_ptx<'py>(
         "nvfp4" => BlockQuantFormat::NvFp4,
         other => return Err(val_err(format!("unknown BlockQuantFormat {other:?}"))),
     };
+    let rt = match rounded_to {
+        Some(s) => Some(parse_io_dtype(s)?),
+        None => None,
+    };
     let spec = BlockQuantizeSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: parse_io_dtype(io_dtype)?,
         format: fmt,
         transpose,
         tiled_scales,
+        dual_orientation,
+        tiled_scales_col,
+        batched,
+        has_live,
+        rounded_to: rt,
+        dynamic_tensor_scale,
         fused_gated_swiglu,
         keep_activation,
         accurate,
@@ -1843,6 +1865,7 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     has_bias=false,
     round_logits=false,
     emit_best=false,
+    keep_oob_logsumexp=false,
     merge=false,
     uses_pdl=false,
     accurate=false,
@@ -1861,6 +1884,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
     has_bias: bool,
     round_logits: bool,
     emit_best: bool,
+    keep_oob_logsumexp: bool,
     merge: bool,
     uses_pdl: bool,
     accurate: bool,
@@ -1871,6 +1895,11 @@ fn codegen_emit_linear_ce_ptx<'py>(
     if merge && (has_bias || round_logits) {
         return Err(val_err(
             "linear_ce merge=True does not accept has_bias or round_logits",
+        ));
+    }
+    if !merge && keep_oob_logsumexp {
+        return Err(val_err(
+            "linear_ce keep_oob_logsumexp=True is only supported for merge=True",
         ));
     }
     let req = build_gemm_plan_request(
@@ -1900,6 +1929,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
         req,
         round_logits,
         emit_best,
+        keep_oob_logsumexp,
     };
     let generated = if merge {
         emit_linear_ce_merge_ptx(spec)
@@ -2178,6 +2208,7 @@ fn codegen_plan_attention_launch<'py>(
     direct=false,
     io_dtype="bf16",
     page_size=0,
+    kv_head_major_pages=false,
     mask="causal",
     window_size=0,
     softcap=false,
@@ -2202,6 +2233,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
     direct: bool,
     io_dtype: &str,
     page_size: u32,
+    kv_head_major_pages: bool,
     mask: &str,
     window_size: u32,
     softcap: bool,
@@ -2246,6 +2278,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_stages: 0,
             requested_splits,
         },
+        kv_head_major_pages,
     };
     let generated = if merge {
         emit_flash_decode_merge_ptx(spec)
@@ -2982,6 +3015,8 @@ fn codegen_emit_row_chain_ptx<'py>(
     io_dtype="bf16",
     emit_indices=false,
     emit_values=false,
+    has_keep=false,
+    mask_output=false,
     uses_pdl=false,
     threads_per_block=0,
 ))]
@@ -2993,6 +3028,8 @@ fn codegen_emit_top_k_mask_ptx<'py>(
     io_dtype: &str,
     emit_indices: bool,
     emit_values: bool,
+    has_keep: bool,
+    mask_output: bool,
     uses_pdl: bool,
     threads_per_block: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -3002,6 +3039,8 @@ fn codegen_emit_top_k_mask_ptx<'py>(
         top_k,
         emit_indices,
         emit_values,
+        has_keep,
+        mask_output,
         uses_pdl,
         threads_per_block,
     };

@@ -1876,6 +1876,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 2,
             },
+            kv_head_major_pages: false,
         };
         let emitted = emit_flash_decode_split_kv_ptx(spec).expect("non-paged decode");
         assert_eq!(emitted.formal_abi.scalar_rules[9], ScalarParamRule::Fixed(0));

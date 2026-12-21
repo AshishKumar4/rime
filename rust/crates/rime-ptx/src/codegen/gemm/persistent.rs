@@ -1739,11 +1739,25 @@ fn build_stage4_blackwell_tcgen05(
         body.push("L_TILE_NEXT:".into());
     }
     if plan.uses_clc {
-        body.push("bar.sync 0;".into());
-        body.push("@!%p_t0 bra L_CLC_WAIT;".into());
-        body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_bar], 16;".into());
-        body.push("clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r_clc_buf], [%r_clc_bar];".into());
-        body.push("L_CLC_WAIT:".into());
+        if cta_group == 2 {
+            body.push("barrier.cluster.arrive.release.aligned;".into());
+            body.push("barrier.cluster.wait.acquire.aligned;".into());
+            body.push("@!%p_t0 bra L_CLC_SYNC;".into());
+            body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_bar], 16;".into());
+            body.push("L_CLC_SYNC:".into());
+            body.push("barrier.cluster.arrive.release.aligned;".into());
+            body.push("barrier.cluster.wait.acquire.aligned;".into());
+            body.push("and.pred %p_issue, %p_t0, %p_leader;".into());
+            body.push("@!%p_issue bra L_CLC_WAIT;".into());
+            body.push("clusterlaunchcontrol.try_cancel.async.shared::cluster.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r_clc_buf], [%r_clc_bar];".into());
+            body.push("L_CLC_WAIT:".into());
+        } else {
+            body.push("bar.sync 0;".into());
+            body.push("@!%p_t0 bra L_CLC_WAIT;".into());
+            body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_bar], 16;".into());
+            body.push("clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r_clc_buf], [%r_clc_bar];".into());
+            body.push("L_CLC_WAIT:".into());
+        }
         body.push("L_CLC_SPIN:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_clc_bar], %r_clc_par;".into());
         body.push("@!%p_wait bra L_CLC_SPIN;".into());

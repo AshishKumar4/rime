@@ -108,6 +108,7 @@ pub struct Stage4AttentionPlan {
     pub head_dim: u32,
     pub value_dim: u32,
     pub page_size: u32,
+    pub kv_head_major_pages: bool,
     pub mask: AttentionMask,
     pub softcap: bool,
     pub has_sinks: bool,
@@ -167,6 +168,7 @@ impl Stage4AttentionPlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
+                    kv_head_major_pages: self.kv_head_major_pages,
                 },
                 facts,
             ),
@@ -175,6 +177,7 @@ impl Stage4AttentionPlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
+                    kv_head_major_pages: false,
                 },
                 facts,
             ),
@@ -183,6 +186,7 @@ impl Stage4AttentionPlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
+                    kv_head_major_pages: self.kv_head_major_pages,
                 },
                 facts,
             ),
@@ -232,6 +236,7 @@ impl Stage4AttentionPlan {
                     || self.num_kv_heads != 1
                     || self.head_dim != self.value_dim
                     || self.page_size != 0
+                    || self.kv_head_major_pages
                     || self.mask != AttentionMask::Full
                     || self.softcap
                     || self.has_sinks
@@ -249,9 +254,12 @@ impl Stage4AttentionPlan {
                 Ok(())
             }
             Stage4AttentionKind::DecodeSplitKv => {
-                if self.has_doc_ids || self.requested_splits > ATTENTION_MAX_KV_SPLITS {
+                if self.has_doc_ids
+                    || self.requested_splits > ATTENTION_MAX_KV_SPLITS
+                    || (self.kv_head_major_pages && self.page_size == 0)
+                {
                     return Err(XlaError::Wire(
-                        "DecodeSplitKv plan carries invalid doc_ids or requested_splits".into(),
+                        "DecodeSplitKv plan carries invalid doc_ids, page layout, or requested_splits".into(),
                     ));
                 }
                 validate_attention_scale_softcap_bits(
@@ -261,9 +269,12 @@ impl Stage4AttentionPlan {
                 )
             }
             Stage4AttentionKind::DecodeDirect => {
-                if self.has_doc_ids || self.requested_splits != 1 {
+                if self.has_doc_ids
+                    || self.requested_splits != 1
+                    || (self.kv_head_major_pages && self.page_size == 0)
+                {
                     return Err(XlaError::Wire(
-                        "DecodeDirect plan requires has_doc_ids=false and requested_splits=1".into(),
+                        "DecodeDirect plan requires has_doc_ids=false, requested_splits=1, and page_size>0 when kv_head_major_pages=true".into(),
                     ));
                 }
                 validate_attention_scale_softcap_bits(
@@ -273,7 +284,7 @@ impl Stage4AttentionPlan {
                 )
             }
             Stage4AttentionKind::QsaForward | Stage4AttentionKind::QsaBackward => {
-                if self.page_size != 0 || self.requested_splits != 0 {
+                if self.page_size != 0 || self.kv_head_major_pages || self.requested_splits != 0 {
                     return Err(XlaError::Wire(
                         "QSA attention plan carries unsupported decode-only fields".into(),
                     ));
@@ -304,6 +315,7 @@ impl Stage4AttentionPlan {
         out.extend_from_slice(&self.head_dim.to_le_bytes());
         out.extend_from_slice(&self.value_dim.to_le_bytes());
         out.extend_from_slice(&self.page_size.to_le_bytes());
+        out.push(u8::from(self.kv_head_major_pages));
         out.push(mask_tag);
         out.extend_from_slice(&window_size.to_le_bytes());
         out.push(u8::from(self.softcap));
@@ -341,6 +353,7 @@ impl Stage4AttentionPlan {
         let head_dim = cur.read_u32()?;
         let value_dim = cur.read_u32()?;
         let page_size = cur.read_u32()?;
+        let kv_head_major_pages = cur.read_bool()?;
         let mask_tag = cur.read_u8()?;
         let window_size = cur.read_u32()?;
         let mask = attention_mask_from_wire(mask_tag, window_size)?;
@@ -372,6 +385,7 @@ impl Stage4AttentionPlan {
             head_dim,
             value_dim,
             page_size,
+            kv_head_major_pages,
             mask,
             softcap,
             has_sinks,
@@ -436,6 +450,10 @@ fn build_attention_plan(
             let (softcap, scale_log2e_bits, softcap_val_bits) =
                 parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
             let page_size = attrs.take_u32("page_size", 0)?;
+            let kv_head_major_pages = attrs.take_bool("kv_head_major_pages", false)?;
+            if kv_head_major_pages && page_size == 0 {
+                return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
+            }
             let has_sinks = attrs.take_bool("has_sinks", false)?;
             let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
             let requested_splits = if is_direct {
@@ -475,6 +493,11 @@ fn build_attention_plan(
                 req.operands[1].dims[1]
             };
 
+            let num_kv_heads_raw = if kv_head_major_pages {
+                req.operands[1].dims[0]
+            } else {
+                req.operands[1].dims[2]
+            };
             let (
                 Ok(batch),
                 Ok(seq_q),
@@ -488,7 +511,7 @@ fn build_attention_plan(
                 positive_u32_dim(req.operands[0].dims[1], "seq_q"),
                 positive_u32_dim(req.operands[0].dims[2], "num_q_heads"),
                 positive_u32_dim(req.operands[0].dims[3], "head_dim"),
-                positive_u32_dim(req.operands[1].dims[2], "num_kv_heads"),
+                positive_u32_dim(num_kv_heads_raw, "num_kv_heads"),
                 positive_u32_dim(req.operands[2].dims[3], "value_dim"),
                 positive_u32_dim(seq_kv_raw, "seq_kv"),
             )
@@ -512,6 +535,7 @@ fn build_attention_plan(
                 head_dim,
                 value_dim,
                 page_size,
+                kv_head_major_pages,
                 mask,
                 softcap,
                 has_sinks,
@@ -570,6 +594,7 @@ fn build_attention_plan(
                 head_dim: dv,
                 value_dim: dv,
                 page_size: 0,
+                kv_head_major_pages: false,
                 mask: AttentionMask::Full,
                 softcap: false,
                 has_sinks: false,
@@ -664,6 +689,7 @@ fn build_attention_plan(
                 head_dim,
                 value_dim,
                 page_size: 0,
+                kv_head_major_pages: false,
                 mask,
                 softcap,
                 has_sinks,
@@ -1050,6 +1076,7 @@ mod tests {
                 head_dim: 64,
                 value_dim: 64,
                 page_size: 0,
+                kv_head_major_pages: false,
                 mask: AttentionMask::Causal,
                 softcap: false,
                 has_sinks: false,
@@ -1064,6 +1091,7 @@ mod tests {
                 sm_count: 0,
             }
             .to_plan_request(),
+            kv_head_major_pages: false,
         };
         assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
     }
@@ -1155,9 +1183,9 @@ mod tests {
 
         // Raw-byte wire mutation: corrupting `requested_splits` (`1 -> 2`) on `DecodeDirect`
         // must be rejected by `Stage4AttentionPlan::decode`.
-        // Layout: magic(4)+abi(4)+sm(2)+kind(1)+io(1)+8*u32(32)+mask(1)+win(4)+5*bool(5)+bk(4)=58.
+        // Layout: magic(4)+abi(4)+sm(2)+kind(1)+io(1)+8*u32(32)+hm(1)+mask(1)+win(4)+5*bool(5)+bk(4)=59.
         let mut raw = tc_plan.backend_config.clone();
-        raw[58..62].copy_from_slice(&2u32.to_le_bytes());
+        raw[59..63].copy_from_slice(&2u32.to_le_bytes());
         assert!(Stage4AttentionPlan::decode(&raw).is_err());
 
         // 3. QSA `requested_block_kv` round-trips through RXA4 (32 -> TC grid `[1, 2, 8]`,
@@ -1254,15 +1282,49 @@ mod tests {
             },
         ] {
             assert!(bad_merge.encode().is_err());
-            // Also verify raw-byte decode rejection on over-cap splits (`offset 58`).
+            // Also verify raw-byte decode rejection on over-cap splits (`offset 59`).
             if bad_merge.requested_splits > ATTENTION_MAX_KV_SPLITS {
                 let mut raw_m = merge_plan.backend_config.clone();
-                raw_m[58..62].copy_from_slice(&(ATTENTION_MAX_KV_SPLITS + 1).to_le_bytes());
+                raw_m[59..63].copy_from_slice(&(ATTENTION_MAX_KV_SPLITS + 1).to_le_bytes());
                 assert!(Stage4AttentionPlan::decode(&raw_m).is_err());
                 bad_merge.kind = Stage4AttentionKind::DecodeSplitKv;
                 bad_merge.scale_log2e_bits = (0.125_f32 * std::f32::consts::LOG2_E).to_bits();
                 assert!(bad_merge.encode().is_err());
             }
         }
+
+        // 5. Head-major paged decode `[Hkv, num_pages, page_size, D]` round-trip & contiguous rejection.
+        let hm_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
+                tensor(Dtype::Bf16, &[2, 32, 16, 128], false),
+                tensor(Dtype::Bf16, &[2, 32, 16, 128], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::S32, &[2, 16], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 16, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("page_size".into(), AttrValue::I64(16)),
+                ("kv_head_major_pages".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(hm_plan) = plan_region(&hm_req).unwrap() else {
+            panic!("expected head-major paged direct decode accepted");
+        };
+        let dec_hm = Stage4AttentionPlan::decode(&hm_plan.backend_config).unwrap();
+        assert!(dec_hm.kv_head_major_pages);
+        assert_eq!(dec_hm.encode().unwrap(), hm_plan.backend_config);
+        let mut bad_hm = dec_hm;
+        bad_hm.page_size = 0;
+        assert!(bad_hm.encode().is_err());
     }
 }

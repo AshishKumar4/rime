@@ -279,6 +279,7 @@ pub struct Stage4GemmPlan {
     pub requested_splits: u32,
     pub round_logits: bool,
     pub emit_best: bool,
+    pub keep_oob_logsumexp: bool,
 }
 
 impl Stage4GemmPlan {
@@ -310,6 +311,7 @@ impl Stage4GemmPlan {
                     || self.requested_splits != 0
                     || self.round_logits
                     || self.emit_best
+                    || self.keep_oob_logsumexp
                 {
                     return Err("GEMM plan carries GEMV/LinearCe-only fields".into());
                 }
@@ -333,6 +335,7 @@ impl Stage4GemmPlan {
                     || self.requested_splits != 0
                     || self.round_logits
                     || self.emit_best
+                    || self.keep_oob_logsumexp
                 {
                     return Err("grouped GEMM plan carries GEMV/LinearCe-only fields".into());
                 }
@@ -364,7 +367,7 @@ impl Stage4GemmPlan {
                 {
                     return Err("SplitKGemv plan has invalid gather_mode/groups combination".into());
                 }
-                if self.round_logits || self.emit_best {
+                if self.round_logits || self.emit_best || self.keep_oob_logsumexp {
                     return Err("SplitKGemv plan carries LinearCe-only fields".into());
                 }
                 if self.round_pre_act && !self.req.epilogue.is_gated_packed() {
@@ -433,6 +436,7 @@ impl Stage4GemmPlan {
                     || self.req.uses_clc
                     || self.round_pre_act
                     || self.requested_splits != 0
+                    || self.keep_oob_logsumexp
                 {
                     return Err("LinearCe plan carries unsupported fields".into());
                 }
@@ -513,6 +517,7 @@ impl Stage4GemmPlan {
                     req: self.req,
                     round_logits: self.round_logits,
                     emit_best: self.emit_best,
+                    keep_oob_logsumexp: false,
                 },
                 facts,
             ),
@@ -522,6 +527,7 @@ impl Stage4GemmPlan {
                     req: self.req,
                     round_logits: false,
                     emit_best: self.emit_best,
+                    keep_oob_logsumexp: self.keep_oob_logsumexp,
                 },
                 facts,
             ),
@@ -583,6 +589,7 @@ impl Stage4GemmPlan {
             GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
                 out.push(u8::from(self.round_logits));
                 out.push(u8::from(self.emit_best));
+                out.push(u8::from(self.keep_oob_logsumexp));
             }
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {}
         }
@@ -621,25 +628,28 @@ impl Stage4GemmPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let (io_dtype, round_pre_act, requested_splits, round_logits, emit_best) = match kind {
-            GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
-                io_dtype_from_u8(cur.read_u8()?)?,
-                cur.read_bool()?,
-                cur.read_u32()?,
-                false,
-                false,
-            ),
-            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
-                ReductionIoDType::F32,
-                false,
-                0,
-                cur.read_bool()?,
-                cur.read_bool()?,
-            ),
-            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
-                (ReductionIoDType::F32, false, 0, false, false)
-            }
-        };
+        let (io_dtype, round_pre_act, requested_splits, round_logits, emit_best, keep_oob_logsumexp) =
+            match kind {
+                GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
+                    io_dtype_from_u8(cur.read_u8()?)?,
+                    cur.read_bool()?,
+                    cur.read_u32()?,
+                    false,
+                    false,
+                    false,
+                ),
+                GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
+                    ReductionIoDType::F32,
+                    false,
+                    0,
+                    cur.read_bool()?,
+                    cur.read_bool()?,
+                    cur.read_bool()?,
+                ),
+                GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+                    (ReductionIoDType::F32, false, 0, false, false, false)
+                }
+            };
         cur.finish()?;
         let plan = Self {
             target_sm,
@@ -673,6 +683,7 @@ impl Stage4GemmPlan {
             requested_splits,
             round_logits,
             emit_best,
+            keep_oob_logsumexp,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -972,6 +983,7 @@ fn build_gemm_plan(
                 requested_splits: 0,
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1146,6 +1158,7 @@ fn build_gemm_plan(
                 requested_splits,
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1283,6 +1296,7 @@ fn build_gemm_plan(
                 requested_splits: inferred_splits,
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             }
         }
         GemmKernelKind::LinearCe => {
@@ -1352,6 +1366,7 @@ fn build_gemm_plan(
                 requested_splits: 0,
                 round_logits,
                 emit_best,
+                keep_oob_logsumexp: false,
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -1367,6 +1382,7 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce_merge vocab_size must be positive".into()));
             }
             let emit_best = attrs.take_bool("emit_best", req.results.len() == 5)?;
+            let keep_oob_logsumexp = attrs.take_bool("keep_oob_logsumexp", false)?;
             let accurate = attrs.take_bool("accurate", false)?;
             let Ok(m) = positive_u32_dim(req.operands[0].dims[1], "M") else {
                 return Ok(Err("rime.linear_ce_merge M exceeds u32 or is zero".into()));
@@ -1403,6 +1419,7 @@ fn build_gemm_plan(
                 requested_splits: 0,
                 round_logits: false,
                 emit_best,
+                keep_oob_logsumexp,
             }
         }
     };
@@ -2225,5 +2242,36 @@ mod tests {
         let mut bad_lce_merge_bias = Stage4GemmPlan::decode(&lce_m_plan.backend_config).unwrap();
         bad_lce_merge_bias.req.epilogue = GemmEpilogue::Bias;
         assert!(Stage4GemmPlan::decode(&bad_lce_merge_bias.encode()).is_err());
+
+        // `keep_oob_logsumexp=true` accepted on LinearCeMerge, rejected on LinearCe forward.
+        let (lce_oob_plan, lce_oob) = plan_and_compile(
+            COMPOSITE_LINEAR_CE_MERGE,
+            b300,
+            vec![
+                tensor(Dtype::F32, &[16, 128], false),
+                tensor(Dtype::F32, &[16, 128], false),
+                tensor(Dtype::F32, &[16, 128], false),
+                tensor(Dtype::F32, &[16, 128], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+            ],
+            vec![
+                ("vocab_size".into(), AttrValue::I64(2048)),
+                ("keep_oob_logsumexp".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(lce_oob.entry_symbol.contains("_oob_lse"));
+        let dec_oob = Stage4GemmPlan::decode(&lce_oob_plan.backend_config).unwrap();
+        assert!(dec_oob.keep_oob_logsumexp);
+        assert_eq!(dec_oob.encode(), lce_oob_plan.backend_config);
+        let mut bad_lce_fwd_oob = Stage4GemmPlan::decode(&lce_plan.backend_config).unwrap();
+        bad_lce_fwd_oob.keep_oob_logsumexp = true;
+        assert!(Stage4GemmPlan::decode(&bad_lce_fwd_oob.encode()).is_err());
     }
 }

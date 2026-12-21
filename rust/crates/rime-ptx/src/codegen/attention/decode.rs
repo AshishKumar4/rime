@@ -55,6 +55,10 @@ pub struct FlashDecodeSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
     pub req: AttentionPlanRequest,
+    /// When `true` with `req.page_size > 0`, reads head-major paged KV pools
+    /// `[Hkv, num_pages, page_size, D]` directly without transposing (otherwise reads
+    /// page-major `[num_pages, page_size, Hkv, D]`).
+    pub kv_head_major_pages: bool,
 }
 
 /// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`%r_v0..%r_v3`) into FP32
@@ -199,12 +203,16 @@ fn emit_flash_decode_core(
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let is_paged = plan.page_size > 0;
+    if spec.kv_head_major_pages && !is_paged {
+        return Err(AttentionPlanError::InvalidPageAlignment);
+    }
     let mask_tag = attention_mask_tag(req.mask);
     let mode_tag = if is_direct { "direct" } else { "split" };
     let tc_tag = if plan.uses_tensor_core { "_tc" } else { "" };
+    let hm_tag = if spec.kv_head_major_pages { "_hm" } else { "" };
 
     let kernel_name = format!(
-        "rime_attn_decode_{mode_tag}{tc_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}_{}",
+        "rime_attn_decode_{mode_tag}{tc_tag}{hm_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         req.num_kv_heads,
         plan.gqa_ratio,
@@ -252,23 +260,41 @@ fn emit_flash_decode_core(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [
-                if is_paged { d_any } else { eq_b },
-                if is_paged { DimConstraint::Fixed(plan.page_size) } else { d_any },
-                DimConstraint::Fixed(req.num_kv_heads),
-                eq_dqk,
-            ],
+            dims: if is_paged && spec.kv_head_major_pages {
+                [
+                    DimConstraint::Fixed(req.num_kv_heads),
+                    d_any,
+                    DimConstraint::Fixed(plan.page_size),
+                    eq_dqk,
+                ]
+            } else {
+                [
+                    if is_paged { d_any } else { eq_b },
+                    if is_paged { DimConstraint::Fixed(plan.page_size) } else { d_any },
+                    DimConstraint::Fixed(req.num_kv_heads),
+                    eq_dqk,
+                ]
+            },
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [
-                if is_paged { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { eq_b },
-                DimConstraint::EqArgDim { arg: 1, dim: 1 },
-                DimConstraint::Fixed(req.num_kv_heads),
-                DimConstraint::Fixed(req.value_dim),
-            ],
+            dims: if is_paged && spec.kv_head_major_pages {
+                [
+                    DimConstraint::Fixed(req.num_kv_heads),
+                    DimConstraint::EqArgDim { arg: 1, dim: 1 },
+                    DimConstraint::Fixed(plan.page_size),
+                    DimConstraint::Fixed(req.value_dim),
+                ]
+            } else {
+                [
+                    if is_paged { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { eq_b },
+                    DimConstraint::EqArgDim { arg: 1, dim: 1 },
+                    DimConstraint::Fixed(req.num_kv_heads),
+                    DimConstraint::Fixed(req.value_dim),
+                ]
+            },
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
@@ -384,13 +410,21 @@ fn emit_flash_decode_core(
         } else {
             ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
         },
-        ScalarParamRule::EqArgDim { arg: 1, dim: 1 },
+        if is_paged && spec.kv_head_major_pages {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 2 }
+        } else {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 1 }
+        },
         if is_paged {
             ScalarParamRule::EqArgDim { arg: 4, dim: 1 }
         } else {
             ScalarParamRule::Fixed(0)
         },
-        ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
+        if is_paged && spec.kv_head_major_pages {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 1 }
+        } else {
+            ScalarParamRule::EqArgDim { arg: 1, dim: 0 }
+        },
         ScalarParamRule::Any,
         ScalarParamRule::Any,
     ]);
@@ -717,11 +751,17 @@ fn build_vec_gqa_decode_kernel(
         body.push("@%p_tmp bra L_KV_NEXT;".into());
         body.push("setp.ge.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into());
         body.push("@%p_tmp bra L_KV_NEXT;".into());
-        body.push(format!("mad.lo.u32 %r_kv_row, %r_phys_pg, {pg}, %r_poff;"));
+        if spec.kv_head_major_pages {
+            body.push("mad.lo.u32 %r_kv_row, %r_hkv, %r_num_pg, %r_phys_pg;".into());
+            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {pg}, %r_poff;"));
+        } else {
+            body.push(format!("mad.lo.u32 %r_kv_row, %r_phys_pg, {pg}, %r_poff;"));
+            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
+        }
     } else {
         body.push("mad.lo.u32 %r_kv_row, %r_b, %r_kv_str, %r_k;".into());
+        body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
     }
-    body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
     body.push(format!("mul.wide.u32 %rd_krow, %r_kv_row, {};", dqk * elem_bytes));
     body.push("add.u64 %rd_krow, %rd_k, %rd_krow;".into());
     body.push(format!("mul.wide.u32 %rd_vrow, %r_kv_row, {};", dv * elem_bytes));
@@ -1029,6 +1069,7 @@ fn emit_stage_decode_kv_tile(
     h_kv: u32,
     is_paged: bool,
     page_size: u32,
+    kv_head_major_pages: bool,
     core_matrix: bool,
     threads: u32,
 ) {
@@ -1087,11 +1128,17 @@ fn emit_stage_decode_kv_tile(
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
         body.push("setp.lt.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into());
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
-        body.push(format!("mad.lo.u32 %r_kv_row, %r_phys_pg, {page_size}, %r_poff;"));
+        if kv_head_major_pages {
+            body.push("mad.lo.u32 %r_kv_row, %r_hkv, %r_num_pg, %r_phys_pg;".into());
+            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {page_size}, %r_poff;"));
+        } else {
+            body.push(format!("mad.lo.u32 %r_kv_row, %r_phys_pg, {page_size}, %r_poff;"));
+            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
+        }
     } else {
         body.push("mad.lo.u32 %r_kv_row, %r_b, %r_kv_str, %r_k;".into());
+        body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
     }
-    body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
     body.push("L_KV_ADDR_OK:".into());
     body.push("selp.u32 %r_kv_row, %r_kv_row, 0, %p_kin;".into());
     body.push("selp.u32 %r_src_sz, 16, 0, %p_kin;".into());
@@ -1336,6 +1383,7 @@ fn build_tc_gqa_decode_kernel(
         h_kv,
         is_paged,
         plan.page_size,
+        spec.kv_head_major_pages,
         core_matrix,
         threads,
     );
@@ -1980,6 +2028,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
 ) -> Result<GeneratedKernel, AttentionPlanError> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeMerge)
         || facts.target_sm != spec.target_sm
+        || spec.kv_head_major_pages
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }

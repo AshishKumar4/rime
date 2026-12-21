@@ -550,6 +550,19 @@ impl Smem {
         }
     }
 
+    fn atomic_add_u32(&mut self, addr: u32, delta: u32) -> u32 {
+        let off = self.check_off(addr, 4);
+        let cur = u32::from_le_bytes([
+            self.bytes[off],
+            self.bytes[off + 1],
+            self.bytes[off + 2],
+            self.bytes[off + 3],
+        ]);
+        let next = cur.wrapping_add(delta);
+        self.bytes[off..off + 4].copy_from_slice(&next.to_le_bytes());
+        cur
+    }
+
     fn warp_barrier(&mut self, warp: usize) {
         for (w, rs) in self.writer.iter_mut().zip(self.readers.iter_mut()) {
             if let Some(writer_tid) = *w
@@ -715,6 +728,7 @@ fn run_ptx_grid_3d_with_opts(
                         if inst.op == "bar.sync"
                             || inst.op == "bar.warp.sync"
                             || inst.op.starts_with("shfl.sync.")
+                            || inst.op == "vote.sync.ballot.b32"
                             || inst.op.starts_with("ldmatrix.sync.")
                             || inst.op.starts_with("mma.sync.")
                             || inst.op.starts_with("setmaxnreg.")
@@ -953,6 +967,25 @@ fn run_ptx_grid_3d_with_opts(
                                         let bits = states[lo + lane].get(sreg, tid_u, cx, cy, grid[0]) as u32;
                                         astate.tmem[row * astate.tmem_cols + col0 + i] = f32::from_bits(bits);
                                     }
+                                    states[lo + lane].pc += 1;
+                                }
+                                warp_resolved = true;
+                            } else if inst.op == "vote.sync.ballot.b32" {
+                                let mut mask = 0u32;
+                                for lane in 0..32 {
+                                    let p = states[lo + lane].get(
+                                        &inst.args[1],
+                                        (lo + lane) as u32,
+                                        cx,
+                                        cy,
+                                        grid[0],
+                                    ) != 0;
+                                    if p {
+                                        mask |= 1u32 << lane;
+                                    }
+                                }
+                                for lane in 0..32 {
+                                    states[lo + lane].set(&inst.args[0], mask as u64);
                                     states[lo + lane].pc += 1;
                                 }
                                 warp_resolved = true;
@@ -1762,6 +1795,21 @@ fn exec_scalar(
         "rcp.approx.ftz.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx)),
         "ex2.approx.f32" | "ex2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).exp2()),
         "lg2.approx.f32" | "lg2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).log2()),
+        "atom.shared.add.u32" => {
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
+            let delta = st.get(&a[2], t, cx, cy, nx) as u32;
+            let old = smem.atomic_add_u32(addr, delta);
+            st.set(&a[0], old as u64);
+        }
+        "popc.b32" => {
+            let x = st.get(&a[1], t, cx, cy, nx) as u32;
+            st.set(&a[0], x.count_ones() as u64);
+        }
+        "shr.u64" => {
+            let x = st.get(&a[1], t, cx, cy, nx);
+            let y = st.get(&a[2], t, cx, cy, nx) as u32;
+            st.set(&a[0], x.wrapping_shr(y));
+        }
         "red.global.add.f32" => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let delta = st.get_f32(&a[1], t, cx, cy, nx);

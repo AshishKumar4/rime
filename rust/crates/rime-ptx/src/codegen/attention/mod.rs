@@ -3315,6 +3315,7 @@ mod tests {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::F16,
                 req: dec_req, // req.dtype is Bf16
+                kv_head_major_pages: false,
             })
             .unwrap_err(),
             AttentionPlanError::UnsupportedDTypeOnTarget
@@ -3381,6 +3382,7 @@ mod tests {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: split_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             assert_eq!(split_k.smem_bytes, split_plan.smem_bytes);
@@ -3403,6 +3405,7 @@ mod tests {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: merge_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             assert_eq!(merge_k.smem_bytes, merge_plan.smem_bytes);
@@ -3464,6 +3467,7 @@ mod tests {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::Bf16,
             req: dec_req,
+            kv_head_major_pages: false,
         })
         .unwrap()
         .module
@@ -3474,6 +3478,7 @@ mod tests {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { mask: AttentionMask::Causal, ..dec_req },
+            kv_head_major_pages: false,
         })
         .unwrap()
         .module
@@ -3484,6 +3489,7 @@ mod tests {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { accurate: true, ..dec_req },
+            kv_head_major_pages: false,
         })
         .unwrap()
         .module
@@ -3538,6 +3544,7 @@ mod tests {
                 kind: AttentionScheduleKind::DecodeSplitKv,
                 ..big_qsa_req
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         // Grid = (B*Hkv=65536, splits=1, Sq=8) -> large product lives on grid.x (<= 2^31 - 1).
@@ -3643,6 +3650,7 @@ mod tests {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { accurate: false, softcap: true, ..dec_req },
+            kv_head_major_pages: false,
         })
         .unwrap();
         assert!(!fast_dec.ptx_text.contains("div.rn.f32"), "fast default decode must avoid div.rn.f32");
@@ -3736,6 +3744,7 @@ mod tests {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
             req: dec_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         let merge_k = emit_flash_decode_merge_ptx(FlashDecodeSpec {
@@ -3745,6 +3754,7 @@ mod tests {
                 kind: AttentionScheduleKind::DecodeMerge,
                 ..dec_req
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
 
@@ -4430,6 +4440,7 @@ mod tests {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: base_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             let dir_res = run_ptx_grid_3d(
@@ -4494,6 +4505,7 @@ mod tests {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: sp_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             let sp_res = run_ptx_grid_3d(
@@ -4536,6 +4548,7 @@ mod tests {
                     kind: AttentionScheduleKind::DecodeMerge,
                     ..sp_req
                 },
+                kv_head_major_pages: false,
             })
             .unwrap();
             let mrg_res = run_ptx_grid(
@@ -4616,6 +4629,7 @@ mod tests {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: mla_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         let mla_res = run_ptx_grid_3d(
@@ -4981,6 +4995,7 @@ mod tests {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: p_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             let q0 = vec![0.0f32; 8 * 64];
@@ -5044,12 +5059,14 @@ mod tests {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: mix_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             let mk = emit_flash_decode_merge_ptx(FlashDecodeSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: AttentionPlanRequest { kind: AttentionScheduleKind::DecodeMerge, ..mix_req },
+                kv_head_major_pages: false,
             })
             .unwrap();
             let k2 = vec![0.0f32; 2 * 8 * 64];
@@ -5151,6 +5168,7 @@ mod tests {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: tc_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             let mk_args = |sq: u64| {
@@ -5220,6 +5238,7 @@ mod tests {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: vec_req,
+                kv_head_major_pages: false,
             })
             .unwrap();
             assert!(
@@ -5373,12 +5392,12 @@ mod tests {
                 assert!(!mg_plan.uses_tensor_core && mg_plan.smem_bytes == 256 && mg_plan.tmem_columns == 0);
 
                 let sk = emit_flash_decode_split_kv_ptx_with_facts(
-                    FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: sp_req },
+                    FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: sp_req, kv_head_major_pages: false },
                     facts_in,
                 )
                 .unwrap();
                 let mk = emit_flash_decode_merge_ptx_with_facts(
-                    FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: mg_req },
+                    FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: mg_req, kv_head_major_pages: false },
                     facts_in,
                 )
                 .unwrap();
@@ -5484,6 +5503,147 @@ mod tests {
                 false,
             );
         }
+    }
+
+    #[test]
+    fn behavioral_witness_kv_head_major_paged_decode_matches_page_major_bit_for_bit() {
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, read_bf16s, read_f32s, run_ptx_grid_3d, s32_bytes,
+        };
+
+        // Test BOTH vector decode (`GQA=2`) AND tensor-core decode (`GQA=8`) on `sm_103a`:
+        // head-major `[Hkv, num_pages, page_size, D]` must produce BIT-FOR-BIT identical
+        // `out` and `lse` as page-major `[num_pages, page_size, Hkv, D]`.
+        let (batch, h_kv, num_pages, page_size, d) = (2usize, 2usize, 6usize, 8usize, 64usize);
+        let max_pages = 3usize;
+        let page_table = vec![2i32, 0, 5, 4, 1, 3];
+        let kv_lens = vec![19i32, 13i32];
+        let k_pm: Vec<f32> = (0..num_pages * page_size * h_kv * d)
+            .map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.0625)
+            .collect();
+        let v_pm: Vec<f32> = (0..num_pages * page_size * h_kv * d)
+            .map(|i| (((i * 7 + 5) % 17) as f32 - 8.0) * 0.0625)
+            .collect();
+        let mut k_hm = vec![0.0f32; h_kv * num_pages * page_size * d];
+        let mut v_hm = vec![0.0f32; h_kv * num_pages * page_size * d];
+        for p in 0..num_pages {
+            for t in 0..page_size {
+                for h in 0..h_kv {
+                    let src = ((p * page_size + t) * h_kv + h) * d;
+                    let dst = ((h * num_pages + p) * page_size + t) * d;
+                    k_hm[dst..dst + d].copy_from_slice(&k_pm[src..src + d]);
+                    v_hm[dst..dst + d].copy_from_slice(&v_pm[src..src + d]);
+                }
+            }
+        }
+
+        for h_q in [4u32, 16u32] {
+            let q: Vec<f32> = (0..batch * (h_q as usize) * d)
+                .map(|i| (((i * 13 + 1) % 23) as f32 - 11.0) * 0.0625)
+                .collect();
+            let req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: batch as u32,
+                seq_q: 1,
+                seq_kv: (max_pages * page_size) as u32,
+                num_q_heads: h_q,
+                num_kv_heads: h_kv as u32,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                page_size: page_size as u32,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let scale_log2e = (1.0f32 / (d as f32).sqrt()) * std::f32::consts::LOG2_E;
+            let k_pm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req,
+                kv_head_major_pages: false,
+            })
+            .unwrap();
+            let k_hm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req,
+                kv_head_major_pages: true,
+            })
+            .unwrap();
+            let run_one = |k: &GeneratedKernel, kv_k: &[f32], kv_v: &[f32]| {
+                run_ptx_grid_3d(
+                    &k.ptx_text,
+                    [(batch * h_kv) as u32, 1, 1],
+                    k.threads_per_block,
+                    k.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)),
+                        ("p_k", ParamVal::Buf(1)),
+                        ("p_v", ParamVal::Buf(2)),
+                        ("p_kv_lens", ParamVal::Buf(3)),
+                        ("p_page_table", ParamVal::Buf(4)),
+                        ("p_po", ParamVal::Buf(5)),
+                        ("p_plse", ParamVal::Buf(6)),
+                        ("p_batch", ParamVal::U32(batch as u32)),
+                        ("p_seq_q", ParamVal::U32(1)),
+                        ("p_kv_stride", ParamVal::U32(page_size as u32)),
+                        ("p_max_pages", ParamVal::U32(max_pages as u32)),
+                        ("p_num_pages", ParamVal::U32(num_pages as u32)),
+                        ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                        ("p_softcap", ParamVal::F32(0.0)),
+                    ],
+                    vec![
+                        bf16_bytes(&q),
+                        bf16_bytes(kv_k),
+                        bf16_bytes(kv_v),
+                        s32_bytes(&kv_lens),
+                        s32_bytes(&page_table),
+                        vec![0u8; batch * (h_q as usize) * d * 2],
+                        vec![0u8; batch * (h_q as usize) * 4],
+                    ],
+                )
+            };
+            let r_pm = run_one(&k_pm_gen, &k_pm, &v_pm);
+            let r_hm = run_one(&k_hm_gen, &k_hm, &v_hm);
+            assert_eq!(read_bf16s(&r_hm.buffers[5]), read_bf16s(&r_pm.buffers[5]), "h_q={h_q} out mismatch");
+            assert_eq!(read_f32s(&r_hm.buffers[6]), read_f32s(&r_pm.buffers[6]), "h_q={h_q} lse mismatch");
+        }
+        // Contiguous decode rejects `kv_head_major_pages=true`.
+        assert!(emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 64,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+            },
+            kv_head_major_pages: true,
+        }).is_err());
     }
 }
 

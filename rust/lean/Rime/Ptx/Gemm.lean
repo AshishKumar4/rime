@@ -2338,13 +2338,13 @@ private theorem derive_gemm_tile_k_spec
     · simp only [hreq, ↓reduceIte]
       have hwrap : ∀ (x : Result (codegen.legalize.NvidiaIsaFamily × U32)),
           x ⦃ _ => True ⦄ → (do let (nif, i) ← x; ok (md, nif, i)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => by simp only [WP.spec_ok])
+        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => WP.spec_ok)
       have hpair : ∀ (x : Result U32),
           x ⦃ _ => True ⦄ → (do let i1 ← x; ok (family, i1)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
+        intro x hx; exact WP.spec_bind hx (fun _ _ => WP.spec_ok)
       have htriple : ∀ (x : Result U32),
           x ⦃ _ => True ⦄ → (do let i ← x; ok (md, family, i)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
+        intro x hx; exact WP.spec_bind hx (fun _ _ => WP.spec_ok)
       cases has_step_scales
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases is_fp4
@@ -2378,7 +2378,7 @@ private theorem derive_gemm_tile_k_spec
               cases family with
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; simp only [WP.spec_ok]
+                apply hwrap; apply hpair; exact WP.spec_ok
               | HopperWgmmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair

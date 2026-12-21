@@ -972,6 +972,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
                 format: BlockQuantFormat::MxFp8,
                 transpose: false,
                 tiled_scales: true,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
                 fused_gated_swiglu: true,
                 keep_activation: true,
                 accurate: false,
@@ -996,6 +1002,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
                 format: BlockQuantFormat::NvFp4,
                 transpose: true,
                 tiled_scales: true,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
                 fused_gated_swiglu: false,
                 keep_activation: false,
                 accurate: false,
@@ -1804,6 +1816,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             },
             round_logits: true,
             emit_best: true,
+            keep_oob_logsumexp: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -1830,6 +1843,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             },
             round_logits: false,
             emit_best: true,
+            keep_oob_logsumexp: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -1936,6 +1950,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                         },
                         round_logits: false,
                         emit_best: true,
+                        keep_oob_logsumexp: false,
                     })
                     .unwrap(),
                 ),
@@ -2012,6 +2027,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 },
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             })
             .unwrap();
             check_clean_cubin(
@@ -2104,6 +2120,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2123,6 +2140,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
                 kind: AttentionScheduleKind::DecodeMerge,
                 ..base_req
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2210,6 +2228,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: mla576_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2342,6 +2361,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: tc_dec_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2360,6 +2380,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
                 kind: AttentionScheduleKind::DecodeSplitKv,
                 ..tc_dec_req
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2453,6 +2474,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
                 requested_stages: 0,
                 requested_splits: 0,
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2777,6 +2799,8 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
             top_k: 100,
             emit_indices: true,
             emit_values: true,
+            has_keep: false,
+            mask_output: false,
             uses_pdl: pdl,
             threads_per_block: 0,
         })

@@ -1158,6 +1158,37 @@ fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
     min_1cta_tn == 0
 }
 
+fn is_dense_2cta_256n(
+    req: GemmPlanRequest,
+    facts: GemmHardwareFacts,
+    eff_m: u32,
+    eff_n: u32,
+    min_1cta_tn: u32,
+) -> bool {
+    if !matches!(req.kind, GemmKernelKind::Dense) || !facts.supports_cta_group_2 {
+        return false;
+    }
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+        || req.epilogue.is_gated_packed()
+        || min_1cta_tn != 0
+    {
+        return false;
+    }
+    if eff_m < 256 || eff_n < 256 {
+        return false;
+    }
+    if is_block_scaled_dense_pairable(req) {
+        return true;
+    }
+    if eff_n < 512 || is_odd_64_dense_m(req) {
+        return false;
+    }
+    let tm = ((eff_m - 1) / 256 + 1) as u64;
+    let tn = ((eff_n - 1) / 256 + 1) as u64;
+    let clusters = (facts.multiprocessors / 2) as u64;
+    clusters > 0 && tm * tn >= clusters
+}
+
 fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u32) -> bool {
     if !matches!(
         req.kind,
@@ -1171,7 +1202,7 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
     if matches!(req.gather_mode, GemmGatherMode::GatheredRows) {
         return false;
     }
-    if req.uses_clc {
+    if req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense) {
         return false;
     }
     if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
@@ -1239,7 +1270,7 @@ fn blackwell_select_raw_tile(
         )
             && req.requested_tile_m == 256
             && !gathered_rows
-            && !req.uses_clc
+            && (!req.uses_clc || matches!(req.kind, GemmKernelKind::Dense))
             && !is_step_scaled
             && (!needs_m128 || bs_pairable)
             && tn >= 16
@@ -1265,7 +1296,7 @@ fn blackwell_select_raw_tile(
     let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
-    } else if bs_pairable && facts.supports_cta_group_2 && !req.uses_clc && eff_m >= 256 && eff_n >= 256 {
+    } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) {
         256
     } else if is_dense_odd_half_n(req, eff_n, min_1cta_tn) {
         eff_n / 2
