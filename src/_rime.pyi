@@ -2560,6 +2560,7 @@ def codegen_emit_flash_decode_ptx(
     *,
     value_dim: int = 0,
     merge: bool = False,
+    direct: bool = False,
     io_dtype: str = "bf16",
     page_size: int = 0,
     mask: str = "causal",
@@ -2590,6 +2591,8 @@ def codegen_emit_qsa_attention_ptx(
     has_doc_ids: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
+    requested_block_q: int = 0,
+    requested_block_kv: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_plan_recurrence_launch(
     target_sm: str,

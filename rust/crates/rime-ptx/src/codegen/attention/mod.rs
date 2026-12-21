@@ -21,15 +21,16 @@ pub mod plan;
 pub mod qsa;
 
 pub use decode::{
-    FlashDecodeSpec, emit_flash_decode_merge_ptx, emit_flash_decode_merge_ptx_with_facts,
+    FlashDecodeSpec, emit_flash_decode_direct_ptx, emit_flash_decode_direct_ptx_with_facts,
+    emit_flash_decode_merge_ptx, emit_flash_decode_merge_ptx_with_facts,
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
     ATTENTION_MAX_KV_SPLITS, ATTENTION_MAX_STAGES, AttentionHardwareFacts, AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, derive_attention_gqa_ratio,
-    derive_attention_plan, derive_decode_kv_splits, derive_prefill_resources,
-    validate_paged_kv_alignment, validate_prefill_tiles,
+    derive_attention_plan, derive_decode_gqa_group_tile, derive_decode_kv_splits,
+    derive_prefill_resources, validate_paged_kv_alignment, validate_prefill_tiles,
 };
 pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
@@ -88,6 +89,7 @@ impl AttentionScheduleKind {
             "prefill_bwd" => Ok(Self::PrefillBackward),
             "decode_split" => Ok(Self::DecodeSplitKv),
             "decode_merge" => Ok(Self::DecodeMerge),
+            "decode_direct" => Ok(Self::DecodeDirect),
             "qsa_fwd" => Ok(Self::QsaForward),
             "qsa_bwd" => Ok(Self::QsaBackward),
             other => Err(format!("unknown AttentionScheduleKind {other:?}")),
@@ -3548,13 +3550,16 @@ mod tests {
             ]
         );
 
-        // Absorbed MLA `Dqk=576 (512+64), Dv=512` on sm_103a (no artificial 512 cap).
+        // Absorbed MLA `Dqk=576 (512+64), Dv=512` on sm_103a (no artificial 512 cap):
+        // KV-once GQA packing stages all 8 query heads in SMEM (`128 + 8 * (576 + 512) * 4 = 34944 B`).
         let mla576_dec = derive_attention_plan(
             AttentionPlanRequest { head_dim: 576, value_dim: 512, ..dec_req },
             b300,
         )
         .unwrap();
-        assert_eq!(mla576_dec.smem_bytes, 4480);
+        assert_eq!(mla576_dec.gqa_group_tile, 8);
+        assert!(!mla576_dec.uses_tensor_core);
+        assert_eq!(mla576_dec.smem_bytes, 34_944);
         let mla576_qsab = derive_attention_plan(
             AttentionPlanRequest {
                 kind: AttentionScheduleKind::QsaBackward,
@@ -4326,6 +4331,1158 @@ mod tests {
         let nan_out = read_f32s(&nan_mrg.buffers[2]);
         for (d, &val) in nan_out.iter().enumerate().take(dv) {
             assert!((val - (2.5 + d as f32)).abs() < 1e-5, "NaN leaked from empty split: {val}");
+        }
+    }
+
+    #[test]
+    fn behavioral_witness_stage4_theme7_tc_gqa_decode_direct_and_qsa_doc_skip_vs_f64() {
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
+            run_ptx_grid, run_ptx_grid_3d, s32_bytes,
+        };
+
+        let rbf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let log2e = std::f64::consts::LOG2_E;
+
+        // 1. Tensor-Core GQA-Packed KV-Once FlashDecoding across ALL 3 tensor-core backends
+        //    (`sm_103a` tcgen05+TMEM, `sm_90a` wgmma SS+RS, `sm_80` ldmatrix+mma.sync):
+        //    both `DecodeDirect` (zero partial workspace, zero merge launch) and `DecodeSplitKv + LDG.E.128 Merge`
+        //    with non-power-of-2 Skv=37, paged KV (page_size=16), GQA=8, sinks, softcap, sliding window.
+        let (hq, hkv, d, skv, page_size, win) = (8usize, 1usize, 16usize, 37usize, 16usize, 25u32);
+        let num_pages = 4usize;
+        let max_pages = 3usize;
+        let page_table = vec![2i32, 0, 3]; // scrambled physical pages
+        let scale = 1.0f64 / (d as f64).sqrt();
+        let scale_log2e = (scale * log2e) as f32;
+        let cap = 20.0f64;
+        let q_dec: Vec<f32> = (0..hq * d)
+            .map(|i| rbf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.12))
+            .collect();
+        let k_paged: Vec<f32> = (0..num_pages * page_size * hkv * d)
+            .map(|i| rbf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.11))
+            .collect();
+        let v_paged: Vec<f32> = (0..num_pages * page_size * hkv * d)
+            .map(|i| rbf16((((i * 3 + 2) % 9) as f32 - 4.0) * 0.14))
+            .collect();
+        let sinks_dec: Vec<f32> = (0..hq).map(|h| -0.4 + 0.15 * (h as f32)).collect();
+
+        // Exact f64 reference for paged sliding-window softcap sink decode.
+        let mut ref_dec_o = vec![0.0f64; hq * d];
+        let mut ref_dec_lse = vec![0.0f64; hq];
+        let klo = skv.saturating_sub(win as usize);
+        for h in 0..hq {
+            let mut logits = Vec::with_capacity(skv - klo + 1);
+            logits.push(sinks_dec[h] as f64);
+            for kt in klo..skv {
+                let phys = page_table[kt / page_size] as usize;
+                let poff = kt % page_size;
+                let kbase = (phys * page_size + poff) * d;
+                let mut dot = 0.0f64;
+                for j in 0..d {
+                    dot += (q_dec[h * d + j] as f64) * (k_paged[kbase + j] as f64);
+                }
+                logits.push(cap * (dot * scale / cap).tanh());
+            }
+            let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+            let lsum: f64 = exps.iter().sum();
+            ref_dec_lse[h] = (m + lsum.ln()) * log2e;
+            for (idx, kt) in (klo..skv).enumerate() {
+                let p = exps[idx + 1] / lsum;
+                let phys = page_table[kt / page_size] as usize;
+                let poff = kt % page_size;
+                let vbase = (phys * page_size + poff) * d;
+                for j in 0..d {
+                    ref_dec_o[h * d + j] += p * (v_paged[vbase + j] as f64);
+                }
+            }
+        }
+
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm80] {
+            let base_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: skv as u32,
+                num_q_heads: hq as u32,
+                num_kv_heads: hkv as u32,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                page_size: page_size as u32,
+                mask: AttentionMask::SlidingWindow { window_size: win },
+                softcap: true,
+                has_sinks: true,
+                has_doc_ids: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 16,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let facts = AttentionHardwareFacts::for_sm(sm).unwrap();
+            let dir_plan = derive_attention_plan(base_req, facts).unwrap();
+            assert!(dir_plan.uses_tensor_core, "expected TC decode on {sm:?}");
+            assert_eq!(dir_plan.kv_splits, 1);
+            let dir_k = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: base_req,
+            })
+            .unwrap();
+            let dir_res = run_ptx_grid_3d(
+                &dir_k.ptx_text,
+                [1, 1, 1],
+                dir_k.threads_per_block,
+                dir_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_kv_lens", ParamVal::Buf(3)),
+                    ("p_page_table", ParamVal::Buf(4)),
+                    ("p_sinks", ParamVal::Buf(5)),
+                    ("p_po", ParamVal::Buf(6)),
+                    ("p_plse", ParamVal::Buf(7)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                    ("p_kv_stride", ParamVal::U32(page_size as u32)),
+                    ("p_max_pages", ParamVal::U32(max_pages as u32)),
+                    ("p_num_pages", ParamVal::U32(num_pages as u32)),
+                    ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                    ("p_softcap", ParamVal::F32(cap as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_dec),
+                    bf16_bytes(&k_paged),
+                    bf16_bytes(&v_paged),
+                    s32_bytes(&[skv as i32]),
+                    s32_bytes(&page_table),
+                    f32_bytes(&sinks_dec),
+                    vec![0u8; hq * d * 2],
+                    vec![0u8; hq * 4],
+                ],
+            );
+            let got_dir_o = read_bf16s(&dir_res.buffers[6]);
+            let got_dir_lse = read_f32s(&dir_res.buffers[7]);
+            for i in 0..hq * d {
+                assert!(
+                    ((got_dir_o[i] as f64) - ref_dec_o[i]).abs() < 2e-2,
+                    "TC DecodeDirect ({sm:?}) O[{i}] got={} ref={}",
+                    got_dir_o[i],
+                    ref_dec_o[i]
+                );
+            }
+            for h in 0..hq {
+                assert!(
+                    ((got_dir_lse[h] as f64) - ref_dec_lse[h]).abs() < 2e-2,
+                    "TC DecodeDirect ({sm:?}) LSE[{h}] got={} ref={}",
+                    got_dir_lse[h],
+                    ref_dec_lse[h]
+                );
+            }
+
+            // Paired 2-split TC DecodeSplitKv + LDG.E.128 DecodeMerge.
+            let sp_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                requested_splits: 2,
+                ..base_req
+            };
+            let sp_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: sp_req,
+            })
+            .unwrap();
+            let sp_res = run_ptx_grid_3d(
+                &sp_k.ptx_text,
+                [1, 2, 1],
+                sp_k.threads_per_block,
+                sp_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_kv_lens", ParamVal::Buf(3)),
+                    ("p_page_table", ParamVal::Buf(4)),
+                    ("p_sinks", ParamVal::Buf(5)),
+                    ("p_po", ParamVal::Buf(6)),
+                    ("p_plse", ParamVal::Buf(7)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                    ("p_kv_stride", ParamVal::U32(page_size as u32)),
+                    ("p_max_pages", ParamVal::U32(max_pages as u32)),
+                    ("p_num_pages", ParamVal::U32(num_pages as u32)),
+                    ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                    ("p_softcap", ParamVal::F32(cap as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_dec),
+                    bf16_bytes(&k_paged),
+                    bf16_bytes(&v_paged),
+                    s32_bytes(&[skv as i32]),
+                    s32_bytes(&page_table),
+                    f32_bytes(&sinks_dec),
+                    vec![0u8; hq * 2 * d * 4],
+                    vec![0u8; hq * 2 * 4],
+                ],
+            );
+            let mrg_k = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeMerge,
+                    ..sp_req
+                },
+            })
+            .unwrap();
+            let mrg_res = run_ptx_grid(
+                &mrg_k.ptx_text,
+                [hq as u32, 1],
+                mrg_k.threads_per_block,
+                mrg_k.smem_bytes,
+                &[
+                    ("p_po", ParamVal::Buf(0)),
+                    ("p_plse", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_lse", ParamVal::Buf(3)),
+                    ("p_bh", ParamVal::U32(hq as u32)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                ],
+                vec![
+                    sp_res.buffers[6].clone(),
+                    sp_res.buffers[7].clone(),
+                    vec![0u8; hq * d * 2],
+                    vec![0u8; hq * 4],
+                ],
+            );
+            let got_mrg_o = read_bf16s(&mrg_res.buffers[2]);
+            let got_mrg_lse = read_f32s(&mrg_res.buffers[3]);
+            for i in 0..hq * d {
+                assert!(
+                    ((got_mrg_o[i] as f64) - ref_dec_o[i]).abs() < 2e-2,
+                    "TC Split+Merge ({sm:?}) O[{i}] got={} ref={}",
+                    got_mrg_o[i],
+                    ref_dec_o[i]
+                );
+            }
+            for h in 0..hq {
+                assert!(
+                    ((got_mrg_lse[h] as f64) - ref_dec_lse[h]).abs() < 2e-2,
+                    "TC Split+Merge ({sm:?}) LSE[{h}] got={} ref={}",
+                    got_mrg_lse[h],
+                    ref_dec_lse[h]
+                );
+            }
+        }
+
+        // 2. Vectorized `LDG.E.128` KV-Once GQA-Packed `DecodeDirect` for asymmetric MLA (`Dqk=32, Dv=16, GQA=4`).
+        let (mla_hq, mla_hkv, mla_dqk, mla_dv, mla_skv) = (4usize, 1usize, 32usize, 16usize, 19usize);
+        let mla_scale = 1.0f64 / (mla_dqk as f64).sqrt();
+        let mla_q: Vec<f32> = (0..mla_hq * mla_dqk)
+            .map(|i| rbf16((((i * 11 + 5) % 13) as f32 - 6.0) * 0.1))
+            .collect();
+        let mla_k: Vec<f32> = (0..mla_skv * mla_dqk)
+            .map(|i| rbf16((((i * 7 + 2) % 11) as f32 - 5.0) * 0.12))
+            .collect();
+        let mla_v: Vec<f32> = (0..mla_skv * mla_dv)
+            .map(|i| rbf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.15))
+            .collect();
+        let mla_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1,
+            seq_kv: mla_skv as u32,
+            num_q_heads: mla_hq as u32,
+            num_kv_heads: mla_hkv as u32,
+            head_dim: mla_dqk as u32,
+            value_dim: mla_dv as u32,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: true,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let mla_k_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: mla_req,
+        })
+        .unwrap();
+        let mla_res = run_ptx_grid_3d(
+            &mla_k_gen.ptx_text,
+            [1, 1, 1],
+            mla_k_gen.threads_per_block,
+            mla_k_gen.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_kv_lens", ParamVal::Buf(3)),
+                ("p_po", ParamVal::Buf(4)),
+                ("p_plse", ParamVal::Buf(5)),
+                ("p_batch", ParamVal::U32(1)),
+                ("p_seq_q", ParamVal::U32(1)),
+                ("p_kv_stride", ParamVal::U32(mla_skv as u32)),
+                ("p_max_pages", ParamVal::U32(0)),
+                ("p_num_pages", ParamVal::U32(1)),
+                ("p_scale_log2e", ParamVal::F32((mla_scale * log2e) as f32)),
+                ("p_softcap", ParamVal::F32(0.0)),
+            ],
+            vec![
+                bf16_bytes(&mla_q),
+                bf16_bytes(&mla_k),
+                bf16_bytes(&mla_v),
+                s32_bytes(&[mla_skv as i32]),
+                vec![0u8; mla_hq * mla_dv * 2],
+                vec![0u8; mla_hq * 4],
+            ],
+        );
+        let got_mla_o = read_bf16s(&mla_res.buffers[4]);
+        for h in 0..mla_hq {
+            let logits: Vec<f64> = (0..mla_skv)
+                .map(|kt| {
+                    let dot: f64 = (0..mla_dqk)
+                        .map(|j| (mla_q[h * mla_dqk + j] as f64) * (mla_k[kt * mla_dqk + j] as f64))
+                        .sum();
+                    dot * mla_scale
+                })
+                .collect();
+            let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+            let lsum: f64 = exps.iter().sum();
+            for j in 0..mla_dv {
+                let ref_v: f64 = (0..mla_skv)
+                    .map(|kt| (exps[kt] / lsum) * (mla_v[kt * mla_dv + j] as f64))
+                    .sum();
+                assert!(
+                    ((got_mla_o[h * mla_dv + j] as f64) - ref_v).abs() < 2e-2,
+                    "LDG128 MLA DecodeDirect [{h},{j}] got={} ref={ref_v}",
+                    got_mla_o[h * mla_dv + j]
+                );
+            }
+        }
+
+        // 3. Tensor-Core QSA Forward & Q-Stationary Backward with CTA Disjoint-Doc Interval Skip
+        //    across ALL 3 tensor-core backends (`sm_103a`, `sm_90a`, `sm_80`):
+        //    Sq=70, Skv=130 (non-power-of-2!), Hq=2, Hkv=1 (GQA=2), D=16, Causal + Sinks + Softcap + DocIds.
+        let (q_sq, q_skv, q_hq, q_hkv, q_d) = (70usize, 130usize, 2usize, 1usize, 16usize);
+        let q_scale = 1.0f64 / (q_d as f64).sqrt();
+        let q_scale_l2 = (q_scale * log2e) as f32;
+        let q_cap = 15.0f64;
+        let q_q: Vec<f32> = (0..q_sq * q_hq * q_d)
+            .map(|i| rbf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.1))
+            .collect();
+        let q_k: Vec<f32> = (0..q_skv * q_hkv * q_d)
+            .map(|i| rbf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.09))
+            .collect();
+        let q_v: Vec<f32> = (0..q_skv * q_hkv * q_d)
+            .map(|i| rbf16((((i * 3 + 5) % 9) as f32 - 4.0) * 0.12))
+            .collect();
+        let q_do: Vec<f32> = (0..q_sq * q_hq * q_d)
+            .map(|i| rbf16((((i * 11 + 2) % 7) as f32 - 3.0) * 0.14))
+            .collect();
+        let q_sinks = vec![-0.25f32, 0.35f32];
+        // Q tile 0 (0..64) has doc=1, Q tile 1 (64..70) has doc=2;
+        // K tile 0 (0..64) has doc=1, K tile 1 (64..128) has doc=2, K tile 2 (128..130) has doc=3.
+        // Thus Q tile 1 skips K tile 0 via CTA disjoint-doc interval check (`q_min=2 > k_max=1`).
+        let q_doc: Vec<i32> = (0..q_sq).map(|i| if i < 64 { 1 } else { 2 }).collect();
+        let k_doc: Vec<i32> = (0..q_skv)
+            .map(|i| if i < 64 { 1 } else if i < 128 { 2 } else { 3 })
+            .collect();
+
+        // Exact f64 reference for Forward + Backward.
+        let mut ref_o = vec![0.0f64; q_sq * q_hq * q_d];
+        let mut ref_lse = vec![0.0f64; q_hq * q_sq];
+        for h in 0..q_hq {
+            for qi in 0..q_sq {
+                let mut valid_ks = Vec::new();
+                let mut logits = vec![q_sinks[h] as f64];
+                for ki in 0..=qi.min(q_skv - 1) {
+                    if q_doc[qi] != k_doc[ki] {
+                        continue;
+                    }
+                    valid_ks.push(ki);
+                    let mut dot = 0.0f64;
+                    for j in 0..q_d {
+                        dot += (q_q[(qi * q_hq + h) * q_d + j] as f64)
+                            * (q_k[ki * q_d + j] as f64);
+                    }
+                    logits.push(q_cap * (dot * q_scale / q_cap).tanh());
+                }
+                let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+                let lsum: f64 = exps.iter().sum();
+                ref_lse[h * q_sq + qi] = (m + lsum.ln()) * log2e;
+                for (idx, &ki) in valid_ks.iter().enumerate() {
+                    let p = exps[idx + 1] / lsum;
+                    for j in 0..q_d {
+                        ref_o[(qi * q_hq + h) * q_d + j] += p * (q_v[ki * q_d + j] as f64);
+                    }
+                }
+            }
+        }
+        let ref_o_bf16: Vec<f32> = ref_o.iter().map(|&x| rbf16(x as f32)).collect();
+        let ref_lse_f32: Vec<f32> = ref_lse.iter().map(|&x| x as f32).collect();
+
+        let mut ref_dq = vec![0.0f64; q_sq * q_hq * q_d];
+        let mut ref_dk = vec![0.0f64; q_skv * q_hkv * q_d];
+        let mut ref_dv = vec![0.0f64; q_skv * q_hkv * q_d];
+        let mut ref_dsinks = vec![0.0f64; q_hq];
+        for h in 0..q_hq {
+            for qi in 0..q_sq {
+                let drow: f64 = (0..q_d)
+                    .map(|j| {
+                        (ref_o_bf16[(qi * q_hq + h) * q_d + j] as f64)
+                            * (q_do[(qi * q_hq + h) * q_d + j] as f64)
+                    })
+                    .sum();
+                let lse_nat = (ref_lse_f32[h * q_sq + qi] as f64) / log2e;
+                ref_dsinks[h] += -((q_sinks[h] as f64) - lse_nat).exp() * drow;
+                for ki in 0..=qi.min(q_skv - 1) {
+                    if q_doc[qi] != k_doc[ki] {
+                        continue;
+                    }
+                    let mut dot = 0.0f64;
+                    let mut dp = 0.0f64;
+                    for j in 0..q_d {
+                        dot += (q_q[(qi * q_hq + h) * q_d + j] as f64)
+                            * (q_k[ki * q_d + j] as f64);
+                        dp += (q_do[(qi * q_hq + h) * q_d + j] as f64)
+                            * (q_v[ki * q_d + j] as f64);
+                    }
+                    let t = (dot * q_scale / q_cap).tanh();
+                    let s_eff = q_cap * t;
+                    let dcap = 1.0 - t * t;
+                    let p = (s_eff - lse_nat).exp();
+                    let ds = p * (dp - drow) * dcap * q_scale;
+                    for j in 0..q_d {
+                        ref_dq[(qi * q_hq + h) * q_d + j] += ds * (q_k[ki * q_d + j] as f64);
+                        ref_dk[ki * q_d + j] += ds * (q_q[(qi * q_hq + h) * q_d + j] as f64);
+                        ref_dv[ki * q_d + j] += p * (q_do[(qi * q_hq + h) * q_d + j] as f64);
+                    }
+                }
+            }
+        }
+
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm80] {
+            let fwd_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaForward,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: q_sq as u32,
+                seq_kv: q_skv as u32,
+                num_q_heads: q_hq as u32,
+                num_kv_heads: q_hkv as u32,
+                head_dim: q_d as u32,
+                value_dim: q_d as u32,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: true,
+                has_sinks: true,
+                has_doc_ids: true,
+                accurate: true,
+                uses_pdl: false,
+                requested_block_q: 64,
+                requested_block_kv: 64,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let fwd_k = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: fwd_req,
+            })
+            .unwrap();
+            let fwd_res = run_ptx_grid_3d(
+                &fwd_k.ptx_text,
+                [2, 1, q_hq as u32],
+                fwd_k.threads_per_block,
+                fwd_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_sinks", ParamVal::Buf(3)),
+                    ("p_q_doc", ParamVal::Buf(4)),
+                    ("p_k_doc", ParamVal::Buf(5)),
+                    ("p_out", ParamVal::Buf(6)),
+                    ("p_lse", ParamVal::Buf(7)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(q_sq as u32)),
+                    ("p_seq_kv", ParamVal::U32(q_skv as u32)),
+                    ("p_scale_log2e", ParamVal::F32(q_scale_l2)),
+                    ("p_softcap", ParamVal::F32(q_cap as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_q),
+                    bf16_bytes(&q_k),
+                    bf16_bytes(&q_v),
+                    f32_bytes(&q_sinks),
+                    s32_bytes(&q_doc),
+                    s32_bytes(&k_doc),
+                    vec![0u8; q_sq * q_hq * q_d * 2],
+                    vec![0u8; q_hq * q_sq * 4],
+                ],
+            );
+            assert!(
+                *fwd_res.label_hits.get("L_QSA_DOC_SKIP").unwrap_or(&0) >= 2,
+                "TC QSA Fwd ({sm:?}) must skip disjoint KV tiles via CTA interval check"
+            );
+            let got_o = read_bf16s(&fwd_res.buffers[6]);
+            let got_lse = read_f32s(&fwd_res.buffers[7]);
+            for i in 0..ref_o.len() {
+                assert!(
+                    ((got_o[i] as f64) - ref_o[i]).abs() < 2e-2,
+                    "TC QSA Fwd ({sm:?}) O[{i}] got={} ref={}",
+                    got_o[i],
+                    ref_o[i]
+                );
+            }
+            for i in 0..ref_lse.len() {
+                assert!(
+                    ((got_lse[i] as f64) - ref_lse[i]).abs() < 2e-2,
+                    "TC QSA Fwd ({sm:?}) LSE[{i}] got={} ref={}",
+                    got_lse[i],
+                    ref_lse[i]
+                );
+            }
+
+            let bwd_k = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest {
+                    kind: AttentionScheduleKind::QsaBackward,
+                    ..fwd_req
+                },
+            })
+            .unwrap();
+            let bwd_res = run_ptx_grid_3d(
+                &bwd_k.ptx_text,
+                [2, 1, q_hq as u32],
+                bwd_k.threads_per_block,
+                bwd_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_o", ParamVal::Buf(3)),
+                    ("p_do", ParamVal::Buf(4)),
+                    ("p_lse", ParamVal::Buf(5)),
+                    ("p_sinks", ParamVal::Buf(6)),
+                    ("p_q_doc", ParamVal::Buf(7)),
+                    ("p_k_doc", ParamVal::Buf(8)),
+                    ("p_dq", ParamVal::Buf(9)),
+                    ("p_dk", ParamVal::Buf(10)),
+                    ("p_dv", ParamVal::Buf(11)),
+                    ("p_dsinks", ParamVal::Buf(12)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(q_sq as u32)),
+                    ("p_seq_kv", ParamVal::U32(q_skv as u32)),
+                    ("p_scale_log2e", ParamVal::F32(q_scale_l2)),
+                    ("p_softcap", ParamVal::F32(q_cap as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_q),
+                    bf16_bytes(&q_k),
+                    bf16_bytes(&q_v),
+                    bf16_bytes(&ref_o_bf16),
+                    bf16_bytes(&q_do),
+                    f32_bytes(&ref_lse_f32),
+                    f32_bytes(&q_sinks),
+                    s32_bytes(&q_doc),
+                    s32_bytes(&k_doc),
+                    vec![0u8; q_sq * q_hq * q_d * 2],
+                    vec![0u8; q_skv * q_hkv * q_d * 4],
+                    vec![0u8; q_skv * q_hkv * q_d * 4],
+                    vec![0u8; q_hq * 4],
+                ],
+            );
+            assert!(
+                *bwd_res.label_hits.get("L_QSA_DOC_SKIP").unwrap_or(&0) >= 2,
+                "TC QSA Bwd ({sm:?}) must skip disjoint KV tiles via CTA interval check"
+            );
+            let got_dq = read_bf16s(&bwd_res.buffers[9]);
+            let got_dk = read_f32s(&bwd_res.buffers[10]);
+            let got_dv = read_f32s(&bwd_res.buffers[11]);
+            let got_ds = read_f32s(&bwd_res.buffers[12]);
+            for i in 0..ref_dq.len() {
+                assert!(
+                    ((got_dq[i] as f64) - ref_dq[i]).abs() < 3e-2,
+                    "TC QSA Bwd ({sm:?}) dQ[{i}] got={} ref={}",
+                    got_dq[i],
+                    ref_dq[i]
+                );
+            }
+            for i in 0..ref_dk.len() {
+                assert!(
+                    ((got_dk[i] as f64) - ref_dk[i]).abs() < 3e-2,
+                    "TC QSA Bwd ({sm:?}) dK[{i}] got={} ref={}",
+                    got_dk[i],
+                    ref_dk[i]
+                );
+            }
+            for i in 0..ref_dv.len() {
+                assert!(
+                    ((got_dv[i] as f64) - ref_dv[i]).abs() < 3e-2,
+                    "TC QSA Bwd ({sm:?}) dV[{i}] got={} ref={}",
+                    got_dv[i],
+                    ref_dv[i]
+                );
+            }
+            for h in 0..q_hq {
+                assert!(
+                    ((got_ds[h] as f64) - ref_dsinks[h]).abs() < 2e-2,
+                    "TC QSA Bwd ({sm:?}) d_sinks[{h}] got={} ref={}",
+                    got_ds[h],
+                    ref_dsinks[h]
+                );
+            }
+        }
+
+        // 4. R1 regression witnesses:
+        //    (a) TC paged decode missing/sentinel page (`table=[0, -1]`, Q=K=0, V=1, no sink) MUST
+        //        exclude missing page from softmax max & sum -> `O = 1.0`, `log2 LSE = 4.0`
+        //        (never `O = 0.5, LSE = 5.0`), across BOTH `DecodeDirect` and `DecodeSplitKv + Merge`
+        //        and mixed-page tiles (`page_size = 8, block_kv = 16, table = [0, -1, 1, 99]`).
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm80] {
+            let p_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 32,
+                num_q_heads: 8,
+                num_kv_heads: 1,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 16,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 16,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let dk = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: p_req,
+            })
+            .unwrap();
+            let q0 = vec![0.0f32; 8 * 64];
+            let k0 = vec![0.0f32; 16 * 64];
+            let v1 = vec![1.0f32; 16 * 64];
+            let res = run_ptx_grid_3d(
+                &dk.ptx_text,
+                [1, 1, 1],
+                dk.threads_per_block,
+                dk.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_kv_lens", ParamVal::Buf(3)),
+                    ("p_page_table", ParamVal::Buf(4)),
+                    ("p_po", ParamVal::Buf(5)),
+                    ("p_plse", ParamVal::Buf(6)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                    ("p_kv_stride", ParamVal::U32(16)),
+                    ("p_max_pages", ParamVal::U32(2)),
+                    ("p_num_pages", ParamVal::U32(1)),
+                    ("p_scale_log2e", ParamVal::F32(1.0)),
+                    ("p_softcap", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    bf16_bytes(&q0),
+                    bf16_bytes(&k0),
+                    bf16_bytes(&v1),
+                    s32_bytes(&[32]),
+                    s32_bytes(&[0, -1]),
+                    vec![0u8; 8 * 64 * 2],
+                    vec![0u8; 8 * 4],
+                ],
+            );
+            let out = read_bf16s(&res.buffers[5]);
+            let lse = read_f32s(&res.buffers[6]);
+            for h in 0..8 {
+                assert!(
+                    (out[h * 64] - 1.0).abs() < 1e-2,
+                    "TC paged sentinel ({sm:?}) O[{h},0]={} want 1.0",
+                    out[h * 64]
+                );
+                assert!(
+                    (lse[h] - 4.0).abs() < 2e-2,
+                    "TC paged sentinel ({sm:?}) LSE[{h}]={} want 4.0",
+                    lse[h]
+                );
+            }
+            // Mixed-page tile (`page_size=8, block_kv=16, table=[0, -1, 1, 99], kv_len=32`):
+            // 16 valid keys across pages 0 & 2 -> `O = 1.0`, `log2 LSE = 4.0`.
+            let mix_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                page_size: 8,
+                requested_block_kv: 16,
+                requested_splits: 2,
+                ..p_req
+            };
+            let sk = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: mix_req,
+            })
+            .unwrap();
+            let mk = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest { kind: AttentionScheduleKind::DecodeMerge, ..mix_req },
+            })
+            .unwrap();
+            let k2 = vec![0.0f32; 2 * 8 * 64];
+            let v2 = vec![1.0f32; 2 * 8 * 64];
+            let sp_res = run_ptx_grid_3d(
+                &sk.ptx_text,
+                [1, 2, 1],
+                sk.threads_per_block,
+                sk.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_kv_lens", ParamVal::Buf(3)),
+                    ("p_page_table", ParamVal::Buf(4)),
+                    ("p_po", ParamVal::Buf(5)),
+                    ("p_plse", ParamVal::Buf(6)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                    ("p_kv_stride", ParamVal::U32(8)),
+                    ("p_max_pages", ParamVal::U32(4)),
+                    ("p_num_pages", ParamVal::U32(2)),
+                    ("p_scale_log2e", ParamVal::F32(1.0)),
+                    ("p_softcap", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    bf16_bytes(&q0),
+                    bf16_bytes(&k2),
+                    bf16_bytes(&v2),
+                    s32_bytes(&[32]),
+                    s32_bytes(&[0, -1, 1, 99]),
+                    vec![0u8; 8 * 2 * 64 * 4],
+                    vec![0u8; 8 * 2 * 4],
+                ],
+            );
+            let m_res = run_ptx_grid_3d(
+                &mk.ptx_text,
+                [8, 1, 1],
+                mk.threads_per_block,
+                mk.smem_bytes,
+                &[
+                    ("p_po", ParamVal::Buf(0)),
+                    ("p_plse", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_lse", ParamVal::Buf(3)),
+                    ("p_bh", ParamVal::U32(8)),
+                    ("p_seq_q", ParamVal::U32(1)),
+                ],
+                vec![
+                    sp_res.buffers[5].clone(),
+                    sp_res.buffers[6].clone(),
+                    vec![0u8; 8 * 64 * 2],
+                    vec![0u8; 8 * 4],
+                ],
+            );
+            let m_out = read_bf16s(&m_res.buffers[2]);
+            let m_lse = read_f32s(&m_res.buffers[3]);
+            assert!((m_out[0] - 1.0).abs() < 1e-2 && (m_lse[0] - 4.0).abs() < 2e-2);
+        }
+
+        //    (b) TC decode ABI binds `Q.dim1 = Fixed(1)` and rejects `Q[1,2,8,64]` launch reuse.
+        {
+            use crate::codegen::abi::validate_stage4_launch_against_abi;
+            use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
+            let bc = |dtype: Bt, dims: &[u64]| -> BufferContract {
+                let mut d = [0u64; 4];
+                for (i, &v) in dims.iter().enumerate() {
+                    d[i] = v;
+                }
+                BufferContract {
+                    dtype,
+                    rank: dims.len() as u8,
+                    dims: d,
+                }
+            };
+            let tc_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 64,
+                num_q_heads: 8,
+                num_kv_heads: 1,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let dk = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req: tc_req,
+            })
+            .unwrap();
+            let mk_args = |sq: u64| {
+                vec![
+                    bc(Bt::Bf16, &[1, sq, 8, 64]),
+                    bc(Bt::Bf16, &[1, 64, 1, 64]),
+                    bc(Bt::Bf16, &[1, 64, 1, 64]),
+                    bc(Bt::S32, &[1]),
+                ]
+            };
+            let mk_rets = |sq: u64| {
+                vec![
+                    bc(Bt::Bf16, &[1, sq, 8, 64]),
+                    bc(Bt::F32, &[1, 8, sq]),
+                ]
+            };
+            let mk_bindings = |sq: u32| {
+                vec![
+                    Kpb::DeviceArg(0),
+                    Kpb::DeviceArg(1),
+                    Kpb::DeviceArg(2),
+                    Kpb::DeviceArg(3),
+                    Kpb::DeviceRet(0),
+                    Kpb::DeviceRet(1),
+                    Kpb::ScalarU32(1),
+                    Kpb::ScalarU32(sq),
+                    Kpb::ScalarU32(64),
+                    Kpb::ScalarU32(0),
+                    Kpb::ScalarU32(1),
+                    Kpb::ScalarF32Bits(1.0f32.to_bits()),
+                    Kpb::ScalarF32Bits(0.0f32.to_bits()),
+                ]
+            };
+            assert!(
+                validate_stage4_launch_against_abi(
+                    &dk.formal_abi,
+                    &mk_bindings(1),
+                    TargetSm::Sm103a,
+                    &mk_args(1),
+                    &mk_rets(1),
+                    [1, 1, 1],
+                    [128, 1, 1],
+                    [1, 1, 1],
+                    dk.smem_bytes,
+                    Some(&[]),
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_stage4_launch_against_abi(
+                    &dk.formal_abi,
+                    &mk_bindings(2),
+                    TargetSm::Sm103a,
+                    &mk_args(2),
+                    &mk_rets(2),
+                    [1, 1, 2],
+                    [128, 1, 1],
+                    [1, 1, 1],
+                    dk.smem_bytes,
+                    Some(&[]),
+                )
+                .is_err()
+            );
+            // Non-TC decode (`Sq=2`) keeps dynamic `Sq` acceptance (`grid.z = Sq`).
+            let vec_req = AttentionPlanRequest { seq_q: 2, ..tc_req };
+            let vk = emit_flash_decode_direct_ptx(FlashDecodeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req: vec_req,
+            })
+            .unwrap();
+            assert!(
+                validate_stage4_launch_against_abi(
+                    &vk.formal_abi,
+                    &mk_bindings(2),
+                    TargetSm::Sm103a,
+                    &mk_args(2),
+                    &mk_rets(2),
+                    [1, 1, 2],
+                    [128, 1, 1],
+                    [1, 1, 1],
+                    vk.smem_bytes,
+                    Some(&[]),
+                )
+                .is_ok()
+            );
+        }
+
+        //    (c) Planner witnesses: `page_size=96` chooses legal `block_kv=32` across all decode
+        //        kinds; tight `max_smem=49,152` BF16 D=192 finds legal `64x16` TC for decode,
+        //        QSA auto, and QSA partial `block_q=64` override.
+        {
+            let facts103 = AttentionHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+            for kind in [
+                AttentionScheduleKind::DecodeSplitKv,
+                AttentionScheduleKind::DecodeDirect,
+                AttentionScheduleKind::DecodeMerge,
+            ] {
+                let p = derive_attention_plan(
+                    AttentionPlanRequest {
+                        kind,
+                        dtype: MmaDType::Bf16,
+                        batch: 1,
+                        seq_q: 1,
+                        seq_kv: 384,
+                        num_q_heads: 32,
+                        num_kv_heads: 4,
+                        head_dim: 128,
+                        value_dim: 128,
+                        page_size: 96,
+                        mask: AttentionMask::Full,
+                        softcap: false,
+                        has_sinks: false,
+                        has_doc_ids: false,
+                        accurate: false,
+                        uses_pdl: false,
+                        requested_block_q: 0,
+                        requested_block_kv: 0,
+                        requested_stages: 0,
+                        requested_splits: 0,
+                    },
+                    facts103,
+                )
+                .unwrap();
+                assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+            }
+            let tight = AttentionHardwareFacts { max_smem_bytes: 49_152, ..facts103 };
+            let p_dec = derive_attention_plan(
+                AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeDirect,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 1,
+                    seq_kv: 128,
+                    num_q_heads: 8,
+                    num_kv_heads: 1,
+                    head_dim: 192,
+                    value_dim: 192,
+                    page_size: 0,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 1,
+                },
+                tight,
+            )
+            .unwrap();
+            assert!(p_dec.uses_tensor_core && p_dec.block_kv == 16 && p_dec.smem_bytes <= 49_152);
+            for req_bq in [0u32, 64] {
+                let p_qsa = derive_attention_plan(
+                    AttentionPlanRequest {
+                        kind: AttentionScheduleKind::QsaForward,
+                        dtype: MmaDType::Bf16,
+                        batch: 1,
+                        seq_q: 64,
+                        seq_kv: 64,
+                        num_q_heads: 8,
+                        num_kv_heads: 1,
+                        head_dim: 192,
+                        value_dim: 192,
+                        page_size: 0,
+                        mask: AttentionMask::Causal,
+                        softcap: false,
+                        has_sinks: false,
+                        has_doc_ids: false,
+                        accurate: false,
+                        uses_pdl: false,
+                        requested_block_q: req_bq,
+                        requested_block_kv: 0,
+                        requested_stages: 0,
+                        requested_splits: 1,
+                    },
+                    tight,
+                )
+                .unwrap();
+                assert!(
+                    p_qsa.uses_tensor_core && p_qsa.block_q == 64 && p_qsa.block_kv == 16 && p_qsa.smem_bytes <= 49_152,
+                    "tight SMEM QSA req_bq={req_bq} must select 64x16 TC"
+                );
+            }
+
+            //    (d) Default unpinned Split-KV and Merge share identical `block_kv` & `kv_splits`
+            //        (so Split-KV outputs satisfy Merge's `FormalKernelAbi` directly without
+            //        overrides), `page_size=72` selects legal vector `block_kv=8`, and
+            //        `page_size=24` selects TC `block_kv=48` while respecting explicit overrides.
+            use crate::codegen::abi::validate_stage4_launch_against_abi;
+            use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
+            let bc = |dtype: Bt, dims: &[u64]| -> BufferContract {
+                let mut arr = [1u64; 4];
+                for (i, &v) in dims.iter().enumerate() {
+                    arr[i] = v;
+                }
+                BufferContract { dtype, rank: dims.len() as u8, dims: arr }
+            };
+            let check_split_merge_abi = |label: &str,
+                                         req_base: AttentionPlanRequest,
+                                         facts_in: AttentionHardwareFacts,
+                                         want_bkv: u32,
+                                         want_tc: bool| {
+                let sp_req = AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeSplitKv,
+                    ..req_base
+                };
+                let mg_req = AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeMerge,
+                    ..req_base
+                };
+                let sp_plan = derive_attention_plan(sp_req, facts_in).unwrap();
+                let mg_plan = derive_attention_plan(mg_req, facts_in).unwrap();
+                assert_eq!(sp_plan.block_kv, want_bkv, "{label}: split block_kv");
+                assert_eq!(sp_plan.uses_tensor_core, want_tc, "{label}: split uses_tc");
+                assert_eq!(mg_plan.block_kv, sp_plan.block_kv, "{label}: merge block_kv mismatch");
+                assert_eq!(mg_plan.kv_splits, sp_plan.kv_splits, "{label}: merge kv_splits mismatch");
+                assert!(!mg_plan.uses_tensor_core && mg_plan.smem_bytes == 256 && mg_plan.tmem_columns == 0);
+
+                let sk = emit_flash_decode_split_kv_ptx_with_facts(
+                    FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: sp_req },
+                    facts_in,
+                )
+                .unwrap();
+                let mk = emit_flash_decode_merge_ptx_with_facts(
+                    FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: mg_req },
+                    facts_in,
+                )
+                .unwrap();
+                let bh = (req_base.batch * req_base.num_q_heads) as u64;
+                let sq = req_base.seq_q as u64;
+                let sp = sp_plan.kv_splits as u64;
+                let d = req_base.value_dim as u64;
+                let merge_args = vec![
+                    bc(Bt::F32, &[bh, sq, sp, d]),
+                    bc(Bt::F32, &[bh, sq, sp]),
+                ];
+                let merge_rets = vec![
+                    bc(Bt::Bf16, &[bh, sq, d]),
+                    bc(Bt::F32, &[bh, sq]),
+                ];
+                assert_eq!(
+                    sk.formal_abi.ret_specs[0].dims[2],
+                    mk.formal_abi.arg_specs[0].dims[2],
+                    "{label}: split partial_o splits dim != merge partial_o splits dim"
+                );
+                assert_eq!(
+                    sk.formal_abi.ret_specs[1].dims[2],
+                    mk.formal_abi.arg_specs[1].dims[2],
+                    "{label}: split partial_lse splits dim != merge partial_lse splits dim"
+                );
+                let merge_bindings = vec![
+                    Kpb::DeviceArg(0),
+                    Kpb::DeviceArg(1),
+                    Kpb::DeviceRet(0),
+                    Kpb::DeviceRet(1),
+                    Kpb::ScalarU32(bh as u32),
+                    Kpb::ScalarU32(req_base.seq_q),
+                ];
+                assert!(
+                    validate_stage4_launch_against_abi(
+                        &mk.formal_abi,
+                        &merge_bindings,
+                        facts_in.target_sm,
+                        &merge_args,
+                        &merge_rets,
+                        [bh as u32, req_base.seq_q, 1],
+                        [128, 1, 1],
+                        [1, 1, 1],
+                        mk.smem_bytes,
+                        Some(&[]),
+                    )
+                    .is_ok(),
+                    "{label}: split outputs (splits={sp}) rejected by merge FormalKernelAbi (split ABI={:?}, merge ABI={:?})",
+                    sk.formal_abi.ret_specs,
+                    mk.formal_abi.arg_specs
+                );
+            };
+            let base_unpinned = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 128,
+                num_q_heads: 8,
+                num_kv_heads: 1,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 8,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            check_split_merge_abi("sm103 page_size=8 unpinned", base_unpinned, facts103, 64, true);
+            check_split_merge_abi(
+                "tight 49152B D=192 unpinned",
+                AttentionPlanRequest { head_dim: 192, value_dim: 192, page_size: 0, ..base_unpinned },
+                tight,
+                16,
+                true,
+            );
+            check_split_merge_abi(
+                "page_size=72 unpinned vector",
+                AttentionPlanRequest { page_size: 72, seq_kv: 144, ..base_unpinned },
+                facts103,
+                8,
+                false,
+            );
+            check_split_merge_abi(
+                "page_size=24 unpinned TC 48",
+                AttentionPlanRequest { page_size: 24, seq_kv: 144, ..base_unpinned },
+                facts103,
+                48,
+                true,
+            );
+            // Explicit override `requested_block_kv=24` with `page_size=24` stays respected on vector path.
+            check_split_merge_abi(
+                "page_size=24 explicit bkv=24",
+                AttentionPlanRequest { page_size: 24, seq_kv: 144, requested_block_kv: 24, ..base_unpinned },
+                facts103,
+                24,
+                false,
+            );
         }
     }
 }

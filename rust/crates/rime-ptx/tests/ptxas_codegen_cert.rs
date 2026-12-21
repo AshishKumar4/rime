@@ -2297,6 +2297,170 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             &mut failures,
         );
     }
+
+    // Theme #7: Tensor-core GQA-packed DecodeDirect + DecodeSplitKv, LDG.E.128 MLA 576/512
+    // DecodeDirect, and Tensor-core QSA Forward + Q-Stationary Backward across ALL 6 NVIDIA SMs.
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
+        let pdl = matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a);
+        let tc_dec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1,
+            seq_kv: 65536,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 128,
+            value_dim: 128,
+            page_size: 16,
+            mask: AttentionMask::SlidingWindow { window_size: 8192 },
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: pdl,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let dec_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: tc_dec_req,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_tc_decode_direct",
+            &dec_dir.ptx_text,
+            sm,
+            &dec_dir.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+        let dec_sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                ..tc_dec_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_tc_decode_split",
+            &dec_sp.ptx_text,
+            sm,
+            &dec_sp.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+        let tc_qsa_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::QsaForward,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 1024,
+            seq_kv: 1024,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 128,
+            value_dim: 128,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            has_sinks: true,
+            has_doc_ids: true,
+            accurate: false,
+            uses_pdl: pdl,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: tc_qsa_req,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_tc_qsa_fwd",
+            &qsa_f.ptx_text,
+            sm,
+            &qsa_f.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+        let qsa_b = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                ..tc_qsa_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_tc_qsa_bwd",
+            &qsa_b.ptx_text,
+            sm,
+            &qsa_b.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
+    if ptxas_supports_target(fp.version, TargetSm::Sm103a) {
+        let mla_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 65536,
+                num_q_heads: 32,
+                num_kv_heads: 4,
+                head_dim: 576,
+                value_dim: 512,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: true,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_mla576_decode_direct",
+            &mla_dir.ptx_text,
+            TargetSm::Sm103a,
+            &mla_dir.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+    }
     assert!(
         failures.is_empty(),
         "Stage 4 FlashDecoding/QSA ptxas failures:\n{}",

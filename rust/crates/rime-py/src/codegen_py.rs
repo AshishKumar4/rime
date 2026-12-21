@@ -17,8 +17,9 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionHardwareFacts, AttentionMask,
     AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
-    derive_attention_plan, emit_attention_ptx, emit_flash_decode_merge_ptx,
-    emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
+    derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
+    emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
+    emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHardwareFacts,
@@ -2144,6 +2145,8 @@ fn codegen_plan_attention_launch<'py>(
     d.set_item("value_dim", plan.value_dim)?;
     d.set_item("gqa_ratio", plan.gqa_ratio)?;
     d.set_item("gqa_packed_q", plan.gqa_packed_q)?;
+    d.set_item("gqa_group_tile", plan.gqa_group_tile)?;
+    d.set_item("uses_tensor_core", plan.uses_tensor_core)?;
     d.set_item("stages", plan.stages)?;
     d.set_item("threads_per_block", plan.threads_per_block)?;
     d.set_item("smem_bytes", plan.smem_bytes)?;
@@ -2154,7 +2157,7 @@ fn codegen_plan_attention_launch<'py>(
     Ok(d)
 }
 
-/// Emits GQA-packed FlashDecoding Split-KV or Split-Merge direct PTX kernel.
+/// Emits GQA-packed FlashDecoding Split-KV, Fused Direct, or Split-Merge direct PTX kernel.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -2167,6 +2170,7 @@ fn codegen_plan_attention_launch<'py>(
     *,
     value_dim=0,
     merge=false,
+    direct=false,
     io_dtype="bf16",
     page_size=0,
     mask="causal",
@@ -2190,6 +2194,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
     head_dim: u32,
     value_dim: u32,
     merge: bool,
+    direct: bool,
     io_dtype: &str,
     page_size: u32,
     mask: &str,
@@ -2201,6 +2206,9 @@ fn codegen_emit_flash_decode_ptx<'py>(
     requested_block_kv: u32,
     requested_splits: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if merge && direct {
+        return Err(val_err("flash decode cannot set both merge=True and direct=True"));
+    }
     let io = parse_io_dtype(io_dtype)?;
     let spec = FlashDecodeSpec {
         target_sm: parse_target_sm(target_sm)?,
@@ -2208,6 +2216,8 @@ fn codegen_emit_flash_decode_ptx<'py>(
         req: AttentionPlanRequest {
             kind: if merge {
                 AttentionScheduleKind::DecodeMerge
+            } else if direct {
+                AttentionScheduleKind::DecodeDirect
             } else {
                 AttentionScheduleKind::DecodeSplitKv
             },
@@ -2234,6 +2244,8 @@ fn codegen_emit_flash_decode_ptx<'py>(
     };
     let generated = if merge {
         emit_flash_decode_merge_ptx(spec)
+    } else if direct {
+        emit_flash_decode_direct_ptx(spec)
     } else {
         emit_flash_decode_split_kv_ptx(spec)
     }
@@ -2262,6 +2274,8 @@ fn codegen_emit_flash_decode_ptx<'py>(
     has_doc_ids=false,
     accurate=false,
     uses_pdl=false,
+    requested_block_q=0,
+    requested_block_kv=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_qsa_attention_ptx<'py>(
@@ -2283,6 +2297,8 @@ fn codegen_emit_qsa_attention_ptx<'py>(
     has_doc_ids: bool,
     accurate: bool,
     uses_pdl: bool,
+    requested_block_q: u32,
+    requested_block_kv: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let spec = QsaAttentionSpec {
@@ -2309,8 +2325,8 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             has_doc_ids,
             accurate,
             uses_pdl,
-            requested_block_q: 0,
-            requested_block_kv: 0,
+            requested_block_q,
+            requested_block_kv,
             requested_stages: 0,
             requested_splits: 0,
         },

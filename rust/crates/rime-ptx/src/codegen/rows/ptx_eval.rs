@@ -796,36 +796,51 @@ fn run_ptx_grid_3d_with_opts(
                             } else if inst.op.starts_with("wgmma.mma_async.") {
                                 let acc_regs = strip_braces(&inst.args[0]);
                                 let n_cols = acc_regs.len() * 2;
-                                let da = states[lo].get(&inst.args[1], lo as u32, cx, cy, grid[0]);
-                                let db = states[lo].get(&inst.args[2], lo as u32, cx, cy, grid[0]);
-                                let a_off = ((da & 0x3FFF) << 4) as usize;
-                                let b_off = ((db & 0x3FFF) << 4) as usize;
-                                let row_stride = tma_maps
-                                    .values()
-                                    .next()
-                                    .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+                                let is_f16 = inst.op.contains(".f16.f16");
+                                let is_rs = inst.args[1].trim_start().starts_with('{');
                                 let mut a_mat = vec![0.0f32; 64 * 16];
-                                for r in 0..64 {
-                                    let base = a_off + r * row_stride;
-                                    for k in 0..16 {
-                                        let h = u16::from_le_bytes([
-                                            smem.bytes[base + k * 2],
-                                            smem.bytes[base + k * 2 + 1],
-                                        ]);
-                                        a_mat[r * 16 + k] = bf16_to_f32(h);
+                                if is_rs {
+                                    let a_regs = strip_braces(&inst.args[1]);
+                                    assert_eq!(a_regs.len(), 4, "wgmma RS mode requires 4 A regs");
+                                    for t in 0..128 {
+                                        let w4 = t / 32;
+                                        let ln = t % 32;
+                                        let grp = ln / 4;
+                                        let cl = ln % 4;
+                                        let r0 = w4 * 16 + grp;
+                                        let r1 = r0 + 8;
+                                        let st = &states[lo + t];
+                                        let tid_u = (lo + t) as u32;
+                                        for (idx, &(row, kbase)) in [
+                                            (r0, cl * 2),
+                                            (r1, cl * 2),
+                                            (r0, 8 + cl * 2),
+                                            (r1, 8 + cl * 2),
+                                        ]
+                                        .iter()
+                                        .enumerate()
+                                        {
+                                            let w = st.get(&a_regs[idx], tid_u, cx, cy, grid[0]) as u32;
+                                            let lo_h = (w & 0xffff) as u16;
+                                            let hi_h = (w >> 16) as u16;
+                                            a_mat[row * 16 + kbase] = if is_f16 { f16_to_f32(lo_h) } else { bf16_to_f32(lo_h) };
+                                            a_mat[row * 16 + kbase + 1] = if is_f16 { f16_to_f32(hi_h) } else { bf16_to_f32(hi_h) };
+                                        }
                                     }
+                                } else {
+                                    let da = states[lo].get(&inst.args[1], lo as u32, cx, cy, grid[0]);
+                                    let a_mn = inst.args.get(6).is_some_and(|s| s.trim() == "1");
+                                    read_smem_mma_tile(
+                                        &smem, &tma_maps, da, 64, a_mn, is_f16, &mut a_mat,
+                                    );
                                 }
+                                let db = states[lo].get(&inst.args[2], lo as u32, cx, cy, grid[0]);
+                                let b_mn_idx = if is_rs { 6 } else { 7 };
+                                let b_mn = inst.args.get(b_mn_idx).is_some_and(|s| s.trim() == "1");
                                 let mut b_mat = vec![0.0f32; n_cols * 16];
-                                for c in 0..n_cols {
-                                    let base = b_off + c * row_stride;
-                                    for k in 0..16 {
-                                        let h = u16::from_le_bytes([
-                                            smem.bytes[base + k * 2],
-                                            smem.bytes[base + k * 2 + 1],
-                                        ]);
-                                        b_mat[c * 16 + k] = bf16_to_f32(h);
-                                    }
-                                }
+                                read_smem_mma_tile(
+                                    &smem, &tma_maps, db, n_cols, b_mn, is_f16, &mut b_mat,
+                                );
                                 let n_groups = n_cols / 8;
                                 for t in 0..128 {
                                     let w4 = t / 32;
@@ -961,8 +976,11 @@ fn run_ptx_grid_3d_with_opts(
                                 warp_resolved = true;
                             } else if inst.op == "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
                                 || inst.op == "ldmatrix.sync.aligned.m8n8.x2.shared.b16"
+                                || inst.op == "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"
+                                || inst.op == "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16"
                             {
                                 let n_mat = if inst.op.contains(".x4.") { 4usize } else { 2usize };
+                                let is_trans = inst.op.contains(".trans.");
                                 let dsts = strip_braces(&inst.args[0]);
                                 assert_eq!(dsts.len(), n_mat);
                                 let addrs: Vec<u32> = (0..(n_mat * 8))
@@ -979,24 +997,24 @@ fn run_ptx_grid_3d_with_opts(
                                         a
                                     })
                                     .collect();
-                                let mut words = vec![[0u32; 4]; n_mat * 8];
+                                let mut raw_h = vec![[0u16; 8]; n_mat * 8];
                                 for (idx, &a) in addrs.iter().enumerate() {
                                     let b = smem.read(lo + idx, a, 16);
-                                    for (j, slot) in words[idx].iter_mut().enumerate() {
-                                        *slot = u32::from_le_bytes([
-                                            b[j * 4],
-                                            b[j * 4 + 1],
-                                            b[j * 4 + 2],
-                                            b[j * 4 + 3],
-                                        ]);
+                                    for (j, slot) in raw_h[idx].iter_mut().enumerate() {
+                                        *slot = u16::from_le_bytes([b[j * 2], b[j * 2 + 1]]);
                                     }
                                 }
                                 for lane in 0..32 {
                                     let r = lane / 4;
                                     let c = lane % 4;
                                     for m in 0..n_mat {
-                                        states[lo + lane]
-                                            .set(&dsts[m], words[m * 8 + r][c] as u64);
+                                        let (lo_h, hi_h) = if is_trans {
+                                            (raw_h[m * 8 + c * 2][r], raw_h[m * 8 + c * 2 + 1][r])
+                                        } else {
+                                            (raw_h[m * 8 + r][c * 2], raw_h[m * 8 + r][c * 2 + 1])
+                                        };
+                                        let word = (lo_h as u32) | ((hi_h as u32) << 16);
+                                        states[lo + lane].set(&dsts[m], word as u64);
                                     }
                                     states[lo + lane].pc += 1;
                                 }
@@ -1134,6 +1152,44 @@ fn run_ptx_grid_3d_with_opts(
             .into_iter()
             .map(|(k, s)| (k, s.into_iter().collect()))
             .collect(),
+    }
+}
+
+/// Decodes a `rows × 16` FP16/BF16 MMA operand tile from SMEM using either PTX ISA
+/// `SwizzleMode::None` core-matrix `(LBO, SBO)` addressing (for `cp.async.cg` non-TMA kernels)
+/// or flat row-major layout (for TMA-staged tiles).
+fn read_smem_mma_tile(
+    smem: &Smem,
+    tma_maps: &HashMap<u64, Tma2dDesc>,
+    desc: u64,
+    rows: usize,
+    mn_major: bool,
+    is_f16: bool,
+    out: &mut [f32],
+) {
+    let base = ((desc & 0x3FFF) << 4) as usize;
+    let lbo = (((desc >> 16) & 0x3FFF) << 4) as usize;
+    let sbo = (((desc >> 32) & 0x3FFF) << 4) as usize;
+    let swiz = (desc >> 62) & 0x3;
+    let use_core_matrix = tma_maps.is_empty() && swiz == 0 && lbo > 0 && sbo > 0;
+    let row_stride = tma_maps
+        .values()
+        .next()
+        .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+    for r in 0..rows {
+        for k in 0..16 {
+            let addr = if use_core_matrix {
+                if mn_major {
+                    base + (r / 8) * lbo + (k / 8) * sbo + (k % 8) * 16 + (r % 8) * 2
+                } else {
+                    base + (r / 8) * sbo + (k / 8) * lbo + (r % 8) * 16 + (k % 8) * 2
+                }
+            } else {
+                base + r * row_stride + k * 2
+            };
+            let h = u16::from_le_bytes([smem.bytes[addr], smem.bytes[addr + 1]]);
+            out[r * 16 + k] = if is_f16 { f16_to_f32(h) } else { bf16_to_f32(h) };
+        }
     }
 }
 
@@ -1341,40 +1397,25 @@ fn exec_scalar(
                 let acc_flag = st.get(&a[4], t, cx, cy, nx) != 0;
                 let tile_m = (((idesc >> 24) & 0x1F) * 16) as usize;
                 let tile_n = (((idesc >> 17) & 0x3F) * 8) as usize;
-                let row_stride = tma_maps
-                    .values()
-                    .next()
-                    .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+                let a_is_f16 = ((idesc >> 7) & 0x7) == 0;
+                let b_is_f16 = ((idesc >> 10) & 0x7) == 0;
+                let a_mn = ((idesc >> 15) & 1) != 0;
+                let b_mn = ((idesc >> 16) & 1) != 0;
                 assert!(
                     tile_m <= 128 && tmem_col + tile_n <= astate.tmem_cols,
                     "tcgen05.mma OOB TMEM: m={tile_m} col={tmem_col} n={tile_n} cols={}",
                     astate.tmem_cols
                 );
                 let mut a_mat = vec![0.0f32; tile_m * 16];
-                for r in 0..tile_m {
-                    let base = a_off + r * row_stride;
-                    for k in 0..16 {
-                        let h = u16::from_le_bytes([
-                            smem.bytes[base + k * 2],
-                            smem.bytes[base + k * 2 + 1],
-                        ]);
-                        a_mat[r * 16 + k] = bf16_to_f32(h);
-                    }
-                }
+                read_smem_mma_tile(smem, tma_maps, da, tile_m, a_mn, a_is_f16, &mut a_mat);
                 let mut b_mat = vec![0.0f32; tile_n * 16];
-                for c in 0..tile_n {
-                    let base = b_off + c * row_stride;
-                    for k in 0..16 {
-                        let h = u16::from_le_bytes([
-                            smem.bytes[base + k * 2],
-                            smem.bytes[base + k * 2 + 1],
-                        ]);
-                        b_mat[c * 16 + k] = bf16_to_f32(h);
-                    }
-                }
+                read_smem_mma_tile(smem, tma_maps, db, tile_n, b_mn, b_is_f16, &mut b_mat);
                 for r in 0..tile_m {
+                    // PTX ISA §9.7.16.4.2 Layout F (`cta_group::1`, `M=64`): rows `0..63` map
+                    // to the low 16 lanes of each 32-lane datapath group (`(r/16)*32 + (r%16)`).
+                    let dp = if tile_m == 64 { (r / 16) * 32 + (r % 16) } else { r };
                     for c in 0..tile_n {
-                        let idx = r * astate.tmem_cols + tmem_col + c;
+                        let idx = dp * astate.tmem_cols + tmem_col + c;
                         let mut sum = if acc_flag { astate.tmem[idx] } else { 0.0f32 };
                         for k in 0..16 {
                             sum += a_mat[r * 16 + k] * b_mat[c * 16 + k];
@@ -1435,7 +1476,7 @@ fn exec_scalar(
             let v = st.get(&a[1], t, cx, cy, nx);
             st.set(&a[0], v);
         }
-        "mov.u16" | "mov.u32" | "mov.u64" | "mov.f32" | "mov.b32" | "mov.b16" => {
+        "mov.u16" | "mov.u32" | "mov.s32" | "mov.u64" | "mov.f32" | "mov.b32" | "mov.b16" => {
             if a[0].starts_with('{') {
                 let dsts = strip_braces(&a[0]);
                 let v = st.get(&a[1], t, cx, cy, nx) as u32;
@@ -1472,7 +1513,7 @@ fn exec_scalar(
             let b = gmem.read(addr, 2);
             st.set(&a[0], u16::from_le_bytes([b[0], b[1]]) as u64);
         }
-        "ld.global.u32" | "ld.global.f32" | "ld.global.b32" => {
+        "ld.global.u32" | "ld.global.s32" | "ld.global.f32" | "ld.global.b32" => {
             let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
             let b = gmem.read(addr, 4);
             st.set(&a[0], u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
@@ -1502,6 +1543,17 @@ fn exec_scalar(
             let v = st.get(&a[1], t, cx, cy, nx) as u32;
             gmem.write(addr, &v.to_le_bytes());
         }
+        "st.global.v2.b32" => {
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
+            assert_eq!(addr % 8, 0, "unaligned st.global.v2 at {addr:#x}");
+            let srcs = strip_braces(&a[1]);
+            let mut buf = [0u8; 8];
+            for (i, s) in srcs.iter().enumerate() {
+                let v = st.get(s, t, cx, cy, nx) as u32;
+                buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            gmem.write(addr, &buf);
+        }
         "st.global.v4.f32" | "st.global.v4.b32" => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             assert_eq!(addr % 16, 0, "unaligned st.global.v4 at {addr:#x}");
@@ -1522,7 +1574,7 @@ fn exec_scalar(
             let b = smem.read(tid, addr, 2);
             st.set(&a[0], u16::from_le_bytes([b[0], b[1]]) as u64);
         }
-        "ld.shared.u32" | "ld.shared.f32" | "ld.shared.b32" => {
+        "ld.shared.u32" | "ld.shared.s32" | "ld.shared.f32" | "ld.shared.b32" => {
             let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
             let b = smem.read(tid, addr, 4);
             st.set(&a[0], u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
@@ -1547,7 +1599,7 @@ fn exec_scalar(
             let v = st.get(&a[1], t, cx, cy, nx) as u16;
             smem.write(tid, addr, &v.to_le_bytes());
         }
-        "st.shared.u32" | "st.shared.f32" | "st.shared.b32" => {
+        "st.shared.u32" | "st.shared.s32" | "st.shared.f32" | "st.shared.b32" => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let v = st.get(&a[1], t, cx, cy, nx) as u32;
             smem.write(tid, addr, &v.to_le_bytes());
@@ -1608,6 +1660,16 @@ fn exec_scalar(
             let x = st.get(&a[1], t, cx, cy, nx) as u32;
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.max(y) as u64);
+        }
+        "min.s32" => {
+            let x = st.get(&a[1], t, cx, cy, nx) as i32;
+            let y = st.get(&a[2], t, cx, cy, nx) as i32;
+            st.set(&a[0], (x.min(y) as u32) as u64);
+        }
+        "max.s32" => {
+            let x = st.get(&a[1], t, cx, cy, nx) as i32;
+            let y = st.get(&a[2], t, cx, cy, nx) as i32;
+            st.set(&a[0], (x.max(y) as u32) as u64);
         }
         "and.b32" | "and.u32" => {
             let x = st.get(&a[1], t, cx, cy, nx) as u32;
@@ -1686,8 +1748,18 @@ fn exec_scalar(
         "cvt.u16.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u16) as u64),
         "cvt.rn.f32.u32" => st.set_f32(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as f32),
         "cvt.rn.bf16.f32" => st.set(&a[0], f32_to_bf16(st.get_f32(&a[1], t, cx, cy, nx)) as u64),
+        "cvt.rn.bf16x2.f32" => {
+            let hi = f32_to_bf16(st.get_f32(&a[1], t, cx, cy, nx)) as u32;
+            let lo = f32_to_bf16(st.get_f32(&a[2], t, cx, cy, nx)) as u32;
+            st.set(&a[0], (lo | (hi << 16)) as u64);
+        }
         "cvt.f32.bf16" => st.set_f32(&a[0], bf16_to_f32(st.get(&a[1], t, cx, cy, nx) as u16)),
         "cvt.rn.f16.f32" => st.set(&a[0], f32_to_f16(st.get_f32(&a[1], t, cx, cy, nx)) as u64),
+        "cvt.rn.f16x2.f32" => {
+            let hi = f32_to_f16(st.get_f32(&a[1], t, cx, cy, nx)) as u32;
+            let lo = f32_to_f16(st.get_f32(&a[2], t, cx, cy, nx)) as u32;
+            st.set(&a[0], (lo | (hi << 16)) as u64);
+        }
         "cvt.f32.f16" => st.set_f32(&a[0], f16_to_f32(st.get(&a[1], t, cx, cy, nx) as u16)),
         "cvt.rn.satfinite.e4m3x2.f32" => {
             let hi = f32_to_e4m3fn_satfinite(st.get_f32(&a[1], t, cx, cy, nx));
@@ -1737,6 +1809,19 @@ fn exec_scalar(
                         "gt" => x > y,
                         "ge" => x >= y,
                         _ => panic!("unsupported setp.u32 cmp {cmp}"),
+                    }
+                }
+                "s32" => {
+                    let x = st.get(&a[1], t, cx, cy, nx) as i32;
+                    let y = st.get(&a[2], t, cx, cy, nx) as i32;
+                    match cmp {
+                        "eq" => x == y,
+                        "ne" => x != y,
+                        "lt" => x < y,
+                        "le" => x <= y,
+                        "gt" => x > y,
+                        "ge" => x >= y,
+                        _ => panic!("unsupported setp.s32 cmp {cmp}"),
                     }
                 }
                 "f32" => {

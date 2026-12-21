@@ -1043,10 +1043,54 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, kind="qsa_bwd"
     )
     assert mla576_plan["smem_bytes"] == 6784
+    assert mla576_plan["uses_tensor_core"] is False
     mla576_gen = rime.codegen_emit_qsa_attention_ptx(
         "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, backward=True
     )
     assert mla576_gen["smem_bytes"] == 6784
+
+    # Theme #7: Fused direct decode (`kind="decode_direct"`, `direct=True`), tensor-core GQA-packed
+    # decode (`gqa >= 8`), and tensor-core QSA fwd/bwd (`D=128`, sinks + doc_ids + softcap).
+    dir_plan = rime.codegen_plan_attention_launch(
+        "sm_103a", 1, 1, 65536, 32, 4, 128, kind="decode_direct", has_sinks=True, softcap=True, uses_pdl=True
+    )
+    assert dir_plan["kv_splits"] == 1
+    assert dir_plan["uses_tensor_core"] is True
+    assert dir_plan["gqa_group_tile"] == 8
+    assert dir_plan["tmem_columns"] >= 192
+    dir_gen = rime.codegen_emit_flash_decode_ptx(
+        "sm_103a", 1, 1, 65536, 32, 4, 128, direct=True, has_sinks=True, softcap=True, uses_pdl=True
+    )
+    assert dir_gen["smem_bytes"] == dir_plan["smem_bytes"]
+    assert dir_gen["tmem_columns"] == dir_plan["tmem_columns"]
+    assert (
+        rime.codegen_validate_generated_ptx(dir_gen["ptx_text"], dir_gen["symbol"], dir_gen["abi_spec"])[0]
+        == dir_gen["ptx_blake3"]
+    )
+    with pytest.raises(ValueError):
+        rime.codegen_emit_flash_decode_ptx("sm_103a", 1, 1, 128, 8, 1, 64, merge=True, direct=True)
+
+    tc_qsa_f_plan = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1024, 1024, 32, 4, 128, kind="qsa_fwd", has_sinks=True, has_doc_ids=True, softcap=True
+    )
+    assert tc_qsa_f_plan["uses_tensor_core"] is True and tc_qsa_f_plan["block_q"] == 128
+    tc_qsa_b_plan = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1024, 1024, 32, 4, 128, kind="qsa_bwd", has_sinks=True, has_doc_ids=True, softcap=True
+    )
+    assert tc_qsa_b_plan["uses_tensor_core"] is True and tc_qsa_b_plan["block_q"] == 64
+    tc_qsa_f = rime.codegen_emit_qsa_attention_ptx(
+        "sm_103a", 2, 1024, 1024, 32, 4, 128, has_sinks=True, has_doc_ids=True, softcap=True
+    )
+    tc_qsa_b = rime.codegen_emit_qsa_attention_ptx(
+        "sm_103a", 2, 1024, 1024, 32, 4, 128, backward=True, has_sinks=True, has_doc_ids=True, softcap=True
+    )
+    for gen, pl in ((tc_qsa_f, tc_qsa_f_plan), (tc_qsa_b, tc_qsa_b_plan)):
+        assert gen["smem_bytes"] == pl["smem_bytes"]
+        assert gen["tmem_columns"] == pl["tmem_columns"]
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )
 
 
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:

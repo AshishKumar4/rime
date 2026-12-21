@@ -25,13 +25,15 @@ pub const CUDA_MAX_GRID_YZ: u32 = 65_535;
 /// CUDA maximum `grid.x` launch extent (`2^31 - 1`).
 pub const CUDA_MAX_GRID_X: u32 = 2_147_483_647;
 
-/// Attention schedule family covering training prefill, serving decode, and QSA/sink variants.
+/// Attention schedule family covering training prefill, serving decode (split-KV, merge, and
+/// fused single-launch direct decode), and QSA/sink/packed-doc variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionScheduleKind {
     PrefillForward,
     PrefillBackward,
     DecodeSplitKv,
     DecodeMerge,
+    DecodeDirect,
     QsaForward,
     QsaBackward,
 }
@@ -43,6 +45,7 @@ impl AttentionScheduleKind {
             Self::PrefillBackward => "prefill_bwd",
             Self::DecodeSplitKv => "decode_split",
             Self::DecodeMerge => "decode_merge",
+            Self::DecodeDirect => "decode_direct",
             Self::QsaForward => "qsa_fwd",
             Self::QsaBackward => "qsa_bwd",
         }
@@ -150,6 +153,11 @@ pub struct AttentionLaunchPlan {
     pub value_dim: u32,
     pub gqa_ratio: u32,
     pub gqa_packed_q: bool,
+    /// Number of GQA query heads processed together per KV-stream pass (`1` for prefill/QSA/MHA,
+    /// up to `64` on tensor-core GQA decode, up to `16` on vectorized `LDG.E.128` GQA decode).
+    pub gqa_group_tile: u32,
+    /// True iff the kernel executes hardware tensor-core MMA (`tcgen05` / `wgmma` / `mma.sync`).
+    pub uses_tensor_core: bool,
     pub stages: u32,
     pub cluster_ctas: u32,
     pub uses_cta_group_2: bool,
@@ -292,6 +300,9 @@ fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError
     if req.has_doc_ids || req.requested_stages > 1 {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
+    if matches!(req.kind, AttentionScheduleKind::DecodeDirect) && req.requested_splits > 1 {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
     if req.requested_block_q > 0 && req.requested_block_q != req.seq_q {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
@@ -303,6 +314,122 @@ fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError
         return Err(AttentionPlanError::InvalidDimensions);
     }
     Ok(())
+}
+
+/// Derives maximal KV-once GQA query-head packing group `g_blk ∈ [1, min(gqa_ratio, 16)]` and
+/// aligned SMEM budget `align_up(128 + g_blk * (head_dim + value_dim) * 4, 128) <= max_smem_bytes`.
+pub fn derive_decode_gqa_group_tile(
+    gqa_ratio: u32,
+    head_dim: u32,
+    value_dim: u32,
+    max_smem_bytes: u32,
+) -> Result<(u32, u32), AttentionPlanError> {
+    if gqa_ratio == 0 || head_dim == 0 || value_dim == 0 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let d_sum = match head_dim.checked_add(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let per_head = match d_sum.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if max_smem_bytes < 256 {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let max_aligned = (max_smem_bytes / 128) * 128;
+    let avail = max_aligned - 128;
+    let max_fit = avail / per_head;
+    if max_fit == 0 {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let cap16 = if gqa_ratio > 16 { 16 } else { gqa_ratio };
+    let g_blk = if max_fit < cap16 { max_fit } else { cap16 };
+    let group_bytes = match g_blk.checked_mul(per_head) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let raw_smem = match 128u32.checked_add(group_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem_bytes = match checked_align_up(raw_smem, 128) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    if smem_bytes > max_smem_bytes {
+        Err(AttentionPlanError::SmemBudgetExceeded)
+    } else {
+        Ok((g_blk, smem_bytes))
+    }
+}
+
+/// Computes exact SMEM and TMEM resources for tensor-core GQA-packed KV-once FlashDecoding
+/// (`gqa_ratio >= 8`, `head_dim == value_dim`, `Bf16`/`F16`, `seq_q == 1`, `tile_m = 64`).
+#[allow(clippy::question_mark, clippy::manual_range_contains)] fn try_decode_tensor_core(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+    block_kv: u32,
+) -> Option<(u32, u32, u32)> {
+    if gqa_ratio < 8
+        || req.seq_q != 1
+        || req.head_dim != req.value_dim
+        || !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+        || req.head_dim < 16
+        || req.head_dim > 256
+        || !req.head_dim.is_multiple_of(16)
+        || block_kv < 16
+        || block_kv > 128
+        || !block_kv.is_multiple_of(16)
+    {
+        return None;
+    }
+    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let q_bytes = match checked_aligned_tile_bytes(req.dtype, 64 * req.head_dim) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let p_bytes = if is_blackwell_dc {
+        match checked_aligned_tile_bytes(req.dtype, 64 * block_kv) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+    } else {
+        0
+    };
+    let s1 = match 1024u32.checked_add(q_bytes) {
+        Some(v) => v,
+        None => return None,
+    };
+    let s2 = match s1.checked_add(kv_bytes) {
+        Some(v) => v,
+        None => return None,
+    };
+    let smem_bytes = match s2.checked_add(p_bytes) {
+        Some(v) => v,
+        None => return None,
+    };
+    if smem_bytes > facts.max_smem_bytes {
+        return None;
+    }
+    let tmem_columns = match derive_prefill_tmem(
+        facts.family,
+        false,
+        block_kv,
+        req.head_dim,
+        facts.max_tmem_columns,
+    ) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let g_tile = if gqa_ratio > 64 { 64 } else { gqa_ratio };
+    Some((g_tile, smem_bytes, tmem_columns))
 }
 
 fn compute_scalar_scratch_smem(
@@ -338,32 +465,155 @@ fn compute_scalar_scratch_smem(
     }
 }
 
+fn decode_default_block_kv(page_size: u32, prefer_64: bool) -> u32 {
+    if page_size > 0 {
+        if page_size <= 64 {
+            page_size
+        } else if prefer_64 && page_size.is_multiple_of(64) {
+            64
+        } else if page_size.is_multiple_of(32) {
+            32
+        } else if page_size.is_multiple_of(16) {
+            16
+        } else if page_size.is_multiple_of(8) {
+            8
+        } else if page_size.is_multiple_of(4) {
+            4
+        } else if page_size.is_multiple_of(2) {
+            2
+        } else {
+            1
+        }
+    } else if prefer_64 {
+        64
+    } else {
+        32
+    }
+}
+
+fn try_decode_tc_aligned(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+    block_kv: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    match validate_paged_kv_alignment(req.page_size, block_kv) {
+        Ok(()) => {}
+        Err(_) => return None,
+    }
+    if let Some((g_tile, smem_bytes, tmem_columns)) =
+        try_decode_tensor_core(req, facts, gqa_ratio, block_kv)
+    {
+        return Some((block_kv, g_tile, smem_bytes, tmem_columns));
+    }
+    None
+}
+
+fn pick_decode_tc_candidate(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+    default_block_kv: u32,
+    prefer_64: bool,
+) -> Option<(u32, u32, u32, u32)> {
+    if req.requested_block_kv > 0 {
+        return try_decode_tc_aligned(req, facts, gqa_ratio, req.requested_block_kv);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, default_block_kv) {
+        return Some(found);
+    }
+    let pref = if prefer_64 { 64 } else { 32 };
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, pref) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 32) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 48) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 16) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 64) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 96) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 80) {
+        return Some(found);
+    }
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 112) {
+        return Some(found);
+    }
+    try_decode_tc_aligned(req, facts, gqa_ratio, 128)
+}
+
 fn plan_attention_decode(
     req: AttentionPlanRequest,
     facts: AttentionHardwareFacts,
     gqa_ratio: u32,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_decode_caps(req)?;
-    let block_kv = if req.requested_block_kv > 0 {
+    let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
+    let is_direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
+    let is_bw_or_hop = matches!(
+        facts.family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    );
+    let prefer_64 = is_bw_or_hop
+        && gqa_ratio >= 8
+        && req.seq_q == 1
+        && req.head_dim == req.value_dim
+        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16);
+    let default_block_kv = if req.requested_block_kv > 0 {
         req.requested_block_kv
-    } else if req.page_size > 0 && req.page_size <= 64 {
-        req.page_size
     } else {
-        32
+        decode_default_block_kv(req.page_size, prefer_64)
     };
-    validate_paged_kv_alignment(req.page_size, block_kv)?;
-    let kv_splits = derive_decode_kv_splits(
-        req.batch,
-        req.num_kv_heads,
-        req.seq_kv,
-        block_kv,
-        facts.multiprocessors,
-        req.requested_splits,
-    )?;
     let threads_per_block: u32 = 128;
     if threads_per_block > facts.max_threads_per_block {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
+    let tc_choice =
+        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64);
+    let (block_kv, uses_tensor_core, gqa_group_tile, smem_bytes, tmem_columns) = if is_merge {
+        let merge_bkv = match tc_choice {
+            Some((tc_bkv, _, _, _)) => tc_bkv,
+            None => {
+                validate_paged_kv_alignment(req.page_size, default_block_kv)?;
+                default_block_kv
+            }
+        };
+        if 256u32 > facts.max_smem_bytes {
+            return Err(AttentionPlanError::SmemBudgetExceeded);
+        }
+        (merge_bkv, false, 1u32, 256u32, 0u32)
+    } else if let Some((tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
+        (tc_bkv, true, g_tile, tc_smem, tc_tmem)
+    } else {
+        validate_paged_kv_alignment(req.page_size, default_block_kv)?;
+        let (g_blk, sc_smem) = derive_decode_gqa_group_tile(
+            gqa_ratio,
+            req.head_dim,
+            req.value_dim,
+            facts.max_smem_bytes,
+        )?;
+        (default_block_kv, false, g_blk, sc_smem, 0u32)
+    };
+    let kv_splits = if is_direct {
+        1
+    } else {
+        derive_decode_kv_splits(
+            req.batch,
+            req.num_kv_heads,
+            req.seq_kv,
+            block_kv,
+            facts.multiprocessors,
+            req.requested_splits,
+        )?
+    };
     // Check `splits * value_dim * 4` so global partial row strides never overflow `u32`.
     let dv_bytes = match req.value_dim.checked_mul(4) {
         Some(v) => v,
@@ -372,15 +622,6 @@ fn plan_attention_decode(
     if kv_splits.checked_mul(dv_bytes).is_none() {
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
-    let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
-    let smem_bytes = if is_merge {
-        if 256u32 > facts.max_smem_bytes {
-            return Err(AttentionPlanError::SmemBudgetExceeded);
-        }
-        256u32
-    } else {
-        compute_scalar_scratch_smem(4, req.head_dim, req.value_dim, facts.max_smem_bytes)?
-    };
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q: req.seq_q,
@@ -389,12 +630,14 @@ fn plan_attention_decode(
         value_dim: req.value_dim,
         gqa_ratio,
         gqa_packed_q: gqa_ratio > 1,
+        gqa_group_tile,
+        uses_tensor_core,
         stages: 1,
         cluster_ctas: 1,
         uses_cta_group_2: false,
         threads_per_block,
         smem_bytes,
-        tmem_columns: 0,
+        tmem_columns,
         kv_splits,
         page_size: req.page_size,
         swizzle: SwizzleMode::None,
@@ -411,13 +654,297 @@ fn check_qsa_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
     if req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    if req.requested_stages > 1 || req.requested_block_q > 1 || req.requested_block_kv > 1 {
+    if req.requested_stages > 1 {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.requested_block_q > 1 && req.requested_block_q != 64 && req.requested_block_q != 128 {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    if req.requested_block_kv > 1
+        && req.requested_block_kv != 16
+        && req.requested_block_kv != 32
+        && req.requested_block_kv != 64
+    {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if req.seq_q > CUDA_MAX_GRID_X || req.batch > CUDA_MAX_GRID_YZ {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     Ok(())
+}
+
+fn qsa_tc_valid_block_q(is_blackwell_dc: bool, is_bwd: bool, block_q: u32) -> bool {
+    match block_q {
+        64 => true,
+        128 => is_blackwell_dc && !is_bwd,
+        _ => false,
+    }
+}
+
+fn qsa_tc_valid_block_kv(family: NvidiaIsaFamily, is_bwd: bool, block_kv: u32) -> bool {
+    match block_kv {
+        64 => true,
+        16 | 32 => {
+            !is_bwd
+                || !matches!(
+                    family,
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+                )
+        }
+        _ => false,
+    }
+}
+
+fn qsa_tc_doc_bytes(has_doc_ids: bool, block_q: u32, block_kv: u32) -> Option<u32> {
+    if has_doc_ids {
+        checked_align_up((block_q + block_kv) * 4, 1024)
+    } else {
+        Some(0)
+    }
+}
+
+#[allow(clippy::question_mark)]
+fn qsa_tc_smem_bytes(
+    req: AttentionPlanRequest,
+    is_blackwell_dc: bool,
+    is_bwd: bool,
+    block_q: u32,
+    block_kv: u32,
+) -> Option<u32> {
+    let doc_bytes = match qsa_tc_doc_bytes(req.has_doc_ids, block_q, block_kv) {
+        Some(v) => v,
+        None => return None,
+    };
+    let q_bytes = match checked_aligned_tile_bytes(req.dtype, block_q * req.head_dim) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if is_bwd {
+        let p_ds_bytes = match checked_aligned_tile_bytes(req.dtype, block_q * block_kv * 2) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        let row_meta = match checked_align_up(block_q * 8, 1024) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s1 = match 1024u32.checked_add(doc_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s2 = match s1.checked_add(q_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s3 = match s2.checked_add(q_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s4 = match s3.checked_add(kv_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s5 = match s4.checked_add(p_ds_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        s5.checked_add(row_meta)
+    } else {
+        let p_bytes = if is_blackwell_dc {
+            match checked_aligned_tile_bytes(req.dtype, block_q * block_kv) {
+                Ok(v) => v,
+                Err(_) => return None,
+            }
+        } else {
+            0
+        };
+        let s1 = match 1024u32.checked_add(doc_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s2 = match s1.checked_add(q_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        let s3 = match s2.checked_add(kv_bytes) {
+            Some(v) => v,
+            None => return None,
+        };
+        s3.checked_add(p_bytes)
+    }
+}
+
+fn qsa_requests_scalar(req: AttentionPlanRequest) -> bool {
+    matches!(
+        (req.requested_block_q, req.requested_block_kv),
+        (1, _) | (_, 1)
+    )
+}
+
+fn qsa_requests_explicit_tc(req: AttentionPlanRequest) -> bool {
+    matches!(
+        (req.requested_block_q, req.requested_block_kv),
+        (64.., _) | (_, 16..)
+    )
+}
+
+fn qsa_allows_auto_tc(req: AttentionPlanRequest) -> bool {
+    matches!(
+        (req.requested_block_q, req.requested_block_kv, req.seq_q),
+        (0, 0, 16..)
+    )
+}
+
+fn plan_attention_qsa_scalar(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    gqa_ratio: u32,
+    is_bwd: bool,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    let dqk_mult = if is_bwd { 8u32 } else { 4u32 };
+    let smem_bytes =
+        compute_scalar_scratch_smem(dqk_mult, req.head_dim, req.value_dim, facts.max_smem_bytes)?;
+    Ok(AttentionLaunchPlan {
+        family: facts.family,
+        block_q: 1,
+        block_kv: 1,
+        head_dim: req.head_dim,
+        value_dim: req.value_dim,
+        gqa_ratio,
+        gqa_packed_q: false,
+        gqa_group_tile: 1,
+        uses_tensor_core: false,
+        stages: 1,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        threads_per_block: 128,
+        smem_bytes,
+        tmem_columns: 0,
+        kv_splits: 1,
+        page_size: 0,
+        swizzle: SwizzleMode::None,
+    })
+}
+
+/// Computes exact SMEM and TMEM resources for tensor-core QSA forward / Q-stationary backward
+/// (`head_dim == value_dim`, `Bf16`/`F16`, direct 4D `[B, S, H, D]` core-matrix staging with
+/// CTA-level disjoint-doc interval skip, learned per-head sinks, and hoisted softcap).
+#[allow(clippy::question_mark, clippy::manual_range_contains)]
+fn try_qsa_tensor_core(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    is_bwd: bool,
+    block_q: u32,
+    block_kv: u32,
+) -> Option<(u32, u32)> {
+    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    if req.head_dim != req.value_dim
+        || !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+        || req.head_dim < 16
+        || !req.head_dim.is_multiple_of(16)
+    {
+        return None;
+    }
+    let max_d = if is_bwd && !is_blackwell_dc { 128 } else { 256 };
+    if req.head_dim > max_d {
+        return None;
+    }
+    if !qsa_tc_valid_block_q(is_blackwell_dc, is_bwd, block_q) {
+        return None;
+    }
+    if !qsa_tc_valid_block_kv(facts.family, is_bwd, block_kv) {
+        return None;
+    }
+    let smem_bytes = match qsa_tc_smem_bytes(req, is_blackwell_dc, is_bwd, block_q, block_kv) {
+        Some(v) => v,
+        None => return None,
+    };
+    if smem_bytes > facts.max_smem_bytes {
+        return None;
+    }
+    let tmem_columns = if is_blackwell_dc {
+        let needed = if is_bwd {
+            // Q-stationary: pin `dQ` in `[0, D)` and sequentially reuse `[D, D + max(bkv, D))`
+            // for `S` -> `dP` -> `dV` -> `dK`.
+            let scratch = if block_kv >= req.head_dim {
+                block_kv
+            } else {
+                req.head_dim
+            };
+            req.head_dim + scratch
+        } else {
+            block_kv + req.head_dim
+        };
+        if needed > 512 {
+            return None;
+        }
+        let cols = if needed <= 32 {
+            32
+        } else if needed <= 64 {
+            64
+        } else if needed <= 128 {
+            128
+        } else if needed <= 256 {
+            256
+        } else {
+            512
+        };
+        if cols > facts.max_tmem_columns {
+            return None;
+        }
+        cols
+    } else {
+        0
+    };
+    Some((smem_bytes, tmem_columns))
+}
+
+fn pick_qsa_tc_for_bq(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    is_bwd: bool,
+    bq: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if req.requested_block_kv > 0 {
+        if let Some((sm, tm)) =
+            try_qsa_tensor_core(req, facts, is_bwd, bq, req.requested_block_kv)
+        {
+            return Some((bq, req.requested_block_kv, sm, tm));
+        }
+        return None;
+    }
+    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 64) {
+        return Some((bq, 64, sm, tm));
+    }
+    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 32) {
+        return Some((bq, 32, sm, tm));
+    }
+    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 16) {
+        return Some((bq, 16, sm, tm));
+    }
+    None
+}
+
+fn pick_qsa_tc_tile(
+    req: AttentionPlanRequest,
+    facts: AttentionHardwareFacts,
+    is_bwd: bool,
+) -> Option<(u32, u32, u32, u32)> {
+    if req.requested_block_q > 0 {
+        return pick_qsa_tc_for_bq(req, facts, is_bwd, req.requested_block_q);
+    }
+    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    if !is_blackwell_dc || is_bwd || (req.seq_q < 128 && req.requested_block_kv == 0) {
+        return pick_qsa_tc_for_bq(req, facts, is_bwd, 64);
+    }
+    if let Some(found) = pick_qsa_tc_for_bq(req, facts, is_bwd, 128) {
+        return Some(found);
+    }
+    pick_qsa_tc_for_bq(req, facts, is_bwd, 64)
 }
 
 fn plan_attention_qsa(
@@ -431,27 +958,65 @@ fn plan_attention_qsa(
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     let is_bwd = matches!(req.kind, AttentionScheduleKind::QsaBackward);
-    let dqk_mult = if is_bwd { 8u32 } else { 4u32 };
-    let smem_bytes =
-        compute_scalar_scratch_smem(dqk_mult, req.head_dim, req.value_dim, facts.max_smem_bytes)?;
-    Ok(AttentionLaunchPlan {
-        family: facts.family,
-        block_q: 1,
-        block_kv: 1,
-        head_dim: req.head_dim,
-        value_dim: req.value_dim,
-        gqa_ratio,
-        gqa_packed_q: false,
-        stages: 1,
-        cluster_ctas: 1,
-        uses_cta_group_2: false,
-        threads_per_block,
-        smem_bytes,
-        tmem_columns: 0,
-        kv_splits: 1,
-        page_size: 0,
-        swizzle: SwizzleMode::None,
-    })
+    let force_scalar = qsa_requests_scalar(req);
+    let explicit_tc = qsa_requests_explicit_tc(req);
+    if force_scalar {
+        if explicit_tc {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        return plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd);
+    }
+    if explicit_tc {
+        let Some((bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc_tile(req, facts, is_bwd) else {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        };
+        return Ok(AttentionLaunchPlan {
+            family: facts.family,
+            block_q: bq,
+            block_kv: bkv,
+            head_dim: req.head_dim,
+            value_dim: req.value_dim,
+            gqa_ratio,
+            gqa_packed_q: false,
+            gqa_group_tile: 1,
+            uses_tensor_core: true,
+            stages: 1,
+            cluster_ctas: 1,
+            uses_cta_group_2: false,
+            threads_per_block,
+            smem_bytes,
+            tmem_columns,
+            kv_splits: 1,
+            page_size: 0,
+            swizzle: SwizzleMode::None,
+        });
+    }
+    if !qsa_allows_auto_tc(req) {
+        return plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd);
+    }
+    if let Some((bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc_tile(req, facts, is_bwd) {
+        return Ok(AttentionLaunchPlan {
+            family: facts.family,
+            block_q: bq,
+            block_kv: bkv,
+            head_dim: req.head_dim,
+            value_dim: req.value_dim,
+            gqa_ratio,
+            gqa_packed_q: false,
+            gqa_group_tile: 1,
+            uses_tensor_core: true,
+            stages: 1,
+            cluster_ctas: 1,
+            uses_cta_group_2: false,
+            threads_per_block,
+            smem_bytes,
+            tmem_columns,
+            kv_splits: 1,
+            page_size: 0,
+            swizzle: SwizzleMode::None,
+        });
+    }
+    plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd)
 }
 
 fn checked_aligned_tile_bytes(dtype: MmaDType, elems: u32) -> Result<u32, AttentionPlanError> {
@@ -915,6 +1480,8 @@ fn plan_attention_prefill(
         value_dim: req.value_dim,
         gqa_ratio,
         gqa_packed_q: false,
+        gqa_group_tile: 1,
+        uses_tensor_core: true,
         stages,
         cluster_ctas: 1,
         uses_cta_group_2: false,
@@ -935,9 +1502,9 @@ pub fn derive_attention_plan(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let gqa_ratio = check_attention_request(req, facts)?;
     match req.kind {
-        AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeMerge => {
-            plan_attention_decode(req, facts, gqa_ratio)
-        }
+        AttentionScheduleKind::DecodeSplitKv
+        | AttentionScheduleKind::DecodeMerge
+        | AttentionScheduleKind::DecodeDirect => plan_attention_decode(req, facts, gqa_ratio),
         AttentionScheduleKind::QsaForward | AttentionScheduleKind::QsaBackward => {
             plan_attention_qsa(req, facts, gqa_ratio)
         }
