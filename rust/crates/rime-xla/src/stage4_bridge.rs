@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::{
     FormalKernelAbi, FormalParamRole, FormalTmaExpectation, GridDimRule, ScalarParamRule,
-    validate_stage4_launch_against_abi,
+    eval_scalar_param_rule, validate_stage4_launch_against_abi,
 };
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -446,25 +446,15 @@ impl<'a> AttrMap<'a> {
 fn eval_u64_scalar_rule(
     rule: ScalarParamRule,
     arg_contracts: &[BufferContract],
+    subbyte_fp4: bool,
 ) -> Result<u64, XlaError> {
-    match rule {
-        ScalarParamRule::EqArgDim { arg, dim } => {
-            Ok(arg_contracts[arg as usize].dims[dim as usize])
-        }
-        ScalarParamRule::EqArgDiv { arg, dim, div }
-        | ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
-            let d = arg_contracts[arg as usize].dims[dim as usize];
-            if div == 0 || !d.is_multiple_of(u64::from(div)) {
-                return Err(XlaError::Verification(format!(
-                    "arg {arg} dim {dim} ({d}) not divisible by {div}"
-                )));
-            }
-            Ok(d / u64::from(div))
-        }
-        ScalarParamRule::Any => Err(XlaError::Verification(
-            "unbound integer scalar parameter with ScalarParamRule::Any".into(),
-        )),
-    }
+    eval_scalar_param_rule(rule, arg_contracts, subbyte_fp4)
+        .map_err(XlaError::Verification)?
+        .ok_or_else(|| {
+            XlaError::Verification(
+                "unbound integer scalar parameter with ScalarParamRule::Any".into(),
+            )
+        })
 }
 
 fn derive_tma_spec_for_expectation(
@@ -535,14 +525,11 @@ fn tma_spec_to_wire(
     let mut global_strides = [0u64; 4];
     let mut box_dims = [0u32; 5];
     let mut element_strides = [0u32; 5];
-    for i in 0..rank {
-        global_dims[i] = spec.global_dim[i];
-        box_dims[i] = spec.box_dim[i];
-        element_strides[i] = spec.element_stride[i];
-    }
-    for i in 0..rank.saturating_sub(1) {
-        global_strides[i] = spec.global_stride_bytes[i];
-    }
+    global_dims[..rank].copy_from_slice(&spec.global_dim[..rank]);
+    box_dims[..rank].copy_from_slice(&spec.box_dim[..rank]);
+    element_strides[..rank].copy_from_slice(&spec.element_stride[..rank]);
+    let stride_rank = rank.saturating_sub(1);
+    global_strides[..stride_rank].copy_from_slice(&spec.global_stride_bytes[..stride_rank]);
     let swizzle = match spec.swizzle {
         TmaSwizzle::None => 0,
         TmaSwizzle::B32 => 1,
@@ -587,6 +574,12 @@ fn tma_spec_to_wire(
     Ok(binding)
 }
 
+pub(crate) struct EvaluatedAbiLaunch {
+    pub(crate) grid_dims: [u32; 3],
+    pub(crate) arg_bindings: Vec<KernelArgBinding>,
+    pub(crate) tma_descriptors: Vec<TmaDescriptorBinding>,
+}
+
 /// Evaluates and certifies a Stage 4 `FormalKernelAbi` launch (supporting raw buffer pointers,
 /// 2D/3D hardware TMA descriptors, typed scalar arguments, and verified in-place aliases) through
 /// `validate_stage4_launch_against_abi`.
@@ -600,7 +593,7 @@ pub(crate) fn evaluate_formal_abi_launch(
     scalar_f32_bits: &[u32],
     require_finalized_layout: bool,
     family_label: &str,
-) -> Result<([u32; 3], Vec<KernelArgBinding>, Vec<TmaDescriptorBinding>), XlaError> {
+) -> Result<EvaluatedAbiLaunch, XlaError> {
     if abi.subbyte_fp4 {
         return Err(XlaError::Verification(format!(
             "{family_label} subbyte FP4 TMA layout is not yet supported by XLA TmaDescriptor"
@@ -679,10 +672,10 @@ pub(crate) fn evaluate_formal_abi_launch(
         }
     }
     let canonical_buf = |is_result: bool, idx: u32| -> (bool, u32) {
-        if is_result {
-            if let Some(&op_idx) = alias_of_ret.get(&idx) {
-                return (false, op_idx);
-            }
+        if is_result
+            && let Some(&op_idx) = alias_of_ret.get(&idx)
+        {
+            return (false, op_idx);
         }
         (is_result, idx)
     };
@@ -789,7 +782,7 @@ pub(crate) fn evaluate_formal_abi_launch(
                 wire_bindings.push(KernelArgBinding::Result(u32::from(idx)));
             }
             FormalParamRole::ScalarU32 => {
-                let raw = eval_u64_scalar_rule(*rule, &arg_contracts)?;
+                let raw = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
                 let val = u32::try_from(raw).map_err(|_| {
                     XlaError::Verification(format!(
                         "u32 scalar param value {raw} exceeds u32::MAX"
@@ -799,7 +792,7 @@ pub(crate) fn evaluate_formal_abi_launch(
                 wire_bindings.push(KernelArgBinding::ScalarU32(val));
             }
             FormalParamRole::ScalarU64 => {
-                let val = eval_u64_scalar_rule(*rule, &arg_contracts)?;
+                let val = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
                 abi_bindings.push(KernelParamBinding::ScalarU64(val));
                 wire_bindings.push(KernelArgBinding::ScalarU64(val));
             }
@@ -852,5 +845,9 @@ pub(crate) fn evaluate_formal_abi_launch(
     )
     .map_err(XlaError::Verification)?;
 
-    Ok((grid, wire_bindings, tma_descriptors))
+    Ok(EvaluatedAbiLaunch {
+        grid_dims: grid,
+        arg_bindings: wire_bindings,
+        tma_descriptors,
+    })
 }

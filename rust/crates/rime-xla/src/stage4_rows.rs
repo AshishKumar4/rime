@@ -1204,7 +1204,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    let (grid_dims, arg_bindings, tma_descriptors) = evaluate_formal_abi_launch(
+    let evaluated = evaluate_formal_abi_launch(
         &generated.formal_abi,
         target_sm,
         &req.operands,
@@ -1214,6 +1214,11 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         true,
         "Stage 4 rows",
     )?;
+    let (grid_dims, arg_bindings, tma_descriptors) = (
+        evaluated.grid_dims,
+        evaluated.arg_bindings,
+        evaluated.tma_descriptors,
+    );
 
     let (payload, metrics) = assemble_or_wrap_ptx(generated.ptx_text, target_sm, &entry_symbol, req)?;
     let block_dims = generated.formal_abi.required_block;

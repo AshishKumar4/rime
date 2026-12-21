@@ -1027,7 +1027,7 @@ pub fn compile_stage4_family_kernel(
     }
 
     let scalar_f32_bits = plan.scalar_f32_bits();
-    let (grid_dims, arg_bindings, tma_descriptors) = evaluate_formal_abi_launch(
+    let evaluated = evaluate_formal_abi_launch(
         &emitted.formal_abi,
         target_sm,
         &req.operands,
@@ -1037,6 +1037,11 @@ pub fn compile_stage4_family_kernel(
         true,
         plan.composite_name(),
     )?;
+    let (grid_dims, arg_bindings, tma_descriptors) = (
+        evaluated.grid_dims,
+        evaluated.arg_bindings,
+        evaluated.tma_descriptors,
+    );
 
     let (payload, metrics) =
         assemble_or_wrap_ptx(emitted.ptx_text, target_sm, &emitted.entry_symbol, req)?;
@@ -1079,7 +1084,9 @@ pub fn compile_stage4_family_kernel(
     })
 }
 
-#[cfg(test)]
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// skip under Miri so `rime-xla` Miri UB checks focus on the `c_api`/`wire` boundary within CI budget.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
