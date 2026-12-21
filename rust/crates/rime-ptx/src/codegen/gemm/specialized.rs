@@ -583,15 +583,15 @@ fn build_syrk_blackwell(
             ),
             PtxRegDecl::named(PtxType::U16, &["%uh0"]),
             PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-            PtxRegDecl::named(PtxType::B32, &["%r_idesc", "%b_qf16x2"]),
+            PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
             PtxRegDecl::named(
                 PtxType::U32,
                 &[
                     "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
                     "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_tmem_base", "%r_arow", "%r_bcol",
                     "%r_stage", "%r_par", "%r_kidx", "%r_sbase", "%r_boff", "%r_tma_bar",
-                    "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow", "%r_grow",
-                    "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
+                    "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_idesc", "%r_lrow",
+                    "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
                 ],
             ),
             PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
@@ -1655,9 +1655,9 @@ fn build_chained_blackwell(
         "%r_tma_bars".into(), "%r_mma_bars".into(), "%r_taddr".into(), "%r_tmem_base".into(),
         "%r_tmem_p".into(), "%r_stage".into(), "%r_par".into(), "%r_kidx".into(),
         "%r_sbase".into(), "%r_boff".into(), "%r_tma_bar".into(), "%r_mma_bar".into(),
-        "%r_kcoord".into(), "%r_kcur".into(), "%r_da".into(), "%r_db".into(), "%r_lrow".into(),
-        "%r_grow".into(), "%r_tmp".into(), "%r_wbase".into(), "%r_tcol".into(), "%r_gcol".into(),
-        "%r_cvt".into(),
+        "%r_kcoord".into(), "%r_kcur".into(), "%r_da".into(), "%r_db".into(), "%r_idesc".into(),
+        "%r_lrow".into(), "%r_grow".into(), "%r_tmp".into(), "%r_wbase".into(), "%r_tcol".into(),
+        "%r_gcol".into(), "%r_cvt".into(),
     ];
     for p in 0..p_cnt {
         u64_names.push(format!("%rd_tmap_w{p}"));
@@ -1686,7 +1686,7 @@ fn build_chained_blackwell(
             ),
             PtxRegDecl::named(PtxType::U16, &["%uh0"]),
             PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-            PtxRegDecl::named(PtxType::B32, &["%r_idesc", "%b_qf16x2"]),
+            PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
             PtxRegDecl::Named { ty: PtxType::U32, names: u32_names },
             PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
             PtxRegDecl::Named { ty: PtxType::U64, names: u64_names },
@@ -2829,7 +2829,7 @@ fn build_batched_blackwell(
             ),
             PtxRegDecl::named(PtxType::U16, &["%uh0"]),
             PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-            PtxRegDecl::named(PtxType::B32, &["%r_idesc", "%b_qf16x2"]),
+            PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
             PtxRegDecl::named(
                 PtxType::U32,
                 &[
@@ -2837,8 +2837,8 @@ fn build_batched_blackwell(
                     "%r_bcol", "%r_tid", "%r_warp", "%r_smem", "%r_tma_bars", "%r_mma_bars",
                     "%r_taddr", "%r_tmem_base", "%r_stage", "%r_par", "%r_kidx", "%r_sbase",
                     "%r_boff", "%r_tma_bar", "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da",
-                    "%r_db", "%r_lrow", "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol",
-                    "%r_cvt",
+                    "%r_db", "%r_idesc", "%r_lrow", "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol",
+                    "%r_gcol", "%r_cvt",
                 ],
             ),
             PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),

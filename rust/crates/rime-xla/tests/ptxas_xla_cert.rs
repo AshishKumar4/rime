@@ -2766,7 +2766,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             results: vec![tensor(Dtype::Bf16, &[8192, 4096])],
             attrs: vec![
-                ("dtype".into(), AttrValue::Str("nvfp4".into())),
                 ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
                 ("output_dtype".into(), AttrValue::Str("bf16".into())),
                 ("persistent".into(), AttrValue::Bool(true)),
