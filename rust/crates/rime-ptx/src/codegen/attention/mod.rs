@@ -41,9 +41,10 @@ use rime_facts::TargetSm;
 
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
-    encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, effective_local_swizzle,
+    emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc,
+    encode_tcgen05_idesc_major, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
     IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, isa_family_for,
@@ -210,40 +211,6 @@ pub(super) fn emit_softcap_tanh_f32(
 
 /// Complete certified PTX artifact for Attention forward or backward.
 pub type GeneratedAttentionKernel = GeneratedKernel;
-
-/// Caps TMA swizzle mode to the largest span `<= swizzle` that evenly divides `local_elems` inner
-/// bytes (used on `P`/`dS` tiles and 2-CTA `V` column splits where `local_elems < head_dim`).
-pub(super) fn effective_local_swizzle(
-    dtype: MmaDType,
-    local_elems: u32,
-    swizzle: SwizzleMode,
-) -> SwizzleMode {
-    let local_bytes = dtype.checked_tile_bytes(local_elems).unwrap_or(0);
-    let mut candidate = swizzle;
-    loop {
-        match candidate {
-            SwizzleMode::B128 => {
-                if local_bytes >= 128 && local_bytes.is_multiple_of(128) {
-                    return SwizzleMode::B128;
-                }
-                candidate = SwizzleMode::B64;
-            }
-            SwizzleMode::B64 => {
-                if local_bytes >= 64 && local_bytes.is_multiple_of(64) {
-                    return SwizzleMode::B64;
-                }
-                candidate = SwizzleMode::B32;
-            }
-            SwizzleMode::B32 => {
-                if local_bytes >= 32 && local_bytes.is_multiple_of(32) {
-                    return SwizzleMode::B32;
-                }
-                return SwizzleMode::None;
-            }
-            SwizzleMode::None => return SwizzleMode::None,
-        }
-    }
-}
 
 impl AttentionCodegenSpec {
     /// Derives exact SMEM, TMEM, and thread budgets through `plan::validate_prefill_tiles` and

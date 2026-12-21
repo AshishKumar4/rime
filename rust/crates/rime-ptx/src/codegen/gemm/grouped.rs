@@ -26,9 +26,11 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
-    emit_planar_snake_coords, emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
-    format_hopper_wgmma_ss_inst, legalize_gemm_isa_request,
+    TileRowSource, derive_kn_mma_fallback_plan, emit_epilogue_elem_f32, emit_epilogue_load_f32,
+    emit_epilogue_store_f32, emit_planar_snake_coords, emit_stage_kn_b_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
+    format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, gemm_kn_b_tma_swizzle,
+    legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
@@ -38,8 +40,8 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, audit_kernel_ir, emit_tcgen05_local_row_map,
-    encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_smem_desc,
-    hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
+    encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::rows::plan::GateActivation;
@@ -51,6 +53,8 @@ use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
 pub struct GroupedGemmSpec {
     pub target_sm: TargetSm,
     pub req: GemmPlanRequest,
+    /// When `true` (on `GroupedGmm`), `W` is N-minor `[G, K, N]` instead of K-minor `[G, N, K]`.
+    pub b_kn: bool,
 }
 
 fn grouped_output_mask(out: GemmOutputDType) -> u16 {
@@ -102,6 +106,7 @@ fn emit_gmm_tma_atoms(
     bar_reg: &str,
     a_bytes: u32,
     swiglu_b_segments: u32,
+    b_kn_swz: Option<SwizzleMode>,
 ) {
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
@@ -110,7 +115,23 @@ fn emit_gmm_tma_atoms(
     let a_atom_bytes = rows_a * atom_bytes;
     let b_atom_bytes = rows_b * atom_bytes;
     body.push(format!("add.u32 {b_base_reg}, {a_base_reg}, {a_bytes};"));
-    if swiglu_b_segments == 2 {
+    if let Some(b_swz) = b_kn_swz {
+        emit_tma_kn_b_atoms(
+            body,
+            dtype,
+            b_swz,
+            tile_k,
+            rows_b,
+            "%rd_tmap_w",
+            b_base_reg,
+            n_reg,
+            k_reg,
+            Some(g_reg),
+            ldo_reg,
+            bar_reg,
+            swiglu_b_segments == 2,
+        );
+    } else if swiglu_b_segments == 2 {
         body.push(format!("add.u32 %r_bcol_u, {n_reg}, {ldo_reg};"));
     } else if swiglu_b_segments == 4 {
         let q = rows_b / 4;
@@ -132,6 +153,9 @@ fn emit_gmm_tma_atoms(
             body.push(format!(
                 "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
             ));
+        }
+        if b_kn_swz.is_some() {
+            continue;
         }
         let b_off = atom * b_atom_bytes;
         if swiglu_b_segments == 2 {
@@ -183,12 +207,15 @@ fn emit_gmm_tma_atoms(
 fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
+    uses_tma: bool,
+    b_kn_swz: Option<SwizzleMode>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), GemmPlanError> {
     let req = spec.req;
+    let w_n_dim: u8 = if spec.b_kn { 2 } else { 1 };
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
-    let a_uses_tma = plan.uses_tma && !has_gather;
-    let w_uses_tma = plan.uses_tma;
+    let a_uses_tma = uses_tma && !has_gather;
+    let w_uses_tma = uses_tma;
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
 
     let in_mask = mma_dtype_mask(req.dtype);
@@ -196,10 +223,10 @@ fn build_gmm_abi_and_params(
     let s32_mask = dtype_bit(BufferDType::S32);
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
-    let eq_n = DimConstraint::EqArgDim { arg: 1, dim: 1 };
+    let eq_n = DimConstraint::EqArgDim { arg: 1, dim: w_n_dim };
     let eq_k = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let out_n = if is_gated {
-        DimConstraint::DivArgDim { arg: 1, dim: 1, div: 2 }
+        DimConstraint::DivArgDim { arg: 1, dim: w_n_dim, div: 2 }
     } else {
         eq_n
     };
@@ -208,7 +235,7 @@ fn build_gmm_abi_and_params(
         MmaDType::Bf16 | MmaDType::F16 => 8,
         _ => 16,
     };
-    let k_rule = if plan.uses_tma {
+    let k_rule = if uses_tma {
         DimConstraint::LogicalMultipleOf(tma_k_align)
     } else {
         d_any
@@ -234,10 +261,12 @@ fn build_gmm_abi_and_params(
     if w_uses_tma {
         params.push(PtxParam { name: "tmap_w".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaInput(1));
-        tma_expectations.push(
+        let tma_w_exp = if let Some(b_swz) = b_kn_swz {
+            derive_expected_tma_spec(1, 3, plan.tile_k, tma_box_n, req.dtype, b_swz)
+        } else {
             derive_expected_tma_spec(1, 3, tma_box_n, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
-        );
+        };
+        tma_expectations.push(tma_w_exp.map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?);
     } else {
         params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(1));
@@ -246,9 +275,19 @@ fn build_gmm_abi_and_params(
     param_roles.push(FormalParamRole::DeviceArg(2));
     scalar_rules.extend([ScalarParamRule::Any; 3]);
 
+    let w_dims = if spec.b_kn {
+        let n_rule = if w_uses_tma {
+            DimConstraint::LogicalMultipleOf(tma_k_align)
+        } else {
+            d_any
+        };
+        [d_any, eq_k, n_rule, d_any]
+    } else {
+        [d_any, d_any, eq_k, d_any]
+    };
     let mut arg_specs = vec![
         FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, k_rule, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, eq_k, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: w_dims, same_dtype_as_arg: Some(0) },
         FormalBufferSpec {
             dtype_mask: s32_mask,
             rank: Some(1),
@@ -336,7 +375,7 @@ fn build_gmm_abi_and_params(
     scalar_rules.extend([
         ScalarParamRule::Any,
         ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: 1 },
+        ScalarParamRule::EqArgDim { arg: 1, dim: w_n_dim },
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
         ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
         ScalarParamRule::EqArgDim { arg: if has_gather { 3 } else { 0 }, dim: 0 },
@@ -368,6 +407,7 @@ fn build_gmm_abi_and_params(
 fn build_gmm_blackwell(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
+    b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -398,11 +438,21 @@ fn build_gmm_blackwell(
     let single_tmem_cols = plan.tmem_columns / plan.tmem_turns.max(1);
     let tile_stride = (plan.active_ctas / cta_group).max(1);
 
-    let idesc = encode_tcgen05_idesc(req.dtype, tile_m, tile_n);
-    let (lbo_w, sbo_w) = swizzle_lbo_sbo(plan.swizzle);
-    let desc_w = encode_tcgen05_smem_desc(0, lbo_w, sbo_w, 0, plan.swizzle);
+    let idesc = if b_kn_swz.is_some() {
+        encode_tcgen05_idesc_major(req.dtype, tile_m, tile_n, false, true)
+    } else {
+        encode_tcgen05_idesc(req.dtype, tile_m, tile_n)
+    };
+    let (lbo_a, sbo_a) = swizzle_lbo_sbo(plan.swizzle);
+    let desc_a_tma = encode_tcgen05_smem_desc(0, lbo_a, sbo_a, 0, plan.swizzle);
+    let desc_w = if let Some(b_swz) = b_kn_swz {
+        let (b_lbo, b_sbo) = swizzle_mn_major_lbo_sbo(b_swz, tile_k);
+        encode_tcgen05_smem_desc(0, b_lbo, b_sbo, 0, b_swz)
+    } else {
+        desc_a_tma
+    };
     let desc_a = if a_uses_tma {
-        desc_w
+        desc_a_tma
     } else {
         encode_tcgen05_smem_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None)
     };
@@ -410,6 +460,10 @@ fn build_gmm_blackwell(
     let k_subtiles = (tile_k / k_unit).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(k_unit).unwrap_or(16);
     let atom_bytes = tma_atom_bytes(req.dtype, plan.swizzle, tile_k);
+    let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
+        let b_seg_n = if is_gated { local_n / 2 } else { local_n };
+        tma_atom_bytes(req.dtype, b_swz, b_seg_n)
+    });
     let tc_kind = req.dtype.tcgen05_kind();
     let subtile_a = |ks: u32| -> u32 {
         if a_uses_tma {
@@ -419,7 +473,12 @@ fn build_gmm_blackwell(
         }
     };
     let subtile_b = |ks: u32| -> u32 {
-        a_bytes + tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+        a_bytes
+            + if let Some(b_ab) = b_kn_atom_bytes {
+                ks * k_unit * b_ab
+            } else {
+                tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+            }
     };
 
     let mut body = Vec::with_capacity(480);
@@ -666,6 +725,7 @@ fn build_gmm_blackwell(
         "%r_tma_bar",
         a_bytes,
         if is_gated { 2 } else { 0 },
+        b_kn_swz,
     );
     body.push("L_WAIT_TMA:".into());
     body.push("L_SPIN_TMA:".into());
@@ -930,6 +990,7 @@ fn build_gmm_blackwell(
 fn build_gmm_hopper(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
+    b_kn_swz: Option<SwizzleMode>,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -953,10 +1014,16 @@ fn build_gmm_hopper(
     let consumer_threads = consumer_wgs * 128;
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
 
-    let (lbo_w, sbo_w) = swizzle_lbo_sbo(plan.swizzle);
-    let desc_w = encode_smem_matrix_desc(0, lbo_w, sbo_w, 0, plan.swizzle);
+    let (lbo_a, sbo_a) = swizzle_lbo_sbo(plan.swizzle);
+    let desc_a_tma = encode_smem_matrix_desc(0, lbo_a, sbo_a, 0, plan.swizzle);
+    let desc_w = if let Some(b_swz) = b_kn_swz {
+        let (b_lbo, b_sbo) = swizzle_mn_major_lbo_sbo(b_swz, tile_k);
+        encode_smem_matrix_desc(0, b_lbo, b_sbo, 0, b_swz)
+    } else {
+        desc_a_tma
+    };
     let desc_a = if a_uses_tma {
-        desc_w
+        desc_a_tma
     } else {
         encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None)
     };
@@ -964,6 +1031,10 @@ fn build_gmm_hopper(
     let k_subtiles = (tile_k / wk).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let atom_bytes = tma_atom_bytes(req.dtype, plan.swizzle, tile_k);
+    let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
+        let b_seg_n = if is_gated { tile_n / 2 } else { tile_n };
+        tma_atom_bytes(req.dtype, b_swz, b_seg_n)
+    });
     let cwg_a_stride_bytes = if a_uses_tma { 64 * atom_bytes } else { 64 * row_bytes };
     let n_acc_regs = tile_n / 2;
     let n_groups = tile_n / 8;
@@ -1132,6 +1203,7 @@ fn build_gmm_hopper(
             "%r_fbar",
             a_bytes,
             if is_gated { 2 } else { 0 },
+            b_kn_swz,
         );
     } else {
         // Only thread 0 polls recycled `%r_ebar`, then `bar.sync 2, 128` releases all 128 producer lanes.
@@ -1192,6 +1264,7 @@ fn build_gmm_hopper(
             "%r_fbar",
             a_bytes,
             if is_gated { 2 } else { 0 },
+            b_kn_swz,
         );
         body.push("L_PK_ADV:".into());
     }
@@ -1229,7 +1302,15 @@ fn build_gmm_hopper(
     body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
 
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
-    let wgmma_inst = format_hopper_wgmma_ss_inst(req.dtype, tile_n, wk, &acc_tuple, "%rd_da", "%rd_db");
+    let wgmma_inst = format_hopper_wgmma_ss_inst_major(
+        req.dtype,
+        tile_n,
+        wk,
+        &acc_tuple,
+        "%rd_da",
+        "%rd_db",
+        b_kn_swz.is_some(),
+    );
 
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
@@ -1292,7 +1373,12 @@ fn build_gmm_hopper(
         } else {
             ks * (k_sub_stride_bytes / 16) * 128
         };
-        let b_off = a_bytes + tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks);
+        let b_off = a_bytes
+            + if let Some(b_ab) = b_kn_atom_bytes {
+                ks * wk * b_ab
+            } else {
+                tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+            };
         body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
         if a_off > 0 {
             body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
@@ -1451,14 +1537,15 @@ fn build_gmm_hopper(
 fn build_gmm_mma_sync(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
+    uses_tma: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
-    let a_uses_tma = plan.uses_tma && !has_gather;
-    let w_uses_tma = plan.uses_tma;
+    let a_uses_tma = uses_tma && !has_gather;
+    let w_uses_tma = uses_tma;
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
     let tile_k = plan.tile_k;
@@ -1695,21 +1782,41 @@ fn build_gmm_mma_sync(
                 row_lim: "%r_N",
             }
         };
-        emit_stage_rowmajor_tile_to_smem(
-            &mut body,
-            req.dtype,
-            tile_n,
-            tile_k,
-            threads_per_block,
-            "%r_sbase",
-            a_bytes,
-            "%rd_wg",
-            "%r_kbytes",
-            "%r_koff",
-            b_row_src,
-            false,
-            "GB",
-        );
+        if spec.b_kn {
+            body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tile_k};"));
+            emit_stage_kn_b_tile_to_smem(
+                &mut body,
+                req.dtype,
+                tile_n,
+                tile_k,
+                threads_per_block,
+                "%r_sbase",
+                a_bytes,
+                "%rd_wg",
+                "%r_N",
+                "%r_K",
+                "%r_kcoord",
+                b_row_src,
+                false,
+                "GB",
+            );
+        } else {
+            emit_stage_rowmajor_tile_to_smem(
+                &mut body,
+                req.dtype,
+                tile_n,
+                tile_k,
+                threads_per_block,
+                "%r_sbase",
+                a_bytes,
+                "%rd_wg",
+                "%r_kbytes",
+                "%r_koff",
+                b_row_src,
+                false,
+                "GB",
+            );
+        }
         body.push("cp.async.commit_group;".into());
         body.push("cp.async.wait_group 0;".into());
         body.push("bar.sync 0;".into());
@@ -1744,6 +1851,7 @@ fn build_gmm_mma_sync(
             "%r_fbar",
             a_bytes,
             if is_gated { 4 } else { 0 },
+            None,
         );
         body.push("L_WAIT_TMA:".into());
         body.push("L_SPIN_TMA:".into());
@@ -1971,25 +2079,38 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     if !matches!(spec.req.kind, GemmKernelKind::GroupedGmm) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
+    let mut plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
+    let b_kn_swz = if spec.b_kn {
+        gemm_kn_b_tma_swizzle(spec.req, plan)
+    } else {
+        None
+    };
+    if spec.b_kn && b_kn_swz.is_none() && plan.uses_tma {
+        plan = derive_kn_mma_fallback_plan(spec.req, facts)?;
+    }
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
-    let exec_family = if !plan.uses_tma {
+    let uses_tma = if spec.b_kn {
+        b_kn_swz.is_some()
+    } else {
+        plan.uses_tma
+    };
+    let exec_family = if !uses_tma {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
         plan.family
     };
-    let isa_plan =
-        legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, plan.uses_tma)?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, uses_tma)?;
 
     let kernel_name = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
         if has_gather { "gath" } else { "seq" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
+        if spec.b_kn { "_kn" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         plan.tile_m,
         plan.tile_n,
@@ -1997,14 +2118,16 @@ pub fn emit_grouped_gmm_ptx_with_facts(
         arch,
     );
 
-    let (params, mut formal_abi) = build_gmm_abi_and_params(spec, plan)?;
+    let (params, mut formal_abi) = build_gmm_abi_and_params(spec, plan, uses_tma, b_kn_swz)?;
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_gmm_blackwell(spec, plan, kernel_name, params)
+            build_gmm_blackwell(spec, plan, b_kn_swz, kernel_name, params)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => build_gmm_hopper(spec, plan, kernel_name, params),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            build_gmm_hopper(spec, plan, b_kn_swz, kernel_name, params)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_gmm_mma_sync(spec, plan, kernel_name, params)
+            build_gmm_mma_sync(spec, plan, uses_tma, kernel_name, params)
         }
     };
 
@@ -2023,7 +2146,7 @@ pub fn emit_grouped_gmm_ptx_with_facts(
         smem_bytes: plan.smem_bytes,
         tmem_columns: plan.tmem_columns,
         threads_per_block: plan.threads_per_block,
-        uses_tma: plan.uses_tma,
+        uses_tma,
         formal_abi,
         module,
         ptx_text,
@@ -3122,7 +3245,10 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
     spec: GroupedGemmSpec,
     facts: GemmHardwareFacts,
 ) -> Result<GeneratedKernel, GemmPlanError> {
-    if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm) || facts.target_sm != spec.target_sm {
+    if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm)
+        || spec.b_kn
+        || facts.target_sm != spec.target_sm
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;

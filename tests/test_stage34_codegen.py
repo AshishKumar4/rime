@@ -916,11 +916,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
             [],
         )
 
-    # CLC dynamic work-stealing requires the full 2D tile grid `(2, 4, 1)` and SwiGLU `tma_box_n`.
+    # CLC dynamic work-stealing requires the full 2D tile grid and SwiGLU `tma_box_n`.
     plan_clc = rime.codegen_plan_gemm_launch(
         "sm_103a", 512, 256, 256, epilogue="swiglu", uses_clc=True, uses_pdl=True
     )
-    assert plan_clc["tma_box_n"] == plan_clc["tile_n"] // 2
+    clc_cta_div = 2 if plan_clc["uses_cta_group_2"] else 1
+    assert plan_clc["tma_box_n"] == (plan_clc["tile_n"] // clc_cta_div) // 2
     clc_tma_a = rime.codegen_derive_tma_2d(
         512, 256, True, plan_clc["tma_box_m"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
     )

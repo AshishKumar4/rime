@@ -1588,6 +1588,7 @@ fn codegen_plan_gemm_launch<'py>(
     requested_tile_n=0,
     requested_tile_k=0,
     requested_stages=0,
+    b_layout="nk",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_stage4_gemm_ptx<'py>(
@@ -1610,7 +1611,13 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     requested_tile_n: u32,
     requested_tile_k: u32,
     requested_stages: u32,
+    b_layout: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let b_kn = match b_layout {
+        "nk" => false,
+        "kn" => true,
+        other => return Err(val_err(format!("unsupported b_layout {other:?} (expected 'nk' or 'kn')"))),
+    };
     let req = build_gemm_plan_request(
         "dense",
         dtype,
@@ -1636,6 +1643,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     let generated = emit_stage4_gemm_ptx(Stage4GemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
+        b_kn,
     })
     .map_err(|err| val_err(format!("stage4 gemm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1657,6 +1665,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     accumulate=false,
     uses_pdl=false,
     accurate=false,
+    b_layout="nk",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_grouped_gmm_ptx<'py>(
@@ -1673,7 +1682,13 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     accumulate: bool,
     uses_pdl: bool,
     accurate: bool,
+    b_layout: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let b_kn = match b_layout {
+        "nk" => false,
+        "kn" => true,
+        other => return Err(val_err(format!("unsupported b_layout {other:?} (expected 'nk' or 'kn')"))),
+    };
     let req = build_gemm_plan_request(
         "gmm",
         dtype,
@@ -1699,6 +1714,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     let generated = emit_grouped_gmm_ptx(GroupedGemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
+        b_kn,
     })
     .map_err(|err| val_err(format!("grouped gmm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1760,6 +1776,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     let generated = emit_grouped_tgmm_ptx(GroupedGemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
+        b_kn: false,
     })
     .map_err(|err| val_err(format!("grouped tgmm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)

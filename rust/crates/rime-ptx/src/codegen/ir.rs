@@ -429,8 +429,8 @@ pub const fn swizzle_lbo_sbo(swizzle: SwizzleMode) -> (u32, u32) {
 }
 
 /// Derives canonical `(leading_dim_bytes, stride_dim_bytes)` for MN-major WGMMA / tcgen05
-/// shared-memory descriptors (e.g. row-major `V[K, N]` loaded as TMA swizzle atoms along `N`,
-/// per PTX ISA §9.7.14.5.11 Table 132).
+/// shared-memory descriptors (e.g. row-major `V[K, N]` or `B[K, N]` loaded as TMA swizzle atoms
+/// along `N`, per PTX ISA §9.7.14.5.11 Table 132).
 pub const fn swizzle_mn_major_lbo_sbo(swizzle: SwizzleMode, k_rows: u32) -> (u32, u32) {
     let atom_bytes = match swizzle {
         SwizzleMode::None => 16,
@@ -439,6 +439,40 @@ pub const fn swizzle_mn_major_lbo_sbo(swizzle: SwizzleMode, k_rows: u32) -> (u32
         SwizzleMode::B128 => 128,
     };
     (k_rows.saturating_mul(atom_bytes), 8 * atom_bytes)
+}
+
+/// Caps TMA swizzle mode to the largest span `<= swizzle` that evenly divides `local_elems` inner
+/// bytes (used on `P`/`dS` tiles, 2-CTA `V` column splits, and MN-major `B[K, N]` GEMM tiles).
+pub fn effective_local_swizzle(
+    dtype: MmaDType,
+    local_elems: u32,
+    swizzle: SwizzleMode,
+) -> SwizzleMode {
+    let local_bytes = dtype.checked_tile_bytes(local_elems).unwrap_or(0);
+    let mut candidate = swizzle;
+    loop {
+        match candidate {
+            SwizzleMode::B128 => {
+                if local_bytes >= 128 && local_bytes.is_multiple_of(128) {
+                    return SwizzleMode::B128;
+                }
+                candidate = SwizzleMode::B64;
+            }
+            SwizzleMode::B64 => {
+                if local_bytes >= 64 && local_bytes.is_multiple_of(64) {
+                    return SwizzleMode::B64;
+                }
+                candidate = SwizzleMode::B32;
+            }
+            SwizzleMode::B32 => {
+                if local_bytes >= 32 && local_bytes.is_multiple_of(32) {
+                    return SwizzleMode::B32;
+                }
+                return SwizzleMode::None;
+            }
+            SwizzleMode::None => return SwizzleMode::None,
+        }
+    }
 }
 
 /// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`)
