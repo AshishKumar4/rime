@@ -2338,7 +2338,7 @@ private theorem derive_gemm_tile_k_spec
     · simp only [hreq, ↓reduceIte]
       have hwrap : ∀ (x : Result (codegen.legalize.NvidiaIsaFamily × U32)),
           x ⦃ _ => True ⦄ → (do let (nif, i) ← x; ok (md, nif, i)) ⦃ _ => True ⦄ := by
-        intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
+        intro x hx; exact WP.spec_bind hx (fun ⟨_, _⟩ _ => by simp only [WP.spec_ok])
       have hpair : ∀ (x : Result U32),
           x ⦃ _ => True ⦄ → (do let i1 ← x; ok (family, i1)) ⦃ _ => True ⦄ := by
         intro x hx; exact WP.spec_bind hx (fun _ _ => by simp only [WP.spec_ok])
@@ -2357,53 +2357,50 @@ private theorem derive_gemm_tile_k_spec
               cases family with
               | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hpair; by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
+                apply hwrap; apply hpair
+                by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
               | BlackwellTcgen05Tmem =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
                   simp only [bind_ok, ↓reduceIte]
-                  apply hwrap; simp only [bind_ok, ↓reduceIte]
-                  apply hpair
+                  apply hwrap; apply hpair
                   by_cases h64 : red_k ≥ 64#u32
                   · simp only [h64, ↓reduceIte, WP.spec_ok]
                   · simp only [h64, ↓reduceIte]
                     by_cases h16 : red_k > 16#u32 <;> simp only [h16, ↓reduceIte, WP.spec_ok]
                 | Tf32 | F8E4M3 | F8E5M2 | NvFp4 | MxFp4 =>
                   simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                  apply hwrap; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                  apply hpair; by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
+                  apply hwrap; apply hpair
+                  by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
             | GroupedTgmm =>
               simp only [bind_ok, ↓reduceIte]
               cases family with
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; simp only [bind_ok, ↓reduceIte, Bool.false_eq_true]
-                apply hpair; simp only [WP.spec_ok]
+                apply hwrap; simp only [WP.spec_ok]
               | HopperWgmmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; simp only [bind_ok, ↓reduceIte]
-                apply hpair; by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
+                apply hwrap; apply hpair
+                by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
               | BlackwellTcgen05Tmem =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
                   simp only [bind_ok, ↓reduceIte]
-                  apply hwrap; simp only [bind_ok, ↓reduceIte]
-                  apply hpair
+                  apply hwrap; apply hpair
                   by_cases h64 : red_k ≥ 64#u32
                   · simp only [h64, ↓reduceIte, WP.spec_ok]
                   · simp only [h64, ↓reduceIte]
                     by_cases h16 : red_k > 16#u32 <;> simp only [h16, ↓reduceIte, WP.spec_ok]
                 | Tf32 | F8E4M3 | F8E5M2 | NvFp4 | MxFp4 =>
                   simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                  apply hwrap; simp only [bind_ok, ↓reduceIte]
-                  apply hpair; by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
+                  apply hwrap; apply hpair
+                  by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
             | Dense | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
               simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-              apply hwrap; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-              apply hpair; by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
+              apply hwrap; apply hpair
+              by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte]
             apply htriple
             by_cases h128 : red_k ≥ 128#u32
@@ -2413,8 +2410,7 @@ private theorem derive_gemm_tile_k_spec
         · simp only [↓reduceIte]
           cases family with
           | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
-            simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-            apply htriple; simp only [WP.spec_ok]
+            simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           | BlackwellTcgen05Tmem =>
             simp only [bind_ok, ↓reduceIte]
             cases gkk with
@@ -2426,12 +2422,12 @@ private theorem derive_gemm_tile_k_spec
                 apply hwrap
                 by_cases h256 : red_k ≥ 256#u32
                 · simp only [h256, ↓reduceIte, WP.spec_ok]
-                · simp only [h256, ↓reduceIte, bind_ok]
+                · simp only [h256, ↓reduceIte]
                   apply hpair; by_cases h128 : red_k ≥ 128#u32 <;> simp only [h128, ↓reduceIte, WP.spec_ok]
               | Bf16 | F16 | Tf32 | F8E4M3 | F8E5M2 | MxFp4 =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; simp only [bind_ok, ↓reduceIte]
-                apply hpair; by_cases h128 : red_k ≥ 128#u32 <;> simp only [h128, ↓reduceIte, WP.spec_ok]
+                apply hwrap; apply hpair
+                by_cases h128 : red_k ≥ 128#u32 <;> simp only [h128, ↓reduceIte, WP.spec_ok]
             | GroupedGmm | GroupedTgmm | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
               simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
               apply htriple; by_cases h128 : red_k ≥ 128#u32 <;> simp only [h128, ↓reduceIte, WP.spec_ok]
