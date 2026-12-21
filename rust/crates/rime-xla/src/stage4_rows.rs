@@ -1487,7 +1487,7 @@ fn build_rows_plan(
                 "gather_dot" => GatherRowKind::GatherDot,
                 other => return Ok(Err(format!("unsupported gather_row kind {other:?}"))),
             };
-            let out_dtype = match attrs.take_opt_str("output_dtype")? {
+            let out_dtype = match attrs.take_str("output_dtype")? {
                 Some(s) => match parse_io_dtype_attr(s) {
                     Ok(dt) => dt,
                     Err(msg) => return Ok(Err(msg)),

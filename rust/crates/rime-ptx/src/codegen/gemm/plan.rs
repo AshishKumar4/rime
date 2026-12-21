@@ -1079,6 +1079,7 @@ fn derive_gemm_tile_k(
     Ok(tile_k)
 }
 
+#[allow(clippy::manual_range_contains)]
 fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u32) -> bool {
     if !matches!(
         req.kind,
@@ -1137,6 +1138,7 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
     }
 }
 
+#[allow(clippy::manual_range_contains)]
 fn blackwell_select_raw_tile(
     req: GemmPlanRequest,
     facts: GemmHardwareFacts,
