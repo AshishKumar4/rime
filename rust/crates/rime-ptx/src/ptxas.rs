@@ -6,7 +6,7 @@
 //! target capability up front, and assembles PTX into verified CUBIN bytes.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rime_facts::{AssemblerFingerprint, FactsError, TargetSm};
@@ -60,6 +60,72 @@ pub fn fingerprint_ptxas(
         binary_blake3,
         flags: flags.to_vec(),
     })
+}
+
+/// Resolves a `ptxas` binary strictly from `DEW_PTXAS` or `PATH` (zero hardcoded host paths).
+/// Returns an error if `DEW_PTXAS` points to a missing file or if `DEW_REQUIRE_PTXAS=1` is set
+/// and no `ptxas` binary is available.
+pub fn resolve_ptxas_from_env() -> Result<Option<PathBuf>, String> {
+    if let Ok(p) = std::env::var("DEW_PTXAS")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(p);
+        if !path.is_file() {
+            return Err(format!(
+                "DEW_PTXAS points to non-existent binary: {}",
+                path.display()
+            ));
+        }
+        return Ok(Some(path));
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        let exe = if cfg!(windows) { "ptxas.exe" } else { "ptxas" };
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join(exe);
+            if cand.is_file() {
+                return Ok(Some(cand));
+            }
+        }
+    }
+    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
+        return Err(
+            "DEW_REQUIRE_PTXAS=1 set, but no ptxas binary found in DEW_PTXAS or PATH".into(),
+        );
+    }
+    Ok(None)
+}
+
+/// Returns whether a `ptxas` release tuple `(major, minor, patch)` supports assembling `sm`.
+pub fn ptxas_supports_target(version: (u32, u32, u32), sm: TargetSm) -> bool {
+    match sm {
+        TargetSm::Sm103a | TargetSm::Sm121a => version >= (12, 9, 0),
+        TargetSm::Sm100a | TargetSm::Sm120a => version >= (12, 8, 0),
+        TargetSm::Sm90a => version >= (12, 0, 0),
+        _ => true,
+    }
+}
+
+/// When `DEW_REQUIRE_PTXAS=1`, verifies `version` can assemble both `sm_100a` and `sm_103a`.
+pub fn require_blackwell_ptxas_if_enforced(version: (u32, u32, u32)) -> Result<(), String> {
+    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1")
+        && (!ptxas_supports_target(version, TargetSm::Sm100a)
+            || !ptxas_supports_target(version, TargetSm::Sm103a))
+    {
+        return Err(format!(
+            "DEW_REQUIRE_PTXAS=1 requires ptxas >= 12.9 supporting sm_100a and sm_103a; got {version:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves and creates the `ptxas` scratch directory (`DEW_PTXAS_SCRATCH` or `fallback`).
+pub fn ptxas_scratch_dir(fallback: &Path) -> Result<PathBuf, std::io::Error> {
+    let dir = match std::env::var("DEW_PTXAS_SCRATCH") {
+        Ok(val) if !val.is_empty() => PathBuf::from(val),
+        _ => fallback.to_path_buf(),
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Assembles `ptx` into a verified CUBIN using the explicit `ptxas_path` and `scratch_dir`.

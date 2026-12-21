@@ -2,16 +2,19 @@
 //! certification with live CUDA `ptxas` across ALL 17 Stage 4/5 composites.
 //!
 //! Verifies every composite produces an executable ELF64 CUBIN (`\x7fELF`) with `registers > 0`,
-//! `frame_bytes == 0` (zero local spills), zero `C7507` notes, exact TMA descriptor counts, and
-//! valid scalar/buffer argument bindings across Hopper (`sm_90a`), Blackwell (`sm_103a`), and
-//! Ampere (`sm_80`).
+//! `frame_bytes == 0` (zero local spills), zero `C7507` notes, exact TMA descriptor counts, exact
+//! ordered buffer/scalar argument bindings, exact PDL launch flag, and verified output aliases
+//! across Hopper (`sm_90a`), Blackwell (`sm_103a`), and Ampere (`sm_80`).
 
 #![cfg(not(miri))]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::slice;
 
-use rime_ptx::ptxas::fingerprint_ptxas;
+use rime_ptx::ptxas::{
+    fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
+    require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
+};
 use rime_xla::c_api::{
     RimeXlaBuf, RimeXlaStatus, rime_xla_abi_version, rime_xla_compile_kernel, rime_xla_free_buf,
     rime_xla_plan_region,
@@ -28,49 +31,10 @@ use rime_xla::stage4_rows::{
 };
 use rime_xla::wire::{
     ArchSuffix, AttrValue, CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload,
-    DeviceTarget, Dtype, OutputAlias, RegionPlanRequest, RegionPlanResponse, TensorDesc,
+    DeviceTarget, Dtype, KernelArgBinding, OutputAlias, RegionPlanRequest, RegionPlanResponse,
+    TensorDesc,
 };
 use rime_xla::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET};
-
-fn resolve_ptxas() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DEW_PTXAS")
-        && !p.is_empty()
-    {
-        let path = PathBuf::from(p);
-        assert!(
-            path.is_file(),
-            "DEW_PTXAS points to non-existent binary: {}",
-            path.display()
-        );
-        return Some(path);
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        let exe = if cfg!(windows) { "ptxas.exe" } else { "ptxas" };
-        for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join(exe);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
-        panic!("DEW_REQUIRE_PTXAS=1 set, but no ptxas binary found in DEW_PTXAS or PATH");
-    }
-    None
-}
-
-fn scratch_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("DEW_PTXAS_SCRATCH")
-        && !dir.is_empty()
-    {
-        let p = PathBuf::from(dir);
-        std::fs::create_dir_all(&p).expect("create DEW_PTXAS_SCRATCH");
-        return p;
-    }
-    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(&p).expect("create CARGO_TARGET_TMPDIR");
-    p
-}
 
 fn target(sm_major: u16, sm_minor: u16, accelerated: bool, smem: u32, sms: u32) -> DeviceTarget {
     DeviceTarget {
@@ -119,7 +83,9 @@ struct CertCase {
     attrs: Vec<(String, AttrValue)>,
     has_inplace_accumulator: bool,
     expect_tma: usize,
+    expect_pdl: bool,
     expect_aliases: Vec<OutputAlias>,
+    expect_bindings: Vec<KernelArgBinding>,
 }
 
 fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Vec<String>) {
@@ -274,12 +240,22 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         ));
         return;
     }
-    if compiled.arg_bindings.is_empty() {
-        failures.push(format!("{}: empty arg_bindings", case.label));
+    if compiled.use_pdl != case.expect_pdl {
+        failures.push(format!(
+            "{}: use_pdl {} != expected {}",
+            case.label, compiled.use_pdl, case.expect_pdl
+        ));
+        return;
+    }
+    if compiled.arg_bindings != case.expect_bindings {
+        failures.push(format!(
+            "{}: arg_bindings {:?} != expected {:?}",
+            case.label, compiled.arg_bindings, case.expect_bindings
+        ));
         return;
     }
     eprintln!(
-        "[XLA PTXAS OK] {:<32} sm_{}.{} sym={:<40} regs={:>3} frame={}B tma={} cubin={}B",
+        "[XLA PTXAS OK] {:<32} sm_{}.{} sym={:<40} regs={:>3} frame={}B tma={} pdl={} args={} cubin={}B",
         case.label,
         case.target.sm_major,
         case.target.sm_minor,
@@ -287,35 +263,32 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         metrics.registers,
         metrics.frame_bytes,
         compiled.tma_descriptors.len(),
+        compiled.use_pdl,
+        compiled.arg_bindings.len(),
         cubin.len(),
     );
 }
 
 #[test]
 fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
+    use KernelArgBinding::{Operand, Result as Res, ScalarF32Bits, ScalarU32};
+
     assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
-    let Some(ptxas) = resolve_ptxas() else {
+    let Some(ptxas) = resolve_ptxas_from_env().expect("resolve ptxas from env") else {
         return;
     };
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
-        assert!(
-            fp.version >= (12, 9, 0),
-            "DEW_REQUIRE_PTXAS=1 requires ptxas >= 12.9 for sm_103a; got {:?}",
-            fp.version
-        );
-    }
-    if fp.version < (12, 9, 0) {
-        return;
-    }
+    require_blackwell_ptxas_if_enforced(fp.version).expect("blackwell ptxas version check");
 
-    let scratch = scratch_root();
+    let scratch =
+        ptxas_scratch_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))).expect("create ptxas scratch");
     let a100 = target(8, 0, false, 166_912, 108);
     let h100 = target(9, 0, true, 232_448, 132);
     let b300 = target(10, 3, true, 232_448, 148);
+    let attn_scale_log2e = ((0.125_f64 * std::f64::consts::LOG2_E) as f32).to_bits();
 
     let cases = vec![
-        // 1. Legacy Stage 5.1 BF16 GEMM leaf (in-place alias).
+        // 1. Legacy Stage 5.1 BF16 GEMM leaf (in-place accumulator aliased via Result(0)).
         CertCase {
             label: "gemm_bf16_leaf_b300",
             composite: COMPOSITE_GEMM_BF16_LEAF,
@@ -332,10 +305,12 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: true,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
                 operand_index: 2,
             }],
+            expect_bindings: vec![Operand(0), Operand(1), Res(0)],
         },
         // 2. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
         CertCase {
@@ -350,7 +325,16 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: false,
             expect_tma: 2,
+            expect_pdl: true,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(512),
+                ScalarU32(512),
+                ScalarU32(256),
+            ],
         },
         CertCase {
             label: "gemm_s4_swiglu_h100_tma",
@@ -364,7 +348,16 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![("epilogue".into(), AttrValue::Str("swiglu".into()))],
             has_inplace_accumulator: false,
             expect_tma: 2,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(256),
+                ScalarU32(512),
+                ScalarU32(256),
+            ],
         },
         CertCase {
             label: "gemm_s4_accum_a100",
@@ -379,10 +372,20 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: true,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
                 operand_index: 2,
             }],
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(256),
+                ScalarU32(256),
+                ScalarU32(128),
+            ],
         },
         // 3. Stage 4 MoE grouped GMM (gathered rows + bias).
         CertCase {
@@ -403,9 +406,23 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Res(0),
+                ScalarU32(8),
+                ScalarU32(256),
+                ScalarU32(256),
+                ScalarU32(512),
+                ScalarU32(384),
+            ],
         },
-        // 4. Stage 4 MoE grouped TGMM (8-way token split).
+        // 4. Stage 4 MoE grouped TGMM (8-way token split; pins groups=4, m_tok=16384, m_src=8192).
         CertCase {
             label: "grouped_tgmm_b300_sp8",
             composite: COMPOSITE_GROUPED_TGMM,
@@ -420,7 +437,20 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(4),
+                ScalarU32(128),
+                ScalarU32(128),
+                ScalarU32(16_384),
+                ScalarU32(8_192),
+            ],
         },
         // 5. Stage 4 attention (B300 fwd 3-TMA + H100 bwd 4-TMA with required dQ alias).
         CertCase {
@@ -446,7 +476,18 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 3,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                Res(1),
+                ScalarU32(256),
+                ScalarU32(256),
+                ScalarF32Bits(attn_scale_log2e),
+            ],
         },
         CertCase {
             label: "attention_bwd_h100_tma",
@@ -476,10 +517,25 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 4,
+            expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
                 operand_index: 6,
             }],
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(256),
+                ScalarU32(256),
+                ScalarF32Bits(attn_scale_log2e),
+            ],
         },
         // 6. Stage 4 recurrence (B300 intra-chunk solve 2-TMA).
         CertCase {
@@ -503,7 +559,16 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 2,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(4),
+                Operand(3),
+            ],
         },
         // 7. Stage 4 reduction (H100 RMSNorm + FP8 row-quantize epilogue).
         CertCase {
@@ -525,7 +590,17 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                Operand(1),
+                Res(1),
+                ScalarU32(16),
+                ScalarU32(256),
+                ScalarF32Bits((1e-5_f32).to_bits()),
+            ],
         },
         // 8-17. All 10 Stage 4 rows composites on B300.
         CertCase {
@@ -546,7 +621,17 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                Res(1),
+                Operand(1),
+                ScalarU32(512),
+                ScalarU32(2560),
+                ScalarF32Bits((1e-6_f32).to_bits()),
+            ],
         },
         CertCase {
             label: "row_norm_bwd_b300",
@@ -568,7 +653,18 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                Res(1),
+                ScalarU32(512),
+                ScalarU32(2560),
+            ],
         },
         CertCase {
             label: "swiglu_packed_b300",
@@ -582,7 +678,9 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Res(0), ScalarU32(256), ScalarU32(2048)],
         },
         CertCase {
             label: "mhc_collapsed_norm_b300",
@@ -604,7 +702,19 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(64),
+                ScalarU32(64),
+                ScalarF32Bits((1e-6_f32).to_bits()),
+            ],
         },
         CertCase {
             label: "mhc_stream_mix_b300",
@@ -624,7 +734,17 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                ScalarU32(16),
+                ScalarU32(64),
+            ],
         },
         CertCase {
             label: "sinkhorn_b300",
@@ -640,7 +760,14 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                ScalarU32(64),
+                ScalarF32Bits((1e-5_f32).to_bits()),
+            ],
         },
         CertCase {
             label: "mixed_sources_b300",
@@ -660,7 +787,17 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(64),
+                ScalarU32(64),
+                ScalarF32Bits((1e-6_f32).to_bits()),
+            ],
         },
         CertCase {
             label: "block_quantize_mxfp8_b300",
@@ -674,7 +811,15 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![("format".into(), AttrValue::Str("mxfp8".into()))],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                Res(1),
+                ScalarU32(128),
+                ScalarU32(256),
+            ],
         },
         CertCase {
             label: "block_quantize_nvfp4_b300",
@@ -691,7 +836,16 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                Res(1),
+                ScalarU32(128),
+                ScalarU32(256),
+                ScalarF32Bits((0.25_f32).to_bits()),
+            ],
         },
         CertCase {
             label: "router_b300",
@@ -709,7 +863,16 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(128),
+                ScalarU32(64),
+            ],
         },
         CertCase {
             label: "gather_row_sum_b300",
@@ -728,12 +891,26 @@ fn ptxas_certifies_all_17_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             has_inplace_accumulator: false,
             expect_tma: 0,
+            expect_pdl: false,
             expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                ScalarU32(64),
+                ScalarU32(32),
+                ScalarU32(128),
+            ],
         },
     ];
 
     let mut failures = Vec::new();
     for case in &cases {
+        let sm = case.target.to_target_sm().expect("valid TargetSm");
+        if !ptxas_supports_target(fp.version, sm) {
+            continue;
+        }
         certify_case(case, &ptxas, &scratch, &mut failures);
     }
     assert!(

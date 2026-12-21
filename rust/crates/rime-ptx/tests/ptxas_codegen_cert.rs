@@ -32,66 +32,21 @@ use rime_ptx::codegen::rows::{
     emit_router_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
     emit_swiglu_ptx,
 };
-use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
+use rime_ptx::ptxas::{
+    assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
+    require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
+};
 
 fn resolve_ptxas() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DEW_PTXAS")
-        && !p.is_empty()
-    {
-        let path = PathBuf::from(p);
-        assert!(
-            path.is_file(),
-            "DEW_PTXAS points to non-existent binary: {}",
-            path.display()
-        );
-        return Some(path);
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        let exe = if cfg!(windows) { "ptxas.exe" } else { "ptxas" };
-        for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join(exe);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
-        panic!("DEW_REQUIRE_PTXAS=1 set, but no ptxas binary found in DEW_PTXAS or PATH");
-    }
-    None
-}
-
-fn ptxas_supports_target(version: (u32, u32, u32), sm: TargetSm) -> bool {
-    match sm {
-        TargetSm::Sm103a | TargetSm::Sm121a => version >= (12, 9, 0),
-        TargetSm::Sm100a | TargetSm::Sm120a => version >= (12, 8, 0),
-        TargetSm::Sm90a => version >= (12, 0, 0),
-        _ => true,
-    }
+    resolve_ptxas_from_env().expect("resolve ptxas from env")
 }
 
 fn require_blackwell_targets_if_enforced(version: (u32, u32, u32)) {
-    if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1") {
-        assert!(
-            ptxas_supports_target(version, TargetSm::Sm100a)
-                && ptxas_supports_target(version, TargetSm::Sm103a),
-            "DEW_REQUIRE_PTXAS=1 requires ptxas >= 12.9 supporting sm_100a and sm_103a; got {:?}",
-            version
-        );
-    }
+    require_blackwell_ptxas_if_enforced(version).expect("blackwell ptxas version check");
 }
 
 fn scratch_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("DEW_PTXAS_SCRATCH")
-        && !dir.is_empty()
-    {
-        let p = PathBuf::from(dir);
-        std::fs::create_dir_all(&p).expect("create DEW_PTXAS_SCRATCH");
-        return p;
-    }
-    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    std::fs::create_dir_all(&p).expect("create CARGO_TARGET_TMPDIR");
-    p
+    ptxas_scratch_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))).expect("create ptxas scratch dir")
 }
 
 fn check_clean_cubin(
