@@ -3125,25 +3125,31 @@ mod tests {
         )
         .expect("all 128 producer lanes terminate without recycled-barrier deadlock");
         assert_eq!(trace.tid0_tx_count, 4); // 1 prologue Q + 3 KV tiles
+        assert_eq!(trace.tid0_tma_count, 7); // 1 Q + 3 * (K + V)
         assert_eq!(trace.tid0_empty_polls, 1); // 3rd tile polls empty[0] once
         assert_eq!(trace.non_issuer_empty_polls, 0);
         assert_eq!(trace.retired_non_issuers, 127);
 
-        // Mutation 1: widening %p_w0 from tid==0 to wg==0 lets 128 lanes issue TMA/expect_tx.
+        // Mutation 1: widening ONLY the post-dec issuer predicate from tid==0 to wg==0 lets all
+        // 128 producer lanes issue TMA/expect_tx (after mbarrier.init ran single-threaded).
         let mut multi_lane = kernel.clone();
-        let w0_pos = multi_lane
+        let dec_pos = multi_lane
             .body
             .iter()
-            .position(|l| l == "setp.eq.u32 %p_w0, %r_tid, 0;")
-            .expect("tid==0 predicate");
-        multi_lane.body[w0_pos] = "setp.eq.u32 %p_w0, %r_wg, 0;".into();
+            .position(|l| l.starts_with("setmaxnreg.dec."))
+            .expect("producer setmaxnreg.dec");
+        multi_lane
+            .body
+            .insert(dec_pos + 1, "setp.eq.u32 %p_w0, %r_wg, 0;".into());
+        let multi_err = crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
+            &multi_lane,
+            2,
+            &[("seq_q", 64), ("seq_kv", 192)],
+        )
+        .expect_err("widening post-dec %p_w0 must fail on non-issuer transaction");
         assert!(
-            crate::codegen::ir::hopper_sim::simulate_hopper_producer_ring(
-                &multi_lane,
-                2,
-                &[("seq_q", 64), ("seq_kv", 192)],
-            )
-            .is_err()
+            multi_err.contains("mbarrier.arrive.expect_tx"),
+            "expected non-issuer expect_tx error, got: {multi_err}"
         );
 
         // Mutation 2: restoring the pre-fix post-poll skip causes delayed warps to deadlock on
