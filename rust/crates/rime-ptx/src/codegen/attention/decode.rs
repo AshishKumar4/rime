@@ -62,7 +62,9 @@ pub fn emit_flash_decode_split_kv_ptx_with_facts(
     spec: FlashDecodeSpec,
     facts: AttentionHardwareFacts,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
-    if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv) {
+    if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv)
+        || facts.target_sm != spec.target_sm
+    {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
@@ -646,7 +648,9 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
     spec: FlashDecodeSpec,
     facts: AttentionHardwareFacts,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
-    if !matches!(spec.req.kind, AttentionScheduleKind::DecodeMerge) {
+    if !matches!(spec.req.kind, AttentionScheduleKind::DecodeMerge)
+        || facts.target_sm != spec.target_sm
+    {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {

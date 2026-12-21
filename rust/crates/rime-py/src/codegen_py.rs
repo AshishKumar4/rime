@@ -216,17 +216,10 @@ fn codegen_emit_attention_ptx<'py>(
         "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
-    let parsed_mask = match mask {
-        "full" => AttentionMask::Full,
-        "causal" => AttentionMask::Causal,
-        "sliding_window" => {
-            if window_size == 0 {
-                return Err(val_err("sliding_window mask requires window_size >= 1"));
-            }
-            AttentionMask::SlidingWindow { window_size }
-        }
-        other => return Err(val_err(format!("unknown AttentionMask {other:?}"))),
-    };
+    let parsed_mask = parse_attention_mask_str(mask, window_size)?;
+    if matches!(parsed_mask, AttentionMask::SlidingWindow { window_size: 0 }) {
+        return Err(val_err("sliding_window mask requires window_size >= 1"));
+    }
     let spec = AttentionCodegenSpec {
         symbol,
         target_sm: parse_target_sm(target_sm)?,

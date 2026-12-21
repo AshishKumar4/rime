@@ -6,7 +6,6 @@
 
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, emit_attention_ptx,
 };
@@ -18,18 +17,19 @@ use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
 
-use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
-use crate::plan::{PlanOutcome, driver_ptx_supports_target};
+use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, driver_ptx_supports_version, evaluate_formal_abi_launch, io_dtype_from_u8,
-    io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, parse_swizzle_str, row_major_layout,
-    swizzle_from_u8, swizzle_to_u8, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
+    AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
+    check_compile_target, check_plan_target, finalize_stage4_compile, finalize_stage4_plan,
+    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_swizzle_str,
+    swizzle_from_u8, swizzle_to_u8, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
+    wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, OutputAlias, RegionPlanRequest,
-    RegionPlanResponse,
 };
-use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
+use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 fn validate_reduction_param_bits(kind: ReductionKind, bits: u32) -> Result<(), String> {
     let val = f32::from_bits(bits);
@@ -118,13 +118,6 @@ pub enum Stage4FamilyPlan {
     },
 }
 
-struct EmittedFamilyKernel {
-    entry_symbol: String,
-    ptx_version: (u32, u32),
-    ptx_text: String,
-    formal_abi: FormalKernelAbi,
-}
-
 impl Stage4FamilyPlan {
     pub const fn composite_name(&self) -> &'static str {
         match self {
@@ -200,7 +193,7 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
-    fn emit_kernel(&self, encoded_plan: &[u8]) -> Result<EmittedFamilyKernel, String> {
+    fn emit_kernel(&self, encoded_plan: &[u8]) -> Result<EmittedStage4Kernel, String> {
         match *self {
             Self::Reduction {
                 target_sm,
@@ -230,19 +223,7 @@ impl Stage4FamilyPlan {
                     row_width_hint,
                 };
                 let g = emit_reduction_kernel(spec).map_err(|e| format!("{e:?}"))?;
-                let entry_symbol = g
-                    .module
-                    .kernels
-                    .first()
-                    .map(|k| k.name.clone())
-                    .filter(|n| !n.is_empty())
-                    .ok_or_else(|| "reduction emitter returned empty module".to_string())?;
-                Ok(EmittedFamilyKernel {
-                    entry_symbol,
-                    ptx_version: g.module.ptx_version,
-                    ptx_text: g.ptx_text,
-                    formal_abi: g.formal_abi,
-                })
+                EmittedStage4Kernel::from_generated(g, "reduction")
             }
             Self::Attention {
                 target_sm,
@@ -282,7 +263,7 @@ impl Stage4FamilyPlan {
                     swizzle,
                 };
                 let g = emit_attention_ptx(&spec)?;
-                Ok(EmittedFamilyKernel {
+                Ok(EmittedStage4Kernel {
                     entry_symbol: symbol,
                     ptx_version: g.module.ptx_version,
                     ptx_text: g.ptx_text,
@@ -318,7 +299,7 @@ impl Stage4FamilyPlan {
                     swizzle,
                 };
                 let g = emit_recurrence_ptx(&spec)?;
-                Ok(EmittedFamilyKernel {
+                Ok(EmittedStage4Kernel {
                     entry_symbol: symbol,
                     ptx_version: g.module.ptx_version,
                     ptx_text: g.ptx_text,
@@ -398,11 +379,7 @@ impl Stage4FamilyPlan {
                     AttentionDirection::BackwardDkvDq => 1,
                 });
                 out.push(mma_dtype_to_u8(dtype));
-                let (mask_tag, win_size) = match mask {
-                    AttentionMask::Full => (0u8, 0u32),
-                    AttentionMask::Causal => (1u8, 0u32),
-                    AttentionMask::SlidingWindow { window_size } => (2u8, window_size),
-                };
+                let (mask_tag, win_size) = attention_mask_to_wire(mask);
                 out.push(mask_tag);
                 out.push(swizzle_to_u8(swizzle));
                 let flags: u8 = u8::from(allow_nonportable_cluster)
@@ -531,46 +508,10 @@ impl Stage4FamilyPlan {
                 let win_size = cur.read_u32()?;
                 let gqa_ratio = cur.read_u32()?;
                 let scale_log2e_bits = cur.read_u32()?;
-                if !f32::from_bits(scale_log2e_bits).is_finite() {
-                    return Err(XlaError::Wire(
-                        "Attention scale_log2e must be finite f32".into(),
-                    ));
-                }
-                let mask = match mask_tag {
-                    0 => {
-                        if win_size != 0 {
-                            return Err(XlaError::Wire("non-zero window_size for Full mask".into()));
-                        }
-                        AttentionMask::Full
-                    }
-                    1 => {
-                        if win_size != 0 {
-                            return Err(XlaError::Wire("non-zero window_size for Causal mask".into()));
-                        }
-                        AttentionMask::Causal
-                    }
-                    2 => {
-                        if win_size == 0 {
-                            return Err(XlaError::Wire("SlidingWindow requires window_size >= 1".into()));
-                        }
-                        AttentionMask::SlidingWindow { window_size: win_size }
-                    }
-                    v => return Err(XlaError::Wire(format!("unknown AttentionMask tag {v}"))),
-                };
+                let mask = attention_mask_from_wire(mask_tag, win_size)?;
                 let softcap = (flags & (1 << 3)) != 0;
-                let softcap_val_bits = if softcap {
-                    let bits = cur.read_u32()?;
-                    let sc = f32::from_bits(bits);
-                    if !sc.is_finite() || sc <= 0.0 || !(sc * std::f32::consts::LOG2_E).is_finite()
-                    {
-                        return Err(XlaError::Wire(
-                            "Attention softcap_val must be strictly positive finite f32".into(),
-                        ));
-                    }
-                    Some(bits)
-                } else {
-                    None
-                };
+                let softcap_val_bits = if softcap { Some(cur.read_u32()?) } else { None };
+                validate_attention_scale_softcap_bits(scale_log2e_bits, softcap, softcap_val_bits)?;
                 Self::Attention {
                     target_sm,
                     direction,
@@ -716,20 +657,7 @@ fn build_family_plan(
                 "backward" | "bwd" => AttentionDirection::BackwardDkvDq,
                 other => return Ok(Err(format!("unsupported attention direction {other:?}"))),
             };
-            let mask_name = attrs.take_req_str("mask")?;
-            let window_size = if mask_name == "sliding_window" {
-                let w = attrs.take_req_u32("window_size")?;
-                if w == 0 {
-                    return Err(XlaError::InvalidContract {
-                        composite: req.composite_name.clone(),
-                        detail: "sliding_window mask requires window_size >= 1".into(),
-                    });
-                }
-                w
-            } else {
-                0
-            };
-            let mask = match AttentionMask::from_str_name(mask_name, window_size) {
+            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -743,7 +671,6 @@ fn build_family_plan(
             }
             let allow_nonportable_cluster = attrs.take_bool("allow_nonportable_cluster", false)?;
             let uses_cta_group_2 = attrs.take_bool("uses_cta_group_2", false)?;
-            let softcap = attrs.take_bool("softcap", false)?;
             let gqa_ratio = attrs.take_u32("gqa_ratio", 1)?;
             let swizzle = match attrs.take_str("swizzle")? {
                 None => SwizzleMode::B128,
@@ -752,26 +679,8 @@ fn build_family_plan(
                     Err(msg) => return Ok(Err(msg)),
                 },
             };
-            let scale_natural = attrs.take_req_f64("scale")?;
-            let scale_log2e = (scale_natural * std::f64::consts::LOG2_E) as f32;
-            if !scale_log2e.is_finite() {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: "attention scale * log2(e) overflows f32".into(),
-                });
-            }
-            let softcap_val_bits = if softcap {
-                let sc = attrs.take_req_f32("softcap_val")?;
-                if sc <= 0.0 || !(sc * std::f32::consts::LOG2_E).is_finite() {
-                    return Err(XlaError::InvalidContract {
-                        composite: req.composite_name.clone(),
-                        detail: "attention softcap_val must be strictly positive finite f32".into(),
-                    });
-                }
-                Some(sc.to_bits())
-            } else {
-                None
-            };
+            let (softcap, scale_log2e_bits, softcap_val_bits) =
+                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
             Stage4FamilyPlan::Attention {
                 target_sm,
                 direction,
@@ -788,7 +697,7 @@ fn build_family_plan(
                 softcap,
                 gqa_ratio,
                 swizzle,
-                scale_log2e_bits: scale_log2e.to_bits(),
+                scale_log2e_bits,
                 softcap_val_bits,
             }
         }
@@ -848,35 +757,15 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
     if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) {
         return crate::stage4_attention::plan_stage4_attention_composite(req);
     }
-    if req.composite_version != 1 {
-        return Ok(PlanOutcome::Declined(format!(
-            "unsupported {} version {}",
-            req.composite_name, req.composite_version
-        )));
-    }
     if req.has_inplace_accumulator {
         return Ok(PlanOutcome::Declined(
             "Stage 4 family composites declare their own alias contracts without external accumulator".into(),
         ));
     }
-    let Some(target_sm) = req.target.to_target_sm() else {
-        return Ok(PlanOutcome::Declined(format!(
-            "unsupported target sm_{}.{} ({:?})",
-            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        )));
+    let target_sm = match check_plan_target(req) {
+        Ok(sm) => sm,
+        Err(declined) => return Ok(declined),
     };
-    if !driver_ptx_supports_target(
-        target_sm,
-        req.target.driver_ptx_major,
-        req.target.driver_ptx_minor,
-    ) {
-        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Ok(PlanOutcome::Declined(format!(
-            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
-    }
-
     let plan = match build_family_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
@@ -891,82 +780,18 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
             )));
         }
     };
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && emitted.formal_abi.smem_bytes > smem_limit {
-        return Ok(PlanOutcome::Declined(format!(
-            "Stage 4 {} SMEM {} B exceeds target smem_per_block_optin {} B",
-            req.composite_name, emitted.formal_abi.smem_bytes, smem_limit
-        )));
-    }
-    let (ptx_maj, ptx_min) = emitted.ptx_version;
-    if !driver_ptx_supports_version(
-        req.target.driver_ptx_major,
-        req.target.driver_ptx_minor,
-        ptx_maj,
-        ptx_min,
-    ) {
-        return Ok(PlanOutcome::Declined(format!(
-            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
-        )));
-    }
-
     let output_aliases = plan.required_output_aliases();
     let scalar_f32_bits = plan.scalar_f32_bits();
-    if let Err(err) = evaluate_formal_abi_launch(
-        &emitted.formal_abi,
+    finalize_stage4_plan(
+        req,
         target_sm,
-        &req.operands,
-        &req.results,
-        &output_aliases,
-        &scalar_f32_bits,
-        false,
-        plan.composite_name(),
-    ) {
-        return Ok(PlanOutcome::Declined(format!(
-            "Stage 4 {} ABI/TMA contract declined: {err}",
-            req.composite_name
-        )));
-    }
-
-    let operand_layouts = req
-        .operands
-        .iter()
-        .map(|t| row_major_layout(t.dims.len()))
-        .collect::<Vec<_>>();
-    let result_layouts = req
-        .results
-        .iter()
-        .map(|t| row_major_layout(t.dims.len()))
-        .collect::<Vec<_>>();
-    let mut dw = DigestWriter::new(b"rime.xla.plan.stage4_families.v1");
-    dw.write_u16(target_sm.as_u16());
-    dw.write_str(RIME_XLA_CUSTOM_CALL_TARGET);
-    dw.write_bytes(&backend_config);
-    for l in &operand_layouts {
-        dw.write_u32(l.len() as u32);
-        for &ax in l {
-            dw.write_u32(ax);
-        }
-    }
-    for l in &result_layouts {
-        dw.write_u32(l.len() as u32);
-        for &ax in l {
-            dw.write_u32(ax);
-        }
-    }
-    for a in &output_aliases {
-        dw.write_u32(a.result_index);
-        dw.write_u32(a.operand_index);
-    }
-    Ok(PlanOutcome::Accepted(RegionPlanResponse {
-        plan_digest: dw.finalize().0,
-        custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
-        operand_layouts,
-        result_layouts,
+        &emitted,
         output_aliases,
+        &scalar_f32_bits,
         backend_config,
-    }))
+        b"rime.xla.plan.stage4_families.v1",
+        plan.composite_name(),
+    )
 }
 
 /// Compiles a planned Stage 4 `reduction` / `attention` / `recurrence` `"__rime$kernel"` custom call
@@ -974,119 +799,23 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
 pub fn compile_stage4_family_kernel(
     req: &CompileKernelRequest,
 ) -> Result<CompileKernelResponse, XlaError> {
-    let target_sm = req.target.to_target_sm().ok_or_else(|| {
-        XlaError::Verification(format!(
-            "unsupported CUDA target sm_{}.{} ({:?})",
-            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        ))
-    })?;
     let plan = Stage4FamilyPlan::decode(&req.backend_config)?;
-    if plan.target_sm() != target_sm {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 {} plan target {} != compile request target {target_sm}",
-            plan.composite_name(),
-            plan.target_sm()
-        )));
-    }
-    if req.ptxas_path.is_none()
-        && !driver_ptx_supports_target(
-            target_sm,
-            req.target.driver_ptx_major,
-            req.target.driver_ptx_minor,
-        )
-    {
-        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Err(XlaError::Verification(format!(
-            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
-    }
+    let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
     let emitted = plan.emit_kernel(&req.backend_config).map_err(|reason| {
         XlaError::Verification(format!(
             "Stage 4 {} PTX emission failed: {reason}",
             plan.composite_name()
         ))
     })?;
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && emitted.formal_abi.smem_bytes > smem_limit {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 {} SMEM {} B exceeds target smem_per_block_optin {} B",
-            plan.composite_name(),
-            emitted.formal_abi.smem_bytes,
-            smem_limit
-        )));
-    }
-    let (ptx_maj, ptx_min) = emitted.ptx_version;
-    if req.ptxas_path.is_none()
-        && !driver_ptx_supports_version(
-            req.target.driver_ptx_major,
-            req.target.driver_ptx_minor,
-            ptx_maj,
-            ptx_min,
-        )
-    {
-        return Err(XlaError::Verification(format!(
-            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
-        )));
-    }
-
     let scalar_f32_bits = plan.scalar_f32_bits();
-    let evaluated = evaluate_formal_abi_launch(
-        &emitted.formal_abi,
+    finalize_stage4_compile(
+        req,
         target_sm,
-        &req.operands,
-        &req.results,
-        &req.output_aliases,
+        emitted,
         &scalar_f32_bits,
-        true,
+        plan.uses_pdl(),
         plan.composite_name(),
-    )?;
-    let (grid_dims, arg_bindings, tma_descriptors) = (
-        evaluated.grid_dims,
-        evaluated.arg_bindings,
-        evaluated.tma_descriptors,
-    );
-
-    let (payload, metrics) =
-        assemble_or_wrap_ptx(emitted.ptx_text, target_sm, &emitted.entry_symbol, req)?;
-    let block_dims = emitted.formal_abi.required_block;
-    let raw_cluster = emitted.formal_abi.required_cluster;
-    let cluster_dims = if raw_cluster == [1, 1, 1] {
-        [0, 0, 0]
-    } else {
-        raw_cluster
-    };
-    let shared_memory_bytes = emitted.formal_abi.smem_bytes;
-    let zeroed_output_indices = Vec::new();
-    let use_pdl = plan.uses_pdl();
-    let kernel_digest = compute_kernel_digest(
-        target_sm,
-        &emitted.entry_symbol,
-        &payload,
-        grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        &arg_bindings,
-        &tma_descriptors,
-        &zeroed_output_indices,
-        use_pdl,
-    );
-    Ok(CompileKernelResponse {
-        kernel_digest,
-        entry_symbol: emitted.entry_symbol,
-        payload,
-        grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        arg_bindings,
-        tma_descriptors,
-        zeroed_output_indices,
-        use_pdl,
-        metrics,
-    })
+    )
 }
 
 // Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
@@ -1096,6 +825,7 @@ mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
+    use crate::stage4_bridge::row_major_layout;
     use crate::wire::{ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding, TensorDesc};
 
     fn target(sm_major: u16, sm_minor: u16, accel: bool, smem: u32, ptx_min: u16) -> DeviceTarget {

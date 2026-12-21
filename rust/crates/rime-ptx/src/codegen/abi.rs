@@ -306,29 +306,34 @@ impl FormalKernelAbi {
                         return Err(format!("non-scalar param #{idx} has scalar rule"));
                     }
                 }
-                FormalParamRole::ScalarU32
-                | FormalParamRole::ScalarU64
-                | FormalParamRole::ScalarF32
-                | FormalParamRole::ScalarF64 => match self.scalar_rules[idx] {
-                    ScalarParamRule::Any => {}
-                    ScalarParamRule::EqArgDim { arg, dim } => {
-                        if arg >= n_args || dim >= 4 {
-                            return Err(format!("scalar rule #{idx} out-of-range arg/dim"));
+                FormalParamRole::ScalarU32 | FormalParamRole::ScalarU64 => {
+                    match self.scalar_rules[idx] {
+                        ScalarParamRule::Any | ScalarParamRule::Fixed(_) => {}
+                        ScalarParamRule::EqArgDim { arg, dim } => {
+                            if arg >= n_args || dim >= 4 {
+                                return Err(format!("scalar rule #{idx} out-of-range arg/dim"));
+                            }
+                        }
+                        ScalarParamRule::EqArgDiv { arg, dim, div }
+                        | ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
+                            if arg >= n_args || dim >= 4 || div == 0 {
+                                return Err(format!("scalar rule #{idx} invalid divisor"));
+                            }
+                        }
+                        ScalarParamRule::SubArgDim { arg, dim, sub } => {
+                            if arg >= n_args || dim >= 4 || sub == 0 {
+                                return Err(format!("scalar rule #{idx} invalid SubArgDim"));
+                            }
                         }
                     }
-                    ScalarParamRule::EqArgDiv { arg, dim, div }
-                    | ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
-                        if arg >= n_args || dim >= 4 || div == 0 {
-                            return Err(format!("scalar rule #{idx} invalid divisor"));
-                        }
+                }
+                FormalParamRole::ScalarF32 | FormalParamRole::ScalarF64 => {
+                    if !matches!(self.scalar_rules[idx], ScalarParamRule::Any) {
+                        return Err(format!(
+                            "float scalar param #{idx} cannot use integer scalar rule"
+                        ));
                     }
-                    ScalarParamRule::SubArgDim { arg, dim, sub } => {
-                        if arg >= n_args || dim >= 4 || sub == 0 {
-                            return Err(format!("scalar rule #{idx} invalid SubArgDim"));
-                        }
-                    }
-                    ScalarParamRule::Fixed(_) => {}
-                },
+                }
             }
         }
         for (r, &written) in ret_written.iter().enumerate() {
@@ -1730,4 +1735,117 @@ pub fn validate_runtime_buffer_aliases(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::attention::{
+        AttentionMask, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec,
+        emit_flash_decode_split_kv_ptx,
+    };
+    use crate::codegen::ir::MmaDType;
+    use crate::codegen::reduction::ReductionIoDType;
+
+    #[test]
+    fn fixed_scalar_rule_wire_roundtrip_float_role_rejection_and_nonpaged_decode_check() {
+        let spec = FlashDecodeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 128,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 32,
+                requested_stages: 0,
+                requested_splits: 2,
+            },
+        };
+        let emitted = emit_flash_decode_split_kv_ptx(spec).expect("non-paged decode");
+        assert_eq!(emitted.formal_abi.scalar_rules[9], ScalarParamRule::Fixed(0));
+
+        // 1. Tag-5 Fixed(0) encodes and decodes identically across the FormalKernelAbi wire codec.
+        let wire = encode_formal_abi(&emitted.formal_abi).expect("encode_formal_abi");
+        let decoded = decode_formal_abi(&wire).expect("decode_formal_abi");
+        assert_eq!(decoded, emitted.formal_abi);
+
+        // 2. Integer Fixed(0) on ScalarF32 or ScalarF64 must be rejected by validate_self.
+        let mut bad_f32 = emitted.formal_abi.clone();
+        bad_f32.scalar_rules[11] = ScalarParamRule::Fixed(0);
+        assert!(bad_f32.validate_self().is_err());
+
+        let mut bad_f64 = emitted.formal_abi.clone();
+        bad_f64.param_roles[11] = FormalParamRole::ScalarF64;
+        bad_f64.scalar_rules[11] = ScalarParamRule::Fixed(0);
+        assert!(bad_f64.validate_self().is_err());
+
+        // 3. Passing nonzero p_max_pages on non-paged decode fails launch ABI validation.
+        let args = vec![
+            BufferContract::contiguous(BufferDType::Bf16, &[1, 1, 4, 64]).unwrap(),
+            BufferContract::contiguous(BufferDType::Bf16, &[1, 128, 2, 64]).unwrap(),
+            BufferContract::contiguous(BufferDType::Bf16, &[1, 128, 2, 64]).unwrap(),
+            BufferContract::contiguous(BufferDType::S32, &[1]).unwrap(),
+        ];
+        let rets = vec![
+            BufferContract::contiguous(BufferDType::F32, &[4, 1, 2, 64]).unwrap(),
+            BufferContract::contiguous(BufferDType::F32, &[4, 1, 2]).unwrap(),
+        ];
+        let mut bindings = vec![
+            KernelParamBinding::DeviceArg(0),
+            KernelParamBinding::DeviceArg(1),
+            KernelParamBinding::DeviceArg(2),
+            KernelParamBinding::DeviceArg(3),
+            KernelParamBinding::DeviceRet(0),
+            KernelParamBinding::DeviceRet(1),
+            KernelParamBinding::ScalarU32(1),
+            KernelParamBinding::ScalarU32(1),
+            KernelParamBinding::ScalarU32(128),
+            KernelParamBinding::ScalarU32(0),
+            KernelParamBinding::ScalarU32(1),
+            KernelParamBinding::ScalarF32Bits((0.125_f32).to_bits()),
+            KernelParamBinding::ScalarF32Bits(0),
+        ];
+        assert!(validate_stage4_launch_against_abi(
+            &decoded,
+            &bindings,
+            TargetSm::Sm103a,
+            &args,
+            &rets,
+            [2, 2, 1],
+            decoded.required_block,
+            decoded.required_cluster,
+            decoded.smem_bytes,
+            None,
+        )
+        .is_ok());
+
+        bindings[9] = KernelParamBinding::ScalarU32(7);
+        assert!(validate_stage4_launch_against_abi(
+            &decoded,
+            &bindings,
+            TargetSm::Sm103a,
+            &args,
+            &rets,
+            [2, 2, 1],
+            decoded.required_block,
+            decoded.required_cluster,
+            decoded.smem_bytes,
+            None,
+        )
+        .is_err());
+    }
 }

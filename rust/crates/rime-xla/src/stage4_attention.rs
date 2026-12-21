@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionHardwareFacts, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
@@ -12,20 +11,20 @@ use rime_ptx::codegen::attention::{
     emit_flash_decode_split_kv_ptx_with_facts, emit_qsa_attention_bwd_ptx_with_facts,
     emit_qsa_attention_fwd_ptx_with_facts,
 };
-use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
-use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
-use crate::plan::{PlanOutcome, driver_ptx_supports_target};
+use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, driver_ptx_supports_version, evaluate_formal_abi_launch, io_dtype_from_u8,
-    io_dtype_to_u8, row_major_layout, wire_dtype_to_io_dtype,
+    AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
+    check_compile_target, check_plan_target, finalize_stage4_compile, finalize_stage4_plan,
+    io_dtype_from_u8, io_dtype_to_u8, parse_attention_mask_attr,
+    parse_attention_scale_softcap_attrs, validate_attention_scale_softcap_bits,
+    wire_dtype_to_io_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, OutputAlias, RegionPlanRequest,
-    RegionPlanResponse,
 };
-use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
+use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 FlashDecoding / QSA attention kernel plans (`"RXA4"`).
 pub const MAGIC_STAGE4_ATTENTION_PLAN: &[u8; 4] = b"RXA4";
@@ -46,50 +45,44 @@ pub fn is_stage4_attention_composite(composite_name: &str) -> bool {
     )
 }
 
-fn kind_to_u8(kind: AttentionScheduleKind) -> Result<u8, XlaError> {
-    match kind {
-        AttentionScheduleKind::DecodeSplitKv => Ok(0),
-        AttentionScheduleKind::DecodeMerge => Ok(1),
-        AttentionScheduleKind::QsaForward => Ok(2),
-        AttentionScheduleKind::QsaBackward => Ok(3),
-        other => Err(XlaError::Wire(format!(
-            "unsupported Stage4AttentionPlan kind {other:?}"
-        ))),
-    }
+/// Canonical schedule kinds carried by `RXA4` (`Stage4AttentionPlan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage4AttentionKind {
+    DecodeSplitKv,
+    DecodeMerge,
+    QsaForward,
+    QsaBackward,
 }
 
-fn kind_from_u8(tag: u8) -> Result<AttentionScheduleKind, XlaError> {
-    match tag {
-        0 => Ok(AttentionScheduleKind::DecodeSplitKv),
-        1 => Ok(AttentionScheduleKind::DecodeMerge),
-        2 => Ok(AttentionScheduleKind::QsaForward),
-        3 => Ok(AttentionScheduleKind::QsaBackward),
-        other => Err(XlaError::Wire(format!(
-            "unknown Stage4AttentionPlan kind tag {other}"
-        ))),
+impl Stage4AttentionKind {
+    const fn to_schedule_kind(self) -> AttentionScheduleKind {
+        match self {
+            Self::DecodeSplitKv => AttentionScheduleKind::DecodeSplitKv,
+            Self::DecodeMerge => AttentionScheduleKind::DecodeMerge,
+            Self::QsaForward => AttentionScheduleKind::QsaForward,
+            Self::QsaBackward => AttentionScheduleKind::QsaBackward,
+        }
     }
-}
 
-fn mask_to_wire(mask: AttentionMask) -> (u8, u32) {
-    match mask {
-        AttentionMask::Full => (0, 0),
-        AttentionMask::Causal => (1, 0),
-        AttentionMask::SlidingWindow { window_size } => (2, window_size),
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::DecodeSplitKv => 0,
+            Self::DecodeMerge => 1,
+            Self::QsaForward => 2,
+            Self::QsaBackward => 3,
+        }
     }
-}
 
-fn mask_from_wire(tag: u8, window_size: u32) -> Result<AttentionMask, XlaError> {
-    match tag {
-        0 if window_size == 0 => Ok(AttentionMask::Full),
-        1 if window_size == 0 => Ok(AttentionMask::Causal),
-        2 if window_size > 0 => Ok(AttentionMask::SlidingWindow { window_size }),
-        0 | 1 => Err(XlaError::Wire(
-            "non-sliding AttentionMask must encode window_size=0".into(),
-        )),
-        2 => Err(XlaError::Wire(
-            "sliding_window AttentionMask requires window_size > 0".into(),
-        )),
-        other => Err(XlaError::Wire(format!("unknown AttentionMask tag {other}"))),
+    fn from_u8(tag: u8) -> Result<Self, XlaError> {
+        match tag {
+            0 => Ok(Self::DecodeSplitKv),
+            1 => Ok(Self::DecodeMerge),
+            2 => Ok(Self::QsaForward),
+            3 => Ok(Self::QsaBackward),
+            other => Err(XlaError::Wire(format!(
+                "unknown Stage4AttentionKind tag {other}"
+            ))),
+        }
     }
 }
 
@@ -98,40 +91,6 @@ fn dim_to_u32(val: u64, label: &str) -> Result<u32, String> {
         return Err(format!("{label} must be positive"));
     }
     u32::try_from(val).map_err(|_| format!("{label}={val} exceeds u32::MAX"))
-}
-
-fn validate_plan_scalars(
-    kind: AttentionScheduleKind,
-    softcap: bool,
-    scale_log2e_bits: u32,
-    softcap_val_bits: u32,
-) -> Result<(), String> {
-    match kind {
-        AttentionScheduleKind::DecodeMerge => {
-            if scale_log2e_bits != 0 || softcap_val_bits != 0 {
-                return Err("DecodeMerge requires zero scalar float slots".into());
-            }
-            Ok(())
-        }
-        AttentionScheduleKind::DecodeSplitKv
-        | AttentionScheduleKind::QsaForward
-        | AttentionScheduleKind::QsaBackward => {
-            let scale = f32::from_bits(scale_log2e_bits);
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err("attention scale_log2e must be finite and strictly positive".into());
-            }
-            if softcap {
-                let cap = f32::from_bits(softcap_val_bits);
-                if !cap.is_finite() || cap <= 0.0 {
-                    return Err("attention softcap_val must be finite and strictly positive".into());
-                }
-            } else if softcap_val_bits != 0 {
-                return Err("softcap=false requires zero softcap_val_bits".into());
-            }
-            Ok(())
-        }
-        other => Err(format!("unsupported Stage4AttentionPlan kind {other:?}")),
-    }
 }
 
 fn effective_attention_facts(
@@ -150,114 +109,176 @@ fn effective_attention_facts(
     Ok(facts)
 }
 
+/// Canonical lossless plan record persisted in `RXA4` backend configs (every field is encoded and
+/// round-trips byte-for-byte with zero silently dropped fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage4AttentionPlan {
     pub target_sm: TargetSm,
+    pub kind: Stage4AttentionKind,
     pub io_dtype: ReductionIoDType,
-    pub req: AttentionPlanRequest,
+    pub batch: u32,
+    pub seq_q: u32,
+    pub seq_kv: u32,
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub value_dim: u32,
+    pub page_size: u32,
+    pub mask: AttentionMask,
+    pub softcap: bool,
+    pub has_sinks: bool,
+    pub has_doc_ids: bool,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub requested_block_kv: u32,
+    pub requested_splits: u32,
     pub scale_log2e_bits: u32,
-    pub softcap_val_bits: u32,
+    pub softcap_val_bits: Option<u32>,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
 }
 
 impl Stage4AttentionPlan {
     pub const fn composite_name(&self) -> &'static str {
-        match self.req.kind {
-            AttentionScheduleKind::DecodeSplitKv => COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
-            AttentionScheduleKind::DecodeMerge => COMPOSITE_ATTENTION_DECODE_MERGE,
-            AttentionScheduleKind::QsaForward => COMPOSITE_QSA_ATTENTION_FWD,
-            AttentionScheduleKind::QsaBackward => COMPOSITE_QSA_ATTENTION_BWD,
-            AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
-                "rime.attention"
+        match self.kind {
+            Stage4AttentionKind::DecodeSplitKv => COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
+            Stage4AttentionKind::DecodeMerge => COMPOSITE_ATTENTION_DECODE_MERGE,
+            Stage4AttentionKind::QsaForward => COMPOSITE_QSA_ATTENTION_FWD,
+            Stage4AttentionKind::QsaBackward => COMPOSITE_QSA_ATTENTION_BWD,
+        }
+    }
+
+    pub const fn to_plan_request(&self) -> AttentionPlanRequest {
+        AttentionPlanRequest {
+            kind: self.kind.to_schedule_kind(),
+            dtype: self.io_dtype.to_mma_dtype(),
+            batch: self.batch,
+            seq_q: self.seq_q,
+            seq_kv: self.seq_kv,
+            num_q_heads: self.num_q_heads,
+            num_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            value_dim: self.value_dim,
+            page_size: self.page_size,
+            mask: self.mask,
+            softcap: self.softcap,
+            has_sinks: self.has_sinks,
+            has_doc_ids: self.has_doc_ids,
+            accurate: self.accurate,
+            uses_pdl: self.uses_pdl,
+            requested_block_q: 0,
+            requested_block_kv: self.requested_block_kv,
+            requested_stages: 0,
+            requested_splits: self.requested_splits,
+        }
+    }
+
+    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
+        let facts = effective_attention_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+        let plan_req = self.to_plan_request();
+        let res = match self.kind {
+            Stage4AttentionKind::DecodeSplitKv => emit_flash_decode_split_kv_ptx_with_facts(
+                FlashDecodeSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: plan_req,
+                },
+                facts,
+            ),
+            Stage4AttentionKind::DecodeMerge => emit_flash_decode_merge_ptx_with_facts(
+                FlashDecodeSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: plan_req,
+                },
+                facts,
+            ),
+            Stage4AttentionKind::QsaForward => emit_qsa_attention_fwd_ptx_with_facts(
+                QsaAttentionSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: plan_req,
+                },
+                facts,
+            ),
+            Stage4AttentionKind::QsaBackward => emit_qsa_attention_bwd_ptx_with_facts(
+                QsaAttentionSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: plan_req,
+                },
+                facts,
+            ),
+        };
+        let generated = res.map_err(|err| format!("{err:?}"))?;
+        EmittedStage4Kernel::from_generated(generated, self.composite_name())
+    }
+
+    fn scalar_f32_bits(&self) -> Vec<u32> {
+        match self.kind {
+            Stage4AttentionKind::DecodeMerge => Vec::new(),
+            Stage4AttentionKind::DecodeSplitKv
+            | Stage4AttentionKind::QsaForward
+            | Stage4AttentionKind::QsaBackward => {
+                vec![self.scale_log2e_bits, self.softcap_val_bits.unwrap_or(0)]
             }
         }
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, String> {
-        let facts = effective_attention_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
-        let res = match self.req.kind {
-            AttentionScheduleKind::DecodeSplitKv => emit_flash_decode_split_kv_ptx_with_facts(
-                FlashDecodeSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: self.req,
-                },
-                facts,
-            ),
-            AttentionScheduleKind::DecodeMerge => emit_flash_decode_merge_ptx_with_facts(
-                FlashDecodeSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: self.req,
-                },
-                facts,
-            ),
-            AttentionScheduleKind::QsaForward => emit_qsa_attention_fwd_ptx_with_facts(
-                QsaAttentionSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: self.req,
-                },
-                facts,
-            ),
-            AttentionScheduleKind::QsaBackward => emit_qsa_attention_bwd_ptx_with_facts(
-                QsaAttentionSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    req: self.req,
-                },
-                facts,
-            ),
-            other => {
-                return Err(format!("unsupported Stage4AttentionPlan kind {other:?}"));
+    fn validate_scalars(&self) -> Result<(), XlaError> {
+        match self.kind {
+            Stage4AttentionKind::DecodeMerge => {
+                if self.softcap || self.scale_log2e_bits != 0 || self.softcap_val_bits.is_some() {
+                    return Err(XlaError::Wire(
+                        "DecodeMerge plan must not carry scale or softcap".into(),
+                    ));
+                }
+                Ok(())
             }
-        };
-        res.map_err(|err| format!("{err:?}"))
-    }
-
-    fn scalar_f32_bits(&self) -> Vec<u32> {
-        match self.req.kind {
-            AttentionScheduleKind::DecodeMerge => Vec::new(),
-            AttentionScheduleKind::DecodeSplitKv
-            | AttentionScheduleKind::QsaForward
-            | AttentionScheduleKind::QsaBackward => {
-                vec![self.scale_log2e_bits, self.softcap_val_bits]
-            }
-            AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
-                Vec::new()
-            }
+            Stage4AttentionKind::DecodeSplitKv
+            | Stage4AttentionKind::QsaForward
+            | Stage4AttentionKind::QsaBackward => validate_attention_scale_softcap_bits(
+                self.scale_log2e_bits,
+                self.softcap,
+                self.softcap_val_bits,
+            ),
         }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        let kind_tag = kind_to_u8(self.req.kind)?;
-        let (mask_tag, window_size) = mask_to_wire(self.req.mask);
+        self.validate_scalars()?;
+        let (mask_tag, window_size) = attention_mask_to_wire(self.mask);
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(MAGIC_STAGE4_ATTENTION_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
-        out.push(kind_tag);
+        out.push(self.kind.to_u8());
         out.push(io_dtype_to_u8(self.io_dtype));
-        out.extend_from_slice(&self.req.batch.to_le_bytes());
-        out.extend_from_slice(&self.req.seq_q.to_le_bytes());
-        out.extend_from_slice(&self.req.seq_kv.to_le_bytes());
-        out.extend_from_slice(&self.req.num_q_heads.to_le_bytes());
-        out.extend_from_slice(&self.req.num_kv_heads.to_le_bytes());
-        out.extend_from_slice(&self.req.head_dim.to_le_bytes());
-        out.extend_from_slice(&self.req.value_dim.to_le_bytes());
-        out.extend_from_slice(&self.req.page_size.to_le_bytes());
+        out.extend_from_slice(&self.batch.to_le_bytes());
+        out.extend_from_slice(&self.seq_q.to_le_bytes());
+        out.extend_from_slice(&self.seq_kv.to_le_bytes());
+        out.extend_from_slice(&self.num_q_heads.to_le_bytes());
+        out.extend_from_slice(&self.num_kv_heads.to_le_bytes());
+        out.extend_from_slice(&self.head_dim.to_le_bytes());
+        out.extend_from_slice(&self.value_dim.to_le_bytes());
+        out.extend_from_slice(&self.page_size.to_le_bytes());
         out.push(mask_tag);
         out.extend_from_slice(&window_size.to_le_bytes());
-        out.push(u8::from(self.req.softcap));
-        out.push(u8::from(self.req.has_sinks));
-        out.push(u8::from(self.req.has_doc_ids));
-        out.push(u8::from(self.req.accurate));
-        out.push(u8::from(self.req.uses_pdl));
-        out.extend_from_slice(&self.req.requested_block_kv.to_le_bytes());
-        out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
+        out.push(u8::from(self.softcap));
+        out.push(u8::from(self.has_sinks));
+        out.push(u8::from(self.has_doc_ids));
+        out.push(u8::from(self.accurate));
+        out.push(u8::from(self.uses_pdl));
+        out.extend_from_slice(&self.requested_block_kv.to_le_bytes());
+        out.extend_from_slice(&self.requested_splits.to_le_bytes());
         out.extend_from_slice(&self.scale_log2e_bits.to_le_bytes());
-        out.extend_from_slice(&self.softcap_val_bits.to_le_bytes());
+        match self.softcap_val_bits {
+            Some(bits) => {
+                out.push(1);
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
         Ok(out)
@@ -268,7 +289,7 @@ impl Stage4AttentionPlan {
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code)
             .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
-        let kind = kind_from_u8(cur.read_u8()?)?;
+        let kind = Stage4AttentionKind::from_u8(cur.read_u8()?)?;
         let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
         let batch = cur.read_u32()?;
         let seq_q = cur.read_u32()?;
@@ -280,7 +301,7 @@ impl Stage4AttentionPlan {
         let page_size = cur.read_u32()?;
         let mask_tag = cur.read_u8()?;
         let window_size = cur.read_u32()?;
-        let mask = mask_from_wire(mask_tag, window_size)?;
+        let mask = attention_mask_from_wire(mask_tag, window_size)?;
         let softcap = cur.read_bool()?;
         let has_sinks = cur.read_bool()?;
         let has_doc_ids = cur.read_bool()?;
@@ -289,81 +310,42 @@ impl Stage4AttentionPlan {
         let requested_block_kv = cur.read_u32()?;
         let requested_splits = cur.read_u32()?;
         let scale_log2e_bits = cur.read_u32()?;
-        let softcap_val_bits = cur.read_u32()?;
+        let softcap_val_bits = if cur.read_bool()? {
+            Some(cur.read_u32()?)
+        } else {
+            None
+        };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
         cur.finish()?;
-        validate_plan_scalars(kind, softcap, scale_log2e_bits, softcap_val_bits)
-            .map_err(XlaError::Wire)?;
-        Ok(Self {
+        let plan = Self {
             target_sm,
+            kind,
             io_dtype,
-            req: AttentionPlanRequest {
-                kind,
-                dtype: io_dtype.to_mma_dtype(),
-                batch,
-                seq_q,
-                seq_kv,
-                num_q_heads,
-                num_kv_heads,
-                head_dim,
-                value_dim,
-                page_size,
-                mask,
-                softcap,
-                has_sinks,
-                has_doc_ids,
-                accurate,
-                uses_pdl,
-                requested_block_q: 0,
-                requested_block_kv,
-                requested_stages: 0,
-                requested_splits,
-            },
+            batch,
+            seq_q,
+            seq_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            value_dim,
+            page_size,
+            mask,
+            softcap,
+            has_sinks,
+            has_doc_ids,
+            accurate,
+            uses_pdl,
+            requested_block_kv,
+            requested_splits,
             scale_log2e_bits,
             softcap_val_bits,
             max_smem_bytes,
             sm_count,
-        })
+        };
+        plan.validate_scalars()?;
+        Ok(plan)
     }
-}
-
-fn parse_mask_attr(attrs: &mut AttrMap<'_>) -> Result<Result<AttentionMask, String>, XlaError> {
-    let mask_name = attrs.take_req_str("mask")?;
-    let window_size = if mask_name == "sliding_window" {
-        let w = attrs.take_req_u32("window_size")?;
-        if w == 0 {
-            return Ok(Err("sliding_window mask requires window_size >= 1".into()));
-        }
-        w
-    } else {
-        0
-    };
-    Ok(AttentionMask::from_str_name(mask_name, window_size))
-}
-
-fn parse_scale_and_softcap(
-    attrs: &mut AttrMap<'_>,
-) -> Result<Result<(bool, u32, u32), String>, XlaError> {
-    let scale_natural = attrs.take_req_f64("scale")?;
-    if !scale_natural.is_finite() || scale_natural <= 0.0 {
-        return Ok(Err("attention scale must be finite and strictly positive".into()));
-    }
-    let scale_log2e = (scale_natural * std::f64::consts::LOG2_E) as f32;
-    if !scale_log2e.is_finite() || scale_log2e <= 0.0 {
-        return Ok(Err("scaled attention scale_log2e overflowed f32".into()));
-    }
-    let softcap = attrs.take_bool("softcap", false)?;
-    let softcap_val_bits = if softcap {
-        let cap = attrs.take_req_f32("softcap_val")?;
-        if !cap.is_finite() || cap <= 0.0 {
-            return Ok(Err("attention softcap_val must be finite and strictly positive".into()));
-        }
-        cap.to_bits()
-    } else {
-        0
-    };
-    Ok(Ok((softcap, scale_log2e.to_bits(), softcap_val_bits)))
 }
 
 fn build_attention_plan(
@@ -398,15 +380,12 @@ fn build_attention_plan(
                     req.operands[0].dtype
                 )));
             };
-            let mask = match parse_mask_attr(&mut attrs)? {
+            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
                 Err(reason) => return Ok(Err(reason)),
             };
             let (softcap, scale_log2e_bits, softcap_val_bits) =
-                match parse_scale_and_softcap(&mut attrs)? {
-                    Ok(v) => v,
-                    Err(reason) => return Ok(Err(reason)),
-                };
+                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
             let page_size = attrs.take_u32("page_size", 0)?;
             let has_sinks = attrs.take_bool("has_sinks", false)?;
             let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
@@ -439,7 +418,15 @@ fn build_attention_plan(
                 req.operands[1].dims[1]
             };
 
-            let (Ok(batch), Ok(seq_q), Ok(num_q_heads), Ok(head_dim), Ok(num_kv_heads), Ok(value_dim), Ok(seq_kv)) = (
+            let (
+                Ok(batch),
+                Ok(seq_q),
+                Ok(num_q_heads),
+                Ok(head_dim),
+                Ok(num_kv_heads),
+                Ok(value_dim),
+                Ok(seq_kv),
+            ) = (
                 dim_to_u32(req.operands[0].dims[0], "batch"),
                 dim_to_u32(req.operands[0].dims[1], "seq_q"),
                 dim_to_u32(req.operands[0].dims[2], "num_q_heads"),
@@ -447,35 +434,33 @@ fn build_attention_plan(
                 dim_to_u32(req.operands[1].dims[2], "num_kv_heads"),
                 dim_to_u32(req.operands[2].dims[3], "value_dim"),
                 dim_to_u32(seq_kv_raw, "seq_kv"),
-            ) else {
-                return Ok(Err("decode split-KV dimensions exceed u32 or are zero".into()));
+            )
+            else {
+                return Ok(Err(
+                    "decode split-KV dimensions exceed u32 or are zero".into(),
+                ));
             };
 
             Stage4AttentionPlan {
                 target_sm,
+                kind: Stage4AttentionKind::DecodeSplitKv,
                 io_dtype,
-                req: AttentionPlanRequest {
-                    kind: AttentionScheduleKind::DecodeSplitKv,
-                    dtype: io_dtype.to_mma_dtype(),
-                    batch,
-                    seq_q,
-                    seq_kv,
-                    num_q_heads,
-                    num_kv_heads,
-                    head_dim,
-                    value_dim,
-                    page_size,
-                    mask,
-                    softcap,
-                    has_sinks,
-                    has_doc_ids: false,
-                    accurate,
-                    uses_pdl,
-                    requested_block_q: 0,
-                    requested_block_kv,
-                    requested_stages: 0,
-                    requested_splits,
-                },
+                batch,
+                seq_q,
+                seq_kv,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                value_dim,
+                page_size,
+                mask,
+                softcap,
+                has_sinks,
+                has_doc_ids: false,
+                accurate,
+                uses_pdl,
+                requested_block_kv,
+                requested_splits,
                 scale_log2e_bits,
                 softcap_val_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
@@ -510,35 +495,32 @@ fn build_attention_plan(
                 dim_to_u32(req.operands[0].dims[2], "splits"),
                 dim_to_u32(req.operands[0].dims[3], "value_dim"),
             ) else {
-                return Ok(Err("decode merge dimensions exceed u32 or are zero".into()));
+                return Ok(Err(
+                    "decode merge dimensions exceed u32 or are zero".into(),
+                ));
             };
             Stage4AttentionPlan {
                 target_sm,
+                kind: Stage4AttentionKind::DecodeMerge,
                 io_dtype,
-                req: AttentionPlanRequest {
-                    kind: AttentionScheduleKind::DecodeMerge,
-                    dtype: io_dtype.to_mma_dtype(),
-                    batch: bh,
-                    seq_q,
-                    seq_kv: 1,
-                    num_q_heads: 1,
-                    num_kv_heads: 1,
-                    head_dim: dv,
-                    value_dim: dv,
-                    page_size: 0,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    has_sinks: false,
-                    has_doc_ids: false,
-                    accurate,
-                    uses_pdl,
-                    requested_block_q: 0,
-                    requested_block_kv: 0,
-                    requested_stages: 0,
-                    requested_splits: splits,
-                },
+                batch: bh,
+                seq_q,
+                seq_kv: 1,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: dv,
+                value_dim: dv,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate,
+                uses_pdl,
+                requested_block_kv: 0,
+                requested_splits: splits,
                 scale_log2e_bits: 0,
-                softcap_val_bits: 0,
+                softcap_val_bits: None,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
             }
@@ -573,21 +555,26 @@ fn build_attention_plan(
                     req.operands[0].dtype
                 )));
             };
-            let mask = match parse_mask_attr(&mut attrs)? {
+            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
                 Ok(m) => m,
                 Err(reason) => return Ok(Err(reason)),
             };
             let (softcap, scale_log2e_bits, softcap_val_bits) =
-                match parse_scale_and_softcap(&mut attrs)? {
-                    Ok(v) => v,
-                    Err(reason) => return Ok(Err(reason)),
-                };
+                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
             let has_sinks = attrs.take_bool("has_sinks", false)?;
             let has_doc_ids = attrs.take_bool("has_doc_ids", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let (Ok(batch), Ok(seq_q), Ok(num_q_heads), Ok(head_dim), Ok(seq_kv), Ok(num_kv_heads), Ok(value_dim)) = (
+            let (
+                Ok(batch),
+                Ok(seq_q),
+                Ok(num_q_heads),
+                Ok(head_dim),
+                Ok(seq_kv),
+                Ok(num_kv_heads),
+                Ok(value_dim),
+            ) = (
                 dim_to_u32(req.operands[0].dims[0], "batch"),
                 dim_to_u32(req.operands[0].dims[1], "seq_q"),
                 dim_to_u32(req.operands[0].dims[2], "num_q_heads"),
@@ -595,38 +582,36 @@ fn build_attention_plan(
                 dim_to_u32(req.operands[1].dims[1], "seq_kv"),
                 dim_to_u32(req.operands[1].dims[2], "num_kv_heads"),
                 dim_to_u32(req.operands[2].dims[3], "value_dim"),
-            ) else {
-                return Ok(Err("QSA attention dimensions exceed u32 or are zero".into()));
+            )
+            else {
+                return Ok(Err(
+                    "QSA attention dimensions exceed u32 or are zero".into(),
+                ));
             };
             Stage4AttentionPlan {
                 target_sm,
-                io_dtype,
-                req: AttentionPlanRequest {
-                    kind: if is_bwd {
-                        AttentionScheduleKind::QsaBackward
-                    } else {
-                        AttentionScheduleKind::QsaForward
-                    },
-                    dtype: io_dtype.to_mma_dtype(),
-                    batch,
-                    seq_q,
-                    seq_kv,
-                    num_q_heads,
-                    num_kv_heads,
-                    head_dim,
-                    value_dim,
-                    page_size: 0,
-                    mask,
-                    softcap,
-                    has_sinks,
-                    has_doc_ids,
-                    accurate,
-                    uses_pdl,
-                    requested_block_q: 0,
-                    requested_block_kv: 0,
-                    requested_stages: 0,
-                    requested_splits: 0,
+                kind: if is_bwd {
+                    Stage4AttentionKind::QsaBackward
+                } else {
+                    Stage4AttentionKind::QsaForward
                 },
+                io_dtype,
+                batch,
+                seq_q,
+                seq_kv,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                value_dim,
+                page_size: 0,
+                mask,
+                softcap,
+                has_sinks,
+                has_doc_ids,
+                accurate,
+                uses_pdl,
+                requested_block_kv: 0,
+                requested_splits: 0,
                 scale_log2e_bits,
                 softcap_val_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
@@ -644,40 +629,20 @@ fn build_attention_plan(
 
 /// Plans one Stage 4 FlashDecoding / QSA attention composite inside XLA:GPU's HLO pass.
 pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
-    if req.composite_version != 1 {
-        return Ok(PlanOutcome::Declined(format!(
-            "unsupported {} version {}",
-            req.composite_name, req.composite_version
-        )));
-    }
     if req.has_inplace_accumulator {
         return Ok(PlanOutcome::Declined(
             "Stage 4 attention composites declare their own alias contracts without external accumulator".into(),
         ));
     }
-    let Some(target_sm) = req.target.to_target_sm() else {
-        return Ok(PlanOutcome::Declined(format!(
-            "unsupported target sm_{}.{} ({:?})",
-            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        )));
+    let target_sm = match check_plan_target(req) {
+        Ok(sm) => sm,
+        Err(declined) => return Ok(declined),
     };
-    if !driver_ptx_supports_target(
-        target_sm,
-        req.target.driver_ptx_major,
-        req.target.driver_ptx_minor,
-    ) {
-        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Ok(PlanOutcome::Declined(format!(
-            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
-    }
-
     let plan = match build_attention_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let generated = match plan.emit_kernel() {
+    let emitted = match plan.emit_kernel() {
         Ok(k) => k,
         Err(reason) => {
             return Ok(PlanOutcome::Declined(format!(
@@ -686,30 +651,7 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
             )));
         }
     };
-
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
-        return Ok(PlanOutcome::Declined(format!(
-            "Stage 4 {} SMEM {} B exceeds target smem_per_block_optin {} B",
-            plan.composite_name(),
-            generated.formal_abi.smem_bytes,
-            smem_limit
-        )));
-    }
-    let (ptx_maj, ptx_min) = generated.module.ptx_version;
-    if !driver_ptx_supports_version(
-        req.target.driver_ptx_major,
-        req.target.driver_ptx_minor,
-        ptx_maj,
-        ptx_min,
-    ) {
-        return Ok(PlanOutcome::Declined(format!(
-            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
-        )));
-    }
-
-    let output_aliases: Vec<OutputAlias> = generated
+    let output_aliases: Vec<OutputAlias> = emitted
         .formal_abi
         .allowed_aliases
         .iter()
@@ -719,66 +661,18 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
             operand_index: u32::from(a.arg_index),
         })
         .collect();
-
     let scalar_f32 = plan.scalar_f32_bits();
-    if let Err(err) = evaluate_formal_abi_launch(
-        &generated.formal_abi,
-        target_sm,
-        &req.operands,
-        &req.results,
-        &output_aliases,
-        &scalar_f32,
-        false,
-        plan.composite_name(),
-    ) {
-        return Ok(PlanOutcome::Declined(format!(
-            "Stage 4 {} ABI check declined: {err}",
-            plan.composite_name()
-        )));
-    }
-
-    let operand_layouts: Vec<Vec<u32>> = req
-        .operands
-        .iter()
-        .map(|t| row_major_layout(t.dims.len()))
-        .collect();
-    let result_layouts: Vec<Vec<u32>> = req
-        .results
-        .iter()
-        .map(|t| row_major_layout(t.dims.len()))
-        .collect();
     let backend_config = plan.encode()?;
-
-    let mut dw = DigestWriter::new(b"rime.xla.plan.stage4_attention.v1");
-    dw.write_u32(RIME_XLA_ABI_VERSION);
-    dw.write_str(plan.composite_name());
-    dw.write_bytes(&backend_config);
-    for l in &operand_layouts {
-        dw.write_u32(l.len() as u32);
-        for &ax in l {
-            dw.write_u32(ax);
-        }
-    }
-    for l in &result_layouts {
-        dw.write_u32(l.len() as u32);
-        for &ax in l {
-            dw.write_u32(ax);
-        }
-    }
-    dw.write_u32(output_aliases.len() as u32);
-    for a in &output_aliases {
-        dw.write_u32(a.result_index);
-        dw.write_u32(a.operand_index);
-    }
-
-    Ok(PlanOutcome::Accepted(RegionPlanResponse {
-        plan_digest: dw.finalize().0,
-        custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
-        operand_layouts,
-        result_layouts,
+    finalize_stage4_plan(
+        req,
+        target_sm,
+        &emitted,
         output_aliases,
+        &scalar_f32,
         backend_config,
-    }))
+        b"rime.xla.plan.stage4_attention.v1",
+        plan.composite_name(),
+    )
 }
 
 /// Compiles a planned Stage 4 FlashDecoding / QSA attention `"__rime$kernel"` custom call after
@@ -786,125 +680,23 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
 pub fn compile_stage4_attention_kernel(
     req: &CompileKernelRequest,
 ) -> Result<CompileKernelResponse, XlaError> {
-    let target_sm = req.target.to_target_sm().ok_or_else(|| {
-        XlaError::Verification(format!(
-            "unsupported CUDA target sm_{}.{} ({:?})",
-            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        ))
-    })?;
     let plan = Stage4AttentionPlan::decode(&req.backend_config)?;
-    if plan.target_sm != target_sm {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 {} plan target {} != compile request target {target_sm}",
-            plan.composite_name(),
-            plan.target_sm
-        )));
-    }
-    if req.ptxas_path.is_none()
-        && !driver_ptx_supports_target(
-            target_sm,
-            req.target.driver_ptx_major,
-            req.target.driver_ptx_minor,
-        )
-    {
-        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Err(XlaError::Verification(format!(
-            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
-    }
-
-    let generated = plan.emit_kernel().map_err(|reason| {
+    let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
+    let emitted = plan.emit_kernel().map_err(|reason| {
         XlaError::Verification(format!(
             "Stage 4 {} PTX emission failed: {reason}",
             plan.composite_name()
         ))
     })?;
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 {} SMEM {} B exceeds target smem_per_block_optin {} B",
-            plan.composite_name(),
-            generated.formal_abi.smem_bytes,
-            smem_limit
-        )));
-    }
-    let (ptx_maj, ptx_min) = generated.module.ptx_version;
-    if req.ptxas_path.is_none()
-        && !driver_ptx_supports_version(
-            req.target.driver_ptx_major,
-            req.target.driver_ptx_minor,
-            ptx_maj,
-            ptx_min,
-        )
-    {
-        return Err(XlaError::Verification(format!(
-            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
-        )));
-    }
-
-    let entry_symbol = generated
-        .module
-        .kernels
-        .first()
-        .map(|k| k.name.clone())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| {
-            XlaError::Verification("Stage 4 attention emitter returned empty PTX module".into())
-        })?;
     let scalar_f32 = plan.scalar_f32_bits();
-    let evaluated = evaluate_formal_abi_launch(
-        &generated.formal_abi,
+    finalize_stage4_compile(
+        req,
         target_sm,
-        &req.operands,
-        &req.results,
-        &req.output_aliases,
+        emitted,
         &scalar_f32,
-        true,
+        plan.uses_pdl,
         plan.composite_name(),
-    )?;
-
-    let (payload, metrics) =
-        assemble_or_wrap_ptx(generated.ptx_text, target_sm, &entry_symbol, req)?;
-    let block_dims = generated.formal_abi.required_block;
-    let raw_cluster = generated.formal_abi.required_cluster;
-    let cluster_dims = if raw_cluster == [1, 1, 1] {
-        [0, 0, 0]
-    } else {
-        raw_cluster
-    };
-    let shared_memory_bytes = generated.formal_abi.smem_bytes;
-    let zeroed_output_indices = Vec::new();
-    let use_pdl = plan.req.uses_pdl;
-    let kernel_digest = compute_kernel_digest(
-        target_sm,
-        &entry_symbol,
-        &payload,
-        evaluated.grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        &evaluated.arg_bindings,
-        &evaluated.tma_descriptors,
-        &zeroed_output_indices,
-        use_pdl,
-    );
-
-    Ok(CompileKernelResponse {
-        kernel_digest,
-        entry_symbol,
-        payload,
-        grid_dims: evaluated.grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        arg_bindings: evaluated.arg_bindings,
-        tma_descriptors: evaluated.tma_descriptors,
-        zeroed_output_indices,
-        use_pdl,
-        metrics,
-    })
+    )
 }
 
 // Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
@@ -914,6 +706,7 @@ mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
+    use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
         ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, KernelArgBinding,
         TensorDesc,
@@ -955,7 +748,7 @@ mod tests {
         let b300_full = target(10, 3, true, 232_448, 148);
         // Auto-derived splits MUST honor runtime `sm_count`: for B=1, Hkv=4, Skv=1024 (32 tiles),
         // `sm_count=8` -> target_wave=16 -> splits=4; `sm_count=148` -> target_wave=296 -> splits=32.
-        let make_req = |dev: DeviceTarget, splits: u64| RegionPlanRequest {
+        let make_req = |dev: DeviceTarget, splits: u64, scale: f64| RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV.into(),
             composite_version: 1,
             target: dev,
@@ -971,23 +764,38 @@ mod tests {
             ],
             attrs: vec![
                 ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(0.125)),
+                ("scale".into(), AttrValue::F64(scale)),
             ],
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(small_plan) = plan_region(&make_req(b300_small, 4)).unwrap()
+        let PlanOutcome::Accepted(small_plan) =
+            plan_region(&make_req(b300_small, 4, 0.125)).unwrap()
         else {
             panic!("expected sm_count=8 auto-derived 4-split decode accepted");
         };
+        // Zero and negative finite scales are valid (matching prefill attention).
         assert!(matches!(
-            plan_region(&make_req(b300_full, 4)).unwrap(),
+            plan_region(&make_req(b300_small, 4, 0.0)).unwrap(),
+            PlanOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            plan_region(&make_req(b300_small, 4, -0.25)).unwrap(),
+            PlanOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            plan_region(&make_req(b300_full, 4, 0.125)).unwrap(),
             PlanOutcome::Declined(_)
         ));
-        let PlanOutcome::Accepted(full_plan) = plan_region(&make_req(b300_full, 32)).unwrap()
+        let PlanOutcome::Accepted(full_plan) =
+            plan_region(&make_req(b300_full, 32, 0.125)).unwrap()
         else {
             panic!("expected sm_count=148 auto-derived 32-split decode accepted");
         };
         assert_ne!(small_plan.plan_digest, full_plan.plan_digest);
+
+        // Lossless RXA4 canonical round-trip.
+        let decoded_plan = Stage4AttentionPlan::decode(&small_plan.backend_config).unwrap();
+        assert_eq!(decoded_plan.encode().unwrap(), small_plan.backend_config);
 
         let compiled = compile_kernel(&CompileKernelRequest {
             backend_config: small_plan.backend_config,
@@ -1009,7 +817,6 @@ mod tests {
         .unwrap();
         assert_eq!(compiled.grid_dims, [4, 4, 1]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
-        // Non-paged `p_max_pages` is statically bound to `ScalarU32(0)` via `ScalarParamRule::Fixed(0)`.
         assert_eq!(compiled.arg_bindings[9], KernelArgBinding::ScalarU32(0));
 
         // Paired deterministic FlashDecoding merge.
@@ -1052,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn stage4_qsa_fwd_and_bwd_required_aliases_and_smem_rejection() {
+    fn stage4_qsa_bwd_aliases_shared_validation_and_mismatched_facts_rejection() {
         let b300 = target(10, 3, true, 232_448, 148);
         let bwd_ops = |laid: bool| {
             vec![
@@ -1133,9 +940,69 @@ mod tests {
             .is_err()
         );
 
+        // Shared InvalidContract checks: window_size=0 and scaled softcap overflow.
+        let mut zero_win = bwd_req.clone();
+        zero_win.attrs = vec![
+            ("mask".into(), AttrValue::Str("sliding_window".into())),
+            ("window_size".into(), AttrValue::I64(0)),
+            ("scale".into(), AttrValue::F64(0.125)),
+            ("has_sinks".into(), AttrValue::Bool(true)),
+            ("has_doc_ids".into(), AttrValue::Bool(true)),
+        ];
+        assert!(matches!(
+            plan_region(&zero_win),
+            Err(XlaError::InvalidContract { .. })
+        ));
+
+        let mut overflow_cap = bwd_req.clone();
+        overflow_cap
+            .attrs
+            .push(("softcap".into(), AttrValue::Bool(true)));
+        overflow_cap
+            .attrs
+            .push(("softcap_val".into(), AttrValue::F64(f64::from(f32::MAX))));
+        assert!(matches!(
+            plan_region(&overflow_cap),
+            Err(XlaError::InvalidContract { .. })
+        ));
+
         // Tight runtime SMEM ceiling smaller than required scratch must decline cleanly.
         let mut tight = bwd_req;
         tight.target.smem_per_block_optin = 1024;
         assert!(matches!(plan_region(&tight).unwrap(), PlanOutcome::Declined(_)));
+
+        // Mismatched facts.target_sm != spec.target_sm rejected by *_with_facts emitters.
+        let b300_facts = AttentionHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let bad_spec = FlashDecodeSpec {
+            target_sm: TargetSm::Sm80,
+            io_dtype: ReductionIoDType::Bf16,
+            req: Stage4AttentionPlan {
+                target_sm: TargetSm::Sm80,
+                kind: Stage4AttentionKind::DecodeSplitKv,
+                io_dtype: ReductionIoDType::Bf16,
+                batch: 1,
+                seq_q: 1,
+                seq_kv: 4096,
+                num_q_heads: 8,
+                num_kv_heads: 8,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_kv: 32,
+                requested_splits: 0,
+                scale_log2e_bits: (0.125_f32).to_bits(),
+                softcap_val_bits: None,
+                max_smem_bytes: 0,
+                sm_count: 0,
+            }
+            .to_plan_request(),
+        };
+        assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
     }
 }

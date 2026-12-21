@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind, GemmOutputDType,
@@ -12,19 +11,17 @@ use rime_ptx::codegen::gemm::{
     emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx_with_facts,
     emit_stage4_gemm_ptx_with_facts,
 };
-use rime_ptx::codegen::ir::GeneratedKernel;
 
-use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
-use crate::plan::{PlanOutcome, driver_ptx_supports_target};
+use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, driver_ptx_supports_version, evaluate_formal_abi_launch,
-    mma_dtype_from_u8, mma_dtype_to_u8, row_major_layout, wire_dtype_to_mma_dtype,
+    AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
+    finalize_stage4_compile, finalize_stage4_plan, mma_dtype_from_u8, mma_dtype_to_u8,
+    wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest,
-    RegionPlanResponse,
 };
-use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
+use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 GEMM / grouped-GEMM kernel plans (`"RXG4"`).
 pub const MAGIC_STAGE4_GEMM_PLAN: &[u8; 4] = b"RXG4";
@@ -214,7 +211,7 @@ impl Stage4GemmPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, String> {
+    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
         let facts = effective_gemm_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let res = match self.req.kind {
             GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts(
@@ -239,7 +236,8 @@ impl Stage4GemmPlan {
                 facts,
             ),
         };
-        res.map_err(|err| format!("{err:?}"))
+        let generated = res.map_err(|err| format!("{err:?}"))?;
+        EmittedStage4Kernel::from_generated(generated, self.composite_name())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -570,35 +568,15 @@ fn build_gemm_plan(
 /// Plans one Stage 4 GEMM (`rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`) composite inside
 /// XLA:GPU's HLO pass.
 pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
-    if req.composite_version != 1 {
-        return Ok(PlanOutcome::Declined(format!(
-            "unsupported {} version {}",
-            req.composite_name, req.composite_version
-        )));
-    }
-    let Some(target_sm) = req.target.to_target_sm() else {
-        return Ok(PlanOutcome::Declined(format!(
-            "unsupported target sm_{}.{} ({:?})",
-            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        )));
+    let target_sm = match check_plan_target(req) {
+        Ok(sm) => sm,
+        Err(declined) => return Ok(declined),
     };
-    if !driver_ptx_supports_target(
-        target_sm,
-        req.target.driver_ptx_major,
-        req.target.driver_ptx_minor,
-    ) {
-        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Ok(PlanOutcome::Declined(format!(
-            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
-    }
-
     let plan = match build_gemm_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let generated = match plan.emit_kernel() {
+    let emitted = match plan.emit_kernel() {
         Ok(k) => k,
         Err(reason) => {
             return Ok(PlanOutcome::Declined(format!(
@@ -607,31 +585,8 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
             )));
         }
     };
-
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
-        return Ok(PlanOutcome::Declined(format!(
-            "Stage 4 {} SMEM {} B exceeds target smem_per_block_optin {} B",
-            plan.composite_name(),
-            generated.formal_abi.smem_bytes,
-            smem_limit
-        )));
-    }
-    let (ptx_maj, ptx_min) = generated.module.ptx_version;
-    if !driver_ptx_supports_version(
-        req.target.driver_ptx_major,
-        req.target.driver_ptx_minor,
-        ptx_maj,
-        ptx_min,
-    ) {
-        return Ok(PlanOutcome::Declined(format!(
-            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
-        )));
-    }
-
     let output_aliases = if req.has_inplace_accumulator {
-        let Some(rule) = generated
+        let Some(rule) = emitted
             .formal_abi
             .allowed_aliases
             .iter()
@@ -649,69 +604,21 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
     } else {
         Vec::new()
     };
-
     let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    if let Err(err) = evaluate_formal_abi_launch(
-        &generated.formal_abi,
-        target_sm,
-        &req.operands,
-        &req.results,
-        &output_aliases,
-        f32_slice,
-        false,
-        plan.composite_name(),
-    ) {
-        return Ok(PlanOutcome::Declined(format!(
-            "Stage 4 {} ABI check declined: {err}",
-            plan.composite_name()
-        )));
-    }
-
-    let operand_layouts: Vec<Vec<u32>> = req
-        .operands
-        .iter()
-        .map(|t| row_major_layout(t.dims.len()))
-        .collect();
-    let result_layouts: Vec<Vec<u32>> = req
-        .results
-        .iter()
-        .map(|t| row_major_layout(t.dims.len()))
-        .collect();
     let backend_config = plan.encode();
-
-    let mut dw = DigestWriter::new(b"rime.xla.plan.stage4_gemm.v1");
-    dw.write_u32(RIME_XLA_ABI_VERSION);
-    dw.write_str(plan.composite_name());
-    dw.write_bytes(&backend_config);
-    for l in &operand_layouts {
-        dw.write_u32(l.len() as u32);
-        for &ax in l {
-            dw.write_u32(ax);
-        }
-    }
-    for l in &result_layouts {
-        dw.write_u32(l.len() as u32);
-        for &ax in l {
-            dw.write_u32(ax);
-        }
-    }
-    dw.write_u32(output_aliases.len() as u32);
-    for a in &output_aliases {
-        dw.write_u32(a.result_index);
-        dw.write_u32(a.operand_index);
-    }
-
-    Ok(PlanOutcome::Accepted(RegionPlanResponse {
-        plan_digest: dw.finalize().0,
-        custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
-        operand_layouts,
-        result_layouts,
+    finalize_stage4_plan(
+        req,
+        target_sm,
+        &emitted,
         output_aliases,
+        f32_slice,
         backend_config,
-    }))
+        b"rime.xla.plan.stage4_gemm.v1",
+        plan.composite_name(),
+    )
 }
 
 /// Compiles a planned Stage 4 GEMM / MoE grouped-GEMM `"__rime$kernel"` custom call after XLA
@@ -719,128 +626,26 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
 pub fn compile_stage4_gemm_kernel(
     req: &CompileKernelRequest,
 ) -> Result<CompileKernelResponse, XlaError> {
-    let target_sm = req.target.to_target_sm().ok_or_else(|| {
-        XlaError::Verification(format!(
-            "unsupported CUDA target sm_{}.{} ({:?})",
-            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
-        ))
-    })?;
     let plan = Stage4GemmPlan::decode(&req.backend_config)?;
-    if plan.target_sm != target_sm {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 {} plan target {} != compile request target {target_sm}",
-            plan.composite_name(),
-            plan.target_sm
-        )));
-    }
-    if req.ptxas_path.is_none()
-        && !driver_ptx_supports_target(
-            target_sm,
-            req.target.driver_ptx_major,
-            req.target.driver_ptx_minor,
-        )
-    {
-        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
-        return Err(XlaError::Verification(format!(
-            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
-        )));
-    }
-
-    let generated = plan.emit_kernel().map_err(|reason| {
+    let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
+    let emitted = plan.emit_kernel().map_err(|reason| {
         XlaError::Verification(format!(
             "Stage 4 {} PTX emission failed: {reason}",
             plan.composite_name()
         ))
     })?;
-    let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && generated.formal_abi.smem_bytes > smem_limit {
-        return Err(XlaError::Verification(format!(
-            "Stage 4 {} SMEM {} B exceeds target smem_per_block_optin {} B",
-            plan.composite_name(),
-            generated.formal_abi.smem_bytes,
-            smem_limit
-        )));
-    }
-    let (ptx_maj, ptx_min) = generated.module.ptx_version;
-    if req.ptxas_path.is_none()
-        && !driver_ptx_supports_version(
-            req.target.driver_ptx_major,
-            req.target.driver_ptx_minor,
-            ptx_maj,
-            ptx_min,
-        )
-    {
-        return Err(XlaError::Verification(format!(
-            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
-            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
-        )));
-    }
-
-    let entry_symbol = generated
-        .module
-        .kernels
-        .first()
-        .map(|k| k.name.clone())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| {
-            XlaError::Verification("Stage 4 GEMM emitter returned empty PTX module".into())
-        })?;
     let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    let evaluated = evaluate_formal_abi_launch(
-        &generated.formal_abi,
+    finalize_stage4_compile(
+        req,
         target_sm,
-        &req.operands,
-        &req.results,
-        &req.output_aliases,
+        emitted,
         f32_slice,
-        true,
+        plan.req.uses_pdl,
         plan.composite_name(),
-    )?;
-
-    let (payload, metrics) =
-        assemble_or_wrap_ptx(generated.ptx_text, target_sm, &entry_symbol, req)?;
-    let block_dims = generated.formal_abi.required_block;
-    let raw_cluster = generated.formal_abi.required_cluster;
-    let cluster_dims = if raw_cluster == [1, 1, 1] {
-        [0, 0, 0]
-    } else {
-        raw_cluster
-    };
-    let shared_memory_bytes = generated.formal_abi.smem_bytes;
-    let zeroed_output_indices = Vec::new();
-    let use_pdl = plan.req.uses_pdl;
-    let kernel_digest = compute_kernel_digest(
-        target_sm,
-        &entry_symbol,
-        &payload,
-        evaluated.grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        &evaluated.arg_bindings,
-        &evaluated.tma_descriptors,
-        &zeroed_output_indices,
-        use_pdl,
-    );
-
-    Ok(CompileKernelResponse {
-        kernel_digest,
-        entry_symbol,
-        payload,
-        grid_dims: evaluated.grid_dims,
-        block_dims,
-        cluster_dims,
-        shared_memory_bytes,
-        arg_bindings: evaluated.arg_bindings,
-        tma_descriptors: evaluated.tma_descriptors,
-        zeroed_output_indices,
-        use_pdl,
-        metrics,
-    })
+    )
 }
 
 // Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
@@ -850,6 +655,7 @@ mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
+    use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
         ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, KernelArgBinding, TensorDesc,
     };

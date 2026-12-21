@@ -1,19 +1,22 @@
 //! Shared Stage 4 `FormalKernelAbi` launch certification, TMA descriptor derivation, layout
-//! validation, and attribute/plan cursor helpers for `librime_xla.a` (`#![forbid(unsafe_code)]`).
+//! validation, attention scalar/mask codecs, and plan/compile finalization for `librime_xla.a`
+//! (`#![forbid(unsafe_code)]`).
 //!
-//! Single source of truth shared by `stage4_rows` and `stage4_families` (`rime.reduction`,
-//! `rime.attention`, `rime.recurrence`, and future Stage 4 `gemm` composites).
+//! Single source of truth shared by `stage4_rows`, `stage4_families`, `stage4_gemm`, and
+//! `stage4_attention`.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::{
     FormalKernelAbi, FormalParamRole, FormalTmaExpectation, GridDimRule, ScalarParamRule,
     eval_scalar_param_rule, validate_stage4_launch_against_abi,
 };
-use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
+use rime_ptx::codegen::attention::AttentionMask;
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaInterleave, TmaL2Promotion, TmaOobFill,
@@ -21,10 +24,13 @@ use rime_ptx::codegen::tma::{
 };
 use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
+use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
+use crate::plan::{PlanOutcome, driver_ptx_supports_target};
 use crate::wire::{
-    AttrValue, Dtype, KernelArgBinding, OutputAlias, TensorDesc, TmaDescriptorBinding,
+    AttrValue, CompileKernelRequest, CompileKernelResponse, Dtype, KernelArgBinding, OutputAlias,
+    RegionPlanRequest, RegionPlanResponse, TensorDesc, TmaDescriptorBinding,
 };
-use crate::{RIME_XLA_ABI_VERSION, XlaError};
+use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
 
 pub(crate) struct PlanCursor<'a> {
     bytes: &'a [u8],
@@ -849,5 +855,397 @@ pub(crate) fn evaluate_formal_abi_launch(
         grid_dims: grid,
         arg_bindings: wire_bindings,
         tma_descriptors,
+    })
+}
+
+/// Shared emitted Stage 4 PTX payload + metadata consumed by `finalize_stage4_plan` and
+/// `finalize_stage4_compile` across `stage4_families`, `stage4_gemm`, and `stage4_attention`.
+pub(crate) struct EmittedStage4Kernel {
+    pub(crate) entry_symbol: String,
+    pub(crate) ptx_version: (u32, u32),
+    pub(crate) ptx_text: String,
+    pub(crate) formal_abi: FormalKernelAbi,
+}
+
+impl EmittedStage4Kernel {
+    pub(crate) fn from_generated(
+        generated: GeneratedKernel,
+        family_label: &str,
+    ) -> Result<Self, String> {
+        let entry_symbol = generated
+            .module
+            .kernels
+            .first()
+            .map(|k| k.name.clone())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("{family_label} emitter returned empty PTX module"))?;
+        Ok(Self {
+            entry_symbol,
+            ptx_version: generated.module.ptx_version,
+            ptx_text: generated.ptx_text,
+            formal_abi: generated.formal_abi,
+        })
+    }
+}
+
+/// Canonical `(tag, window_size)` wire encoding for [`AttentionMask`].
+pub(crate) fn attention_mask_to_wire(mask: AttentionMask) -> (u8, u32) {
+    match mask {
+        AttentionMask::Full => (0, 0),
+        AttentionMask::Causal => (1, 0),
+        AttentionMask::SlidingWindow { window_size } => (2, window_size),
+    }
+}
+
+/// Canonical wire decoder for [`AttentionMask`], rejecting non-zero windows on non-sliding masks
+/// and zero windows on sliding-window masks.
+pub(crate) fn attention_mask_from_wire(tag: u8, window_size: u32) -> Result<AttentionMask, XlaError> {
+    match tag {
+        0 => {
+            if window_size != 0 {
+                return Err(XlaError::Wire("non-zero window_size for Full mask".into()));
+            }
+            Ok(AttentionMask::Full)
+        }
+        1 => {
+            if window_size != 0 {
+                return Err(XlaError::Wire(
+                    "non-zero window_size for Causal mask".into(),
+                ));
+            }
+            Ok(AttentionMask::Causal)
+        }
+        2 => {
+            if window_size == 0 {
+                return Err(XlaError::Wire(
+                    "SlidingWindow requires window_size >= 1".into(),
+                ));
+            }
+            Ok(AttentionMask::SlidingWindow { window_size })
+        }
+        v => Err(XlaError::Wire(format!("unknown AttentionMask tag {v}"))),
+    }
+}
+
+/// Parses required `mask` (and `window_size >= 1` for `"sliding_window"`) attributes identically
+/// across prefill, FlashDecoding, and QSA attention composites.
+pub(crate) fn parse_attention_mask_attr(
+    attrs: &mut AttrMap<'_>,
+    composite_name: &str,
+) -> Result<Result<AttentionMask, String>, XlaError> {
+    let mask_name = attrs.take_req_str("mask")?;
+    let window_size = if mask_name == "sliding_window" {
+        let w = attrs.take_req_u32("window_size")?;
+        if w == 0 {
+            return Err(XlaError::InvalidContract {
+                composite: composite_name.into(),
+                detail: "sliding_window mask requires window_size >= 1".into(),
+            });
+        }
+        w
+    } else {
+        0
+    };
+    Ok(AttentionMask::from_str_name(mask_name, window_size))
+}
+
+/// Parses required `scale` (any finite scale including `0.0` and negative finite scales whose
+/// `scale * log2(e)` fits in finite `f32`) plus optional `softcap` / strictly-positive finite
+/// `softcap_val` (with finite `softcap_val * log2(e)`).
+pub(crate) fn parse_attention_scale_softcap_attrs(
+    attrs: &mut AttrMap<'_>,
+    composite_name: &str,
+) -> Result<(bool, u32, Option<u32>), XlaError> {
+    let scale_natural = attrs.take_req_f64("scale")?;
+    let scale_log2e = (scale_natural * std::f64::consts::LOG2_E) as f32;
+    if !scale_log2e.is_finite() {
+        return Err(XlaError::InvalidContract {
+            composite: composite_name.into(),
+            detail: "attention scale * log2(e) overflows f32".into(),
+        });
+    }
+    let softcap = attrs.take_bool("softcap", false)?;
+    let softcap_val_bits = if softcap {
+        let sc = attrs.take_req_f32("softcap_val")?;
+        if sc <= 0.0 || !(sc * std::f32::consts::LOG2_E).is_finite() {
+            return Err(XlaError::InvalidContract {
+                composite: composite_name.into(),
+                detail: "attention softcap_val must be strictly positive finite f32".into(),
+            });
+        }
+        Some(sc.to_bits())
+    } else {
+        None
+    };
+    Ok((softcap, scale_log2e.to_bits(), softcap_val_bits))
+}
+
+/// Validates decoded wire `scale_log2e_bits` and optional `softcap_val_bits` identically across
+/// prefill, FlashDecoding, and QSA attention plans.
+pub(crate) fn validate_attention_scale_softcap_bits(
+    scale_log2e_bits: u32,
+    softcap: bool,
+    softcap_val_bits: Option<u32>,
+) -> Result<(), XlaError> {
+    if !f32::from_bits(scale_log2e_bits).is_finite() {
+        return Err(XlaError::Wire(
+            "Attention scale_log2e must be finite f32".into(),
+        ));
+    }
+    match (softcap, softcap_val_bits) {
+        (true, Some(bits)) => {
+            let sc = f32::from_bits(bits);
+            if !sc.is_finite() || sc <= 0.0 || !(sc * std::f32::consts::LOG2_E).is_finite() {
+                return Err(XlaError::Wire(
+                    "Attention softcap_val must be strictly positive finite f32".into(),
+                ));
+            }
+            Ok(())
+        }
+        (true, None) => Err(XlaError::Wire(
+            "Attention softcap=true requires softcap_val".into(),
+        )),
+        (false, Some(_)) => Err(XlaError::Wire(
+            "Attention softcap=false must not carry softcap_val".into(),
+        )),
+        (false, None) => Ok(()),
+    }
+}
+
+/// Validates composite version, target SM mapping, and driver minimum PTX ISA at plan time.
+pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, PlanOutcome> {
+    if req.composite_version != 1 {
+        return Err(PlanOutcome::Declined(format!(
+            "unsupported {} version {}",
+            req.composite_name, req.composite_version
+        )));
+    }
+    let Some(target_sm) = req.target.to_target_sm() else {
+        return Err(PlanOutcome::Declined(format!(
+            "unsupported target sm_{}.{} ({:?})",
+            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
+        )));
+    };
+    if !driver_ptx_supports_target(
+        target_sm,
+        req.target.driver_ptx_major,
+        req.target.driver_ptx_minor,
+    ) {
+        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
+        return Err(PlanOutcome::Declined(format!(
+            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
+        )));
+    }
+    Ok(target_sm)
+}
+
+/// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,
+/// FormalKernelAbi + TMA certification, row-major layout assignment, and canonical plan digest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_stage4_plan(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    emitted: &EmittedStage4Kernel,
+    output_aliases: Vec<OutputAlias>,
+    scalar_f32_bits: &[u32],
+    backend_config: Vec<u8>,
+    digest_domain: &[u8],
+    composite_name: &str,
+) -> Result<PlanOutcome, XlaError> {
+    let smem_limit = req.target.smem_per_block_optin;
+    if smem_limit > 0 && emitted.formal_abi.smem_bytes > smem_limit {
+        return Ok(PlanOutcome::Declined(format!(
+            "Stage 4 {composite_name} SMEM {} B exceeds target smem_per_block_optin {} B",
+            emitted.formal_abi.smem_bytes, smem_limit
+        )));
+    }
+    let (ptx_maj, ptx_min) = emitted.ptx_version;
+    if !driver_ptx_supports_version(
+        req.target.driver_ptx_major,
+        req.target.driver_ptx_minor,
+        ptx_maj,
+        ptx_min,
+    ) {
+        return Ok(PlanOutcome::Declined(format!(
+            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
+        )));
+    }
+    if let Err(err) = evaluate_formal_abi_launch(
+        &emitted.formal_abi,
+        target_sm,
+        &req.operands,
+        &req.results,
+        &output_aliases,
+        scalar_f32_bits,
+        false,
+        composite_name,
+    ) {
+        return Ok(PlanOutcome::Declined(format!(
+            "Stage 4 {composite_name} ABI check declined: {err}"
+        )));
+    }
+
+    let operand_layouts: Vec<Vec<u32>> = req
+        .operands
+        .iter()
+        .map(|t| row_major_layout(t.dims.len()))
+        .collect();
+    let result_layouts: Vec<Vec<u32>> = req
+        .results
+        .iter()
+        .map(|t| row_major_layout(t.dims.len()))
+        .collect();
+
+    let mut dw = DigestWriter::new(digest_domain);
+    dw.write_u32(RIME_XLA_ABI_VERSION);
+    dw.write_u16(target_sm.as_u16());
+    dw.write_str(composite_name);
+    dw.write_str(RIME_XLA_CUSTOM_CALL_TARGET);
+    dw.write_bytes(&backend_config);
+    for l in &operand_layouts {
+        dw.write_u32(l.len() as u32);
+        for &ax in l {
+            dw.write_u32(ax);
+        }
+    }
+    for l in &result_layouts {
+        dw.write_u32(l.len() as u32);
+        for &ax in l {
+            dw.write_u32(ax);
+        }
+    }
+    dw.write_u32(output_aliases.len() as u32);
+    for a in &output_aliases {
+        dw.write_u32(a.result_index);
+        dw.write_u32(a.operand_index);
+    }
+
+    Ok(PlanOutcome::Accepted(RegionPlanResponse {
+        plan_digest: dw.finalize().0,
+        custom_call_target: RIME_XLA_CUSTOM_CALL_TARGET.into(),
+        operand_layouts,
+        result_layouts,
+        output_aliases,
+        backend_config,
+    }))
+}
+
+/// Validates target SM mapping, plan/request SM agreement, and driver minimum PTX ISA at compile time.
+pub(crate) fn check_compile_target(
+    req: &CompileKernelRequest,
+    plan_target_sm: TargetSm,
+    composite_name: &str,
+) -> Result<TargetSm, XlaError> {
+    let target_sm = req.target.to_target_sm().ok_or_else(|| {
+        XlaError::Verification(format!(
+            "unsupported CUDA target sm_{}.{} ({:?})",
+            req.target.sm_major, req.target.sm_minor, req.target.arch_suffix
+        ))
+    })?;
+    if plan_target_sm != target_sm {
+        return Err(XlaError::Verification(format!(
+            "Stage 4 {composite_name} plan target {plan_target_sm} != compile request target {target_sm}"
+        )));
+    }
+    if req.ptxas_path.is_none()
+        && !driver_ptx_supports_target(
+            target_sm,
+            req.target.driver_ptx_major,
+            req.target.driver_ptx_minor,
+        )
+    {
+        let (min_maj, min_min) = target_sm.min_ptx_isa().unwrap_or((0, 0));
+        return Err(XlaError::Verification(format!(
+            "driver PTX ISA {}.{} is older than required {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, min_maj, min_min
+        )));
+    }
+    Ok(target_sm)
+}
+
+/// Shared Stage 4 compile finalizer: enforces SMEM & PTX version bounds, evaluates finalized
+/// `FormalKernelAbi` bindings & TMA descriptors, assembles CUBIN or wraps PTX, and computes
+/// canonical `kernel_digest`.
+pub(crate) fn finalize_stage4_compile(
+    req: &CompileKernelRequest,
+    target_sm: TargetSm,
+    emitted: EmittedStage4Kernel,
+    scalar_f32_bits: &[u32],
+    use_pdl: bool,
+    composite_name: &str,
+) -> Result<CompileKernelResponse, XlaError> {
+    let smem_limit = req.target.smem_per_block_optin;
+    if smem_limit > 0 && emitted.formal_abi.smem_bytes > smem_limit {
+        return Err(XlaError::Verification(format!(
+            "Stage 4 {composite_name} SMEM {} B exceeds target smem_per_block_optin {} B",
+            emitted.formal_abi.smem_bytes, smem_limit
+        )));
+    }
+    let (ptx_maj, ptx_min) = emitted.ptx_version;
+    if req.ptxas_path.is_none()
+        && !driver_ptx_supports_version(
+            req.target.driver_ptx_major,
+            req.target.driver_ptx_minor,
+            ptx_maj,
+            ptx_min,
+        )
+    {
+        return Err(XlaError::Verification(format!(
+            "driver PTX ISA {}.{} is older than emitted module .version {}.{} for {target_sm}",
+            req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
+        )));
+    }
+
+    let evaluated = evaluate_formal_abi_launch(
+        &emitted.formal_abi,
+        target_sm,
+        &req.operands,
+        &req.results,
+        &req.output_aliases,
+        scalar_f32_bits,
+        true,
+        composite_name,
+    )?;
+
+    let (payload, metrics) =
+        assemble_or_wrap_ptx(emitted.ptx_text, target_sm, &emitted.entry_symbol, req)?;
+    let block_dims = emitted.formal_abi.required_block;
+    let raw_cluster = emitted.formal_abi.required_cluster;
+    let cluster_dims = if raw_cluster == [1, 1, 1] {
+        [0, 0, 0]
+    } else {
+        raw_cluster
+    };
+    let shared_memory_bytes = emitted.formal_abi.smem_bytes;
+    let zeroed_output_indices = Vec::new();
+    let kernel_digest = compute_kernel_digest(
+        target_sm,
+        &emitted.entry_symbol,
+        &payload,
+        evaluated.grid_dims,
+        block_dims,
+        cluster_dims,
+        shared_memory_bytes,
+        &evaluated.arg_bindings,
+        &evaluated.tma_descriptors,
+        &zeroed_output_indices,
+        use_pdl,
+    );
+
+    Ok(CompileKernelResponse {
+        kernel_digest,
+        entry_symbol: emitted.entry_symbol,
+        payload,
+        grid_dims: evaluated.grid_dims,
+        block_dims,
+        cluster_dims,
+        shared_memory_bytes,
+        arg_bindings: evaluated.arg_bindings,
+        tma_descriptors: evaluated.tma_descriptors,
+        zeroed_output_indices,
+        use_pdl,
+        metrics,
     })
 }

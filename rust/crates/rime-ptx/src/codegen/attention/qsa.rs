@@ -56,7 +56,9 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     spec: QsaAttentionSpec,
     facts: AttentionHardwareFacts,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
-    if !matches!(spec.req.kind, AttentionScheduleKind::QsaForward) {
+    if !matches!(spec.req.kind, AttentionScheduleKind::QsaForward)
+        || facts.target_sm != spec.target_sm
+    {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
@@ -553,7 +555,9 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     spec: QsaAttentionSpec,
     facts: AttentionHardwareFacts,
 ) -> Result<GeneratedKernel, AttentionPlanError> {
-    if !matches!(spec.req.kind, AttentionScheduleKind::QsaBackward) {
+    if !matches!(spec.req.kind, AttentionScheduleKind::QsaBackward)
+        || facts.target_sm != spec.target_sm
+    {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
