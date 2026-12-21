@@ -604,7 +604,7 @@ fn build_stage4_blackwell_tcgen05(
     let is_swiglu = req.epilogue.is_gated_packed();
     let sfb_chunks = tcgen05_sfb_panel_chunks(plan.tile_n);
     let sub_sf_cols = 4 + sfb_chunks * 4;
-    let per_subtile_scales = is_block_scaled_tc && matches!(req.dtype, MmaDType::NvFp4) && k_subtiles > 1;
+    let per_subtile_scales = is_block_scaled_in && matches!(req.dtype, MmaDType::NvFp4) && k_subtiles > 1;
     let batched_nvfp4_scales = per_subtile_scales
         && k_subtiles * sub_sf_cols <= single_tmem_cols.saturating_sub(plan.tile_n);
     let splits = plan.splits.max(1);
