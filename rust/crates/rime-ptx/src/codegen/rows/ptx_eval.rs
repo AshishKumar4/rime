@@ -676,6 +676,8 @@ fn run_ptx_grid_3d_with_opts(
                 .map(|_| {
                     let mut st = ThreadState::default();
                     st.set("%ctaid.z", cz as u64);
+                    st.set("%nctaid.y", grid[1] as u64);
+                    st.set("%nctaid.z", grid[2] as u64);
                     st
                 })
                 .collect();
@@ -954,7 +956,11 @@ fn run_ptx_grid_3d_with_opts(
                                     states[lo + lane].pc += 1;
                                 }
                                 warp_resolved = true;
-                            } else if inst.op == "shfl.sync.bfly.b32" {
+                            } else if inst.op == "shfl.sync.bfly.b32"
+                                || inst.op == "shfl.sync.up.b32"
+                                || inst.op == "shfl.sync.down.b32"
+                                || inst.op == "shfl.sync.idx.b32"
+                            {
                                 let delta = states[lo].get(&inst.args[2], lo as u32, cx, cy, grid[0])
                                     as usize;
                                 let vals: Vec<u64> = (0..32)
@@ -968,8 +974,19 @@ fn run_ptx_grid_3d_with_opts(
                                         )
                                     })
                                     .collect();
+                                let is_up = inst.op == "shfl.sync.up.b32";
+                                let is_down = inst.op == "shfl.sync.down.b32";
+                                let is_idx = inst.op == "shfl.sync.idx.b32";
                                 for lane in 0..32 {
-                                    let peer = lane ^ delta;
+                                    let peer = if is_up {
+                                        if lane >= delta { lane - delta } else { lane }
+                                    } else if is_down {
+                                        if lane + delta < 32 { lane + delta } else { lane }
+                                    } else if is_idx {
+                                        delta.min(31)
+                                    } else {
+                                        lane ^ delta
+                                    };
                                     states[lo + lane].set(&inst.args[0], vals[peer]);
                                     states[lo + lane].pc += 1;
                                 }
@@ -1518,6 +1535,16 @@ fn exec_scalar(
             let b = gmem.read(addr, 4);
             st.set(&a[0], u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64);
         }
+        "ld.global.v2.f32" | "ld.global.v2.b32" => {
+            let dsts = strip_braces(&a[0]);
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
+            assert_eq!(addr % 8, 0, "unaligned ld.global.v2 at {addr:#x}");
+            let b = gmem.read(addr, 8);
+            for (i, d) in dsts.iter().enumerate() {
+                let w = u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+                st.set(d, w as u64);
+            }
+        }
         "ld.global.v4.f32" | "ld.global.v4.b32" => {
             let dsts = strip_braces(&a[0]);
             let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx);
@@ -1742,7 +1769,7 @@ fn exec_scalar(
             let cur = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             gmem.write(addr, &(cur + delta).to_le_bytes());
         }
-        "cvt.u32.u64" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
+        "cvt.u32.u64" | "cvt.u32.s32" | "cvt.s32.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
         "cvt.u64.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
         "cvt.u32.u16" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u16) as u64),
         "cvt.u16.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u16) as u64),

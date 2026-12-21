@@ -31,7 +31,10 @@ pub enum RecurrenceKernelKind {
     ChunkState,
     ChunkOutput,
     RecurrentStep,
+    RecurrentStepPool,
     RecurrentBackward,
+    ChunkBwdDqDh,
+    ChunkBwdWyKey,
     DepthwiseConv1dFwd,
     DepthwiseConv1dBwd,
 }
@@ -43,7 +46,10 @@ impl RecurrenceKernelKind {
             Self::ChunkState => "chunk_state",
             Self::ChunkOutput => "chunk_out",
             Self::RecurrentStep => "step",
+            Self::RecurrentStepPool => "step_pool",
             Self::RecurrentBackward => "bwd",
+            Self::ChunkBwdDqDh => "chunk_bwd_dq_dh",
+            Self::ChunkBwdWyKey => "chunk_bwd_wy_key",
             Self::DepthwiseConv1dFwd => "conv1d_fwd",
             Self::DepthwiseConv1dBwd => "conv1d_bwd",
         }
@@ -713,12 +719,14 @@ fn pick_chunked_for_stages(
     if req.requested_chunk_size > 0 {
         return try_chunk_divisor(req, facts, stage, stages, req.requested_chunk_size);
     }
-    // Auto-select the widest legal chunk divisor of `req.seq_len` (callers pad real tails explicitly).
-    if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 128) {
-        return Ok(found);
-    }
+    // Prefer `C = 64` first so forward (`ChunkIntra`/`ChunkState`/`ChunkOutput`) and backward
+    // (`ChunkBwdDqDh`/`ChunkBwdWyKey`) auto-select one coherent training chunk size across all SMs;
+    // explicit `requested_chunk_size = 128` remains supported on Blackwell DC / Hopper forward.
     let r64 = try_chunk_divisor(req, facts, stage, stages, 64);
     if let Ok(found) = r64 {
+        return Ok(found);
+    }
+    if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 128) {
         return Ok(found);
     }
     if let Ok(found) = try_chunk_divisor(req, facts, stage, stages, 32) {
@@ -786,6 +794,21 @@ fn plan_conv1d(
     })
 }
 
+fn step_or_bwd_state_ok(
+    is_bwd: bool,
+    is_pool: bool,
+    has_state_in: bool,
+    has_state_out: bool,
+) -> bool {
+    if is_bwd {
+        has_state_in
+    } else if is_pool {
+        has_state_in && has_state_out
+    } else {
+        true
+    }
+}
+
 fn plan_step_or_bwd(
     req: RecurrencePlanRequest,
     facts: RecurrenceHardwareFacts,
@@ -809,11 +832,13 @@ fn plan_step_or_bwd(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     let is_bwd = matches!(req.kind, RecurrenceKernelKind::RecurrentBackward);
+    let is_pool = matches!(req.kind, RecurrenceKernelKind::RecurrentStepPool);
     if !is_bwd && req.seq_len != 1 {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     // `RecurrentBackward` always consumes `p_h_states` and produces `p_dh` (`dH_0`).
-    if is_bwd && !req.has_state_in {
+    // `RecurrentStepPool` always binds a state pool (`has_state_in` & `has_state_out`).
+    if !step_or_bwd_state_ok(is_bwd, is_pool, req.has_state_in, req.has_state_out) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     let bh = (req.batch as u64) * (req.num_heads as u64);
@@ -913,6 +938,407 @@ fn plan_chunked(
     })
 }
 
+fn compute_chunk_bwd_g_bytes(
+    decay: DecayKind,
+    chunk_size: u32,
+    key_dim: u32,
+) -> Result<u32, RecurrencePlanError> {
+    match decay {
+        DecayKind::None => Ok(0),
+        DecayKind::PerHead => {
+            let g4 = match chunk_size.checked_mul(4) {
+                Some(v) => v,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            };
+            match checked_align_up(g4, 1024) {
+                Some(v) => Ok(v),
+                None => Err(RecurrencePlanError::SmemBudgetExceeded),
+            }
+        }
+        DecayKind::PerKeyDim => {
+            let cdk = match chunk_size.checked_mul(key_dim) {
+                Some(v) => v,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            };
+            let cdk4 = match cdk.checked_mul(4) {
+                Some(v) => v,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            };
+            match checked_align_up(cdk4, 1024) {
+                Some(v) => Ok(v),
+                None => Err(RecurrencePlanError::SmemBudgetExceeded),
+            }
+        }
+    }
+}
+
+/// Shared checked SMEM byte layout for chunked GDN/KDA/SSD backward (`ChunkBwdDqDh` and
+/// `ChunkBwdWyKey`), used identically by both `derive_recurrence_plan` (verified in Lean 4)
+/// and `chunk_bwd.rs` PTX emission so proved totals and emitted offsets can never drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkBwdSmemLayout {
+    pub total_bytes: u32,
+    pub g_off: u32,
+    pub q_off: u32,
+    pub k_off: u32,
+    pub do_off: u32,
+    pub s_off: u32,
+    pub dh_f32_off: u32,
+    pub dh_16_off: u32,
+    pub ds_off: u32,
+    pub dq_off: u32,
+    pub dk_off: u32,
+    pub dw_off: u32,
+    pub sa_off: u32,
+    pub sb_off: u32,
+}
+
+/// Derives checked SMEM offsets and total bytes for chunked GDN/KDA/SSD backward
+/// (`ChunkBwdDqDh` when `!is_wy_key`, or `ChunkBwdWyKey` with `vq = value_block` held-sum).
+pub fn derive_chunk_bwd_smem_layout(
+    is_wy_key: bool,
+    decay: DecayKind,
+    delta_rule: bool,
+    chunk_size: u32,
+    key_dim: u32,
+    value_block: u32,
+) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
+    let dk_pad = match checked_align_up(key_dim, 64) {
+        Some(v) => v,
+        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+    };
+    let g_bytes = compute_chunk_bwd_g_bytes(decay, chunk_size, key_dim)?;
+    let s1 = match 1024u32.checked_add(g_bytes) {
+        Some(v) => v,
+        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+    };
+    if !is_wy_key {
+        let qk_raw = match chunk_size.checked_mul(dk_pad) {
+            Some(v) => match v.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let qk_b = match checked_align_up(qk_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let do_raw = match chunk_size.checked_mul(value_block) {
+            Some(v) => match v.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let do_b = match checked_align_up(do_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let cc_raw = match chunk_size.checked_mul(chunk_size) {
+            Some(v) => match v.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s_b = match checked_align_up(cc_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let dh_elems = match dk_pad.checked_mul(value_block) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let dh4_raw = match dh_elems.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let dh4_b = match checked_align_up(dh4_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let dh2_raw = match dh_elems.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let dh2_b = match checked_align_up(dh2_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s2 = match s1.checked_add(qk_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s3 = match s2.checked_add(qk_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s4 = match s3.checked_add(do_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s5 = match s4.checked_add(s_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s6 = match s5.checked_add(dh4_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let total = match s6.checked_add(dh2_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        Ok(ChunkBwdSmemLayout {
+            total_bytes: total,
+            g_off: 1024,
+            q_off: s1,
+            k_off: s2,
+            do_off: s3,
+            s_off: s4,
+            dh_f32_off: s5,
+            dh_16_off: s6,
+            ds_off: 0,
+            dq_off: 0,
+            dk_off: 0,
+            dw_off: 0,
+            sa_off: 0,
+            sb_off: 0,
+        })
+    } else {
+        let cc4_raw = match chunk_size.checked_mul(chunk_size) {
+            Some(v) => match v.checked_mul(4) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let ds_b = match checked_align_up(cc4_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let cdk4_raw = match chunk_size.checked_mul(key_dim) {
+            Some(v) => match v.checked_mul(4) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let grad_b = match checked_align_up(cdk4_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let dw_b: u32 = if delta_rule { grad_b } else { 0 };
+        let stage_a_cols = if value_block > key_dim { value_block } else { key_dim };
+        let stage_a_raw = match chunk_size.checked_mul(stage_a_cols) {
+            Some(v) => match v.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let stage_a_b = match checked_align_up(stage_a_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let stage_b_rows = if chunk_size > key_dim { chunk_size } else { key_dim };
+        let sb_v = match stage_b_rows.checked_mul(value_block) {
+            Some(v) => match v.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let sb_k = match chunk_size.checked_mul(key_dim) {
+            Some(v) => match v.checked_mul(2) {
+                Some(b) => b,
+                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+            },
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let stage_b_raw = if sb_v > sb_k { sb_v } else { sb_k };
+        let stage_b_b = match checked_align_up(stage_b_raw, 1024) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s2 = match s1.checked_add(ds_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s3 = match s2.checked_add(grad_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s4 = match s3.checked_add(grad_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s5 = match s4.checked_add(dw_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let s6 = match s5.checked_add(stage_a_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let total = match s6.checked_add(stage_b_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        Ok(ChunkBwdSmemLayout {
+            total_bytes: total,
+            g_off: 1024,
+            q_off: 0,
+            k_off: 0,
+            do_off: 0,
+            s_off: 0,
+            dh_f32_off: 0,
+            dh_16_off: 0,
+            ds_off: s1,
+            dq_off: s2,
+            dk_off: s3,
+            dw_off: s4,
+            sa_off: s5,
+            sb_off: s6,
+        })
+    }
+}
+
+#[allow(clippy::manual_range_contains)] fn try_chunk_bwd_vb(
+    req: RecurrencePlanRequest,
+    facts: RecurrenceHardwareFacts,
+    is_wy_key: bool,
+    chunk_size: u32,
+    vb: u32,
+) -> Result<(u32, u32, u32), RecurrencePlanError> {
+    if vb < 16 || vb > 128 || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    let layout = derive_chunk_bwd_smem_layout(
+        is_wy_key,
+        req.decay,
+        req.delta_rule,
+        chunk_size,
+        req.key_dim,
+        vb,
+    )?;
+    let smem_bytes = layout.total_bytes;
+    if smem_bytes > facts.max_smem_bytes {
+        return Err(RecurrencePlanError::SmemBudgetExceeded);
+    }
+    // Every `tcgen05` MMA in `ChunkBwdDqDh` and `ChunkBwdWyKey` reuses column 0 in `<= 64`-col
+    // slices (`n <= 64`): `ChunkBwdWyKey` and non-`PerKeyDim` `ChunkBwdDqDh` run a `64×64`
+    // `dS`/`S` MMA (live width `chunk_size = 64`), while `PerKeyDim` `ChunkBwdDqDh` computes `S`
+    // in FP32 and only runs `<= min(vb, 64)` slices.
+    let tmem_columns: u32 = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        let raw_cols = if !is_wy_key && matches!(req.decay, DecayKind::PerKeyDim) {
+            if vb < 64 { vb } else { 64 }
+        } else {
+            chunk_size
+        };
+        let rounded = round_tmem_cols(raw_cols)?;
+        if rounded > facts.max_tmem_columns {
+            return Err(RecurrencePlanError::TmemBudgetExceeded);
+        }
+        rounded
+    } else {
+        0
+    };
+    Ok((vb, smem_bytes, tmem_columns))
+}
+
+fn pick_chunk_bwd_vb(
+    req: RecurrencePlanRequest,
+    facts: RecurrenceHardwareFacts,
+    is_wy_key: bool,
+    chunk_size: u32,
+) -> Result<(u32, u32, u32), RecurrencePlanError> {
+    if req.requested_value_block > 0 {
+        return try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.requested_value_block);
+    }
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 128) {
+        return Ok(found);
+    }
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.value_dim) {
+        return Ok(found);
+    }
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 64) {
+        return Ok(found);
+    }
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 32) {
+        return Ok(found);
+    }
+    try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 16)
+}
+
+#[allow(clippy::manual_range_contains)]
+fn plan_chunk_bwd(
+    req: RecurrencePlanRequest,
+    facts: RecurrenceHardwareFacts,
+    is_wy_key: bool,
+) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
+    if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) {
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+    }
+    if req.num_heads == 0 || req.key_dim == 0 || req.value_dim == 0 {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    }
+    if req.conv_width > 0 {
+        return Err(RecurrencePlanError::InvalidConvWidth);
+    }
+    if req.has_silu || req.has_bias || req.has_skip || req.has_state_in {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if is_wy_key && req.has_state_out {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if req.key_dim < 16 || req.key_dim > 256 || !req.key_dim.is_multiple_of(16) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    let chunk_size: u32 = if req.requested_chunk_size > 0 {
+        req.requested_chunk_size
+    } else {
+        64
+    };
+    if chunk_size != 64 || !req.seq_len.is_multiple_of(chunk_size) {
+        return Err(RecurrencePlanError::InvalidChunkSize);
+    }
+    let num_chunks = req.seq_len / chunk_size;
+    let bh = (req.batch as u64) * (req.num_heads as u64);
+    if is_wy_key {
+        if num_chunks > CUDA_MAX_GRID_X || bh > (CUDA_MAX_GRID_YZ as u64) {
+            return Err(RecurrencePlanError::InvalidDimensions);
+        }
+    } else if bh > (CUDA_MAX_GRID_X as u64) {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    }
+    let threads: u32 = 128;
+    if threads > facts.max_threads_per_block {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    let (value_block, smem_bytes, tmem_columns) =
+        pick_chunk_bwd_vb(req, facts, is_wy_key, chunk_size)?;
+    if !is_wy_key && (req.value_dim / value_block) > CUDA_MAX_GRID_YZ {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    }
+    Ok(RecurrenceLaunchPlan {
+        family: facts.family,
+        chunk_size,
+        key_dim: req.key_dim,
+        value_block,
+        conv_width: 0,
+        stages: 1,
+        threads_per_block: threads,
+        smem_bytes,
+        tmem_columns,
+        swizzle: SwizzleMode::None,
+        v_swizzle: SwizzleMode::None,
+        k_outer_box: 1,
+        v_outer_box: 1,
+    })
+}
+
 /// Derives a complete, hardware-certified `RecurrenceLaunchPlan` from `req` and `facts`.
 pub fn derive_recurrence_plan(
     req: RecurrencePlanRequest,
@@ -931,9 +1357,11 @@ pub fn derive_recurrence_plan(
         RecurrenceKernelKind::DepthwiseConv1dFwd | RecurrenceKernelKind::DepthwiseConv1dBwd => {
             plan_conv1d(req, facts)
         }
-        RecurrenceKernelKind::RecurrentStep | RecurrenceKernelKind::RecurrentBackward => {
-            plan_step_or_bwd(req, facts)
-        }
+        RecurrenceKernelKind::RecurrentStep
+        | RecurrenceKernelKind::RecurrentStepPool
+        | RecurrenceKernelKind::RecurrentBackward => plan_step_or_bwd(req, facts),
+        RecurrenceKernelKind::ChunkBwdDqDh => plan_chunk_bwd(req, facts, false),
+        RecurrenceKernelKind::ChunkBwdWyKey => plan_chunk_bwd(req, facts, true),
         RecurrenceKernelKind::ChunkIntra => plan_chunked(req, facts, RecurrenceStage::IntraChunkSolve),
         RecurrenceKernelKind::ChunkState => plan_chunked(req, facts, RecurrenceStage::InterChunkState),
         RecurrenceKernelKind::ChunkOutput => plan_chunked(req, facts, RecurrenceStage::ChunkOutput),

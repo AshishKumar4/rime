@@ -12,32 +12,43 @@
 //!      into SMEM (for `PerKeyDim`, evaluates exact FP32 relative-exponent Gram entries
 //!      `sum_d K[r, d] * K[c, d] * exp2(g[r, d] - g[c, d])` directly in SMEM with zero `exp2(-g)`
 //!      overflow) -> full parallel forward substitution `(I + A)^-1` -> full `C x C` store to `ptr_out`.
-//!   2. `InterChunkState`: full-tile `K^T @ V` (`[Dk, C] @ [C, Bv]`, MN-major `K` & `V`) updating
-//!      persistent full-tile `[Dk, Bv]` FP32 carried state `H = H * exp2(g_end) + delta_H * beta`
-//!      across chunks `0..num_chunks` and persisting every `(bh, chunk, row, col)` snapshot to
-//!      `ptr_out`.
+//!   2. `InterChunkState`: full-tile `(K * exp2(g_end - g))^T @ V_new` (`[Dk, C] @ [C, Bv]`,
+//!      MN-major `K` & `V_new`) updating persistent full-tile `[Dk, Bv]` FP32 carried state
+//!      `H = H * exp2(g_end) + K_dec^T @ V_new` across chunks `0..num_chunks` (matching the exact
+//!      WY chunkwise equation differentiated by `chunk_bwd.rs`) and persisting every
+//!      `(bh, chunk, row, col)` exit-state snapshot to `ptr_out`.
 //!   3. `ChunkOutput`: full-tile `Q @ H` (`[C, Dk] @ [Dk, Bv]`) scaled by `exp2(g)` (in-SMEM per
 //!      key dim for `PerKeyDim`, or post-MMA per row for `PerHead`) and written across all `C x Bv`
 //!      output entries to `ptr_out`.
 //! - Supports per-head decay (GDN / Mamba-2 SSD), per-key-dim decay (KDA), and zero decay.
 //! - Every variant passes `legalize_nvidia_request` with derived SMEM, TMEM, and thread budgets.
 
+pub mod chunk_bwd;
 pub mod conv1d;
 pub mod plan;
 pub mod step;
 
+pub use chunk_bwd::{
+    ChunkRecurrenceBwdSpec, emit_recurrence_chunk_bwd_dq_dh_ptx,
+    emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx,
+    emit_recurrence_chunk_bwd_wy_key_ptx_with_facts,
+};
 pub use conv1d::{
     DepthwiseConv1dSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
 };
 pub use plan::{
-    CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkedRecurrenceConfig, ChunkedRecurrenceResources,
-    MAX_RECURRENCE_CHUNK, RecurrenceHardwareFacts, RecurrenceKernelKind, RecurrenceLaunchPlan,
-    RecurrencePlanError, RecurrencePlanRequest, compute_step_smem,
-    derive_chunked_recurrence_resources, derive_chunked_swizzle, derive_chunked_v_swizzle,
-    derive_recurrence_plan, tma_outer_box_dim, tma_row_swizzle_ok,
-    validate_chunked_recurrence_tiles, validate_conv1d_spec,
+    CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
+    ChunkedRecurrenceResources, MAX_RECURRENCE_CHUNK, RecurrenceHardwareFacts,
+    RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError, RecurrencePlanRequest,
+    compute_step_smem, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
+    derive_chunked_swizzle, derive_chunked_v_swizzle, derive_recurrence_plan, tma_outer_box_dim,
+    tma_row_swizzle_ok, validate_chunked_recurrence_tiles, validate_conv1d_spec,
 };
-pub use step::{RecurrenceStepSpec, emit_recurrence_bwd_ptx, emit_recurrence_step_ptx};
+pub use step::{
+    RecurrenceStepSpec, emit_recurrence_bwd_ptx, emit_recurrence_bwd_ptx_with_facts,
+    emit_recurrence_step_pool_ptx, emit_recurrence_step_pool_ptx_with_facts,
+    emit_recurrence_step_ptx, emit_recurrence_step_ptx_with_facts,
+};
 
 use rime_facts::TargetSm;
 
@@ -77,7 +88,6 @@ pub enum DecayKind {
 pub use conv1d::{
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
 };
-pub use step::{emit_recurrence_bwd_ptx_with_facts, emit_recurrence_step_ptx_with_facts};
 
 /// Unified Recurrence lowering specification shared across ALL NVIDIA generations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,6 +532,7 @@ fn recurrence_params(spec: &RecurrenceCodegenSpec, uses_tma: bool) -> Vec<PtxPar
 ///   i.e., `InterChunkState`; for `IntraChunkSolve`/`ChunkOutput`, per-key-dim decay is pre-applied
 ///   to `K`/`Q` before contraction so no scalar post-multiplier is loaded here).
 /// - `delta_rule`: `ptr_beta[bh, chunk, tok_reg]`
+#[allow(clippy::too_many_arguments)]
 fn emit_load_row_decay_and_beta(
     body: &mut Vec<String>,
     spec: &RecurrenceCodegenSpec,
@@ -530,6 +541,7 @@ fn emit_load_row_decay_and_beta(
     decay_dst: &str,
     beta_dst: &str,
     load_decay: bool,
+    load_beta: bool,
 ) {
     if load_decay && !matches!(spec.decay, DecayKind::None) {
         body.push("mul.lo.u32 %r_g_tok, %r_chunk, %r_csize;".into());
@@ -548,7 +560,7 @@ fn emit_load_row_decay_and_beta(
         body.push("ld.global.f32 %f_g, [%rd_ptr];".into());
         body.push(format!("ex2.approx.f32 {decay_dst}, %f_g;"));
     }
-    if spec.delta_rule {
+    if load_beta && spec.delta_rule {
         body.push("mul.lo.u32 %r_g_tok, %r_chunk, %r_csize;".into());
         body.push(format!("add.u32 %r_g_tok, %r_g_tok, {tok_reg};"));
         body.push("mul.wide.u32 %rd_off, %r_bh, %r_nchunks;".into());
@@ -662,11 +674,14 @@ fn emit_smem_k_pair_unpack_f32(
     }
 }
 
-/// Cooperatively applies exact per-key-dim decay `exp2(g[bh, chunk, r, d])` to the SMEM `Q` tile
-/// in-place (`%r_k_addr`) for `ChunkOutput` (`g <= 0`, so `exp2(+g) in (0, 1]` never overflows).
+/// Cooperatively applies exact chunk decay to the SMEM `K`/`Q` tile in-place (`%r_k_addr`):
+/// - `ChunkOutput` + `PerKeyDim`: `Q[r, d] *= exp2(g[bh, chunk, r, d])` (`g <= 0` -> `(0, 1]`)
+/// - `InterChunkState` + `PerHead`: `K[r, d] *= exp2(g[bh, chunk, C-1] - g[bh, chunk, r])` (`<= 0`)
+/// - `InterChunkState` + `PerKeyDim`: `K[r, d] *= exp2(g[bh, chunk, C-1, d] - g[bh, chunk, r, d])`
+///
 /// MUST be reached by ALL `active_threads` participating in `bar_stmt`.
 #[allow(clippy::too_many_arguments)]
-fn emit_apply_per_key_dim_smem_decay(
+fn emit_apply_chunk_smem_decay(
     body: &mut Vec<String>,
     spec: &RecurrenceCodegenSpec,
     uses_tma: bool,
@@ -676,14 +691,21 @@ fn emit_apply_per_key_dim_smem_decay(
     bar_stmt: &str,
     tag: &str,
 ) {
-    if !matches!(spec.decay, DecayKind::PerKeyDim)
-        || !matches!(spec.stage, RecurrenceStage::ChunkOutput)
-    {
+    let is_inter = matches!(spec.stage, RecurrenceStage::InterChunkState);
+    let is_out_pkd = matches!(spec.stage, RecurrenceStage::ChunkOutput)
+        && matches!(spec.decay, DecayKind::PerKeyDim);
+    let is_inter_dec = is_inter && !matches!(spec.decay, DecayKind::None);
+    if !is_out_pkd && !is_inter_dec {
         return;
     }
     let pairs_per_row = spec.key_dim / 2;
     let total_pairs = spec.chunk_size * pairs_per_row;
-    let chunk_g_bytes = u64::from(spec.chunk_size) * u64::from(spec.key_dim) * 4;
+    let is_per_head = matches!(spec.decay, DecayKind::PerHead);
+    let chunk_g_bytes = if is_per_head {
+        u64::from(spec.chunk_size) * 4
+    } else {
+        u64::from(spec.chunk_size) * u64::from(spec.key_dim) * 4
+    };
 
     body.extend([
         "mul.wide.u32 %rd_g_chunk, %r_bh, %r_nchunks;".into(),
@@ -691,6 +713,14 @@ fn emit_apply_per_key_dim_smem_decay(
         "add.u64 %rd_g_chunk, %rd_g_chunk, %rd_tmp;".into(),
         format!("mul.lo.u64 %rd_g_chunk, %rd_g_chunk, {chunk_g_bytes};"),
         "add.u64 %rd_g_chunk, %rd_g, %rd_g_chunk;".into(),
+    ]);
+    if is_per_head {
+        body.extend([
+            format!("add.u64 %rd_pkd_g, %rd_g_chunk, {};", (spec.chunk_size - 1) * 4),
+            "ld.global.f32 %f_g1, [%rd_pkd_g];".into(),
+        ]);
+    }
+    body.extend([
         format!("mov.u32 %r_pkd_idx, {tid_reg};"),
         format!("L_{tag}_PKD_LOOP:"),
         format!("setp.ge.u32 %p_pkd_done, %r_pkd_idx, {total_pairs};"),
@@ -706,16 +736,48 @@ fn emit_apply_per_key_dim_smem_decay(
         body.push(format!("rem.u32 %r_pkd_pc, %r_pkd_idx, {pairs_per_row};"));
     }
     emit_smem_k_pair_addr(body, spec, uses_tma, "%r_pkd_row", "%r_pkd_pc", "%r_pkd_src");
-    body.extend([
-        "shl.b32 %r_pkd_g_off, %r_pkd_idx, 3;".into(),
-        "cvt.u64.u32 %rd_tmp, %r_pkd_g_off;".into(),
-        "add.u64 %rd_pkd_g, %rd_g_chunk, %rd_tmp;".into(),
-        "ld.global.v2.f32 {%f_g0, %f_g1}, [%rd_pkd_g];".into(),
-    ]);
     emit_smem_k_pair_unpack_f32(body, spec.dtype, "%r_pkd_src", "%f_x0", "%f_x1");
+    if is_per_head {
+        // `InterChunkState` + `PerHead`: scale `K[row, :]` by `exp2(g_end - g_row)`.
+        body.extend([
+            "shl.b32 %r_pkd_g_off, %r_pkd_row, 2;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_pkd_g_off;".into(),
+            "add.u64 %rd_pkd_g, %rd_g_chunk, %rd_tmp;".into(),
+            "ld.global.f32 %f_g0, [%rd_pkd_g];".into(),
+            "sub.f32 %f_d0, %f_g1, %f_g0;".into(),
+            "ex2.approx.f32 %f_d0, %f_d0;".into(),
+            "mov.f32 %f_d1, %f_d0;".into(),
+        ]);
+    } else if is_inter {
+        // `InterChunkState` + `PerKeyDim`: scale `K[row, d]` by `exp2(g_end[d] - g[row, d])`.
+        let last_row_pairs = (spec.chunk_size - 1) * pairs_per_row;
+        body.extend([
+            "shl.b32 %r_pkd_g_off, %r_pkd_idx, 3;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_pkd_g_off;".into(),
+            "add.u64 %rd_pkd_g, %rd_g_chunk, %rd_tmp;".into(),
+            "ld.global.v2.f32 {%f_g0, %f_g1}, [%rd_pkd_g];".into(),
+            format!("add.u32 %r_pkd_g_off, %r_pkd_pc, {last_row_pairs};"),
+            "shl.b32 %r_pkd_g_off, %r_pkd_g_off, 3;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_pkd_g_off;".into(),
+            "add.u64 %rd_pkd_g, %rd_g_chunk, %rd_tmp;".into(),
+            "ld.global.v2.f32 {%f_d0, %f_d1}, [%rd_pkd_g];".into(),
+            "sub.f32 %f_g0, %f_d0, %f_g0;".into(),
+            "sub.f32 %f_g1, %f_d1, %f_g1;".into(),
+            "ex2.approx.f32 %f_d0, %f_g0;".into(),
+            "ex2.approx.f32 %f_d1, %f_g1;".into(),
+        ]);
+    } else {
+        // `ChunkOutput` + `PerKeyDim`: scale `Q[row, d]` by `exp2(g[row, d])`.
+        body.extend([
+            "shl.b32 %r_pkd_g_off, %r_pkd_idx, 3;".into(),
+            "cvt.u64.u32 %rd_tmp, %r_pkd_g_off;".into(),
+            "add.u64 %rd_pkd_g, %rd_g_chunk, %rd_tmp;".into(),
+            "ld.global.v2.f32 {%f_g0, %f_g1}, [%rd_pkd_g];".into(),
+            "ex2.approx.f32 %f_d0, %f_g0;".into(),
+            "ex2.approx.f32 %f_d1, %f_g1;".into(),
+        ]);
+    }
     body.extend([
-        "ex2.approx.f32 %f_d0, %f_g0;".into(),
-        "ex2.approx.f32 %f_d1, %f_g1;".into(),
         "mul.f32 %f_y0, %f_x0, %f_d0;".into(),
         "mul.f32 %f_y1, %f_x1, %f_d1;".into(),
     ]);
@@ -843,6 +905,7 @@ fn emit_per_key_dim_intra_gram_to_smem(
             "%f_decay0",
             "%f_beta0",
             false,
+            true,
         );
         body.push("mul.f32 %f_a, %f_a, %f_beta0;".into());
     }
@@ -1035,8 +1098,8 @@ fn emit_table139_stage_scatter_or_store(
         RecurrenceStage::IntraChunkSolve => {
             // Load optional row0/row1 beta and per-head log2-decay `g_r` from SMEM, then scatter
             // strictly lower-triangular `S[r, c] * exp2(g_r - g_c) * beta_r` into SMEM `tri`.
-            emit_load_row_decay_and_beta(body, spec, "%r_row0", "%r_row0", "%f_decay0", "%f_beta0", false);
-            emit_load_row_decay_and_beta(body, spec, "%r_row1", "%r_row1", "%f_decay1", "%f_beta1", false);
+            emit_load_row_decay_and_beta(body, spec, "%r_row0", "%r_row0", "%f_decay0", "%f_beta0", false, true);
+            emit_load_row_decay_and_beta(body, spec, "%r_row1", "%r_row1", "%f_decay1", "%f_beta1", false, true);
             if matches!(spec.decay, DecayKind::PerHead) {
                 body.extend([
                     format!("add.u32 %r_g_smem, %r_smem32, {smem_g_off};"),
@@ -1088,8 +1151,8 @@ fn emit_table139_stage_scatter_or_store(
         }
         RecurrenceStage::InterChunkState => {
             body.push(format!("mov.u32 %r_tok_last, {tok_last};"));
-            emit_load_row_decay_and_beta(body, spec, "%r_tok_last", "%r_row0", "%f_decay0", "%f_beta0", true);
-            emit_load_row_decay_and_beta(body, spec, "%r_tok_last", "%r_row1", "%f_decay1", "%f_beta1", true);
+            emit_load_row_decay_and_beta(body, spec, "%r_tok_last", "%r_row0", "%f_decay0", "%f_beta0", true, false);
+            emit_load_row_decay_and_beta(body, spec, "%r_tok_last", "%r_row1", "%f_decay1", "%f_beta1", true, false);
             body.extend([
                 "mul.wide.u32 %rd_chunk_base, %r_bh, %r_nchunks;".into(),
                 "cvt.u64.u32 %rd_tmp, %r_chunk;".into(),
@@ -1097,9 +1160,9 @@ fn emit_table139_stage_scatter_or_store(
                 format!("mul.lo.u64 %rd_chunk_base, %rd_chunk_base, {total_bytes};"),
                 "add.u64 %rd_o_chunk, %rd_out, %rd_chunk_base;".into(),
             ]);
-            for (row_reg, decay_r, beta_r, row_pair) in [
-                ("%r_row0", "%f_decay0", "%f_beta0", 0u32),
-                ("%r_row1", "%f_decay1", "%f_beta1", 2u32),
+            for (row_reg, decay_r, row_pair) in [
+                ("%r_row0", "%f_decay0", 0u32),
+                ("%r_row1", "%f_decay1", 2u32),
             ] {
                 body.extend([
                     format!("mul.wide.u32 %rd_row_off, {row_reg}, {out_cols};"),
@@ -1116,11 +1179,9 @@ fn emit_table139_stage_scatter_or_store(
                         if !matches!(spec.decay, DecayKind::None) {
                             body.push(format!("mul.f32 %f_h{idx}, %f_h{idx}, {decay_r};"));
                         }
-                        if spec.delta_rule {
-                            body.push(format!("fma.rn.f32 %f_h{idx}, %f_acc{idx}, {beta_r}, %f_h{idx};"));
-                        } else {
-                            body.push(format!("add.f32 %f_h{idx}, %f_h{idx}, %f_acc{idx};"));
-                        }
+                        // Exact chunkwise WY update: `H_{c+1} = exp2(g_end)*H_c + K_dec^T @ V_new`
+                        // (`beta_t` is already absorbed per-token inside `V_new = U - W @ H_c`).
+                        body.push(format!("add.f32 %f_h{idx}, %f_h{idx}, %f_acc{idx};"));
                         body.push(format!("st.global.f32 [%rd_ptr_o + {sub_off}], %f_h{idx};"));
                     }
                 }
@@ -1128,8 +1189,8 @@ fn emit_table139_stage_scatter_or_store(
         }
         RecurrenceStage::ChunkOutput => {
             let apply_per_head = matches!(spec.decay, DecayKind::PerHead);
-            emit_load_row_decay_and_beta(body, spec, "%r_row0", "%r_row0", "%f_decay0", "%f_beta0", apply_per_head);
-            emit_load_row_decay_and_beta(body, spec, "%r_row1", "%r_row1", "%f_decay1", "%f_beta1", apply_per_head);
+            emit_load_row_decay_and_beta(body, spec, "%r_row0", "%r_row0", "%f_decay0", "%f_beta0", apply_per_head, false);
+            emit_load_row_decay_and_beta(body, spec, "%r_row1", "%r_row1", "%f_decay1", "%f_beta1", apply_per_head, false);
             body.extend([
                 "mul.wide.u32 %rd_chunk_base, %r_bh, %r_nchunks;".into(),
                 "cvt.u64.u32 %rd_tmp, %r_chunk;".into(),
@@ -1396,7 +1457,7 @@ fn build_blackwell_tcgen05_rec_kernel(
             "BW",
         );
     } else {
-        emit_apply_per_key_dim_smem_decay(
+        emit_apply_chunk_smem_decay(
             &mut body,
             spec,
             true,
@@ -1454,7 +1515,7 @@ fn build_blackwell_tcgen05_rec_kernel(
         match spec.stage {
             RecurrenceStage::IntraChunkSolve => {
                 // All 128 threads hold valid `%r_local_m in 0..mma_m`; stay warp-convergent across decay/beta loads.
-                emit_load_row_decay_and_beta(&mut body, spec, "%r_local_m", "%r_local_m", "%f_decay0", "%f_beta0", false);
+                emit_load_row_decay_and_beta(&mut body, spec, "%r_local_m", "%r_local_m", "%f_decay0", "%f_beta0", false, true);
                 if matches!(spec.decay, DecayKind::PerHead) {
                     body.extend([
                         format!("add.u32 %r_g_smem, %r_smem32, {smem_g_off};"),
@@ -1503,7 +1564,7 @@ fn build_blackwell_tcgen05_rec_kernel(
                 // On chunk 0 (`%p_first_chunk`, CTA-uniform), `H` starts at 0 so we initialize `H` directly
                 // from `delta_H` without a separate TMEM zero-fill prologue or redundant `H` load.
                 body.push(format!("mov.u32 %r_tok_last, {};", spec.chunk_size - 1));
-                emit_load_row_decay_and_beta(&mut body, spec, "%r_tok_last", "%r_local_m", "%f_decay0", "%f_beta0", true);
+                emit_load_row_decay_and_beta(&mut body, spec, "%r_tok_last", "%r_local_m", "%f_decay0", "%f_beta0", true, false);
                 body.extend([
                     "setp.eq.u32 %p_first_chunk, %r_chunk, 0;".into(),
                     "mul.wide.u32 %rd_chunk_base, %r_bh, %r_nchunks;".into(),
@@ -1530,20 +1591,12 @@ fn build_blackwell_tcgen05_rec_kernel(
                         if !matches!(spec.decay, DecayKind::None) {
                             body.push(format!("mul.f32 %f_h{c}, %f_h{c}, %f_decay0;"));
                         }
-                        if spec.delta_rule {
-                            body.push(format!("fma.rn.f32 %f_h{c}, %f_m{c}, %f_beta0, %f_h{c};"));
-                        } else {
-                            body.push(format!("add.f32 %f_h{c}, %f_h{c}, %f_m{c};"));
-                        }
+                        body.push(format!("add.f32 %f_h{c}, %f_h{c}, %f_m{c};"));
                     }
                     body.push(format!("bra L_BW_H_STORE_{chunk};"));
                     body.push(format!("L_BW_H_INIT_{chunk}:"));
                     for c in 0..8u32 {
-                        if spec.delta_rule {
-                            body.push(format!("mul.f32 %f_h{c}, %f_m{c}, %f_beta0;"));
-                        } else {
-                            body.push(format!("mov.f32 %f_h{c}, %f_m{c};"));
-                        }
+                        body.push(format!("mov.f32 %f_h{c}, %f_m{c};"));
                     }
                     body.extend([
                         format!("L_BW_H_STORE_{chunk}:"),
@@ -1558,7 +1611,7 @@ fn build_blackwell_tcgen05_rec_kernel(
             }
             RecurrenceStage::ChunkOutput => {
                 let apply_per_head = matches!(spec.decay, DecayKind::PerHead);
-                emit_load_row_decay_and_beta(&mut body, spec, "%r_local_m", "%r_local_m", "%f_decay0", "%f_beta0", apply_per_head);
+                emit_load_row_decay_and_beta(&mut body, spec, "%r_local_m", "%r_local_m", "%f_decay0", "%f_beta0", apply_per_head, false);
                 body.extend([
                     "mul.wide.u32 %rd_chunk_base, %r_bh, %r_nchunks;".into(),
                     "cvt.u64.u32 %rd_tmp, %r_chunk;".into(),
@@ -2021,7 +2074,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             "bar.sync 1, 128;",
             "H",
         );
-        emit_apply_per_key_dim_smem_decay(
+        emit_apply_chunk_smem_decay(
             &mut body,
             spec,
             true,
@@ -2466,7 +2519,7 @@ fn build_mma_sync_rec_kernel(
             "MMA",
         );
     } else {
-        emit_apply_per_key_dim_smem_decay(
+        emit_apply_chunk_smem_decay(
             &mut body,
             spec,
             uses_tma,
@@ -3206,13 +3259,13 @@ mod tests {
         // across SMs, unpadded divisor T=192 -> C=64, asymmetric K/V TMA swizzles (Dk=128, Dv=32
         // and Dk=128, Dv=8 -> v_swizzle=None), and non-pow2 value_block=96 on Hopper.
         for (sm, kind, stage, seq_len, dk, dv, exp_c, exp_vb, exp_kswz, exp_vswz) in [
-            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048u32, 128u32, 128u32, 128u32, 128u32, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048u32, 128u32, 128u32, 64u32, 128u32, SwizzleMode::B128, SwizzleMode::B128),
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 192, 128, 128, 64, 128, SwizzleMode::B128, SwizzleMode::B128),
-            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 128, 32, 128, 32, SwizzleMode::B128, SwizzleMode::B64),
-            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 8, 128, 8, SwizzleMode::B128, SwizzleMode::None),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 128, 32, 64, 32, SwizzleMode::B128, SwizzleMode::B64),
+            (TargetSm::Sm103a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 8, 64, 8, SwizzleMode::B128, SwizzleMode::None),
             (TargetSm::Sm103a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 64, 384, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
-            (TargetSm::Sm100a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 128, 128, 128, SwizzleMode::B128, SwizzleMode::B128),
-            (TargetSm::Sm90a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 64, 96, 128, 96, SwizzleMode::B128, SwizzleMode::B64),
+            (TargetSm::Sm100a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 128, 128, 64, 128, SwizzleMode::B128, SwizzleMode::B128),
+            (TargetSm::Sm90a, RecurrenceKernelKind::ChunkState, RecurrenceStage::InterChunkState, 2048, 64, 96, 64, 96, SwizzleMode::B128, SwizzleMode::B64),
             (TargetSm::Sm89, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 2048, 64, 64, 64, 64, SwizzleMode::None, SwizzleMode::None),
             (TargetSm::Sm80, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 64, 64, 64, 64, SwizzleMode::None, SwizzleMode::None),
             (TargetSm::Sm120a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 2048, 64, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
@@ -4025,6 +4078,1268 @@ mod tests {
                 let mut sp = sif.clone(); let mut sm = sif.clone(); sp[i] += eps; sm[i] -= eps;
                 let fd = (conv_fwd_and_loss(&xf, &wf, &cbf, &sp).2 - conv_fwd_and_loss(&xf, &wf, &cbf, &sm).2) / (2.0 * eps);
                 assert!(((g as f64) - fd).abs() < 5e-4, "conv W={w_len} T={seq_t} d_state_in[{i}]={g}, fd={fd}");
+            }
+        }
+    }
+
+    #[test]
+    fn behavioral_witness_stage4_theme8_step_pool_and_chunk_bwd_vq_held_sum_vs_f64() {
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
+        };
+
+        let rbf16 = |x: f32| -> f32 {
+            let b = x.to_bits();
+            let round = ((b >> 16) & 1) + 0x7FFF;
+            f32::from_bits(b.wrapping_add(round) & 0xFFFF_0000)
+        };
+        let s32_bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        // 1. Forked / checkpointed `RecurrentStepPool` with `LDG.E.128` (`dv = 16`, multiple of 4):
+        //    `slots = 4`, `B = 4`, `H = 2`, `Dk = 8`, `Dv = 16`, delta-rule + PerKeyDim + skip.
+        //    - b=0: fork slot 0 -> slot 1 (slot 0 must stay untouched!)
+        //    - b=1: fork slot 0 -> slot 2 (shared prefix parent -> two independent child slots!)
+        //    - b=2: zero-init `src=-1` -> slot 3
+        //    - b=3: read-only `src=0`, `dst=-1` (no state writeback!)
+        let (b_sz, n_slots, h_cnt, dk, dv) = (4usize, 4usize, 2usize, 8usize, 16usize);
+        let q: Vec<f32> = (0..b_sz * h_cnt * dk).map(|i| (((i * 7 + 1) % 11) as f32 - 5.0) * 0.1).collect();
+        let k: Vec<f32> = (0..b_sz * h_cnt * dk).map(|i| (((i * 5 + 3) % 13) as f32 - 6.0) * 0.1).collect();
+        let v: Vec<f32> = (0..b_sz * h_cnt * dv).map(|i| (((i * 3 + 5) % 9) as f32 - 4.0) * 0.15).collect();
+        let g: Vec<f32> = (0..b_sz * h_cnt * dk).map(|i| -0.05 * ((i % 9) as f32 + 1.0)).collect();
+        let beta: Vec<f32> = (0..b_sz * h_cnt).map(|i| 0.25 + 0.1 * ((i % 4) as f32)).collect();
+        let skip: Vec<f32> = vec![0.35, -0.2];
+        let mut pool_in: Vec<f32> = (0..n_slots * h_cnt * dk * dv)
+            .map(|i| (((i * 11 + 2) % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let pool_orig = pool_in.clone();
+        let src_slots = vec![0i32, 0, -1, 0];
+        let dst_slots = vec![1i32, 2, 3, -1];
+
+        let pool_k = emit_recurrence_step_pool_ptx(RecurrenceStepSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentStepPool,
+                dtype: MmaDType::Tf32,
+                decay: DecayKind::PerKeyDim,
+                delta_rule: true,
+                batch: b_sz as u32,
+                seq_len: 1,
+                num_heads: h_cnt as u32,
+                key_dim: dk as u32,
+                value_dim: dv as u32,
+                conv_width: 0,
+                has_skip: true,
+                has_state_in: true,
+                has_state_out: true,
+                has_silu: false,
+                has_bias: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            },
+        })
+        .unwrap();
+        assert!(pool_k.ptx_text.contains("ld.global.v4.f32"));
+        assert!(pool_k.ptx_text.contains("st.global.v4.f32"));
+
+        // Enforce strictly disjoint snapshot-safe pool buffers at the ABI boundary:
+        // aliasing `(arg3 -> ret1)` MUST be rejected, disjoint `[]` accepted on `grid = [H, 1, 1]`.
+        {
+            use crate::codegen::abi::validate_stage4_launch_against_abi;
+            use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
+            let bc = |dtype: Bt, dims: &[u64]| -> BufferContract {
+                let mut arr = [1u64; 4];
+                for (i, &v) in dims.iter().enumerate() {
+                    arr[i] = v;
+                }
+                BufferContract { dtype, rank: dims.len() as u8, dims: arr }
+            };
+            let p_args = vec![
+                bc(Bt::F32, &[b_sz as u64, h_cnt as u64, dk as u64]),
+                bc(Bt::F32, &[b_sz as u64, h_cnt as u64, dk as u64]),
+                bc(Bt::F32, &[b_sz as u64, h_cnt as u64, dv as u64]),
+                bc(Bt::F32, &[n_slots as u64, h_cnt as u64, dk as u64, dv as u64]),
+                bc(Bt::S32, &[b_sz as u64]),
+                bc(Bt::S32, &[b_sz as u64]),
+                bc(Bt::F32, &[b_sz as u64, h_cnt as u64, dk as u64]),
+                bc(Bt::F32, &[b_sz as u64, h_cnt as u64]),
+                bc(Bt::F32, &[h_cnt as u64]),
+            ];
+            let p_rets = vec![
+                bc(Bt::F32, &[b_sz as u64, h_cnt as u64, dv as u64]),
+                bc(Bt::F32, &[n_slots as u64, h_cnt as u64, dk as u64, dv as u64]),
+            ];
+            let p_bind = vec![
+                Kpb::DeviceArg(0), Kpb::DeviceArg(1), Kpb::DeviceArg(2), Kpb::DeviceArg(3),
+                Kpb::DeviceArg(4), Kpb::DeviceArg(5), Kpb::DeviceArg(6), Kpb::DeviceArg(7),
+                Kpb::DeviceArg(8), Kpb::DeviceRet(0), Kpb::DeviceRet(1),
+                Kpb::ScalarU32(b_sz as u32), Kpb::ScalarU32(n_slots as u32),
+            ];
+            assert!(
+                validate_stage4_launch_against_abi(
+                    &pool_k.formal_abi, &p_bind, TargetSm::Sm103a, &p_args, &p_rets,
+                    [h_cnt as u32, 1, 1], [128, 1, 1], [1, 1, 1],
+                    pool_k.smem_bytes, Some(&[(3, 1)]),
+                )
+                .is_err(),
+                "RecurrentStepPool must reject aliased pool buffers to guarantee snapshot safety"
+            );
+            assert!(
+                validate_stage4_launch_against_abi(
+                    &pool_k.formal_abi, &p_bind, TargetSm::Sm103a, &p_args, &p_rets,
+                    [h_cnt as u32, 1, 1], [128, 1, 1], [1, 1, 1],
+                    pool_k.smem_bytes, Some(&[]),
+                )
+                .is_ok(),
+                "RecurrentStepPool must accept disjoint out-of-place state pool buffers"
+            );
+        }
+        let pool_res = run_ptx_grid(
+            &pool_k.ptx_text,
+            [h_cnt as u32, 1],
+            pool_k.threads_per_block,
+            pool_k.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_state_in", ParamVal::Buf(3)),
+                ("p_src_slots", ParamVal::Buf(4)),
+                ("p_dst_slots", ParamVal::Buf(5)),
+                ("p_g", ParamVal::Buf(6)),
+                ("p_beta", ParamVal::Buf(7)),
+                ("p_skip", ParamVal::Buf(8)),
+                ("p_out", ParamVal::Buf(9)),
+                ("p_state_out", ParamVal::Buf(10)), // strictly disjoint output pool!
+                ("p_batch", ParamVal::U32(b_sz as u32)),
+                ("p_num_slots", ParamVal::U32(n_slots as u32)),
+            ],
+            vec![
+                f32_bytes(&q),
+                f32_bytes(&k),
+                f32_bytes(&v),
+                f32_bytes(&pool_in),
+                s32_bytes(&src_slots),
+                s32_bytes(&dst_slots),
+                f32_bytes(&g),
+                f32_bytes(&beta),
+                f32_bytes(&skip),
+                vec![0u8; b_sz * h_cnt * dv * 4],
+                vec![0xDEu8; n_slots * h_cnt * dk * dv * 4], // poisoned disjoint output!
+            ],
+        );
+        let got_y = read_f32s(&pool_res.buffers[9]);
+        let got_pool = read_f32s(&pool_res.buffers[10]);
+        assert_eq!(read_f32s(&pool_res.buffers[3]), pool_orig, "input snapshot must stay unmodified");
+        // Untouched parent slot 0 was preserved verbatim into disjoint `p_state_out`!
+        let slot_elems = h_cnt * dk * dv;
+        assert_eq!(&got_pool[0..slot_elems], &pool_orig[0..slot_elems], "fork parent slot 0 must stay untouched out of place");
+        // Verify exact f64 outputs & forked/zero-init slots 1, 2, 3.
+        for b in 0..b_sz {
+            for h in 0..h_cnt {
+                let bh = b * h_cnt + h;
+                let ss = src_slots[b];
+                let ds = dst_slots[b];
+                let mut h_new = vec![0.0f64; dk * dv];
+                for j in 0..dv {
+                    let mut vhat = 0.0f64;
+                    if ss >= 0 {
+                        for i in 0..dk {
+                            let d = (g[bh * dk + i] as f64).exp2();
+                            let h0 = pool_orig[((ss as usize) * h_cnt + h) * dk * dv + i * dv + j] as f64;
+                            vhat += (k[bh * dk + i] as f64) * h0 * d;
+                        }
+                    }
+                    let dv_eff = (beta[bh] as f64) * ((v[bh * dv + j] as f64) - vhat);
+                    let mut yv = (skip[h] as f64) * (v[bh * dv + j] as f64);
+                    for i in 0..dk {
+                        let d = (g[bh * dk + i] as f64).exp2();
+                        let h0 = if ss >= 0 {
+                            pool_orig[((ss as usize) * h_cnt + h) * dk * dv + i * dv + j] as f64
+                        } else {
+                            0.0
+                        };
+                        let hn = h0 * d + (k[bh * dk + i] as f64) * dv_eff;
+                        h_new[i * dv + j] = hn;
+                        yv += (q[bh * dk + i] as f64) * hn;
+                    }
+                    assert!(
+                        ((got_y[bh * dv + j] as f64) - yv).abs() < 1e-4,
+                        "StepPool y[{b},{h},{j}] got={} exp={yv}",
+                        got_y[bh * dv + j]
+                    );
+                }
+                if ds >= 0 {
+                    for idx in 0..dk * dv {
+                        let got = got_pool[((ds as usize) * h_cnt + h) * dk * dv + idx] as f64;
+                        assert!(
+                            (got - h_new[idx]).abs() < 1e-4,
+                            "StepPool slot {ds} h={h} idx={idx} got={got} exp={}",
+                            h_new[idx]
+                        );
+                    }
+                }
+            }
+        }
+        // Snapshot-safety witnesses on ACTUAL emitted PTX:
+        // (a) Parent advances in slot 0 while child forks from slot 0 into slot 1 (`src=[0,0], dst=[0,1]`):
+        //     linear decay-free q=k=1, initial H0=1, v=[1,0] -> parent gets 2, child MUST read 1 (NOT 2)!
+        // (b) Simultaneous swap (`src=[0,1], dst=[1,0]`): slot 0 and slot 1 swap cleanly from snapshot!
+        {
+            let snap_k = emit_recurrence_step_pool_ptx(RecurrenceStepSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::RecurrentStepPool,
+                    dtype: MmaDType::Tf32,
+                    decay: DecayKind::None,
+                    delta_rule: false,
+                    batch: 2,
+                    seq_len: 1,
+                    num_heads: 1,
+                    key_dim: 1,
+                    value_dim: 4,
+                    conv_width: 0,
+                    has_skip: false,
+                    has_state_in: true,
+                    has_state_out: true,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: true,
+                    uses_pdl: false,
+                    requested_chunk_size: 0,
+                    requested_value_block: 0,
+                },
+            })
+            .unwrap();
+            let fork_res = run_ptx_grid(
+                &snap_k.ptx_text,
+                [1, 1],
+                snap_k.threads_per_block,
+                snap_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_src_slots", ParamVal::Buf(4)),
+                    ("p_dst_slots", ParamVal::Buf(5)),
+                    ("p_out", ParamVal::Buf(6)),
+                    ("p_state_out", ParamVal::Buf(7)),
+                    ("p_batch", ParamVal::U32(2)),
+                    ("p_num_slots", ParamVal::U32(2)),
+                ],
+                vec![
+                    f32_bytes(&[1.0, 1.0]),
+                    f32_bytes(&[1.0, 1.0]),
+                    f32_bytes(&[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                    f32_bytes(&[1.0, 1.0, 1.0, 1.0, 9.0, 9.0, 9.0, 9.0]),
+                    s32_bytes(&[0, 0]),
+                    s32_bytes(&[0, 1]),
+                    vec![0u8; 2 * 4 * 4],
+                    vec![0u8; 2 * 4 * 4],
+                ],
+            );
+            let fork_y = read_f32s(&fork_res.buffers[6]);
+            let fork_s = read_f32s(&fork_res.buffers[7]);
+            assert_eq!(&fork_y[0..4], &[2.0, 2.0, 2.0, 2.0], "parent advances 1 -> 2");
+            assert_eq!(&fork_y[4..8], &[1.0, 1.0, 1.0, 1.0], "child forks snapshot 1 (NOT 2!)");
+            assert_eq!(&fork_s[0..4], &[2.0, 2.0, 2.0, 2.0]);
+            assert_eq!(&fork_s[4..8], &[1.0, 1.0, 1.0, 1.0]);
+
+            let swap_res = run_ptx_grid(
+                &snap_k.ptx_text,
+                [1, 1],
+                snap_k.threads_per_block,
+                snap_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_src_slots", ParamVal::Buf(4)),
+                    ("p_dst_slots", ParamVal::Buf(5)),
+                    ("p_out", ParamVal::Buf(6)),
+                    ("p_state_out", ParamVal::Buf(7)),
+                    ("p_batch", ParamVal::U32(2)),
+                    ("p_num_slots", ParamVal::U32(2)),
+                ],
+                vec![
+                    f32_bytes(&[1.0, 1.0]),
+                    f32_bytes(&[1.0, 1.0]),
+                    f32_bytes(&[0.0; 8]),
+                    f32_bytes(&[3.0, 3.0, 3.0, 3.0, 7.0, 7.0, 7.0, 7.0]),
+                    s32_bytes(&[0, 1]),
+                    s32_bytes(&[1, 0]),
+                    vec![0u8; 2 * 4 * 4],
+                    vec![0u8; 2 * 4 * 4],
+                ],
+            );
+            let swap_s = read_f32s(&swap_res.buffers[7]);
+            assert_eq!(&swap_s[0..4], &[7.0, 7.0, 7.0, 7.0], "swap slot 0 gets old slot 1");
+            assert_eq!(&swap_s[4..8], &[3.0, 3.0, 3.0, 3.0], "swap slot 1 gets old slot 0");
+        }
+        let _ = &mut pool_in;
+
+        // 2. End-to-end 2-chunk `ChunkBwdDqDh` + `ChunkBwdWyKey` (`vq` held-sum streaming 2 tiles:
+        //    `Dv = 32, vq = 16`, `C = 64, T = 128 (2 chunks), Dk = 16`, delta-rule + PerHead decay)
+        //    verified across ALL 3 tensor-core backends (`Sm103a`, `Sm90a`, `Sm80`) vs exact f64 VJP!
+        let (bh_c, nc, c_sz, dk_c, dv_c, vq_c) = (1usize, 2usize, 64usize, 16usize, 32usize, 16usize);
+        let t_sz = nc * c_sz;
+        let cq: Vec<f32> = (0..bh_c * t_sz * dk_c).map(|i| rbf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.08)).collect();
+        let ck: Vec<f32> = (0..bh_c * t_sz * dk_c).map(|i| rbf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.07)).collect();
+        let cw: Vec<f32> = (0..bh_c * t_sz * dk_c).map(|i| rbf16((((i * 13 + 2) % 9) as f32 - 4.0) * 0.05)).collect();
+        let cu: Vec<f32> = (0..bh_c * t_sz * dv_c).map(|i| rbf16((((i * 3 + 5) % 11) as f32 - 5.0) * 0.09)).collect();
+        let cdo: Vec<f32> = (0..bh_c * t_sz * dv_c).map(|i| rbf16((((i * 11 + 4) % 13) as f32 - 6.0) * 0.08)).collect();
+        let cg: Vec<f32> = (0..bh_c * t_sz)
+            .map(|i| -0.02 * (((i % c_sz) + 1) as f32))
+            .collect();
+        let h0_init = vec![0.0f32; bh_c * dk_c * dv_c];
+        let dhf_init: Vec<f32> = (0..bh_c * dk_c * dv_c)
+            .map(|i| (((i * 17 + 3) % 13) as f32 - 6.0) * 0.04)
+            .collect();
+
+        // Exact f64 chunked forward producing entry states `h_entry_chunks` (for oracle math)
+        // and post-update exit states `h_exit_chunks` (`H_{c+1}`, matching forward `InterChunkState`
+        // tape passed directly to `ChunkBwdWyKey`!), plus `V_new`.
+        let mut h_chunks_f32 = vec![0.0f32; bh_c * nc * dk_c * dv_c];
+        let mut h_exit_chunks_f32 = vec![0.0f32; bh_c * nc * dk_c * dv_c];
+        let mut v_new_bf16 = vec![0.0f32; bh_c * t_sz * dv_c];
+        let mut h_cur: Vec<f64> = h0_init.iter().map(|&x| x as f64).collect();
+        for ch in 0..nc {
+            for idx in 0..dk_c * dv_c {
+                h_chunks_f32[ch * dk_c * dv_c + idx] = h_cur[idx] as f32;
+            }
+            let t0 = ch * c_sz;
+            let g_end = cg[t0 + c_sz - 1] as f64;
+            let mut vnew_c = vec![0.0f64; c_sz * dv_c];
+            for r in 0..c_sz {
+                for v in 0..dv_c {
+                    let mut wh = 0.0f64;
+                    for d in 0..dk_c {
+                        wh += (cw[(t0 + r) * dk_c + d] as f64) * (h_chunks_f32[ch * dk_c * dv_c + d * dv_c + v] as f64);
+                    }
+                    let vn = rbf16(((cu[(t0 + r) * dv_c + v] as f64) - wh) as f32);
+                    v_new_bf16[(t0 + r) * dv_c + v] = vn;
+                    vnew_c[r * dv_c + v] = vn as f64;
+                }
+            }
+            let mut h_next = vec![0.0f64; dk_c * dv_c];
+            for d in 0..dk_c {
+                for v in 0..dv_c {
+                    let mut acc = (h_chunks_f32[ch * dk_c * dv_c + d * dv_c + v] as f64) * g_end.exp2();
+                    for r in 0..c_sz {
+                        let kdec = (ck[(t0 + r) * dk_c + d] as f64) * (g_end - (cg[t0 + r] as f64)).exp2();
+                        acc += kdec * vnew_c[r * dv_c + v];
+                    }
+                    h_next[d * dv_c + v] = acc;
+                    h_exit_chunks_f32[ch * dk_c * dv_c + d * dv_c + v] = acc as f32;
+                }
+            }
+            h_cur = h_next;
+        }
+
+        // Exact f64 backward reference (matching chunked equations with `H_chunks` & `V_new`).
+        let mut ref_dh: Vec<f64> = dhf_init.iter().map(|&x| x as f64).collect();
+        let mut ref_dv_new = vec![0.0f64; t_sz * dv_c];
+        let mut ref_dq = vec![0.0f64; t_sz * dk_c];
+        let mut ref_dk = vec![0.0f64; t_sz * dk_c];
+        let mut ref_dw = vec![0.0f64; t_sz * dk_c];
+        let mut ref_dg = vec![0.0f64; t_sz];
+        let ln2 = std::f64::consts::LN_2;
+        for ch in (0..nc).rev() {
+            let t0 = ch * c_sz;
+            let g_end = cg[t0 + c_sz - 1] as f64;
+            let dh_exit = ref_dh.clone();
+            let mut s_mat = vec![0.0f64; c_sz * c_sz];
+            for i in 0..c_sz {
+                for j in 0..=i {
+                    let mut dot = 0.0f64;
+                    for d in 0..dk_c {
+                        dot += (cq[(t0 + i) * dk_c + d] as f64) * (ck[(t0 + j) * dk_c + d] as f64);
+                    }
+                    s_mat[i * c_sz + j] = dot * ((cg[t0 + i] as f64) - (cg[t0 + j] as f64)).exp2();
+                }
+            }
+            for j in 0..c_sz {
+                for v in 0..dv_c {
+                    let mut acc = 0.0f64;
+                    for i in j..c_sz {
+                        acc += s_mat[i * c_sz + j] * (cdo[(t0 + i) * dv_c + v] as f64);
+                    }
+                    for d in 0..dk_c {
+                        let kdec = (ck[(t0 + j) * dk_c + d] as f64) * (g_end - (cg[t0 + j] as f64)).exp2();
+                        acc += kdec * dh_exit[d * dv_c + v];
+                    }
+                    ref_dv_new[(t0 + j) * dv_c + v] = acc;
+                }
+            }
+            let mut ds_mat = vec![0.0f64; c_sz * c_sz];
+            for i in 0..c_sz {
+                for j in 0..=i {
+                    let mut dot = 0.0f64;
+                    for v in 0..dv_c {
+                        dot += (cdo[(t0 + i) * dv_c + v] as f64) * (v_new_bf16[(t0 + j) * dv_c + v] as f64);
+                    }
+                    ds_mat[i * c_sz + j] = dot * ((cg[t0 + i] as f64) - (cg[t0 + j] as f64)).exp2();
+                }
+            }
+            let mut dk_inter = vec![0.0f64; c_sz * dk_c];
+            for i in 0..c_sz {
+                for d in 0..dk_c {
+                    let mut dqi = 0.0f64;
+                    let mut dki = 0.0f64;
+                    let mut dwi = 0.0f64;
+                    for v in 0..dv_c {
+                        let hv = h_chunks_f32[ch * dk_c * dv_c + d * dv_c + v] as f64;
+                        dqi += (cdo[(t0 + i) * dv_c + v] as f64) * hv;
+                        dki += (v_new_bf16[(t0 + i) * dv_c + v] as f64) * dh_exit[d * dv_c + v];
+                        dwi -= ref_dv_new[(t0 + i) * dv_c + v] * hv;
+                    }
+                    dqi *= (cg[t0 + i] as f64).exp2();
+                    dki *= (g_end - (cg[t0 + i] as f64)).exp2();
+                    dk_inter[i * dk_c + d] = dki;
+                    for j in 0..=i {
+                        dqi += ds_mat[i * c_sz + j] * (ck[(t0 + j) * dk_c + d] as f64);
+                    }
+                    for r in i..c_sz {
+                        dki += ds_mat[r * c_sz + i] * (cq[(t0 + r) * dk_c + d] as f64);
+                    }
+                    ref_dq[(t0 + i) * dk_c + d] = dqi;
+                    ref_dk[(t0 + i) * dk_c + d] = dki;
+                    ref_dw[(t0 + i) * dk_c + d] = dwi;
+                }
+            }
+            let mut dg_state = 0.0f64;
+            for d in 0..dk_c {
+                for v in 0..dv_c {
+                    dg_state += (h_chunks_f32[ch * dk_c * dv_c + d * dv_c + v] as f64) * dh_exit[d * dv_c + v] * g_end.exp2();
+                }
+                for r in 0..c_sz {
+                    dg_state += (ck[(t0 + r) * dk_c + d] as f64) * dk_inter[r * dk_c + d];
+                }
+            }
+            for i in 0..c_sz {
+                let mut s = 0.0f64;
+                for d in 0..dk_c {
+                    s += (cq[(t0 + i) * dk_c + d] as f64) * ref_dq[(t0 + i) * dk_c + d]
+                        - (ck[(t0 + i) * dk_c + d] as f64) * ref_dk[(t0 + i) * dk_c + d];
+                }
+                if i == c_sz - 1 {
+                    s += dg_state;
+                }
+                ref_dg[t0 + i] = ln2 * s;
+            }
+            let mut dh_prev = vec![0.0f64; dk_c * dv_c];
+            for d in 0..dk_c {
+                for v in 0..dv_c {
+                    let mut acc = dh_exit[d * dv_c + v] * g_end.exp2();
+                    for r in 0..c_sz {
+                        let qdec = (cq[(t0 + r) * dk_c + d] as f64) * (cg[t0 + r] as f64).exp2();
+                        acc += qdec * (cdo[(t0 + r) * dv_c + v] as f64);
+                        acc -= (cw[(t0 + r) * dk_c + d] as f64) * ref_dv_new[(t0 + r) * dv_c + v];
+                    }
+                    dh_prev[d * dv_c + v] = acc;
+                }
+            }
+            ref_dh = dh_prev;
+        }
+
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm80] {
+            let dqdh_req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerHead,
+                delta_rule: true,
+                batch: 1,
+                seq_len: t_sz as u32,
+                num_heads: bh_c as u32,
+                key_dim: dk_c as u32,
+                value_dim: dv_c as u32,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: true,
+                has_silu: false,
+                has_bias: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_chunk_size: c_sz as u32,
+                requested_value_block: vq_c as u32,
+            };
+            let k1 = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: dqdh_req,
+            })
+            .unwrap();
+            let r1 = run_ptx_grid(
+                &k1.ptx_text,
+                [bh_c as u32, (dv_c / vq_c) as u32],
+                k1.threads_per_block,
+                k1.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_dh_final", ParamVal::Buf(5)),
+                    ("p_dh_chunks", ParamVal::Buf(6)),
+                    ("p_dh0", ParamVal::Buf(7)),
+                    ("p_dv_new", ParamVal::Buf(8)),
+                    ("p_bh", ParamVal::U32(bh_c as u32)),
+                    ("p_seq", ParamVal::U32(t_sz as u32)),
+                ],
+                vec![
+                    bf16_bytes(&cq),
+                    bf16_bytes(&ck),
+                    bf16_bytes(&cdo),
+                    bf16_bytes(&cw),
+                    f32_bytes(&cg),
+                    f32_bytes(&dhf_init),
+                    vec![0u8; bh_c * nc * dk_c * dv_c * 4],
+                    vec![0u8; bh_c * dk_c * dv_c * 4],
+                    vec![0u8; bh_c * t_sz * dv_c * 2],
+                ],
+            );
+            let got_dh0 = read_f32s(&r1.buffers[7]);
+            let got_dvn = read_bf16s(&r1.buffers[8]);
+            for i in 0..ref_dh.len() {
+                assert!(
+                    ((got_dh0[i] as f64) - ref_dh[i]).abs() < 2e-2,
+                    "ChunkBwdDqDh ({sm:?}) dH0[{i}] got={} exp={}",
+                    got_dh0[i],
+                    ref_dh[i]
+                );
+            }
+            for i in 0..ref_dv_new.len() {
+                assert!(
+                    ((got_dvn[i] as f64) - ref_dv_new[i]).abs() < 2e-2,
+                    "ChunkBwdDqDh ({sm:?}) dV_new[{i}] got={} exp={}",
+                    got_dvn[i],
+                    ref_dv_new[i]
+                );
+            }
+
+            let k2 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                    has_state_out: false,
+                    ..dqdh_req
+                },
+            })
+            .unwrap();
+            let r2 = run_ptx_grid(
+                &k2.ptx_text,
+                [nc as u32, bh_c as u32],
+                k2.threads_per_block,
+                k2.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dv_new", ParamVal::Buf(6)),
+                    ("p_g", ParamVal::Buf(7)),
+                    ("p_dq", ParamVal::Buf(8)),
+                    ("p_dk", ParamVal::Buf(9)),
+                    ("p_dw", ParamVal::Buf(10)),
+                    ("p_dg", ParamVal::Buf(11)),
+                    ("p_bh", ParamVal::U32(bh_c as u32)),
+                    ("p_seq", ParamVal::U32(t_sz as u32)),
+                ],
+                vec![
+                    bf16_bytes(&cq),
+                    bf16_bytes(&ck),
+                    bf16_bytes(&v_new_bf16),
+                    bf16_bytes(&cdo),
+                    f32_bytes(&h_exit_chunks_f32),
+                    r1.buffers[6].clone(),
+                    r1.buffers[8].clone(),
+                    f32_bytes(&cg),
+                    vec![0u8; bh_c * t_sz * dk_c * 2],
+                    vec![0u8; bh_c * t_sz * dk_c * 2],
+                    vec![0u8; bh_c * t_sz * dk_c * 2],
+                    vec![0u8; bh_c * t_sz * 4],
+                ],
+            );
+            let got_dq = read_bf16s(&r2.buffers[8]);
+            let got_dk = read_bf16s(&r2.buffers[9]);
+            let got_dw = read_bf16s(&r2.buffers[10]);
+            let got_dg = read_f32s(&r2.buffers[11]);
+            for i in 0..ref_dq.len() {
+                assert!(
+                    ((got_dq[i] as f64) - ref_dq[i]).abs() < 2e-2,
+                    "ChunkBwdWyKey ({sm:?}) dQ[{i}] got={} exp={}",
+                    got_dq[i],
+                    ref_dq[i]
+                );
+                assert!(
+                    ((got_dk[i] as f64) - ref_dk[i]).abs() < 2e-2,
+                    "ChunkBwdWyKey ({sm:?}) dK[{i}] got={} exp={}",
+                    got_dk[i],
+                    ref_dk[i]
+                );
+                assert!(
+                    ((got_dw[i] as f64) - ref_dw[i]).abs() < 2e-2,
+                    "ChunkBwdWyKey ({sm:?}) dW[{i}] got={} exp={}",
+                    got_dw[i],
+                    ref_dw[i]
+                );
+            }
+            for i in 0..ref_dg.len() {
+                assert!(
+                    ((got_dg[i] as f64) - ref_dg[i]).abs() < 3e-2,
+                    "ChunkBwdWyKey ({sm:?}) dG[{i}] got={} exp={}",
+                    got_dg[i],
+                    ref_dg[i]
+                );
+            }
+        }
+
+        // 3. Real producer->consumer coherent training test:
+        //    (a) Unpinned `derive_recurrence_plan` on `sm_103a BF16 T=256 Dk=Dv=64` selects
+        //        identical `chunk_size = 64` across ALL 5 stages (and explicit `C=128` still works).
+        //    (b) Actual forward `emit_recurrence_ptx(InterChunkState)` output tape plugs DIRECTLY
+        //        into `ChunkBwdDqDh` + `ChunkBwdWyKey` across 2 chunks (`T=128, C=64, Dk=Dv=64`):
+        //        chunk 0 (`K[0,0]=V[0,0]=dO[0,0]=1`) yields `dQ[0,0] = 1.0` (zero double count!)
+        //        and chunk 1 propagates non-zero entry state `H_1 = H_out[0]` accurately!
+        {
+            let f103 = RecurrenceHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let train_base = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkState,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::None,
+                delta_rule: false,
+                batch: 1,
+                seq_len: 256,
+                num_heads: 1,
+                key_dim: 64,
+                value_dim: 64,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            };
+            for kind in [
+                RecurrenceKernelKind::ChunkIntra,
+                RecurrenceKernelKind::ChunkState,
+                RecurrenceKernelKind::ChunkOutput,
+                RecurrenceKernelKind::ChunkBwdDqDh,
+                RecurrenceKernelKind::ChunkBwdWyKey,
+            ] {
+                let p = derive_recurrence_plan(RecurrencePlanRequest { kind, ..train_base }, f103).unwrap();
+                assert_eq!(p.chunk_size, 64, "unpinned {kind:?} must select coherent C=64");
+            }
+            // Explicit `requested_chunk_size = 128` remains supported for forward inference.
+            let p128 = derive_recurrence_plan(
+                RecurrencePlanRequest { requested_chunk_size: 128, ..train_base },
+                f103,
+            )
+            .unwrap();
+            assert_eq!(p128.chunk_size, 128);
+
+            // Live producer (`InterChunkState` on `Sm80`, 2 chunks `T=128, Dk=Dv=64`, linear no-decay):
+            let (nc_e, c_e, d_e) = (2usize, 64usize, 64usize);
+            let t_e = nc_e * c_e;
+            let mut q_e = vec![0.0f32; t_e * d_e];
+            let mut k_e = vec![0.0f32; t_e * d_e];
+            let mut v_e = vec![0.0f32; t_e * d_e];
+            let mut do_e = vec![0.0f32; t_e * d_e];
+            // Chunk 0 token 0 unit impulse + chunk 1 token 64 impulse so both c=0 and c=1 are active!
+            q_e[0] = 0.5;
+            k_e[0] = 1.0;
+            v_e[0] = 1.0;
+            do_e[0] = 1.0;
+            q_e[c_e * d_e] = 0.25;
+            k_e[c_e * d_e] = 0.5;
+            v_e[c_e * d_e] = 2.0;
+            do_e[c_e * d_e] = 3.0;
+
+            let fwd_k = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                symbol: "rec_e2e_fwd_state".into(),
+                target_sm: TargetSm::Sm80,
+                stage: RecurrenceStage::InterChunkState,
+                decay: DecayKind::None,
+                delta_rule: false,
+                dtype: MmaDType::Bf16,
+                chunk_size: c_e as u32,
+                key_dim: d_e as u32,
+                value_block: d_e as u32,
+                stages: 1,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            })
+            .unwrap();
+            let fwd_res = run_ptx_grid(
+                &fwd_k.ptx_text,
+                [1, 1],
+                fwd_k.threads_per_block,
+                fwd_k.smem_bytes,
+                &[
+                    ("ptr_k", ParamVal::Buf(0)),
+                    ("ptr_v", ParamVal::Buf(1)),
+                    ("ptr_g", ParamVal::Buf(2)),
+                    ("ptr_out", ParamVal::Buf(3)),
+                    ("num_chunks", ParamVal::U32(nc_e as u32)),
+                ],
+                vec![
+                    bf16_bytes(&k_e),
+                    bf16_bytes(&v_e),
+                    vec![0u8; t_e * 4],
+                    vec![0u8; nc_e * d_e * d_e * 4],
+                ],
+            );
+            let h_tape = read_f32s(&fwd_res.buffers[3]);
+            // Verify forward producer stored post-update exit states: H_1[0,0]=1.0, H_2[0,0]=2.0.
+            assert!((h_tape[0] - 1.0).abs() < 1e-3, "H_1[0,0]={}", h_tape[0]);
+            assert!((h_tape[d_e * d_e] - 2.0).abs() < 1e-3, "H_2[0,0]={}", h_tape[d_e * d_e]);
+
+            let bwd_req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::None,
+                delta_rule: false,
+                batch: 1,
+                seq_len: t_e as u32,
+                num_heads: 1,
+                key_dim: d_e as u32,
+                value_dim: d_e as u32,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            };
+            let k_dqdh = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                req: bwd_req,
+            })
+            .unwrap();
+            let r_dqdh = run_ptx_grid(
+                &k_dqdh.ptx_text,
+                [1, 1],
+                k_dqdh.threads_per_block,
+                k_dqdh.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_dh_chunks", ParamVal::Buf(3)),
+                    ("p_dh0", ParamVal::Buf(4)),
+                    ("p_dv_new", ParamVal::Buf(5)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_e as u32)),
+                ],
+                vec![
+                    bf16_bytes(&q_e),
+                    bf16_bytes(&k_e),
+                    bf16_bytes(&do_e),
+                    vec![0u8; nc_e * d_e * d_e * 4],
+                    vec![0u8; d_e * d_e * 4],
+                    vec![0u8; t_e * d_e * 2],
+                ],
+            );
+            let k_wy = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
+            })
+            .unwrap();
+            let r_wy = run_ptx_grid(
+                &k_wy.ptx_text,
+                [nc_e as u32, 1],
+                k_wy.threads_per_block,
+                k_wy.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dq", ParamVal::Buf(6)),
+                    ("p_dk", ParamVal::Buf(7)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_e as u32)),
+                ],
+                vec![
+                    bf16_bytes(&q_e),
+                    bf16_bytes(&k_e),
+                    bf16_bytes(&v_e),
+                    bf16_bytes(&do_e),
+                    fwd_res.buffers[3].clone(), // ACTUAL forward InterChunkState output buffer!
+                    r_dqdh.buffers[3].clone(),
+                    vec![0u8; t_e * d_e * 2],
+                    vec![0u8; t_e * d_e * 2],
+                ],
+            );
+            let dq_e = read_bf16s(&r_wy.buffers[6]);
+            let dk_e = read_bf16s(&r_wy.buffers[7]);
+            // Chunk 0 token 0: H_0 = 0, S[0,0] = Q[0,0]*K[0,0], dS[0,0] = dO[0,0]*V[0,0] = 1 ->
+            // dQ[0,0] = dS[0,0]*K[0,0] = 1.0 (NOT 2.0!).
+            // dK[0,0] = dS[0,0]*Q[0,0] + V[0,0]*dH_1[0,0] = 0.5 + 1.0*(0.25*3.0) = 1.25.
+            // Chunk 1 token 64: entry H_1[0,0]=1.0, dO[64,0]=3.0, V[64,0]=2.0, K[64,0]=0.5 ->
+            // dQ[64,0] = dO[64,0]*H_1[0,0] + (dO[64,0]*V[64,0])*K[64,0] = 3.0 + 6.0*0.5 = 6.0.
+            // dK[64,0] = (dO[64,0]*V[64,0])*Q[64,0] = 6.0*0.25 = 1.5.
+            assert!((dq_e[0] - 1.0).abs() < 1e-2, "e2e producer->bwd c0 dQ[0,0]={} want 1.0", dq_e[0]);
+            assert!((dk_e[0] - 1.25).abs() < 1e-2, "e2e producer->bwd c0 dK[0,0]={} want 1.25", dk_e[0]);
+            assert!((dq_e[c_e * d_e] - 6.0).abs() < 2e-2, "e2e producer->bwd c1 dQ[64,0]={} want 6.0", dq_e[c_e * d_e]);
+            assert!((dk_e[c_e * d_e] - 1.5).abs() < 1e-2, "e2e producer->bwd c1 dK[64,0]={} want 1.5", dk_e[c_e * d_e]);
+
+            // 3b. Weighted producer (`InterChunkState` PerHead decay + delta_rule WY + PerKeyDim 2-chunk)
+            //     with terminal cotangent `dH_final` directly cross-checked against actual producer FD:
+            //     (i) Linear `PerHead`, C=Dk=Dv=64, K[0,0]=V[0,0]=dH_final[0,0]=1, dO=0, H0=0,
+            //         g[0]=0, g[63]=-1 -> producer H_1[0,0]=0.5 AND backward dV_new[0,0]=0.5!
+            //     (ii) `delta_rule=true`, no decay, beta[63]=0.5 -> producer H_1[0,0]=1.0 (WY V_new
+            //         already absorbs beta_t!) AND backward dV_new[0,0]=1.0!
+            //     (iii) `PerKeyDim`, 2 chunks with terminal `dH_final`: actual producer exit state
+            //         matches `ChunkBwdDqDh` `dV_new` across both chunks!
+            let mut k1 = vec![0.0f32; c_e * d_e];
+            let mut v1 = vec![0.0f32; c_e * d_e];
+            let mut dhf1 = vec![0.0f32; d_e * d_e];
+            k1[0] = 1.0;
+            v1[0] = 1.0;
+            dhf1[0] = 1.0;
+            let mut g_ph = vec![0.0f32; c_e];
+            g_ph[c_e - 1] = -1.0;
+
+            let fwd_ph = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                symbol: "rec_e2e_fwd_ph".into(),
+                target_sm: TargetSm::Sm80,
+                stage: RecurrenceStage::InterChunkState,
+                decay: DecayKind::PerHead,
+                delta_rule: false,
+                dtype: MmaDType::Bf16,
+                chunk_size: c_e as u32,
+                key_dim: d_e as u32,
+                value_block: d_e as u32,
+                stages: 1,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            })
+            .unwrap();
+            let run_fwd_ph = |v_buf: &[f32]| -> f32 {
+                let res = run_ptx_grid(
+                    &fwd_ph.ptx_text,
+                    [1, 1],
+                    fwd_ph.threads_per_block,
+                    fwd_ph.smem_bytes,
+                    &[
+                        ("ptr_k", ParamVal::Buf(0)),
+                        ("ptr_v", ParamVal::Buf(1)),
+                        ("ptr_g", ParamVal::Buf(2)),
+                        ("ptr_out", ParamVal::Buf(3)),
+                        ("num_chunks", ParamVal::U32(1)),
+                    ],
+                    vec![
+                        bf16_bytes(&k1),
+                        bf16_bytes(v_buf),
+                        f32_bytes(&g_ph),
+                        vec![0u8; d_e * d_e * 4],
+                    ],
+                );
+                read_f32s(&res.buffers[3])[0]
+            };
+            let h1_ph = run_fwd_ph(&v1);
+            let mut v1_p = v1.clone();
+            v1_p[0] = 1.5;
+            let mut v1_m = v1.clone();
+            v1_m[0] = 0.5;
+            let fd_dv_ph = run_fwd_ph(&v1_p) - run_fwd_ph(&v1_m);
+            let bwd_ph_req = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                decay: DecayKind::PerHead,
+                seq_len: c_e as u32,
+                has_state_out: true,
+                ..bwd_req
+            };
+            let k_dqdh_ph = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                req: bwd_ph_req,
+            })
+            .unwrap();
+            let r_dqdh_ph = run_ptx_grid(
+                &k_dqdh_ph.ptx_text,
+                [1, 1],
+                k_dqdh_ph.threads_per_block,
+                k_dqdh_ph.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_dh_final", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dh0", ParamVal::Buf(6)),
+                    ("p_dv_new", ParamVal::Buf(7)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(c_e as u32)),
+                ],
+                vec![
+                    vec![0u8; c_e * d_e * 2],
+                    bf16_bytes(&k1),
+                    vec![0u8; c_e * d_e * 2],
+                    f32_bytes(&dhf1),
+                    f32_bytes(&g_ph),
+                    vec![0u8; d_e * d_e * 4],
+                    vec![0u8; d_e * d_e * 4],
+                    vec![0u8; c_e * d_e * 2],
+                ],
+            );
+            let dv_ph = read_bf16s(&r_dqdh_ph.buffers[7])[0];
+            assert!((h1_ph - 0.5).abs() < 1e-2, "PerHead producer H_1[0,0]={h1_ph} want 0.5");
+            assert!((fd_dv_ph - 0.5).abs() < 1e-2, "PerHead producer FD dH/dV={fd_dv_ph} want 0.5");
+            assert!((dv_ph - fd_dv_ph).abs() < 1e-2, "PerHead bwd dV_new[0,0]={dv_ph} != producer FD {fd_dv_ph}");
+
+            let beta_half = vec![0.5f32; c_e];
+            let fwd_dr = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                symbol: "rec_e2e_fwd_dr".into(),
+                target_sm: TargetSm::Sm80,
+                stage: RecurrenceStage::InterChunkState,
+                decay: DecayKind::None,
+                delta_rule: true,
+                dtype: MmaDType::Bf16,
+                chunk_size: c_e as u32,
+                key_dim: d_e as u32,
+                value_block: d_e as u32,
+                stages: 1,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            })
+            .unwrap();
+            let r_fwd_dr = run_ptx_grid(
+                &fwd_dr.ptx_text,
+                [1, 1],
+                fwd_dr.threads_per_block,
+                fwd_dr.smem_bytes,
+                &[
+                    ("ptr_k", ParamVal::Buf(0)),
+                    ("ptr_v", ParamVal::Buf(1)),
+                    ("ptr_g", ParamVal::Buf(2)),
+                    ("ptr_out", ParamVal::Buf(3)),
+                    ("num_chunks", ParamVal::U32(1)),
+                    ("ptr_beta", ParamVal::Buf(4)),
+                ],
+                vec![
+                    bf16_bytes(&k1),
+                    bf16_bytes(&v1),
+                    vec![0u8; c_e * 4],
+                    vec![0u8; d_e * d_e * 4],
+                    f32_bytes(&beta_half),
+                ],
+            );
+            let h1_dr = read_f32s(&r_fwd_dr.buffers[3])[0];
+            let k_dqdh_dr = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                    decay: DecayKind::None,
+                    delta_rule: true,
+                    seq_len: c_e as u32,
+                    has_state_out: true,
+                    ..bwd_req
+                },
+            })
+            .unwrap();
+            let r_dqdh_dr = run_ptx_grid(
+                &k_dqdh_dr.ptx_text,
+                [1, 1],
+                k_dqdh_dr.threads_per_block,
+                k_dqdh_dr.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_dh_final", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dh0", ParamVal::Buf(6)),
+                    ("p_dv_new", ParamVal::Buf(7)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(c_e as u32)),
+                ],
+                vec![
+                    vec![0u8; c_e * d_e * 2],
+                    bf16_bytes(&k1),
+                    vec![0u8; c_e * d_e * 2],
+                    vec![0u8; c_e * d_e * 2],
+                    f32_bytes(&dhf1),
+                    vec![0u8; d_e * d_e * 4],
+                    vec![0u8; d_e * d_e * 4],
+                    vec![0u8; c_e * d_e * 2],
+                ],
+            );
+            let dv_dr = read_bf16s(&r_dqdh_dr.buffers[7])[0];
+            assert!((h1_dr - 1.0).abs() < 1e-2, "delta_rule WY producer H_1[0,0]={h1_dr} want 1.0");
+            assert!((dv_dr - h1_dr).abs() < 1e-2, "delta_rule WY bwd dV_new[0,0]={dv_dr} != producer {h1_dr}");
+
+            // PerKeyDim 2-chunk producer -> backward with terminal cotangent dH_final:
+            // g_c0[0,0]=0, g_c0[63,0]=-1 -> H_1[0,0] = 0.5; g_c1[63,0]=-2 -> H_2[0,0] = 0.125;
+            // dH_final[0,0]=1 -> dH_1[0,0]=0.25 -> dV_new[0,0] = 0.25 * exp2(-1) = 0.125!
+            let mut g_pkd2 = vec![0.0f32; t_e * d_e];
+            g_pkd2[(c_e - 1) * d_e] = -1.0;
+            g_pkd2[(t_e - 1) * d_e] = -2.0;
+            let mut k2 = vec![0.0f32; t_e * d_e];
+            let mut v2 = vec![0.0f32; t_e * d_e];
+            k2[0] = 1.0;
+            v2[0] = 1.0;
+            let fwd_pkd = emit_recurrence_ptx(&RecurrenceCodegenSpec {
+                symbol: "rec_e2e_fwd_pkd".into(),
+                target_sm: TargetSm::Sm80,
+                stage: RecurrenceStage::InterChunkState,
+                decay: DecayKind::PerKeyDim,
+                delta_rule: false,
+                dtype: MmaDType::Bf16,
+                chunk_size: c_e as u32,
+                key_dim: d_e as u32,
+                value_block: d_e as u32,
+                stages: 1,
+                uses_pdl: false,
+                swizzle: SwizzleMode::None,
+            })
+            .unwrap();
+            let r_fwd_pkd = run_ptx_grid(
+                &fwd_pkd.ptx_text,
+                [1, 1],
+                fwd_pkd.threads_per_block,
+                fwd_pkd.smem_bytes,
+                &[
+                    ("ptr_k", ParamVal::Buf(0)),
+                    ("ptr_v", ParamVal::Buf(1)),
+                    ("ptr_g", ParamVal::Buf(2)),
+                    ("ptr_out", ParamVal::Buf(3)),
+                    ("num_chunks", ParamVal::U32(nc_e as u32)),
+                ],
+                vec![
+                    bf16_bytes(&k2),
+                    bf16_bytes(&v2),
+                    f32_bytes(&g_pkd2),
+                    vec![0u8; nc_e * d_e * d_e * 4],
+                ],
+            );
+            let h_pkd_tape = read_f32s(&r_fwd_pkd.buffers[3]);
+            assert!((h_pkd_tape[0] - 0.5).abs() < 1e-2, "PKD H_1[0,0]={}", h_pkd_tape[0]);
+            assert!((h_pkd_tape[d_e * d_e] - 0.125).abs() < 1e-2, "PKD H_2[0,0]={}", h_pkd_tape[d_e * d_e]);
+            let k_dqdh_pkd = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm80,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdDqDh,
+                    decay: DecayKind::PerKeyDim,
+                    has_state_out: true,
+                    ..bwd_req
+                },
+            })
+            .unwrap();
+            let r_dqdh_pkd = run_ptx_grid(
+                &k_dqdh_pkd.ptx_text,
+                [1, 1],
+                k_dqdh_pkd.threads_per_block,
+                k_dqdh_pkd.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_dh_final", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dh0", ParamVal::Buf(6)),
+                    ("p_dv_new", ParamVal::Buf(7)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_e as u32)),
+                ],
+                vec![
+                    vec![0u8; t_e * d_e * 2],
+                    bf16_bytes(&k2),
+                    vec![0u8; t_e * d_e * 2],
+                    f32_bytes(&dhf1),
+                    f32_bytes(&g_pkd2),
+                    vec![0u8; nc_e * d_e * d_e * 4],
+                    vec![0u8; d_e * d_e * 4],
+                    vec![0u8; t_e * d_e * 2],
+                ],
+            );
+            let dv_pkd = read_bf16s(&r_dqdh_pkd.buffers[7])[0];
+            assert!(
+                (dv_pkd - h_pkd_tape[d_e * d_e]).abs() < 1e-2,
+                "PKD 2-chunk terminal dV_new[0,0]={dv_pkd} != producer H_2[0,0]={}",
+                h_pkd_tape[d_e * d_e]
+            );
+        }
+
+        // 4. Wide-`dk = 256` `ChunkBwdWyKey` (`PerHead` decay, `Sm103a`, tight `max_tmem_columns = 64`):
+        //    proves (a) live slice TMEM fits 64 columns even for `dk = 256`, and (b) 2-chunk
+        //    `dG_state[0..256]` (non-zero on chunk 1 via exit tape `h_exit[0]`) never overlaps `smem_g`.
+        {
+            let (nc_w, dk_w, dv_w, c_w) = (2usize, 256usize, 16usize, 64usize);
+            let t_w = nc_w * c_w;
+            let q_raw: Vec<f32> = (0..t_w * dk_w).map(|i| ((i * 7 + 3) % 13) as f32 * 0.01 - 0.06).collect();
+            let k_raw: Vec<f32> = (0..t_w * dk_w).map(|i| ((i * 5 + 1) % 11) as f32 * 0.01 - 0.05).collect();
+            let vn_raw: Vec<f32> = (0..t_w * dv_w).map(|i| ((i * 3 + 2) % 9) as f32 * 0.02 - 0.08).collect();
+            let do_raw: Vec<f32> = (0..t_w * dv_w).map(|i| ((i * 11 + 5) % 15) as f32 * 0.015 - 0.1).collect();
+            let q_w = read_bf16s(&bf16_bytes(&q_raw));
+            let k_w = read_bf16s(&bf16_bytes(&k_raw));
+            let vn_w = read_bf16s(&bf16_bytes(&vn_raw));
+            let do_w = read_bf16s(&bf16_bytes(&do_raw));
+            let h_exit_w: Vec<f32> = (0..nc_w * dk_w * dv_w).map(|i| ((i * 13 + 7) % 17) as f32 * 0.01 - 0.08).collect();
+            let dhc_w: Vec<f32> = (0..nc_w * dk_w * dv_w).map(|i| ((i * 9 + 4) % 19) as f32 * 0.01 - 0.09).collect();
+            let g_w: Vec<f32> = (0..t_w).map(|t| -0.02 * (((t % c_w) + 1) as f32)).collect();
+            // Compute exact f64 `ref_dg_w` for chunk 1 (uses entry state `H_1 = h_exit_w[0]`!).
+            let ch = 1usize;
+            let t0 = ch * c_w;
+            let g_end = g_w[t0 + c_w - 1] as f64;
+            let mut ref_dg_end = 0.0f64;
+            let mut ds_w = vec![0.0f64; c_w * c_w];
+            for i in 0..c_w {
+                for j in 0..=i {
+                    let mut dot = 0.0f64;
+                    for v in 0..dv_w {
+                        dot += (do_w[(t0 + i) * dv_w + v] as f64) * (vn_w[(t0 + j) * dv_w + v] as f64);
+                    }
+                    ds_w[i * c_w + j] = dot * ((g_w[t0 + i] as f64) - (g_w[t0 + j] as f64)).exp2();
+                }
+            }
+            let mut ref_dq_w = vec![0.0f64; c_w * dk_w];
+            let mut ref_dk_w = vec![0.0f64; c_w * dk_w];
+            let mut dk_int_w = vec![0.0f64; c_w * dk_w];
+            for i in 0..c_w {
+                for d in 0..dk_w {
+                    let mut dqi = 0.0f64;
+                    let mut dki = 0.0f64;
+                    for v in 0..dv_w {
+                        dqi += (do_w[(t0 + i) * dv_w + v] as f64) * (h_exit_w[d * dv_w + v] as f64);
+                        dki += (vn_w[(t0 + i) * dv_w + v] as f64) * (dhc_w[ch * dk_w * dv_w + d * dv_w + v] as f64);
+                    }
+                    dqi *= (g_w[t0 + i] as f64).exp2();
+                    dki *= (g_end - (g_w[t0 + i] as f64)).exp2();
+                    dk_int_w[i * dk_w + d] = dki;
+                    for j in 0..=i {
+                        dqi += ds_w[i * c_w + j] * (k_w[(t0 + j) * dk_w + d] as f64);
+                    }
+                    for r in i..c_w {
+                        dki += ds_w[r * c_w + i] * (q_w[(t0 + r) * dk_w + d] as f64);
+                    }
+                    ref_dq_w[i * dk_w + d] = dqi;
+                    ref_dk_w[i * dk_w + d] = dki;
+                }
+            }
+            for d in 0..dk_w {
+                for v in 0..dv_w {
+                    ref_dg_end += (h_exit_w[d * dv_w + v] as f64) * (dhc_w[ch * dk_w * dv_w + d * dv_w + v] as f64) * g_end.exp2();
+                }
+                for r in 0..c_w {
+                    ref_dg_end += (k_w[(t0 + r) * dk_w + d] as f64) * dk_int_w[r * dk_w + d];
+                }
+            }
+            let mut ref_dg_w = vec![0.0f64; c_w];
+            for i in 0..c_w {
+                let mut s = 0.0f64;
+                for d in 0..dk_w {
+                    s += (q_w[(t0 + i) * dk_w + d] as f64) * ref_dq_w[i * dk_w + d]
+                        - (k_w[(t0 + i) * dk_w + d] as f64) * ref_dk_w[i * dk_w + d];
+                }
+                if i == c_w - 1 {
+                    s += ref_dg_end;
+                }
+                ref_dg_w[i] = ln2 * s;
+            }
+            let tight_tmem = RecurrenceHardwareFacts {
+                max_tmem_columns: 64,
+                ..RecurrenceHardwareFacts::for_sm(TargetSm::Sm103a).unwrap()
+            };
+            let kw = emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
+                ChunkRecurrenceBwdSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: RecurrencePlanRequest {
+                        kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                        dtype: MmaDType::Bf16,
+                        decay: DecayKind::PerHead,
+                        delta_rule: false,
+                        batch: 1,
+                        seq_len: t_w as u32,
+                        num_heads: 1,
+                        key_dim: dk_w as u32,
+                        value_dim: dv_w as u32,
+                        conv_width: 0,
+                        has_skip: false,
+                        has_state_in: false,
+                        has_state_out: false,
+                        has_silu: false,
+                        has_bias: false,
+                        accurate: true,
+                        uses_pdl: false,
+                        requested_chunk_size: c_w as u32,
+                        requested_value_block: dv_w as u32,
+                    },
+                },
+                tight_tmem,
+            )
+            .unwrap();
+            assert_eq!(kw.tmem_columns, 64, "dk=256 WY-key slices fit 64 TMEM columns");
+            let rw = run_ptx_grid(
+                &kw.ptx_text,
+                [nc_w as u32, 1],
+                kw.threads_per_block,
+                kw.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_g", ParamVal::Buf(6)),
+                    ("p_dq", ParamVal::Buf(7)),
+                    ("p_dk", ParamVal::Buf(8)),
+                    ("p_dg", ParamVal::Buf(9)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_w as u32)),
+                ],
+                vec![
+                    bf16_bytes(&q_w),
+                    bf16_bytes(&k_w),
+                    bf16_bytes(&vn_w),
+                    bf16_bytes(&do_w),
+                    f32_bytes(&h_exit_w),
+                    f32_bytes(&dhc_w),
+                    f32_bytes(&g_w),
+                    vec![0u8; t_w * dk_w * 2],
+                    vec![0u8; t_w * dk_w * 2],
+                    vec![0u8; t_w * 4],
+                ],
+            );
+            let got_dg_w = read_f32s(&rw.buffers[9]);
+            for i in 0..c_w {
+                assert!(
+                    ((got_dg_w[t0 + i] as f64) - ref_dg_w[i]).abs() < 4e-2,
+                    "ChunkBwdWyKey dk=256 c1 dG[{i}] got={} exp={}",
+                    got_dg_w[t0 + i],
+                    ref_dg_w[i]
+                );
             }
         }
     }

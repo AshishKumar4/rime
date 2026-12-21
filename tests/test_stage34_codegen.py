@@ -1095,18 +1095,20 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
 
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
     # Canonical lowercase swizzle + plan -> emit chunked recurrence round-trip across SMs,
-    # including unpadded T=192 divisor selection (C=64) and asymmetric K/V TMA swizzles.
-    for sm, stage, seq_len, dk, dv, exp_c, exp_swz, exp_vswz in (
-        ("sm_103a", "chunk_intra", 2048, 128, 128, 128, "b128", "b128"),
-        ("sm_103a", "chunk_intra", 192, 128, 128, 64, "b128", "b128"),
-        ("sm_103a", "chunk_intra", 2048, 128, 32, 128, "b128", "b64"),
-        ("sm_103a", "chunk_state", 2048, 128, 8, 128, "b128", "none"),
-        ("sm_103a", "chunk_out", 64, 384, 64, 64, "b128", "b128"),
-        ("sm_90a", "chunk_state", 2048, 64, 96, 128, "b128", "b64"),
-        ("sm_89", "chunk_out", 2048, 64, 64, 64, "none", "none"),
+    # including coherent unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128,
+    # and asymmetric K/V TMA swizzles.
+    for sm, stage, seq_len, dk, dv, req_c, exp_c, exp_swz, exp_vswz in (
+        ("sm_103a", "chunk_intra", 2048, 128, 128, 0, 64, "b128", "b128"),
+        ("sm_103a", "chunk_intra", 2048, 128, 128, 128, 128, "b128", "b128"),
+        ("sm_103a", "chunk_intra", 192, 128, 128, 0, 64, "b128", "b128"),
+        ("sm_103a", "chunk_intra", 2048, 128, 32, 0, 64, "b128", "b64"),
+        ("sm_103a", "chunk_state", 2048, 128, 8, 0, 64, "b128", "none"),
+        ("sm_103a", "chunk_out", 64, 384, 64, 0, 64, "b128", "b128"),
+        ("sm_90a", "chunk_state", 2048, 64, 96, 0, 64, "b128", "b64"),
+        ("sm_89", "chunk_out", 2048, 64, 64, 0, 64, "none", "none"),
     ):
         plan_rec = rime.codegen_plan_recurrence_launch(
-            sm, 2, seq_len, 16, dk, dv, kind=stage, decay="per_key_dim"
+            sm, 2, seq_len, 16, dk, dv, kind=stage, decay="per_key_dim", requested_chunk_size=req_c
         )
         assert plan_rec["chunk_size"] == exp_c
         assert plan_rec["swizzle"] == exp_swz
@@ -1179,6 +1181,88 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     ]
     assert "red.global" not in kernels[-1]["ptx_text"]
     for gen in kernels:
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )
+
+    # Theme #8: Forked/checkpointed state-pool decode, chunked GDN/KDA/SSD backward (`vq=128`
+    # held-sum on Blackwell/Hopper), composable `rows` chains, `top_k_mask`, and chunked prefix scan.
+    pool_plan = rime.codegen_plan_recurrence_launch(
+        "sm_103a", 4, 1, 16, 128, 128, kind="step_pool", decay="per_key_dim", delta_rule=True, uses_pdl=True
+    )
+    assert pool_plan["chunk_size"] == 1 and pool_plan["value_block"] == 128
+
+    bwd_dqdh_plan = rime.codegen_plan_recurrence_launch(
+        "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay="per_head", delta_rule=True, uses_pdl=True
+    )
+    assert bwd_dqdh_plan["chunk_size"] == 64 and bwd_dqdh_plan["value_block"] == 128
+    assert bwd_dqdh_plan["tmem_columns"] >= 64
+
+    bwd_wy_plan = rime.codegen_plan_recurrence_launch(
+        "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True, uses_pdl=True
+    )
+    assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
+    assert bwd_wy_plan["tmem_columns"] == 64
+
+    # Sequence/Mapping RowChain + Clamp validation + large K=100 / 9-side / 5-aux.
+    from types import MappingProxyType
+
+    with pytest.raises(ValueError):
+        rime.codegen_emit_row_chain_ptx("sm_103a", pre_ops="silu")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        rime.codegen_emit_row_chain_ptx("sm_103a", pre_ops=({"op": "clamp", "lo": 2.0, "hi": 1.0},))
+
+    t8_kernels = [
+        rime.codegen_emit_recurrence_step_pool_ptx(
+            "sm_103a", 4, 16, 128, 128, decay="per_key_dim", delta_rule=True, has_skip=True, uses_pdl=True
+        ),
+        rime.codegen_emit_recurrence_chunk_bwd_ptx(
+            "sm_103a", 2, 256, 8, 128, 128, stage="dq_dh", decay="per_head", delta_rule=True, has_state_out=True, uses_pdl=True
+        ),
+        rime.codegen_emit_recurrence_chunk_bwd_ptx(
+            "sm_103a", 2, 256, 8, 128, 128, stage="wy_key", decay="per_head", delta_rule=True, uses_pdl=True
+        ),
+        rime.codegen_emit_row_chain_ptx(
+            "sm_103a",
+            io_dtype="bf16",
+            reduce="rmsnorm",
+            has_weight=True,
+            weight_offset=True,
+            num_sides=2,
+            num_aux_outs=1,
+            pre_ops=(
+                MappingProxyType({"op": "add_side", "index": 0}),
+                MappingProxyType({"op": "tee_aux_out", "index": 0}),
+            ),
+            post_ops=("silu", MappingProxyType({"op": "mul_side", "index": 1})),
+            uses_pdl=True,
+            row_width_hint=2560,
+        ),
+        rime.codegen_emit_row_chain_ptx(
+            "sm_103a",
+            io_dtype="f32",
+            reduce="mean",
+            num_sides=9,
+            num_aux_outs=5,
+            pre_ops=tuple(
+                [{"op": "add_side", "index": i} for i in range(9)]
+                + [{"op": "tee_aux_out", "index": i} for i in range(5)]
+            ),
+            post_ops=("pre_sub_red",),
+            row_width_hint=512,
+        ),
+        rime.codegen_emit_top_k_mask_ptx(
+            "sm_103a", 100, io_dtype="bf16", emit_indices=True, emit_values=True, uses_pdl=True
+        ),
+        rime.codegen_emit_chunked_prefix_scan_ptx(
+            "sm_103a", op="affine", exclusive=False, reverse=False, emit_chunk_totals=True, has_carry_in=True, uses_pdl=True
+        ),
+    ]
+    assert "ld.global.v4.f32" in t8_kernels[0]["ptx_text"]
+    assert "tcgen05.mma" in t8_kernels[1]["ptx_text"]
+    assert "tcgen05.mma" in t8_kernels[2]["ptx_text"]
+    for gen in t8_kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
             == gen["ptx_blake3"]

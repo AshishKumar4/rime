@@ -13,10 +13,10 @@ use crate::codegen::rows::plan::{
     validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
-    ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
-    emit_nvfp4_scale_from_peak, emit_round_to_io_f32, emit_scalar_load_to_f32,
-    emit_scalar_store_from_f32, emit_scale_tile_byte_offset, emit_subwarp_max_u32,
-    finalize_row_kernel, io_to_buffer_dtype,
+    ReduceOp, emit_block_reduce_f32, emit_f32_order_key_u32, emit_gate_act_f32,
+    emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak, emit_round_to_io_f32,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
+    emit_subwarp_max_u32, emit_warp_argmax_key_idx, finalize_row_kernel, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -425,10 +425,10 @@ pub fn emit_router_ptx_with_facts(
     let stride = plan.threads_per_block;
     let warps = plan.warps_per_block;
     let top_k = spec.top_k;
-    let wval_off = plan.reduce_scratch_bytes;
-    let widx_off = wval_off + warps * 4;
-    let cidx_off = widx_off + warps * 4;
-    let cval_off = cidx_off + top_k * 4;
+    let wkey_off = plan.reduce_scratch_bytes;
+    let widx_off = wkey_off + warps * 4;
+    let fr_off = widx_off + warps * 4;
+    let cval_off = fr_off + 8;
 
     let kernel_name = format!(
         "rime_rows_router_k{}_rn{}_cnt{}_{}{}_{}",
@@ -523,9 +523,9 @@ pub fn emit_router_ptx_with_facts(
     body.push(format!("setp.lt.u32 %p_oob, %r_E, {top_k}; @%p_oob bra L_exit;"));
     body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("mov.u64 %rd_smem_tmp, smem_rt; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
-    body.push(format!("add.u32 %r_wv_base, %r_smem_base, {wval_off};"));
+    body.push(format!("add.u32 %r_wk_base, %r_smem_base, {wkey_off};"));
     body.push(format!("add.u32 %r_wi_base, %r_smem_base, {widx_off};"));
-    body.push(format!("add.u32 %r_ci_base, %r_smem_base, {cidx_off};"));
+    body.push(format!("add.u32 %r_fr_base, %r_smem_base, {fr_off};"));
     body.push(format!("add.u32 %r_cv_base, %r_smem_base, {cval_off};"));
 
     body.push("mul.wide.u32 %rd_row_off, %r_row, %r_E; shl.b64 %rd_row_off, %rd_row_off, 2;".into());
@@ -569,51 +569,46 @@ pub fn emit_router_ptx_with_facts(
     body.push("add.u64 %rd_ptr, %rd_sc_row, %rd_off; st.global.f32 [%rd_ptr], %f_v;".into());
     body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rsc; L_rsce: bar.sync 0;"));
 
-    // Iterative top-k selection (NaN-safe, lowest-index tie break).
+    // O(E*K) deterministic top-K selection sharing the exact IEEE-754 order-preserving `u32`
+    // rank key (`NaN > +inf > finite > -inf`, `-0.0 == +0.0`, lowest-index tie break) and
+    // previous-winner `(prev_key, prev_idx)` frontier with `top_k_mask`.
+    body.push("mov.u32 %r_prev_key, 0xffffffff; mov.u32 %r_prev_idx, 0xffffffff;".into());
     body.push("mov.u32 %r_k, 0;".into());
     body.push(format!("L_tk: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_tke;"));
-    body.push("mov.f32 %f_bv, 0fff800000; mov.u32 %r_bi, %r_E; mov.u32 %r_e, %r_tid;".into());
+    body.push("setp.gt.u32 %p_has_prev, %r_k, 0;".into());
+    body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff; mov.u32 %r_e, %r_tid;".into());
     body.push("L_scan: setp.ge.u32 %p_d, %r_e, %r_E; @%p_d bra L_scane;".into());
-    // Skip experts already chosen in smem_cidx[0..k].
-    body.push("mov.u32 %r_p, 0;".into());
-    body.push("L_chk: setp.ge.u32 %p_pd, %r_p, %r_k; @%p_pd bra L_chke;".into());
-    body.push("shl.b32 %r_soff, %r_p, 2; add.u32 %r_saddr, %r_ci_base, %r_soff; ld.shared.u32 %r_prev, [%r_saddr];".into());
-    body.push("setp.eq.u32 %p_hit, %r_prev, %r_e; @%p_hit bra L_scann;".into());
-    body.push("add.u32 %r_p, %r_p, 1; bra L_chk; L_chke:".into());
     body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_sc_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
-    // NaN ranks above every number (`lax.top_k` order).
-    body.push("setp.nan.f32 %p_nan, %f_v, %f_v; selp.f32 %f_rv, 0f7f800000, %f_v, %p_nan;".into());
-    body.push("setp.gt.f32 %p_gt, %f_rv, %f_bv; setp.eq.f32 %p_eq, %f_rv, %f_bv; setp.lt.u32 %p_lt, %r_e, %r_bi;".into());
-    body.push("and.pred %p_eq, %p_eq, %p_lt; or.pred %p_gt, %p_gt, %p_eq;".into());
-    body.push("selp.f32 %f_bv, %f_rv, %f_bv, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt;".into());
+    emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+    body.push("@!%p_has_prev bra L_elig_ok;".into());
+    body.push("setp.lt.u32 %p_elig, %r_key, %r_prev_key; setp.eq.u32 %p_eq, %r_key, %r_prev_key; setp.gt.u32 %p_lti, %r_e, %r_prev_idx;".into());
+    body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_elig, %p_elig, %p_eq; @!%p_elig bra L_scann;".into());
+    body.push("L_elig_ok:".into());
+    body.push("setp.gt.u32 %p_gt, %r_key, %r_bk; setp.eq.u32 %p_eq, %r_key, %r_bk; setp.lt.u32 %p_lti, %r_e, %r_bi;".into());
+    body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
+    body.push("selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt;".into());
     body.push(format!("L_scann: add.u32 %r_e, %r_e, {stride}; bra L_scan; L_scane:"));
 
-    // Warp-butterfly argmax `(f_bv, r_bi)`.
-    for delta in [16u32, 8, 4, 2, 1] {
-        body.push(format!("mov.b32 %b_shfl_in, %f_bv; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %f_ov, %b_shfl_out;"));
-        body.push(format!("mov.b32 %b_shfl_in, %r_bi; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %r_oi, %b_shfl_out;"));
-        body.push("setp.gt.f32 %p_gt, %f_ov, %f_bv; setp.eq.f32 %p_eq, %f_ov, %f_bv; setp.lt.u32 %p_lt, %r_oi, %r_bi;".into());
-        body.push("and.pred %p_eq, %p_eq, %p_lt; or.pred %p_gt, %p_gt, %p_eq;".into());
-        body.push("selp.f32 %f_bv, %f_ov, %f_bv, %p_gt; selp.u32 %r_bi, %r_oi, %r_bi, %p_gt;".into());
-    }
+    // Shared warp-butterfly argmax over `(r_bk, r_bi)`.
+    emit_warp_argmax_key_idx(&mut body, "%r_bk", "%r_bi", "%r_ok", "%r_oi");
     body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_w0r;".into());
-    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_wv_base, %r_soff; st.shared.f32 [%r_saddr], %f_bv;".into());
+    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_wk_base, %r_soff; st.shared.u32 [%r_saddr], %r_bk;".into());
     body.push("add.u32 %r_saddr, %r_wi_base, %r_soff; st.shared.u32 [%r_saddr], %r_bi;".into());
     body.push("L_w0r: bar.sync 0; setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_tkn;".into());
-    body.push("mov.f32 %f_bv, 0fff800000; mov.u32 %r_bi, %r_E; mov.u32 %r_p, 0;".into());
+    body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff; mov.u32 %r_p, 0;".into());
     body.push(format!("L_wr: setp.ge.u32 %p_pd, %r_p, {warps}; @%p_pd bra L_wre;"));
-    body.push("shl.b32 %r_soff, %r_p, 2; add.u32 %r_saddr, %r_wv_base, %r_soff; ld.shared.f32 %f_ov, [%r_saddr];".into());
+    body.push("shl.b32 %r_soff, %r_p, 2; add.u32 %r_saddr, %r_wk_base, %r_soff; ld.shared.u32 %r_ok, [%r_saddr];".into());
     body.push("add.u32 %r_saddr, %r_wi_base, %r_soff; ld.shared.u32 %r_oi, [%r_saddr];".into());
-    body.push("setp.gt.f32 %p_gt, %f_ov, %f_bv; setp.eq.f32 %p_eq, %f_ov, %f_bv; setp.lt.u32 %p_lt, %r_oi, %r_bi;".into());
-    body.push("and.pred %p_eq, %p_eq, %p_lt; or.pred %p_gt, %p_gt, %p_eq;".into());
-    body.push("selp.f32 %f_bv, %f_ov, %f_bv, %p_gt; selp.u32 %r_bi, %r_oi, %r_bi, %p_gt;".into());
+    body.push("setp.gt.u32 %p_gt, %r_ok, %r_bk; setp.eq.u32 %p_eq, %r_ok, %r_bk; setp.lt.u32 %p_lti, %r_oi, %r_bi;".into());
+    body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
+    body.push("selp.u32 %r_bk, %r_ok, %r_bk, %p_gt; selp.u32 %r_bi, %r_oi, %r_bi, %p_gt;".into());
     body.push("add.u32 %r_p, %r_p, 1; bra L_wr; L_wre:".into());
 
-    // Record chosen expert index & value (logit if renormalizing, else score) in SMEM + global indices.
-    // Guard `%r_bi < %r_E` so degenerate `E < top_k` calls never read/write out of bounds.
-    body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_ci_base, %r_soff; st.shared.u32 [%r_saddr], %r_bi;".into());
+    // Publish frontier + record chosen expert index & original value (logit if renormalizing, else score).
+    body.push("st.shared.u32 [%r_fr_base], %r_bk; st.shared.u32 [%r_fr_base + 4], %r_bi;".into());
+    body.push("shl.b32 %r_soff, %r_k, 2;".into());
     body.push("mul.wide.u32 %rd_off, %r_k, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off; st.global.u32 [%rd_ptr], %r_bi;".into());
-    body.push("mov.f32 %f_v, 0f00000000; setp.lt.u32 %p_lt, %r_bi, %r_E; @!%p_lt bra L_tkn_store;".into());
+    body.push("mov.f32 %f_v, 0f00000000; setp.lt.u32 %p_lti, %r_bi, %r_E; @!%p_lti bra L_tkn_store;".into());
     body.push("mul.wide.u32 %rd_off, %r_bi, 4;".into());
     if spec.renormalize {
         body.push("add.u64 %rd_ptr, %rd_log_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
@@ -624,7 +619,7 @@ pub fn emit_router_ptx_with_facts(
         body.push("add.u64 %rd_ptr, %rd_cnt, %rd_off; ld.global.u32 %r_oi, [%rd_ptr]; add.u32 %r_oi, %r_oi, 1; st.global.u32 [%rd_ptr], %r_oi;".into());
     }
     body.push("L_tkn_store: add.u32 %r_saddr, %r_cv_base, %r_soff; st.shared.f32 [%r_saddr], %f_v;".into());
-    body.push("L_tkn: bar.sync 0; add.u32 %r_k, %r_k, 1; bra L_tk; L_tke:".into());
+    body.push("L_tkn: bar.sync 0; ld.shared.u32 %r_prev_key, [%r_fr_base]; ld.shared.u32 %r_prev_idx, [%r_fr_base + 4]; add.u32 %r_k, %r_k, 1; bra L_tk; L_tke:".into());
 
     // Thread 0 writes chosen weights (renormalizing softmax over chosen logits when requested).
     body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
@@ -664,11 +659,11 @@ pub fn emit_router_ptx_with_facts(
     body.push("ret;".into());
 
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_rv", "%f_rmax", "%f_rsum", "%f_inv", "%f_bv", "%f_ov", "%f_shfl", "%f_wacc"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_E", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_wv_base", "%r_wi_base", "%r_ci_base", "%r_cv_base", "%r_e", "%r_k", "%r_p", "%r_bi", "%r_oi", "%r_prev", "%r_soff", "%r_saddr"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_ok_c", "%f_rmax", "%f_rsum", "%f_inv", "%f_shfl", "%f_wacc"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_E", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_wk_base", "%r_wi_base", "%r_fr_base", "%r_cv_base", "%r_e", "%r_k", "%r_p", "%r_prev_key", "%r_prev_idx", "%r_key", "%r_bk", "%r_bi", "%r_ok", "%r_oi", "%r_ok_pos", "%r_ok_neg", "%r_soff", "%r_saddr"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_log", "%rd_w", "%rd_idx", "%rd_sc", "%rd_cnt", "%rd_smem_tmp", "%rd_row_off", "%rd_k_off", "%rd_log_row", "%rd_sc_row", "%rd_w_row", "%rd_idx_row", "%rd_off", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d", "%p_pd", "%p_hit", "%p_nan", "%p_gt", "%p_eq", "%p_lt", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d", "%p_pd", "%p_has_prev", "%p_elig", "%p_ok_nan", "%p_ok_sign", "%p_gt", "%p_eq", "%p_lti", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"]),
     ];
 
     finalize_row_kernel(

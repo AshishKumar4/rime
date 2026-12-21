@@ -1181,8 +1181,172 @@ theorem validate_block_quant_spec_sound
         | Err _ => trivial
         | Ok t => exact ⟨by simp, by simp, by simp, by simp, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2⟩
 
-/-- `validate_router_spec` never panics and certifies PDL, `top_k ∈ [1, 64]`,
-128B-aligned extra SMEM holding `warps * 8 + top_k * 8` bytes, and `RowPlanOk`. -/
+private theorem rows_spec_bind_prod2 {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
+    {P : α × β → Prop} {Q : γ → Prop}
+    (hx : x ⦃ P ⦄) (hf : ∀ a b, P (a, b) → f a b ⦃ Q ⦄) :
+    (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
+  WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
+
+/-- Shared checked SMEM workspace planner proof for `RouterSpec` (`needs_chosen_table = true`)
+and `TopKMaskSpec` (`needs_chosen_table = false`), certifying PDL, `top_k >= 1`, 128B-aligned
+extra SMEM holding warp scratch + 8B frontier + optional `top_k * 4` chosen-value table, and
+`RowPlanOk` (zero artificial `K = 64` ceiling). -/
+private theorem validate_topk_workspace_plan_spec
+    (top_k : Std.U32) (needs_chosen_table uses_pdl : Bool) (requested_threads : Std.U32)
+    (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.validate_topk_workspace_plan top_k needs_chosen_table uses_pdl requested_threads facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        (uses_pdl = true → facts.supports_pdl = true) ∧
+        1 ≤ top_k.val ∧
+        p.warps_per_block.val * 8 + (if needs_chosen_table = true then top_k.val * 4 + 8 else 8) ≤ p.stage_smem_bytes.val ∧
+        RowPlanOk p facts ⦄ := by
+  unfold codegen.rows.plan.validate_topk_workspace_plan
+  by_cases hfail : uses_pdl = true ∧ facts.supports_pdl = false
+  · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  rw [pdl_ite_eq uses_pdl facts.supports_pdl _ _ hfail]
+  simp only [pdl_imp_true hfail, true_and]
+  by_cases h0 : top_k = 0#u32
+  · simp only [h0, ↓reduceIte, WP.spec_ok]
+  · simp only [h0, ↓reduceIte]
+    have hlo : 1 ≤ top_k.val := by scalar_tac
+    have hreq : (if requested_threads = 0#u32 then ok 128#u32 else ok requested_threads) ⦃ _ => True ⦄ := by
+      split_ifs <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hreq
+    intro requested _
+    step as ⟨rp, hrp⟩
+    cases rp with
+    | Err _ => simp only [WP.spec_ok]
+    | Ok p =>
+      obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, _, _, _, _, _⟩ := hrp
+      simp only [lift, bind_ok]
+      cases hm0 : U32.checked_mul p.warps_per_block 8#u32 with
+      | none => simp only [WP.spec_ok]
+      | some v =>
+        have hv : v.val = p.warps_per_block.val * 8 := by
+          have h8v : (8#u32).val = 8 := rfl
+          rw [u32_checked_mul_some_rows hm0, h8v]
+        cases needs_chosen_table
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases ha1 : U32.checked_add v 8#u32 with
+          | none => simp only [WP.spec_ok]
+          | some v1 =>
+            have hv1 : v1.val = v.val + 8 := by
+              have h8v : (8#u32).val = 8 := rfl
+              rw [u32_checked_add_some_rows ha1, h8v]
+            apply WP.spec_bind (checked_align_up_spec v1 128#u32)
+            intro o2 ho2
+            cases o2 with
+            | none => dsimp only; simp only [WP.spec_ok]
+            | some v2 =>
+              dsimp only
+              have hv2_ge : v1.val ≤ v2.val := ho2.2.2.1
+              have hv2_mod : v2.val % 128 = 0 := ho2.2.2.2.2
+              cases ha3 : U32.checked_add p.reduce_scratch_bytes v2 with
+              | none => dsimp only; simp only [WP.spec_ok]
+              | some v3 =>
+                dsimp only
+                have hv3 := u32_checked_add_some_rows ha3
+                by_cases hgt : v3 > facts.max_smem_bytes
+                · simp only [hgt, ↓reduceIte, WP.spec_ok]
+                · simp only [hgt, ↓reduceIte]
+                  have hv3_le : v3.val ≤ facts.max_smem_bytes.val := by scalar_tac
+                  step as ⟨i, _⟩
+                  have hfits :
+                      (if v3 ≤ i then
+                        if p.threads_per_block ≤ 512#u32 then do
+                          let i1 ← p.threads_per_block * 2#u32
+                          ok (decide (i1 ≤ facts.resident_threads))
+                        else ok false
+                      else ok false) ⦃ _ => True ⦄ := by
+                    by_cases h1f : v3 ≤ i
+                    · simp only [h1f, ↓reduceIte]
+                      by_cases h2f : p.threads_per_block ≤ 512#u32
+                      · simp only [h2f, ↓reduceIte]
+                        have h2_fit : p.threads_per_block.val * 2 ≤ U32.max := by
+                          have : p.threads_per_block.val ≤ 512 := by scalar_tac
+                          rw [U32.max_eq]; omega
+                        step as ⟨i1, _⟩
+                      · simp only [h2f, ↓reduceIte, WP.spec_ok]
+                    · simp only [h1f, ↓reduceIte, WP.spec_ok]
+                  apply WP.spec_bind hfits
+                  intro fits_two _
+                  cases fits_two
+                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
+                    exact ⟨hlo, by omega,
+                      ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hv2_mod, hv3, by omega, hv3_le, Or.inl rfl⟩⟩
+                  · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
+                    exact ⟨hlo, by omega,
+                      ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hv2_mod, hv3, by omega, hv3_le, Or.inr rfl⟩⟩
+        · simp only [↓reduceIte]
+          cases hm1 : U32.checked_mul top_k 4#u32 with
+          | none => dsimp only; simp only [WP.spec_ok]
+          | some v1 =>
+            dsimp only
+            have hv1 : v1.val = top_k.val * 4 := by
+              have h4v : (4#u32).val = 4 := rfl
+              rw [u32_checked_mul_some_rows hm1, h4v]
+            cases ha2 : U32.checked_add v1 8#u32 with
+            | none => dsimp only; simp only [WP.spec_ok]
+            | some v2 =>
+              dsimp only
+              have hv2 : v2.val = v1.val + 8 := by
+                have h8v : (8#u32).val = 8 := rfl
+                rw [u32_checked_add_some_rows ha2, h8v]
+              cases ha3 : U32.checked_add v v2 with
+              | none => dsimp only; simp only [WP.spec_ok]
+              | some v3 =>
+                dsimp only
+                have hv3 := u32_checked_add_some_rows ha3
+                apply WP.spec_bind (checked_align_up_spec v3 128#u32)
+                intro o4 ho4
+                cases o4 with
+                | none => dsimp only; simp only [WP.spec_ok]
+                | some v4 =>
+                  dsimp only
+                  have hv4_ge : v3.val ≤ v4.val := ho4.2.2.1
+                  have hv4_mod : v4.val % 128 = 0 := ho4.2.2.2.2
+                  cases ha5 : U32.checked_add p.reduce_scratch_bytes v4 with
+                  | none => dsimp only; simp only [WP.spec_ok]
+                  | some v5 =>
+                    dsimp only
+                    have hv5 := u32_checked_add_some_rows ha5
+                    by_cases hgt : v5 > facts.max_smem_bytes
+                    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+                    · simp only [hgt, ↓reduceIte]
+                      have hv5_le : v5.val ≤ facts.max_smem_bytes.val := by scalar_tac
+                      step as ⟨i, _⟩
+                      have hfits :
+                          (if v5 ≤ i then
+                            if p.threads_per_block ≤ 512#u32 then do
+                              let i1 ← p.threads_per_block * 2#u32
+                              ok (decide (i1 ≤ facts.resident_threads))
+                            else ok false
+                          else ok false) ⦃ _ => True ⦄ := by
+                        by_cases h1f : v5 ≤ i
+                        · simp only [h1f, ↓reduceIte]
+                          by_cases h2f : p.threads_per_block ≤ 512#u32
+                          · simp only [h2f, ↓reduceIte]
+                            have h2_fit : p.threads_per_block.val * 2 ≤ U32.max := by
+                              have : p.threads_per_block.val ≤ 512 := by scalar_tac
+                              rw [U32.max_eq]; omega
+                            step as ⟨i1, _⟩
+                          · simp only [h2f, ↓reduceIte, WP.spec_ok]
+                        · simp only [h1f, ↓reduceIte, WP.spec_ok]
+                      apply WP.spec_bind hfits
+                      intro fits_two _
+                      cases fits_two
+                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
+                        exact ⟨hlo, by omega,
+                          ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hv4_mod, hv5, by omega, hv5_le, Or.inl rfl⟩⟩
+                      · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
+                        exact ⟨hlo, by omega,
+                          ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hv4_mod, hv5, by omega, hv5_le, Or.inr rfl⟩⟩
+
+/-- `validate_router_spec` never panics and certifies PDL, `top_k >= 1`, 128B-aligned extra
+SMEM holding `warps * 8 + top_k * 4 + 8` bytes (warp scratch + 8B frontier + chosen values),
+and `RowPlanOk` (SMEM-derived capacity, zero artificial `K = 64` ceiling). -/
 theorem validate_router_spec_sound
     (spec : codegen.rows.plan.RouterSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
     codegen.rows.plan.validate_router_spec spec facts ⦃ r =>
@@ -1190,68 +1354,16 @@ theorem validate_router_spec_sound
       | .Err _ => True
       | .Ok p =>
         (spec.uses_pdl = true → facts.supports_pdl = true) ∧
-        1 ≤ spec.top_k.val ∧ spec.top_k.val ≤ 64 ∧
-        p.warps_per_block.val * 8 + spec.top_k.val * 8 ≤ p.stage_smem_bytes.val ∧
+        1 ≤ spec.top_k.val ∧
+        p.warps_per_block.val * 8 + spec.top_k.val * 4 + 8 ≤ p.stage_smem_bytes.val ∧
         RowPlanOk p facts ⦄ := by
   unfold codegen.rows.plan.validate_router_spec
-  by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
-  · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
-  simp only [pdl_imp_true hfail, true_and]
-  by_cases h0 : spec.top_k = 0#u32
-  · simp only [h0, ↓reduceIte, WP.spec_ok]
-  · simp only [h0, ↓reduceIte]
-    by_cases h64 : spec.top_k > 64#u32
-    · simp only [h64, ↓reduceIte, WP.spec_ok]
-    · simp only [h64, ↓reduceIte]
-      have hlo : 1 ≤ spec.top_k.val := by scalar_tac
-      have hhi : spec.top_k.val ≤ 64 := by scalar_tac
-      have hbody : ∀ (req : U32),
-          (do
-            let r ← codegen.rows.plan.derive_row_launch_plan codegen.reduction.ReductionIoDType.F32 0#u32 0#u32 false req facts
-            match r with
-            | core.result.Result.Ok p =>
-              let i ← p.warps_per_block * 8#u32
-              let i1 ← spec.top_k * 8#u32
-              let i2 ← i + i1
-              let extra ← codegen.ir.align_up i2 128#u32
-              let total ← p.reduce_scratch_bytes + extra
-              if total > facts.max_smem_bytes then
-                ok (core.result.Result.Err codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
-              else
-                ok (core.result.Result.Ok { p with stage_smem_bytes := extra, total_smem_bytes := total })
-            | core.result.Result.Err _ => ok r) ⦃ r =>
-            match r with
-            | .Err _ => True
-            | .Ok p =>
-              1 ≤ spec.top_k.val ∧ spec.top_k.val ≤ 64 ∧
-              p.warps_per_block.val * 8 + spec.top_k.val * 8 ≤ p.stage_smem_bytes.val ∧
-              RowPlanOk p facts ⦄ := by
-        intro req
-        step as ⟨rp, hrp⟩
-        cases rp with
-        | Err _ => simp only [WP.spec_ok]
-        | Ok p =>
-          obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, _, _, _, h14, h15⟩ := hrp
-          step as ⟨i, hi⟩
-          step as ⟨i1, hi1⟩
-          have hi2_fit : i.val + i1.val ≤ U32.max := by rw [U32.max_eq]; omega
-          step as ⟨i2, hi2⟩
-          have hi2_le : i2.val ≤ 4096 := by omega
-          step as ⟨extra, hex_mod, hex_ge, hex_le⟩
-          have htot_fit : p.reduce_scratch_bytes.val + extra.val ≤ U32.max := by
-            rw [U32.max_eq]; omega
-          step as ⟨total, htot⟩
-          by_cases hgt : total > facts.max_smem_bytes
-          · simp only [hgt, ↓reduceIte, WP.spec_ok]
-          · simp only [hgt, ↓reduceIte, WP.spec_ok]
-            have htot_smem : total.val ≤ facts.max_smem_bytes.val := by scalar_tac
-            dsimp only [RowPlanOk]
-            exact ⟨hlo, hhi, by omega,
-              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hex_mod, htot, by omega, htot_smem, h15⟩⟩
-      by_cases ht0 : spec.threads_per_block = 0#u32 <;> simp only [ht0, ↓reduceIte, bind_ok]
-      · exact hbody 128#u32
-      · exact hbody spec.threads_per_block
+  apply WP.spec_mono
+    (validate_topk_workspace_plan_spec spec.top_k true spec.uses_pdl spec.threads_per_block facts)
+  intro r hr
+  cases r with
+  | Err _ => trivial
+  | Ok p => exact ⟨hr.1, hr.2.1, by simp only [↓reduceIte] at hr; omega, hr.2.2.2⟩
 
 /-- `validate_gather_row_spec` never panics and certifies PDL, `routes >= 1`, SMEM-derived route
 and optional weight table capacity fitting `facts.max_smem_bytes`, `GatherDot` legality, and
@@ -1427,5 +1539,217 @@ theorem validate_gather_row_spec_sound
             have hwf : spec.has_weights = false := Bool.eq_false_iff.mpr hw
             have hif : spec.has_initial = false := Bool.eq_false_iff.mpr hi
             exact ⟨hlo, hr.1, hr.2.1, fun _ => ⟨hwf, hif⟩, hr.2.2⟩
+
+/-- Extra normalization pointer parameters (`p_w`, `p_b`) added by a `RowChainReduce`. -/
+def rowChainExtraNormParams (reduce : codegen.rows.plan.RowChainReduce) : Nat :=
+  match reduce with
+  | .RmsNorm true _ => 1
+  | .LayerNorm true true => 2
+  | .LayerNorm true false => 1
+  | .LayerNorm false true => 1
+  | _ => 0
+
+/-- `validate_row_chain_spec` never panics and certifies PDL, valid `RmsNorm` weight-offset
+config, joint ABI parameter count `4 + extra_norm + num_sides + num_aux_outs <= 255` (zero
+artificial 8-side or 4-aux cap), and `RowPlanOk` (with zero static row-width cap). -/
+theorem validate_row_chain_spec_sound
+    (spec : codegen.rows.plan.RowChainSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.validate_row_chain_spec spec facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        (spec.uses_pdl = true → facts.supports_pdl = true) ∧
+        spec.reduce ≠ .RmsNorm false true ∧
+        4 + rowChainExtraNormParams spec.reduce + spec.num_sides.val + spec.num_aux_outs.val ≤ 255 ∧
+        RowPlanOk p facts ⦄ := by
+  unfold codegen.rows.plan.validate_row_chain_spec
+  by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
+  · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
+  simp only [pdl_imp_true hfail, true_and]
+  have hrcr :
+      (match spec.reduce with
+       | .None => ok (codegen.rows.plan.RowChainReduce.None, false)
+       | .Sum => ok (codegen.rows.plan.RowChainReduce.Sum, false)
+       | .Max => ok (codegen.rows.plan.RowChainReduce.Max, false)
+       | .Mean => ok (codegen.rows.plan.RowChainReduce.Mean, false)
+       | .RmsNorm b1 b2 => do
+           let b3 ← if b1 = true then ok false else if b2 = true then ok true else ok false
+           ok (spec.reduce, b3)
+       | .LayerNorm _ _ => ok (spec.reduce, false)
+       | .Softmax => ok (codegen.rows.plan.RowChainReduce.Softmax, false)) ⦃ p =>
+        p.1 = spec.reduce ∧ (p.2 = false → spec.reduce ≠ .RmsNorm false true) ⦄ := by
+    cases hr : spec.reduce with
+    | RmsNorm b1 b2 =>
+      cases b1 <;> cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+      · exact ⟨trivial, fun _ h => by cases h⟩
+      · exact ⟨trivial, fun h => by cases h⟩
+      · exact ⟨trivial, fun _ h => by cases h⟩
+      · exact ⟨trivial, fun _ h => by cases h⟩
+    | _ => simp only [WP.spec_ok]; exact ⟨trivial, fun _ h => by cases h⟩
+  apply rows_spec_bind_prod2 hrcr
+  intro rcr b ⟨hrcr_eq, hb_ok⟩
+  cases b
+  · rw [ite_eq_right Bool.false_ne_true]
+    dsimp only at hrcr_eq hb_ok
+    have hne : spec.reduce ≠ .RmsNorm false true := hb_ok rfl
+    rw [hrcr_eq]
+    have hextra :
+        (match spec.reduce with
+         | .None => ok 0#u32
+         | .Sum => ok 0#u32
+         | .Max => ok 0#u32
+         | .Mean => ok 0#u32
+         | .RmsNorm b1 _ => if b1 = true then ok 1#u32 else ok 0#u32
+         | .LayerNorm b1 b2 =>
+             if b1 = true then if b2 = true then ok 2#u32 else ok 1#u32
+             else if b2 = true then ok 1#u32 else ok 0#u32
+         | .Softmax => ok 0#u32) ⦃ e =>
+          e.val = rowChainExtraNormParams spec.reduce ∧ e.val ≤ 2 ⦄ := by
+      cases spec.reduce with
+      | RmsNorm b1 b2 =>
+        cases b1 <;> simp only [rowChainExtraNormParams, Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
+      | LayerNorm b1 b2 =>
+        cases b1 <;> cases b2 <;> simp only [rowChainExtraNormParams, Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
+      | _ => simp only [rowChainExtraNormParams, WP.spec_ok]; decide
+    apply WP.spec_bind hextra
+    intro extra_norm_params ⟨hex_eq, hex_le⟩
+    have h4v : (4#u32).val = 4 := rfl
+    have h4_fit : (4#u32).val + extra_norm_params.val ≤ U32.max := by
+      rw [U32.max_eq]; omega
+    step as ⟨base_params, hbp⟩
+    simp only [lift, bind_ok]
+    cases ha0 : U32.checked_add base_params spec.num_sides with
+    | none => dsimp only; simp only [WP.spec_ok]
+    | some v =>
+      dsimp only
+      have hv := u32_checked_add_some_rows ha0
+      cases ha1 : U32.checked_add v spec.num_aux_outs with
+      | none => dsimp only; simp only [WP.spec_ok]
+      | some v1 =>
+        dsimp only
+        have hv1 := u32_checked_add_some_rows ha1
+        by_cases hgt : v1 > codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS
+        · simp only [hgt, ↓reduceIte, WP.spec_ok]
+        · simp only [hgt, ↓reduceIte]
+          have hcap : 4 + rowChainExtraNormParams spec.reduce + spec.num_sides.val + spec.num_aux_outs.val ≤ 255 := by
+            have hv1_le : v1.val ≤ 255 := by
+              simp only [codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS] at hgt; scalar_tac
+            omega
+          have hred :
+              (match spec.reduce with
+               | .None => ok true | .Sum => ok false | .Max => ok false | .Mean => ok false
+               | .RmsNorm _ _ => ok false | .LayerNorm _ _ => ok false | .Softmax => ok false) ⦃ _ => True ⦄ := by
+            cases spec.reduce <;> simp only [WP.spec_ok]
+          apply WP.spec_bind hred
+          intro b1 _
+          cases b1
+          · rw [ite_eq_right Bool.false_ne_true]
+            have hdt :
+                (match spec.io_dtype with
+                 | .F32 => ok (codegen.reduction.ReductionIoDType.F32, true)
+                 | .Bf16 => ok (codegen.reduction.ReductionIoDType.Bf16, false)
+                 | .F16 => ok (codegen.reduction.ReductionIoDType.F16, false)) ⦃ _ => True ⦄ := by
+              cases spec.io_dtype <;> simp only [WP.spec_ok]
+            apply rows_spec_bind_prod2 hdt
+            intro rid b2 _
+            have hsr : (if b2 = true then ok 1#u32 else ok 2#u32) ⦃ _ => True ⦄ := by
+              cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            apply WP.spec_bind hsr
+            intro staged_rows _
+            apply WP.spec_mono (derive_row_launch_plan_spec rid spec.row_width_hint staged_rows false spec.threads_per_block facts)
+            intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hne, hcap, hr⟩
+          · rw [ite_eq_left rfl]
+            have hreq : (if spec.threads_per_block = 0#u32 then ok 128#u32 else ok spec.threads_per_block) ⦃ _ => True ⦄ := by
+              split_ifs <;> simp only [WP.spec_ok]
+            apply WP.spec_bind hreq
+            intro requested _
+            apply WP.spec_mono (derive_row_launch_plan_spec spec.io_dtype spec.row_width_hint 0#u32 false requested facts)
+            intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨hne, hcap, hr⟩
+  · rw [ite_eq_left rfl, WP.spec_ok]; trivial
+
+/-- `validate_top_k_mask_spec` never panics and certifies PDL, `top_k >= 1`, 128B-aligned extra
+SMEM holding `warps * 8 + 8` bytes (warp scratch + 8B frontier for O(V*K) selection + O(V) mask),
+and `RowPlanOk` (zero artificial `K = 64` ceiling). -/
+theorem validate_top_k_mask_spec_sound
+    (spec : codegen.rows.plan.TopKMaskSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.validate_top_k_mask_spec spec facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        (spec.uses_pdl = true → facts.supports_pdl = true) ∧
+        1 ≤ spec.top_k.val ∧
+        p.warps_per_block.val * 8 + 8 ≤ p.stage_smem_bytes.val ∧
+        RowPlanOk p facts ⦄ := by
+  unfold codegen.rows.plan.validate_top_k_mask_spec
+  apply WP.spec_mono
+    (validate_topk_workspace_plan_spec spec.top_k false spec.uses_pdl spec.threads_per_block facts)
+  intro r hr
+  cases r with
+  | Err _ => trivial
+  | Ok p => exact ⟨hr.1, hr.2.1, by simp only [Bool.false_eq_true, ↓reduceIte] at hr; omega, hr.2.2.2⟩
+
+/-- `validate_chunked_prefix_scan_spec` never panics and certifies PDL,
+128B-aligned per-warp prefix SMEM holding `warps * 8` bytes, and `RowPlanOk`. -/
+theorem validate_chunked_prefix_scan_spec_sound
+    (spec : codegen.rows.plan.ChunkedPrefixScanSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    codegen.rows.plan.validate_chunked_prefix_scan_spec spec facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        (spec.uses_pdl = true → facts.supports_pdl = true) ∧
+        p.warps_per_block.val * 8 ≤ p.stage_smem_bytes.val ∧
+        RowPlanOk p facts ⦄ := by
+  unfold codegen.rows.plan.validate_chunked_prefix_scan_spec
+  by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
+  · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
+  simp only [pdl_imp_true hfail, true_and]
+  have hreq : (if spec.threads_per_block = 0#u32 then ok 256#u32 else ok spec.threads_per_block) ⦃ _ => True ⦄ := by
+    split_ifs <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hreq
+  intro requested _
+  step as ⟨rp, hrp⟩
+  cases rp with
+  | Err _ => simp only [WP.spec_ok]
+  | Ok p =>
+    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, _, _, _, _, _⟩ := hrp
+    step as ⟨i, hi⟩
+    have hi_le : i.val ≤ 4096 := by omega
+    step as ⟨extra, hex_mod, hex_ge, hex_le⟩
+    have htot_fit : p.reduce_scratch_bytes.val + extra.val ≤ U32.max := by
+      rw [U32.max_eq]; omega
+    step as ⟨total, htot⟩
+    by_cases hgt : total > facts.max_smem_bytes
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+    · simp only [hgt, ↓reduceIte]
+      have htot_smem : total.val ≤ facts.max_smem_bytes.val := by scalar_tac
+      step as ⟨i1, _⟩
+      have hfits :
+          (if total ≤ i1 then
+            if p.threads_per_block ≤ 512#u32 then do
+              let i2 ← p.threads_per_block * 2#u32
+              ok (decide (i2 ≤ facts.resident_threads))
+            else ok false
+          else ok false) ⦃ _ => True ⦄ := by
+        by_cases h1f : total ≤ i1
+        · simp only [h1f, ↓reduceIte]
+          by_cases h2f : p.threads_per_block ≤ 512#u32
+          · simp only [h2f, ↓reduceIte]
+            have h2_fit : p.threads_per_block.val * 2 ≤ U32.max := by
+              have : p.threads_per_block.val ≤ 512 := by scalar_tac
+              rw [U32.max_eq]; omega
+            step as ⟨i2, _⟩
+          · simp only [h2f, ↓reduceIte, WP.spec_ok]
+        · simp only [h1f, ↓reduceIte, WP.spec_ok]
+      apply WP.spec_bind hfits
+      intro fits_two _
+      cases fits_two
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
+        exact ⟨by omega,
+          ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hex_mod, htot, by omega, htot_smem, Or.inl rfl⟩⟩
+      · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
+        exact ⟨by omega,
+          ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, hex_mod, htot, by omega, htot_smem, Or.inr rfl⟩⟩
 
 end Rime.Ptx

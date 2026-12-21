@@ -233,6 +233,8 @@ pub enum GridDimRule {
     EqArgDim { arg: u8, dim: u8 },
     CeilDivArgDim { arg: u8, dim: u8, div: u32, mul: u32 },
     EqRetDim { ret: u8, dim: u8 },
+    /// Clamped tile grid `min(ceil(arg[arg].dim[dim] / div) * mul, max)` for grid-strided kernels.
+    CeilDivArgDimClamped { arg: u8, dim: u8, div: u32, mul: u32, max: u32 },
 }
 
 /// Explicit buffer aliasing permission between operand `arg_index` and result `ret_index`.
@@ -492,6 +494,11 @@ impl FormalKernelAbi {
                         return Err("GridDimRule::EqRetDim out of range".into());
                     }
                 }
+                GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
+                    if arg >= n_args || dim >= 4 || div == 0 || mul == 0 || max == 0 {
+                        return Err("GridDimRule::CeilDivArgDimClamped out of range".into());
+                    }
+                }
             }
         }
         Ok(())
@@ -632,6 +639,14 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                 out.push(3);
                 out.push(ret);
                 out.push(dim);
+            }
+            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
+                out.push(4);
+                out.push(arg);
+                out.push(dim);
+                out.extend_from_slice(&div.to_le_bytes());
+                out.extend_from_slice(&mul.to_le_bytes());
+                out.extend_from_slice(&max.to_le_bytes());
             }
         }
     }
@@ -883,6 +898,13 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             3 => GridDimRule::EqRetDim {
                 ret: cur.read_u8()?,
                 dim: cur.read_u8()?,
+            },
+            4 => GridDimRule::CeilDivArgDimClamped {
+                arg: cur.read_u8()?,
+                dim: cur.read_u8()?,
+                div: cur.read_u32()?,
+                mul: cur.read_u32()?,
+                max: cur.read_u32()?,
             },
             tag => return Err(format!("unknown GridDimRule tag {tag}")),
         };
@@ -1577,6 +1599,13 @@ pub fn validate_stage4_launch_against_abi(
                     .ok_or_else(|| format!("grid[{axis}] overflow"))?
             }
             GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
+            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
+                let base = arg_contracts[arg as usize].dims[dim as usize];
+                base.div_ceil(u64::from(div))
+                    .checked_mul(u64::from(mul))
+                    .ok_or_else(|| format!("grid[{axis}] overflow"))?
+                    .min(u64::from(max))
+            }
         };
         if u64::from(got) != expected {
             return Err(format!(

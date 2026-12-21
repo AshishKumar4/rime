@@ -26,6 +26,9 @@
 --start-from=rime_ptx::codegen::rows::plan::validate_block_quant_spec
 --start-from=rime_ptx::codegen::rows::plan::validate_router_spec
 --start-from=rime_ptx::codegen::rows::plan::validate_gather_row_spec
+--start-from=rime_ptx::codegen::rows::plan::validate_row_chain_spec
+--start-from=rime_ptx::codegen::rows::plan::validate_top_k_mask_spec
+--start-from=rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec
 --start-from=rime_ptx::codegen::gemm::plan::next_tmem_pow2
 --start-from=rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns
 --start-from=rime_ptx::codegen::gemm::plan::derive_planar_snake_band
@@ -44,6 +47,7 @@
 --start-from=rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles
 --start-from=rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources
 --start-from=rime_ptx::codegen::recurrence::plan::validate_conv1d_spec
+--start-from=rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout
 --start-from=rime_ptx::codegen::recurrence::plan::derive_recurrence_plan
 --include=rime_facts::_::min_ptx_isa
 --include=rime_facts::_::compute_capability

@@ -652,6 +652,57 @@ pub fn emit_nvfp4_scale_from_peak(
     body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
 }
 
+/// Maps any IEEE-754 FP32 value `src_f32` to a strictly order-preserving `u32` rank key in
+/// `dst_u32` matching `lax.top_k` total order:
+/// - empty sentinel: `0x00000000` (strictly below every valid float!)
+/// - `-inf` -> `0x007FFFFF`, negative finite -> `0x00800000..=0x7FFFFFFE`
+/// - `-0.0` & `+0.0` (canonicalized) -> `0x80000000`
+/// - positive finite -> `0x80000001..=0xFF7FFFFF`, `+inf` -> `0xFF800000`
+/// - any `NaN` -> `0xFFFFFFFF` (strictly above `+inf`, retaining original value on reload).
+///
+/// Uses scratch registers `%f_ok_c`, `%r_ok_pos`, `%r_ok_neg`, `%p_ok_nan`, `%p_ok_sign`.
+pub fn emit_f32_order_key_u32(body: &mut Vec<String>, dst_u32: &str, src_f32: &str) {
+    body.push(format!("add.f32 %f_ok_c, {src_f32}, 0f00000000;"));
+    body.push("setp.nan.f32 %p_ok_nan, %f_ok_c, %f_ok_c;".into());
+    body.push(format!("mov.b32 {dst_u32}, %f_ok_c;"));
+    body.push(format!("setp.ge.u32 %p_ok_sign, {dst_u32}, 0x80000000;"));
+    body.push(format!("xor.b32 %r_ok_pos, {dst_u32}, 0x80000000;"));
+    body.push(format!("xor.b32 %r_ok_neg, {dst_u32}, 0xffffffff;"));
+    body.push(format!("selp.u32 {dst_u32}, %r_ok_neg, %r_ok_pos, %p_ok_sign;"));
+    body.push(format!("selp.u32 {dst_u32}, 0xffffffff, {dst_u32}, %p_ok_nan;"));
+}
+
+/// Emits 5-step warp butterfly argmax over `(key_reg: u32, idx_reg: u32)` with deterministic
+/// lowest-index tie breaking (`(k1 > k2) || (k1 == k2 && i1 < i2)`).
+/// Uses scratch `%b_shfl_in`, `%b_shfl_out`, `%p_gt`, `%p_eq`, `%p_lti`.
+pub fn emit_warp_argmax_key_idx(
+    body: &mut Vec<String>,
+    key_reg: &str,
+    idx_reg: &str,
+    peer_key_reg: &str,
+    peer_idx_reg: &str,
+) {
+    for delta in [16u32, 8, 4, 2, 1] {
+        body.push(format!("mov.b32 %b_shfl_in, {key_reg};"));
+        body.push(format!(
+            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+        ));
+        body.push(format!("mov.b32 {peer_key_reg}, %b_shfl_out;"));
+        body.push(format!("mov.b32 %b_shfl_in, {idx_reg};"));
+        body.push(format!(
+            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+        ));
+        body.push(format!("mov.b32 {peer_idx_reg}, %b_shfl_out;"));
+        body.push(format!("setp.gt.u32 %p_gt, {peer_key_reg}, {key_reg};"));
+        body.push(format!("setp.eq.u32 %p_eq, {peer_key_reg}, {key_reg};"));
+        body.push(format!("setp.lt.u32 %p_lti, {peer_idx_reg}, {idx_reg};"));
+        body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
+        body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
+        body.push(format!("selp.u32 {key_reg}, {peer_key_reg}, {key_reg}, %p_gt;"));
+        body.push(format!("selp.u32 {idx_reg}, {peer_idx_reg}, {idx_reg}, %p_gt;"));
+    }
+}
+
 /// Shared finalizer for every Stage 4 `rows` kernel: legalizes ISA request against `rime-facts`,
 /// audits structured PTX IR (`audit_kernel_ir`), emits text, and cross-checks `.visible .entry`
 /// against `formal_abi` (`verify_ptx_header_matches_abi`).

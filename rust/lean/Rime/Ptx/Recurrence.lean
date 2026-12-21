@@ -97,6 +97,82 @@ def stepSmemBytesMin (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (del
   let v_mult := if is_bwd = true then (if delta_rule = true then 12 else 8) else 0
   alignUp128 (128 + dk * k_mult + dv * v_mult)
 
+/-- Exact decay-table SMEM bytes matching `compute_chunk_bwd_g_bytes`. -/
+def chunkBwdGBytes (decay : codegen.recurrence.DecayKind) (c dk : Nat) : Nat :=
+  match decay with
+  | .None => 0
+  | .PerHead => alignUp1024 (c * 4)
+  | .PerKeyDim => alignUp1024 (c * dk * 4)
+
+/-- Exact layout-size SMEM bytes for `ChunkBwdDqDh` (`is_wy_key = false`) and
+`ChunkBwdWyKey` (`is_wy_key = true`) matching `derive_chunk_bwd_smem_layout` byte-for-byte. -/
+def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
+    (c dk vb : Nat) : Nat :=
+  let g := chunkBwdGBytes decay c dk
+  if is_wy_key = false then
+    let dk_pad := alignUp dk 64
+    let qk := alignUp1024 (c * dk_pad * 2)
+    1024 + g + qk + qk +
+    alignUp1024 (c * vb * 2) +
+    alignUp1024 (c * c * 2) +
+    alignUp1024 (dk_pad * vb * 4) +
+    alignUp1024 (dk_pad * vb * 2)
+  else
+    let ds := alignUp1024 (c * c * 4)
+    let grad := alignUp1024 (c * dk * 4)
+    let dw := if delta_rule = true then grad else 0
+    let sa := alignUp1024 (c * max vb dk * 2)
+    let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
+    1024 + g + ds + grad + grad + dw + sa + sb
+
+/-- Exact live-slice Blackwell TMEM column lower bound before power-of-2 rounding for
+`ChunkBwdDqDh` (`is_wy_key = false`) and `ChunkBwdWyKey` (`is_wy_key = true`).
+Every `tcgen05` MMA reuses column 0 in `<= 64`-col slices (`min(vb, 64)` for `PerKeyDim` `DqDh`,
+`chunk_size` otherwise). -/
+def chunkBwdTmemMin (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
+    (c vb : Nat) : Nat :=
+  match is_wy_key, decay with
+  | false, .PerKeyDim => min vb 64
+  | _, _ => c
+
+/-- Exact prefix-sum disjointness invariant certified by `derive_chunk_bwd_smem_layout`:
+every buffer starts at `previous_offset + previous_aligned_byte_extent`, and the final buffer
+ends at exact `lay.total_bytes = chunkBwdSmemBytes ...` (proving zero SMEM overlap). -/
+def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
+    (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
+    (c dk vb : Nat) : Prop :=
+  let g := chunkBwdGBytes decay c dk
+  lay.total_bytes.val = chunkBwdSmemBytes is_wy_key decay delta_rule c dk vb ∧
+  lay.total_bytes.val % 1024 = 0 ∧
+  lay.g_off.val = 1024 ∧
+  (is_wy_key = false →
+    let dk_pad := alignUp dk 64
+    let qk := alignUp1024 (c * dk_pad * 2)
+    let do_b := alignUp1024 (c * vb * 2)
+    let s_b := alignUp1024 (c * c * 2)
+    let dh_f32 := alignUp1024 (dk_pad * vb * 4)
+    let dh_16 := alignUp1024 (dk_pad * vb * 2)
+    lay.q_off.val = 1024 + g ∧
+    lay.k_off.val = lay.q_off.val + qk ∧
+    lay.do_off.val = lay.k_off.val + qk ∧
+    lay.s_off.val = lay.do_off.val + do_b ∧
+    lay.dh_f32_off.val = lay.s_off.val + s_b ∧
+    lay.dh_16_off.val = lay.dh_f32_off.val + dh_f32 ∧
+    lay.total_bytes.val = lay.dh_16_off.val + dh_16) ∧
+  (is_wy_key = true →
+    let ds := alignUp1024 (c * c * 4)
+    let grad := alignUp1024 (c * dk * 4)
+    let dw := if delta_rule = true then grad else 0
+    let sa := alignUp1024 (c * max vb dk * 2)
+    let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
+    lay.ds_off.val = 1024 + g ∧
+    lay.dq_off.val = lay.ds_off.val + ds ∧
+    lay.dk_off.val = lay.dq_off.val + grad ∧
+    lay.dw_off.val = lay.dk_off.val + grad ∧
+    lay.sa_off.val = lay.dw_off.val + dw ∧
+    lay.sb_off.val = lay.sa_off.val + sa ∧
+    lay.total_bytes.val = lay.sb_off.val + sb)
+
 /-- Exact layout-size SMEM lower bound for chunked recurrence (`IntraChunkSolve`,
 `InterChunkState`, `ChunkOutput`) matching `compute_chunked_smem` byte-for-byte. -/
 def chunkedSmemBytesMin (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
@@ -156,8 +232,20 @@ private theorem rec_alignUp1024_eq_of_bounds {x v : Nat}
   unfold alignUp1024
   omega
 
+private theorem rec_alignUp64_eq_of_bounds {x v : Nat}
+    (h1 : x ≤ v) (h2 : v < x + 64) (h3 : v % 64 = 0) :
+    v = alignUp x 64 := by
+  unfold alignUp
+  omega
+
 private theorem rec_try_branch_ok {T E : Type} (v : T) :
     core.result.Result.Insts.CoreOpsTry.branch (E := E) (.Ok v) = ok (.Continue v) := rfl
+
+private theorem rec_spec_bind_prod2 {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
+    {P : α × β → Prop} {Q : γ → Prop}
+    (hx : x ⦃ P ⦄) (hf : ∀ a b, P (a, b) → f a b ⦃ Q ⦄) :
+    (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
+  WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
 
 private theorem rec_try_branch_err {T E : Type} (e : E) :
     core.result.Result.Insts.CoreOpsTry.branch (T := T) (.Err e) = ok (.Break (.Err e)) := rfl
@@ -1829,7 +1917,7 @@ private theorem pick_chunked_for_stages_spec
           | Ok _ => rw [WP.spec_ok]; exact hr16
           | Err _ => simp only [WP.spec_ok]
 
-/-- End-to-end certified invariants of `RecurrenceLaunchPlan` across all 7 recurrence & conv1d kinds. -/
+/-- End-to-end certified invariants of `RecurrenceLaunchPlan` across all 10 recurrence & conv1d kinds. -/
 def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
     (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) : Prop :=
@@ -1857,11 +1945,40 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     req.batch.val * req.num_heads.val ≤ 2147483647 ∧
     stepSmemBytesMin false req.decay req.delta_rule req.key_dim.val req.value_dim.val ≤ p.smem_bytes.val ∧
     p.tmem_columns.val = 0) ∧
+  (req.kind = .RecurrentStepPool →
+    req.seq_len.val = 1 ∧ req.has_state_in = true ∧ req.has_state_out = true ∧
+    p.key_dim = req.key_dim ∧ p.value_block = req.value_dim ∧
+    req.batch.val * req.num_heads.val ≤ 2147483647 ∧
+    stepSmemBytesMin false req.decay req.delta_rule req.key_dim.val req.value_dim.val ≤ p.smem_bytes.val ∧
+    p.tmem_columns.val = 0) ∧
   (req.kind = .RecurrentBackward →
     req.has_state_in = true ∧ p.key_dim = req.key_dim ∧ p.value_block = req.value_dim ∧
     req.batch.val * req.num_heads.val ≤ 2147483647 ∧
     stepSmemBytesMin true req.decay req.delta_rule req.key_dim.val req.value_dim.val ≤ p.smem_bytes.val ∧
     p.tmem_columns.val = 0) ∧
+  (req.kind = .ChunkBwdDqDh →
+    (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
+    p.chunk_size.val = 64 ∧ p.key_dim = req.key_dim ∧
+    16 ≤ p.key_dim.val ∧ p.key_dim.val ≤ 256 ∧ p.key_dim.val % 16 = 0 ∧
+    16 ≤ p.value_block.val ∧ p.value_block.val ≤ 128 ∧ p.value_block.val % 16 = 0 ∧
+    req.seq_len.val % 64 = 0 ∧ req.value_dim.val % p.value_block.val = 0 ∧
+    req.batch.val * req.num_heads.val ≤ 2147483647 ∧
+    req.value_dim.val / p.value_block.val ≤ 65535 ∧
+    p.smem_bytes.val = chunkBwdSmemBytes false req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val ∧
+    p.smem_bytes.val % 1024 = 0 ∧
+    (facts.family = .BlackwellTcgen05Tmem →
+      32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin false req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
+  (req.kind = .ChunkBwdWyKey →
+    (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
+    p.chunk_size.val = 64 ∧ p.key_dim = req.key_dim ∧
+    16 ≤ p.key_dim.val ∧ p.key_dim.val ≤ 256 ∧ p.key_dim.val % 16 = 0 ∧
+    16 ≤ p.value_block.val ∧ p.value_block.val ≤ 128 ∧ p.value_block.val % 16 = 0 ∧
+    req.seq_len.val % 64 = 0 ∧ req.value_dim.val % p.value_block.val = 0 ∧
+    req.seq_len.val / 64 ≤ 2147483647 ∧ req.batch.val * req.num_heads.val ≤ 65535 ∧
+    p.smem_bytes.val = chunkBwdSmemBytes true req.decay req.delta_rule p.chunk_size.val req.key_dim.val p.value_block.val ∧
+    p.smem_bytes.val % 1024 = 0 ∧
+    (facts.family = .BlackwellTcgen05Tmem →
+      32 ≤ p.tmem_columns.val ∧ chunkBwdTmemMin true req.decay p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkIntra →
     p.key_dim = req.key_dim ∧
     req.seq_len.val % p.chunk_size.val = 0 ∧
@@ -2014,7 +2131,9 @@ private theorem plan_conv1d_spec
               (fun _ => ⟨rfl, hw1, hrc, rfl, rfl, rfl, hb_le, hc_le⟩),
               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
+              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+              (fun h => by rw [hk] at h; cases h)⟩
       · rw [hk]; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
         by_cases hcx : c_blocks > codegen.recurrence.plan.CUDA_MAX_GRID_X
         · simp only [hcx, ↓reduceIte, WP.spec_ok]
@@ -2029,20 +2148,49 @@ private theorem plan_conv1d_spec
             (fun _ => ⟨rfl, hw1, hrc, rfl, rfl, rfl, hc_le⟩),
             (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
             (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-            (fun h => by rw [hk] at h; cases h)⟩
+            (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+            (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
 
+@[step]
+private theorem step_or_bwd_state_ok_spec
+    (is_bwd is_pool has_state_in has_state_out : Bool) :
+    codegen.recurrence.plan.step_or_bwd_state_ok is_bwd is_pool has_state_in has_state_out ⦃ b =>
+      b = true →
+        (is_bwd = true → has_state_in = true) ∧
+        (is_bwd = false → is_pool = true → has_state_in = true ∧ has_state_out = true) ⦄ := by
+  unfold codegen.recurrence.plan.step_or_bwd_state_ok
+  cases is_bwd
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases is_pool
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      intro _; exact ⟨(fun h => by cases h), (fun _ h => by cases h)⟩
+    · cases has_state_in
+      · simp only [↓reduceIte, Bool.false_eq_true, WP.spec_ok]; intro h; cases h
+      · simp only [↓reduceIte, WP.spec_ok]
+        intro hs; exact ⟨(fun h => by cases h), fun _ _ => ⟨trivial, hs⟩⟩
+  · simp only [↓reduceIte, WP.spec_ok]
+    intro hs; exact ⟨fun _ => hs, (fun h _ => by cases h)⟩
+
+set_option maxHeartbeats 400000 in
 private theorem plan_step_or_bwd_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
     (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
-    (hkind : req.kind = .RecurrentStep ∨ req.kind = .RecurrentBackward)
+    (hkind : req.kind = .RecurrentStep ∨ req.kind = .RecurrentStepPool ∨ req.kind = .RecurrentBackward)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true) :
     codegen.recurrence.plan.plan_step_or_bwd req facts ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok p => RecurrencePlanOk p req facts ⦄ := by
   unfold codegen.recurrence.plan.plan_step_or_bwd
-  cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  all_goals
+  have hdt :
+      (match req.dtype with
+       | .Bf16 => ok true | .F16 => ok true | .Tf32 => ok true
+       | .F8E4M3 => ok false | .F8E5M2 => ok false | .NvFp4 => ok false | .MxFp4 => ok false) ⦃ _ => True ⦄ := by
+    cases req.dtype <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hdt; intro bdt _
+  cases bdt
+  · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+  · rw [ite_eq_left rfl]
     by_cases hnh : req.num_heads = 0#u32
     · simp only [hnh, ↓reduceIte, WP.spec_ok]
     · simp only [hnh, ↓reduceIte]
@@ -2064,8 +2212,9 @@ private theorem plan_step_or_bwd_spec
                 by_cases hrc : req.requested_chunk_size > 1#u32
                 · simp only [hrc, ↓reduceIte, WP.spec_ok]
                 · simp only [hrc, ↓reduceIte]
-                  have hbody : ∀ (is_bwd : Bool),
-                      (is_bwd = false → req.kind = .RecurrentStep ∧ req.seq_len.val = 1) →
+                  have hbody : ∀ (is_bwd is_pool : Bool),
+                      (is_bwd = false → is_pool = false → req.kind = .RecurrentStep ∧ req.seq_len.val = 1) →
+                      (is_bwd = false → is_pool = true → req.kind = .RecurrentStepPool ∧ req.seq_len.val = 1 ∧ req.has_state_in = true ∧ req.has_state_out = true) →
                       (is_bwd = true → req.kind = .RecurrentBackward ∧ req.has_state_in = true) →
                       (do
                         let i ← lift (UScalar.cast .U64 req.batch)
@@ -2079,8 +2228,8 @@ private theorem plan_step_or_bwd_spec
                           | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                           | some v =>
                             let o1 ← lift (U32.checked_mul v 4#u32)
-                            let b1 := core.option.Option.is_none o1
-                            if b1 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                            let b2 := core.option.Option.is_none o1
+                            if b2 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                             else if 128#u32 > facts.max_threads_per_block then
                               ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                             else
@@ -2098,7 +2247,7 @@ private theorem plan_step_or_bwd_spec
                                   codegen.recurrence.plan.RecurrenceLaunchPlan
                                   (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual) ⦃ r =>
                         match r with | .Err _ => True | .Ok p => RecurrencePlanOk p req facts ⦄ := by
-                    intro is_bwd hst hbwd
+                    intro is_bwd is_pool hst hpl hbwd
                     simp only [lift, bind_ok]
                     have hmul_fit : (UScalar.cast .U64 req.batch).val * (UScalar.cast .U64 req.num_heads).val ≤ U64.max := by
                       have h1 : (UScalar.cast .U64 req.batch).val ≤ U32.max := by scalar_tac
@@ -2135,62 +2284,57 @@ private theorem plan_step_or_bwd_spec
                               rw [WP.spec_ok]; unfold RecurrencePlanOk
                               obtain ⟨hsm_min, hsm_max⟩ := hr
                               cases is_bwd
-                              · obtain ⟨hk, hseq1⟩ := hst rfl
-                                exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
-                                  by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun _ => ⟨hseq1, rfl, rfl, hbh_le, hsm_min, rfl⟩),
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
+                              · cases is_pool
+                                · obtain ⟨hk, hseq1⟩ := hst rfl rfl
+                                  exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                                    by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun _ => ⟨hseq1, rfl, rfl, hbh_le, hsm_min, rfl⟩),
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun h => by rw [hk] at h; cases h)⟩
+                                · obtain ⟨hk, hseq1, hsin, hsout⟩ := hpl rfl rfl
+                                  exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                                    by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun h => by rw [hk] at h; cases h),
+                                    (fun _ => ⟨hseq1, hsin, hsout, rfl, rfl, hbh_le, hsm_min, rfl⟩),
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
                               · obtain ⟨hk, hsin⟩ := hbwd rfl
                                 exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
                                   by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
                                   (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun h => by rw [hk] at h; cases h),
+                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                                   (fun _ => ⟨hsin, rfl, rfl, hbh_le, hsm_min, rfl⟩),
+                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                                   (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                                   (fun h => by rw [hk] at h; cases h)⟩
                   have hdispatch :
                       (do
-                        let is_bwd ←
+                        let (rkk, is_bwd) ←
                           match req.kind with
+                          | .ChunkIntra => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkIntra, false)
+                          | .ChunkState => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkState, false)
+                          | .ChunkOutput => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkOutput, false)
+                          | .RecurrentStep => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStep, false)
+                          | .RecurrentStepPool => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool, false)
+                          | .RecurrentBackward => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward, true)
+                          | .ChunkBwdDqDh => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh, false)
+                          | .ChunkBwdWyKey => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdWyKey, false)
+                          | .DepthwiseConv1dFwd => ok (codegen.recurrence.plan.RecurrenceKernelKind.DepthwiseConv1dFwd, false)
+                          | .DepthwiseConv1dBwd => ok (codegen.recurrence.plan.RecurrenceKernelKind.DepthwiseConv1dBwd, false)
+                        let is_pool ←
+                          match rkk with
                           | .ChunkIntra => ok false | .ChunkState => ok false | .ChunkOutput => ok false
-                          | .RecurrentStep => ok false | .RecurrentBackward => ok true
+                          | .RecurrentStep => ok false | .RecurrentStepPool => ok true | .RecurrentBackward => ok false
+                          | .ChunkBwdDqDh => ok false | .ChunkBwdWyKey => ok false
                           | .DepthwiseConv1dFwd => ok false | .DepthwiseConv1dBwd => ok false
                         if is_bwd = true then
-                          if is_bwd = true then
-                            if req.has_state_in = true then
-                              let i ← lift (UScalar.cast .U64 req.batch)
-                              let i1 ← lift (UScalar.cast .U64 req.num_heads)
-                              let bh ← i * i1
-                              let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
-                              if bh > i2 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                              else
-                                let o ← lift (U32.checked_mul req.key_dim req.value_dim)
-                                match o with
-                                | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                | some v =>
-                                  let o1 ← lift (U32.checked_mul v 4#u32)
-                                  let b1 := core.option.Option.is_none o1
-                                  if b1 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                  else if 128#u32 > facts.max_threads_per_block then
-                                    ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                  else
-                                    let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
-                                    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-                                    match cf with
-                                    | .Continue val =>
-                                      ok (core.result.Result.Ok
-                                        ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
-                                           value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
-                                           threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                           swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
-                                    | .Break residual =>
-                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                        codegen.recurrence.plan.RecurrenceLaunchPlan
-                                        (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
-                            else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                          else
+                          let b1 ← codegen.recurrence.plan.step_or_bwd_state_ok is_bwd is_pool req.has_state_in req.has_state_out
+                          if b1 = true then
                             let i ← lift (UScalar.cast .U64 req.batch)
                             let i1 ← lift (UScalar.cast .U64 req.num_heads)
                             let bh ← i * i1
@@ -2202,41 +2346,8 @@ private theorem plan_step_or_bwd_spec
                               | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                               | some v =>
                                 let o1 ← lift (U32.checked_mul v 4#u32)
-                                let b1 := core.option.Option.is_none o1
-                                if b1 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                else if 128#u32 > facts.max_threads_per_block then
-                                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                else
-                                  let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
-                                  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-                                  match cf with
-                                  | .Continue val =>
-                                    ok (core.result.Result.Ok
-                                      ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
-                                         value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
-                                         threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                         swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
-                                  | .Break residual =>
-                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                      codegen.recurrence.plan.RecurrenceLaunchPlan
-                                      (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
-                        else if req.seq_len != 1#u32 then
-                          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                        else if is_bwd = true then
-                          if req.has_state_in = true then
-                            let i ← lift (UScalar.cast .U64 req.batch)
-                            let i1 ← lift (UScalar.cast .U64 req.num_heads)
-                            let bh ← i * i1
-                            let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
-                            if bh > i2 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                            else
-                              let o ← lift (U32.checked_mul req.key_dim req.value_dim)
-                              match o with
-                              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                              | some v =>
-                                let o1 ← lift (U32.checked_mul v 4#u32)
-                                let b1 := core.option.Option.is_none o1
-                                if b1 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                let b2 := core.option.Option.is_none o1
+                                if b2 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                                 else if 128#u32 > facts.max_threads_per_block then
                                   ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                                 else
@@ -2254,49 +2365,104 @@ private theorem plan_step_or_bwd_spec
                                       codegen.recurrence.plan.RecurrenceLaunchPlan
                                       (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
                           else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                        else if req.seq_len != 1#u32 then
+                          ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
                         else
-                          let i ← lift (UScalar.cast .U64 req.batch)
-                          let i1 ← lift (UScalar.cast .U64 req.num_heads)
-                          let bh ← i * i1
-                          let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
-                          if bh > i2 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                          else
-                            let o ← lift (U32.checked_mul req.key_dim req.value_dim)
-                            match o with
-                            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                            | some v =>
-                              let o1 ← lift (U32.checked_mul v 4#u32)
-                              let b1 := core.option.Option.is_none o1
-                              if b1 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                              else if 128#u32 > facts.max_threads_per_block then
-                                ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                              else
-                                let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
-                                let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-                                match cf with
-                                | .Continue val =>
-                                  ok (core.result.Result.Ok
-                                    ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
-                                       value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
-                                       threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                       swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
-                                | .Break residual =>
-                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                    codegen.recurrence.plan.RecurrenceLaunchPlan
-                                    (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual) ⦃ r =>
+                          let b1 ← codegen.recurrence.plan.step_or_bwd_state_ok is_bwd is_pool req.has_state_in req.has_state_out
+                          if b1 = true then
+                            let i ← lift (UScalar.cast .U64 req.batch)
+                            let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                            let bh ← i * i1
+                            let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                            if bh > i2 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                            else
+                              let o ← lift (U32.checked_mul req.key_dim req.value_dim)
+                              match o with
+                              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                              | some v =>
+                                let o1 ← lift (U32.checked_mul v 4#u32)
+                                let b2 := core.option.Option.is_none o1
+                                if b2 = true then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                else if 128#u32 > facts.max_threads_per_block then
+                                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                                else
+                                  let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
+                                  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                                  match cf with
+                                  | .Continue val =>
+                                    ok (core.result.Result.Ok
+                                      ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                                         value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
+                                         threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
+                                         swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                  | .Break residual =>
+                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                      codegen.recurrence.plan.RecurrenceLaunchPlan
+                                      (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
+                          else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
                       match r with | .Err _ => True | .Ok p => RecurrencePlanOk p req facts ⦄ := by
-                    rcases hkind with hk | hk
-                    · rw [hk]; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                      by_cases hseq : req.seq_len != 1#u32
-                      · simp only [hseq, ↓reduceIte, WP.spec_ok]
-                      · simp only [hseq]
+                    have hkb :
+                        (match req.kind with
+                         | .ChunkIntra => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkIntra, false)
+                         | .ChunkState => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkState, false)
+                         | .ChunkOutput => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkOutput, false)
+                         | .RecurrentStep => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStep, false)
+                         | .RecurrentStepPool => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool, false)
+                         | .RecurrentBackward => ok (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward, true)
+                         | .ChunkBwdDqDh => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh, false)
+                         | .ChunkBwdWyKey => ok (codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdWyKey, false)
+                         | .DepthwiseConv1dFwd => ok (codegen.recurrence.plan.RecurrenceKernelKind.DepthwiseConv1dFwd, false)
+                         | .DepthwiseConv1dBwd => ok (codegen.recurrence.plan.RecurrenceKernelKind.DepthwiseConv1dBwd, false)) ⦃ p =>
+                          p.1 = req.kind ∧ (p.2 = true ↔ req.kind = .RecurrentBackward) ⦄ := by
+                      cases req.kind <;> simp
+                    apply rec_spec_bind_prod2 hkb
+                    intro rkk is_bwd ⟨hrkk, hbwd_iff⟩
+                    dsimp only at hrkk hbwd_iff
+                    have hpl_s :
+                        (match rkk with
+                         | .ChunkIntra => ok false | .ChunkState => ok false | .ChunkOutput => ok false
+                         | .RecurrentStep => ok false | .RecurrentStepPool => ok true | .RecurrentBackward => ok false
+                         | .ChunkBwdDqDh => ok false | .ChunkBwdWyKey => ok false
+                         | .DepthwiseConv1dFwd => ok false | .DepthwiseConv1dBwd => ok false) ⦃ b =>
+                          b = true ↔ rkk = .RecurrentStepPool ⦄ := by
+                      cases rkk <;> simp
+                    apply WP.spec_bind hpl_s
+                    intro is_pool hpool_iff
+                    rcases hkind with hk | hk | hk
+                    · have hb_f : is_bwd = false := by cases hb : is_bwd; rfl; have := hbwd_iff.mp hb; rw [hk] at this; cases this
+                      have hp_f : is_pool = false := by cases hp : is_pool; rfl; have := hpool_iff.mp hp; rw [hrkk, hk] at this; cases this
+                      rw [hb_f, hp_f, ite_eq_right Bool.false_ne_true]
+                      by_cases hseq : (req.seq_len != 1#u32) = true
+                      · rw [ite_eq_left hseq, WP.spec_ok]; trivial
+                      · rw [ite_eq_right hseq]
                         have hseq1 : req.seq_len.val = 1 := by scalar_tac
-                        exact hbody false (fun _ => ⟨hk, hseq1⟩) (fun hc => by cases hc)
-                    · rw [hk]; simp only [bind_ok, ↓reduceIte]
-                      cases hsin : req.has_state_in
-                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                      · simp only [↓reduceIte]
-                        exact hbody true (fun hc => by cases hc) (fun _ => ⟨hk, hsin⟩)
+                        step as ⟨b1, _⟩
+                        cases b1
+                        · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                        · rw [ite_eq_left rfl]
+                          exact hbody false false (fun _ _ => ⟨hk, hseq1⟩) (fun _ h => by cases h) (fun h => by cases h)
+                    · have hb_f : is_bwd = false := by cases hb : is_bwd; rfl; have := hbwd_iff.mp hb; rw [hk] at this; cases this
+                      have hp_t : is_pool = true := hpool_iff.mpr (by rw [hrkk, hk])
+                      rw [hb_f, hp_t, ite_eq_right Bool.false_ne_true]
+                      by_cases hseq : (req.seq_len != 1#u32) = true
+                      · rw [ite_eq_left hseq, WP.spec_ok]; trivial
+                      · rw [ite_eq_right hseq]
+                        have hseq1 : req.seq_len.val = 1 := by scalar_tac
+                        step as ⟨b1, hb1⟩
+                        cases b1
+                        · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                        · rw [ite_eq_left rfl]
+                          obtain ⟨hsin, hsout⟩ := (hb1 rfl).2
+                          exact hbody false true (fun _ h => by cases h) (fun _ _ => ⟨hk, hseq1, hsin, hsout⟩) (fun h => by cases h)
+                    · have hb_t : is_bwd = true := hbwd_iff.mpr hk
+                      have hp_f : is_pool = false := by cases hp : is_pool; rfl; have := hpool_iff.mp hp; rw [hrkk, hk] at this; cases this
+                      rw [hb_t, hp_f, ite_eq_left rfl]
+                      step as ⟨b1, hb1⟩
+                      cases b1
+                      · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                      · rw [ite_eq_left rfl]
+                        have hsin := (hb1 rfl).1
+                        exact hbody true false (fun h _ => by cases h) (fun h _ => by cases h) (fun _ => ⟨hk, hsin⟩)
                   by_cases hrv : req.requested_value_block > 0#u32
                   · simp only [hrv, ↓reduceIte]
                     by_cases hne : req.requested_value_block != req.value_dim
@@ -2399,6 +2565,8 @@ private theorem plan_chunked_spec
                               hsm_max, htm_hw, htm512, hpdl,
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                              (fun h => by rw [hk] at h; cases h),
                               (fun _ => ⟨rfl, hseq_div, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
                                 fun hbw hnd => htm_bw hbw (fun hp => hnd hp.2)⟩),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
@@ -2415,7 +2583,8 @@ private theorem plan_chunked_spec
                               hsm_max, htm_hw, htm512, hpdl,
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                              (fun h => by rw [hk] at h; cases h),
+                              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun _ => ⟨rfl, hseq_div, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
                                 fun hbw => htm_bw hbw (fun hp => by cases hp.1)⟩),
                               (fun h => by rw [hk] at h; cases h)⟩
@@ -2433,6 +2602,8 @@ private theorem plan_chunked_spec
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                               (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                              (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                              (fun h => by rw [hk] at h; cases h),
                               (fun _ => ⟨rfl, hseq_div, hvb_div, hsin, hsout, hacc, hbh_le, htma', htiles, hsm_min,
                                 fun hbw => htm_bw hbw (fun hp => by cases hp.1)⟩)⟩
                         step as ⟨r, hr⟩
@@ -2454,10 +2625,656 @@ private theorem plan_chunked_spec
             · simp only [↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte, WP.spec_ok]
 
+@[step]
+private theorem compute_chunk_bwd_g_bytes_spec
+    (decay : codegen.recurrence.DecayKind) (chunk_size key_dim : Std.U32) :
+    codegen.recurrence.plan.compute_chunk_bwd_g_bytes decay chunk_size key_dim ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok g => g.val = chunkBwdGBytes decay chunk_size.val key_dim.val ∧ g.val % 1024 = 0 ⦄ := by
+  unfold codegen.recurrence.plan.compute_chunk_bwd_g_bytes
+  cases decay with
+  | None => simp only [WP.spec_ok, chunkBwdGBytes]; decide
+  | PerHead =>
+    simp only [lift, bind_ok]
+    cases hm : U32.checked_mul chunk_size 4#u32 with
+    | none => simp only [WP.spec_ok]
+    | some v =>
+      have hv := rec_u32_checked_mul_some hm
+      have h4 : (4#u32 : U32).val = 4 := by decide
+      rw [h4] at hv; dsimp only
+      apply WP.spec_bind (checked_align_up_spec v 1024#u32)
+      intro o ho
+      cases o with
+      | none => simp only [WP.spec_ok]
+      | some v1 =>
+        simp only [WP.spec_ok, chunkBwdGBytes]
+        have heq := rec_alignUp1024_eq_of_bounds ho.2.2.1 ho.2.2.2.1 ho.2.2.2.2
+        rw [hv] at heq
+        exact ⟨heq, ho.2.2.2.2⟩
+  | PerKeyDim =>
+    simp only [lift, bind_ok]
+    cases hm1 : U32.checked_mul chunk_size key_dim with
+    | none => simp only [WP.spec_ok]
+    | some v =>
+      have hv := rec_u32_checked_mul_some hm1; dsimp only
+      cases hm2 : U32.checked_mul v 4#u32 with
+      | none => simp only [WP.spec_ok]
+      | some v1 =>
+        have hv1 := rec_u32_checked_mul_some hm2
+        have h4 : (4#u32 : U32).val = 4 := by decide
+        rw [h4] at hv1; dsimp only
+        apply WP.spec_bind (checked_align_up_spec v1 1024#u32)
+        intro o ho
+        cases o with
+        | none => simp only [WP.spec_ok]
+        | some v2 =>
+          simp only [WP.spec_ok, chunkBwdGBytes]
+          have heq := rec_alignUp1024_eq_of_bounds ho.2.2.1 ho.2.2.2.1 ho.2.2.2.2
+          rw [hv1, hv] at heq
+          exact ⟨heq, ho.2.2.2.2⟩
+
+/-- `derive_chunk_bwd_smem_layout` never panics and certifies exact 1024B-aligned layout-size SMEM
+and ordered non-overlapping offsets (`ChunkBwdSmemLayoutOk`) across `ChunkBwdDqDh` and `ChunkBwdWyKey`. -/
+@[step]
+theorem derive_chunk_bwd_smem_layout_spec
+    (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
+    (chunk_size key_dim value_block : Std.U32) :
+    codegen.recurrence.plan.derive_chunk_bwd_smem_layout is_wy_key decay delta_rule chunk_size key_dim value_block ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok lay =>
+        ChunkBwdSmemLayoutOk lay is_wy_key decay delta_rule chunk_size.val key_dim.val value_block.val ⦄ := by
+  unfold codegen.recurrence.plan.derive_chunk_bwd_smem_layout
+  have h1024 : (1024#u32 : U32).val = 1024 := by decide
+  have h2v : (2#u32 : U32).val = 2 := by decide
+  have h4v : (4#u32 : U32).val = 4 := by decide
+  apply WP.spec_bind (checked_align_up_spec key_dim 64#u32)
+  intro o ho0
+  cases o with
+  | none => simp only [WP.spec_ok]
+  | some v =>
+    have hdkp : v.val = alignUp key_dim.val 64 :=
+      rec_alignUp64_eq_of_bounds ho0.2.2.1 ho0.2.2.2.1 ho0.2.2.2.2
+    step as ⟨rg, hrg⟩
+    cases rg with
+    | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+    | Ok val =>
+      simp only [rec_try_branch_ok, bind_ok, lift]
+      obtain ⟨hval_eq, hval_mod⟩ := hrg
+      cases ha1 : U32.checked_add 1024#u32 val with
+      | none => simp only [WP.spec_ok]
+      | some v1 =>
+        have hv1 := rec_u32_checked_add_some ha1; rw [h1024] at hv1; dsimp only
+        cases is_wy_key
+        · rw [ite_eq_right Bool.false_ne_true]
+          cases hm1 : U32.checked_mul chunk_size v with | none => simp only [WP.spec_ok] | some v2 =>
+          have hv2 := rec_u32_checked_mul_some hm1; dsimp only
+          cases hm2 : U32.checked_mul v2 2#u32 with | none => simp only [WP.spec_ok] | some b =>
+          have hb := rec_u32_checked_mul_some hm2; rw [h2v] at hb; dsimp only
+          apply WP.spec_bind (checked_align_up_spec b 1024#u32); intro o4 ho4
+          cases o4 with | none => simp only [WP.spec_ok] | some v3 =>
+          have hv3_eq := rec_alignUp1024_eq_of_bounds ho4.2.2.1 ho4.2.2.2.1 ho4.2.2.2.2
+          have hv3_m := ho4.2.2.2.2; dsimp only
+          cases hm3 : U32.checked_mul chunk_size value_block with | none => simp only [WP.spec_ok] | some v4 =>
+          have hv4 := rec_u32_checked_mul_some hm3; dsimp only
+          cases hm4 : U32.checked_mul v4 2#u32 with | none => simp only [WP.spec_ok] | some b1 =>
+          have hb1 := rec_u32_checked_mul_some hm4; rw [h2v] at hb1; dsimp only
+          apply WP.spec_bind (checked_align_up_spec b1 1024#u32); intro o7 ho7
+          cases o7 with | none => simp only [WP.spec_ok] | some v5 =>
+          have hv5_eq := rec_alignUp1024_eq_of_bounds ho7.2.2.1 ho7.2.2.2.1 ho7.2.2.2.2
+          have hv5_m := ho7.2.2.2.2; dsimp only
+          cases hm5 : U32.checked_mul chunk_size chunk_size with | none => simp only [WP.spec_ok] | some v6 =>
+          have hv6 := rec_u32_checked_mul_some hm5; dsimp only
+          cases hm6 : U32.checked_mul v6 2#u32 with | none => simp only [WP.spec_ok] | some b2 =>
+          have hb2 := rec_u32_checked_mul_some hm6; rw [h2v] at hb2; dsimp only
+          apply WP.spec_bind (checked_align_up_spec b2 1024#u32); intro o10 ho10
+          cases o10 with | none => simp only [WP.spec_ok] | some v7 =>
+          have hv7_eq := rec_alignUp1024_eq_of_bounds ho10.2.2.1 ho10.2.2.2.1 ho10.2.2.2.2
+          have hv7_m := ho10.2.2.2.2; dsimp only
+          cases hm7 : U32.checked_mul v value_block with | none => simp only [WP.spec_ok] | some v8 =>
+          have hv8 := rec_u32_checked_mul_some hm7; dsimp only
+          cases hm8 : U32.checked_mul v8 4#u32 with | none => simp only [WP.spec_ok] | some v9 =>
+          have hv9 := rec_u32_checked_mul_some hm8; rw [h4v] at hv9; dsimp only
+          apply WP.spec_bind (checked_align_up_spec v9 1024#u32); intro o13 ho13
+          cases o13 with | none => simp only [WP.spec_ok] | some v10 =>
+          have hv10_eq := rec_alignUp1024_eq_of_bounds ho13.2.2.1 ho13.2.2.2.1 ho13.2.2.2.2
+          have hv10_m := ho13.2.2.2.2; dsimp only
+          cases hm9 : U32.checked_mul v8 2#u32 with | none => simp only [WP.spec_ok] | some v11 =>
+          have hv11 := rec_u32_checked_mul_some hm9; rw [h2v] at hv11; dsimp only
+          apply WP.spec_bind (checked_align_up_spec v11 1024#u32); intro o15 ho15
+          cases o15 with | none => simp only [WP.spec_ok] | some v12 =>
+          have hv12_eq := rec_alignUp1024_eq_of_bounds ho15.2.2.1 ho15.2.2.2.1 ho15.2.2.2.2
+          have hv12_m := ho15.2.2.2.2; dsimp only
+          cases ha16 : U32.checked_add v1 v3 with | none => simp only [WP.spec_ok] | some v13 =>
+          have hv13 := rec_u32_checked_add_some ha16; dsimp only
+          cases ha17 : U32.checked_add v13 v3 with | none => simp only [WP.spec_ok] | some v14 =>
+          have hv14 := rec_u32_checked_add_some ha17; dsimp only
+          cases ha18 : U32.checked_add v14 v5 with | none => simp only [WP.spec_ok] | some v15 =>
+          have hv15 := rec_u32_checked_add_some ha18; dsimp only
+          cases ha19 : U32.checked_add v15 v7 with | none => simp only [WP.spec_ok] | some v16 =>
+          have hv16 := rec_u32_checked_add_some ha19; dsimp only
+          cases ha20 : U32.checked_add v16 v10 with | none => simp only [WP.spec_ok] | some v17 =>
+          have hv17 := rec_u32_checked_add_some ha20; dsimp only
+          cases ha21 : U32.checked_add v17 v12 with | none => simp only [WP.spec_ok] | some v18 =>
+          have hv18 := rec_u32_checked_add_some ha21
+          simp only [WP.spec_ok, ChunkBwdSmemLayoutOk, chunkBwdSmemBytes, ↓reduceIte]
+          rw [h1024] at hv3_m hv5_m hv7_m hv10_m hv12_m
+          rw [hval_eq] at hv1; rw [hb, hv2, hdkp] at hv3_eq; rw [hb1, hv4] at hv5_eq
+          rw [hb2, hv6] at hv7_eq; rw [hv9, hv8, hdkp] at hv10_eq; rw [hv11, hv8, hdkp] at hv12_eq
+          exact ⟨by omega, by omega, h1024,
+            (fun _ => ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩),
+            (fun h => by cases h)⟩
+        · rw [ite_eq_left rfl]
+          cases hm1 : U32.checked_mul chunk_size chunk_size with | none => simp only [WP.spec_ok] | some v2 =>
+          have hv2 := rec_u32_checked_mul_some hm1; dsimp only
+          cases hm2 : U32.checked_mul v2 4#u32 with | none => simp only [WP.spec_ok] | some b =>
+          have hb := rec_u32_checked_mul_some hm2; rw [h4v] at hb; dsimp only
+          apply WP.spec_bind (checked_align_up_spec b 1024#u32); intro o4 ho4
+          cases o4 with | none => simp only [WP.spec_ok] | some v3 =>
+          have hv3_eq := rec_alignUp1024_eq_of_bounds ho4.2.2.1 ho4.2.2.2.1 ho4.2.2.2.2
+          have hv3_m := ho4.2.2.2.2; rw [h1024] at hv3_m; dsimp only
+          cases hm3 : U32.checked_mul chunk_size key_dim with | none => simp only [WP.spec_ok] | some v4 =>
+          have hv4 := rec_u32_checked_mul_some hm3; dsimp only
+          cases hm4 : U32.checked_mul v4 4#u32 with | none => simp only [WP.spec_ok] | some b1 =>
+          have hb1 := rec_u32_checked_mul_some hm4; rw [h4v] at hb1; dsimp only
+          apply WP.spec_bind (checked_align_up_spec b1 1024#u32); intro o7 ho7
+          cases o7 with | none => simp only [WP.spec_ok] | some v5 =>
+          have hv5_eq := rec_alignUp1024_eq_of_bounds ho7.2.2.1 ho7.2.2.2.1 ho7.2.2.2.2
+          have hv5_m := ho7.2.2.2.2; rw [h1024] at hv5_m; dsimp only
+          have hdw : (if delta_rule = true then ok v5 else ok 0#u32) ⦃ d =>
+              d.val = (if delta_rule = true then v5.val else 0) ∧ d.val % 1024 = 0 ⦄ := by
+            cases delta_rule
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, by decide⟩
+            · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, hv5_m⟩
+          apply WP.spec_bind hdw; intro dw_b ⟨hdw_eq, hdw_m⟩
+          have hsac : (if value_block > key_dim then ok value_block else ok key_dim) ⦃ c =>
+              c.val = max value_block.val key_dim.val ⦄ := by
+            by_cases hc : value_block > key_dim
+            · simp only [hc, ↓reduceIte, WP.spec_ok]
+              have : key_dim.val < value_block.val := by scalar_tac
+              omega
+            · simp only [hc, ↓reduceIte, WP.spec_ok]
+              have : value_block.val ≤ key_dim.val := by scalar_tac
+              omega
+          apply WP.spec_bind hsac; intro stage_a_cols hsac_eq
+          cases hm5 : U32.checked_mul chunk_size stage_a_cols with | none => simp only [WP.spec_ok] | some v6 =>
+          have hv6 := rec_u32_checked_mul_some hm5; dsimp only
+          cases hm6 : U32.checked_mul v6 2#u32 with | none => simp only [WP.spec_ok] | some b2 =>
+          have hb2 := rec_u32_checked_mul_some hm6; rw [h2v] at hb2; dsimp only
+          apply WP.spec_bind (checked_align_up_spec b2 1024#u32); intro o10 ho10
+          cases o10 with | none => simp only [WP.spec_ok] | some v7 =>
+          have hv7_eq := rec_alignUp1024_eq_of_bounds ho10.2.2.1 ho10.2.2.2.1 ho10.2.2.2.2
+          have hv7_m := ho10.2.2.2.2; rw [h1024] at hv7_m; dsimp only
+          have hsbr : (if chunk_size > key_dim then ok chunk_size else ok key_dim) ⦃ r =>
+              r.val = max chunk_size.val key_dim.val ⦄ := by
+            by_cases hc : chunk_size > key_dim
+            · simp only [hc, ↓reduceIte, WP.spec_ok]
+              have : key_dim.val < chunk_size.val := by scalar_tac
+              omega
+            · simp only [hc, ↓reduceIte, WP.spec_ok]
+              have : chunk_size.val ≤ key_dim.val := by scalar_tac
+              omega
+          apply WP.spec_bind hsbr; intro stage_b_rows hsbr_eq
+          cases hm7 : U32.checked_mul stage_b_rows value_block with | none => simp only [WP.spec_ok] | some v8 =>
+          have hv8 := rec_u32_checked_mul_some hm7; dsimp only
+          cases hm8 : U32.checked_mul v8 2#u32 with | none => simp only [WP.spec_ok] | some b3 =>
+          have hb3 := rec_u32_checked_mul_some hm8; rw [h2v] at hb3; dsimp only
+          cases hm10 : U32.checked_mul v4 2#u32 with | none => simp only [WP.spec_ok] | some b4 =>
+          have hb4 := rec_u32_checked_mul_some hm10; rw [h2v] at hb4; dsimp only
+          have hsbraw : (if b3 > b4 then ok b3 else ok b4) ⦃ r => r.val = max b3.val b4.val ⦄ := by
+            by_cases hc : b3 > b4
+            · simp only [hc, ↓reduceIte, WP.spec_ok]
+              have : b4.val < b3.val := by scalar_tac
+              omega
+            · simp only [hc, ↓reduceIte, WP.spec_ok]
+              have : b3.val ≤ b4.val := by scalar_tac
+              omega
+          apply WP.spec_bind hsbraw; intro stage_b_raw hsbraw_eq
+          apply WP.spec_bind (checked_align_up_spec stage_b_raw 1024#u32); intro o15 ho15
+          cases o15 with | none => simp only [WP.spec_ok] | some v10 =>
+          have hv10_eq := rec_alignUp1024_eq_of_bounds ho15.2.2.1 ho15.2.2.2.1 ho15.2.2.2.2
+          have hv10_m := ho15.2.2.2.2; rw [h1024] at hv10_m; dsimp only
+          cases ha16 : U32.checked_add v1 v3 with | none => simp only [WP.spec_ok] | some v11 =>
+          have hv11 := rec_u32_checked_add_some ha16; dsimp only
+          cases ha17 : U32.checked_add v11 v5 with | none => simp only [WP.spec_ok] | some v12 =>
+          have hv12 := rec_u32_checked_add_some ha17; dsimp only
+          cases ha18 : U32.checked_add v12 v5 with | none => simp only [WP.spec_ok] | some v13 =>
+          have hv13 := rec_u32_checked_add_some ha18; dsimp only
+          cases ha19 : U32.checked_add v13 dw_b with | none => simp only [WP.spec_ok] | some v14 =>
+          have hv14 := rec_u32_checked_add_some ha19; dsimp only
+          cases ha20 : U32.checked_add v14 v7 with | none => simp only [WP.spec_ok] | some v15 =>
+          have hv15 := rec_u32_checked_add_some ha20; dsimp only
+          cases ha21 : U32.checked_add v15 v10 with | none => simp only [WP.spec_ok] | some v16 =>
+          have hv16 := rec_u32_checked_add_some ha21
+          simp only [WP.spec_ok, ChunkBwdSmemLayoutOk, chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
+          rw [hval_eq] at hv1; rw [hb, hv2] at hv3_eq; rw [hb1, hv4] at hv5_eq
+          rw [hv5_eq] at hdw_eq
+          rw [hb2, hv6, hsac_eq] at hv7_eq
+          rw [hsbraw_eq, hb3, hv8, hsbr_eq, hb4, hv4] at hv10_eq
+          exact ⟨by omega, by omega, h1024,
+            (fun h => by cases h),
+            (fun _ => ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩)⟩
+
+@[step]
+private theorem try_chunk_bwd_vb_spec
+    (req : codegen.recurrence.plan.RecurrencePlanRequest)
+    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (is_wy_key : Bool) (chunk_size vb : Std.U32) :
+    codegen.recurrence.plan.try_chunk_bwd_vb req facts is_wy_key chunk_size vb ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t =>
+        16 ≤ t.1.val ∧ t.1.val ≤ 128 ∧ t.1.val % 16 = 0 ∧
+        req.value_dim.val % t.1.val = 0 ∧
+        t.2.1.val = chunkBwdSmemBytes is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val ∧
+        t.2.1.val % 1024 = 0 ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
+        t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
+        (facts.family = .BlackwellTcgen05Tmem →
+          32 ≤ t.2.2.val ∧
+          chunkBwdTmemMin is_wy_key req.decay chunk_size.val t.1.val ≤ t.2.2.val) ⦄ := by
+  unfold codegen.recurrence.plan.try_chunk_bwd_vb
+  by_cases h16 : vb < 16#u32
+  · simp only [h16, ↓reduceIte, WP.spec_ok]
+  · simp only [h16, ↓reduceIte]
+    by_cases h128 : vb > 128#u32
+    · simp only [h128, ↓reduceIte, WP.spec_ok]
+    · simp only [h128, ↓reduceIte]
+      have hvb_lo : 16 ≤ vb.val := by scalar_tac
+      have hvb_hi : vb.val ≤ 128 := by scalar_tac
+      step as ⟨b, hb⟩
+      cases b
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        have hvb_mod : vb.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+        step as ⟨b1, hb1⟩
+        cases b1
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte]
+          have hvd_mod : req.value_dim.val % vb.val = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+          step as ⟨r, hr⟩
+          cases r with
+          | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+          | Ok lay =>
+            simp only [rec_try_branch_ok, bind_ok]
+            by_cases hgt : lay.total_bytes > facts.max_smem_bytes
+            · simp only [hgt, ↓reduceIte, WP.spec_ok]
+            · simp only [hgt, ↓reduceIte]
+              have hsm_le : lay.total_bytes.val ≤ facts.max_smem_bytes.val := by scalar_tac
+              cases hfam : facts.family
+              · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                exact ⟨hvb_lo, hvb_hi, hvb_mod, hvd_mod, hr.1, hr.2.1, hsm_le, Nat.zero_le _, by decide, (fun h => by cases h)⟩
+              · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                exact ⟨hvb_lo, hvb_hi, hvb_mod, hvd_mod, hr.1, hr.2.1, hsm_le, Nat.zero_le _, by decide, (fun h => by cases h)⟩
+              · simp only [bind_ok, ↓reduceIte]
+                have hrc :
+                    (if is_wy_key = true then ok chunk_size
+                     else do
+                       let b3 ← match req.decay with
+                         | codegen.recurrence.DecayKind.None => ok false
+                         | codegen.recurrence.DecayKind.PerHead => ok false
+                         | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                       if b3 = true then if vb < 64#u32 then ok vb else ok 64#u32
+                       else ok chunk_size) ⦃ rc =>
+                      rc.val = chunkBwdTmemMin is_wy_key req.decay chunk_size.val vb.val ⦄ := by
+                  cases is_wy_key
+                  · simp only [Bool.false_eq_true, ↓reduceIte]
+                    cases hdec : req.decay
+                    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, chunkBwdTmemMin]
+                    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, chunkBwdTmemMin]
+                    · simp only [bind_ok, ↓reduceIte]
+                      by_cases hlt : vb < 64#u32
+                      · simp only [hlt, ↓reduceIte, WP.spec_ok, chunkBwdTmemMin]
+                        have : vb.val < 64 := by scalar_tac
+                        omega
+                      · simp only [hlt, ↓reduceIte, WP.spec_ok, chunkBwdTmemMin]
+                        have : 64 ≤ vb.val := by scalar_tac
+                        have h64 : (64#u32).val = 64 := rfl
+                        rw [h64]; omega
+                  · simp only [↓reduceIte, WP.spec_ok, chunkBwdTmemMin]
+                apply WP.spec_bind hrc; intro raw_cols hrc_eq
+                step as ⟨rt, hrt⟩
+                cases rt with
+                | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+                | Ok cols =>
+                  simp only [rec_try_branch_ok, bind_ok]
+                  by_cases hct : cols > facts.max_tmem_columns
+                  · simp only [hct, ↓reduceIte, WP.spec_ok]
+                  · simp only [hct, ↓reduceIte, WP.spec_ok]
+                    exact ⟨hvb_lo, hvb_hi, hvb_mod, hvd_mod, hr.1, hr.2.1, hsm_le, by scalar_tac, hrt.2.1,
+                      ⟨hrt.1, by rw [← hrc_eq]; exact hrt.2.2.1⟩⟩
+              · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                exact ⟨hvb_lo, hvb_hi, hvb_mod, hvd_mod, hr.1, hr.2.1, hsm_le, Nat.zero_le _, by decide, (fun h => by cases h)⟩
+
+@[step]
+private theorem pick_chunk_bwd_vb_spec
+    (req : codegen.recurrence.plan.RecurrencePlanRequest)
+    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (is_wy_key : Bool) (chunk_size : Std.U32) :
+    codegen.recurrence.plan.pick_chunk_bwd_vb req facts is_wy_key chunk_size ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t =>
+        16 ≤ t.1.val ∧ t.1.val ≤ 128 ∧ t.1.val % 16 = 0 ∧
+        req.value_dim.val % t.1.val = 0 ∧
+        t.2.1.val = chunkBwdSmemBytes is_wy_key req.decay req.delta_rule chunk_size.val req.key_dim.val t.1.val ∧
+        t.2.1.val % 1024 = 0 ∧ t.2.1.val ≤ facts.max_smem_bytes.val ∧
+        t.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.val ≤ 512 ∧
+        (facts.family = .BlackwellTcgen05Tmem →
+          32 ≤ t.2.2.val ∧
+          chunkBwdTmemMin is_wy_key req.decay chunk_size.val t.1.val ≤ t.2.2.val) ⦄ := by
+  unfold codegen.recurrence.plan.pick_chunk_bwd_vb
+  by_cases hreq : req.requested_value_block > 0#u32
+  · simp only [hreq, ↓reduceIte]
+    exact try_chunk_bwd_vb_spec req facts is_wy_key chunk_size req.requested_value_block
+  · simp only [hreq, ↓reduceIte]
+    step as ⟨r, hr⟩
+    cases r with
+    | Ok _ => rw [WP.spec_ok]; exact hr
+    | Err _ =>
+      step as ⟨r1, hr1⟩
+      cases r1 with
+      | Ok _ => rw [WP.spec_ok]; exact hr1
+      | Err _ =>
+        step as ⟨r2, hr2⟩
+        cases r2 with
+        | Ok _ => rw [WP.spec_ok]; exact hr2
+        | Err _ =>
+          step as ⟨r3, hr3⟩
+          cases r3 with
+          | Ok _ => rw [WP.spec_ok]; exact hr3
+          | Err _ => exact try_chunk_bwd_vb_spec req facts is_wy_key chunk_size 16#u32
+
+set_option maxHeartbeats 600000 in
+private theorem plan_chunk_bwd_core_spec
+    (req : codegen.recurrence.plan.RecurrencePlanRequest)
+    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (is_wy_key : Bool) (md : codegen.ir.MmaDType)
+    (hmd : md = req.dtype)
+    (hbf16 : req.dtype = .Bf16 ∨ req.dtype = .F16)
+    (hmatch : (is_wy_key = false ∧ req.kind = .ChunkBwdDqDh) ∨ (is_wy_key = true ∧ req.kind = .ChunkBwdWyKey))
+    (hpdl : req.uses_pdl = true → facts.supports_pdl = true) :
+    (if req.key_dim < 16#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+     else if req.key_dim > 256#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+     else do
+       let b1 ← core.num.U32.is_multiple_of req.key_dim 16#u32
+       if b1 = true then do
+         let chunk_size ← if req.requested_chunk_size > 0#u32 then ok req.requested_chunk_size else ok 64#u32
+         if chunk_size != 64#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
+         else do
+           let b2 ← core.num.U32.is_multiple_of req.seq_len chunk_size
+           if b2 = true then do
+             let num_chunks ← req.seq_len / chunk_size
+             let i ← lift (UScalar.cast .U64 req.batch)
+             let i1 ← lift (UScalar.cast .U64 req.num_heads)
+             let bh ← i * i1
+             if is_wy_key = true then
+               if num_chunks > codegen.recurrence.plan.CUDA_MAX_GRID_X then
+                 ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+               else do
+                 let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                 if bh > i2 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                 else if 128#u32 > facts.max_threads_per_block then
+                   ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                 else do
+                   let r ← codegen.recurrence.plan.pick_chunk_bwd_vb { req with dtype := md } facts is_wy_key chunk_size
+                   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                   match cf with
+                   | .Continue val =>
+                     let (value_block, smem_bytes, tmem_columns) := val
+                     if is_wy_key = true then
+                       ok (core.result.Result.Ok
+                         ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
+                            conv_width := 0#u32, stages := 1#u32, threads_per_block := 128#u32,
+                            smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
+                            v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                     else do
+                       let i3 ← req.value_dim / value_block
+                       if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                         ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                       else
+                         ok (core.result.Result.Ok
+                           ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
+                              conv_width := 0#u32, stages := 1#u32, threads_per_block := 128#u32,
+                              smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
+                              v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                   | .Break residual =>
+                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                       codegen.recurrence.plan.RecurrenceLaunchPlan
+                       (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
+             else do
+               let i2 ← lift (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X)
+               if bh > i2 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+               else if 128#u32 > facts.max_threads_per_block then
+                 ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+               else do
+                 let r ← codegen.recurrence.plan.pick_chunk_bwd_vb { req with dtype := md } facts is_wy_key chunk_size
+                 let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                 match cf with
+                 | .Continue val =>
+                   let (value_block, smem_bytes, tmem_columns) := val
+                   if is_wy_key = true then
+                     ok (core.result.Result.Ok
+                       ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
+                          conv_width := 0#u32, stages := 1#u32, threads_per_block := 128#u32,
+                          smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
+                          v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                   else do
+                     let i3 ← req.value_dim / value_block
+                     if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                       ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                     else
+                       ok (core.result.Result.Ok
+                         ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
+                            conv_width := 0#u32, stages := 1#u32, threads_per_block := 128#u32,
+                            smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
+                            v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                 | .Break residual =>
+                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                     codegen.recurrence.plan.RecurrenceLaunchPlan
+                     (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual
+           else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
+       else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)) ⦃ r =>
+      match r with | .Err _ => True | .Ok p => RecurrencePlanOk p req facts ⦄ := by
+  have hreq_eq : { req with dtype := md } = req := by cases req; rw [hmd]
+  by_cases hdk16 : req.key_dim < 16#u32
+  · simp only [hdk16, ↓reduceIte, WP.spec_ok]
+  · simp only [hdk16, ↓reduceIte]
+    by_cases hdk256 : req.key_dim > 256#u32
+    · simp only [hdk256, ↓reduceIte, WP.spec_ok]
+    · simp only [hdk256, ↓reduceIte]
+      have hdk_lo : 16 ≤ req.key_dim.val := by scalar_tac
+      have hdk_hi : req.key_dim.val ≤ 256 := by scalar_tac
+      step as ⟨b1, hb1⟩
+      cases b1
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        have hdk_mod : req.key_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+        have hcs_s : (if req.requested_chunk_size > 0#u32 then ok req.requested_chunk_size else ok 64#u32) ⦃ _ => True ⦄ := by
+          split_ifs <;> simp only [WP.spec_ok]
+        apply WP.spec_bind hcs_s; intro chunk_size _
+        by_cases hcs64 : (chunk_size != 64#u32) = true
+        · rw [ite_eq_left hcs64, WP.spec_ok]; trivial
+        · rw [ite_eq_right hcs64]
+          have hcs_eq : chunk_size.val = 64 := by scalar_tac
+          step as ⟨b2, hb2⟩
+          cases b2
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          · simp only [↓reduceIte]
+            have hseq_div : req.seq_len.val % 64 = 0 := by
+              have h : req.seq_len.val % chunk_size.val = 0 := by simpa [core.num.U32.is_multiple_of] using hb2
+              rw [hcs_eq] at h; exact h
+            have hcs_pos : chunk_size.val > 0 := by omega
+            step as ⟨num_chunks, hnc_eq⟩
+            simp only [lift, bind_ok]
+            have hmul_fit : (UScalar.cast .U64 req.batch).val * (UScalar.cast .U64 req.num_heads).val ≤ U64.max := by
+              have h1 : (UScalar.cast .U64 req.batch).val ≤ U32.max := by scalar_tac
+              have h2 : (UScalar.cast .U64 req.num_heads).val ≤ U32.max := by scalar_tac
+              rw [U32.max_eq] at h1 h2; rw [U64.max_eq]; nlinarith
+            step as ⟨bh, hbh⟩
+            rcases hmatch with ⟨hwy_f, hk⟩ | ⟨hwy_t, hk⟩
+            · rw [hwy_f]; simp only [Bool.false_eq_true, ↓reduceIte]
+              by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X
+              · simp only [hgt, ↓reduceIte, WP.spec_ok]
+              · simp only [hgt, ↓reduceIte]
+                have hbh_le : req.batch.val * req.num_heads.val ≤ 2147483647 := by
+                  have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                  have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
+                  have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
+                  have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val = codegen.recurrence.plan.CUDA_MAX_GRID_X.val := by scalar_tac
+                  have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_X).val := by scalar_tac
+                  rw [hbh, h1, h2] at hle; omega
+                by_cases hth : 128#u32 > facts.max_threads_per_block
+                · simp only [hth, ↓reduceIte, WP.spec_ok]
+                · simp only [hth, ↓reduceIte]
+                  rw [hreq_eq]
+                  step as ⟨r, hr⟩
+                  cases r with
+                  | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+                  | Ok val =>
+                    simp only [rec_try_branch_ok, bind_ok]
+                    rcases val with ⟨vb, sm, tm⟩
+                    dsimp only at hr
+                    obtain ⟨hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
+                    change (do
+                      let i3 ← req.value_dim / vb
+                      if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
+                        ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                      else
+                        ok (core.result.Result.Ok
+                          ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
+                             conv_width := 0#u32, stages := 1#u32, threads_per_block := 128#u32,
+                             smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
+                             v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ _ ⦄
+                    have hvb_pos : vb.val > 0 := by omega
+                    step as ⟨i3, hi3⟩
+                    by_cases hgy : i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                    · simp only [hgy, ↓reduceIte, WP.spec_ok]
+                    · simp only [hgy, ↓reduceIte, WP.spec_ok]; unfold RecurrencePlanOk
+                      have hi3_le : req.value_dim.val / vb.val ≤ 65535 := by
+                        have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
+                        have : i3.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+                        rw [hi3] at this; omega
+                      exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                        by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun h => by rw [hk] at h; cases h),
+                        (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hseq_div, hvd_mod, hbh_le, hi3_le, hsm1024, hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
+            · rw [hwy_t]; simp only [↓reduceIte]
+              by_cases hncx : num_chunks > codegen.recurrence.plan.CUDA_MAX_GRID_X
+              · simp only [hncx, ↓reduceIte, WP.spec_ok]
+              · simp only [hncx, ↓reduceIte]
+                have hnc_le : req.seq_len.val / 64 ≤ 2147483647 := by
+                  have hgx : codegen.recurrence.plan.CUDA_MAX_GRID_X.val = 2147483647 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_X]
+                  have : num_chunks.val ≤ codegen.recurrence.plan.CUDA_MAX_GRID_X.val := by scalar_tac
+                  rw [hnc_eq, hcs_eq] at this; omega
+                by_cases hgt : bh > UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                · simp only [hgt, ↓reduceIte, WP.spec_ok]
+                · simp only [hgt, ↓reduceIte]
+                  have hbh_le : req.batch.val * req.num_heads.val ≤ 65535 := by
+                    have hgyv : codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val = 65535 := by simp [codegen.recurrence.plan.CUDA_MAX_GRID_YZ]
+                    have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
+                    have h2 : (UScalar.cast .U64 req.num_heads).val = req.num_heads.val := by scalar_tac
+                    have h3 : (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val = codegen.recurrence.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+                    have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
+                    rw [hbh, h1, h2] at hle; omega
+                  by_cases hth : 128#u32 > facts.max_threads_per_block
+                  · simp only [hth, ↓reduceIte, WP.spec_ok]
+                  · simp only [hth, ↓reduceIte]
+                    rw [hreq_eq]
+                    step as ⟨r, hr⟩
+                    cases r with
+                    | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
+                    | Ok val =>
+                      simp only [rec_try_branch_ok, bind_ok]
+                      rcases val with ⟨vb, sm, tm⟩
+                      dsimp only at hr
+                      obtain ⟨hvb16, hvb128, hvb_mod, hvd_mod, hsm1024, hsm_mod, hsm_le, htm_hw, htm512, htm_bw⟩ := hr
+                      change ok (core.result.Result.Ok
+                        ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
+                           conv_width := 0#u32, stages := 1#u32, threads_per_block := 128#u32,
+                           smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
+                           v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan)) ⦃ _ ⦄
+                      rw [WP.spec_ok]; unfold RecurrencePlanOk
+                      exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                        by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun _ => ⟨hbf16, hcs_eq, rfl, hdk_lo, hdk_hi, hdk_mod, hvb16, hvb128, hvb_mod, hseq_div, hvd_mod, hnc_le, hbh_le, hsm1024, hsm_mod, fun hbw => by simpa using htm_bw hbw⟩),
+                        (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                        (fun h => by rw [hk] at h; cases h)⟩
+
+private theorem plan_chunk_bwd_spec
+    (req : codegen.recurrence.plan.RecurrencePlanRequest)
+    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (is_wy_key : Bool)
+    (hmatch : (is_wy_key = false ∧ req.kind = .ChunkBwdDqDh) ∨ (is_wy_key = true ∧ req.kind = .ChunkBwdWyKey))
+    (hpdl : req.uses_pdl = true → facts.supports_pdl = true) :
+    codegen.recurrence.plan.plan_chunk_bwd req facts is_wy_key ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p => RecurrencePlanOk p req facts ⦄ := by
+  unfold codegen.recurrence.plan.plan_chunk_bwd
+  have hdt :
+      (match req.dtype with
+       | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
+       | .F16 => ok (codegen.ir.MmaDType.F16, true)
+       | .Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
+       | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+       | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+       | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+       | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
+        p.1 = req.dtype ∧ (p.2 = true ↔ (req.dtype = .Bf16 ∨ req.dtype = .F16)) ⦄ := by
+    cases req.dtype <;> simp
+  apply rec_spec_bind_prod2 hdt
+  intro md b ⟨hmd, hdt_bf⟩
+  dsimp only at hmd hdt_bf
+  cases b
+  · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+  · rw [ite_eq_left rfl]
+    have hbf16 : req.dtype = .Bf16 ∨ req.dtype = .F16 := hdt_bf.mp rfl
+    by_cases hnh : req.num_heads = 0#u32
+    · simp only [hnh, ↓reduceIte, WP.spec_ok]
+    · simp only [hnh, ↓reduceIte]
+      by_cases hdk : req.key_dim = 0#u32
+      · simp only [hdk, ↓reduceIte, WP.spec_ok]
+      · simp only [hdk, ↓reduceIte]
+        by_cases hdv : req.value_dim = 0#u32
+        · simp only [hdv, ↓reduceIte, WP.spec_ok]
+        · simp only [hdv, ↓reduceIte]
+          by_cases hcw : req.conv_width > 0#u32
+          · simp only [hcw, ↓reduceIte, WP.spec_ok]
+          · simp only [hcw, ↓reduceIte]
+            cases req.has_silu
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              cases req.has_bias
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+                cases req.has_skip
+                · simp only [Bool.false_eq_true, ↓reduceIte]
+                  cases req.has_state_in
+                  · simp only [Bool.false_eq_true, ↓reduceIte]
+                    cases is_wy_key
+                    · rw [ite_eq_right Bool.false_ne_true]
+                      exact plan_chunk_bwd_core_spec req facts false md hmd hbf16 hmatch hpdl
+                    · rw [ite_eq_left rfl]
+                      cases req.has_state_out
+                      · rw [ite_eq_right Bool.false_ne_true]
+                        exact plan_chunk_bwd_core_spec req facts true md hmd hbf16 hmatch hpdl
+                      · rw [ite_eq_left rfl, WP.spec_ok]; trivial
+                  · simp only [↓reduceIte, WP.spec_ok]
+                · simp only [↓reduceIte, WP.spec_ok]
+              · simp only [↓reduceIte, WP.spec_ok]
+            · simp only [↓reduceIte, WP.spec_ok]
+
 /-- `derive_recurrence_plan` never panics and certifies every chunk, value-block, divisibility,
 per-operand TMA swizzle, conv1d width, CUDA grid, exact layout-size SMEM lower/upper,
-dtype-aware per-family tile legality, Blackwell TMEM sufficiency, option scope, thread, stage,
-and PDL invariant in `RecurrencePlanOk`. -/
+dtype-aware per-family tile legality, Blackwell TMEM sufficiency, chunked backward `vq` held-sum
+bounds, forked state-pool decode legality, option scope, thread, stage, and PDL invariant in
+`RecurrencePlanOk`. -/
 theorem derive_recurrence_plan_sound
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
     (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) :
@@ -2482,7 +3299,10 @@ theorem derive_recurrence_plan_sound
              | .ChunkState => codegen.recurrence.plan.plan_chunked req facts .InterChunkState
              | .ChunkOutput => codegen.recurrence.plan.plan_chunked req facts .ChunkOutput
              | .RecurrentStep => codegen.recurrence.plan.plan_step_or_bwd req facts
+             | .RecurrentStepPool => codegen.recurrence.plan.plan_step_or_bwd req facts
              | .RecurrentBackward => codegen.recurrence.plan.plan_step_or_bwd req facts
+             | .ChunkBwdDqDh => codegen.recurrence.plan.plan_chunk_bwd req facts false
+             | .ChunkBwdWyKey => codegen.recurrence.plan.plan_chunk_bwd req facts true
              | .DepthwiseConv1dFwd => codegen.recurrence.plan.plan_conv1d req facts
              | .DepthwiseConv1dBwd => codegen.recurrence.plan.plan_conv1d req facts) ⦃ r =>
               match r with | .Err _ => True | .Ok p => RecurrencePlanOk p req facts ⦄ := by
@@ -2492,7 +3312,10 @@ theorem derive_recurrence_plan_sound
           · exact plan_chunked_spec req facts .InterChunkState (Or.inr (Or.inl ⟨rfl, hk⟩)) hpdl
           · exact plan_chunked_spec req facts .ChunkOutput (Or.inr (Or.inr ⟨rfl, hk⟩)) hpdl
           · exact plan_step_or_bwd_spec req facts (Or.inl hk) hpdl
-          · exact plan_step_or_bwd_spec req facts (Or.inr hk) hpdl
+          · exact plan_step_or_bwd_spec req facts (Or.inr (Or.inl hk)) hpdl
+          · exact plan_step_or_bwd_spec req facts (Or.inr (Or.inr hk)) hpdl
+          · exact plan_chunk_bwd_spec req facts false (Or.inl ⟨rfl, hk⟩) hpdl
+          · exact plan_chunk_bwd_spec req facts true (Or.inr ⟨rfl, hk⟩) hpdl
           · exact plan_conv1d_spec req facts (Or.inl hk)
           · exact plan_conv1d_spec req facts (Or.inr hk)
         by_cases hpdl_b : req.uses_pdl = true

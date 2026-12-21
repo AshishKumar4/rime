@@ -24,22 +24,25 @@ use rime_ptx::codegen::gemm::{
 };
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
-    DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec, RecurrenceKernelKind,
-    RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx,
-    emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_ptx,
-    emit_recurrence_step_ptx,
+    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
+    emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
+    emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
+    emit_recurrence_step_pool_ptx, emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
-    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
-    RouterSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind,
-    SwigluLayout, SwigluSpec, emit_block_quantize_ptx, emit_gather_row_ptx,
-    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
-    emit_router_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
-    emit_swiglu_ptx,
+    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
+    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind,
+    SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
+    emit_chunked_prefix_scan_ptx, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
+    emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
+    emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
+    emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
     assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
@@ -2649,6 +2652,164 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
                 &cb.ptx_text,
                 sm,
                 &cb.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+        }
+
+        // Theme #8: Forked/checkpointed state-pool decode (`LDG.E.128`), chunked GDN/KDA/SSD
+        // backward (`ChunkBwdDqDh` + `ChunkBwdWyKey` `vq=128` held-sum on B300/H100), composable
+        // `rows` chains, `top_k_mask`, and 2-level hierarchical chunked prefix scan (`add` & `affine`).
+        let pool_k = emit_recurrence_step_pool_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::RecurrentStepPool,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_step_pool_pkd_delta_ldg128",
+            &pool_k.ptx_text,
+            sm,
+            &pool_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let cbwd_dim = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
+            128u32
+        } else {
+            64u32
+        };
+        let cbwd_base = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::ChunkBwdDqDh,
+            dtype: MmaDType::Bf16,
+            decay: DecayKind::PerHead,
+            delta_rule: true,
+            batch: 2,
+            seq_len: 256,
+            num_heads: 8,
+            key_dim: cbwd_dim,
+            value_dim: 128,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in: false,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate: false,
+            uses_pdl: pdl,
+            requested_chunk_size: 64,
+            requested_value_block: 0,
+        };
+        let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: cbwd_base,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_chunk_bwd_dq_dh",
+            &dqdh_k.ptx_text,
+            sm,
+            &dqdh_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                has_state_out: false,
+                ..cbwd_base
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_chunk_bwd_wy_key_vq_held",
+            &wykey_k.ptx_text,
+            sm,
+            &wykey_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let rch_k = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
+                num_sides: 2,
+                num_aux_outs: 1,
+                eps_bits: 1e-6f32.to_bits(),
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2560,
+            },
+            &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)],
+            &[RowChainOp::Silu, RowChainOp::MulSide(1)],
+        )
+        .unwrap();
+        check_clean_cubin(
+            "rows_s4_chain_rmsnorm_silu_mul",
+            &rch_k.ptx_text,
+            sm,
+            &rch_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            top_k: 100,
+            emit_indices: true,
+            emit_values: true,
+            uses_pdl: pdl,
+            threads_per_block: 0,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rows_s4_top_k_mask_k100",
+            &tkm_k.ptx_text,
+            sm,
+            &tkm_k.module.kernels[0].name,
+            &ptxas,
+            &scratch,
+            &mut failures,
+        );
+
+        for (tag, op, excl, rev) in [
+            ("rows_s4_prefix_scan_add_rev", PrefixScanOp::Add, true, true),
+            ("rows_s4_prefix_scan_affine_fwd", PrefixScanOp::Affine, false, false),
+        ] {
+            let sc_k = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+                target_sm: sm,
+                op,
+                exclusive: excl,
+                reverse: rev,
+                emit_chunk_totals: true,
+                has_carry_in: true,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+            })
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &sc_k.ptx_text,
+                sm,
+                &sc_k.module.kernels[0].name,
                 &ptxas,
                 &scratch,
                 &mut failures,

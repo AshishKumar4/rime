@@ -743,10 +743,19 @@ def guarantees : List Guarantee := [
     domain := "every BlockQuantizeSpec and RowHardwareFacts: panic-free certification of PDL, FP8/FP4 hardware support, fused SwiGLU/keep-activation legality and warp-aligned threads" },
   { entry := `rime_ptx.codegen.rows.plan.validate_router_spec,
     proof := `Rime.Ptx.validate_router_spec_sound
-    domain := "every RouterSpec and RowHardwareFacts: panic-free certification of PDL, top_k in [1,64], 128B-aligned extra SMEM and RowPlanOk" },
+    domain := "every RouterSpec and RowHardwareFacts: panic-free certification of PDL, top_k >= 1, SMEM-derived 128B-aligned extra SMEM holding warps*8 + top_k*4 + 8 bytes and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_gather_row_spec,
     proof := `Rime.Ptx.validate_gather_row_spec_sound
     domain := "every GatherRowSpec and RowHardwareFacts: panic-free certification of PDL, routes >= 1, SMEM-derived route/weight table fit <= max_smem_bytes, GatherDot legality and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_row_chain_spec,
+    proof := `Rime.Ptx.validate_row_chain_spec_sound
+    domain := "every RowChainSpec and RowHardwareFacts: panic-free certification of PDL, valid weight-offset config, joint ABI param count <= 255 and RowPlanOk with zero static row-width cap" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_top_k_mask_spec,
+    proof := `Rime.Ptx.validate_top_k_mask_spec_sound
+    domain := "every TopKMaskSpec and RowHardwareFacts: panic-free certification of PDL, top_k >= 1, 128B-aligned extra SMEM holding warps*8 + 8 bytes and RowPlanOk" },
+  { entry := `rime_ptx.codegen.rows.plan.validate_chunked_prefix_scan_spec,
+    proof := `Rime.Ptx.validate_chunked_prefix_scan_spec_sound
+    domain := "every ChunkedPrefixScanSpec and RowHardwareFacts: panic-free certification of PDL, 128B-aligned per-warp prefix SMEM holding warps*8 bytes and RowPlanOk" },
   { entry := `rime_ptx.codegen.gemm.plan.next_tmem_pow2,
     proof := `Rime.Ptx.next_tmem_pow2_spec
     domain := "every cols: u32: panic-free exact Blackwell TMEM allocation column rounding in {32,64,128,256,512}" },
@@ -807,9 +816,12 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.recurrence.plan.validate_conv1d_spec,
     proof := `Rime.Ptx.validate_conv1d_spec_sound
     domain := "every kernel_width, channels, uses_pdl and RecurrenceHardwareFacts: panic-free positive width (no arbitrary cutoff), positive channels, PDL and threads in {128,256}" },
+  { entry := `rime_ptx.codegen.recurrence.plan.derive_chunk_bwd_smem_layout,
+    proof := `Rime.Ptx.derive_chunk_bwd_smem_layout_spec
+    domain := "every is_wy_key, decay, delta_rule, chunk_size, key_dim and value_block: panic-free exact 1024B-aligned SMEM layout and exact prefix-sum disjoint offsets for chunked GDN/KDA/SSD backward" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan,
     proof := `Rime.Ptx.derive_recurrence_plan_sound
-    domain := "every RecurrencePlanRequest and RecurrenceHardwareFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (T%C=0, Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), single-step, backward and arbitrary-width conv1d" },
+    domain := "every RecurrencePlanRequest and RecurrenceHardwareFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (T%C=0, Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

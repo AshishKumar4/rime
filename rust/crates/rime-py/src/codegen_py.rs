@@ -6,7 +6,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMapping, PySequence, PyString};
 
 use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
@@ -33,23 +33,26 @@ use rime_ptx::codegen::gemm::{
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
 use rime_ptx::codegen::recurrence::{
-    DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec, RecurrenceHardwareFacts,
-    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
-    derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
-    emit_recurrence_bwd_ptx, emit_recurrence_ptx, emit_recurrence_step_ptx,
+    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    RecurrenceHardwareFacts, RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
+    RecurrenceStepSpec, derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx,
+    emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
+    emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx, emit_recurrence_step_pool_ptx,
+    emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
-    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, ResidualMode,
-    RouterSpec, RowCacheTier, RowHardwareFacts, RowNormEpilogue, RowNormKind, RowNormSpec,
-    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, derive_persistent_ctas,
-    derive_row_launch_plan, emit_block_quantize_ptx, emit_gather_row_ptx,
-    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
-    emit_router_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
-    emit_swiglu_ptx,
+    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowCacheTier, RowChainOp,
+    RowChainReduce, RowChainSpec, RowHardwareFacts, RowNormEpilogue, RowNormKind, RowNormSpec,
+    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
+    derive_row_launch_plan, emit_block_quantize_ptx, emit_chunked_prefix_scan_ptx,
+    emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx,
+    emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
+    emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaDataType, TmaInterleave, TmaL2Promotion,
@@ -2346,7 +2349,10 @@ fn parse_recurrence_kind(s: &str) -> PyResult<RecurrenceKernelKind> {
         "chunk_state" => Ok(RecurrenceKernelKind::ChunkState),
         "chunk_out" => Ok(RecurrenceKernelKind::ChunkOutput),
         "step" => Ok(RecurrenceKernelKind::RecurrentStep),
+        "step_pool" => Ok(RecurrenceKernelKind::RecurrentStepPool),
         "bwd" => Ok(RecurrenceKernelKind::RecurrentBackward),
+        "chunk_bwd_dq_dh" => Ok(RecurrenceKernelKind::ChunkBwdDqDh),
+        "chunk_bwd_wy_key" => Ok(RecurrenceKernelKind::ChunkBwdWyKey),
         "conv1d_fwd" => Ok(RecurrenceKernelKind::DepthwiseConv1dFwd),
         "conv1d_bwd" => Ok(RecurrenceKernelKind::DepthwiseConv1dBwd),
         other => Err(val_err(format!("unknown RecurrenceKernelKind {other:?}"))),
@@ -2379,7 +2385,7 @@ fn parse_decay_kind_str(s: &str) -> PyResult<DecayKind> {
     conv_width=0,
     has_skip=false,
     has_state_in=None,
-    has_state_out=false,
+    has_state_out=None,
     has_silu=false,
     has_bias=false,
     accurate=false,
@@ -2403,7 +2409,7 @@ fn codegen_plan_recurrence_launch<'py>(
     conv_width: u32,
     has_skip: bool,
     has_state_in: Option<bool>,
-    has_state_out: bool,
+    has_state_out: Option<bool>,
     has_silu: bool,
     has_bias: bool,
     accurate: bool,
@@ -2426,8 +2432,10 @@ fn codegen_plan_recurrence_launch<'py>(
     let resolved_delta = delta_rule.unwrap_or(!is_conv);
     let resolved_state_in = has_state_in.unwrap_or(matches!(
         parsed_kind,
-        RecurrenceKernelKind::RecurrentBackward
+        RecurrenceKernelKind::RecurrentBackward | RecurrenceKernelKind::RecurrentStepPool
     ));
+    let resolved_state_out =
+        has_state_out.unwrap_or(matches!(parsed_kind, RecurrenceKernelKind::RecurrentStepPool));
     let req = RecurrencePlanRequest {
         kind: parsed_kind,
         dtype: parse_mma_dtype(dtype)?,
@@ -2441,7 +2449,7 @@ fn codegen_plan_recurrence_launch<'py>(
         conv_width,
         has_skip,
         has_state_in: resolved_state_in,
-        has_state_out,
+        has_state_out: resolved_state_out,
         has_silu,
         has_bias,
         accurate,
@@ -2622,6 +2630,431 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+/// Emits forked/checkpointed state-pool single-step recurrent decode (`RecurrentStepPool`) with
+/// `src_slots`/`dst_slots` slot indirection and coalesced `LDG.E.128` state accesses.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    io_dtype="bf16",
+    decay="per_head",
+    delta_rule=true,
+    has_skip=false,
+    accurate=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_recurrence_step_pool_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    io_dtype: &str,
+    decay: &str,
+    delta_rule: bool,
+    has_skip: bool,
+    accurate: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = RecurrenceStepSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStepPool,
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule,
+            batch,
+            seq_len: 1,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate,
+            uses_pdl,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+        },
+    };
+    let generated = emit_recurrence_step_pool_ptx(spec)
+        .map_err(|err| val_err(format!("recurrence step_pool codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits chunked GDN/KDA/SSD backward kernel (`stage="dq_dh"` reverse-chunk state adjoint carry,
+/// or `stage="wy_key"` parallel per-chunk `vq=128` held-sum + WY/key backward).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    stage="wy_key",
+    io_dtype="bf16",
+    decay="per_head",
+    delta_rule=true,
+    has_state_out=false,
+    accurate=false,
+    uses_pdl=false,
+    requested_chunk_size=0,
+    requested_value_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    stage: &str,
+    io_dtype: &str,
+    decay: &str,
+    delta_rule: bool,
+    has_state_out: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_chunk_size: u32,
+    requested_value_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let is_wy_key = match stage {
+        "wy_key" | "chunk_bwd_wy_key" => true,
+        "dq_dh" | "chunk_bwd_dq_dh" => false,
+        other => return Err(val_err(format!("unknown chunk_bwd stage {other:?}"))),
+    };
+    let spec = ChunkRecurrenceBwdSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: RecurrencePlanRequest {
+            kind: if is_wy_key {
+                RecurrenceKernelKind::ChunkBwdWyKey
+            } else {
+                RecurrenceKernelKind::ChunkBwdDqDh
+            },
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in: false,
+            has_state_out,
+            has_silu: false,
+            has_bias: false,
+            accurate,
+            uses_pdl,
+            requested_chunk_size,
+            requested_value_block,
+        },
+    };
+    let generated = if is_wy_key {
+        emit_recurrence_chunk_bwd_wy_key_ptx(spec)
+    } else {
+        emit_recurrence_chunk_bwd_dq_dh_ptx(spec)
+    }
+    .map_err(|err| val_err(format!("recurrence chunk_bwd codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+fn parse_row_chain_op(item: &Bound<'_, PyAny>) -> PyResult<RowChainOp> {
+    if let Ok(s) = item.extract::<String>() {
+        return match s.as_str() {
+            "silu" => Ok(RowChainOp::Silu),
+            "sigmoid" => Ok(RowChainOp::Sigmoid),
+            "gelu" => Ok(RowChainOp::Gelu),
+            "tanh" => Ok(RowChainOp::Tanh),
+            "relu_sq" => Ok(RowChainOp::ReluSq),
+            "neg" => Ok(RowChainOp::Neg),
+            "abs" => Ok(RowChainOp::Abs),
+            "exp2" => Ok(RowChainOp::Exp2),
+            "cast_round_io" => Ok(RowChainOp::CastRoundIo),
+            "pre_sub_red" => Ok(RowChainOp::PreSubRed),
+            "pre_div_red" => Ok(RowChainOp::PreDivRed),
+            other => Err(val_err(format!("unknown RowChainOp {other:?}"))),
+        };
+    }
+    let mapping = item
+        .downcast::<PyMapping>()
+        .map_err(|_| val_err("RowChainOp must be str or Mapping"))?;
+    let op_name: String = mapping
+        .get_item("op")
+        .map_err(|_| val_err("RowChainOp mapping missing 'op'"))?
+        .extract()?;
+    match op_name.as_str() {
+        "add_side" => Ok(RowChainOp::AddSide(
+            mapping.get_item("index").map_err(|_| val_err("missing 'index'"))?.extract()?,
+        )),
+        "sub_side" => Ok(RowChainOp::SubSide(
+            mapping.get_item("index").map_err(|_| val_err("missing 'index'"))?.extract()?,
+        )),
+        "mul_side" => Ok(RowChainOp::MulSide(
+            mapping.get_item("index").map_err(|_| val_err("missing 'index'"))?.extract()?,
+        )),
+        "scale_const" => {
+            let v: f32 = mapping
+                .get_item("value")
+                .map_err(|_| val_err("missing 'value'"))?
+                .extract()?;
+            Ok(RowChainOp::ScaleConst(v.to_bits()))
+        }
+        "bias_const" => {
+            let v: f32 = mapping
+                .get_item("value")
+                .map_err(|_| val_err("missing 'value'"))?
+                .extract()?;
+            Ok(RowChainOp::BiasConst(v.to_bits()))
+        }
+        "clamp" => {
+            let lo: f32 = mapping
+                .get_item("lo")
+                .map_err(|_| val_err("missing 'lo'"))?
+                .extract()?;
+            let hi: f32 = mapping
+                .get_item("hi")
+                .map_err(|_| val_err("missing 'hi'"))?
+                .extract()?;
+            Ok(RowChainOp::Clamp { lo_bits: lo.to_bits(), hi_bits: hi.to_bits() })
+        }
+        "tee_aux_out" => Ok(RowChainOp::TeeAuxOut(
+            mapping.get_item("index").map_err(|_| val_err("missing 'index'"))?.extract()?,
+        )),
+        "silu" => Ok(RowChainOp::Silu),
+        "sigmoid" => Ok(RowChainOp::Sigmoid),
+        "gelu" => Ok(RowChainOp::Gelu),
+        "tanh" => Ok(RowChainOp::Tanh),
+        "relu_sq" => Ok(RowChainOp::ReluSq),
+        "neg" => Ok(RowChainOp::Neg),
+        "abs" => Ok(RowChainOp::Abs),
+        "exp2" => Ok(RowChainOp::Exp2),
+        "cast_round_io" => Ok(RowChainOp::CastRoundIo),
+        "pre_sub_red" => Ok(RowChainOp::PreSubRed),
+        "pre_div_red" => Ok(RowChainOp::PreDivRed),
+        other => Err(val_err(format!("unknown RowChainOp {other:?}"))),
+    }
+}
+
+fn parse_row_chain_ops_seq(
+    label: &str,
+    seq: Option<&Bound<'_, PySequence>>,
+) -> PyResult<Vec<RowChainOp>> {
+    let mut ops = Vec::new();
+    if let Some(s) = seq {
+        if s.is_instance_of::<PyString>() || s.is_instance_of::<PyBytes>() {
+            return Err(val_err(format!("{label} must be a sequence of ops, not str/bytes")));
+        }
+        let n = s.len()?;
+        ops.reserve(n);
+        for i in 0..n {
+            ops.push(parse_row_chain_op(&s.get_item(i)?)?);
+        }
+    }
+    Ok(ops)
+}
+
+/// Emits a generic composable fused pointwise + row-reduction chain kernel (`rows/chain.rs`).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    *,
+    io_dtype="bf16",
+    out_dtype=None,
+    reduce="none",
+    has_weight=None,
+    has_bias=false,
+    weight_offset=false,
+    num_sides=0,
+    num_aux_outs=0,
+    eps=1e-6,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=1024,
+    pre_ops=None,
+    post_ops=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_row_chain_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    out_dtype: Option<&str>,
+    reduce: &str,
+    has_weight: Option<bool>,
+    has_bias: bool,
+    weight_offset: bool,
+    num_sides: u32,
+    num_aux_outs: u32,
+    eps: f32,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+    pre_ops: Option<&Bound<'_, PySequence>>,
+    post_ops: Option<&Bound<'_, PySequence>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let out = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let red = match reduce {
+        "none" | "sum" | "max" | "mean" | "softmax" => {
+            if has_weight == Some(true) || has_bias || weight_offset {
+                return Err(val_err(format!(
+                    "has_weight/has_bias/weight_offset are unsupported for reduce={reduce:?}"
+                )));
+            }
+            match reduce {
+                "none" => RowChainReduce::None,
+                "sum" => RowChainReduce::Sum,
+                "max" => RowChainReduce::Max,
+                "mean" => RowChainReduce::Mean,
+                _ => RowChainReduce::Softmax,
+            }
+        }
+        "rmsnorm" => {
+            if has_bias {
+                return Err(val_err("has_bias is unsupported for reduce=\"rmsnorm\""));
+            }
+            let hw = has_weight.unwrap_or(true);
+            if weight_offset && !hw {
+                return Err(val_err("weight_offset requires has_weight=True for rmsnorm"));
+            }
+            RowChainReduce::RmsNorm { has_weight: hw, weight_offset }
+        }
+        "layernorm" => {
+            if weight_offset {
+                return Err(val_err("weight_offset is unsupported for reduce=\"layernorm\""));
+            }
+            RowChainReduce::LayerNorm { has_weight: has_weight.unwrap_or(true), has_bias }
+        }
+        other => return Err(val_err(format!("unknown RowChainReduce {other:?}"))),
+    };
+    let pre = parse_row_chain_ops_seq("pre_ops", pre_ops)?;
+    let post = parse_row_chain_ops_seq("post_ops", post_ops)?;
+    let spec = RowChainSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        out_dtype: out,
+        reduce: red,
+        num_sides,
+        num_aux_outs,
+        eps_bits: eps.to_bits(),
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_row_chain_ptx(spec, &pre, &post)
+        .map_err(|err| val_err(format!("row chain codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits high-occupancy streaming Top-K logit masking (`top_k_mask`, deterministic lowest-index ties).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    top_k,
+    *,
+    io_dtype="bf16",
+    emit_indices=false,
+    emit_values=false,
+    uses_pdl=false,
+    threads_per_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_top_k_mask_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    top_k: u32,
+    io_dtype: &str,
+    emit_indices: bool,
+    emit_values: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = TopKMaskSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: parse_io_dtype(io_dtype)?,
+        top_k,
+        emit_indices,
+        emit_values,
+        uses_pdl,
+        threads_per_block,
+    };
+    let generated = emit_top_k_mask_ptx(spec)
+        .map_err(|err| val_err(format!("top_k_mask codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits high-occupancy 2-level hierarchical chunked prefix scan (`add`/`mul`/`logsumexp`/`affine`).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    *,
+    op="add",
+    exclusive=false,
+    reverse=false,
+    emit_chunk_totals=false,
+    has_carry_in=false,
+    uses_pdl=false,
+    threads_per_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_chunked_prefix_scan_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    op: &str,
+    exclusive: bool,
+    reverse: bool,
+    emit_chunk_totals: bool,
+    has_carry_in: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let parsed_op = match op {
+        "add" => PrefixScanOp::Add,
+        "mul" => PrefixScanOp::Mul,
+        "logsumexp" | "lse" => PrefixScanOp::LogSumExp,
+        "affine" => PrefixScanOp::Affine,
+        other => return Err(val_err(format!("unknown PrefixScanOp {other:?}"))),
+    };
+    let spec = ChunkedPrefixScanSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        op: parsed_op,
+        exclusive,
+        reverse,
+        emit_chunk_totals,
+        has_carry_in,
+        uses_pdl,
+        threads_per_block,
+    };
+    let generated = emit_chunked_prefix_scan_ptx(spec)
+        .map_err(|err| val_err(format!("chunked prefix scan codegen rejected: {err:?}")))?;
+    kernel_to_py(py, &generated)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
@@ -2638,6 +3071,8 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_recurrence_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_pool_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_bwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
@@ -2650,6 +3085,9 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_block_quantize_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_router_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_gather_row_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_row_chain_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_top_k_mask_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_chunked_prefix_scan_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_derive_tma_2d, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_derive_tma_3d, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_legalize_nvidia, m)?)?;

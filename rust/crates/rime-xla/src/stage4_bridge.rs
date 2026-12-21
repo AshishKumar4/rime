@@ -641,6 +641,13 @@ pub(crate) fn evaluate_formal_abi_launch(
                 .checked_mul(u64::from(mul))
                 .ok_or_else(|| XlaError::Verification(format!("grid[{axis}] overflow")))?,
             GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
+            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => arg_contracts
+                [arg as usize]
+                .dims[dim as usize]
+                .div_ceil(u64::from(div))
+                .checked_mul(u64::from(mul))
+                .ok_or_else(|| XlaError::Verification(format!("grid[{axis}] overflow")))?
+                .min(u64::from(max)),
         };
         let val = u32::try_from(dim_u64).map_err(|_| {
             XlaError::Verification(format!(

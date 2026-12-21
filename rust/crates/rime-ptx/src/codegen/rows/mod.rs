@@ -15,6 +15,7 @@
 //!   `cvt.rn.satfinite.e2m1x2.f32`), MoE `TopKRouter`, and zero-atomic `GatherSum`/`GatherDot`
 //! - `plan`: pure-safe Aeneas-extractable hardware planners and spec validators proved in Lean 4
 
+pub mod chain;
 pub mod norm;
 pub mod plan;
 pub mod pointwise;
@@ -22,21 +23,25 @@ pub mod primitives;
 #[cfg(test)]
 pub(crate) mod ptx_eval;
 pub mod quantize;
+pub mod scan;
 
+pub use chain::{RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts};
 pub use norm::{
     emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_facts,
 };
 pub use plan::{
-    BlockQuantFormat, BlockQuantizeSpec, GateActivation, GateForm, GatherRowKind, GatherRowSpec,
-    MAX_FUSED_STREAMS, MAX_SINKHORN_DIM, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
-    RouterSpec, RowCacheTier, RowHardwareFacts, RowLaunchPlan, RowNormEpilogue, RowNormKind,
-    RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornPlan, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, derive_persistent_ctas, derive_row_launch_plan,
-    derive_row_warps, derive_sinkhorn_plan, validate_block_quant_spec, validate_gather_row_spec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
-    validate_router_spec, validate_row_norm_spec, validate_sinkhorn_spec, validate_swiglu_spec,
+    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
+    GatherRowKind, GatherRowSpec, MAX_FUSED_STREAMS, MAX_SINKHORN_DIM, MhcCollapsedNormSpec,
+    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp, ROW_CHAIN_MAX_ABI_PARAMS,
+    ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode, RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowHardwareFacts, RowLaunchPlan, RowNormEpilogue,
+    RowNormKind, RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornPlan, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
+    derive_row_launch_plan, derive_row_warps, derive_sinkhorn_plan, validate_block_quant_spec,
+    validate_chunked_prefix_scan_spec, validate_gather_row_spec, validate_mhc_collapsed_spec,
+    validate_mhc_stream_mix_spec, validate_mixed_sources_spec, validate_router_spec,
+    validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec, validate_swiglu_spec,
+    validate_top_k_mask_spec,
 };
 pub use pointwise::{
     emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
@@ -46,6 +51,10 @@ pub use pointwise::{
 pub use quantize::{
     emit_block_quantize_ptx, emit_block_quantize_ptx_with_facts, emit_gather_row_ptx,
     emit_gather_row_ptx_with_facts, emit_router_ptx, emit_router_ptx_with_facts,
+};
+pub use scan::{
+    emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts, emit_top_k_mask_ptx,
+    emit_top_k_mask_ptx_with_facts,
 };
 
 #[cfg(test)]
@@ -1204,5 +1213,788 @@ mod tests {
             .unwrap_err(),
             RowSpecError::Fp4UnsupportedOnTarget
         );
+    }
+
+    #[test]
+    fn behavioral_witness_stage4_theme8_row_chain_top_k_mask_and_chunked_prefix_scan_vs_f64() {
+        use ptx_eval::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
+
+        // 1. Composable `RowChainSpec`: `pre = [AddSide(0), TeeAuxOut(0)]`, `reduce = RmsNorm(w+1)`,
+        //    `post = [Silu, MulSide(1)]` across non-power-of-2 width `D = 97`, `rows = 3`.
+        let (rows, cols) = (3usize, 97usize);
+        let x: Vec<f32> = (0..rows * cols).map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.15).collect();
+        let s0: Vec<f32> = (0..rows * cols).map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.1).collect();
+        let s1: Vec<f32> = (0..rows * cols).map(|i| (((i * 11 + 2) % 17) as f32 - 8.0) * 0.12).collect();
+        let w: Vec<f32> = (0..cols).map(|c| ((c % 11) as f32 - 5.0) * 0.05).collect();
+        let eps = 1e-5f32;
+        let ch = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::F32,
+                reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
+                num_sides: 2,
+                num_aux_outs: 1,
+                eps_bits: eps.to_bits(),
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            },
+            &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)],
+            &[RowChainOp::Silu, RowChainOp::MulSide(1)],
+        )
+        .unwrap();
+        let ch_res = run_ptx_grid(
+            &ch.ptx_text,
+            [rows as u32, 1],
+            ch.threads_per_block,
+            ch.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_side0", ParamVal::Buf(1)),
+                ("p_side1", ParamVal::Buf(2)),
+                ("p_w", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_aux0", ParamVal::Buf(5)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                f32_bytes(&x),
+                f32_bytes(&s0),
+                f32_bytes(&s1),
+                f32_bytes(&w),
+                vec![0u8; rows * cols * 4],
+                vec![0u8; rows * cols * 4],
+            ],
+        );
+        let got_out = read_f32s(&ch_res.buffers[4]);
+        let got_aux = read_f32s(&ch_res.buffers[5]);
+        for r in 0..rows {
+            let mut msq = 0.0f64;
+            for c in 0..cols {
+                let h = (x[r * cols + c] as f64) + (s0[r * cols + c] as f64);
+                assert!((got_aux[r * cols + c] as f64 - h).abs() < 1e-5, "aux mismatch ({r},{c})");
+                msq += h * h;
+            }
+            let inv = 1.0 / (msq / (cols as f64) + (eps as f64)).sqrt();
+            for c in 0..cols {
+                let h = (x[r * cols + c] as f64) + (s0[r * cols + c] as f64);
+                let nrm = h * inv * (1.0 + (w[c] as f64));
+                let silu = nrm / (1.0 + (-nrm).exp());
+                let exp = silu * (s1[r * cols + c] as f64);
+                assert!(
+                    ((got_out[r * cols + c] as f64) - exp).abs() < 1e-4,
+                    "RowChain mismatch ({r},{c}): got={} exp={exp}",
+                    got_out[r * cols + c]
+                );
+            }
+        }
+
+        // 2. Streaming `top_k_mask` with deterministic lowest-index ties (`K = 4`, `cols = 73`).
+        let (tk_rows, tk_cols, top_k) = (2usize, 73usize, 4usize);
+        let mut logits: Vec<f32> = (0..tk_rows * tk_cols)
+            .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.25)
+            .collect();
+        logits[4] = 5.0;
+        logits[29] = 5.0;
+        logits[61] = 5.0;
+        logits[12] = 6.0;
+        logits[45] = 6.0;
+        let tk = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: top_k as u32,
+            emit_indices: true,
+            emit_values: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+        })
+        .unwrap();
+        let tk_res = run_ptx_grid(
+            &tk.ptx_text,
+            [tk_rows as u32, 1],
+            tk.threads_per_block,
+            tk.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_masked", ParamVal::Buf(1)),
+                ("p_indices", ParamVal::Buf(2)),
+                ("p_values", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(tk_rows as u32)),
+                ("p_cols", ParamVal::U32(tk_cols as u32)),
+            ],
+            vec![
+                f32_bytes(&logits),
+                vec![0u8; tk_rows * tk_cols * 4],
+                vec![0u8; tk_rows * top_k * 4],
+                vec![0u8; tk_rows * top_k * 4],
+            ],
+        );
+        let got_masked = read_f32s(&tk_res.buffers[1]);
+        let got_idx: Vec<i32> = tk_res.buffers[2]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect();
+        let got_vals = read_f32s(&tk_res.buffers[3]);
+        assert_eq!(&got_idx[0..4], &[12, 45, 4, 29], "top_k_mask must break ties by lowest index");
+        assert_eq!(&got_vals[0..4], &[6.0, 6.0, 5.0, 5.0]);
+        for c in 0..tk_cols {
+            let kept = [12, 45, 4, 29].contains(&c);
+            if kept {
+                assert_eq!(got_masked[c], logits[c], "kept col {c}");
+            } else {
+                assert!(got_masked[c] == f32::NEG_INFINITY, "masked col {c} got {}", got_masked[c]);
+            }
+        }
+
+        // 3. 2-level hierarchical `ChunkedPrefixScanSpec`:
+        //    (a) `Add` exclusive reverse with carry-in across `len = 195` (> 128 threads -> multi-pass!).
+        //    (b) `Affine` inclusive forward linear recurrence `(a_t, b_t)` with carry-in + chunk totals!
+        let (sc_rows, sc_len) = (2usize, 195usize);
+        let inp_b: Vec<f32> = (0..sc_rows * sc_len)
+            .map(|i| (((i * 7 + 2) % 11) as f32 - 5.0) * 0.1)
+            .collect();
+        let carry_b = vec![2.5f32, -1.25f32];
+        let add_rev = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm103a,
+            op: PrefixScanOp::Add,
+            exclusive: true,
+            reverse: true,
+            emit_chunk_totals: true,
+            has_carry_in: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let add_res = run_ptx_grid(
+            &add_rev.ptx_text,
+            [sc_rows as u32, 1],
+            add_rev.threads_per_block,
+            add_rev.smem_bytes,
+            &[
+                ("p_b", ParamVal::Buf(0)),
+                ("p_carry_b", ParamVal::Buf(1)),
+                ("p_out_b", ParamVal::Buf(2)),
+                ("p_tot_b", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(sc_rows as u32)),
+                ("p_len", ParamVal::U32(sc_len as u32)),
+            ],
+            vec![
+                f32_bytes(&inp_b),
+                f32_bytes(&carry_b),
+                vec![0u8; sc_rows * sc_len * 4],
+                vec![0u8; sc_rows * 4],
+            ],
+        );
+        let got_add = read_f32s(&add_res.buffers[2]);
+        let got_tot = read_f32s(&add_res.buffers[3]);
+        for r in 0..sc_rows {
+            let mut acc = carry_b[r] as f64;
+            for t in (0..sc_len).rev() {
+                assert!(
+                    ((got_add[r * sc_len + t] as f64) - acc).abs() < 1e-4,
+                    "Add excl-rev ({r},{t}): got={} exp={acc}",
+                    got_add[r * sc_len + t]
+                );
+                acc += inp_b[r * sc_len + t] as f64;
+            }
+            assert!(
+                ((got_tot[r] as f64) - acc).abs() < 1e-4,
+                "Add total ({r}): got={} exp={acc}",
+                got_tot[r]
+            );
+        }
+
+        let inp_a: Vec<f32> = (0..sc_rows * sc_len)
+            .map(|i| 0.85 + 0.02 * ((i % 7) as f32))
+            .collect();
+        let carry_a = vec![0.9f32, 0.75f32];
+        let aff = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm103a,
+            op: PrefixScanOp::Affine,
+            exclusive: false,
+            reverse: false,
+            emit_chunk_totals: true,
+            has_carry_in: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let aff_res = run_ptx_grid(
+            &aff.ptx_text,
+            [sc_rows as u32, 1],
+            aff.threads_per_block,
+            aff.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_carry_a", ParamVal::Buf(2)),
+                ("p_carry_b", ParamVal::Buf(3)),
+                ("p_out_a", ParamVal::Buf(4)),
+                ("p_out_b", ParamVal::Buf(5)),
+                ("p_tot_a", ParamVal::Buf(6)),
+                ("p_tot_b", ParamVal::Buf(7)),
+                ("p_rows", ParamVal::U32(sc_rows as u32)),
+                ("p_len", ParamVal::U32(sc_len as u32)),
+            ],
+            vec![
+                f32_bytes(&inp_a),
+                f32_bytes(&inp_b),
+                f32_bytes(&carry_a),
+                f32_bytes(&carry_b),
+                vec![0u8; sc_rows * sc_len * 4],
+                vec![0u8; sc_rows * sc_len * 4],
+                vec![0u8; sc_rows * 4],
+                vec![0u8; sc_rows * 4],
+            ],
+        );
+        let got_oa = read_f32s(&aff_res.buffers[4]);
+        let got_ob = read_f32s(&aff_res.buffers[5]);
+        let got_ta = read_f32s(&aff_res.buffers[6]);
+        let got_tb = read_f32s(&aff_res.buffers[7]);
+        for r in 0..sc_rows {
+            let (mut ca, mut cb) = (carry_a[r] as f64, carry_b[r] as f64);
+            for t in 0..sc_len {
+                let (a, b) = (inp_a[r * sc_len + t] as f64, inp_b[r * sc_len + t] as f64);
+                ca *= a;
+                cb = a * cb + b;
+                assert!(
+                    ((got_oa[r * sc_len + t] as f64) - ca).abs() < 1e-4,
+                    "Affine a ({r},{t}): got={} exp={ca}",
+                    got_oa[r * sc_len + t]
+                );
+                assert!(
+                    ((got_ob[r * sc_len + t] as f64) - cb).abs() < 1e-3,
+                    "Affine b ({r},{t}): got={} exp={cb}",
+                    got_ob[r * sc_len + t]
+                );
+            }
+            assert!(
+                ((got_ta[r] as f64) - ca).abs() < 1e-4,
+                "Affine tot_a ({r}): got={} exp={ca}",
+                got_ta[r]
+            );
+            assert!(
+                ((got_tb[r] as f64) - cb).abs() < 1e-3,
+                "Affine tot_b ({r}): got={} exp={cb}",
+                got_tb[r]
+            );
+        }
+
+        // (c) True multi-tile 2-level hierarchical scan (`len = 700 > tile_elems = 512`, `ntiles = 2`):
+        //     Pass 1 (`emit_chunk_totals=true`) -> Pass 2 (exclusive scan of tile totals) -> Pass 3 (`has_carry_in=true`).
+        let (ml_rows, ml_len, ml_tiles) = (2usize, 700usize, 2usize);
+        let ml_b: Vec<f32> = (0..ml_rows * ml_len)
+            .map(|i| (((i * 13 + 5) % 9) as f32 - 4.0) * 0.05)
+            .collect();
+        let p1 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm103a,
+            op: PrefixScanOp::Add,
+            exclusive: true,
+            reverse: true,
+            emit_chunk_totals: true,
+            has_carry_in: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let p1_res = run_ptx_grid(
+            &p1.ptx_text,
+            [ml_rows as u32, ml_tiles as u32],
+            p1.threads_per_block,
+            p1.smem_bytes,
+            &[
+                ("p_b", ParamVal::Buf(0)),
+                ("p_out_b", ParamVal::Buf(1)),
+                ("p_tot_b", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(ml_rows as u32)),
+                ("p_len", ParamVal::U32(ml_len as u32)),
+            ],
+            vec![
+                f32_bytes(&ml_b),
+                vec![0u8; ml_rows * ml_len * 4],
+                vec![0u8; ml_rows * ml_tiles * 4],
+            ],
+        );
+        let p2 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm103a,
+            op: PrefixScanOp::Add,
+            exclusive: true,
+            reverse: false,
+            emit_chunk_totals: false,
+            has_carry_in: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let p2_res = run_ptx_grid(
+            &p2.ptx_text,
+            [ml_rows as u32, 1],
+            p2.threads_per_block,
+            p2.smem_bytes,
+            &[
+                ("p_b", ParamVal::Buf(0)),
+                ("p_out_b", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(ml_rows as u32)),
+                ("p_len", ParamVal::U32(ml_tiles as u32)),
+            ],
+            vec![p1_res.buffers[2].clone(), vec![0u8; ml_rows * ml_tiles * 4]],
+        );
+        let p3 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm103a,
+            op: PrefixScanOp::Add,
+            exclusive: true,
+            reverse: true,
+            emit_chunk_totals: false,
+            has_carry_in: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let p3_res = run_ptx_grid(
+            &p3.ptx_text,
+            [ml_rows as u32, ml_tiles as u32],
+            p3.threads_per_block,
+            p3.smem_bytes,
+            &[
+                ("p_b", ParamVal::Buf(0)),
+                ("p_carry_b", ParamVal::Buf(1)),
+                ("p_out_b", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(ml_rows as u32)),
+                ("p_len", ParamVal::U32(ml_len as u32)),
+            ],
+            vec![
+                f32_bytes(&ml_b),
+                p2_res.buffers[1].clone(),
+                vec![0u8; ml_rows * ml_len * 4],
+            ],
+        );
+        let got_ml = read_f32s(&p3_res.buffers[2]);
+        for r in 0..ml_rows {
+            let mut acc = 0.0f64;
+            for t in (0..ml_len).rev() {
+                assert!(
+                    ((got_ml[r * ml_len + t] as f64) - acc).abs() < 1e-3,
+                    "2-level Add excl-rev ({r},{t}): got={} exp={acc}",
+                    got_ml[r * ml_len + t]
+                );
+                acc += ml_b[r * ml_len + t] as f64;
+            }
+        }
+
+        // (d) Grid-strided tile loop: launching Pass 1 & Pass 3 with `grid.y = 1 < ntiles = 2`
+        //     must execute both tiles per CTA and match exact `f64` scan + chunk totals!
+        let p1_stride = run_ptx_grid(
+            &p1.ptx_text,
+            [ml_rows as u32, 1],
+            p1.threads_per_block,
+            p1.smem_bytes,
+            &[
+                ("p_b", ParamVal::Buf(0)),
+                ("p_out_b", ParamVal::Buf(1)),
+                ("p_tot_b", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(ml_rows as u32)),
+                ("p_len", ParamVal::U32(ml_len as u32)),
+            ],
+            vec![
+                f32_bytes(&ml_b),
+                vec![0u8; ml_rows * ml_len * 4],
+                vec![0u8; ml_rows * ml_tiles * 4],
+            ],
+        );
+        assert_eq!(read_f32s(&p1_stride.buffers[2]), read_f32s(&p1_res.buffers[2]));
+        let p3_stride = run_ptx_grid(
+            &p3.ptx_text,
+            [ml_rows as u32, 1],
+            p3.threads_per_block,
+            p3.smem_bytes,
+            &[
+                ("p_b", ParamVal::Buf(0)),
+                ("p_carry_b", ParamVal::Buf(1)),
+                ("p_out_b", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(ml_rows as u32)),
+                ("p_len", ParamVal::U32(ml_len as u32)),
+            ],
+            vec![
+                f32_bytes(&ml_b),
+                p2_res.buffers[1].clone(),
+                vec![0u8; ml_rows * ml_len * 4],
+            ],
+        );
+        assert_eq!(read_f32s(&p3_stride.buffers[2]), got_ml);
+
+        // 4. Finding #3: `Sum`/`Max`/`Mean` broadcast reduced stat directly; explicit centering
+        //    (`PreSubRed`) and normalization (`PreDivRed`) in `post_ops`.
+        for (reduce, post_ops, expected) in [
+            (RowChainReduce::Sum, &[][..], [4.0f32, 4.0]),
+            (RowChainReduce::Max, &[][..], [3.0f32, 3.0]),
+            (RowChainReduce::Mean, &[][..], [2.0f32, 2.0]),
+            (RowChainReduce::Mean, &[RowChainOp::PreSubRed][..], [-1.0f32, 1.0]),
+            (RowChainReduce::Sum, &[RowChainOp::PreDivRed][..], [0.25f32, 0.75]),
+        ] {
+            let k = emit_row_chain_ptx(
+                RowChainSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    out_dtype: ReductionIoDType::F32,
+                    reduce,
+                    num_sides: 0,
+                    num_aux_outs: 0,
+                    eps_bits: 1e-6f32.to_bits(),
+                    accurate: true,
+                    uses_pdl: false,
+                    threads_per_block: 32,
+                    row_width_hint: 2,
+                },
+                &[],
+                post_ops,
+            )
+            .unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [1, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_out", ParamVal::Buf(1)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(2)),
+                ],
+                vec![f32_bytes(&[1.0, 3.0]), vec![0u8; 8]],
+            );
+            let out = read_f32s(&res.buffers[1]);
+            for i in 0..2 {
+                assert!(
+                    (out[i] - expected[i]).abs() < 1e-5,
+                    "reduce={reduce:?} post={post_ops:?} idx={i}: got={} exp={}",
+                    out[i],
+                    expected[i]
+                );
+            }
+        }
+        // Reject `PreSubRed` in `pre_ops`, with `reduce=None`, and invalid `Clamp { lo > hi | NaN }`.
+        let base_chain = RowChainSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
+            reduce: RowChainReduce::Sum,
+            num_sides: 0,
+            num_aux_outs: 0,
+            eps_bits: 1e-6f32.to_bits(),
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 4,
+        };
+        assert_eq!(
+            emit_row_chain_ptx(base_chain, &[RowChainOp::PreSubRed], &[]).unwrap_err(),
+            RowSpecError::InvalidChainConfig
+        );
+        assert_eq!(
+            emit_row_chain_ptx(
+                RowChainSpec { reduce: RowChainReduce::None, ..base_chain },
+                &[],
+                &[RowChainOp::PreDivRed],
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidChainConfig
+        );
+        assert_eq!(
+            emit_row_chain_ptx(
+                base_chain,
+                &[RowChainOp::Clamp { lo_bits: 2.0f32.to_bits(), hi_bits: 1.0f32.to_bits() }],
+                &[],
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidChainConfig
+        );
+        assert_eq!(
+            emit_row_chain_ptx(
+                base_chain,
+                &[RowChainOp::Clamp { lo_bits: f32::NAN.to_bits(), hi_bits: 1.0f32.to_bits() }],
+                &[],
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidChainConfig
+        );
+
+        // 5. Finding #4: `top_k_mask` and `router` handle `[NaN, 2.0], k=2` cleanly (valid indices
+        //    `[0, 1]`, never `-1`, original `NaN` retained verbatim).
+        let tk_nan = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 2,
+            emit_indices: true,
+            emit_values: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+        })
+        .unwrap();
+        let nan_res = run_ptx_grid(
+            &tk_nan.ptx_text,
+            [1, 1],
+            tk_nan.threads_per_block,
+            tk_nan.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_masked", ParamVal::Buf(1)),
+                ("p_indices", ParamVal::Buf(2)),
+                ("p_values", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(2)),
+            ],
+            vec![f32_bytes(&[f32::NAN, 2.0]), vec![0u8; 8], vec![0u8; 8], vec![0u8; 8]],
+        );
+        let nan_idx: Vec<i32> = nan_res.buffers[2]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect();
+        let nan_vals = read_f32s(&nan_res.buffers[3]);
+        let nan_masked = read_f32s(&nan_res.buffers[1]);
+        assert_eq!(nan_idx, vec![0, 1], "top_k_mask must never emit -1 on [NaN, 2.0]");
+        assert!(nan_vals[0].is_nan() && nan_vals[1] == 2.0);
+        assert!(nan_masked[0].is_nan() && nan_masked[1] == 2.0);
+
+        let rt_nan = emit_router_ptx(RouterSpec {
+            target_sm: TargetSm::Sm103a,
+            top_k: 2,
+            renormalize: false,
+            emit_counts: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+        })
+        .unwrap();
+        let rt_nan_res = run_ptx_grid(
+            &rt_nan.ptx_text,
+            [1, 1],
+            rt_nan.threads_per_block,
+            rt_nan.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_weights", ParamVal::Buf(1)),
+                ("p_indices", ParamVal::Buf(2)),
+                ("p_scores", ParamVal::Buf(3)),
+                ("p_counts", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_experts", ParamVal::U32(2)),
+            ],
+            vec![
+                f32_bytes(&[f32::NAN, 2.0]),
+                vec![0u8; 8],
+                vec![0u8; 8],
+                vec![0u8; 8],
+                vec![0u8; 8],
+            ],
+        );
+        assert_eq!(read_u32s(&rt_nan_res.buffers[2]), vec![0, 1]);
+        assert_eq!(read_u32s(&rt_nan_res.buffers[4]), vec![1, 1]);
+
+        // 6. Finding #5: Zero arbitrary 8-side / 4-aux / K=64 caps.
+        //    9 sides + 5 aux tees on RowChain, and top_k=100 on V=256 TopKMask.
+        let ch95 = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::F32,
+                reduce: RowChainReduce::None,
+                num_sides: 9,
+                num_aux_outs: 5,
+                eps_bits: 1e-6f32.to_bits(),
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: 4,
+            },
+            &[
+                RowChainOp::AddSide(0),
+                RowChainOp::TeeAuxOut(0),
+                RowChainOp::AddSide(1),
+                RowChainOp::AddSide(2),
+                RowChainOp::TeeAuxOut(1),
+                RowChainOp::AddSide(3),
+                RowChainOp::AddSide(4),
+                RowChainOp::TeeAuxOut(2),
+                RowChainOp::AddSide(5),
+                RowChainOp::AddSide(6),
+                RowChainOp::TeeAuxOut(3),
+                RowChainOp::AddSide(7),
+                RowChainOp::AddSide(8),
+                RowChainOp::TeeAuxOut(4),
+            ],
+            &[],
+        )
+        .unwrap();
+        let mut ch95_params: Vec<(String, ParamVal)> = vec![("p_x".into(), ParamVal::Buf(0))];
+        let mut ch95_bufs: Vec<Vec<u8>> = vec![f32_bytes(&[1.0, 2.0, 3.0, 4.0])];
+        for s in 0..9usize {
+            ch95_params.push((format!("p_side{s}"), ParamVal::Buf(ch95_bufs.len())));
+            ch95_bufs.push(f32_bytes(&[(s + 1) as f32; 4]));
+        }
+        ch95_params.push(("p_out".into(), ParamVal::Buf(ch95_bufs.len())));
+        let out_idx95 = ch95_bufs.len();
+        ch95_bufs.push(vec![0u8; 16]);
+        for a in 0..5usize {
+            ch95_params.push((format!("p_aux{a}"), ParamVal::Buf(ch95_bufs.len())));
+            ch95_bufs.push(vec![0u8; 16]);
+        }
+        ch95_params.push(("p_rows".into(), ParamVal::U32(1)));
+        ch95_params.push(("p_cols".into(), ParamVal::U32(4)));
+        let ch95_param_refs: Vec<(&str, ParamVal)> =
+            ch95_params.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let ch95_res = run_ptx_grid(
+            &ch95.ptx_text,
+            [1, 1],
+            ch95.threads_per_block,
+            ch95.smem_bytes,
+            &ch95_param_refs,
+            ch95_bufs,
+        );
+        // 1 + (1+2+...+9) = 46, 2 + 45 = 47, ...
+        assert_eq!(read_f32s(&ch95_res.buffers[out_idx95]), vec![46.0, 47.0, 48.0, 49.0]);
+        assert_eq!(read_f32s(&ch95_res.buffers[out_idx95 + 5]), vec![46.0, 47.0, 48.0, 49.0]);
+        assert_eq!(
+            emit_row_chain_ptx(
+                RowChainSpec {
+                    num_sides: ROW_CHAIN_MAX_ABI_PARAMS,
+                    num_aux_outs: 0,
+                    reduce: RowChainReduce::None,
+                    ..base_chain
+                },
+                &[],
+                &[],
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidChainConfig
+        );
+
+        let tk100 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 100,
+            emit_indices: true,
+            emit_values: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+        })
+        .unwrap();
+        let logits256: Vec<f32> = (0..256).map(|i| i as f32).collect();
+        let tk100_res = run_ptx_grid(
+            &tk100.ptx_text,
+            [1, 1],
+            tk100.threads_per_block,
+            tk100.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_masked", ParamVal::Buf(1)),
+                ("p_indices", ParamVal::Buf(2)),
+                ("p_values", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(256)),
+            ],
+            vec![f32_bytes(&logits256), vec![0u8; 256 * 4], vec![0u8; 100 * 4], vec![0u8; 100 * 4]],
+        );
+        let idx100: Vec<i32> = tk100_res.buffers[2]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect();
+        let val100 = read_f32s(&tk100_res.buffers[3]);
+        let msk100 = read_f32s(&tk100_res.buffers[1]);
+        assert_eq!(idx100.len(), 100);
+        assert_eq!(idx100[0], 255);
+        assert_eq!(idx100[99], 156);
+        assert_eq!(val100[0], 255.0);
+        assert_eq!(val100[99], 156.0);
+        assert_eq!(msk100[155], f32::NEG_INFINITY);
+        assert_eq!(msk100[156], 156.0);
+
+        // 7. Finding #6: `f32[65536, 128]` scan uses legal `grid=[65536, 1, 1]`, long
+        //    `f32[1, 33_554_432]` (`ntiles=65536`) clamps `grid=[1, 65535, 1]`, and
+        //    `threads_per_block=1024` on `sm_89` propagates `.minnctapersm 1` (never 2).
+        validate_stage4_launch_against_abi(
+            &p2.formal_abi,
+            &[
+                KernelParamBinding::DeviceArg(0),
+                KernelParamBinding::DeviceRet(0),
+                KernelParamBinding::ScalarU32(65_536),
+                KernelParamBinding::ScalarU32(128),
+            ],
+            TargetSm::Sm103a,
+            &[buf2(BufferDType::F32, 65_536, 128)],
+            &[buf2(BufferDType::F32, 65_536, 128)],
+            [65_536, 1, 1],
+            p2.formal_abi.required_block,
+            p2.formal_abi.required_cluster,
+            p2.smem_bytes,
+            Some(&[]),
+        )
+        .unwrap();
+        validate_stage4_launch_against_abi(
+            &p2.formal_abi,
+            &[
+                KernelParamBinding::DeviceArg(0),
+                KernelParamBinding::DeviceRet(0),
+                KernelParamBinding::ScalarU32(1),
+                KernelParamBinding::ScalarU32(33_554_432),
+            ],
+            TargetSm::Sm103a,
+            &[buf2(BufferDType::F32, 1, 33_554_432)],
+            &[buf2(BufferDType::F32, 1, 33_554_432)],
+            [1, 65_535, 1],
+            p2.formal_abi.required_block,
+            p2.formal_abi.required_cluster,
+            p2.smem_bytes,
+            Some(&[]),
+        )
+        .unwrap();
+
+        let ch_sm89 = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: TargetSm::Sm89,
+                threads_per_block: 1024,
+                ..base_chain
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let tk_sm89 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm89,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 8,
+            emit_indices: false,
+            emit_values: false,
+            uses_pdl: false,
+            threads_per_block: 1024,
+        })
+        .unwrap();
+        let sc_sm89 = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
+            target_sm: TargetSm::Sm89,
+            op: PrefixScanOp::Add,
+            exclusive: false,
+            reverse: false,
+            emit_chunk_totals: false,
+            has_carry_in: false,
+            uses_pdl: false,
+            threads_per_block: 1024,
+        })
+        .unwrap();
+        for (name, k) in [("chain", ch_sm89), ("top_k_mask", tk_sm89), ("scan", sc_sm89)] {
+            assert_eq!(
+                k.module.kernels[0].directives.minnctapersm,
+                Some(1),
+                "{name} on sm_89 with threads=1024 must emit .minnctapersm 1"
+            );
+            assert!(k.ptx_text.contains(".minnctapersm 1"));
+        }
     }
 }

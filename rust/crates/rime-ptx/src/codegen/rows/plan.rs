@@ -132,6 +132,7 @@ pub enum RowSpecError {
     InvalidTopK,
     InvalidRouteCount,
     InvalidBlockQuantConfig,
+    InvalidChainConfig,
     Legalize(IsaLegalityError),
     AuditFailed,
 }
@@ -864,20 +865,25 @@ pub const fn validate_block_quant_spec(
     }
 }
 
-/// Certifies `RouterSpec` against `facts` and derives its launch plan (Aeneas-clean).
-pub const fn validate_router_spec(
-    spec: RouterSpec,
+/// Shared checked SMEM workspace planner for Top-K selection kernels (`RouterSpec` and
+/// `TopKMaskSpec`), deriving capacity strictly from `facts.max_smem_bytes` (zero artificial
+/// `K = 64` ceiling).
+const fn validate_topk_workspace_plan(
+    top_k: u32,
+    needs_chosen_table: bool,
+    uses_pdl: bool,
+    requested_threads: u32,
     facts: RowHardwareFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
-    if spec.uses_pdl && !facts.supports_pdl {
+    if uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
-    } else if spec.top_k == 0 || spec.top_k > 64 {
+    } else if top_k == 0 {
         Err(RowSpecError::InvalidTopK)
     } else {
-        let requested = if spec.threads_per_block == 0 {
+        let requested = if requested_threads == 0 {
             128
         } else {
-            spec.threads_per_block
+            requested_threads
         };
         let plan = match derive_row_launch_plan(
             ReductionIoDType::F32,
@@ -890,19 +896,58 @@ pub const fn validate_router_spec(
             Ok(p) => p,
             Err(e) => return Err(e),
         };
-        // Reserve 2 * warps * 4 bytes (value + index) + top_k * 8 bytes (chosen expert + logit).
-        let extra = align_up(plan.warps_per_block * 8 + spec.top_k * 8, 128);
-        let total = plan.reduce_scratch_bytes + extra;
+        let warp_bytes = match plan.warps_per_block.checked_mul(8) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let aux_bytes = if needs_chosen_table {
+            // 8-byte `(prev_key, prev_idx)` frontier + `top_k * 4` chosen values for router softmax.
+            let cval_bytes = match top_k.checked_mul(4) {
+                Some(v) => v,
+                None => return Err(RowSpecError::SmemBudgetInsufficient),
+            };
+            match cval_bytes.checked_add(8) {
+                Some(v) => v,
+                None => return Err(RowSpecError::SmemBudgetInsufficient),
+            }
+        } else {
+            // Single 8-byte `(frontier_key, frontier_idx)` cell for O(V*K) selection + O(V) mask.
+            8
+        };
+        let raw_extra = match warp_bytes.checked_add(aux_bytes) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let extra = match checked_align_up(raw_extra, 128) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
+        let total = match plan.reduce_scratch_bytes.checked_add(extra) {
+            Some(v) => v,
+            None => return Err(RowSpecError::SmemBudgetInsufficient),
+        };
         if total > facts.max_smem_bytes {
             Err(RowSpecError::SmemBudgetInsufficient)
         } else {
+            let fits_two = total <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads;
             Ok(RowLaunchPlan {
                 stage_smem_bytes: extra,
                 total_smem_bytes: total,
+                min_cta_per_sm: if fits_two { 2 } else { 1 },
                 ..plan
             })
         }
     }
+}
+
+/// Certifies `RouterSpec` against `facts` and derives its launch plan (Aeneas-clean).
+pub const fn validate_router_spec(
+    spec: RouterSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    validate_topk_workspace_plan(spec.top_k, true, spec.uses_pdl, spec.threads_per_block, facts)
 }
 
 /// Certifies `GatherRowSpec` against `facts` and derives its SMEM-bounded launch plan (Aeneas-clean).
@@ -956,6 +1001,220 @@ pub const fn validate_gather_row_spec(
             Some(v) => v,
             None => return Err(RowSpecError::SmemBudgetInsufficient),
         };
+        if total > facts.max_smem_bytes {
+            Err(RowSpecError::SmemBudgetInsufficient)
+        } else {
+            let fits_two = total <= facts.max_smem_bytes / 2
+                && plan.threads_per_block <= 512
+                && plan.threads_per_block * 2 <= facts.resident_threads;
+            Ok(RowLaunchPlan {
+                stage_smem_bytes: extra,
+                total_smem_bytes: total,
+                min_cta_per_sm: if fits_two { 2 } else { 1 },
+                ..plan
+            })
+        }
+    }
+}
+
+/// Maximum kernel parameter count representable in `FormalKernelAbi` (`u8::MAX`, `abi.rs:278`).
+pub const ROW_CHAIN_MAX_ABI_PARAMS: u32 = 255;
+
+/// Optional fused row-level reduction stage inside a composable `RowChainSpec` kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowChainReduce {
+    /// Pure single-pass streaming pointwise chain (zero reduction / zero SMEM).
+    None,
+    /// Fused sum reduction broadcast (`val = sum(x)`; post-ops may center/divide via `PreSubRed`/`PreDivRed`).
+    Sum,
+    /// Fused max reduction broadcast (`val = max(x)`; post-ops may center/divide via `PreSubRed`/`PreDivRed`).
+    Max,
+    /// Fused mean reduction broadcast (`val = mean(x)`; post-ops may center/divide via `PreSubRed`/`PreDivRed`).
+    Mean,
+    /// Fused RMSNorm (`y = x * rsqrt(mean(x^2) + eps) * w`).
+    RmsNorm { has_weight: bool, weight_offset: bool },
+    /// Fused LayerNorm (`y = (x - mean) * rsqrt(var + eps) * w + b`).
+    LayerNorm { has_weight: bool, has_bias: bool },
+    /// Fused numerically-stable row Softmax (`y = exp(x - max) / sum(exp(x - max))`).
+    Softmax,
+}
+
+impl RowChainReduce {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "pw",
+            Self::Sum => "sum",
+            Self::Max => "max",
+            Self::Mean => "mean",
+            Self::RmsNorm { .. } => "rms",
+            Self::LayerNorm { .. } => "ln",
+            Self::Softmax => "softmax",
+        }
+    }
+}
+
+/// Complete specification for a generic composable fused pointwise + row-reduction chain kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowChainSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub out_dtype: ReductionIoDType,
+    pub reduce: RowChainReduce,
+    pub num_sides: u32,
+    pub num_aux_outs: u32,
+    pub eps_bits: u32,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+/// Complete specification for high-occupancy streaming Top-K logit masking (`top_k_mask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TopKMaskSpec {
+    pub target_sm: TargetSm,
+    pub io_dtype: ReductionIoDType,
+    pub top_k: u32,
+    pub emit_indices: bool,
+    pub emit_values: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+}
+
+/// Associative operator for high-occupancy 2-level hierarchical chunked prefix scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrefixScanOp {
+    /// Scalar additive prefix sum (`x + y`, identity `0.0`).
+    Add,
+    /// Scalar multiplicative prefix product (`x * y`, identity `1.0`).
+    Mul,
+    /// Numerically stable log-sum-exp prefix scan (`log(exp(x) + exp(y))`, identity `-inf`).
+    LogSumExp,
+    /// Linear-recurrence affine scan `(a, b) ∘ (a', b') = (a * a', a' * b + b')`, identity `(1, 0)`.
+    Affine,
+}
+
+impl PrefixScanOp {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Mul => "mul",
+            Self::LogSumExp => "lse",
+            Self::Affine => "affine",
+        }
+    }
+}
+
+/// Complete specification for a hierarchical chunked prefix scan (`triton_scan` replacement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkedPrefixScanSpec {
+    pub target_sm: TargetSm,
+    pub op: PrefixScanOp,
+    pub exclusive: bool,
+    pub reverse: bool,
+    pub emit_chunk_totals: bool,
+    pub has_carry_in: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+}
+
+/// Certifies `RowChainSpec` against `facts` and derives its launch & SMEM staging plan (Aeneas-clean).
+/// Side-input and auxiliary-output capacity is derived strictly from `FormalKernelAbi`'s 255-param limit
+/// (zero artificial 8-side or 4-aux ceiling).
+pub const fn validate_row_chain_spec(
+    spec: RowChainSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else if matches!(
+        spec.reduce,
+        RowChainReduce::RmsNorm { has_weight: false, weight_offset: true }
+    ) {
+        Err(RowSpecError::InvalidChainConfig)
+    } else {
+        let extra_norm_params: u32 = match spec.reduce {
+            RowChainReduce::RmsNorm { has_weight: true, .. }
+            | RowChainReduce::LayerNorm { has_weight: true, has_bias: false }
+            | RowChainReduce::LayerNorm { has_weight: false, has_bias: true } => 1,
+            RowChainReduce::LayerNorm { has_weight: true, has_bias: true } => 2,
+            _ => 0,
+        };
+        // `p_x`, `p_out`, `p_rows`, `p_cols` (4) + optional `p_w`/`p_b` + `num_sides` + `num_aux_outs`.
+        let base_params = 4u32 + extra_norm_params;
+        let with_sides = match base_params.checked_add(spec.num_sides) {
+            Some(v) => v,
+            None => return Err(RowSpecError::InvalidChainConfig),
+        };
+        let total_params = match with_sides.checked_add(spec.num_aux_outs) {
+            Some(v) => v,
+            None => return Err(RowSpecError::InvalidChainConfig),
+        };
+        if total_params > ROW_CHAIN_MAX_ABI_PARAMS {
+            Err(RowSpecError::InvalidChainConfig)
+        } else if matches!(spec.reduce, RowChainReduce::None) {
+            let requested = if spec.threads_per_block == 0 {
+                128
+            } else {
+                spec.threads_per_block
+            };
+            derive_row_launch_plan(spec.io_dtype, spec.row_width_hint, 0, false, requested, facts)
+        } else {
+            // Stage post-prologue FP32 values (`2 * io_elem_bytes` for BF16/FP16, `1` for F32) when
+            // row fits SMEM; automatically switches to streaming with zero static width cap otherwise.
+            let staged_rows = if matches!(spec.io_dtype, ReductionIoDType::F32) {
+                1
+            } else {
+                2
+            };
+            derive_row_launch_plan(
+                spec.io_dtype,
+                spec.row_width_hint,
+                staged_rows,
+                false,
+                spec.threads_per_block,
+                facts,
+            )
+        }
+    }
+}
+
+/// Certifies `TopKMaskSpec` against `facts` and derives its launch & SMEM workspace plan (Aeneas-clean).
+/// Shares `validate_topk_workspace_plan` with `RouterSpec`; zero artificial `K = 64` ceiling.
+pub const fn validate_top_k_mask_spec(
+    spec: TopKMaskSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    validate_topk_workspace_plan(spec.top_k, false, spec.uses_pdl, spec.threads_per_block, facts)
+}
+
+/// Certifies `ChunkedPrefixScanSpec` against `facts` and derives its launch & SMEM plan (Aeneas-clean).
+pub const fn validate_chunked_prefix_scan_spec(
+    spec: ChunkedPrefixScanSpec,
+    facts: RowHardwareFacts,
+) -> Result<RowLaunchPlan, RowSpecError> {
+    if spec.uses_pdl && !facts.supports_pdl {
+        Err(RowSpecError::PdlUnsupportedOnTarget)
+    } else {
+        let requested = if spec.threads_per_block == 0 {
+            256
+        } else {
+            spec.threads_per_block
+        };
+        let plan = match derive_row_launch_plan(
+            ReductionIoDType::F32,
+            0,
+            0,
+            false,
+            requested,
+            facts,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        // Per-warp prefix scratch (8B/warp for affine `(a, b)` tuples, 4B/warp for scalar ops).
+        let extra = align_up(plan.warps_per_block * 8, 128);
+        let total = plan.reduce_scratch_bytes + extra;
         if total > facts.max_smem_bytes {
             Err(RowSpecError::SmemBudgetInsufficient)
         } else {
