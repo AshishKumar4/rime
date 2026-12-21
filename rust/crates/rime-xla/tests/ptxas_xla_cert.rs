@@ -296,44 +296,39 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
     }
     match case.label {
-        "gemm_s4_nvfp4_b300_tma" => {
+        "gemm_s4_nvfp4_b300_tma"
             if compiled.tma_descriptors[0].element_byte_width != 1
                 || compiled.tma_descriptors[0].box_dims[0] != 64
-                || compiled.tma_descriptors[0].global_dims[0] != 128
-            {
-                failures.push(format!(
-                    "{}: unexpected NVFP4 packed-U8 TMA descriptor {:?}",
-                    case.label, compiled.tma_descriptors[0]
-                ));
-                return;
-            }
+                || compiled.tma_descriptors[0].global_dims[0] != 128 =>
+        {
+            failures.push(format!(
+                "{}: unexpected NVFP4 packed-U8 TMA descriptor {:?}",
+                case.label, compiled.tma_descriptors[0]
+            ));
+            return;
         }
-        "grouped_gmm_2cta_b300" | "grouped_tgmm_2cta_b300" => {
-            if compiled.cluster_dims != [2, 1, 1] {
-                failures.push(format!(
-                    "{}: expected 2-CTA cluster [2, 1, 1], got {:?}",
-                    case.label, compiled.cluster_dims
-                ));
-                return;
-            }
+        "grouped_gmm_2cta_b300" | "grouped_tgmm_2cta_b300"
+            if compiled.cluster_dims != [2, 1, 1] =>
+        {
+            failures.push(format!(
+                "{}: expected 2-CTA cluster [2, 1, 1], got {:?}",
+                case.label, compiled.cluster_dims
+            ));
+            return;
         }
-        "syrk_bf16_b300_tma" => {
-            if compiled.grid_dims != [2, 2, 1] {
-                failures.push(format!(
-                    "{}: expected SYRK grid [2, 2, 1], got {:?}",
-                    case.label, compiled.grid_dims
-                ));
-                return;
-            }
+        "syrk_bf16_b300_tma" if compiled.grid_dims != [2, 2, 1] => {
+            failures.push(format!(
+                "{}: expected SYRK grid [2, 2, 1], got {:?}",
+                case.label, compiled.grid_dims
+            ));
+            return;
         }
-        "batched_gemm_bf16_b300_tma" => {
-            if compiled.grid_dims != [1, 1, 4] {
-                failures.push(format!(
-                    "{}: expected BatchedGemm grid [1, 1, 4], got {:?}",
-                    case.label, compiled.grid_dims
-                ));
-                return;
-            }
+        "batched_gemm_bf16_b300_tma" if compiled.grid_dims != [1, 1, 4] => {
+            failures.push(format!(
+                "{}: expected BatchedGemm grid [1, 1, 4], got {:?}",
+                case.label, compiled.grid_dims
+            ));
+            return;
         }
         _ => {}
     }

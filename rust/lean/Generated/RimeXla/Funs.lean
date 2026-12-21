@@ -120,7 +120,7 @@ def rime_ptx.leaf.gemm_leaf_grid_dims
         ok (Array.make 3#usize [ gx, gy, 1#u32 ])
 
 /-- [rime_xla::compile::parse_2d_col_major_opt]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 59:0-71:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 60:0-72:1
     Visibility: public -/
 def compile.parse_2d_col_major_opt
   (layout : Slice Std.U32) : Result (Option Bool) := do
@@ -150,7 +150,7 @@ def compile.parse_2d_col_major_opt
   else ok none
 
 /-- [rime_xla::compile::tensor_matches_bf16_2d]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 73:0-78:1 -/
+    Source: 'crates/rime-xla/src/compile.rs', lines 74:0-79:1 -/
 def compile.tensor_matches_bf16_2d
   (desc : wire.TensorDesc) (rows : Std.U64) (cols : Std.U64) :
   Result Bool
@@ -184,7 +184,7 @@ def compile.tensor_matches_bf16_2d
   | wire.Dtype.U8 => ok false
 
 /-- [rime_xla::compile::validate_finalized_gemm_contract]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 82:0-151:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 83:0-152:1
     Visibility: public -/
 def compile.validate_finalized_gemm_contract
   (operands : Slice wire.TensorDesc) (results : Slice wire.TensorDesc)
@@ -365,7 +365,7 @@ def compile.validate_finalized_gemm_contract
         ok (core.result.Result.Err compile.GemmContractFault.OperandAMismatch)
 
 /-- [rime_xla::compile::derive_gemm_leaf_meta]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 156:0-185:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 157:0-186:1
     Visibility: public -/
 def compile.derive_gemm_leaf_meta
   (m : Std.U64) (n : Std.U64) (k : Std.U64) (transpose_a : Bool)
@@ -399,12 +399,12 @@ def compile.derive_gemm_leaf_meta
   ok { m, n, k, lda := i, ldb := i1, ldc := n, flags := i3, _pad := a }
 
 /-- [rime_xla::RIME_XLA_ABI_VERSION]
-    Source: 'crates/rime-xla/src/lib.rs', lines 23:0-23:40
+    Source: 'crates/rime-xla/src/lib.rs', lines 24:0-24:40
     Visibility: public -/
 @[global_simps, irreducible] def RIME_XLA_ABI_VERSION : Std.U32 := 3#u32
 
 /-- [rime_xla::plan::driver_ptx_supports_target]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 285:0-301:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 287:0-303:1
     Visibility: public -/
 def plan.driver_ptx_supports_target
   (target : rime_facts.TargetSm) (driver_ptx_major : Std.U16)
@@ -443,7 +443,7 @@ def plan.driver_ptx_supports_target
            else ok false
 
 /-- [rime_xla::plan::validated_gemm_leaf_grid_dims_opt]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 304:0-309:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 306:0-311:1
     Visibility: public -/
 def plan.validated_gemm_leaf_grid_dims_opt
   (m : Std.U64) (n : Std.U64) : Result (Option (Array Std.U32 3#usize)) := do
@@ -456,7 +456,7 @@ def plan.validated_gemm_leaf_grid_dims_opt
          ok (some a)
 
 /-- [rime_xla::plan::bf16_tensor_bytes_fit]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 318:0-323:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 320:0-325:1
     Visibility: public -/
 def plan.bf16_tensor_bytes_fit
   (rows : Std.U64) (cols : Std.U64) : Result Bool := do
@@ -468,7 +468,7 @@ def plan.bf16_tensor_bytes_fit
     ok (core.option.Option.is_some o1)
 
 /-- [rime_xla::plan::first_bf16_matrix_byte_overflow]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 335:0-350:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 337:0-352:1
     Visibility: public -/
 def plan.first_bf16_matrix_byte_overflow
   (m : Std.U64) (n : Std.U64) (k : Std.U64) :
@@ -488,7 +488,7 @@ def plan.first_bf16_matrix_byte_overflow
   else ok (some plan.Bf16MatrixOverflow.MatrixA)
 
 /-- [rime_xla::plan::supports_bf16_gemm_leaf]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 372:0-392:1
+    Source: 'crates/rime-xla/src/plan.rs', lines 374:0-394:1
     Visibility: public -/
 def plan.supports_bf16_gemm_leaf
   (target : rime_facts.TargetSm) : Result Bool := do
