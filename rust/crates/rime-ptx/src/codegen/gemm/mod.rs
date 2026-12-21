@@ -3907,9 +3907,10 @@ mod tests {
             }
         }
 
-        // Stage 4 block-scaled NVFP4 `M=128, N=192, K=256` (two K=128 TMA tiles, exercising
-        // byte-addressed `Uint8` TMA `%r_kcoord` across `k_idx=0,1` and nonuniform UE4M3 scales).
-        let bs_nv_req = GemmPlanRequest {
+        // Stage 4 block-scaled NVFP4 `M=128, N=192, K=256`: auto-derived plan takes `tile_k=256`
+        // (batched 4-subtile TMEM scale staging); explicit `requested_tile_k=128` exercises two
+        // K=128 byte-addressed `Uint8` TMA tiles across `k_idx=0,1` and nonuniform UE4M3 scales.
+        let bs_nv_auto_req = GemmPlanRequest {
             dtype: MmaDType::NvFp4,
             scale_mode: GemmScaleMode::BlockScaledNvFp4,
             output_dtype: GemmOutputDType::F32,
@@ -3921,6 +3922,13 @@ mod tests {
             persistent: false,
             uses_pdl: false,
             ..base
+        };
+        let bs_nv_auto_plan = derive_gemm_plan(bs_nv_auto_req, b200).unwrap();
+        assert_eq!((bs_nv_auto_plan.tile_m, bs_nv_auto_plan.tile_n, bs_nv_auto_plan.tile_k), (128, 192, 256));
+        assert_eq!((bs_nv_auto_plan.tmem_turns, bs_nv_auto_plan.tmem_columns), (2, 512));
+        let bs_nv_req = GemmPlanRequest {
+            requested_tile_k: 128,
+            ..bs_nv_auto_req
         };
         let bs_nv_plan = derive_gemm_plan(bs_nv_req, b200).unwrap();
         assert_eq!((bs_nv_plan.tile_m, bs_nv_plan.tile_n, bs_nv_plan.tile_k), (128, 192, 128));

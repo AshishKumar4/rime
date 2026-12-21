@@ -1629,7 +1629,7 @@ private theorem check_gemm_scale_mode_spec
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
             · simp only [↓reduceIte, WP.spec_ok]
               have hk64 : req.k.val % 64 = 0 := by simpa [core.num.U32.is_multiple_of] using hb4
-              exact ⟨by simp, by simp, fun _ => ⟨fun h => absurd h hngemv, fun _ => hk64⟩, fun h => absurd h hnmerge⟩
+              exact ⟨by simp, by simp, fun h => absurd h hngemv, fun _ => hk64, fun h => absurd h hnmerge⟩
     · simp only [↓reduceIte]
       have hgemv : req.kind = .SplitKGemv := hb1_gemv.mp rfl
       cases hsm : req.scale_mode with
@@ -1646,10 +1646,10 @@ private theorem check_gemm_scale_mode_spec
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte, WP.spec_ok]
           have hk16 : req.k.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb2
-          exact ⟨by simp, by simp, fun _ => ⟨fun _ => hk16, fun h => absurd hgemv h⟩, fun h => absurd h hnmerge⟩
+          exact ⟨by simp, by simp, fun _ => hk16, fun h => absurd hgemv h, fun h => absurd h hnmerge⟩
   · simp only [↓reduceIte]
     cases hsm : req.scale_mode with
-    | None => simp only [bind_ok, ↓reduceIte, WP.spec_ok]; exact ⟨by simp, by simp, by simp, fun _ => rfl⟩
+    | None => simp only [bind_ok, ↓reduceIte, WP.spec_ok]; exact ⟨by simp, by simp, by simp, trivial⟩
     | StepScales1x128 | BlockScaledMxFp8 | BlockScaledNvFp4 =>
       simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
@@ -2214,56 +2214,6 @@ private theorem derive_gemm_tile_k_spec
     cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   apply WP.spec_bind hrk
   intro red_k _
-  have hfp4_fb :
-      (do
-        let b4 ← match family with
-          | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-          | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
-        let i1 ← if b4 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
-        ok (family, i1)) ⦃ _ => True ⦄ := by
-    cases family
-    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [bind_ok, ↓reduceIte]; by_cases h : red_k ≥ 128#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
-    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  have hfp4_fb3 :
-      (do
-        let b2 ← match family with
-          | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
-          | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
-        let i ← if b2 = true then if red_k ≥ 128#u32 then ok 128#u32 else ok 64#u32 else ok 64#u32
-        ok (md, family, i)) ⦃ _ => True ⦄ := by
-    cases family
-    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [bind_ok, ↓reduceIte]; by_cases h : red_k ≥ 128#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
-    · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  have hoth_fb :
-      (do
-        let b4 ← match gkk with
-          | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
-          | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-          | .LinearCe => ok false | .LinearCeMerge => ok false
-        if b4 = true then do
-          let b5 ← match family with
-            | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-            | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
-          let i1 ← if b5 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
-          ok (family, i1)
-        else do
-          let i1 ← if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32
-          ok (family, i1)) ⦃ _ => True ⦄ := by
-    cases gkk
-    case GroupedTgmm =>
-      simp only [bind_ok, ↓reduceIte]
-      cases family
-      · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [bind_ok, ↓reduceIte]; by_cases h : red_k ≥ 64#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
-      · simp only [bind_ok, ↓reduceIte]; by_cases h : red_k ≥ 64#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
-      · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    all_goals
-      simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-      by_cases h : red_k ≥ 64#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
   have htk :
       (if req.requested_tile_k > 0#u32 then ok (md, family, req.requested_tile_k)
        else if has_step_scales = true then ok (md, family, 128#u32)
@@ -2392,54 +2342,48 @@ private theorem derive_gemm_tile_k_spec
         · simp only [Bool.false_eq_true, ↓reduceIte]
           cases is_fp8
           · simp only [Bool.false_eq_true, ↓reduceIte]
-            have hoth_wrap :
-                (do
-                  let b2 ← match gkk with
-                    | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
-                    | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-                    | .LinearCe => ok false | .LinearCeMerge => ok false
-                  let (nif, i) ←
-                    if b2 = true then do
-                      let b3 ← match family with
-                        | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-                        | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
-                      let i1 ← if b3 = true then if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32 else ok 32#u32
-                      ok (family, i1)
-                    else do
-                      let i1 ← if red_k ≥ 64#u32 then ok 64#u32 else ok 32#u32
-                      ok (family, i1)
-                  ok (md, nif, i)) ⦃ _ => True ⦄ := by
-              cases gkk
-              case GroupedTgmm =>
-                simp only [bind_ok, ↓reduceIte]
-                cases family
-                · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                · simp only [bind_ok, ↓reduceIte]; by_cases h : red_k ≥ 64#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
-                · simp only [bind_ok, ↓reduceIte]; by_cases h : red_k ≥ 64#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
-                · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-              all_goals
-                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                by_cases h : red_k ≥ 64#u32 <;> simp only [h, ↓reduceIte, bind_ok, WP.spec_ok]
             cases gkk with
-            | GroupedGmm | GroupedTgmm =>
+            | GroupedGmm =>
               simp only [bind_ok, ↓reduceIte]
               cases family with
               | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
-                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]; exact hoth_wrap
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+                by_cases h64 : red_k ≥ 64#u32 <;> (simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
               | BlackwellTcgen05Tmem =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
                   simp only [bind_ok, ↓reduceIte]
                   by_cases h64 : red_k ≥ 64#u32
-                  · simp only [h64, ↓reduceIte, bind_ok, WP.spec_ok]
+                  · simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok]
                   · simp only [h64, ↓reduceIte]
-                    by_cases h16 : red_k > 16#u32 <;> simp only [h16, ↓reduceIte, bind_ok, WP.spec_ok]
+                    by_cases h16 : red_k > 16#u32 <;> (simp only [h16, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
                 | Tf32 | F8E4M3 | F8E5M2 | NvFp4 | MxFp4 =>
                   simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                  apply WP.spec_bind hoth_fb; rintro ⟨_, _⟩ _; simp only [WP.spec_ok]
+                  by_cases h64 : red_k ≥ 64#u32 <;> (simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
+            | GroupedTgmm =>
+              simp only [bind_ok, ↓reduceIte]
+              cases family with
+              | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]; dsimp only; simp only [WP.spec_ok]
+              | HopperWgmmaTma =>
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+                by_cases h64 : red_k ≥ 64#u32 <;> (simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
+              | BlackwellTcgen05Tmem =>
+                simp only [bind_ok, ↓reduceIte]
+                cases md with
+                | Bf16 | F16 =>
+                  simp only [bind_ok, ↓reduceIte]
+                  by_cases h64 : red_k ≥ 64#u32
+                  · simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok]
+                  · simp only [h64, ↓reduceIte]
+                    by_cases h16 : red_k > 16#u32 <;> (simp only [h16, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
+                | Tf32 | F8E4M3 | F8E5M2 | NvFp4 | MxFp4 =>
+                  simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+                  by_cases h64 : red_k ≥ 64#u32 <;> (simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
             | Dense | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
-              simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]; exact hoth_wrap
+              simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+              by_cases h64 : red_k ≥ 64#u32 <;> (simp only [h64, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
           · simp only [↓reduceIte]
             by_cases h128 : red_k ≥ 128#u32
             · simp only [h128, ↓reduceIte]
@@ -2448,7 +2392,7 @@ private theorem derive_gemm_tile_k_spec
         · simp only [↓reduceIte]
           cases family with
           | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
-            simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]; exact hfp4_fb3
+            simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           | BlackwellTcgen05Tmem =>
             simp only [bind_ok, ↓reduceIte]
             cases gkk with
@@ -2458,14 +2402,15 @@ private theorem derive_gemm_tile_k_spec
               | NvFp4 =>
                 simp only [bind_ok, ↓reduceIte]
                 by_cases h256 : red_k ≥ 256#u32
-                · simp only [h256, ↓reduceIte, bind_ok, WP.spec_ok]
-                · simp only [h256, ↓reduceIte]
-                  apply WP.spec_bind hfp4_fb; rintro ⟨_, _⟩ _; simp only [WP.spec_ok]
+                · simp only [h256, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok]
+                · simp only [h256, ↓reduceIte, bind_ok]
+                  by_cases h128 : red_k ≥ 128#u32 <;> (simp only [h128, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
               | Bf16 | F16 | Tf32 | F8E4M3 | F8E5M2 | MxFp4 =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply WP.spec_bind hfp4_fb; rintro ⟨_, _⟩ _; simp only [WP.spec_ok]
+                by_cases h128 : red_k ≥ 128#u32 <;> (simp only [h128, ↓reduceIte, bind_ok]; dsimp only; simp only [WP.spec_ok])
             | GroupedGmm | GroupedTgmm | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
-              simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]; exact hfp4_fb3
+              simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+              by_cases h128 : red_k ≥ 128#u32 <;> simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
   apply WP.spec_bind htk
   rintro ⟨md1, family1, tile_k⟩ _
@@ -2816,9 +2761,7 @@ private theorem blackwell_can_pair_spec
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
               · simp only [↓reduceIte]
                 step as ⟨b5, _⟩
-                cases b5
-                · simp only [Bool.false_eq_true, ↓reduceIte]; exact hpost gkk gsm ggm hall hngr
-                · simp only [↓reduceIte]; exact hpost gkk gsm ggm hall hngr
+                exact hpost gkk gsm ggm hall hngr
             · simp only [↓reduceIte]
               step as ⟨b4, _⟩
               cases b4
@@ -2854,7 +2797,6 @@ private theorem blackwell_select_raw_tile_spec
     · simp only [↓reduceIte, WP.spec_ok]
   apply WP.spec_bind hnm
   rintro ⟨gsm, needs_m128⟩ _
-  dsimp only
   step as ⟨bs_pairable⟩
   have hiss :
       (match gsm with
@@ -3893,6 +3835,7 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
     (facts.family = .HopperWgmmaTma ∨ facts.family = .BlackwellTcgen05Tmem) →
     p.swizzle ≠ .None ∨ gemmTileBytesNat req.dtype p.tile_k.val ≤ 16)
 
+set_option maxHeartbeats 800000 in
 @[step]
 private theorem plan_splitk_gemv_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
@@ -3970,23 +3913,23 @@ private theorem plan_splitk_gemv_spec
                   let i5 ← lift (UScalar.cast .U64 core.num.U32.MAX)
                   if tot > i5 then
                     ok (core.result.Result.Ok
-                      { family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
+                      ({ family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
                         stages := 1#u32, cluster_ctas := 1#u32, uses_cta_group_2 := false,
                         warpgroups := 1#u32, threads_per_block, stage_stride_bytes := 0#u32,
                         smem_bytes := 0#u32, tmem_columns := 0#u32, tmem_turns := 1#u32,
                         grid_block_n := 1#u32, pingpong := false, persistent := false,
                         uses_clc := false, uses_tma := false, splits,
-                        swizzle := codegen.ir.SwizzleMode.None, active_ctas := core.num.U32.MAX })
+                        swizzle := codegen.ir.SwizzleMode.None, active_ctas := core.num.U32.MAX } : codegen.gemm.plan.GemmLaunchPlan))
                   else do
                     let active_ctas ← lift (UScalar.cast .U32 tot)
                     ok (core.result.Result.Ok
-                      { family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
+                      ({ family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
                         stages := 1#u32, cluster_ctas := 1#u32, uses_cta_group_2 := false,
                         warpgroups := 1#u32, threads_per_block, stage_stride_bytes := 0#u32,
                         smem_bytes := 0#u32, tmem_columns := 0#u32, tmem_turns := 1#u32,
                         grid_block_n := 1#u32, pingpong := false, persistent := false,
                         uses_clc := false, uses_tma := false, splits,
-                        swizzle := codegen.ir.SwizzleMode.None, active_ctas })
+                        swizzle := codegen.ir.SwizzleMode.None, active_ctas } : codegen.gemm.plan.GemmLaunchPlan))
                 else do
                   let i2 ← lift (UScalar.cast .U64 req.m)
                   let i3 ← lift (UScalar.cast .U64 n_tiles)
@@ -3996,23 +3939,23 @@ private theorem plan_splitk_gemv_spec
                   let i6 ← lift (UScalar.cast .U64 core.num.U32.MAX)
                   if tot > i6 then
                     ok (core.result.Result.Ok
-                      { family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
+                      ({ family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
                         stages := 1#u32, cluster_ctas := 1#u32, uses_cta_group_2 := false,
                         warpgroups := 1#u32, threads_per_block, stage_stride_bytes := 0#u32,
                         smem_bytes := 0#u32, tmem_columns := 0#u32, tmem_turns := 1#u32,
                         grid_block_n := 1#u32, pingpong := false, persistent := false,
                         uses_clc := false, uses_tma := false, splits,
-                        swizzle := codegen.ir.SwizzleMode.None, active_ctas := core.num.U32.MAX })
+                        swizzle := codegen.ir.SwizzleMode.None, active_ctas := core.num.U32.MAX } : codegen.gemm.plan.GemmLaunchPlan))
                   else do
                     let active_ctas ← lift (UScalar.cast .U32 tot)
                     ok (core.result.Result.Ok
-                      { family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
+                      ({ family := facts.family, tile_m := 1#u32, tile_n := block_n, tile_k := block_k,
                         stages := 1#u32, cluster_ctas := 1#u32, uses_cta_group_2 := false,
                         warpgroups := 1#u32, threads_per_block, stage_stride_bytes := 0#u32,
                         smem_bytes := 0#u32, tmem_columns := 0#u32, tmem_turns := 1#u32,
                         grid_block_n := 1#u32, pingpong := false, persistent := false,
                         uses_clc := false, uses_tma := false, splits,
-                        swizzle := codegen.ir.SwizzleMode.None, active_ctas })) ⦃ r =>
+                        swizzle := codegen.ir.SwizzleMode.None, active_ctas } : codegen.gemm.plan.GemmLaunchPlan))) ⦃ r =>
               match r with | .Err _ => True | .Ok p => GemmPlanOk p req facts ⦄ := by
           cases hbn16 : (block_n != 16#u32)
           · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -4383,7 +4326,6 @@ private theorem derive_plan_splits_and_ctas_spec
     · simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨i, _⟩
       step as ⟨splits, hsp1, hsp8, _, _⟩
-      simp only [WP.spec_ok]
       exact ⟨hsp1, hsp8, hbase_pos⟩
     · simp only [↓reduceIte]; exact hdense gkk
 
