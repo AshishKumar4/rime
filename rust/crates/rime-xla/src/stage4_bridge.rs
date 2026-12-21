@@ -322,15 +322,19 @@ impl<'a> AttrMap<'a> {
         Ok(Self { composite, entries })
     }
 
-    pub(crate) fn take_bool(&mut self, key: &str, default: bool) -> Result<bool, XlaError> {
+    pub(crate) fn take_opt_bool(&mut self, key: &str) -> Result<Option<bool>, XlaError> {
         match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::Bool(v)) => Ok(*v),
+            None => Ok(None),
+            Some(AttrValue::Bool(v)) => Ok(Some(*v)),
             Some(_) => Err(XlaError::InvalidContract {
                 composite: self.composite.into(),
                 detail: format!("attribute {key:?} must be boolean"),
             }),
         }
+    }
+
+    pub(crate) fn take_bool(&mut self, key: &str, default: bool) -> Result<bool, XlaError> {
+        Ok(self.take_opt_bool(key)?.unwrap_or(default))
     }
 
     pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {

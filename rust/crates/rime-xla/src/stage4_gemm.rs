@@ -1,40 +1,56 @@
 //! Stage 5.2 in-process XLA:GPU bridge for Stage 4 dense/persistent/CLC/ping-pong/block-scaled
-//! GEMM (`rime.gemm`) and MoE ragged grouped GEMM (`rime.grouped_gmm`, `rime.grouped_tgmm`),
-//! `#![forbid(unsafe_code)]`.
+//! GEMM (`rime.gemm`), MoE ragged grouped GEMM (`rime.grouped_gmm`, `rime.grouped_tgmm`),
+//! skinny-M/routed Split-K GEMV (`rime.splitk_gemv`, `rime.splitk_gemv_merge`), and vocab-tiled
+//! fused Linear-CE (`rime.linear_ce`, `rime.linear_ce_merge`), `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
-    GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind, GemmOutputDType,
-    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec,
-    emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx_with_facts,
+    GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind,
+    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec,
+    Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx_with_facts,
+    emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
+    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_with_facts,
     emit_stage4_gemm_ptx_with_facts,
 };
+use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
-    finalize_stage4_compile, finalize_stage4_plan, mma_dtype_from_u8, mma_dtype_to_u8,
-    positive_u32_dim, wire_dtype_to_mma_dtype,
+    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
+    mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype,
+    wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
-/// Binary magic header for encoded Stage 4 GEMM / grouped-GEMM kernel plans (`"RXG4"`).
+/// Binary magic header for encoded Stage 4 GEMM / grouped-GEMM / GEMV / LinearCe plans (`"RXG4"`).
 pub const MAGIC_STAGE4_GEMM_PLAN: &[u8; 4] = b"RXG4";
 
 pub const COMPOSITE_STAGE4_GEMM: &str = "rime.gemm";
 pub const COMPOSITE_GROUPED_GMM: &str = "rime.grouped_gmm";
 pub const COMPOSITE_GROUPED_TGMM: &str = "rime.grouped_tgmm";
+pub const COMPOSITE_SPLITK_GEMV: &str = "rime.splitk_gemv";
+pub const COMPOSITE_SPLITK_GEMV_MERGE: &str = "rime.splitk_gemv_merge";
+pub const COMPOSITE_LINEAR_CE: &str = "rime.linear_ce";
+pub const COMPOSITE_LINEAR_CE_MERGE: &str = "rime.linear_ce_merge";
 
-/// Returns whether `composite_name` belongs to the Stage 4 GEMM / MoE grouped-GEMM family.
+/// Returns whether `composite_name` belongs to the Stage 4 GEMM / MoE / GEMV / LinearCe family.
 pub fn is_stage4_gemm_composite(composite_name: &str) -> bool {
     matches!(
         composite_name,
-        COMPOSITE_STAGE4_GEMM | COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM
+        COMPOSITE_STAGE4_GEMM
+            | COMPOSITE_GROUPED_GMM
+            | COMPOSITE_GROUPED_TGMM
+            | COMPOSITE_SPLITK_GEMV
+            | COMPOSITE_SPLITK_GEMV_MERGE
+            | COMPOSITE_LINEAR_CE
+            | COMPOSITE_LINEAR_CE_MERGE
     )
 }
 
@@ -55,6 +71,10 @@ fn kind_from_u8(v: u8) -> Result<GemmKernelKind, XlaError> {
         0 => Ok(GemmKernelKind::Dense),
         1 => Ok(GemmKernelKind::GroupedGmm),
         2 => Ok(GemmKernelKind::GroupedTgmm),
+        3 => Ok(GemmKernelKind::SplitKGemv),
+        4 => Ok(GemmKernelKind::SplitKGemvMerge),
+        5 => Ok(GemmKernelKind::LinearCe),
+        6 => Ok(GemmKernelKind::LinearCeMerge),
         other => Err(XlaError::Wire(format!("unknown GemmKernelKind tag {other}"))),
     }
 }
@@ -162,7 +182,7 @@ fn infer_output_dtype(
         (Dtype::F8E4M3Fn, 1) => Some(GemmOutputDType::F8E4M3),
         (Dtype::F8E4M3Fn, 2) => Some(GemmOutputDType::MxFp8),
         (Dtype::U8, 2) if first.dims.len() == 2 => {
-            let post_n = if matches!(epilogue, GemmEpilogue::SwigluPacked) {
+            let post_n = if epilogue.is_gated_packed() {
                 if !logical_n.is_multiple_of(2) {
                     return None;
                 }
@@ -180,6 +200,23 @@ fn infer_output_dtype(
             }
         }
         _ => None,
+    }
+}
+
+fn io_dtype_to_output_dtype(dt: ReductionIoDType) -> GemmOutputDType {
+    match dt {
+        ReductionIoDType::F32 => GemmOutputDType::F32,
+        ReductionIoDType::Bf16 => GemmOutputDType::Bf16,
+        ReductionIoDType::F16 => GemmOutputDType::F16,
+    }
+}
+
+fn parse_io_dtype_str(s: &str) -> Result<ReductionIoDType, String> {
+    match s {
+        "bf16" | "bfloat16" => Ok(ReductionIoDType::Bf16),
+        "f16" | "float16" => Ok(ReductionIoDType::F16),
+        "f32" | "float32" => Ok(ReductionIoDType::F32),
+        other => Err(format!("unsupported GEMV io_dtype {other:?}")),
     }
 }
 
@@ -229,6 +266,11 @@ pub struct Stage4GemmPlan {
     pub out_tensor_scale_bits: Option<u32>,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
+    pub io_dtype: ReductionIoDType,
+    pub round_pre_act: bool,
+    pub requested_splits: u32,
+    pub round_logits: bool,
+    pub emit_best: bool,
 }
 
 impl Stage4GemmPlan {
@@ -237,8 +279,174 @@ impl Stage4GemmPlan {
             GemmKernelKind::Dense => COMPOSITE_STAGE4_GEMM,
             GemmKernelKind::GroupedGmm => COMPOSITE_GROUPED_GMM,
             GemmKernelKind::GroupedTgmm => COMPOSITE_GROUPED_TGMM,
-            _ => COMPOSITE_STAGE4_GEMM,
+            GemmKernelKind::SplitKGemv => COMPOSITE_SPLITK_GEMV,
+            GemmKernelKind::SplitKGemvMerge => COMPOSITE_SPLITK_GEMV_MERGE,
+            GemmKernelKind::LinearCe => COMPOSITE_LINEAR_CE,
+            GemmKernelKind::LinearCeMerge => COMPOSITE_LINEAR_CE_MERGE,
         }
+    }
+
+    fn validate_kind_fields(&self) -> Result<(), String> {
+        validate_out_tensor_scale(
+            self.req.kind,
+            self.req.output_dtype,
+            self.out_tensor_scale_bits,
+        )?;
+        match self.req.kind {
+            GemmKernelKind::Dense => {
+                if self.req.groups != 1 || !matches!(self.req.gather_mode, GemmGatherMode::None) {
+                    return Err("dense GEMM requires groups == 1 and gather_mode == None".into());
+                }
+                if self.round_pre_act
+                    || self.requested_splits != 0
+                    || self.round_logits
+                    || self.emit_best
+                {
+                    return Err("GEMM plan carries GEMV/LinearCe-only fields".into());
+                }
+            }
+            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+                if self.req.groups == 0
+                    || !matches!(self.req.scale_mode, GemmScaleMode::None)
+                    || self.req.tiled_scales
+                    || self.req.uses_clc
+                    || !self.req.persistent
+                    || self.req.output_dtype.is_block_quant()
+                {
+                    return Err("grouped GEMM plan carries unsupported dense-only fields".into());
+                }
+                if matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
+                    && !matches!(self.req.epilogue, GemmEpilogue::Plain)
+                {
+                    return Err("GroupedTgmm requires plain epilogue".into());
+                }
+                if self.round_pre_act
+                    || self.requested_splits != 0
+                    || self.round_logits
+                    || self.emit_best
+                {
+                    return Err("grouped GEMM plan carries GEMV/LinearCe-only fields".into());
+                }
+            }
+            GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
+                if self.io_dtype.to_mma_dtype() != self.req.dtype {
+                    return Err("SplitKGemv io_dtype disagrees with req.dtype".into());
+                }
+                if !matches!(self.req.scale_mode, GemmScaleMode::None)
+                    || self.req.tiled_scales
+                    || self.req.persistent
+                    || self.req.uses_clc
+                    || self.req.requested_tile_m != 0
+                    || self.req.requested_tile_n != 0
+                    || self.req.requested_stages != 0
+                {
+                    return Err(
+                        "SplitKGemv plan carries unsupported dense GEMM tiling/scale fields".into(),
+                    );
+                }
+                if matches!(self.req.gather_mode, GemmGatherMode::GatheredSteps)
+                    || (matches!(self.req.gather_mode, GemmGatherMode::None)
+                        && self.req.groups != 1)
+                {
+                    return Err("SplitKGemv plan has invalid gather_mode/groups combination".into());
+                }
+                if self.round_logits || self.emit_best {
+                    return Err("SplitKGemv plan carries LinearCe-only fields".into());
+                }
+                if self.round_pre_act && !self.req.epilogue.is_gated_packed() {
+                    return Err(
+                        "SplitKGemv round_pre_act requires swiglu_packed or geglu_packed epilogue"
+                            .into(),
+                    );
+                }
+                if matches!(self.req.kind, GemmKernelKind::SplitKGemv) {
+                    if !(1..=GEMV_MAX_SPLITS).contains(&self.requested_splits) {
+                        return Err(format!(
+                            "SplitKGemv requested_splits must be in 1..={GEMV_MAX_SPLITS}"
+                        ));
+                    }
+                    if self.requested_splits > 1 {
+                        if self.req.accumulate {
+                            return Err(
+                                "multi-split SplitKGemv does not accumulate; set accumulate on rime.splitk_gemv_merge"
+                                    .into(),
+                            );
+                        }
+                        if self.req.accurate {
+                            return Err(
+                                "multi-split SplitKGemv does not apply accurate activation; set accurate on rime.splitk_gemv_merge"
+                                    .into(),
+                            );
+                        }
+                        if self.round_pre_act {
+                            return Err(
+                                "multi-split SplitKGemv does not apply round_pre_act; set it on rime.splitk_gemv_merge"
+                                    .into(),
+                            );
+                        }
+                        if !matches!(
+                            self.req.epilogue,
+                            GemmEpilogue::Plain
+                                | GemmEpilogue::SwigluPacked
+                                | GemmEpilogue::GegluPacked
+                        ) {
+                            return Err(
+                                "multi-split SplitKGemv only supports plain, swiglu_packed, or geglu_packed partials; apply other epilogues in rime.splitk_gemv_merge"
+                                    .into(),
+                            );
+                        }
+                    }
+                } else {
+                    if !(2..=GEMV_MAX_SPLITS).contains(&self.requested_splits) {
+                        return Err(format!(
+                            "SplitKGemvMerge requested_splits must be in 2..={GEMV_MAX_SPLITS}"
+                        ));
+                    }
+                    if self.req.requested_tile_k != 0 {
+                        return Err("SplitKGemvMerge does not accept requested_tile_k".into());
+                    }
+                }
+            }
+            GemmKernelKind::LinearCe => {
+                if !matches!(self.req.output_dtype, GemmOutputDType::F32)
+                    || !matches!(self.req.epilogue, GemmEpilogue::Plain | GemmEpilogue::Bias)
+                    || !matches!(self.req.scale_mode, GemmScaleMode::None)
+                    || !matches!(self.req.gather_mode, GemmGatherMode::None)
+                    || self.req.groups != 1
+                    || self.req.accumulate
+                    || self.req.tiled_scales
+                    || self.req.persistent
+                    || self.req.uses_clc
+                    || self.round_pre_act
+                    || self.requested_splits != 0
+                {
+                    return Err("LinearCe plan carries unsupported fields".into());
+                }
+            }
+            GemmKernelKind::LinearCeMerge => {
+                if !matches!(self.req.dtype, MmaDType::Bf16)
+                    || !matches!(self.req.output_dtype, GemmOutputDType::F32)
+                    || !matches!(self.req.epilogue, GemmEpilogue::Plain)
+                    || !matches!(self.req.scale_mode, GemmScaleMode::None)
+                    || !matches!(self.req.gather_mode, GemmGatherMode::None)
+                    || self.req.groups != 1
+                    || self.req.accumulate
+                    || self.req.tiled_scales
+                    || self.req.persistent
+                    || self.req.uses_clc
+                    || self.req.requested_tile_m != 0
+                    || self.req.requested_tile_n != 0
+                    || self.req.requested_tile_k != 0
+                    || self.req.requested_stages != 0
+                    || self.round_pre_act
+                    || self.requested_splits != 0
+                    || self.round_logits
+                {
+                    return Err("LinearCeMerge plan carries unsupported fields".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
@@ -265,18 +473,51 @@ impl Stage4GemmPlan {
                 },
                 facts,
             ),
-            other => {
-                return Err(format!(
-                    "Stage4GemmPlan::emit_kernel does not support kind {other:?}"
-                ));
-            }
+            GemmKernelKind::SplitKGemv => emit_splitk_gemv_ptx_with_facts(
+                SplitKGemvSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: self.req,
+                    round_pre_act: self.round_pre_act,
+                    requested_splits: self.requested_splits,
+                },
+                facts,
+            ),
+            GemmKernelKind::SplitKGemvMerge => emit_splitk_gemv_merge_ptx_with_facts(
+                SplitKGemvSpec {
+                    target_sm: self.target_sm,
+                    io_dtype: self.io_dtype,
+                    req: self.req,
+                    round_pre_act: self.round_pre_act,
+                    requested_splits: self.requested_splits,
+                },
+                facts,
+            ),
+            GemmKernelKind::LinearCe => emit_linear_ce_fwd_ptx_with_facts(
+                LinearCeSpec {
+                    target_sm: self.target_sm,
+                    req: self.req,
+                    round_logits: self.round_logits,
+                    emit_best: self.emit_best,
+                },
+                facts,
+            ),
+            GemmKernelKind::LinearCeMerge => emit_linear_ce_merge_ptx_with_facts(
+                LinearCeSpec {
+                    target_sm: self.target_sm,
+                    req: self.req,
+                    round_logits: false,
+                    emit_best: self.emit_best,
+                },
+                facts,
+            ),
         };
         let generated = res.map_err(|err| format!("{err:?}"))?;
         EmittedStage4Kernel::from_generated(generated, self.composite_name())
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
+        let mut out = Vec::with_capacity(104);
         out.extend_from_slice(MAGIC_STAGE4_GEMM_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
         out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
@@ -309,6 +550,18 @@ impl Stage4GemmPlan {
         }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
+        match self.req.kind {
+            GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
+                out.push(io_dtype_to_u8(self.io_dtype));
+                out.push(u8::from(self.round_pre_act));
+                out.extend_from_slice(&self.requested_splits.to_le_bytes());
+            }
+            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
+                out.push(u8::from(self.round_logits));
+                out.push(u8::from(self.emit_best));
+            }
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {}
+        }
         out
     }
 
@@ -344,10 +597,27 @@ impl Stage4GemmPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
+        let (io_dtype, round_pre_act, requested_splits, round_logits, emit_best) = match kind {
+            GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
+                io_dtype_from_u8(cur.read_u8()?)?,
+                cur.read_bool()?,
+                cur.read_u32()?,
+                false,
+                false,
+            ),
+            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
+                ReductionIoDType::F32,
+                false,
+                0,
+                cur.read_bool()?,
+                cur.read_bool()?,
+            ),
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+                (ReductionIoDType::F32, false, 0, false, false)
+            }
+        };
         cur.finish()?;
-        validate_out_tensor_scale(kind, output_dtype, out_tensor_scale_bits)
-            .map_err(XlaError::Wire)?;
-        Ok(Self {
+        let plan = Self {
             target_sm,
             req: GemmPlanRequest {
                 kind,
@@ -374,7 +644,48 @@ impl Stage4GemmPlan {
             out_tensor_scale_bits,
             max_smem_bytes,
             sm_count,
-        })
+            io_dtype,
+            round_pre_act,
+            requested_splits,
+            round_logits,
+            emit_best,
+        };
+        plan.validate_kind_fields().map_err(XlaError::Wire)?;
+        Ok(plan)
+    }
+}
+
+fn parse_gemv_gather_mode(
+    attrs: &mut AttrMap<'_>,
+    default_routed: bool,
+) -> Result<Result<GemmGatherMode, String>, XlaError> {
+    let gather_mode_attr = match attrs.take_str("gather_mode")? {
+        Some(s) => match GemmGatherMode::from_str_name(s) {
+            Ok(gm) => Some(gm),
+            Err(reason) => return Ok(Err(reason)),
+        },
+        None => None,
+    };
+    let explicit_routed = attrs.take_opt_bool("routed")?;
+    match (explicit_routed, gather_mode_attr) {
+        (_, Some(GemmGatherMode::GatheredSteps)) => Ok(Err(
+            "SplitKGemv does not support gather_mode=gathered_steps".into(),
+        )),
+        (Some(false), Some(GemmGatherMode::GatheredRows)) => {
+            Ok(Err("contradictory routed=false and gather_mode=gathered_rows".into()))
+        }
+        (Some(true), Some(GemmGatherMode::None)) => {
+            Ok(Err("contradictory routed=true and gather_mode=none".into()))
+        }
+        (Some(true), _) | (_, Some(GemmGatherMode::GatheredRows)) => {
+            Ok(Ok(GemmGatherMode::GatheredRows))
+        }
+        (Some(false), _) | (_, Some(GemmGatherMode::None)) => Ok(Ok(GemmGatherMode::None)),
+        (None, None) => Ok(Ok(if default_routed {
+            GemmGatherMode::GatheredRows
+        } else {
+            GemmGatherMode::None
+        })),
     }
 }
 
@@ -387,221 +698,655 @@ fn build_gemm_plan(
         COMPOSITE_STAGE4_GEMM => GemmKernelKind::Dense,
         COMPOSITE_GROUPED_GMM => GemmKernelKind::GroupedGmm,
         COMPOSITE_GROUPED_TGMM => GemmKernelKind::GroupedTgmm,
+        COMPOSITE_SPLITK_GEMV => GemmKernelKind::SplitKGemv,
+        COMPOSITE_SPLITK_GEMV_MERGE => GemmKernelKind::SplitKGemvMerge,
+        COMPOSITE_LINEAR_CE => GemmKernelKind::LinearCe,
+        COMPOSITE_LINEAR_CE_MERGE => GemmKernelKind::LinearCeMerge,
         other => {
             return Ok(Err(format!("unsupported Stage 4 GEMM composite {other:?}")));
         }
     };
-    if req.operands.len() < 2 || req.results.is_empty() {
+    let min_ops = match kind {
+        GemmKernelKind::SplitKGemvMerge => 1,
+        GemmKernelKind::Dense | GemmKernelKind::SplitKGemv => 2,
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm | GemmKernelKind::LinearCe => 3,
+        GemmKernelKind::LinearCeMerge => 5,
+    };
+    if req.operands.len() < min_ops || req.results.is_empty() {
         return Err(XlaError::InvalidContract {
             composite: req.composite_name.clone(),
             detail: format!(
-                "expected at least 2 operands and 1 result, got ({}, {})",
+                "expected at least {min_ops} operands and 1 result, got ({}, {})",
                 req.operands.len(),
                 req.results.len()
             ),
         });
     }
 
-    let Some(dtype) = wire_dtype_to_mma_dtype(req.operands[0].dtype) else {
-        return Ok(Err(format!(
-            "unsupported GEMM operand dtype {:?}",
-            req.operands[0].dtype
-        )));
-    };
-    let explicit_output_dtype = match attrs.take_str("output_dtype")? {
-        Some(s) => match GemmOutputDType::from_str_name(s) {
-            Ok(dt) => Some(dt),
-            Err(reason) => return Ok(Err(reason)),
-        },
-        None => None,
-    };
-    let epilogue = match attrs.take_str("epilogue")? {
-        Some(s) => match GemmEpilogue::from_str_name(s) {
-            Ok(ep) => ep,
-            Err(reason) => return Ok(Err(reason)),
-        },
-        None => GemmEpilogue::Plain,
-    };
-    let scale_mode = match attrs.take_str("scale_mode")? {
-        Some(s) => match GemmScaleMode::from_str_name(s) {
-            Ok(sm) => sm,
-            Err(reason) => return Ok(Err(reason)),
-        },
-        None => GemmScaleMode::None,
-    };
-    let gather_mode = match attrs.take_str("gather_mode")? {
-        Some(s) => match GemmGatherMode::from_str_name(s) {
-            Ok(gm) => gm,
-            Err(reason) => return Ok(Err(reason)),
-        },
-        None => GemmGatherMode::None,
-    };
-    let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
-    if req.has_inplace_accumulator && !accumulate {
-        return Err(XlaError::InvalidContract {
-            composite: req.composite_name.clone(),
-            detail: "has_inplace_accumulator=true requires accumulate=true".into(),
-        });
-    }
-    let tiled_scales = attrs.take_bool("tiled_scales", false)?;
-    let persistent = attrs.take_bool("persistent", true)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
-    let uses_clc = attrs.take_bool("uses_clc", false)?;
-    let accurate = attrs.take_bool("accurate", false)?;
-    let requested_tile_m = attrs.take_u32("requested_tile_m", 0)?;
-    let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
-    let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
-    let requested_stages = attrs.take_u32("requested_stages", 0)?;
 
-    let (m, n, k, groups) = match kind {
-        GemmKernelKind::Dense => {
-            if req.operands[0].dims.len() != 2 || req.operands[1].dims.len() != 2 {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: "rime.gemm requires rank-2 operands A [M, K] and B [N, K]".into(),
-                });
-            }
-            let (Ok(m), Ok(n), Ok(k)) = (
-                positive_u32_dim(req.operands[0].dims[0], "M"),
-                positive_u32_dim(req.operands[1].dims[0], "N"),
-                positive_u32_dim(req.operands[0].dims[1], "K"),
-            ) else {
-                return Ok(Err("rime.gemm dimensions exceed u32 or are zero".into()));
+    let plan = match kind {
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+            let accurate = attrs.take_bool("accurate", false)?;
+            let Some(dtype) = wire_dtype_to_mma_dtype(req.operands[0].dtype) else {
+                return Ok(Err(format!(
+                    "unsupported GEMM operand dtype {:?}",
+                    req.operands[0].dtype
+                )));
             };
-            (m, n, k, 1)
-        }
-        GemmKernelKind::GroupedGmm => {
-            if req.operands.len() < 3
-                || req.operands[0].dims.len() != 2
-                || req.operands[1].dims.len() != 3
-                || req.operands[2].dims.len() != 1
-            {
+            let explicit_output_dtype = match attrs.take_str("output_dtype")? {
+                Some(s) => match GemmOutputDType::from_str_name(s) {
+                    Ok(dt) => Some(dt),
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => None,
+            };
+            let epilogue = match attrs.take_str("epilogue")? {
+                Some(s) => match GemmEpilogue::from_str_name(s) {
+                    Ok(ep) => ep,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmEpilogue::Plain,
+            };
+            let scale_mode = match attrs.take_str("scale_mode")? {
+                Some(s) => match GemmScaleMode::from_str_name(s) {
+                    Ok(sm) => sm,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmScaleMode::None,
+            };
+            let gather_mode = match attrs.take_str("gather_mode")? {
+                Some(s) => match GemmGatherMode::from_str_name(s) {
+                    Ok(gm) => gm,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmGatherMode::None,
+            };
+            let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
+            if req.has_inplace_accumulator && !accumulate {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.grouped_gmm requires A [M_src, K], W [G, N, K], offsets [G+1]"
-                        .into(),
+                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
                 });
             }
-            let m_raw = if matches!(gather_mode, GemmGatherMode::GatheredRows) {
-                let Some(gather) = req.operands.get(3) else {
+            let tiled_scales = attrs.take_bool("tiled_scales", false)?;
+            let persistent = attrs.take_bool("persistent", true)?;
+            let uses_clc = attrs.take_bool("uses_clc", false)?;
+            let requested_tile_m = attrs.take_u32("requested_tile_m", 0)?;
+            let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
+            let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
+            let requested_stages = attrs.take_u32("requested_stages", 0)?;
+
+            let (m, n, k, groups) = match kind {
+                GemmKernelKind::Dense => {
+                    if req.operands[0].dims.len() != 2 || req.operands[1].dims.len() != 2 {
+                        return Err(XlaError::InvalidContract {
+                            composite: req.composite_name.clone(),
+                            detail: "rime.gemm requires rank-2 operands A [M, K] and B [N, K]"
+                                .into(),
+                        });
+                    }
+                    let (Ok(m), Ok(n), Ok(k)) = (
+                        positive_u32_dim(req.operands[0].dims[0], "M"),
+                        positive_u32_dim(req.operands[1].dims[0], "N"),
+                        positive_u32_dim(req.operands[0].dims[1], "K"),
+                    ) else {
+                        return Ok(Err("rime.gemm dimensions exceed u32 or are zero".into()));
+                    };
+                    (m, n, k, 1)
+                }
+                GemmKernelKind::GroupedGmm => {
+                    if req.operands[0].dims.len() != 2
+                        || req.operands[1].dims.len() != 3
+                        || req.operands[2].dims.len() != 1
+                    {
+                        return Err(XlaError::InvalidContract {
+                            composite: req.composite_name.clone(),
+                            detail: "rime.grouped_gmm requires A [M_src, K], W [G, N, K], offsets [G+1]"
+                                .into(),
+                        });
+                    }
+                    let m_raw = if matches!(gather_mode, GemmGatherMode::GatheredRows) {
+                        let Some(gather) = req.operands.get(3) else {
+                            return Err(XlaError::InvalidContract {
+                                composite: req.composite_name.clone(),
+                                detail: "rime.grouped_gmm gather_mode=gathered_rows requires operand 3 gather_indices"
+                                    .into(),
+                            });
+                        };
+                        if gather.dims.len() != 1 {
+                            return Err(XlaError::InvalidContract {
+                                composite: req.composite_name.clone(),
+                                detail: "rime.grouped_gmm gather_indices must be rank 1".into(),
+                            });
+                        }
+                        gather.dims[0]
+                    } else {
+                        req.operands[0].dims[0]
+                    };
+                    let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
+                        positive_u32_dim(m_raw, "M"),
+                        positive_u32_dim(req.operands[1].dims[0], "G"),
+                        positive_u32_dim(req.operands[1].dims[1], "N"),
+                        positive_u32_dim(req.operands[0].dims[1], "K"),
+                    ) else {
+                        return Ok(Err(
+                            "rime.grouped_gmm dimensions exceed u32 or are zero".into(),
+                        ));
+                    };
+                    (m, n, k, g)
+                }
+                GemmKernelKind::GroupedTgmm => {
+                    if req.operands[0].dims.len() != 2
+                        || req.operands[1].dims.len() != 2
+                        || req.operands[2].dims.len() != 1
+                        || req.operands[2].dims[0] < 2
+                    {
+                        return Err(XlaError::InvalidContract {
+                            composite: req.composite_name.clone(),
+                            detail: "rime.grouped_tgmm requires dY [M_tok, N], X [M_src, K], offsets [G+1>=2]"
+                                .into(),
+                        });
+                    }
+                    let g_raw = req.operands[2].dims[0] - 1;
+                    let (Ok(m), Ok(n), Ok(k), Ok(g)) = (
+                        positive_u32_dim(req.operands[0].dims[0], "M"),
+                        positive_u32_dim(req.operands[0].dims[1], "N"),
+                        positive_u32_dim(req.operands[1].dims[1], "K"),
+                        positive_u32_dim(g_raw, "G"),
+                    ) else {
+                        return Ok(Err(
+                            "rime.grouped_tgmm dimensions exceed u32 or are zero".into(),
+                        ));
+                    };
+                    (m, n, k, g)
+                }
+                _ => unreachable!(),
+            };
+
+            let output_dtype = match explicit_output_dtype {
+                Some(dt) => dt,
+                None => match infer_output_dtype(&req.results, n, epilogue) {
+                    Some(dt) => dt,
+                    None => {
+                        return Ok(Err(format!(
+                            "cannot infer GEMM output_dtype from result[0]={:?} {:?} (results={}); specify output_dtype explicitly",
+                            req.results[0].dtype,
+                            req.results[0].dims,
+                            req.results.len()
+                        )));
+                    }
+                },
+            };
+            let out_tensor_scale_bits = if matches!(kind, GemmKernelKind::Dense)
+                && matches!(output_dtype, GemmOutputDType::NvFp4)
+            {
+                Some(attrs.take_req_f32("out_tensor_scale")?.to_bits())
+            } else {
+                None
+            };
+            Stage4GemmPlan {
+                target_sm,
+                req: GemmPlanRequest {
+                    kind,
+                    dtype,
+                    output_dtype,
+                    epilogue,
+                    scale_mode,
+                    gather_mode,
+                    m,
+                    n,
+                    k,
+                    groups,
+                    accumulate,
+                    tiled_scales,
+                    persistent,
+                    uses_pdl,
+                    uses_clc,
+                    accurate,
+                    requested_tile_m,
+                    requested_tile_n,
+                    requested_tile_k,
+                    requested_stages,
+                },
+                out_tensor_scale_bits,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                io_dtype: ReductionIoDType::F32,
+                round_pre_act: false,
+                requested_splits: 0,
+                round_logits: false,
+                emit_best: false,
+            }
+        }
+        GemmKernelKind::SplitKGemv => {
+            let accurate = attrs.take_bool("accurate", false)?;
+            let Some(io_dtype) = wire_dtype_to_io_dtype(req.operands[0].dtype) else {
+                return Ok(Err(format!(
+                    "unsupported SplitKGemv operand dtype {:?}",
+                    req.operands[0].dtype
+                )));
+            };
+            let epilogue = match attrs.take_str("epilogue")? {
+                Some(s) => match GemmEpilogue::from_str_name(s) {
+                    Ok(ep) => ep,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmEpilogue::Plain,
+            };
+            let explicit_output_dtype = match attrs.take_str("output_dtype")? {
+                Some(s) => match GemmOutputDType::from_str_name(s) {
+                    Ok(dt) => Some(dt),
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => None,
+            };
+            let gather_mode = match parse_gemv_gather_mode(
+                &mut attrs,
+                req.operands[1].dims.len() == 3,
+            )? {
+                Ok(gm) => gm,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let has_routes = matches!(gather_mode, GemmGatherMode::GatheredRows);
+            let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
+            if req.has_inplace_accumulator && !accumulate {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
+                });
+            }
+            let round_pre_act = attrs.take_bool("round_pre_act", false)?;
+            let req_splits_attr = attrs.take_u32("requested_splits", 0)?;
+            let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
+
+            let (m, n, k, groups) = if has_routes {
+                if req.operands.len() < 3
+                    || req.operands[0].dims.len() != 2
+                    || req.operands[1].dims.len() != 3
+                    || req.operands[2].dims.len() != 1
+                {
                     return Err(XlaError::InvalidContract {
                         composite: req.composite_name.clone(),
-                        detail: "rime.grouped_gmm gather_mode=gathered_rows requires operand 3 gather_indices"
+                        detail: "routed rime.splitk_gemv requires X[M_src, K], W[G, N, K], routes[M_out]"
                             .into(),
                     });
+                }
+                let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
+                    positive_u32_dim(req.operands[2].dims[0], "M_out"),
+                    positive_u32_dim(req.operands[1].dims[0], "G"),
+                    positive_u32_dim(req.operands[1].dims[1], "N"),
+                    positive_u32_dim(req.operands[0].dims[1], "K"),
+                ) else {
+                    return Ok(Err("rime.splitk_gemv dimensions exceed u32 or are zero".into()));
                 };
-                if gather.dims.len() != 1 {
+                (m, n, k, g)
+            } else {
+                if req.operands[0].dims.len() != 2 || req.operands[1].dims.len() != 2 {
                     return Err(XlaError::InvalidContract {
                         composite: req.composite_name.clone(),
-                        detail: "rime.grouped_gmm gather_indices must be rank 1".into(),
+                        detail: "dense rime.splitk_gemv requires X[M, K] and W[N, K]".into(),
                     });
                 }
-                gather.dims[0]
-            } else {
-                req.operands[0].dims[0]
+                let (Ok(m), Ok(n), Ok(k)) = (
+                    positive_u32_dim(req.operands[0].dims[0], "M"),
+                    positive_u32_dim(req.operands[1].dims[0], "N"),
+                    positive_u32_dim(req.operands[0].dims[1], "K"),
+                ) else {
+                    return Ok(Err("rime.splitk_gemv dimensions exceed u32 or are zero".into()));
+                };
+                (m, n, k, 1)
             };
-            let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
-                positive_u32_dim(m_raw, "M"),
-                positive_u32_dim(req.operands[1].dims[0], "G"),
-                positive_u32_dim(req.operands[1].dims[1], "N"),
-                positive_u32_dim(req.operands[0].dims[1], "K"),
-            ) else {
-                return Ok(Err(
-                    "rime.grouped_gmm dimensions exceed u32 or are zero".into(),
-                ));
+
+            let res_rank = req.results[0].dims.len();
+            let paired = epilogue.is_gated_packed();
+            let inferred_splits = match res_rank {
+                2 => 1,
+                3 if !paired => match positive_u32_dim(req.results[0].dims[1], "splits") {
+                    Ok(s) if s >= 2 => s,
+                    Ok(_) => {
+                        return Ok(Err(
+                            "rime.splitk_gemv rank-3 partials require splits >= 2 (use rank-2 for splits=1)"
+                                .into(),
+                        ));
+                    }
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                4 if paired => match positive_u32_dim(req.results[0].dims[1], "splits") {
+                    Ok(s) if s >= 2 => s,
+                    Ok(_) => {
+                        return Ok(Err(
+                            "rime.splitk_gemv rank-4 partials require splits >= 2 (use rank-2 for splits=1)"
+                                .into(),
+                        ));
+                    }
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                _ => {
+                    return Ok(Err(format!(
+                        "rime.splitk_gemv result rank {res_rank} incompatible with epilogue {epilogue:?}"
+                    )));
+                }
             };
-            (m, n, k, g)
+            if req_splits_attr > 0 && req_splits_attr != inferred_splits {
+                return Ok(Err(format!(
+                    "rime.splitk_gemv requested_splits={req_splits_attr} != result-implied splits ({inferred_splits})"
+                )));
+            }
+            let requested_splits = inferred_splits;
+            let output_dtype = match explicit_output_dtype {
+                Some(dt) => dt,
+                None if res_rank == 2 => match infer_output_dtype(&req.results, n, epilogue) {
+                    Some(dt) => dt,
+                    None => {
+                        return Ok(Err(format!(
+                            "cannot infer SplitKGemv output_dtype from result[0]={:?}",
+                            req.results[0].dtype
+                        )));
+                    }
+                },
+                None => io_dtype_to_output_dtype(io_dtype),
+            };
+            Stage4GemmPlan {
+                target_sm,
+                req: GemmPlanRequest {
+                    kind,
+                    dtype: io_dtype.to_mma_dtype(),
+                    output_dtype,
+                    epilogue,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode,
+                    m,
+                    n,
+                    k,
+                    groups,
+                    accumulate,
+                    tiled_scales: false,
+                    persistent: false,
+                    uses_pdl,
+                    uses_clc: false,
+                    accurate,
+                    requested_tile_m: 0,
+                    requested_tile_n: 0,
+                    requested_tile_k,
+                    requested_stages: 0,
+                },
+                out_tensor_scale_bits: None,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                io_dtype,
+                round_pre_act,
+                requested_splits,
+                round_logits: false,
+                emit_best: false,
+            }
         }
-        GemmKernelKind::GroupedTgmm => {
-            if req.operands.len() < 3
-                || req.operands[0].dims.len() != 2
+        GemmKernelKind::SplitKGemvMerge => {
+            let accurate = attrs.take_bool("accurate", false)?;
+            let epilogue = match attrs.take_str("epilogue")? {
+                Some(s) => match GemmEpilogue::from_str_name(s) {
+                    Ok(ep) => ep,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => GemmEpilogue::Plain,
+            };
+            let paired = epilogue.is_gated_packed();
+            let expected_rank = if paired { 4 } else { 3 };
+            if req.operands[0].dtype != Dtype::F32 || req.operands[0].dims.len() != expected_rank {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: format!(
+                        "rime.splitk_gemv_merge requires rank-{expected_rank} F32 partials operand 0"
+                    ),
+                });
+            }
+            let (Ok(m), Ok(inferred_splits), Ok(out_n)) = (
+                positive_u32_dim(req.operands[0].dims[0], "M"),
+                positive_u32_dim(req.operands[0].dims[1], "splits"),
+                positive_u32_dim(req.operands[0].dims[if paired { 3 } else { 2 }], "out_n"),
+            ) else {
+                return Ok(Err("rime.splitk_gemv_merge dimensions exceed u32 or are zero".into()));
+            };
+            let Some(n) = (if paired { out_n.checked_mul(2) } else { Some(out_n) }) else {
+                return Ok(Err("rime.splitk_gemv_merge logical N overflows u32".into()));
+            };
+            let req_splits_attr = attrs.take_u32("requested_splits", 0)?;
+            if req_splits_attr > 0 && req_splits_attr != inferred_splits {
+                return Ok(Err(format!(
+                    "rime.splitk_gemv_merge requested_splits={req_splits_attr} != partials dim 1 ({inferred_splits})"
+                )));
+            }
+            let explicit_output_dtype = match attrs.take_str("output_dtype")? {
+                Some(s) => match GemmOutputDType::from_str_name(s) {
+                    Ok(dt) => Some(dt),
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => None,
+            };
+            let output_dtype = match explicit_output_dtype {
+                Some(dt) => dt,
+                None => match infer_output_dtype(&req.results, n, epilogue) {
+                    Some(dt) => dt,
+                    None => {
+                        return Ok(Err(format!(
+                            "cannot infer SplitKGemvMerge output_dtype from result[0]={:?}",
+                            req.results[0].dtype
+                        )));
+                    }
+                },
+            };
+            let io_dtype = match attrs.take_str("io_dtype")? {
+                Some(s) => match parse_io_dtype_str(s) {
+                    Ok(dt) => dt,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => wire_dtype_to_io_dtype(req.results[0].dtype)
+                    .unwrap_or(ReductionIoDType::Bf16),
+            };
+            let gather_mode = match parse_gemv_gather_mode(&mut attrs, false)? {
+                Ok(gm) => gm,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let routed = matches!(gather_mode, GemmGatherMode::GatheredRows);
+            let explicit_groups = attrs.take_u32("groups", 0)?;
+            let groups = if routed {
+                if epilogue.has_bias()
+                    && req.operands.get(2).is_some_and(|b| b.dims.len() == 2)
+                {
+                    let bias_g = match positive_u32_dim(req.operands[2].dims[0], "G") {
+                        Ok(g) => g,
+                        Err(reason) => return Ok(Err(reason)),
+                    };
+                    if explicit_groups > 0 && explicit_groups != bias_g {
+                        return Ok(Err(format!(
+                            "rime.splitk_gemv_merge groups={explicit_groups} != routed bias dim 0 ({bias_g})"
+                        )));
+                    }
+                    bias_g
+                } else if explicit_groups > 0 {
+                    explicit_groups
+                } else {
+                    1
+                }
+            } else {
+                if explicit_groups > 1 {
+                    return Ok(Err(format!(
+                        "non-routed rime.splitk_gemv_merge requires groups == 1, got {explicit_groups}"
+                    )));
+                }
+                1
+            };
+            let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
+            if req.has_inplace_accumulator && !accumulate {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
+                });
+            }
+            let round_pre_act = attrs.take_bool("round_pre_act", false)?;
+            Stage4GemmPlan {
+                target_sm,
+                req: GemmPlanRequest {
+                    kind,
+                    dtype: io_dtype.to_mma_dtype(),
+                    output_dtype,
+                    epilogue,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode,
+                    m,
+                    n,
+                    k: 128,
+                    groups,
+                    accumulate,
+                    tiled_scales: false,
+                    persistent: false,
+                    uses_pdl,
+                    uses_clc: false,
+                    accurate,
+                    requested_tile_m: 0,
+                    requested_tile_n: 0,
+                    requested_tile_k: 0,
+                    requested_stages: 0,
+                },
+                out_tensor_scale_bits: None,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                io_dtype,
+                round_pre_act,
+                requested_splits: inferred_splits,
+                round_logits: false,
+                emit_best: false,
+            }
+        }
+        GemmKernelKind::LinearCe => {
+            if req.operands[0].dims.len() != 2
                 || req.operands[1].dims.len() != 2
                 || req.operands[2].dims.len() != 1
-                || req.operands[2].dims[0] < 2
             {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.grouped_tgmm requires dY [M_tok, N], X [M_src, K], offsets [G+1>=2]"
+                    detail: "rime.linear_ce requires X[M, K], W[V, K], targets[M]".into(),
+                });
+            }
+            let Some(dtype) = wire_dtype_to_mma_dtype(req.operands[0].dtype) else {
+                return Ok(Err(format!(
+                    "unsupported LinearCe operand dtype {:?}",
+                    req.operands[0].dtype
+                )));
+            };
+            let has_bias = attrs.take_bool("has_bias", req.operands.len() == 4)?;
+            let round_logits = attrs.take_bool("round_logits", false)?;
+            let emit_best = attrs.take_bool("emit_best", req.results.len() == 5)?;
+            let accurate = attrs.take_bool("accurate", false)?;
+            let requested_tile_m = attrs.take_u32("requested_tile_m", 0)?;
+            let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
+            let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
+            let requested_stages = attrs.take_u32("requested_stages", 0)?;
+            let (Ok(m), Ok(v), Ok(k)) = (
+                positive_u32_dim(req.operands[0].dims[0], "M"),
+                positive_u32_dim(req.operands[1].dims[0], "V"),
+                positive_u32_dim(req.operands[0].dims[1], "K"),
+            ) else {
+                return Ok(Err("rime.linear_ce dimensions exceed u32 or are zero".into()));
+            };
+            Stage4GemmPlan {
+                target_sm,
+                req: GemmPlanRequest {
+                    kind,
+                    dtype,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: if has_bias {
+                        GemmEpilogue::Bias
+                    } else {
+                        GemmEpilogue::Plain
+                    },
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m,
+                    n: v,
+                    k,
+                    groups: 1,
+                    accumulate: false,
+                    tiled_scales: false,
+                    persistent: false,
+                    uses_pdl,
+                    uses_clc: false,
+                    accurate,
+                    requested_tile_m,
+                    requested_tile_n,
+                    requested_tile_k,
+                    requested_stages,
+                },
+                out_tensor_scale_bits: None,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                io_dtype: ReductionIoDType::F32,
+                round_pre_act: false,
+                requested_splits: 0,
+                round_logits,
+                emit_best,
+            }
+        }
+        GemmKernelKind::LinearCeMerge => {
+            if req.operands[0].dims.len() != 2 {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "rime.linear_ce_merge requires rank-2 tile summaries [col_tiles, M]"
                         .into(),
                 });
             }
-            let g_raw = req.operands[2].dims[0] - 1;
-            let (Ok(m), Ok(n), Ok(k), Ok(g)) = (
-                positive_u32_dim(req.operands[0].dims[0], "M"),
-                positive_u32_dim(req.operands[0].dims[1], "N"),
-                positive_u32_dim(req.operands[1].dims[1], "K"),
-                positive_u32_dim(g_raw, "G"),
-            ) else {
-                return Ok(Err(
-                    "rime.grouped_tgmm dimensions exceed u32 or are zero".into(),
-                ));
-            };
-            (m, n, k, g)
-        }
-        other => {
-            return Ok(Err(format!(
-                "Stage 5.2 GEMM bridge does not plan kind {other:?}"
-            )));
-        }
-    };
-
-    let output_dtype = match explicit_output_dtype {
-        Some(dt) => dt,
-        None => match infer_output_dtype(&req.results, n, epilogue) {
-            Some(dt) => dt,
-            None => {
-                return Ok(Err(format!(
-                    "cannot infer GEMM output_dtype from result[0]={:?} {:?} (results={}); specify output_dtype explicitly",
-                    req.results[0].dtype,
-                    req.results[0].dims,
-                    req.results.len()
-                )));
+            let vocab_size = attrs.take_req_u32("vocab_size")?;
+            if vocab_size == 0 {
+                return Ok(Err("rime.linear_ce_merge vocab_size must be positive".into()));
             }
-        },
-    };
-    let out_tensor_scale_bits = if matches!(kind, GemmKernelKind::Dense)
-        && matches!(output_dtype, GemmOutputDType::NvFp4)
-    {
-        Some(attrs.take_req_f32("out_tensor_scale")?.to_bits())
-    } else {
-        None
+            let emit_best = attrs.take_bool("emit_best", req.results.len() == 5)?;
+            let accurate = attrs.take_bool("accurate", false)?;
+            let Ok(m) = positive_u32_dim(req.operands[0].dims[1], "M") else {
+                return Ok(Err("rime.linear_ce_merge M exceeds u32 or is zero".into()));
+            };
+            Stage4GemmPlan {
+                target_sm,
+                req: GemmPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m,
+                    n: vocab_size,
+                    k: 128,
+                    groups: 1,
+                    accumulate: false,
+                    tiled_scales: false,
+                    persistent: false,
+                    uses_pdl,
+                    uses_clc: false,
+                    accurate,
+                    requested_tile_m: 0,
+                    requested_tile_n: 0,
+                    requested_tile_k: 0,
+                    requested_stages: 0,
+                },
+                out_tensor_scale_bits: None,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                io_dtype: ReductionIoDType::F32,
+                round_pre_act: false,
+                requested_splits: 0,
+                round_logits: false,
+                emit_best,
+            }
+        }
     };
 
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    if let Err(reason) = validate_out_tensor_scale(kind, output_dtype, out_tensor_scale_bits) {
+    if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-
-    Ok(Ok(Stage4GemmPlan {
-        target_sm,
-        req: GemmPlanRequest {
-            kind,
-            dtype,
-            output_dtype,
-            epilogue,
-            scale_mode,
-            gather_mode,
-            m,
-            n,
-            k,
-            groups,
-            accumulate,
-            tiled_scales,
-            persistent,
-            uses_pdl,
-            uses_clc,
-            accurate,
-            requested_tile_m,
-            requested_tile_n,
-            requested_tile_k,
-            requested_stages,
-        },
-        out_tensor_scale_bits,
-        max_smem_bytes: req.target.smem_per_block_optin,
-        sm_count: req.target.sm_count,
-    }))
+    Ok(Ok(plan))
 }
 
 /// Plans one Stage 4 GEMM (`rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`) composite inside
@@ -1052,5 +1797,366 @@ mod tests {
             has_inplace_accumulator: false,
         };
         assert!(matches!(plan_region(&bad_u8).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    #[test]
+    fn stage4_splitk_gemv_and_linear_ce_roundtrip() {
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+
+        // 1. Dense Split-K GEMV (`splits=1` fused GeGLU + round_pre_act + PDL).
+        let (gemv1_plan, gemv1) = plan_and_compile(
+            COMPOSITE_SPLITK_GEMV,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4, 1024], false),
+                tensor(Dtype::Bf16, &[512, 1024], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[4, 256], false)],
+            vec![
+                ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                ("round_pre_act".into(), AttrValue::Bool(true)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(gemv1.use_pdl);
+        assert_eq!(gemv1.grid_dims, [4, 16, 1]);
+        assert_eq!(
+            Stage4GemmPlan::decode(&gemv1_plan.backend_config)
+                .unwrap()
+                .encode(),
+            gemv1_plan.backend_config
+        );
+
+        // 2. Routed Split-K GEMV (`splits=4`, SwiGLU) -> Split-K GEMV merge (`round_pre_act`).
+        let (_, gemv4) = plan_and_compile(
+            COMPOSITE_SPLITK_GEMV,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4, 1024], false),
+                tensor(Dtype::Bf16, &[8, 512, 1024], false),
+                tensor(Dtype::S32, &[8], false),
+            ],
+            vec![tensor(Dtype::F32, &[8, 4, 2, 256], false)],
+            vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
+            false,
+        );
+        assert_eq!(gemv4.grid_dims, [8, 16, 4]);
+        let (merge_plan, gemv_merge) = plan_and_compile(
+            COMPOSITE_SPLITK_GEMV_MERGE,
+            b300,
+            vec![tensor(Dtype::F32, &[8, 4, 2, 256], false)],
+            vec![tensor(Dtype::Bf16, &[8, 256], false)],
+            vec![
+                ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                ("routed".into(), AttrValue::Bool(true)),
+                ("round_pre_act".into(), AttrValue::Bool(true)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(gemv_merge.use_pdl);
+        assert_eq!(
+            Stage4GemmPlan::decode(&merge_plan.backend_config)
+                .unwrap()
+                .encode(),
+            merge_plan.backend_config
+        );
+
+        // 3. Vocab-tiled fused Linear-CE forward (B300 TMA + bias + round_logits + emit_best)
+        //    chained into Linear-CE merge (`vocab_size = 4096` -> Fixed `p_v = 4096`).
+        let (lce_plan, lce) = plan_and_compile(
+            COMPOSITE_LINEAR_CE,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[128, 256], false),
+                tensor(Dtype::Bf16, &[4096, 256], false),
+                tensor(Dtype::S32, &[128], false),
+                tensor(Dtype::F32, &[4096], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::S32, &[32, 128], false),
+            ],
+            vec![
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("round_logits".into(), AttrValue::Bool(true)),
+                ("emit_best".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert_eq!(lce.tma_descriptors.len(), 2);
+        assert_eq!(
+            Stage4GemmPlan::decode(&lce_plan.backend_config)
+                .unwrap()
+                .encode(),
+            lce_plan.backend_config
+        );
+
+        let (lce_m_plan, lce_m) = plan_and_compile(
+            COMPOSITE_LINEAR_CE_MERGE,
+            b300,
+            vec![
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::S32, &[32, 128], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            vec![
+                ("vocab_size".into(), AttrValue::I64(4096)),
+                ("emit_best".into(), AttrValue::Bool(true)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(lce_m.use_pdl);
+        assert_eq!(lce_m.arg_bindings.last(), Some(&KernelArgBinding::ScalarU32(4096)));
+        assert_eq!(
+            Stage4GemmPlan::decode(&lce_m_plan.backend_config)
+                .unwrap()
+                .encode(),
+            lce_m_plan.backend_config
+        );
+
+        // 4. Dense `SplitKGemv` (`splits=1`) in-place accumulation aliasing (`ret 0 -> op 2`)
+        //    vs multi-split `SplitKGemv` rejecting `accumulate=true` / non-paired epilogue.
+        let (gemv_acc_plan, gemv_acc) = plan_and_compile(
+            COMPOSITE_SPLITK_GEMV,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4, 1024], false),
+                tensor(Dtype::Bf16, &[256, 1024], false),
+                tensor(Dtype::Bf16, &[4, 256], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[4, 256], false)],
+            vec![("accumulate".into(), AttrValue::Bool(true))],
+            true,
+        );
+        assert_eq!(
+            gemv_acc_plan.output_aliases,
+            vec![OutputAlias {
+                result_index: 0,
+                operand_index: 2,
+            }]
+        );
+        assert!(gemv_acc.arg_bindings.contains(&KernelArgBinding::Operand(2)));
+
+        let bad_multi_acc = RegionPlanRequest {
+            composite_name: COMPOSITE_SPLITK_GEMV.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 1024], false),
+                tensor(Dtype::Bf16, &[256, 1024], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[4, 4, 256], false)],
+            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_multi_acc).unwrap(), PlanOutcome::Declined(_)));
+
+        // 5. Routed `SplitKGemvMerge` with `epilogue="bias"`, distinct `M=12` vs `G=8`, and
+        //    in-place accumulate (`op 0=partials, op 1=routes, op 2=bias, op 3=acc_in -> alias
+        //    ret 0 -> op 3`) binds `p_groups = ScalarU32(8)` directly from `bias.dims[0]`.
+        let (rbias_plan, rbias) = plan_and_compile(
+            COMPOSITE_SPLITK_GEMV_MERGE,
+            b300,
+            vec![
+                tensor(Dtype::F32, &[12, 4, 256], false),
+                tensor(Dtype::S32, &[12], false),
+                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::Bf16, &[12, 256], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[12, 256], false)],
+            vec![
+                ("epilogue".into(), AttrValue::Str("bias".into())),
+                ("routed".into(), AttrValue::Bool(true)),
+                ("groups".into(), AttrValue::I64(8)),
+                ("accumulate".into(), AttrValue::Bool(true)),
+            ],
+            true,
+        );
+        assert_eq!(
+            rbias_plan.output_aliases,
+            vec![OutputAlias {
+                result_index: 0,
+                operand_index: 3,
+            }]
+        );
+        assert_eq!(
+            rbias.arg_bindings,
+            vec![
+                KernelArgBinding::Operand(0),
+                KernelArgBinding::Operand(1),
+                KernelArgBinding::Operand(2),
+                KernelArgBinding::Operand(3),
+                KernelArgBinding::Result(0),
+                KernelArgBinding::ScalarU32(12),
+                KernelArgBinding::ScalarU32(256),
+                KernelArgBinding::ScalarU32(8),
+            ]
+        );
+
+        // Non-multiple routed `routes[9]` on `X[4, 1024]` is rejected cleanly by
+        // `DimConstraint::MultipleOfArgDim { arg: 0, dim: 0 }`.
+        let bad_routes_mult = RegionPlanRequest {
+            composite_name: COMPOSITE_SPLITK_GEMV.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 1024], false),
+                tensor(Dtype::Bf16, &[8, 256, 1024], false),
+                tensor(Dtype::S32, &[9], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[9, 256], false)],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_routes_mult).unwrap(), PlanOutcome::Declined(_)));
+
+        // 6. Contract & wire rejections: contradictory routed/gather_mode, unpaired round_pre_act,
+        //    zero vocab_size, and corrupted `RXG4` merge plan with requested_splits=0.
+        let bad_contradict = RegionPlanRequest {
+            composite_name: COMPOSITE_SPLITK_GEMV_MERGE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::F32, &[8, 4, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[8, 256], false)],
+            attrs: vec![
+                ("routed".into(), AttrValue::Bool(false)),
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_contradict).unwrap(), PlanOutcome::Declined(_)));
+
+        let bad_rpa = RegionPlanRequest {
+            composite_name: COMPOSITE_SPLITK_GEMV_MERGE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::F32, &[8, 4, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[8, 256], false)],
+            attrs: vec![("round_pre_act".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_rpa).unwrap(), PlanOutcome::Declined(_)));
+
+        let bad_vocab = RegionPlanRequest {
+            composite_name: COMPOSITE_LINEAR_CE_MERGE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+            ],
+            attrs: vec![("vocab_size".into(), AttrValue::I64(0))],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_vocab).unwrap(), PlanOutcome::Declined(_)));
+
+        let mut bad_wire = merge_plan.backend_config.clone();
+        let len = bad_wire.len();
+        bad_wire[len - 4..].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Stage4GemmPlan::decode(&bad_wire).is_err());
+
+        // 7. LinearCe & LinearCeMerge `accurate=true` round-trip through RXG4 into non-FTZ
+        //    ex2/lg2 PTX + `_acc` symbols, plus strict RXG4 decode validation of unowned fields.
+        assert!(!lce.entry_symbol.contains("_acc"));
+        let (lce_acc_plan, lce_acc) = plan_and_compile(
+            COMPOSITE_LINEAR_CE,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[128, 256], false),
+                tensor(Dtype::Bf16, &[4096, 256], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+            ],
+            vec![("accurate".into(), AttrValue::Bool(true))],
+            false,
+        );
+        assert!(lce_acc.entry_symbol.contains("_acc"));
+        assert_ne!(lce_acc_plan.backend_config, lce_plan.backend_config);
+        let decoded_lce_acc = Stage4GemmPlan::decode(&lce_acc_plan.backend_config).unwrap();
+        assert!(decoded_lce_acc.req.accurate);
+        assert_eq!(decoded_lce_acc.encode(), lce_acc_plan.backend_config);
+        let CompiledKernelPayload::Ptx(ref lce_acc_ptx) = lce_acc.payload else {
+            panic!("expected PTX payload for accurate LinearCe");
+        };
+        assert!(lce_acc_ptx.contains("ex2.approx.f32"));
+        assert!(!lce_acc_ptx.contains("ex2.approx.ftz.f32"));
+
+        assert!(!lce_m.entry_symbol.contains("_acc"));
+        let (lce_m_acc_plan, lce_m_acc) = plan_and_compile(
+            COMPOSITE_LINEAR_CE_MERGE,
+            b300,
+            vec![
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::F32, &[32, 128], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+                tensor(Dtype::F32, &[128], false),
+            ],
+            vec![
+                ("vocab_size".into(), AttrValue::I64(4096)),
+                ("accurate".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(lce_m_acc.entry_symbol.contains("_acc"));
+        let decoded_lce_m_acc = Stage4GemmPlan::decode(&lce_m_acc_plan.backend_config).unwrap();
+        assert!(decoded_lce_m_acc.req.accurate);
+        assert_eq!(decoded_lce_m_acc.encode(), lce_m_acc_plan.backend_config);
+        let CompiledKernelPayload::Ptx(ref lce_m_acc_ptx) = lce_m_acc.payload else {
+            panic!("expected PTX payload for accurate LinearCeMerge");
+        };
+        assert!(lce_m_acc_ptx.contains("ex2.approx.f32"));
+        assert!(!lce_m_acc_ptx.contains("ex2.approx.ftz.f32"));
+        assert!(lce_m_acc_ptx.contains("lg2.approx.f32"));
+        assert!(!lce_m_acc_ptx.contains("lg2.approx.ftz.f32"));
+
+        let decoded_merge = Stage4GemmPlan::decode(&merge_plan.backend_config).unwrap();
+        let mut bad_tm = decoded_merge.clone();
+        bad_tm.req.requested_tile_m = 64;
+        assert!(Stage4GemmPlan::decode(&bad_tm.encode()).is_err());
+
+        let mut bad_stages = decoded_merge;
+        bad_stages.req.requested_stages = 3;
+        assert!(Stage4GemmPlan::decode(&bad_stages.encode()).is_err());
+
+        let mut bad_lce_merge_bias = Stage4GemmPlan::decode(&lce_m_plan.backend_config).unwrap();
+        bad_lce_merge_bias.req.epilogue = GemmEpilogue::Bias;
+        assert!(Stage4GemmPlan::decode(&bad_lce_merge_bias.encode()).is_err());
     }
 }
