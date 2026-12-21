@@ -309,8 +309,8 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
         "gemm_nvfp4_2cta_8192x4096x4096_b300"
             if compiled.cluster_dims != [2, 1, 1]
-                || compiled.tma_descriptors[0].box_dims != [128, 128]
-                || compiled.tma_descriptors[1].box_dims != [128, 128]
+                || compiled.tma_descriptors[0].box_dims[..2] != [128, 128]
+                || compiled.tma_descriptors[1].box_dims[..2] != [128, 128]
                 || compiled.shared_memory_bytes < 4 * 32_768 =>
         {
             failures.push(format!(
@@ -2936,7 +2936,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[8192, 6656])],
             attrs: vec![
                 ("kind".into(), AttrValue::Str("gather_sum".into())),
-                ("routes".into(), AttrValue::Int(2)),
+                ("routes".into(), AttrValue::I64(2)),
                 ("has_weights".into(), AttrValue::Bool(false)),
                 ("output_dtype".into(), AttrValue::Str("bf16".into())),
             ],
