@@ -37,14 +37,14 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
+    PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
     encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
 use crate::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use crate::codegen::reduction::ReductionIoDType;
-use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Complete specification for Stage 4 vocab-tiled fused `linear_ce` forward & merge kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,41 +239,26 @@ fn build_linear_ce_fwd_abi(
     scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
 
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, k_rule, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, eq_k, d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, k_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, eq_k, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
 
     // arg 2: `p_targets [M]` (`S32`).
     params.push(PtxParam { name: "p_targets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     param_roles.push(FormalParamRole::DeviceArg(2));
-    arg_specs.push(FormalBufferSpec {
-        dtype_mask: s32_mask,
-        rank: Some(1),
-        dims: [eq_m, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    });
+    arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     scalar_rules.push(ScalarParamRule::Any);
 
     // Optional arg 3: `p_bias [V]` (`F32`).
     if req.epilogue.has_bias() {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(3));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_v, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_v, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
     // Results: `out_m`, `out_l`, `out_t`, `out_r` `[col_tiles, M]` (`F32`), + optional `out_b` (`S32`).
-    let sum_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(2),
-        dims: [ct_dim, eq_m, d_any, d_any],
-        same_dtype_as_arg: None,
-    };
+    let sum_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let mut ret_specs = vec![sum_spec, sum_spec, sum_spec, sum_spec];
     for (idx, name) in ["p_out_m", "p_out_l", "p_out_t", "p_out_r"].iter().enumerate() {
         params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -281,12 +266,7 @@ fn build_linear_ce_fwd_abi(
         scalar_rules.push(ScalarParamRule::Any);
     }
     if spec.emit_best {
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [ct_dim, eq_m, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         params.push(PtxParam { name: "p_out_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(4));
         scalar_rules.push(ScalarParamRule::Any);
@@ -1085,7 +1065,7 @@ fn build_linear_ce_mma_sync(
     } else {
         row_bytes
     };
-    let swiz_mask = if uses_tma { plan.swizzle.tma_xor_mask() } else { 0 };
+    let swizzle = if uses_tma { plan.swizzle } else { SwizzleMode::None };
     let tx_bytes = a_bytes + b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
@@ -1271,12 +1251,7 @@ fn build_linear_ce_mma_sync(
                 if a_in_atom > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
                 }
-                if swiz_mask > 0 {
-                    body.push(format!("div.u32 %r_swz_r, %r_aaddr, {atom_bytes};"));
-                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swiz_mask};"));
-                    body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
-                    body.push("xor.b32 %r_aaddr, %r_aaddr, %r_swz_r;".into());
-                }
+                emit_tma_swizzle(body, "%r_aaddr", "%r_swz_r", swizzle);
                 if a_atom_off > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
                 }
@@ -1288,12 +1263,7 @@ fn build_linear_ce_mma_sync(
                     if b_in_atom > 0 {
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                     }
-                    if swiz_mask > 0 {
-                        body.push(format!("div.u32 %r_swz_r, %r_baddr, {atom_bytes};"));
-                        body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swiz_mask};"));
-                        body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
-                        body.push("xor.b32 %r_baddr, %r_baddr, %r_swz_r;".into());
-                    }
+                    emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle);
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                     body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                     body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
@@ -1639,14 +1609,9 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     let d_any = DimConstraint::AnyPos;
     let eq_ct = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let in_f32_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(2),
-        dims: [eq_ct, eq_m, d_any, d_any],
-        same_dtype_as_arg: None,
-    };
+    let in_f32_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_ct, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         in_f32_spec,
         in_f32_spec,
         in_f32_spec,
@@ -1662,30 +1627,15 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     if spec.emit_best {
         params.push(PtxParam { name: "p_in_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [eq_ct, eq_m, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_ct, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     params.push(PtxParam { name: "p_targets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-    arg_specs.push(FormalBufferSpec {
-        dtype_mask: s32_mask,
-        rank: Some(1),
-        dims: [eq_m, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    });
+    arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     scalar_rules.push(ScalarParamRule::Any);
 
-    let out_f32_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(1),
-        dims: [eq_m, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    };
+    let out_f32_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let mut ret_specs = vec![out_f32_spec, out_f32_spec, out_f32_spec, out_f32_spec];
     for (idx, name) in ["p_loss", "p_peak", "p_l", "p_rest"].iter().enumerate() {
         params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1693,12 +1643,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         scalar_rules.push(ScalarParamRule::Any);
     }
     if spec.emit_best {
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [eq_m, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         params.push(PtxParam { name: "p_best".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(4));
         scalar_rules.push(ScalarParamRule::Any);

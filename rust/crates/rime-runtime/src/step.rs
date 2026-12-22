@@ -737,19 +737,15 @@ fn elements(
         // What is only moved can be moved as bytes, if each rank's part is whole bytes: some types have two
         // elements in one.
         (None, Kind::AllGather | Kind::AllToAll | Kind::Permute(_)) => {
-            let part = BufferContract {
-                dtype,
-                rank: 1,
-                dims: [count, 0, 0, 0],
-            };
+            let part = contract(dtype, &[count]).map(|(_, bytes)| bytes as u64);
             let whole = if had < got { to } else { from };
-            let part = part.checked_byte_len();
             let ranks = if matches!(kind, Kind::Permute(_)) {
                 1
             } else {
                 ranks
             };
-            part.filter(|part| part.checked_mul(ranks) == whole.checked_byte_len())
+            part.ok()
+                .filter(|part| part.checked_mul(ranks) == whole.checked_byte_len())
                 .map(|part| (nccl::BYTE, part))
                 .ok_or_else(|| {
                     let what = format!("{count} elements of {dtype:?} are not whole bytes");

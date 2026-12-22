@@ -24,7 +24,7 @@ use rime_facts::TargetSm;
 pub use index::Index;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
+    AliasRule, CUDA_MAX_GRID_X, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
     dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
@@ -34,7 +34,6 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::{IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::tma::{BufferContract, BufferDType};
-use crate::leaf::CUDA_MAX_GRID_X;
 
 /// Threads of a block for a loop of `steps`: whole warps, and eight at most. What is past the last step does nothing.
 const fn threads(steps: u64) -> u64 {

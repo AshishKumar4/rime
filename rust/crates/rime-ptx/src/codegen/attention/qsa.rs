@@ -145,19 +145,19 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk)],
+            dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv), eq_dqk],
+            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv), eq_dqk, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv), DimConstraint::Fixed(dv)],
+            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv), DimConstraint::Fixed(dv), d_any],
             same_dtype_as_arg: Some(0),
         },
     ];
@@ -171,31 +171,16 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     if req.has_sinks {
         params.push(PtxParam { name: "p_sinks".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_hq, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if req.has_doc_ids {
         params.push(PtxParam { name: "p_q_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_k_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [eq_b, eq_sq, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_sq, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [eq_b, eq_skv, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_skv, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     }
 
@@ -203,13 +188,13 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_sq, eq_hq, eq_dv],
+            dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(3),
-            dims: [eq_b, eq_hq, eq_sq, d_any],
+            dims: [eq_b, eq_hq, eq_sq, d_any, d_any],
             same_dtype_as_arg: None,
         },
     ];
@@ -367,12 +352,12 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         PtxParam { name: "p_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk)], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, d_any, hkv_dim, eq_dqk], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv)], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_hq, eq_sq, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, d_any, hkv_dim, eq_dqk, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_hq, eq_sq, d_any, d_any], same_dtype_as_arg: None },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -387,37 +372,22 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     if req.has_sinks {
         params.push(PtxParam { name: "p_sinks".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if req.has_doc_ids {
         params.push(PtxParam { name: "p_q_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_k_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_sq, d_any, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_sq, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_skv, d_any, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_skv, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     }
 
-    let dk_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(4),
-        dims: [eq_b, eq_skv, hkv_dim, eq_dqk],
-        same_dtype_as_arg: None,
-    };
-    let dv_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(4),
-        dims: [eq_b, eq_skv, hkv_dim, eq_dv],
-        same_dtype_as_arg: None,
-    };
-    let dsinks_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(1),
-        dims: [eq_hq, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    };
+    let dk_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, eq_dqk, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let dv_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, eq_dv, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let dsinks_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let dk_in_idx = arg_specs.len() as u8;
     arg_specs.push(dk_spec);
     let dv_in_idx = arg_specs.len() as u8;
@@ -427,7 +397,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         AliasRule { arg_index: dv_in_idx, ret_index: 2, required: true },
     ];
     let mut ret_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dqk], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dqk, d_any], same_dtype_as_arg: Some(0) },
         dk_spec,
         dv_spec,
     ];
@@ -1093,7 +1063,8 @@ fn build_tc_qsa_fwd_kernel(
     let s_groups = bkv / 8;
     let o_groups = d / 8;
     let pv_steps = bkv / 16;
-    let s_regs = if is_bw { 8 } else { s_groups * 4 };
+    let keep_s_in_regs = is_bw && bkv <= 64;
+    let s_regs = if is_bw { if keep_s_in_regs { bkv } else { 8 } } else { s_groups * 4 };
     let o_regs = if is_bw { 8 } else { o_groups * 4 };
     let p_regs = if is_bw { 0 } else { pv_steps * 4 };
 
@@ -1271,23 +1242,51 @@ fn build_tc_qsa_fwd_kernel(
             keys.enter(body);
             body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
             body.push("mov.f32 %f_rmax, 0fFF800000;".into());
-            for c8 in 0..(bkv / 8) {
-                let off = c8 * 8;
-                body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
-                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+            if keep_s_in_regs {
+                for c8 in 0..(bkv / 8) {
+                    let off = c8 * 8;
+                    let regs = (0..8u32)
+                        .map(|j| format!("%f_s{}", off + j))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
+                    body.push(format!(
+                        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {{{regs}}}, [%r_tcol];"
+                    ));
+                }
                 body.push("tcgen05.wait::ld.sync.aligned;".into());
-                for j in 0..8u32 {
-                    let col = off + j;
+                for col in 0..bkv {
+                    let sr = format!("%f_s{col}");
                     body.push(format!("mov.u32 %r_kloc, {col};"));
                     body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
                     emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
                     if req.softcap {
-                        emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
+                        emit_softcap_tanh_f32(body, &sr, None, req.accurate);
                     } else {
-                        body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                        body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
                     }
-                    body.push(format!("selp.f32 %f_s{j}, %f_s{j}, 0fFF800000, %p_mask;"));
-                    body.push(format!("max.f32 %f_rmax, %f_rmax, %f_s{j};"));
+                    body.push(format!("selp.f32 {sr}, {sr}, 0fFF800000, %p_mask;"));
+                    body.push(format!("max.f32 %f_rmax, %f_rmax, {sr};"));
+                }
+            } else {
+                for c8 in 0..(bkv / 8) {
+                    let off = c8 * 8;
+                    body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
+                    body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+                    body.push("tcgen05.wait::ld.sync.aligned;".into());
+                    for j in 0..8u32 {
+                        let col = off + j;
+                        body.push(format!("mov.u32 %r_kloc, {col};"));
+                        body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
+                        emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
+                        if req.softcap {
+                            emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
+                        } else {
+                            body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                        }
+                        body.push(format!("selp.f32 %f_s{j}, %f_s{j}, 0fFF800000, %p_mask;"));
+                        body.push(format!("max.f32 %f_rmax, %f_rmax, %f_s{j};"));
+                    }
                 }
             }
             body.push("max.f32 %f_mnew, %f_m0, %f_rmax;".into());
@@ -1296,8 +1295,12 @@ fn build_tc_qsa_fwd_kernel(
             body.push("selp.f32 %f_al0, 0f00000000, %f_al0, %p_allm;".into());
             body.push(format!("{ex2} %f_al0, %f_al0;"));
             body.push("mul.f32 %f_l0, %f_l0, %f_al0;".into());
+            body.push("setp.ne.f32 %p_rescale, %f_mnew, %f_m0;".into());
+            body.push("vote.sync.ballot.b32 %r_ballot, %p_rescale, 0xffffffff;".into());
+            body.push("setp.eq.u32 %p_skip_o, %r_ballot, 0;".into());
             body.push("mov.f32 %f_m0, %f_mnew;".into());
 
+            body.push("@%p_skip_o bra L_QSA_SKIP_O_RESCALE;".into());
             for c8 in 0..(d / 8) {
                 body.push(format!("add.u32 %r_tcol, %r_tmem_o_row, {};", c8 * 8));
                 body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7}, [%r_tcol];".into());
@@ -1309,29 +1312,45 @@ fn build_tc_qsa_fwd_kernel(
                 // The next chunk loads into the source registers.
                 body.push("tcgen05.wait::st.sync.aligned;".into());
             }
+            body.push("L_QSA_SKIP_O_RESCALE:".into());
 
             for c8 in 0..(bkv / 8) {
                 let off = c8 * 8;
-                body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
-                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
-                body.push("tcgen05.wait::ld.sync.aligned;".into());
-                for j in 0..8u32 {
-                    let col = off + j;
-                    body.push(format!("mov.u32 %r_kloc, {col};"));
-                    body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
-                    emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
-                    if req.softcap {
-                        emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
-                    } else {
-                        body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                let s_base = if keep_s_in_regs { off } else { 0 };
+                if !keep_s_in_regs {
+                    body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
+                    body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+                    body.push("tcgen05.wait::ld.sync.aligned;".into());
+                    for j in 0..8u32 {
+                        let col = off + j;
+                        body.push(format!("mov.u32 %r_kloc, {col};"));
+                        body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
+                        emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
+                        if req.softcap {
+                            emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
+                        } else {
+                            body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                        }
+                        body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_m0;"));
+                        body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+                        body.push(format!("selp.f32 %f_s{j}, %f_tmp, 0f00000000, %p_mask;"));
+                        body.push(format!("add.f32 %f_l0, %f_l0, %f_s{j};"));
                     }
-                    body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_m0;"));
-                    body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-                    body.push(format!("selp.f32 %f_s{j}, %f_tmp, 0f00000000, %p_mask;"));
-                    body.push(format!("add.f32 %f_l0, %f_l0, %f_s{j};"));
+                } else {
+                    for j in 0..8u32 {
+                        let sr = format!("%f_s{}", s_base + j);
+                        body.push(format!("sub.f32 %f_tmp, {sr}, %f_m0;"));
+                        body.push("selp.f32 %f_tmp, 0fFF800000, %f_tmp, %p_allm;".into());
+                        body.push(format!("{ex2} {sr}, %f_tmp;"));
+                        body.push(format!("add.f32 %f_l0, %f_l0, {sr};"));
+                    }
                 }
                 for pair in 0..4u32 {
-                    body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
+                    body.push(format!(
+                        "{pack_op} %r_pk{pair}, %f_s{}, %f_s{};",
+                        s_base + pair * 2 + 1,
+                        s_base + pair * 2
+                    ));
                 }
                 body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
                 emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_p_addr", "%r_lrow", "%r_pcolb", bkv * 2);
@@ -1531,7 +1550,7 @@ fn build_tc_qsa_fwd_kernel(
             &[
                 "%p_oob", "%p_t0", "%p_w0", "%p_tmp", "%p_doc_in", "%p_cp_done", "%p_in",
                 "%p_kdone", "%p_disj", "%p_mask", "%p_allm", "%p_pos", "%p_row_act", "%p_lrow_ok",
-                "%p_acc", "%p_wait", "%p_c0",
+                "%p_acc", "%p_wait", "%p_c0", "%p_rescale", "%p_skip_o",
             ],
         ),
         PtxRegDecl::named(
@@ -1543,6 +1562,7 @@ fn build_tc_qsa_fwd_kernel(
             &[
                 "%b_shfl_in", "%b_shfl_out", "%r_idesc", "%r_tmem", "%r_tmem_o", "%r_pk0",
                 "%r_pk1", "%r_pk2", "%r_pk3", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
+                "%r_ballot",
             ],
         ),
         PtxRegDecl::named(

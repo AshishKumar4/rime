@@ -16,7 +16,8 @@
 //! `tcgen05.fence::after_thread_sync` made visible to tensor-memory instructions).
 //!
 //! Granularity: a release covers every access its warp made before it, not only those of the releasing lane. Of what
-//! other lanes waited for and fenced it covers only what they did before all lanes of the warp last met.
+//! other lanes waited for and fenced it covers only what they did before all lanes of the warp last met, or what the
+//! releasing lane was told of.
 //!
 //! What makes it fast changes none of this: registers are kept once where lanes agree (`values`), memory
 //! once where words agree (`shadow`), and clusters that do the same run once (`followers`).
@@ -85,6 +86,8 @@ struct Clock {
     /// What had happened before, observed or not: an operation that proves nothing of what came before it still came
     /// after that. It says when an arrival can happen, and orders no access.
     over: Vec<u32>,
+    /// Of warps, what `over` and `proxy` have for some lanes and not for all.
+    lanes: Vec<Word>,
 }
 
 /// The lane that issues an operation on tensor memory. One that several issue is several operations.
@@ -122,6 +125,30 @@ impl Clock {
         join(&mut self.sync, &from.sync);
         join(&mut self.proxy, &from.proxy);
         join(&mut self.over, &from.over);
+        self.lanes.retain(|word| word.says_more_than(&self.over, &self.proxy));
+        from.lanes.iter().for_each(|word| self.hear(word));
+    }
+
+    /// Takes over what `word` says, as well as what it says already.
+    fn hear(&mut self, word: &Word) {
+        let known = self.lanes.iter().position(|known| known.comp == word.comp);
+        let mut both = known.map_or_else(|| word.clone(), |at| self.lanes.swap_remove(at));
+        both.and(word);
+        let whole = |lanes: &[u32; LANES]| lanes.iter().copied().min().unwrap_or(0);
+        raise(&mut self.over, word.comp, whole(&both.waited));
+        raise(&mut self.proxy, word.comp, whole(&both.fenced));
+        if both.says_more_than(&self.over, &self.proxy) {
+            self.lanes.push(both);
+        }
+    }
+
+    /// The lanes among `did` that did it before what this clock is of.
+    fn covers(&self, did: &Did) -> u32 {
+        if at(&self.over, did.comp) >= did.time {
+            return did.lanes;
+        }
+        let word = self.lanes.iter().find(|word| word.comp == did.comp);
+        word.map_or(0, |word| lanes(did.lanes).filter(|l| word.waited[*l] >= did.time).fold(0, |m, l| m | 1 << l))
     }
 
     fn view(&self, view: View) -> &[u32] {
@@ -149,6 +176,22 @@ struct Ticket {
     done: Vec<(u32, Event)>,
     /// Of `cp.async` groups: their completions in their warp's queue, each with the lanes that committed there.
     copied: Vec<(u32, Completion)>,
+    /// Of copies that some `cp.async.mbarrier.arrive` came after: the first, by its warp and its number among those of
+    /// its lane. Each later one of that lane proves them finished as well.
+    arrived: Vec<(u32, (u32, u32))>,
+    /// Tickets of the same `cp.async` group, from before some arrival in it.
+    earlier: Vec<(u32, u32)>,
+}
+
+/// The copies of a lane that also makes barriers wait for them.
+#[derive(Debug, Clone, Default)]
+struct LaneCopies {
+    /// Tickets of the group it has yet to commit, from before some arrival.
+    group: Vec<u32>,
+    /// Tickets that no arrival came after yet.
+    fresh: Vec<u32>,
+    /// The phases its arrivals count in, in order.
+    arrivals: Vec<Event>,
 }
 
 /// Accesses that something waits for: their class, and the lanes that made them.
@@ -186,8 +229,6 @@ struct Arrival<'k> {
     tx: i64,
     /// What it proves to whoever waits for the phase, and what is over by then.
     shows: &'k Clock,
-    /// How far the word of whoever arrives goes for its own warp.
-    word: &'k Word,
 }
 
 /// What some lanes of a warp did at one time.
@@ -216,11 +257,10 @@ impl Word {
         }
     }
 
-    /// Raises in `clock` what holds for the whole warp.
-    fn raise(&self, clock: &mut Clock) {
-        let whole = |lanes: &[u32; LANES]| lanes.iter().copied().min().unwrap_or(0);
-        raise(&mut clock.over, self.comp, whole(&self.waited));
-        raise(&mut clock.proxy, self.comp, whole(&self.fenced));
+    /// Whether it says more of some lane than these say of the whole warp.
+    fn says_more_than(&self, over: &[u32], proxy: &[u32]) -> bool {
+        let (over, proxy) = (at(over, self.comp), at(proxy, self.comp));
+        self.waited.iter().any(|time| *time > over) || self.fenced.iter().any(|time| *time > proxy)
     }
 }
 
@@ -305,10 +345,14 @@ pub(crate) struct Program<'a> {
     constants: Vec<(u32, Constant)>,
     /// Whether the threads that load operands also multiply them (`mma.sync`).
     shares_threads: bool,
+    /// Whether copies arrive at barriers.
+    copies_arrive: bool,
     /// Whether some product needs a `wgmma.fence` after its registers were written.
     fences_registers: bool,
     /// Whether some statement adds into global memory.
     reduces: bool,
+    /// Whether some statement gives all lanes one value that is unknown.
+    votes: bool,
     n_regs: usize,
 }
 
@@ -434,7 +478,7 @@ impl<'a> Program<'a> {
                 loops.push(Loop { first: target, last: pc });
                 loops.len() - 1
             });
-            let plain = inst.is_local() || matches!(inst, PtxInst::Bra { .. } | PtxInst::NoUnroll);
+            let plain = inst.is_local() || matches!(inst, PtxInst::Bra { .. });
             let (differs, around) = (false, Around::default());
             ops.push(Op {
                 guard, inst, target, repeats, uses, defs, stmt: index, plain, srcs, differs, decides, around,
@@ -449,11 +493,24 @@ impl<'a> Program<'a> {
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
         let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
         let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobalAddF32 { .. }));
+        let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
+        let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
         let mut constants: Vec<_> = names.constants.into_iter().map(|(constant, reg)| (reg, constant)).collect();
         // As the program names them, which is how the first that is wrong is reported.
         constants.sort_unstable_by_key(|(reg, _)| *reg);
-        let mut program = Self { stmts, ops, loops, constants, shares_threads, fences_registers, reduces, n_regs };
+        let mut program = Self {
+            stmts,
+            ops,
+            loops,
+            constants,
+            shares_threads,
+            copies_arrive,
+            fences_registers,
+            reduces,
+            votes,
+            n_regs,
+        };
         program.find_differences();
         Ok(program)
     }
@@ -534,8 +591,9 @@ impl<'a> Program<'a> {
     }
 
     /// Whether lanes may differ in taking the forward branch at `pc`: only where nothing up to its
-    /// join synchronizes, exits or leaves the region. True where the region loops.
-    fn check_optional(&self, pc: usize) -> Result<bool, String> {
+    /// join synchronizes, exits or leaves the region. True where the region loops. A warp-uniform
+    /// predicate (`vote.sync.ballot.b32` etc.) may additionally skip warp-local TMEM data ops.
+    fn check_optional(&self, pc: usize, warp_uniform: bool) -> Result<bool, String> {
         let join = self.ops[pc].target;
         if join <= pc {
             return Err("a backward branch".into());
@@ -546,6 +604,13 @@ impl<'a> Program<'a> {
                 PtxInst::Bra { .. } => {
                     loops |= op.target <= at;
                     op.target > pc && op.target <= join
+                }
+                PtxInst::Tcgen05Ld { .. }
+                | PtxInst::Tcgen05St { .. }
+                | PtxInst::Tcgen05Wait { .. }
+                    if warp_uniform =>
+                {
+                    true
                 }
                 inst => inst.is_local(),
             };
@@ -836,7 +901,12 @@ struct Warp {
     last_def: Vec<u64>,
     wgmma_fence: Option<u64>,
     copies_open: [Option<u32>; LANES],
-    copies: Vec<VecDeque<u32>>,
+    /// Per lane, the groups it did not wait for yet, each with the number of the last group committed before it.
+    copies: Vec<VecDeque<(u32, u32)>>,
+    /// Per lane, where the kernel has copies arrive at barriers.
+    arriving: Vec<LaneCopies>,
+    /// The number of the last group that lane 0 committed.
+    committed: u32,
     /// The lane that issues the warp's products, and what it had observed before the last of them.
     tracked: Option<(usize, Clock)>,
     /// `tcgen05.commit`s so far, and the products since the last one.
@@ -934,6 +1004,8 @@ impl Warp {
             wgmma_fence: None,
             copies_open: [None; LANES],
             copies: vec![VecDeque::new(); LANES],
+            arriving: vec![LaneCopies::default(); if program.copies_arrive { LANES } else { 0 }],
+            committed: 0,
             commits: 0,
             products: None,
             tracked: None,
@@ -1124,12 +1196,14 @@ struct Barrier {
     published: Clock,
     /// The waits that saw the current phase, but for lanes that some arrival in it is known to come after.
     polls: Vec<Did>,
-    /// Per warp that arrived in this phase, its word.
-    words: Vec<Word>,
     /// Set once `fence.mbarrier_init.release.cluster` followed the initialization.
     cluster_visible: Option<Event>,
     /// The `mbarrier.arrive.expect_tx` of the current phase.
     expected_by: Option<usize>,
+    /// The lanes that had this phase wait for an arrival its count has none for (`cp.async.mbarrier.arrive`), but for
+    /// those that some later arrival in it is known to come after, and how many such arrivals there are.
+    added: Vec<Did>,
+    n_added: u32,
 }
 
 struct Tmem {
@@ -1433,7 +1507,7 @@ impl<'a> Machine<'a> {
         let pending: Vec<String> = self
             .barriers
             .iter()
-            .filter(|b| b.left != b.count || b.tx != 0)
+            .filter(|b| b.left != b.count || b.tx != 0 || b.n_added != 0)
             .map(|b| {
                 format!(
                     "barrier at shared byte {} lacks {} of {} arrivals and {} bytes",
@@ -1619,9 +1693,11 @@ impl<'a> Machine<'a> {
         let pred = op.guard.as_ref().map(|guard| self.ctas[c].warps[w].regs.get(guard.pred, last));
         let origin = pred.unwrap_or(Val::NEVER_WRITTEN);
         let decides = |what: String| format!("{} decides {what}", program.origin(origin));
+        let warp_uniform = mask == ALL_LANES
+            && op.guard.as_ref().is_some_and(|g| self.ctas[c].warps[w].regs.is_uniform(g.pred));
         let (region, next, loops) = match &op.inst {
             PtxInst::Bra { .. } => {
-                let loops = program.check_optional(pc).map_err(decides)?;
+                let loops = program.check_optional(pc, warp_uniform).map_err(decides)?;
                 (pc + 1..op.target, op.target, loops)
             }
             inst if inst.is_local() => (pc..pc + 1, pc + 1, false),
@@ -1687,6 +1763,13 @@ impl<'a> Machine<'a> {
                 }
             }
             PtxInst::Store { .. } | PtxInst::RedGlobalAddF32 { .. } => self.conditional_store = true,
+            PtxInst::Tcgen05Ld { .. } | PtxInst::Tcgen05St { .. } | PtxInst::Tcgen05Wait { .. }
+                if mask == ALL_LANES =>
+            {
+                self.decide(op, warp, mask)?;
+                self.coverage.executed[pc] = true;
+                self.exec_warp(c, w, pc)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1816,20 +1899,42 @@ impl<'a> Machine<'a> {
     fn observed(&self, by: Agent, event: Event, view: View) -> bool {
         if event.comp == TICKET {
             let ticket = &self.tickets[event.time as usize];
+            let its = |lanes: u32| event.lane == MANY_LANES || lanes >> event.lane & 1 == 1;
+            let seen = |done: &Event| {
+                let lane = if done.lane == MANY_LANES { MANY_LANES } else { event.lane };
+                self.observed(by, Event { proxy: event.proxy, lane, ..*done }, view)
+            };
             return (ticket.queue.is_some() && ticket.queue == by.queue)
-                || ticket.done.iter().any(|(lanes, done)| {
-                    let lane = if done.lane == MANY_LANES { MANY_LANES } else { event.lane };
-                    let its = event.lane == MANY_LANES || lanes >> event.lane & 1 == 1;
-                    its && self.observed(by, Event { proxy: event.proxy, lane, ..*done }, view)
+                || ticket.done.iter().any(|(lanes, done)| its(*lanes) && seen(done))
+                || ticket.arrived.iter().any(|(lanes, (warp, first))| {
+                    event.lane != MANY_LANES && its(*lanes) && {
+                        let warp = &self.ctas[*warp as usize / self.n_warps()].warps[*warp as usize % self.n_warps()];
+                        warp.arriving[usize::from(event.lane)].arrivals[*first as usize + 1..].iter().any(seen)
+                    }
                 });
         }
         let warp = &self.ctas[by.cta].warps[by.warp];
+        let sees = |clock: &Clock| {
+            let of_lane = |word: &Word| {
+                let fenced = word.fenced.get(usize::from(event.lane));
+                word.comp == event.comp && fenced.is_some_and(|time| *time >= event.time)
+            };
+            at(clock.view(view), event.comp) >= event.time
+                || view == View::Proxy && clock.lanes.iter().any(of_lane)
+        };
+        // What it was told by whoever it waited for.
+        let told = || {
+            let mut own = warp.partial.iter().filter(|(mask, _)| by.lane != MANY_LANES && mask >> by.lane & 1 == 1);
+            sees(&warp.clock) || own.any(|(_, clock)| sees(clock))
+        };
         if event.comp == self.warp_comp(by.cta, by.warp) {
-            if event.lane != by.lane && warp.epoch <= event.epoch {
-                return false;
-            }
             let mask = if by.lane == MANY_LANES { ALL_LANES } else { 1 << by.lane };
-            return view != View::Proxy || warp.known_fenced(mask, event.lane) >= event.time;
+            let met = event.lane == by.lane || warp.epoch > event.epoch;
+            // Of its own warp's accesses, a clock's `sync` does not say whose they are.
+            return match view {
+                View::Proxy => met && warp.known_fenced(mask, event.lane) >= event.time || told(),
+                View::Sync | View::Tmem => met,
+            };
         }
         if event.comp == self.tmem_comp(by.cta, by.warp) {
             return true;
@@ -1837,12 +1942,7 @@ impl<'a> Machine<'a> {
         if by.queue == Some(Queue::Products(event.comp)) {
             return true;
         }
-        let sees = |clock: &Clock| at(clock.view(view), event.comp) >= event.time;
-        sees(&warp.clock)
-            || warp
-                .partial
-                .iter()
-                .any(|(mask, clock)| by.lane != MANY_LANES && mask >> by.lane & 1 == 1 && sees(clock))
+        told()
     }
 
     /// Whether `by` may touch shared memory after `earlier`: crossing between proxies also takes a
@@ -1945,15 +2045,13 @@ impl<'a> Machine<'a> {
 
     /// The clock lanes `mask` publish when they release, after which the warp's time moves on.
     fn release(&mut self, c: usize, w: usize, mask: u32) -> Clock {
-        let word = self.word((c, w), mask);
-        let (comp, over) = (self.warp_comp(c, w), self.over_by_now((c, w), mask));
+        let (comp, word) = (self.warp_comp(c, w), self.word((c, w), mask));
+        let Clock { over, .. } = self.before_now((c, w), mask);
         let warp = &mut self.ctas[c].warps[w];
-        let mut clock = Clock { sync: warp.known(mask), proxy: warp.clock.proxy.clone(), tmem: Vec::new(), over };
-        for (_, partial) in warp.partial.iter().filter(|(lanes, _)| lanes & mask != 0) {
-            join(&mut clock.proxy, &partial.proxy);
-        }
+        let known = warp.observed(mask);
+        let mut clock = Clock { sync: known.sync, proxy: known.proxy, tmem: Vec::new(), over, lanes: known.lanes };
         raise(&mut clock.sync, comp, warp.now);
-        word.raise(&mut clock);
+        clock.hear(&word);
         warp.close_time();
         if let Some(Drained { load, store: Some(store) }) = warp.drained.take() {
             self.coverage.pipelines.note_break(OverlapRule::ReleaseBeforeStore, store, load);
@@ -2352,7 +2450,7 @@ impl<'a> Machine<'a> {
 
     /// Counts `arrival` in the barrier's current phase, which may end it.
     fn arrive(&mut self, index: usize, arrival: &Arrival<'_>) -> Step<()> {
-        let &Arrival { count, tx, shows, word } = arrival;
+        let &Arrival { count, tx, shows } = arrival;
         let comp = self.barrier_comp(index);
         let barrier = &mut self.barriers[index];
         // PTX ISA 9.7.15.16.5.1: "For each primary phase of the mbarrier object, at least one test_wait or try_wait
@@ -2382,16 +2480,11 @@ impl<'a> Machine<'a> {
             ));
         }
         barrier.arriving.acquire(shows);
-        barrier.polls.retain_mut(|poll| {
-            if poll.comp == word.comp {
-                let late = lanes(poll.lanes).filter(|lane| word.waited[*lane] < poll.time);
-                poll.lanes = late.fold(0, |late, lane| late | 1 << lane);
-            }
-            poll.lanes != 0 && at(&shows.over, poll.comp) < poll.time
-        });
-        match barrier.words.iter_mut().find(|known| known.comp == word.comp) {
-            Some(known) => known.and(word),
-            None => barrier.words.push(word.clone()),
+        for before in [&mut barrier.polls, &mut barrier.added] {
+            before.retain_mut(|did| {
+                did.lanes &= !shows.covers(did);
+                did.lanes != 0
+            });
         }
         if barrier.left != 0 || barrier.tx != 0 {
             return Ok(());
@@ -2404,9 +2497,15 @@ impl<'a> Machine<'a> {
                 barrier.phases
             ));
         }
-        for word in barrier.words.drain(..) {
-            word.raise(&mut barrier.arriving);
+        // Added any later, an arrival would be one of the next phase.
+        if !barrier.added.is_empty() {
+            return Err(format!(
+                "the mbarrier at shared byte {} can complete phase {} before a cp.async.mbarrier.arrive adds to it",
+                barrier.at,
+                barrier.phases + 1
+            ));
         }
+        barrier.n_added = 0;
         barrier.phases += 1;
         barrier.expected_by = None;
         barrier.left = barrier.count;
@@ -2415,23 +2514,61 @@ impl<'a> Machine<'a> {
         raise(&mut barrier.published.sync, comp, barrier.phases);
         self.completions += 1;
         self.phases = self.phases.max(barrier.phases);
+        let done = (comp, barrier.phases);
+        let mut known = arriving.sync;
+        join(&mut known, &arriving.over);
+        self.stand_for(done, self.pc as usize, &known);
         Ok(())
     }
 
-    /// What had happened in other warps before whatever the lanes `mask` start now.
-    fn over_by_now(&self, (c, w): (usize, usize), mask: u32) -> Knowledge {
+    /// Whoever has reason to wait for the phase `done`, which the statement at `pc` counts towards, has it to wait for
+    /// `known` too: what that statement proves or comes after.
+    fn stand_for(&mut self, done: Completion, pc: usize, known: &Knowledge) {
+        join(&mut self.issued.entry(done).or_insert_with(|| (pc, Knowledge::new())).1, known);
+    }
+
+    /// What had happened before whatever the lanes `mask` start now, as far as they were told. That proves nothing to
+    /// anyone else: it has only `over`, and what is known of lanes to go with it.
+    fn before_now(&self, (c, w): (usize, usize), mask: u32) -> Clock {
         let warp = &self.ctas[c].warps[w];
         let partial = warp.partial.iter().filter(|(lanes, _)| lanes & mask != 0);
         // Of whole warps, `sync` tells what they did in memory, whichever lane arrived.
         let warps = self.ctas.len() * self.n_warps();
-        let mut over = Knowledge::new();
+        let mut before = Clock::default();
         for clock in partial.map(|(_, clock)| clock).chain([&warp.clock]) {
-            join(&mut over, &clock.over);
+            join(&mut before.over, &clock.over);
             for (comp, time) in clock.sync.iter().enumerate().skip(warps) {
-                raise(&mut over, comp as u32, *time);
+                raise(&mut before.over, comp as u32, *time);
             }
+            clock.lanes.iter().for_each(|word| before.hear(&Word { fenced: [0; LANES], ..word.clone() }));
         }
-        over
+        before
+    }
+
+    /// Has the barrier's current phase wait for one more arrival, which copies of this warp make when they are done and
+    /// which `shows` is of. By itself that leaves the phase as far from its end as it was.
+    fn add_arrival(&mut self, (c, w, lane): (usize, usize, usize), index: usize, shows: &Clock) -> Step<()> {
+        let (by, comp) = (self.warp_comp(c, w), self.barrier_comp(index));
+        let barrier = &mut self.barriers[index];
+        if at(&shows.over, comp) < barrier.phases {
+            return Err(format!(
+                "the mbarrier at shared byte {} may be given an arrival of phase {} before a wait has seen phase {} end",
+                barrier.at,
+                barrier.phases + 1,
+                barrier.phases
+            ));
+        }
+        barrier.n_added += 1;
+        // All of them may be pending at once.
+        if u64::from(barrier.left) + u64::from(barrier.n_added) > MBARRIER_MOST {
+            let at = barrier.at;
+            return Err(format!("the mbarrier at shared byte {at} counts at most {MBARRIER_MOST} arrivals at once"));
+        }
+        let warp = &mut self.ctas[c].warps[w];
+        warp.waits.note(1 << lane, warp.now);
+        barrier.added.push(Did { comp: by, time: warp.now, lanes: 1 << lane });
+        barrier.arriving.acquire(shows);
+        Ok(())
     }
 
     /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished, and nothing else.
@@ -2444,17 +2581,17 @@ impl<'a> Machine<'a> {
     fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
         let index = self.visible_barrier(c, by, at)?;
         let access = self.phase_access(index);
-        let shows = Clock { over: self.over_by_now((by.cta, by.warp), 1 << by.lane), ..Clock::default() };
-        let word = self.word_of_operation((by.cta, by.warp), 1 << by.lane);
-        self.arrive(index, &Arrival { count: 0, tx: -i64::from(bytes), shows: &shows, word: &word })?;
+        let mut shows = self.before_now((by.cta, by.warp), 1 << by.lane);
+        shows.hear(&self.word_of_operation((by.cta, by.warp), 1 << by.lane));
+        self.arrive(index, &Arrival { count: 0, tx: -i64::from(bytes), shows: &shows })?;
         // What the warp does next comes after this was started, and not before it.
         self.ctas[by.cta].warps[by.warp].close_time();
         Ok(access)
     }
 
     /// The completion of the barrier's current phase.
-    fn phase_access(&mut self, index: usize) -> Access {
-        self.events.add(Event {
+    fn phase_event(&self, index: usize) -> Event {
+        Event {
             comp: self.barrier_comp(index),
             time: self.barriers[index].phases + 1,
             epoch: 0,
@@ -2462,7 +2599,12 @@ impl<'a> Machine<'a> {
             proxy: Proxy::Async,
             pc: self.pc,
             queue: None,
-        })
+        }
+    }
+
+    fn phase_access(&mut self, index: usize) -> Access {
+        let event = self.phase_event(index);
+        self.events.add(event)
     }
 
     // --- tensor memory ------------------------------------------------------------------------
@@ -3068,6 +3210,9 @@ impl<'a> Machine<'a> {
                     self.followers.scalar((warp, regs), (*scalar, *dst, &op.srcs), (mask, pc), out);
                 }
                 regs.put(*dst, mask, out);
+                if self.program.votes && mask == ALL_LANES && op.srcs.iter().all(|src| regs.is_uniform(*src)) {
+                    regs.note_uniform(*dst);
+                }
             }
             PtxInst::Unpack { dst, src } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
@@ -3206,9 +3351,10 @@ impl<'a> Machine<'a> {
                         arriving: Clock::default(),
                         published: Clock::default(),
                         polls: Vec::new(),
-                        words: Vec::new(),
                         cluster_visible: None,
                         expected_by: None,
+                        added: Vec::new(),
+                        n_added: 0,
                     });
                     self.ctas[c].barriers.insert(at, index);
                     for word in at as usize / 4..at as usize / 4 + 2 {
@@ -3233,9 +3379,8 @@ impl<'a> Machine<'a> {
                     if expect_tx.is_some() {
                         self.note_expected(cta, index, pc);
                     }
-                    let word = self.word((c, w), 1 << lane);
                     let clock = self.release(c, w, 1 << lane);
-                    self.arrive(index, &Arrival { count: 1, tx: tx as i64, shows: &clock, word: &word })?;
+                    self.arrive(index, &Arrival { count: 1, tx: tx as i64, shows: &clock })?;
                 }
                 Ok(Next::Advance)
             }
@@ -3342,12 +3487,19 @@ impl<'a> Machine<'a> {
                 let comp = self.copy_comp(c, w);
                 let warp = &mut self.ctas[c].warps[w];
                 for lane in lanes(mask) {
+                    let own = warp.arriving.get_mut(lane);
+                    let mut earlier = own.map_or_else(Vec::new, |own| std::mem::take(&mut own.group));
                     // An empty group still counts towards `wait_group n`.
-                    let group = warp.copies_open[lane].take().unwrap_or(TICKET);
+                    let group = warp.copies_open[lane].take().or_else(|| earlier.pop()).unwrap_or(TICKET);
                     if group != TICKET {
-                        add_lane(&mut self.tickets[group as usize].copied, lane, (comp, warp.groups));
+                        let ticket = &mut self.tickets[group as usize];
+                        add_lane(&mut ticket.copied, lane, (comp, warp.groups));
+                        earlier.into_iter().for_each(|earlier| add_lane(&mut ticket.earlier, lane, earlier));
                     }
-                    warp.copies[lane].push_back(group);
+                    warp.copies[lane].push_back((group, warp.committed));
+                }
+                if mask & 1 == 1 {
+                    warp.committed = warp.groups;
                 }
                 Ok(Next::Advance)
             }
@@ -3357,10 +3509,14 @@ impl<'a> Machine<'a> {
                 for lane in lanes(mask) {
                     let copies = &mut self.ctas[c].warps[w].copies[lane];
                     while copies.len() > *pending as usize {
-                        let Some(group) = copies.pop_front().filter(|group| *group != TICKET) else {
+                        let Some((group, _)) = copies.pop_front().filter(|(group, _)| *group != TICKET) else {
                             continue;
                         };
                         add_lane(&mut finished, lane, group);
+                        let earlier = self.tickets[group as usize].earlier.iter();
+                        for (_, group) in earlier.filter(|(of, _)| of >> lane & 1 == 1) {
+                            add_lane(&mut finished, lane, *group);
+                        }
                     }
                 }
                 if !finished.is_empty() {
@@ -3371,8 +3527,45 @@ impl<'a> Machine<'a> {
                 }
                 let comp = self.copy_comp(c, w);
                 let warp = &mut self.ctas[c].warps[w];
-                let finished = warp.groups - warp.copies[0].len() as u32;
+                let finished = warp.copies[0].front().map_or(warp.committed, |(_, before)| *before);
                 warp.observe(mask, |clock| raise(&mut clock.sync, comp, finished));
+                Ok(Next::Advance)
+            }
+            PtxInst::CpAsyncMbarArrive { addr, noinc } => {
+                self.close_copies((c, w), pc, mask);
+                // PTX ISA 8.9.1.1: the arrival "is ordered with respect to the memory operations performed by all prior
+                // cp.async operations initiated by the same thread, but not to those of any other instruction issued by
+                // the thread."
+                let (comp, copied) = (self.copy_comp(c, w), self.ctas[c].warps[w].groups);
+                for lane in lanes(mask) {
+                    let at = self.shared_addr((c, w, lane), addr)?;
+                    let by = self.agent(c, w, lane, Proxy::Generic);
+                    let index = self.visible_barrier(c, by, at)?;
+                    let (event, by) = (self.phase_event(index), self.warp_comp(c, w));
+                    let warp = &mut self.ctas[c].warps[w];
+                    let own = &mut warp.arriving[lane];
+                    // What it copies from now on is no part of this arrival, though it may be of the same group.
+                    if let Some(ticket) = warp.copies_open[lane].take() {
+                        add_lane(&mut self.tickets[ticket as usize].copied, lane, (comp, copied));
+                        own.group.push(ticket);
+                    }
+                    for ticket in own.fresh.drain(..) {
+                        let ticket = &mut self.tickets[ticket as usize];
+                        add_lane(&mut ticket.done, lane, event);
+                        add_lane(&mut ticket.arrived, lane, (by, own.arrivals.len() as u32));
+                    }
+                    own.arrivals.push(event);
+                    let mut shows = self.before_now((c, w), 1 << lane);
+                    raise(&mut shows.sync, comp, copied);
+                    if *noinc {
+                        shows.hear(&self.word_of_operation((c, w), 1 << lane));
+                        self.arrive(index, &Arrival { count: 1, tx: 0, shows: &shows })?;
+                    } else {
+                        self.add_arrival((c, w, lane), index, &shows)?;
+                    }
+                }
+                // What the warp does next comes after these arrivals were started, and not before them.
+                self.ctas[c].warps[w].close_time();
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Fence { after_sync } => {
@@ -3395,8 +3588,8 @@ impl<'a> Machine<'a> {
                 self.tensor_product((c, w, one_issuer(mask)?), inst)?;
                 Ok(Next::Advance)
             }
-            PtxInst::Tcgen05Cp { dst, src, .. } => {
-                self.copy_scales((c, w, one_issuer(mask)?), dst, *src)?;
+            PtxInst::Tcgen05Cp { group, dst, src } => {
+                self.copy_scales((c, w, one_issuer(mask)?), *group, dst, *src)?;
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Commit { bar, peers, .. } => {
@@ -3424,7 +3617,7 @@ impl<'a> Machine<'a> {
                     for peer in peers {
                         let access = self.deliver(peer, by, bar, CLC_RESPONSE_BYTES)?;
                         let event = self.events.get(access);
-                        self.issued.insert((event.comp, event.time), (pc, known.clone()));
+                        self.stand_for((event.comp, event.time), pc, &known);
                         for (at, word) in (to..).step_by(4).zip([response & 0xffff_ffff, response >> 32, 0, 0]) {
                             self.shared_write(peer, by, (at, 4), access, None, Val::known(word))?;
                         }
@@ -3520,6 +3713,7 @@ impl<'a> Machine<'a> {
                 let regs = &mut self.ctas[c].warps[w].regs;
                 let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
                 regs.fill(*dst, ALL_LANES, out);
+                regs.note_uniform(*dst);
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;
@@ -4214,7 +4408,11 @@ impl<'a> Machine<'a> {
             let first = open[left.trailing_zeros() as usize];
             let group = lanes(left).filter(|lane| open[*lane] == first).fold(0, |all, lane| all | 1 << lane);
             let ticket = first.unwrap_or_else(|| self.open_ticket(None));
-            lanes(group).for_each(|lane| self.ctas[c].warps[w].copies_open[lane] = Some(ticket));
+            let warp = &mut self.ctas[c].warps[w];
+            lanes(group).for_each(|lane| warp.copies_open[lane] = Some(ticket));
+            if first.is_none() && self.program.copies_arrive {
+                lanes(group).for_each(|lane| warp.arriving[lane].fresh.push(ticket));
+            }
             if group & 1 == 1 {
                 self.note_copy((c, w), pc, (spans[0].0, ticket), needed.clone());
             }
@@ -4329,19 +4527,33 @@ impl<'a> Machine<'a> {
         self.note_product(place, &causes)
     }
 
-    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns.
-    fn copy_scales(&mut self, place: (usize, usize, usize), dst: &Addr<u32>, src: u32) -> Step<()> {
+    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns (both CTAs on `cta_group::2`).
+    fn copy_scales(
+        &mut self,
+        place: (usize, usize, usize),
+        group: u32,
+        dst: &Addr<u32>,
+        src: u32,
+    ) -> Step<()> {
         let (c, w, lane) = place;
         let desc = self.known(self.ctas[c].warps[w].regs.get(src, lane), "a matrix descriptor")?;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let from = ((desc & 0x3fff) << 4) as u32;
+        let to = self.shared_addr(place, dst)?;
+        let ctas = match group {
+            1 => c..c + 1,
+            _ if self.ctas.len() == 2 => 0..2,
+            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
+        };
         let mut causes = Vec::new();
-        self.shared_causes(&mut causes, c, &[(from, 512)], false)?;
-        self.shared_read(c, by, from, 512, access)?;
-        let cells = self.cells(c, self.shared_addr(place, dst)?, 4, None)?;
-        self.tmem_causes(&mut causes, c, &cells, true, queue);
-        self.tmem_write(c, by, &cells, access)?;
+        for cta in ctas {
+            self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;
+            self.shared_read(cta, by, from, 512, access)?;
+            let cells = self.cells(cta, to, 4, None)?;
+            self.tmem_causes(&mut causes, cta, &cells, true, queue);
+            self.tmem_write(cta, by, &cells, access)?;
+        }
         self.note_product(place, &causes)
     }
 
@@ -4375,8 +4587,10 @@ impl<'a> Machine<'a> {
             None => Clock::default(),
         };
         shows.tmem.clear();
-        let word = self.word_of_operation((c, w), 1 << lane);
-        shows.over = self.release(c, w, 1 << lane).over;
+        let mut before = self.before_now((c, w), 1 << lane);
+        before.hear(&self.word_of_operation((c, w), 1 << lane));
+        shows.acquire(&before);
+        self.release(c, w, 1 << lane);
         let comp = self.product_comp(c, w);
         let warp = &mut self.ctas[c].warps[w];
         if let Some(products) = warp.products.take() {
@@ -4392,7 +4606,7 @@ impl<'a> Machine<'a> {
         raise(&mut shows.sync, comp, self.ctas[c].warps[w].commits);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
-            self.arrive(index, &Arrival { count: 1, tx: 0, shows: &shows, word: &word })?;
+            self.arrive(index, &Arrival { count: 1, tx: 0, shows: &shows })?;
         }
         Ok(())
     }
@@ -4539,6 +4753,7 @@ mod tests {
             queue: None,
             done: vec![(0b01, wait(3, 8)), (0b10, wait(3, 9)), (0b11, wait(5, 2))],
             copied: vec![(0b01, (40, 1)), (0b10, (40, 2))],
+            ..Ticket::default()
         };
         assert_eq!(ticket.shown(0b01, 3), [((40, 1), false), ((5, 2), true)]);
         assert_eq!(ticket.shown(0b10, 3), [((40, 2), false), ((5, 2), true)]);

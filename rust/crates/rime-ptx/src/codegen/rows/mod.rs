@@ -92,7 +92,7 @@ mod tests {
         BufferContract {
             dtype,
             rank: 2,
-            dims: [d0, d1, 1, 1],
+            dims: [d0, d1, 1, 1, 1],
         }
     }
 
@@ -100,7 +100,7 @@ mod tests {
         BufferContract {
             dtype,
             rank: 1,
-            dims: [d0, 1, 1, 1],
+            dims: [d0, 1, 1, 1, 1],
         }
     }
 

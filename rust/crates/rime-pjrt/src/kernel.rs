@@ -179,9 +179,6 @@ impl Kernel {
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        Ok(match compiled.emitted {
-            Some(code) => Found::Kernel(Box::new(Self { name, code, updates, loops: None })),
-            None => Found::Nothing(Some(format!("{name}, whose kernel has no ABI"))),
-        })
+        Ok(Found::Kernel(Box::new(Self { name, code: compiled.emitted, updates, loops: None })))
     }
 }

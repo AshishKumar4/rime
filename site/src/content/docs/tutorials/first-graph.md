@@ -82,7 +82,7 @@ uv pip install rime --extra-index-url https://pypi.dewml.dev/simple
 sh tools/build_rust.sh
 ```
 
-From Python, `CanonSession` and `RegionBuilder` build canonical graphs and typed Region DAGs directly inside Rust memory, and `derive_target_artifact_key`, `emit_gemm_bf16_leaf`, `assemble_and_inspect`, and `export_kernel_bundle` expose the rest of the pipeline.
+From Python, `CanonSession` and `RegionBuilder` build canonical graphs and typed Region DAGs directly inside Rust memory, and `derive_target_artifact_key`, `codegen_emit_stage4_gemm_ptx`, `assemble_and_inspect`, and `export_kernel_bundle` expose the rest of the pipeline.
 
 ## Next steps
 

@@ -108,7 +108,7 @@ inductive codegen.tma.TmaDataType where
 | U6x16Align16B : codegen.tma.TmaDataType
 
 /-- [rime_ptx::codegen::abi::FormalTmaExpectation]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 67:0-76:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 71:0-80:1
     Visibility: public -/
 structure codegen.abi.FormalTmaExpectation where
   param_index : Std.U8
@@ -140,7 +140,7 @@ inductive codegen.tma.BufferDType where
 | F4E2M1Fn : codegen.tma.BufferDType
 
 /-- [rime_ptx::codegen::abi::FormalParamRole]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 150:0-159:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 154:0-163:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.FormalParamRole where
@@ -199,7 +199,7 @@ inductive codegen.tma.KernelParamBinding where
 | ScalarF64Bits : Std.U64 → codegen.tma.KernelParamBinding
 
 /-- [rime_ptx::codegen::abi::DimConstraint]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 194:0-219:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 198:0-226:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.DimConstraint where
@@ -232,18 +232,23 @@ inductive codegen.abi.DimConstraint where
   codegen.abi.DimConstraint
 | CeilDivArgDim : Std.U8 → Std.U8 → Std.U16 → codegen.abi.DimConstraint
 | MultipleOfArgDim : Std.U8 → Std.U8 → codegen.abi.DimConstraint
+| LogicalCeilDivArgDim :
+  Std.U8 →
+  Std.U8 →
+  Std.U16 →
+  codegen.abi.DimConstraint
 
 /-- [rime_ptx::codegen::abi::FormalBufferSpec]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 223:0-230:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 230:0-237:1
     Visibility: public -/
 structure codegen.abi.FormalBufferSpec where
   dtype_mask : Std.U16
   rank : Option Std.U8
-  dims : Array codegen.abi.DimConstraint 4#usize
+  dims : Array codegen.abi.DimConstraint 5#usize
   same_dtype_as_arg : Option Std.U8
 
 /-- [rime_ptx::codegen::abi::ScalarParamRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 234:0-243:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 241:0-250:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.ScalarParamRule where
@@ -259,7 +264,7 @@ inductive codegen.abi.ScalarParamRule where
 | Fixed : Std.U32 → codegen.abi.ScalarParamRule
 
 /-- [rime_ptx::codegen::abi::GridDimRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 247:0-254:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 254:0-261:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.GridDimRule where
@@ -281,7 +286,7 @@ inductive codegen.abi.GridDimRule where
   codegen.abi.GridDimRule
 
 /-- [rime_ptx::codegen::abi::AliasRule]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 258:0-262:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 265:0-269:1
     Visibility: public -/
 structure codegen.abi.AliasRule where
   arg_index : Std.U8
@@ -289,7 +294,7 @@ structure codegen.abi.AliasRule where
   required : Bool
 
 /-- [rime_ptx::codegen::abi::FormalKernelAbi]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 266:0-282:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 273:0-289:1
     Visibility: public -/
 structure codegen.abi.FormalKernelAbi where
   param_roles : alloc.vec.Vec codegen.abi.FormalParamRole
@@ -307,7 +312,7 @@ structure codegen.abi.FormalKernelAbi where
   ptx_blake3 : Array Std.U8 32#usize
 
 /-- [rime_ptx::codegen::abi::BufferRef]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1273:0-1276:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1297:0-1300:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.BufferRef where
@@ -337,7 +342,7 @@ inductive codegen.tma.TmaSpecError where
 | ArithmeticOverflow : codegen.tma.TmaSpecError
 
 /-- [rime_ptx::codegen::abi::AbiError]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1281:0-1310:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1305:0-1334:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.AbiError where
@@ -402,7 +407,7 @@ inductive codegen.abi.AbiError where
   codegen.abi.AbiError
 
 /-- [rime_ptx::codegen::abi::CertifiedLaunch]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1321:0-1324:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1345:0-1348:1
     Visibility: public -/
 structure codegen.abi.CertifiedLaunch where
   grid : Array Std.U32 3#usize
@@ -414,7 +419,7 @@ structure codegen.abi.CertifiedLaunch where
 structure codegen.tma.BufferContract where
   dtype : codegen.tma.BufferDType
   rank : Std.U8
-  dims : Array Std.U64 4#usize
+  dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
     Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 71:0-75:1
@@ -669,7 +674,7 @@ inductive codegen.gemm.plan.GemmEpilogue where
 | GegluPacked : codegen.gemm.plan.GemmEpilogue
 
 /-- [rime_ptx::codegen::gemm::plan::GemmScaleMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 132:0-140:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 132:0-143:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmScaleMode where
@@ -677,9 +682,10 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | StepScales1x128 : codegen.gemm.plan.GemmScaleMode
 | BlockScaledMxFp8 : codegen.gemm.plan.GemmScaleMode
 | BlockScaledNvFp4 : codegen.gemm.plan.GemmScaleMode
+| WeightOnlyMxFp8 : codegen.gemm.plan.GemmScaleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 155:0-173:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 159:0-177:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmPlanError where
@@ -704,7 +710,7 @@ inductive codegen.gemm.plan.GemmPlanError where
   codegen.gemm.plan.GemmPlanError
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 177:0-199:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 181:0-203:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmPlanRequest where
   kind : codegen.gemm.plan.GemmKernelKind
@@ -729,7 +735,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_stages : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 203:0-225:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 207:0-229:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -806,7 +812,7 @@ inductive codegen.recurrence.DecayKind where
 | PerKeyDim : codegen.recurrence.DecayKind
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrenceKernelKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 26:0-37:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 26:0-38:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.plan.RecurrenceKernelKind where
@@ -815,6 +821,7 @@ inductive codegen.recurrence.plan.RecurrenceKernelKind where
 | ChunkOutput : codegen.recurrence.plan.RecurrenceKernelKind
 | RecurrentStep : codegen.recurrence.plan.RecurrenceKernelKind
 | RecurrentStepPool : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentStepStaged : codegen.recurrence.plan.RecurrenceKernelKind
 | RecurrentBackward : codegen.recurrence.plan.RecurrenceKernelKind
 | ChunkBwdDqDh : codegen.recurrence.plan.RecurrenceKernelKind
 | ChunkBwdWyKey : codegen.recurrence.plan.RecurrenceKernelKind
@@ -822,7 +829,7 @@ inductive codegen.recurrence.plan.RecurrenceKernelKind where
 | DepthwiseConv1dBwd : codegen.recurrence.plan.RecurrenceKernelKind
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanError]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 58:0-68:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 60:0-70:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.plan.RecurrencePlanError where
@@ -839,7 +846,7 @@ inductive codegen.recurrence.plan.RecurrencePlanError where
   codegen.recurrence.plan.RecurrencePlanError
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 72:0-92:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 74:0-94:1
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrencePlanRequest where
   kind : codegen.recurrence.plan.RecurrenceKernelKind
@@ -863,7 +870,7 @@ structure codegen.recurrence.plan.RecurrencePlanRequest where
   requested_value_block : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrenceLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 96:0-114:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 98:0-116:1
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrenceLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -881,7 +888,7 @@ structure codegen.recurrence.plan.RecurrenceLaunchPlan where
   v_outer_box : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceConfig]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 118:0-127:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 120:0-129:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -894,7 +901,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
   stages : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceResources]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 131:0-139:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 133:0-141:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   tile_m : Std.U32
@@ -906,7 +913,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   direct_pkd_gram : Bool
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 936:0-952:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 938:0-954:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -924,6 +931,21 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   dw_off : Std.U32
   sa_off : Std.U32
   sb_off : Std.U32
+
+/-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1365:0-1376:1
+    Visibility: public -/
+structure codegen.recurrence.plan.StagedStepSmemLayout where
+  q_off : Std.U32
+  k_off : Std.U32
+  g_off : Std.U32
+  v_off : Std.U32
+  out_off : Std.U32
+  held_v_off : Std.U32
+  held_q_off : Std.U32
+  held_k_off : Std.U32
+  state_off : Std.U32
+  total_bytes : Std.U32
 
 /-- [rime_ptx::codegen::reduction::ReductionKind]
     Source: 'crates/rime-ptx/src/codegen/reduction.rs', lines 29:0-40:1

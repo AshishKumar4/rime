@@ -1193,12 +1193,9 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             requested_tile_k: 0,
             requested_stages: 0,
         };
-        let dense = emit_stage4_gemm_ptx(Stage4GemmSpec {
-            target_sm: sm,
-            req: base_req,
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let dense = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+        req: base_req,
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_dense_persist_bias_res",
@@ -1210,15 +1207,12 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let swiglu = emit_stage4_gemm_ptx(Stage4GemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                epilogue: GemmEpilogue::SwigluPacked,
-                ..base_req
-            },
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let swiglu = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+        req: GemmPlanRequest {
+            epilogue: GemmEpilogue::SwigluPacked,
+            ..base_req
+        },
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_swiglu_packed",
@@ -1231,16 +1225,13 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         );
 
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-            let clc = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    uses_clc: true,
-                    epilogue: GemmEpilogue::Gelu,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let clc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                uses_clc: true,
+                epilogue: GemmEpilogue::Gelu,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_clc_gelu",
@@ -1252,19 +1243,16 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::NvFp4,
-                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
-                    output_dtype: GemmOutputDType::NvFp4,
-                    epilogue: GemmEpilogue::Plain,
-                    tiled_scales: true,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::NvFp4,
+                scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                output_dtype: GemmOutputDType::NvFp4,
+                epilogue: GemmEpilogue::Plain,
+                tiled_scales: true,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_nvfp4_tiled",
@@ -1276,18 +1264,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let step128 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::StepScales1x128,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let step128 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::StepScales1x128,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_step128",
@@ -1299,18 +1284,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let mxfp8_in = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let mxfp8_in = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_mxfp8_in",
@@ -1322,19 +1304,16 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let mxfp8_m64 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    m: 64,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let mxfp8_m64 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                m: 64,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_mxfp8_m64",
@@ -1353,23 +1332,20 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("gemm_s4_dc_nvfp4_n256_k80_nontma", MmaDType::NvFp4, 256, 256, 80),
                 ("gemm_s4_dc_mxfp4_n192_k80_nontma", MmaDType::MxFp4, 192, 192, 80),
             ] {
-                let fp4_nt = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        dtype: dt,
-                        scale_mode: GemmScaleMode::None,
-                        output_dtype: GemmOutputDType::F32,
-                        epilogue: GemmEpilogue::Plain,
-                        m: 128,
-                        n: n_len,
-                        k: k_len,
-                        requested_tile_n: req_tn,
-                        persistent: false,
-                        ..base_req
-                    },
-                    b_kn: false,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                })
+                let fp4_nt = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: dt,
+                    scale_mode: GemmScaleMode::None,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    m: 128,
+                    n: n_len,
+                    k: k_len,
+                    requested_tile_n: req_tn,
+                    persistent: false,
+                    ..base_req
+                },
+                b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
                 .unwrap();
                 check_clean_cubin(
                     label,
@@ -1382,22 +1358,19 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 );
             }
 
-            let bs_nv_192 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::NvFp4,
-                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    m: 128,
-                    n: 192,
-                    k: 128,
-                    requested_tile_n: 192,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let bs_nv_192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::NvFp4,
+                scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                m: 128,
+                n: 192,
+                k: 128,
+                requested_tile_n: 192,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_nvfp4_block_scaled_n192",
@@ -1409,22 +1382,19 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let bs_mx_192 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    m: 128,
-                    n: 192,
-                    k: 128,
-                    requested_tile_n: 192,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let bs_mx_192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                m: 128,
+                n: 192,
+                k: 128,
+                requested_tile_n: 192,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_mxfp8_block_scaled_n192",
@@ -1463,20 +1433,17 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 );
             }
 
-            let lone_n192 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    epilogue: GemmEpilogue::SwigluPacked,
-                    output_dtype: GemmOutputDType::MxFp8,
-                    m: 512,
-                    n: 384,
-                    k: 64,
-                    requested_tile_n: 192,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let lone_n192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::SwigluPacked,
+                output_dtype: GemmOutputDType::MxFp8,
+                m: 512,
+                n: 384,
+                k: 64,
+                requested_tile_n: 192,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_swiglu_mxfp8_n192",
@@ -1488,20 +1455,17 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let sw_tail24 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    m: 128,
-                    n: 48,
-                    k: 64,
-                    epilogue: GemmEpilogue::SwigluPacked,
-                    requested_tile_m: 128,
-                    requested_tile_n: 24,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let sw_tail24 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                m: 128,
+                n: 48,
+                k: 64,
+                epilogue: GemmEpilogue::SwigluPacked,
+                requested_tile_m: 128,
+                requested_tile_n: 24,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_swiglu_tail24",
@@ -1513,17 +1477,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let sw_fp4 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    output_dtype: GemmOutputDType::NvFp4,
-                    epilogue: GemmEpilogue::SwigluPacked,
-                    tiled_scales: true,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let sw_fp4 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                output_dtype: GemmOutputDType::NvFp4,
+                epilogue: GemmEpilogue::SwigluPacked,
+                tiled_scales: true,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_swiglu_nvfp4",
@@ -1537,18 +1498,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         if matches!(sm, TargetSm::Sm120a) {
-            let sm120_nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::NvFp4,
-                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let sm120_nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::NvFp4,
+                scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_nvfp4_block_scaled",
@@ -1560,18 +1518,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let sm120_mxfp8 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let sm120_mxfp8 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_mxfp8_block_scaled",
@@ -1583,22 +1538,19 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let sm120_fp4_k80 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::NvFp4,
-                    scale_mode: GemmScaleMode::None,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    m: 128,
-                    n: 64,
-                    k: 80,
-                    persistent: false,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let sm120_fp4_k80 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::NvFp4,
+                scale_mode: GemmScaleMode::None,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                m: 128,
+                n: 64,
+                k: 80,
+                persistent: false,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_nvfp4_k80_nontma",
@@ -1610,19 +1562,16 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let sm120_step128_m128 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::StepScales1x128,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    requested_tile_m: 128,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let sm120_step128_m128 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::StepScales1x128,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                requested_tile_m: 128,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_step128_lone_m128",
@@ -1636,18 +1585,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         if matches!(sm, TargetSm::Sm89 | TargetSm::Sm90a | TargetSm::Sm120a) {
-            let step128_other = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    dtype: MmaDType::F8E4M3,
-                    scale_mode: GemmScaleMode::StepScales1x128,
-                    output_dtype: GemmOutputDType::Bf16,
-                    epilogue: GemmEpilogue::Plain,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let step128_other = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::StepScales1x128,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_step128_fp8",
@@ -1661,20 +1607,17 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a) {
-            let unaligned_k65 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    m: 128,
-                    n: 128,
-                    k: 65,
-                    epilogue: GemmEpilogue::Plain,
-                    persistent: false,
-                    uses_pdl: false,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let unaligned_k65 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                m: 128,
+                n: 128,
+                k: 65,
+                epilogue: GemmEpilogue::Plain,
+                persistent: false,
+                uses_pdl: false,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             assert!(!unaligned_k65.uses_tma);
             check_clean_cubin(
@@ -1689,20 +1632,17 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         if matches!(sm, TargetSm::Sm90a) {
-            let h_nonpersist = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    m: 256,
-                    n: 128,
-                    k: 64,
-                    epilogue: GemmEpilogue::Plain,
-                    persistent: false,
-                    uses_pdl: false,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let h_nonpersist = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                m: 256,
+                n: 128,
+                k: 64,
+                epilogue: GemmEpilogue::Plain,
+                persistent: false,
+                uses_pdl: false,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_hopper_nonpersist_odd_n",
@@ -1716,17 +1656,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         }
 
         if matches!(sm, TargetSm::Sm89 | TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
-            let f8_res_acc = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    output_dtype: GemmOutputDType::F8E4M3,
-                    epilogue: GemmEpilogue::ResidualAdd,
-                    accumulate: true,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let f8_res_acc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                output_dtype: GemmOutputDType::F8E4M3,
+                epilogue: GemmEpilogue::ResidualAdd,
+                accumulate: true,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_f8e4m3_residual_accumulate",
@@ -1738,17 +1675,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
-            let mx = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    output_dtype: GemmOutputDType::MxFp8,
-                    epilogue: GemmEpilogue::Plain,
-                    tiled_scales: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a),
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let mx = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                output_dtype: GemmOutputDType::MxFp8,
+                epilogue: GemmEpilogue::Plain,
+                tiled_scales: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a),
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_mxfp8_epilogue",
@@ -1761,18 +1695,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::GroupedGmm,
-                gather_mode: GemmGatherMode::GatheredRows,
-                epilogue: GemmEpilogue::SwigluPacked,
-                groups: 8,
-                ..base_req
-            },
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+        req: GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            gather_mode: GemmGatherMode::GatheredRows,
+            epilogue: GemmEpilogue::SwigluPacked,
+            groups: 8,
+            ..base_req
+        },
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_gmm_gathered_swiglu",
@@ -1784,18 +1715,15 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let gmm_acc = emit_grouped_gmm_ptx(GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::GroupedGmm,
-                epilogue: GemmEpilogue::Plain,
-                accumulate: true,
-                groups: 8,
-                ..base_req
-            },
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let gmm_acc = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+        req: GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            epilogue: GemmEpilogue::Plain,
+            accumulate: true,
+            groups: 8,
+            ..base_req
+        },
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_gmm_accumulate",
@@ -1807,23 +1735,20 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::GroupedTgmm,
-                gather_mode: GemmGatherMode::GatheredSteps,
-                epilogue: GemmEpilogue::Plain,
-                output_dtype: GemmOutputDType::F32,
-                accumulate: true,
-                m: 1024,
-                n: 128,
-                k: 128,
-                groups: 4,
-                ..base_req
-            },
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
+        req: GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            gather_mode: GemmGatherMode::GatheredSteps,
+            epilogue: GemmEpilogue::Plain,
+            output_dtype: GemmOutputDType::F32,
+            accumulate: true,
+            m: 1024,
+            n: 128,
+            k: 128,
+            groups: 4,
+            ..base_req
+        },
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_tgmm_splitk_gathered_acc",
@@ -1835,17 +1760,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let gmm_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::GroupedGmm,
-                epilogue: GemmEpilogue::GegluPacked,
-                groups: 8,
-                ..base_req
-            },
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let gmm_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+        req: GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            epilogue: GemmEpilogue::GegluPacked,
+            groups: 8,
+            ..base_req
+        },
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_gmm_seq_geglu",
@@ -2094,42 +2016,36 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             for (label, k_gen) in [
                 (
                     "gemm_s4_hopper_f8e4m3_gmm",
-                    emit_grouped_gmm_ptx(GroupedGemmSpec {
-                        target_sm: sm,
-                        req: GemmPlanRequest {
-                            kind: GemmKernelKind::GroupedGmm,
-                            dtype: MmaDType::F8E4M3,
-                            output_dtype: GemmOutputDType::Bf16,
-                            epilogue: GemmEpilogue::Plain,
-                            m: 128,
-                            n: 256,
-                            k: 128,
-                            groups: 4,
-                            ..base_req
-                        },
-                        b_kn: false,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                    })
+                    emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        dtype: MmaDType::F8E4M3,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: GemmEpilogue::Plain,
+                        m: 128,
+                        n: 256,
+                        k: 128,
+                        groups: 4,
+                        ..base_req
+                    },
+                    b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
                     .unwrap(),
                 ),
                 (
                     "gemm_s4_hopper_f8e4m3_tgmm",
-                    emit_grouped_tgmm_ptx(GroupedGemmSpec {
-                        target_sm: sm,
-                        req: GemmPlanRequest {
-                            kind: GemmKernelKind::GroupedTgmm,
-                            dtype: MmaDType::F8E4M3,
-                            output_dtype: GemmOutputDType::F32,
-                            epilogue: GemmEpilogue::Plain,
-                            m: 128,
-                            n: 256,
-                            k: 128,
-                            groups: 4,
-                            ..base_req
-                        },
-                        b_kn: false,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                    })
+                    emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedTgmm,
+                        dtype: MmaDType::F8E4M3,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        m: 128,
+                        n: 256,
+                        k: 128,
+                        groups: 4,
+                        ..base_req
+                    },
+                    b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
                     .unwrap(),
                 ),
                 (
@@ -2168,20 +2084,17 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
 
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             // `Tcgen05Rings64` 2D stream `halves_swizzle` (`M=64, N=192, K=128` -> `B64`).
-            let halves = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    m: 64,
-                    n: 192,
-                    k: 128,
-                    requested_tile_m: 64,
-                    requested_tile_n: 192,
-                    requested_tile_k: 128,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let halves = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                m: 64,
+                n: 192,
+                k: 128,
+                requested_tile_m: 64,
+                requested_tile_n: 192,
+                requested_tile_k: 128,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_tcgen05_rings64_halves_swizzle_192",
@@ -2193,19 +2106,16 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
             // Odd-K (`K=65`) non-TMA `mma.sync` fallback on Blackwell DC for both `GroupedGmm` & `LinearCe`.
-            let odd_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    m: 128,
-                    n: 256,
-                    k: 65,
-                    groups: 4,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let odd_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                m: 128,
+                n: 256,
+                k: 65,
+                groups: 4,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_odd_k65_gmm",
@@ -2242,22 +2152,19 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
-            let m64_n48 = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    m: 64,
-                    n: 48,
-                    k: 64,
-                    output_dtype: GemmOutputDType::F32,
-                    persistent: false,
-                    requested_tile_m: 64,
-                    requested_tile_n: 48,
-                    requested_tile_k: 64,
-                    ..base_req
-                },
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let m64_n48 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                m: 64,
+                n: 48,
+                k: 64,
+                output_dtype: GemmOutputDType::F32,
+                persistent: false,
+                requested_tile_m: 64,
+                requested_tile_n: 48,
+                requested_tile_k: 64,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             assert!(!m64_n48.uses_tma && m64_n48.formal_abi.tma_expectations.is_empty());
             check_clean_cubin(
@@ -2277,20 +2184,17 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("gemm_kn_fp8", GemmEpilogue::Plain, MmaDType::F8E4M3, 512u32),
                 ("gemm_kn_unaligned_n260", GemmEpilogue::Plain, MmaDType::Bf16, 260u32),
             ] {
-                let kn_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        dtype: dt,
-                        output_dtype: GemmOutputDType::Bf16,
-                        epilogue: ep,
-                        m: 512,
-                        n: n_dim,
-                        k: 512,
-                        ..base_req
-                    },
-                    b_kn: true,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                })
+                let kn_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+                req: GemmPlanRequest {
+                    dtype: dt,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: ep,
+                    m: 512,
+                    n: n_dim,
+                    k: 512,
+                    ..base_req
+                },
+                b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
                 .unwrap();
                 check_clean_cubin(
                     tag,
@@ -2302,21 +2206,18 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &mut report,
                 );
             }
-            let gmm_kn = emit_grouped_gmm_ptx(GroupedGemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    epilogue: GemmEpilogue::SwigluPacked,
-                    gather_mode: GemmGatherMode::GatheredRows,
-                    m: 512,
-                    n: 512,
-                    k: 256,
-                    groups: 8,
-                    ..base_req
-                },
-                b_kn: true,
-                epilogue_scales: GemmEpilogueScales::default(),
-            })
+            let gmm_kn = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                epilogue: GemmEpilogue::SwigluPacked,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 512,
+                n: 512,
+                k: 256,
+                groups: 8,
+                ..base_req
+            },
+            b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gmm_kn_swiglu_gath",
@@ -2337,23 +2238,20 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
                 ),
             };
-            let sc_dense = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    output_dtype: if dev_scales.has_out_tensor_scale_buf {
-                        GemmOutputDType::NvFp4
-                    } else {
-                        GemmOutputDType::Bf16
-                    },
-                    epilogue: GemmEpilogue::SwigluPacked,
-                    m: 256,
-                    n: 256,
-                    k: 128,
-                    ..base_req
+            let sc_dense = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                output_dtype: if dev_scales.has_out_tensor_scale_buf {
+                    GemmOutputDType::NvFp4
+                } else {
+                    GemmOutputDType::Bf16
                 },
-                b_kn: false,
-                epilogue_scales: dev_scales,
-            })
+                epilogue: GemmEpilogue::SwigluPacked,
+                m: 256,
+                n: 256,
+                k: 128,
+                ..base_req
+            },
+            b_kn: false, epilogue_scales: dev_scales, input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gemm_traced_dev_scales_swiglu",
@@ -2364,25 +2262,22 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
-            let sc_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    epilogue: GemmEpilogue::SwigluPacked,
-                    m: 256,
-                    n: 256,
-                    k: 128,
-                    groups: 4,
-                    ..base_req
-                },
-                b_kn: true,
-                epilogue_scales: GemmEpilogueScales {
-                    has_a_tensor_scale: true,
-                    has_b_tensor_scale: true,
-                    has_b_column_scales: true,
-                    has_out_tensor_scale_buf: false,
-                },
-            })
+            let sc_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                epilogue: GemmEpilogue::SwigluPacked,
+                m: 256,
+                n: 256,
+                k: 128,
+                groups: 4,
+                ..base_req
+            },
+            b_kn: true, epilogue_scales: GemmEpilogueScales {
+                has_a_tensor_scale: true,
+                has_b_tensor_scale: true,
+                has_b_column_scales: true,
+                has_out_tensor_scale_buf: false,
+            }, input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             check_clean_cubin(
                 "gmm_kn_traced_dev_scales_swiglu",
@@ -2393,6 +2288,128 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            // v0.1.6: rank-4/5 tiled input scales + block-scaled MXFP8/NVFP4 GroupedGmm & GroupedTgmm.
+            if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
+                for (tag, dt, scale_mode, tiled_in) in [
+                    ("dense_mxfp8_tiled_in", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),
+                    ("dense_nvfp4_tiled_in", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true),
+                ] {
+                    let k_dt = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+                    req: GemmPlanRequest {
+                        dtype: dt,
+                        output_dtype: GemmOutputDType::Bf16,
+                        scale_mode,
+                        m: 256,
+                        n: 256,
+                        k: 256,
+                        ..base_req
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales {
+                        has_a_tensor_scale: true,
+                        has_b_tensor_scale: true,
+                        has_b_column_scales: false,
+                        has_out_tensor_scale_buf: false,
+                    }, input_tiled_scales: tiled_in, round_pre_act: false })
+                    .unwrap();
+                    check_clean_cubin(
+                        tag,
+                        &k_dt,
+                        sm,
+                        &k_dt.module.kernels[0].name,
+                        ptxas,
+                        &scratch,
+                        &mut report,
+                    );
+                }
+                for (tag, dt, scale_mode, ep, gath, tiled_in) in [
+                    (
+                        "gmm_mxfp8_tiled_gath",
+                        MmaDType::F8E4M3,
+                        GemmScaleMode::BlockScaledMxFp8,
+                        GemmEpilogue::Plain,
+                        GemmGatherMode::GatheredRows,
+                        true,
+                    ),
+                    (
+                        "gmm_nvfp4_tiled_swiglu",
+                        MmaDType::NvFp4,
+                        GemmScaleMode::BlockScaledNvFp4,
+                        GemmEpilogue::SwigluPacked,
+                        GemmGatherMode::None,
+                        true,
+                    ),
+                ] {
+                    let k_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        dtype: dt,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: ep,
+                        scale_mode,
+                        gather_mode: gath,
+                        m: 256,
+                        n: 256,
+                        k: 256,
+                        groups: 4,
+                        ..base_req
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales {
+                        has_a_tensor_scale: true,
+                        has_b_tensor_scale: true,
+                        has_b_column_scales: true,
+                        has_out_tensor_scale_buf: false,
+                    }, input_tiled_scales: tiled_in, round_pre_act: false })
+                    .unwrap();
+                    check_clean_cubin(
+                        tag,
+                        &k_gmm,
+                        sm,
+                        &k_gmm.module.kernels[0].name,
+                        ptxas,
+                        &scratch,
+                        &mut report,
+                    );
+                }
+                for (tag, dt, scale_mode, tiled_in) in [
+                    ("tgmm_mxfp8_tiled", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),
+                    ("tgmm_nvfp4_tiled", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true),
+                ] {
+                    let k_tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedTgmm,
+                        dtype: dt,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode,
+                        gather_mode: GemmGatherMode::None,
+                        m: 512,
+                        n: 256,
+                        k: 256,
+                        groups: 4,
+                        accumulate: true,
+                        ..base_req
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales {
+                        has_a_tensor_scale: true,
+                        has_b_tensor_scale: true,
+                        has_b_column_scales: true,
+                        has_out_tensor_scale_buf: false,
+                    }, input_tiled_scales: tiled_in, round_pre_act: false })
+                    .unwrap();
+                    check_clean_cubin(
+                        tag,
+                        &k_tgmm,
+                        sm,
+                        &k_tgmm.module.kernels[0].name,
+                        ptxas,
+                        &scratch,
+                        &mut report,
+                    );
+                }
+            }
         }
     }
     report
@@ -2914,6 +2931,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2925,10 +2943,27 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        let step_act_k = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: base_req,
+            has_active: true,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_step_pkd_delta_skip_act",
+            &step_act_k,
+            sm,
+            &step_act_k.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
         let step_f32 = emit_recurrence_step_ptx(RecurrenceStepSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::F32,
             req: RecurrencePlanRequest { dtype: MmaDType::Tf32, ..base_req },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2949,6 +2984,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 has_state_out: false,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2971,6 +3007,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 has_state_out: true,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2995,6 +3032,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 has_state_out: false,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3076,6 +3114,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 kind: RecurrenceKernelKind::RecurrentStepPool,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(

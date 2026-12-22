@@ -793,7 +793,7 @@ fn build_reduction_formal_abi(
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: io_mask,
         rank: Some(2),
-        dims: [d_any, d_any, d_any, d_any],
+        dims: [d_any, d_any, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)];
@@ -802,42 +802,22 @@ fn build_reduction_formal_abi(
     if spec.has_weight {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(1),
-            dims: [eq_cols, d_any, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_cols, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if spec.has_bias {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(1),
-            dims: [eq_cols, d_any, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_cols, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if spec.has_residual {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_rows, eq_cols, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_rows, eq_cols, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if matches!(spec.epilogue, ReductionEpilogue::SiluGate) {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_rows, eq_cols, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_rows, eq_cols, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     let ret_specs = if matches!(spec.epilogue, ReductionEpilogue::RowQuantizeFp8E4M3) {
         param_roles.push(FormalParamRole::DeviceRet(1));
@@ -846,13 +826,13 @@ fn build_reduction_formal_abi(
             FormalBufferSpec {
                 dtype_mask: dtype_bit(BufferDType::F8E4M3Fn),
                 rank: Some(2),
-                dims: [eq_rows, eq_cols, d_any, d_any],
+                dims: [eq_rows, eq_cols, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             },
             FormalBufferSpec {
                 dtype_mask: dtype_bit(BufferDType::F32),
                 rank: Some(1),
-                dims: [eq_rows, d_any, d_any, d_any],
+                dims: [eq_rows, d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             },
         ]
@@ -860,14 +840,14 @@ fn build_reduction_formal_abi(
         vec![FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(1),
-            dims: [eq_rows, d_any, d_any, d_any],
+            dims: [eq_rows, d_any, d_any, d_any, d_any],
             same_dtype_as_arg: Some(0),
         }]
     } else {
         vec![FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(2),
-            dims: [eq_rows, eq_cols, d_any, d_any],
+            dims: [eq_rows, eq_cols, d_any, d_any, d_any],
             same_dtype_as_arg: Some(0),
         }]
     };

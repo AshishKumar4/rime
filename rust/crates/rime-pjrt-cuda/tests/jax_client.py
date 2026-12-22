@@ -98,6 +98,32 @@ for _ in range(3):
 near(state, y)
 np.testing.assert_array_equal(np.asarray(kept), x)
 
+# Rows that belong to no group are zero, whatever was in their memory: here that of the argument it takes over.
+def grouped(x, w, offsets, *acc):
+    def define(x, w, offsets, *acc, **_):
+        row = jnp.arange(len(x))[:, None]
+        member = (offsets[:-1] <= row) & (row < offsets[1:])
+        return sum(acc, jnp.einsum("mg,mk,gnk->mn", member.astype(x.dtype), x, w))
+
+    return lax.composite(define, "rime.grouped_gmm", version=1)(x, w, offsets, *acc, accumulate=bool(acc))
+
+
+a, b, w = integers(5, 256, 128), integers(6, 128, 128), integers(7, 2, 128, 128) % 2
+offsets = np.array([0, 64, 192], np.int32)
+run = jax.jit(lambda d, b, w, offsets: grouped(jnp.dot(d, b), w, offsets), donate_argnums=0)
+donated = jax.device_put(a)
+found = np.asarray(run(donated, b, w, offsets)).astype(np.float32)
+assert donated.is_deleted()
+inner = product(a, b)
+np.testing.assert_array_equal(found[:64], product(inner[:64], w[0].T).astype(np.float32))
+np.testing.assert_array_equal(found[64:192], product(inner[64:192], w[1].T).astype(np.float32))
+np.testing.assert_array_equal(found[192:], 0)
+# Where the product is added to something, they are that.
+acc = integers(8, 256, 128)
+found = np.asarray(jax.jit(grouped)(a, w, offsets, acc)).astype(np.float32)
+np.testing.assert_array_equal(found[192:], acc[192:].astype(np.float32))
+wanted = (a[:64].astype(np.float32) @ w[0].T.astype(np.float32) + acc[:64].astype(np.float32)).astype(BF16)
+np.testing.assert_array_equal(found[:64], wanted.astype(np.float32))
 
 
 # --- everything else is loops over elements, compared with JAX on the CPU -------------------------------------------

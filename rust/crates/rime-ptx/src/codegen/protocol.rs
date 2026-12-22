@@ -192,7 +192,10 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         | DimConstraint::MultipleOfArgDim { arg, dim } => Some((arg_dim(arg, dim), 1)),
         DimConstraint::DivArgDim { arg, dim, div }
         | DimConstraint::LogicalDivArgDim { arg, dim, div }
-        | DimConstraint::CeilDivArgDim { arg, dim, div } => Some((arg_dim(arg, dim), div.into())),
+        | DimConstraint::CeilDivArgDim { arg, dim, div }
+        | DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
+            Some((arg_dim(arg, dim), div.into()))
+        }
         DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
             Some((arg_dim(arg, dim), u64::from(div).div_ceil(mul.into())))
         }
@@ -213,7 +216,7 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
 fn root_of(abi: &FormalKernelAbi, mut at: DimRef) -> Option<(DimRef, u64)> {
     let mut factor = 1u64;
     // Each step names another dimension, so a longer walk is a cycle and has no root.
-    for _ in 0..=4 * (abi.arg_specs.len() + abi.ret_specs.len()) {
+    for _ in 0..=5 * (abi.arg_specs.len() + abi.ret_specs.len()) {
         let spec = spec_of(abi, at);
         let rule = *spec.dims.get(at.dim).filter(|_| at.dim < rank_of(spec))?;
         if is_free(rule) {
@@ -338,9 +341,9 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
 }
 
 /// Every extent, given the free ones; `None` where the rules have no solution.
-fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 4]>; 2]> {
-    let mut args = vec![[0u64; 4]; abi.arg_specs.len()];
-    let mut rets = vec![[0u64; 4]; abi.ret_specs.len()];
+fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>; 2]> {
+    let mut args = vec![[0u64; 5]; abi.arg_specs.len()];
+    let mut rets = vec![[0u64; 5]; abi.ret_specs.len()];
     let mut open: Vec<(DimRef, DimConstraint)> = all_dims(abi).collect();
     while !open.is_empty() {
         let before = open.len();
@@ -371,6 +374,9 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 4]>
                 }
                 (DimConstraint::LogicalDivArgDim { arg, dim, div }, Some(Some(v))) => {
                     v * pack_of(abi, arg_dim(arg, dim)) / u64::from(div)
+                }
+                (DimConstraint::LogicalCeilDivArgDim { arg, dim, div }, Some(Some(v))) => {
+                    (v * pack_of(abi, arg_dim(arg, dim))).div_ceil(u64::from(div))
                 }
                 (DimConstraint::AddArgDim { add, .. }, Some(Some(v))) => v + u64::from(add),
                 (DimConstraint::SubMulArgDim { sub, mul, .. }, Some(Some(v))) => {
@@ -646,7 +652,7 @@ struct Audit<'a> {
     /// Clusters in them that were to be run.
     clusters: usize,
     /// Launches tried so far: buffer extents, integer contents and scalar bits.
-    seen: HashSet<(Vec<[u64; 4]>, Integers, u32)>,
+    seen: HashSet<(Vec<[u64; 5]>, Integers, u32)>,
 }
 
 impl Audit<'_> {
@@ -679,9 +685,14 @@ impl Audit<'_> {
             let reached = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles.
             if ctas > 1 && self.coverage.longest_trip <= steps {
-                self.run_long(i, TILES_PER_CTA * ctas)?;
+                let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
+                    .is_some_and(is_integer);
+                let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
+                self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
-            if reached < REPEATED_PHASES && reached != phases {
+            if reached < REPEATED_PHASES
+                && (reached != phases || self.coverage.longest_trip > steps)
+            {
                 growing.push((i, reached));
             }
         }
@@ -825,7 +836,7 @@ impl Audit<'_> {
         let Some([args, rets]) = solve(self.abi, &sizes) else {
             return Ok(());
         };
-        let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 4]>| {
+        let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| {
             specs
                 .iter()
                 .zip(dims)
@@ -1455,6 +1466,7 @@ mod tests {
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
             ],
             same_dtype_as_arg: None,
         };
@@ -1576,6 +1588,73 @@ mod tests {
         };
         assert_eq!(kernel("@!%p3 bra L_POLL;"), Ok(()));
         assert!(kernel("").is_err());
+    }
+
+    /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
+    /// include. Otherwise it adds the arrival it makes, so others have to arrive after that, and it says nothing of what
+    /// its thread stored by itself.
+    #[test]
+    fn copies_arrive_as_often_as_the_barrier_counts_them() {
+        const COPY: &str = "cp.async.cg.shared.global [%r2], [%rd2], 16;";
+        const NOINC: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+        const ADDED: &str = "@!%p1 cp.async.mbarrier.arrive.shared::cta.b64 [%r1];";
+        const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        // The first 32 threads fill 16 bytes each, and the others read them.
+        let kernel = |count: u32, fill: &str, arrive: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd1, [in];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 4096;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+8], {count};
+                 bar.sync 0;
+                 mul.lo.u32 %r2, %r0, 16;
+                 mul.wide.u32 %rd2, %r0, 16;
+                 add.u64 %rd2, %rd1, %rd2;
+                 @!%p1 {fill}
+                 {arrive}
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 and.b32 %r3, %r2, 511;
+                 @%p1 ld.shared.f32 %f1, [%r3];
+                 mul.wide.u32 %rd3, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd3;
+                 st.global.f32 [%rd3], %f0;
+                 ret;"
+            ))
+        };
+        let both = |first: &str| format!("{first} {ARRIVE}");
+        assert_eq!(kernel(32, COPY, NOINC), Ok(()));
+        assert_eq!(kernel(160, COPY, &both(NOINC)), Ok(()));
+        assert_eq!(kernel(128, COPY, &both(ADDED)), Ok(()));
+        // An arrival comes after all copies of its thread, whatever committed them or arrived for them before.
+        const COMMIT: &str = "@!%p1 cp.async.commit_group;";
+        const ELSEWHERE: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1+8];";
+        assert_eq!(kernel(32, COPY, &format!("{COMMIT} {NOINC}")), Ok(()));
+        assert_eq!(kernel(32, COPY, &format!("{ELSEWHERE} {NOINC}")), Ok(()));
+        // The group still takes in what was copied before an arrival.
+        let waited = format!("{NOINC} {COMMIT} @!%p1 cp.async.wait_group 0; @!%p1 ld.shared.f32 %f1, [%r2];");
+        assert_eq!(kernel(32, COPY, &waited), Ok(()));
+        let others = "setp.gt.u32 %p3, %r0, 30; @!%p3 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+        let race = kernel(31, COPY, others).expect_err("no arrival is for what thread 31 copies");
+        assert!(race.contains("a write"), "{race}");
+
+        let stuck = kernel(32, COPY, ADDED).expect_err("no arrival is left over for the count");
+        assert!(stuck.contains("lacks 32 of 32 arrivals"), "{stuck}");
+        assert!(kernel(160, COPY, &both(ADDED)).is_err_and(|why| why.contains("lacks 32 of 160 arrivals")));
+        assert!(kernel(128, COPY, &both(NOINC)).is_err_and(|why| why.contains("before a wait has seen phase 1 end")));
+        // The 96 threads that copy nothing may arrive before the others have added theirs.
+        let early = kernel(96, COPY, &format!("{ADDED} @%p1 {ARRIVE}")).expect_err("the phase may end first");
+        assert!(early.contains("before a cp.async.mbarrier.arrive adds to it"), "{early}");
+        // What is stored rather than copied.
+        const STORE: &str = "st.shared.f32 [%r2], %f0;";
+        let race = kernel(32, STORE, NOINC).expect_err("nothing orders the stores before the loads");
+        assert!(race.contains("a write"), "{race}");
+        assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
     }
 
     /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
@@ -1818,7 +1897,7 @@ mod tests {
     /// Whoever waits for one lane learns of no wait of the other lanes.
     #[test]
     fn a_lane_tells_nothing_of_what_others_wait_for() {
-        let kernel = |between: &str| {
+        let kernel = |before: &str, between: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -1831,12 +1910,15 @@ mod tests {
                  setp.gt.u32 %p3, %r0, 31;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+16], 1;
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+16];
                  bar.sync 0;
                  @%p3 bra L_OTHER;
+                 {before}
                  L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
                  @!%p2 bra L_POLL;
-                 {between}
+                 L_POLLED: {between}
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r2];
                  bra L_JOIN;
                  L_OTHER: @!%p1 bra L_JOIN;
@@ -1851,15 +1933,21 @@ mod tests {
                  ret;"
             ))
         };
-        assert_eq!(kernel("bar.warp.sync %r3;"), Ok(()));
-        let missed = kernel("").expect_err("31 lanes may poll after thread 32 ended the next phase");
+        assert_eq!(kernel("", "bar.warp.sync %r3;"), Ok(()));
+        // The others wait for something else, so what thread 0 tells of itself is all there is to know.
+        let elsewhere = "@%p0 bra L_POLL;
+                         L_ELSE: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1+16], 0;
+                         @!%p2 bra L_ELSE;
+                         bra L_POLLED;";
+        assert_eq!(kernel(elsewhere, ""), Ok(()));
+        let missed = kernel("", "").expect_err("31 lanes may poll after thread 32 ended the next phase");
         assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
     }
 
     /// What a lane fenced is no news to another lane, or to whoever waits for that one, until the warp meets.
     #[test]
     fn a_fence_counts_for_others_once_the_warp_met() {
-        let kernel = |between: &str| {
+        let kernel = |between: &str, arrives: u32, asks: u32| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -1870,14 +1958,17 @@ mod tests {
                  mov.f32 %f0, 0f00000000;
                  setp.eq.u32 %p0, %r0, 0;
                  setp.eq.u32 %p1, %r0, 1;
-                 setp.eq.u32 %p2, %r0, 32;
+                 setp.eq.u32 %p2, %r0, {asks};
+                 setp.eq.u32 %p4, %r0, {arrives};
+                 setp.eq.u32 %p5, %r0, 2;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
                  @%p1 st.shared.u32 [%r3], %r0;
+                 @%p5 st.shared.u32 [%r3+16], %r0;
                  {between}
-                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p4 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
                  @!%p2 bra L_JOIN;
                  L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
                  @!%p3 bra L_FIRST;
@@ -1892,10 +1983,14 @@ mod tests {
             ))
         };
         let fence = "@%p1 fence.proxy.async.shared::cta;";
-        assert_eq!(kernel(&format!("{fence} bar.warp.sync %r4;")), Ok(()));
-        for late in [fence.to_owned(), format!("bar.warp.sync %r4; {fence}")] {
-            let race = kernel(&late).expect_err("thread 0 may arrive before thread 1 fences");
-            assert!(race.contains("fence.proxy.async"), "{race}");
+        assert_eq!(kernel(&format!("{fence} bar.warp.sync %r4;"), 0, 32), Ok(()));
+        // Thread 1 can tell of its own fence, in its own warp too.
+        assert_eq!(kernel(fence, 1, 32), Ok(()));
+        assert_eq!(kernel(fence, 1, 0), Ok(()));
+        let late = format!("bar.warp.sync %r4; {fence}");
+        for (between, arrives, asks) in [(fence, 0, 32), (&late, 0, 32), (fence, 2, 32), (fence, 2, 0)] {
+            let race = kernel(between, arrives, asks).expect_err("nobody was told that thread 1 fenced");
+            assert!(race.contains("`@%p1 st.shared.u32 [%r3], %r0;`"), "{race}");
         }
     }
 
@@ -1927,6 +2022,11 @@ mod tests {
             ))
         };
         assert_eq!(kernel("bar.warp.sync %r2;"), Ok(()));
+        let told = "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];
+                    @!%p0 bra L_JOIN;
+                    L_TOLD: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1+8], 0;
+                    @!%p2 bra L_TOLD;";
+        assert_eq!(kernel(told), Ok(()));
         // That the others arrive somewhere is of no help while thread 0 does not wait for it.
         for between in ["", "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];"] {
             let missed = kernel(between).expect_err("the other 31 may poll after the next phase ended");

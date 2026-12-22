@@ -12,15 +12,9 @@ RIME_SOURCE_DIGEST: str
 RIME_ALGEBRA_SOURCE_DIGEST: str
 CUDA_TARGET_NAME: str
 CPU_ABI_TARGET_NAME: str
-GEMM_BF16_LEAF_SYMBOL: str
-GEMM_LEAF_TILE: int
-GEMM_LEAF_SMEM_BYTES: int
 CUDA_MAX_GRID_X: int
 CUDA_MAX_GRID_Y: int
 CUDA_MAX_GRID_Z: int
-FLAG_ACCUMULATE_INPLACE: int
-FLAG_TRANSPOSE_A: int
-FLAG_TRANSPOSE_B: int
 CANON_NODE_KINDS: dict[str, int]
 
 class CanonNodeKinds:
@@ -947,8 +941,6 @@ def derive_ahead_artifact_key(
     xla_flags: Sequence[str] = ...,
 ) -> str: ...
 def fresh_local_exec_key() -> int: ...
-def emit_gemm_bf16_leaf(target_sm: str) -> str: ...
-def gemm_leaf_grid(m: int, n: int) -> tuple[int, int, int]: ...
 def probe_ptxas_binary(ptxas_path: str, flags: Sequence[str]) -> PtxasProbe: ...
 def assemble_and_inspect(
     ptx: str,
@@ -2439,6 +2431,29 @@ def codegen_emit_gather_row_ptx(
     row_width_hint: int = 2560,
     out_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
+class XlaCompositePlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+    plan_digest: str | None
+    custom_call_target: str | None
+    operand_layouts: list[list[int]]
+    result_layouts: list[list[int]]
+    output_aliases: list[tuple[int, int]]
+
+def codegen_plan_xla_composite(
+    target_sm: str,
+    composite_name: str,
+    operands: Sequence[tuple[str, Sequence[int]]],
+    results: Sequence[tuple[str, Sequence[int]]],
+    attrs: dict[str, object] | None = None,
+    *,
+    composite_version: int = 1,
+    has_inplace_accumulator: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
+    driver_ptx_major: int = 0,
+    driver_ptx_minor: int = 0,
+) -> XlaCompositePlanDict: ...
 def codegen_plan_gemm_launch(
     target_sm: str,
     m: int,
@@ -2464,6 +2479,9 @@ def codegen_plan_gemm_launch(
     requested_stages: int = 0,
     b_layout: str = "nk",
     allow_split_k: bool = False,
+    requested_splits: int = 0,
+    input_tiled_scales: bool = False,
+    round_pre_act: bool = False,
 ) -> dict[str, object]: ...
 def codegen_emit_stage4_gemm_ptx(
     target_sm: str,
@@ -2491,6 +2509,9 @@ def codegen_emit_stage4_gemm_ptx(
     has_b_column_scales: bool = False,
     has_out_tensor_scale_buf: bool = False,
     allow_split_k: bool = False,
+    requested_splits: int = 0,
+    input_tiled_scales: bool = False,
+    round_pre_act: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_gmm_ptx(
     target_sm: str,
@@ -2502,6 +2523,7 @@ def codegen_emit_grouped_gmm_ptx(
     dtype: str = "bf16",
     output_dtype: str = "bf16",
     epilogue: str = "plain",
+    scale_mode: str = "none",
     gathered_rows: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,
@@ -2510,6 +2532,8 @@ def codegen_emit_grouped_gmm_ptx(
     has_a_tensor_scale: bool = False,
     has_b_tensor_scale: bool = False,
     has_b_column_scales: bool = False,
+    input_tiled_scales: bool = False,
+    round_pre_act: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_tgmm_ptx(
     target_sm: str,
@@ -2520,10 +2544,17 @@ def codegen_emit_grouped_tgmm_ptx(
     *,
     dtype: str = "bf16",
     output_dtype: str = "f32",
+    scale_mode: str = "none",
     gathered_steps: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,
     accurate: bool = False,
+    has_a_tensor_scale: bool = False,
+    has_b_tensor_scale: bool = False,
+    has_b_column_scales: bool = False,
+    input_tiled_scales: bool = False,
+    allow_split_k: bool = False,
+    requested_splits: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_splitk_gemv_ptx(
     target_sm: str,
@@ -2681,8 +2712,42 @@ def codegen_emit_recurrence_step_ptx(
     decay: str = "per_head",
     delta_rule: bool = True,
     has_skip: bool = False,
+    has_active: bool = False,
     has_state_in: bool = True,
     has_state_out: bool | None = None,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+) -> GeneratedKernelDict: ...
+def codegen_emit_recurrence_step_staged_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int,
+    *,
+    key_heads: int = 0,
+    io_dtype: str = "bf16",
+    state_dtype: str = "bf16",
+    hist_dtype: str = "bf16",
+    taps_dtype: str | None = None,
+    cbias_dtype: str | None = None,
+    out_weight_dtype: str | None = None,
+    decay: str = "per_head",
+    delta_rule: bool = True,
+    conv_width: int = 0,
+    conv_order: str = "vqk",
+    has_silu: bool = False,
+    has_bias: bool = False,
+    has_skip: bool = False,
+    has_active: bool = False,
+    qk_l2norm: bool = False,
+    q_scale: float = 1.0,
+    has_gated_rmsnorm: bool = False,
+    gate_first: bool = False,
+    norm_eps: float = 1e-6,
+    norm_round_in: bool = False,
+    stochastic_bf16_state: bool = False,
     accurate: bool = False,
     uses_pdl: bool = False,
 ) -> GeneratedKernelDict: ...

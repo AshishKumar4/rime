@@ -1199,20 +1199,20 @@ impl BufferDType {
     }
 }
 
-/// Fixed wire size of one encoded `BufferContract` (`[dtype: u8, rank: u8, dims: [u64; 4]]`).
-pub const BUFFER_CONTRACT_WIRE_BYTES: usize = 34;
+/// Fixed wire size of one encoded `BufferContract` (`[dtype: u8, rank: u8, dims: [u64; 5]]`).
+pub const BUFFER_CONTRACT_WIRE_BYTES: usize = 42;
 
 /// Typed operand or result buffer contract validated against live XLA buffers and TMA spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferContract {
     pub dtype: BufferDType,
     pub rank: u8,
-    pub dims: [u64; 4],
+    pub dims: [u64; 5],
 }
 
 impl BufferContract {
     pub fn checked_numel(&self) -> Option<u64> {
-        if self.rank > 4 {
+        if self.rank > 5 {
             return None;
         }
         let mut total = 1u64;
@@ -1247,7 +1247,7 @@ pub fn encode_buffer_contracts(
     out.push(args.len() as u8);
     out.push(rets.len() as u8);
     for c in args.iter().chain(rets.iter()) {
-        if c.rank > 4 || c.checked_byte_len().is_none() {
+        if c.rank > 5 || c.checked_byte_len().is_none() {
             return Err(TmaWireError::NonCanonicalUnusedSlot(u32::from(c.rank)));
         }
         for (unused, &dim) in c.dims.iter().enumerate().skip(c.rank as usize) {
@@ -1286,10 +1286,10 @@ pub fn decode_buffer_contracts(
         let dtype = BufferDType::from_u8(bytes[*pos])
             .ok_or(TmaWireError::UnknownBindingTag(bytes[*pos]))?;
         let rank = bytes[*pos + 1];
-        if rank > 4 {
+        if rank > 5 {
             return Err(TmaWireError::NonCanonicalUnusedSlot(u32::from(rank)));
         }
-        let mut dims = [0u64; 4];
+        let mut dims = [0u64; 5];
         for (i, slot) in dims.iter_mut().enumerate() {
             let off = *pos + 2 + i * 8;
             *slot = u64::from_le_bytes([
@@ -1428,6 +1428,17 @@ pub(crate) const fn tma_atom_subtile_offset(
     atom * rows * atom_bytes + inner * sub_bytes
 }
 
+/// Swizzles `offset`, a register with the byte of a tile that starts at a multiple of 1024, as TMA does when it writes the
+/// tile. `tmp` is overwritten.
+pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, swizzle: crate::codegen::ir::SwizzleMode) {
+    let mask = swizzle.tma_xor_mask();
+    if mask != 0 {
+        body.push(format!("shr.u32 {tmp}, {offset}, 3;"));
+        body.push(format!("and.b32 {tmp}, {tmp}, {mask};"));
+        body.push(format!("xor.b32 {offset}, {offset}, {tmp};"));
+    }
+}
+
 /// Emits SMEM address calculation for `ldmatrix`, automatically handling multi-atom TMA layout
 /// (`atom_bytes` stride + `atom_blk` offset) and `Swizzle<B, 4, 3>` XOR decoding when `uses_tma`.
 #[allow(clippy::too_many_arguments)]
@@ -1446,7 +1457,6 @@ pub(crate) fn emit_smem_ld_addr(
     tmp_swz_reg: &str,
 ) {
     let stride = if uses_tma { atom_bytes.max(1) } else { row_bytes };
-    let swiz_mask = if uses_tma { swizzle.tma_xor_mask() } else { 0 };
     let (atom_blk, in_atom_col) = if uses_tma {
         let atom = byte_col / stride;
         let inner = byte_col % stride;
@@ -1458,10 +1468,8 @@ pub(crate) fn emit_smem_ld_addr(
     if in_atom_col > 0 {
         body.push(format!("add.u32 {dst_reg}, {dst_reg}, {in_atom_col};"));
     }
-    if swiz_mask != 0 {
-        body.push(format!("shr.u32 {tmp_swz_reg}, {dst_reg}, 3;"));
-        body.push(format!("and.b32 {tmp_swz_reg}, {tmp_swz_reg}, {swiz_mask};"));
-        body.push(format!("xor.b32 {dst_reg}, {dst_reg}, {tmp_swz_reg};"));
+    if uses_tma {
+        emit_tma_swizzle(body, dst_reg, tmp_swz_reg, swizzle);
     }
     if atom_blk > 0 {
         body.push(format!("add.u32 {dst_reg}, {dst_reg}, {atom_blk};"));

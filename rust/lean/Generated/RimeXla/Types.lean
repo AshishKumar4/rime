@@ -55,48 +55,30 @@ inductive rime_facts.TargetSm where
 | TpuV6e : rime_facts.TargetSm
 | Tpu7x : rime_facts.TargetSm
 
-/-- [rime_ptx::leaf::GemmLeafMeta]
-    Source: 'crates/rime-ptx/src/leaf.rs', lines 47:0-47:23
-    Name pattern: [rime_ptx::leaf::GemmLeafMeta]
+/-- [rime_xla::wire::ArchSuffix]
+    Source: 'crates/rime-xla/src/wire.rs', lines 29:0-32:1
     Visibility: public -/
-@[rust_type "rime_ptx::leaf::GemmLeafMeta"]
-structure rime_ptx.leaf.GemmLeafMeta where
-  m : Std.U64
-  n : Std.U64
-  k : Std.U64
-  lda : Std.U64
-  ldb : Std.U64
-  ldc : Std.U64
-  flags : Std.U32
-  _pad : Array Std.U32 3#usize
+@[rime_discriminant u8]
+inductive wire.ArchSuffix where
+| Base : wire.ArchSuffix
+| Accelerated : wire.ArchSuffix
 
-/-- [rime_xla::compile::FinalizedGemmLayouts]
-    Source: 'crates/rime-xla/src/compile.rs', lines 37:0-40:1
+/-- [rime_xla::wire::DeviceTarget]
+    Source: 'crates/rime-xla/src/wire.rs', lines 51:0-61:1
     Visibility: public -/
-structure compile.FinalizedGemmLayouts where
-  a_col_major : Bool
-  b_col_major : Bool
-
-/-- [rime_xla::compile::GemmContractFault]
-    Source: 'crates/rime-xla/src/compile.rs', lines 45:0-58:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive compile.GemmContractFault where
-| OperandCountMismatch : compile.GemmContractFault
-| ResultCountMismatch : compile.GemmContractFault
-| OperandAMismatch : compile.GemmContractFault
-| OperandBMismatch : compile.GemmContractFault
-| ResultCMismatch : compile.GemmContractFault
-| OperandCinMismatch : compile.GemmContractFault
-| MissingOrInvalidAccumulateAlias : compile.GemmContractFault
-| ForbiddenNonAccumulateAlias : compile.GemmContractFault
-| UnsupportedLayoutA : compile.GemmContractFault
-| UnsupportedLayoutB : compile.GemmContractFault
-| UnsupportedLayoutC : compile.GemmContractFault
-| UnsupportedLayoutCin : compile.GemmContractFault
+structure wire.DeviceTarget where
+  sm_major : Std.U16
+  sm_minor : Std.U16
+  arch_suffix : wire.ArchSuffix
+  sm_count : Std.U32
+  clock_mhz : Std.U32
+  smem_per_block_optin : Std.U32
+  l2_bytes : Std.U64
+  driver_ptx_major : Std.U16
+  driver_ptx_minor : Std.U16
 
 /-- [rime_xla::wire::Dtype]
-    Source: 'crates/rime-xla/src/wire.rs', lines 96:0-109:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 94:0-107:1
     Visibility: public -/
 @[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11,12]]
 inductive wire.Dtype where
@@ -112,86 +94,5 @@ inductive wire.Dtype where
 | U64 : wire.Dtype
 | Pred : wire.Dtype
 | U8 : wire.Dtype
-
-/-- [rime_xla::wire::TensorDesc]
-    Source: 'crates/rime-xla/src/wire.rs', lines 169:0-174:1
-    Visibility: public -/
-structure wire.TensorDesc where
-  dtype : wire.Dtype
-  dims : alloc.vec.Vec Std.U64
-  minor_to_major : alloc.vec.Vec Std.U32
-
-/-- [rime_xla::wire::AccumulateMode]
-    Source: 'crates/rime-xla/src/wire.rs', lines 222:0-226:1
-    Visibility: public -/
-@[rime_discriminant u8]
-inductive wire.AccumulateMode where
-| None : wire.AccumulateMode
-| InplaceFp32 : wire.AccumulateMode
-| ResidualBf16 : wire.AccumulateMode
-
-/-- [rime_xla::wire::OutputAlias]
-    Source: 'crates/rime-xla/src/wire.rs', lines 200:0-203:1
-    Visibility: public -/
-structure wire.OutputAlias where
-  result_index : Std.U32
-  operand_index : Std.U32
-
-/-- [rime_xla::plan::Bf16MatrixOverflow]
-    Source: 'crates/rime-xla/src/plan.rs', lines 329:0-333:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive plan.Bf16MatrixOverflow where
-| MatrixA : plan.Bf16MatrixOverflow
-| MatrixB : plan.Bf16MatrixOverflow
-| MatrixC : plan.Bf16MatrixOverflow
-
-/-- [rime_xla::wire::ArchSuffix]
-    Source: 'crates/rime-xla/src/wire.rs', lines 31:0-34:1
-    Visibility: public -/
-@[rime_discriminant u8]
-inductive wire.ArchSuffix where
-| Base : wire.ArchSuffix
-| Accelerated : wire.ArchSuffix
-
-/-- [rime_xla::wire::DeviceTarget]
-    Source: 'crates/rime-xla/src/wire.rs', lines 53:0-63:1
-    Visibility: public -/
-structure wire.DeviceTarget where
-  sm_major : Std.U16
-  sm_minor : Std.U16
-  arch_suffix : wire.ArchSuffix
-  sm_count : Std.U32
-  clock_mhz : Std.U32
-  smem_per_block_optin : Std.U32
-  l2_bytes : Std.U64
-  driver_ptx_major : Std.U16
-  driver_ptx_minor : Std.U16
-
-/-- [rime_xla::wire::KernelPlan]
-    Source: 'crates/rime-xla/src/wire.rs', lines 249:0-258:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive wire.KernelPlan where
-| GemmBf16Leaf :
-  Std.U64 →
-  Std.U64 →
-  Std.U64 →
-  Bool →
-  Bool →
-  wire.AccumulateMode →
-  wire.KernelPlan
-
-/-- [rime_xla::wire::KernelPlanDecodeError]
-    Source: 'crates/rime-xla/src/wire.rs', lines 860:0-867:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive wire.KernelPlanDecodeError where
-| Truncated : wire.KernelPlanDecodeError
-| BadMagic : wire.KernelPlanDecodeError
-| UnsupportedVersion : Std.U32 → wire.KernelPlanDecodeError
-| UnknownTag : Std.U8 → wire.KernelPlanDecodeError
-| InvalidBool : Std.U8 → wire.KernelPlanDecodeError
-| TrailingBytes : wire.KernelPlanDecodeError
 
 end rime_xla

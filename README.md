@@ -98,7 +98,7 @@ Or build the wheel locally from this checkout:
 python3 rust/packaging/release.py wheel --out-dir dist
 ```
 
-The Python package exposes `RegionBuilder`, content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), hardware facts (`facts_catalog_targets`), PTX emission and `ptxas` inspection (`emit_gemm_bf16_leaf`, `assemble_and_inspect`), `.rimekb` bundle management, and XLA FFI capsules (`ffi_handler_capsule`).
+The Python package exposes `RegionBuilder`, content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), hardware facts (`facts_catalog_targets`), PTX emission and `ptxas` inspection (`codegen_emit_stage4_gemm_ptx`, `assemble_and_inspect`), `.rimekb` bundle management, and XLA FFI capsules (`ffi_handler_capsule`).
 
 ## Pipeline and crates
 
@@ -184,7 +184,7 @@ python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link
 | Stage 2 | Typed e-graph, in-process HiGHS MILP, checked extraction (`rime-algebra`, `rime-highs`) | On `main` |
 | Stage 3 | Async/TMA/tcgen05 schedule IR (`rime-schedule`) | On `main` |
 | Stage 4 | Direct PTX/CUBIN codegen across `sm_80` through `sm_120a` (GEMM, Grouped GEMM, GEMV, Linear-CE, Attention/QSA/Decode, Recurrence/Conv1D, Rows) | On `main` |
-| Stage 5 | In-process `librime_xla.a` pass (`rime-xla`) inside XLA:GPU over 36 `stablehlo.composite` ops | On `main` (`v0.1.4`) |
+| Stage 5 | In-process `librime_xla.so` / `librime_xla.a` pass (`rime-xla`) inside XLA:GPU over 36 `stablehlo.composite` ops | On `main` (`v0.1.6`) |
 | Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Whole-step ordering, workspace planning and collectives (`rime-graph`), the GPU runtime (`rime-runtime`), and PJRT plugins that run StableHLO on the host (`rime-pjrt-host`) and on CUDA devices (`rime-pjrt-cuda`), `shard_map` included, on `main`; a partitioner and the rest planned |
 
 ## Related

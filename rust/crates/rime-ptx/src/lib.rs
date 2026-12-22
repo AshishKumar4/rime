@@ -8,7 +8,6 @@
 
 pub mod codegen;
 pub mod cubin;
-pub mod leaf;
 pub mod ptxas;
 
 use thiserror::Error;
@@ -42,8 +41,4 @@ pub enum PtxError {
     DisasmFailed { code: i32, stderr: String },
     #[error("invalid CUBIN ELF64 binary: {0}")]
     InvalidCubin(String),
-    #[error("invalid PTX kernel symbol {0:?}")]
-    InvalidSymbol(String),
-    #[error("invalid GEMM leaf metadata: {0}")]
-    InvalidLeafMeta(String),
 }
