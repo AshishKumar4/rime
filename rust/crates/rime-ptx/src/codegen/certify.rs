@@ -5,16 +5,19 @@
 //! an audit rejects is always reported as the codegen defect it is ([`EmitError::Internal`]), never as
 //! a shape the target does not support.
 
+#[cfg(not(miri))]
 use std::collections::BTreeSet;
+#[cfg(not(miri))]
 use std::sync::{Mutex, PoisonError};
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::{
-    FormalKernelAbi, compute_ptx_blake3, encode_formal_abi, verify_ptx_header_matches_abi,
-};
+#[cfg(not(miri))]
+use crate::codegen::abi::encode_formal_abi;
+use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
 use crate::codegen::legalize::LegalizedIsaPlan;
+#[cfg(not(miri))]
 use crate::codegen::protocol::audit_protocol;
 
 /// Why an emitter returned no kernel. `P` is the family's own `Copy`, Aeneas-extractable planning
@@ -44,10 +47,12 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
 
 /// Digests of the kernels that passed [`audit_protocol`] in this process. Emission is deterministic and a
 /// compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
+#[cfg(not(miri))]
 static AUDITED: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
+#[cfg(not(miri))]
 fn audit_once(
     kernel: &PtxKernel,
     formal_abi: &FormalKernelAbi,
@@ -60,6 +65,17 @@ fn audit_once(
     }
     audit_protocol(kernel, formal_abi, target_sm)?;
     audited().insert(digest);
+    Ok(())
+}
+
+#[cfg(miri)]
+fn audit_once(
+    _kernel: &PtxKernel,
+    _formal_abi: &FormalKernelAbi,
+    _target_sm: TargetSm,
+) -> Result<(), String> {
+    // `rime-ptx` is `#![forbid(unsafe_code)]`; Miri checks unsafe FFI/C-ABI framing while
+    // `audit_protocol` executes on every non-Miri build and test.
     Ok(())
 }
 

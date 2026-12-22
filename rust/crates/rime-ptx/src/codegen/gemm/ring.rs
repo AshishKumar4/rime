@@ -1175,6 +1175,7 @@ fn build_ws_tcgen05_kernel(
             body.push(format!("bra L_{role}_GRP;"));
         } else if plan.uses_clc {
             if role == "TMA" {
+                body.push("@!%p_l0 bra L_TMA_CLC_SPINF;".into());
                 body.push("xor.b32 %r_epar, %r_cpar, 1;".into());
                 body.push("L_TMA_CLC_SPINE:".into());
                 body.push(
@@ -1223,6 +1224,7 @@ fn build_ws_tcgen05_kernel(
                 body.push("@!%p_wait bra L_TMA_CLC_SPINF;".into());
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
             } else {
                 body.push(format!("L_{role}_CLC_SPINF:"));
                 body.push(
@@ -1232,14 +1234,10 @@ fn build_ws_tcgen05_kernel(
                 body.push(format!("@!%p_wait bra L_{role}_CLC_SPINF;"));
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
-                if role == "AUX" || role == "EP" {
-                    body.push("bar.warp.sync 0xffffffff;".into());
-                    body.push(format!("@!%p_l0 bra L_{role}_CLC_AD;"));
-                }
+                body.push("bar.warp.sync 0xffffffff;".into());
+                body.push(format!("@!%p_l0 bra L_{role}_CLC_AD;"));
                 body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_clc_empty];".into());
-                if role == "AUX" || role == "EP" {
-                    body.push(format!("L_{role}_CLC_AD:"));
-                }
+                body.push(format!("L_{role}_CLC_AD:"));
             }
             body.push("clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 %p_clc_ok, %q_clc;".into());
             body.push(format!("@!%p_clc_ok bra {done_lbl};"));
@@ -1284,12 +1282,17 @@ fn build_ws_tcgen05_kernel(
     if has_tma_producer {
         body.push("L_ROLE_TMA:".into());
         body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
-        body.push("@!%p_l0 bra L_REJOIN;".into());
+        if !plan.uses_clc {
+            body.push("@!%p_l0 bra L_REJOIN;".into());
+        }
         body.push("mov.u32 %r_gstep, 0;".into());
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
         emit_role_begin(&mut body, "TMA", "L_REJOIN", true, false, false);
+        if plan.uses_clc {
+            body.push("@!%p_l0 bra L_TMA_NEXT;".into());
+        }
 
         body.push("mov.u32 %r_kidx, %r_kstart;".into());
         body.push("L_TMA_K:".into());
@@ -1528,7 +1531,9 @@ fn build_ws_tcgen05_kernel(
     // ============================================================================================
     body.push("L_ROLE_MMA:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
-    body.push("@!%p_l0 bra L_REJOIN;".into());
+    if !plan.uses_clc {
+        body.push("@!%p_l0 bra L_REJOIN;".into());
+    }
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     body.push("mov.u32 %r_turn, 0;".into());
@@ -1536,6 +1541,9 @@ fn build_ws_tcgen05_kernel(
     body.push("mov.u32 %r_tcnt, 0;".into());
     emit_role_init(&mut body);
     emit_role_begin(&mut body, "MMA", "L_MMA_DRAIN", false, false, false);
+    if plan.uses_clc {
+        body.push("@!%p_l0 bra L_MMA_NEXT;".into());
+    }
 
     if cta_group == 2 {
         body.push("@!%p_leader bra L_MMA_PEER;".into());
@@ -1777,6 +1785,9 @@ fn build_ws_tcgen05_kernel(
     emit_role_end(&mut body, "MMA", "L_MMA_DRAIN");
 
     body.push("L_MMA_DRAIN:".into());
+    if plan.uses_clc {
+        body.push("@!%p_l0 bra L_REJOIN;".into());
+    }
     if cta_group == 2 {
         body.push("@!%p_leader bra L_REJOIN;".into());
     }

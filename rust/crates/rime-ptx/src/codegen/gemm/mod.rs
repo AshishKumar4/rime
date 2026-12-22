@@ -4004,7 +4004,7 @@ mod tests {
             let res = run_ptx_grid(
                 &kern.ptx_text,
                 [1, 1],
-                128,
+                kern.threads_per_block,
                 kern.smem_bytes,
                 &[
                     ("p_a", ParamVal::Buf(0)),
