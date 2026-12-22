@@ -62,8 +62,8 @@ jobs:
 
       - name: Check the kernels' numbers on an emulated B200
         env:
-          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-98b529faba73/nvgpu-lean-bundle.tar.gz
-          SHA256: 0d5f5628e3aba378a844c13c0e877d1871b7bb7623133a9244f8e35f5df59888
+          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-9150b615eddc/nvgpu-lean-bundle.tar.gz
+          SHA256: 5e4d3ffa3e7c37fe926006757446c0dfaf06605c6294c6d1e536171ddbb67633
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"
