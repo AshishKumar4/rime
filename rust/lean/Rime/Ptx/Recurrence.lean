@@ -1177,12 +1177,13 @@ theorem validate_chunked_recurrence_tiles_spec
                   rintro md b2 hmd
                   dsimp only at hmd
                   cases b2
-                  · rw [ite_eq_right Bool.false_ne_true, hmd]
-                  · rw [ite_eq_left rfl]
+                  case' false => rw [ite_eq_right Bool.false_ne_true, hmd]
+                  case' true =>
+                    rw [ite_eq_left rfl]
                     cases rs
-                    · rw [bind_ok, ite_eq_left rfl, hmd]
-                    · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
-                    · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                    case InterChunkState => rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                    case ChunkOutput => rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
+                    rw [bind_ok, ite_eq_left rfl, hmd]
                   all_goals
                     apply WP.spec_mono (h_bw_core tile_m tile_n tile_k)
                     intro r hr; cases r with
