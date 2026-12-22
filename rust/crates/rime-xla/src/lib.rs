@@ -7,7 +7,9 @@
 //!   `std::panic::catch_unwind`.
 //! - Zero Python or CUDA driver linkage: builds identically on Linux, macOS, and Windows.
 
+#[cfg(feature = "c-api")]
 pub mod c_api;
+#[cfg(feature = "c-api")]
 mod c_api_abi;
 pub mod compile;
 pub mod plan;

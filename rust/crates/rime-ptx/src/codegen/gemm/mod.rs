@@ -3850,6 +3850,8 @@ mod tests {
         //    `F4E2M1Fn [128, 65]`, populates full `ceil(tile_n/32)` B-scale panels for wide
         //    `tile_n = 192 / 256` (both NVFP4 and MXFP4 including `id_a = id_b = 2`), and reserves
         //    exact TMEM columns (`tile_n = 248 -> 248 + 12 = 260 -> 512`, no 256-col overflow!).
+        assert_eq!(derive_blackwell_tmem_turns(8, false, 512), Ok((2, 32)));
+        assert_eq!(derive_blackwell_tmem_turns(16, false, 512), Ok((2, 32)));
         assert_eq!(derive_blackwell_tmem_turns(192, true, 512), Ok((2, 512)));
         assert_eq!(derive_blackwell_tmem_turns(248, true, 512), Ok((1, 512)));
         assert_eq!(derive_blackwell_tmem_turns(256, true, 512), Ok((1, 512)));

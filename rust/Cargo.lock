@@ -285,6 +285,7 @@ dependencies = [
  "rime-highs",
  "rime-ptx",
  "rime-schedule",
+ "rime-xla",
 ]
 
 [[package]]

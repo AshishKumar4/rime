@@ -914,50 +914,133 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
             body.push("L_DB_END:".into());
         }
 
-        // Pass B: accumulate each `dw[k]` in `%f_tmp` over all `t`, storing once per `(b, k)`.
+        // Pass B: accumulate `dw[k..k+4]` in 4 registers over all `t` so aligned 4-tap runs use
+        // 16-byte `st.global.v4.f32` (and `ld.global.v4.f32` when `b > 0`), with a scalar tail
+        // only for the remaining `< 4` taps (or unaligned rows when `w_len % 4 != 0`).
         body.push("setp.eq.u32 %p_b0, %r_b, 0;".into());
-        body.push("mov.u32 %r_k, 0;".into());
-        body.push("L_DW_K:".into());
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_kdone, %r_k, {w_len};"));
-        body.push("@%p_kdone bra L_DW_K_END;".into());
-        body.push("mov.f32 %f_tmp, 0f00000000;".into());
-        body.push("@%p_b0 bra L_DW_ACC;".into());
-        body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
-        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push("L_DW_ACC:".into());
-        body.push("mov.u32 %r_t, 0;".into());
-        body.push("L_DW_T:".into());
-        body.push(".pragma \"nounroll\";".into());
-        body.push("setp.ge.u32 %p_done, %r_t, %r_T;".into());
-        body.push("@%p_done bra L_DW_T_END;".into());
-        load_dy_post(&mut body, "%r_t", "%f_dy");
-        body.push("add.u32 %r_ts, %r_t, %r_k;".into());
-        body.push(format!("setp.lt.u32 %p_is_sin, %r_ts, {state_len};"));
-        body.push("@%p_is_sin bra L_DW_SIN;".into());
-        body.push(format!("sub.u32 %r_tpos, %r_ts, {state_len};"));
-        emit_btc_addr(&mut body, "%rd_x", "%r_tpos", elem_bytes);
-        emit_scalar_load_to_f32(&mut body, "%f_cur", "%rd_ptr", spec.io_dtype);
-        body.push("bra L_DW_MAC;".into());
-        body.push("L_DW_SIN:".into());
-        if has_sin {
-            emit_state_addr_reg(&mut body, "%rd_sin", "%r_ts", elem_bytes);
-            emit_scalar_load_to_f32(&mut body, "%f_cur", "%rd_ptr", spec.io_dtype);
-        } else {
-            body.push("mov.f32 %f_cur, 0f00000000;".into());
+        let w_vec = (w_len / 4) * 4;
+        if w_vec > 0 {
+            body.push("cvt.u32.u64 %r_k, %rd_dwrow;".into());
+            body.push("and.b32 %r_k, %r_k, 15;".into());
+            body.push("setp.eq.u32 %p_dw_v4, %r_k, 0;".into());
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push("L_DW4_K:".into());
+            body.push(".pragma \"nounroll\";".into());
+            body.push(format!("setp.ge.u32 %p_kdone, %r_k, {w_vec};"));
+            body.push("@%p_kdone bra L_DW4_K_END;".into());
+            body.push("mov.f32 %f_dw0, 0f00000000;".into());
+            body.push("mov.f32 %f_dw1, 0f00000000;".into());
+            body.push("mov.f32 %f_dw2, 0f00000000;".into());
+            body.push("mov.f32 %f_dw3, 0f00000000;".into());
+            body.push("@%p_b0 bra L_DW4_ACC;".into());
+            body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
+            body.push("@!%p_dw_v4 bra L_DW4_LD_SC;".into());
+            body.push("ld.global.v4.f32 {%f_dw0, %f_dw1, %f_dw2, %f_dw3}, [%rd_ptr];".into());
+            body.push("bra L_DW4_ACC;".into());
+            body.push("L_DW4_LD_SC:".into());
+            for j in 0..4u32 {
+                let off = if j == 0 {
+                    "[%rd_ptr]".to_string()
+                } else {
+                    format!("[%rd_ptr + {}]", j * 4)
+                };
+                body.push(format!("ld.global.f32 %f_dw{j}, {off};"));
+            }
+            body.push("L_DW4_ACC:".into());
+            body.push("mov.u32 %r_t, 0;".into());
+            body.push("L_DW4_T:".into());
+            body.push(".pragma \"nounroll\";".into());
+            body.push("setp.ge.u32 %p_done, %r_t, %r_T;".into());
+            body.push("@%p_done bra L_DW4_T_END;".into());
+            load_dy_post(&mut body, "%r_t", "%f_dy");
+            for j in 0..4u32 {
+                body.push("add.u32 %r_ts, %r_t, %r_k;".into());
+                if j > 0 {
+                    body.push(format!("add.u32 %r_ts, %r_ts, {j};"));
+                }
+                body.push(format!("setp.lt.u32 %p_is_sin, %r_ts, {state_len};"));
+                body.push(format!("@%p_is_sin bra L_DW4_SIN_{j};"));
+                body.push(format!("sub.u32 %r_tpos, %r_ts, {state_len};"));
+                emit_btc_addr(&mut body, "%rd_x", "%r_tpos", elem_bytes);
+                emit_scalar_load_to_f32(&mut body, "%f_cur", "%rd_ptr", spec.io_dtype);
+                body.push(format!("bra L_DW4_MAC_{j};"));
+                body.push(format!("L_DW4_SIN_{j}:"));
+                if has_sin {
+                    emit_state_addr_reg(&mut body, "%rd_sin", "%r_ts", elem_bytes);
+                    emit_scalar_load_to_f32(&mut body, "%f_cur", "%rd_ptr", spec.io_dtype);
+                } else {
+                    body.push("mov.f32 %f_cur, 0f00000000;".into());
+                }
+                body.push(format!("L_DW4_MAC_{j}:"));
+                body.push(format!("fma.rn.f32 %f_dw{j}, %f_dy, %f_cur, %f_dw{j};"));
+            }
+            body.push("add.u32 %r_t, %r_t, 1;".into());
+            body.push("bra L_DW4_T;".into());
+            body.push("L_DW4_T_END:".into());
+            body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
+            body.push("@!%p_dw_v4 bra L_DW4_ST_SC;".into());
+            body.push("st.global.v4.f32 [%rd_ptr], {%f_dw0, %f_dw1, %f_dw2, %f_dw3};".into());
+            body.push("bra L_DW4_NEXT;".into());
+            body.push("L_DW4_ST_SC:".into());
+            for j in 0..4u32 {
+                let off = if j == 0 {
+                    "[%rd_ptr]".to_string()
+                } else {
+                    format!("[%rd_ptr + {}]", j * 4)
+                };
+                body.push(format!("st.global.f32 {off}, %f_dw{j};"));
+            }
+            body.push("L_DW4_NEXT:".into());
+            body.push("add.u32 %r_k, %r_k, 4;".into());
+            body.push("bra L_DW4_K;".into());
+            body.push("L_DW4_K_END:".into());
         }
-        body.push("L_DW_MAC:".into());
-        body.push("fma.rn.f32 %f_tmp, %f_dy, %f_cur, %f_tmp;".into());
-        body.push("add.u32 %r_t, %r_t, 1;".into());
-        body.push("bra L_DW_T;".into());
-        body.push("L_DW_T_END:".into());
-        body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-        body.push("add.u32 %r_k, %r_k, 1;".into());
-        body.push("bra L_DW_K;".into());
-        body.push("L_DW_K_END:".into());
+        if w_vec < w_len {
+            body.push(format!("mov.u32 %r_k, {w_vec};"));
+            body.push("L_DW_K:".into());
+            body.push(".pragma \"nounroll\";".into());
+            body.push(format!("setp.ge.u32 %p_kdone, %r_k, {w_len};"));
+            body.push("@%p_kdone bra L_DW_K_END;".into());
+            body.push("mov.f32 %f_tmp, 0f00000000;".into());
+            body.push("@%p_b0 bra L_DW_ACC;".into());
+            body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
+            body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+            body.push("L_DW_ACC:".into());
+            body.push("mov.u32 %r_t, 0;".into());
+            body.push("L_DW_T:".into());
+            body.push(".pragma \"nounroll\";".into());
+            body.push("setp.ge.u32 %p_done, %r_t, %r_T;".into());
+            body.push("@%p_done bra L_DW_T_END;".into());
+            load_dy_post(&mut body, "%r_t", "%f_dy");
+            body.push("add.u32 %r_ts, %r_t, %r_k;".into());
+            body.push(format!("setp.lt.u32 %p_is_sin, %r_ts, {state_len};"));
+            body.push("@%p_is_sin bra L_DW_SIN;".into());
+            body.push(format!("sub.u32 %r_tpos, %r_ts, {state_len};"));
+            emit_btc_addr(&mut body, "%rd_x", "%r_tpos", elem_bytes);
+            emit_scalar_load_to_f32(&mut body, "%f_cur", "%rd_ptr", spec.io_dtype);
+            body.push("bra L_DW_MAC;".into());
+            body.push("L_DW_SIN:".into());
+            if has_sin {
+                emit_state_addr_reg(&mut body, "%rd_sin", "%r_ts", elem_bytes);
+                emit_scalar_load_to_f32(&mut body, "%f_cur", "%rd_ptr", spec.io_dtype);
+            } else {
+                body.push("mov.f32 %f_cur, 0f00000000;".into());
+            }
+            body.push("L_DW_MAC:".into());
+            body.push("fma.rn.f32 %f_tmp, %f_dy, %f_cur, %f_tmp;".into());
+            body.push("add.u32 %r_t, %r_t, 1;".into());
+            body.push("bra L_DW_T;".into());
+            body.push("L_DW_T_END:".into());
+            body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
+            body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+            body.push("add.u32 %r_k, %r_k, 1;".into());
+            body.push("bra L_DW_K;".into());
+            body.push("L_DW_K_END:".into());
+        }
 
         // Pass C: compute each `d_state_in[s]` in `%f_tmp` and store once (folding `d_state_out`).
         if has_sin {
@@ -1085,9 +1168,15 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
             f32_names.push(format!("%f_dx{s}"));
         }
     } else {
-        f32_names.push("%f_wk".into());
+        f32_names.extend([
+            "%f_wk".into(),
+            "%f_dw0".into(),
+            "%f_dw1".into(),
+            "%f_dw2".into(),
+            "%f_dw3".into(),
+        ]);
         u32_names.extend(["%r_k", "%r_s", "%r_lim"]);
-        pred_names.extend(["%p_kdone", "%p_b0"]);
+        pred_names.extend(["%p_kdone", "%p_b0", "%p_dw_v4"]);
     }
 
     let reg_decls = vec![

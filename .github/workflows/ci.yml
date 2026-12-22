@@ -325,6 +325,17 @@ jobs:
           assert type(target).__module__ == "rime._rime"
           assert pickle.loads(pickle.dumps(target)) == target
           assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx"]
+          plan_ok = rime.codegen_plan_xla_composite(
+              "sm_103a", "rime.row_norm_fwd",
+              [("bf16", [64, 128]), ("bf16", [128])], [("bf16", [64, 128]), ("f32", [64])],
+              {"kind": "rmsnorm", "eps": 1e-6},
+          )
+          assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None, plan_ok
+          plan_no = rime.codegen_plan_xla_composite(
+              "sm_103a", "rime.sinkhorn", [("f32", [8, 12, 12])], [("f32", [8, 12, 12])],
+              {"iters": 4},
+          )
+          assert plan_no["admitted"] is False and plan_no["reason"], plan_no
           print("SMOKE_OK", rime.__version__, target.generation)
           PY
           "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_calibrator.py

@@ -888,10 +888,17 @@ fn build_gmm_hopper(
             true,
             "HGA",
         );
-        body.push("fence.proxy.async.shared::cta;".into());
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-        body.push("cp.async.mbarrier.arrive.shared::cta.b64 [%r_fbar];".into());
+        body.push("and.b32 %r_remk, %r_kbytes, 15;".into());
+        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+        body.push("@%p_v bra L_HGA_REL_ARR;".into());
+        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
+        body.push("bra L_HGA_ARR_DONE;".into());
+        body.push("L_HGA_REL_ARR:".into());
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+        body.push("L_HGA_ARR_DONE:".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());

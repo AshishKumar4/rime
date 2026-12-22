@@ -6,10 +6,15 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyMapping, PySequence, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString};
 
 use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
+use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::wire::{
+    ArchSuffix as XlaArchSuffix, AttrValue as XlaAttrValue, DeviceTarget as XlaDeviceTarget,
+    Dtype as XlaDtype, RegionPlanRequest as XlaRegionPlanRequest, TensorDesc as XlaTensorDesc,
+};
 use rime_ptx::codegen::abi::{
     compute_ptx_blake3, decode_formal_abi, encode_formal_abi, validate_stage4_launch_against_abi,
     verify_ptx_header_matches_abi,
@@ -3397,7 +3402,197 @@ fn codegen_emit_chunked_prefix_scan_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+fn parse_xla_dtype(tag: &str) -> PyResult<XlaDtype> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "bf16" | "bfloat16" => Ok(XlaDtype::Bf16),
+        "f16" | "float16" => Ok(XlaDtype::F16),
+        "f32" | "float32" => Ok(XlaDtype::F32),
+        "f64" | "float64" => Ok(XlaDtype::F64),
+        "f8e4m3" | "f8e4m3fn" | "float8_e4m3fn" => Ok(XlaDtype::F8E4M3Fn),
+        "f8e5m2" | "float8_e5m2" => Ok(XlaDtype::F8E5M2),
+        "s32" | "i32" | "int32" => Ok(XlaDtype::S32),
+        "u32" | "uint32" => Ok(XlaDtype::U32),
+        "s64" | "i64" | "int64" => Ok(XlaDtype::S64),
+        "u64" | "uint64" => Ok(XlaDtype::U64),
+        "pred" | "bool" => Ok(XlaDtype::Pred),
+        "u8" | "uint8" | "f8e8m0fnu" | "float8_e8m0fnu" => Ok(XlaDtype::U8),
+        other => Err(val_err(format!("unknown XLA composite dtype {other:?}"))),
+    }
+}
+
+fn parse_xla_attr_value(key: &str, val: &Bound<'_, PyAny>) -> PyResult<XlaAttrValue> {
+    if val.is_instance_of::<PyBool>() {
+        return Ok(XlaAttrValue::Bool(val.extract::<bool>()?));
+    }
+    if val.is_instance_of::<PyInt>() {
+        return Ok(XlaAttrValue::I64(val.extract::<i64>()?));
+    }
+    if val.is_instance_of::<PyFloat>() {
+        return Ok(XlaAttrValue::F64(val.extract::<f64>()?));
+    }
+    if val.is_instance_of::<PyString>() {
+        return Ok(XlaAttrValue::Str(val.extract::<String>()?));
+    }
+    if val.is_instance_of::<PyBytes>() {
+        return Err(val_err(format!(
+            "unsupported XLA composite attr value type bytes for {key:?}"
+        )));
+    }
+    if let Ok(seq) = val.downcast::<PySequence>() {
+        let len = seq.len()?;
+        let mut xs = Vec::with_capacity(len);
+        for i in 0..len {
+            let item = seq.get_item(i)?;
+            if item.is_instance_of::<PyBool>() || !item.is_instance_of::<PyInt>() {
+                return Err(val_err(format!(
+                    "XLA composite attr {key:?} sequence element {i} must be an integer"
+                )));
+            }
+            xs.push(item.extract::<i64>()?);
+        }
+        return Ok(XlaAttrValue::I64List(xs));
+    }
+    Err(val_err(format!(
+        "unsupported XLA composite attr value type for {key:?}"
+    )))
+}
+
+/// Plan-only admission query backed directly by `rime_xla::plan::plan_region` (the exact single
+/// source of truth called by XLA's `RimeCompositeRewriter`, with zero PTX generation or auditing).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    composite_name,
+    operands,
+    results,
+    attrs=None,
+    *,
+    composite_version=1,
+    has_inplace_accumulator=false,
+    sm_count=0,
+    smem_per_block_optin=0,
+    driver_ptx_major=0,
+    driver_ptx_minor=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_xla_composite<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    composite_name: &str,
+    operands: Vec<(String, Vec<u64>)>,
+    results: Vec<(String, Vec<u64>)>,
+    attrs: Option<&Bound<'py, PyDict>>,
+    composite_version: u32,
+    has_inplace_accumulator: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
+    driver_ptx_major: u16,
+    driver_ptx_minor: u16,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let (sm_major, sm_minor) = sm
+        .compute_capability()
+        .ok_or_else(|| val_err(format!("unsupported CUDA target {target_sm:?}")))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).ok();
+    let target = XlaDeviceTarget {
+        sm_major: sm_major as u16,
+        sm_minor: sm_minor as u16,
+        arch_suffix: if sm.is_arch_accelerated() {
+            XlaArchSuffix::Accelerated
+        } else {
+            XlaArchSuffix::Base
+        },
+        sm_count: if sm_count > 0 {
+            sm_count
+        } else {
+            facts.map_or(0, |f| f.multiprocessors)
+        },
+        clock_mhz: 0,
+        smem_per_block_optin: if smem_per_block_optin > 0 {
+            smem_per_block_optin
+        } else {
+            facts.map_or(0, |f| f.max_smem_bytes)
+        },
+        l2_bytes: 0,
+        driver_ptx_major,
+        driver_ptx_minor,
+    };
+    let mut parsed_operands = Vec::with_capacity(operands.len());
+    for (dt, dims) in operands {
+        parsed_operands.push(XlaTensorDesc {
+            dtype: parse_xla_dtype(&dt)?,
+            dims,
+            minor_to_major: Vec::new(),
+        });
+    }
+    let mut parsed_results = Vec::with_capacity(results.len());
+    for (dt, dims) in results {
+        parsed_results.push(XlaTensorDesc {
+            dtype: parse_xla_dtype(&dt)?,
+            dims,
+            minor_to_major: Vec::new(),
+        });
+    }
+    let mut parsed_attrs = Vec::new();
+    if let Some(dict) = attrs {
+        for (k, v) in dict.iter() {
+            let key = k.extract::<String>()?;
+            if v.is_none() {
+                continue;
+            }
+            let val = parse_xla_attr_value(&key, &v)?;
+            parsed_attrs.push((key, val));
+        }
+    }
+    let req = XlaRegionPlanRequest {
+        composite_name: composite_name.to_string(),
+        composite_version,
+        target,
+        operands: parsed_operands,
+        results: parsed_results,
+        attrs: parsed_attrs,
+        has_inplace_accumulator,
+    };
+    let out = PyDict::new(py);
+    match plan_region(&req) {
+        Ok(PlanOutcome::Accepted(resp)) => {
+            out.set_item("admitted", true)?;
+            out.set_item("reason", py.None())?;
+            out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
+            out.set_item("custom_call_target", resp.custom_call_target)?;
+            out.set_item("operand_layouts", resp.operand_layouts)?;
+            out.set_item("result_layouts", resp.result_layouts)?;
+            let aliases: Vec<(u32, u32)> = resp
+                .output_aliases
+                .iter()
+                .map(|a| (a.result_index, a.operand_index))
+                .collect();
+            out.set_item("output_aliases", aliases)?;
+        }
+        Ok(PlanOutcome::Declined(reason)) => {
+            out.set_item("admitted", false)?;
+            out.set_item("reason", reason)?;
+            out.set_item("plan_digest", py.None())?;
+            out.set_item("custom_call_target", py.None())?;
+            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+        }
+        Err(err) => {
+            out.set_item("admitted", false)?;
+            out.set_item("reason", err.to_string())?;
+            out.set_item("plan_digest", py.None())?;
+            out.set_item("custom_call_target", py.None())?;
+            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+        }
+    }
+    Ok(out)
+}
+
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(codegen_plan_xla_composite, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_stage4_gemm_ptx, m)?)?;
