@@ -924,7 +924,16 @@ fn build_ws_tcgen05_kernel(
     }
     if plan.uses_clc {
         let clc_consumers: u32 = 5 + if has_aux_stager { 2 } else { 0 };
-        body.push("mbarrier.init.shared::cta.b64 [%r_clc_full], 1;".into());
+        if cta_group == 2 {
+            body.push("@%p_leader bra L_MBAR_CLCF_L;".into());
+            body.push("mbarrier.init.shared::cta.b64 [%r_clc_full], 2;".into());
+            body.push("bra L_MBAR_CLCF_D;".into());
+            body.push("L_MBAR_CLCF_L:".into());
+            body.push("mbarrier.init.shared::cta.b64 [%r_clc_full], 1;".into());
+            body.push("L_MBAR_CLCF_D:".into());
+        } else {
+            body.push("mbarrier.init.shared::cta.b64 [%r_clc_full], 1;".into());
+        }
         body.push(format!(
             "mbarrier.init.shared::cta.b64 [%r_clc_empty], {clc_consumers};"
         ));
@@ -1166,8 +1175,6 @@ fn build_ws_tcgen05_kernel(
             body.push(format!("bra L_{role}_GRP;"));
         } else if plan.uses_clc {
             if role == "TMA" {
-                body.push("setp.ge.u32 %p_wait_e, %r_ccnt, 1;".into());
-                body.push("@!%p_wait_e bra L_TMA_CLC_ARM;".into());
                 body.push("xor.b32 %r_epar, %r_cpar, 1;".into());
                 body.push("L_TMA_CLC_SPINE:".into());
                 body.push(
@@ -1175,7 +1182,6 @@ fn build_ws_tcgen05_kernel(
                         .into(),
                 );
                 body.push("@!%p_wait bra L_TMA_CLC_SPINE;".into());
-                body.push("L_TMA_CLC_ARM:".into());
                 if cta_group == 2 {
                     body.push("@%p_leader bra L_TMA_CLC_LDR;".into());
                     body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_full], 16;".into());
@@ -1190,6 +1196,12 @@ fn build_ws_tcgen05_kernel(
                             .into(),
                     );
                     body.push("@!%p_wait bra L_TMA_CLC_SPINA;".into());
+                    // Release-arrive on peer's `clc_full` so peer's next arrival on `clc_arm`
+                    // happens strictly after leader's poll of `clc_arm` above.
+                    body.push("or.b32 %r_tmp, %r_lrank, 1;".into());
+                    body.push("cvt.u64.u32 %rd_pbar, %r_clc_full;".into());
+                    body.push("mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_tmp;".into());
+                    body.push("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
                     body.push("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_clc_full], 16;".into());
                     body.push(
                         "clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%r_clc_buf], [%r_clc_full];"
@@ -1211,7 +1223,6 @@ fn build_ws_tcgen05_kernel(
                 body.push("@!%p_wait bra L_TMA_CLC_SPINF;".into());
                 body.push("ld.shared.b128 %q_clc, [%r_clc_buf];".into());
                 body.push("fence.proxy.async.shared::cta;".into());
-                body.push("add.u32 %r_ccnt, %r_ccnt, 1;".into());
             } else {
                 body.push(format!("L_{role}_CLC_SPINF:"));
                 body.push(
@@ -1285,8 +1296,6 @@ fn build_ws_tcgen05_kernel(
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kend;".into());
         body.push("@%p_kdone bra L_TMA_NEXT;".into());
 
-        body.push(format!("setp.ge.u32 %p_wait_e, %r_gstep, {stages};"));
-        body.push("@!%p_wait_e bra L_TMA_ISSUE;".into());
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
         body.push("xor.b32 %r_epar, %r_par, 1;".into());
@@ -1296,7 +1305,6 @@ fn build_ws_tcgen05_kernel(
         ));
         body.push("@!%p_wait bra L_TMA_SPIN_E;".into());
 
-        body.push("L_TMA_ISSUE:".into());
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
@@ -1376,8 +1384,6 @@ fn build_ws_tcgen05_kernel(
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kend;".into());
         body.push("@%p_kdone bra L_AUX_NEXT;".into());
 
-        body.push(format!("setp.ge.u32 %p_wait_e, %r_gstep, {stages};"));
-        body.push("@!%p_wait_e bra L_AUX_STAGE;".into());
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
         body.push("xor.b32 %r_epar, %r_par, 1;".into());
@@ -1386,8 +1392,9 @@ fn build_ws_tcgen05_kernel(
             "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
         ));
         body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
+        // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic/cp.async refill.
+        body.push("fence.proxy.async.shared::cta;".into());
 
-        body.push("L_AUX_STAGE:".into());
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if !a_uses_tma || !b_uses_tma {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
@@ -1536,8 +1543,6 @@ fn build_ws_tcgen05_kernel(
 
     if !has_step_scales {
         if plan.persistent || is_gmm {
-            body.push(format!("setp.ge.u32 %p_wait_t, %r_tcnt, {turns};"));
-            body.push("@!%p_wait_t bra L_MMA_GOT_TMEM;".into());
             body.push("shl.b32 %r_boff, %r_turn, 3;".into());
             body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
             body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
@@ -1549,7 +1554,6 @@ fn build_ws_tcgen05_kernel(
             body.push("tcgen05.fence::after_thread_sync;".into());
         }
 
-        body.push("L_MMA_GOT_TMEM:".into());
         if turns == 2 {
             body.push(format!(
                 "mad.lo.u32 %r_tmem_cur, %r_turn, {single_tmem_cols}, %r_tmem_base;"
@@ -1564,8 +1568,6 @@ fn build_ws_tcgen05_kernel(
     body.push("@%p_kdone bra L_MMA_TILE_END;".into());
 
     if has_step_scales {
-        body.push(format!("setp.ge.u32 %p_wait_t, %r_tcnt, {turns};"));
-        body.push("@!%p_wait_t bra L_MMA_GOT_TMEM;".into());
         body.push("shl.b32 %r_boff, %r_turn, 3;".into());
         body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
         body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
@@ -1575,7 +1577,6 @@ fn build_ws_tcgen05_kernel(
         ));
         body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
         body.push("tcgen05.fence::after_thread_sync;".into());
-        body.push("L_MMA_GOT_TMEM:".into());
         if turns == 2 {
             body.push(format!(
                 "mad.lo.u32 %r_tmem_cur, %r_turn, {single_tmem_cols}, %r_tmem_base;"
@@ -2534,8 +2535,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
         body.push("@%p_kdone bra L_TMA_NEXT;".into());
 
-        body.push(format!("setp.ge.u32 %p_wait_e, %r_gstep, {stages};"));
-        body.push("@!%p_wait_e bra L_TMA_ISSUE;".into());
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
         body.push("xor.b32 %r_epar, %r_par, 1;".into());
@@ -2545,7 +2544,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         ));
         body.push("@!%p_wait bra L_TMA_SPIN_E;".into());
 
-        body.push("L_TMA_ISSUE:".into());
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
@@ -2619,8 +2617,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         );
         body.push("@!%p_wait bra L_AUX_SPIN_TMA;".into());
     } else {
-        body.push(format!("setp.ge.u32 %p_wait_e, %r_gstep, {stages};"));
-        body.push("@!%p_wait_e bra L_AUX_STAGE;".into());
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
         body.push("xor.b32 %r_epar, %r_par, 1;".into());
@@ -2630,8 +2626,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         ));
         body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
     }
+    // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic/cp.async writes.
+    body.push("fence.proxy.async.shared::cta;".into());
 
-    body.push("L_AUX_STAGE:".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
         if !uses_tma {
@@ -2785,8 +2782,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("@!%p_leader bra L_MMA_PEER;".into());
     }
 
-    body.push(format!("setp.ge.u32 %p_wait_t, %r_tcnt, {turns};"));
-    body.push("@!%p_wait_t bra L_MMA_GOT_TMEM;".into());
     body.push("shl.b32 %r_boff, %r_turn, 3;".into());
     body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
     body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
@@ -2797,7 +2792,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
     body.push("tcgen05.fence::after_thread_sync;".into());
 
-    body.push("L_MMA_GOT_TMEM:".into());
     if turns == 2 {
         body.push(format!(
             "mad.lo.u32 %r_tmem_cur, %r_turn, {single_tmem_cols}, %r_tmem_base;"

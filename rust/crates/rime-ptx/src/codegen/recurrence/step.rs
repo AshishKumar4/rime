@@ -2343,7 +2343,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 body.push(format!("add.u32 %r_hc, %r_c, {};", j * total_conv_c));
                 body.push(format!("mul.wide.u32 %rd_off, %r_hc, {hist_eb};"));
                 body.push("add.u64 %rd_ptr, %rd_hout_t, %rd_off;".into());
-                emit_scalar_store_from_f32(&mut body, "%f_nh", "%rd_ptr", spec.hist_dtype);
+                emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_nh", spec.hist_dtype);
                 if is_qk {
                     body.push(format!("L_CVH_{tag}_{j}:"));
                 }
@@ -2562,7 +2562,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("st.global.u16 [%rd_ptr], %uh0;".into());
     } else {
         emit_shared_store_from_f32(&mut body, "%f_h", "%r_saddr", spec.state_dtype);
-        emit_scalar_store_from_f32(&mut body, "%f_h", "%rd_ptr", spec.state_dtype);
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_h", spec.state_dtype);
     }
     body.push("add.u32 %r_k, %r_k, 1;".into());
     body.push("bra L_P2;".into());
@@ -2579,7 +2579,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     } else {
         body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
         body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%f_y0", "%rd_ptr", spec.io_dtype);
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.io_dtype);
     }
     body.push(format!("add.u32 %r_col, %r_col, {threads};"));
     body.push("bra L_COL;".into());
@@ -2643,7 +2643,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push("mul.f32 %f_y0, %f_y0, %f_zv;".into());
         }
         body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%f_y0", "%rd_ptr", spec.io_dtype);
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.io_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {threads};"));
         body.push("bra L_GN2;".into());
         body.push("L_GN2E:".into());
@@ -2679,7 +2679,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("@%p_done bra L_ID_OE;".into());
         body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
         body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%f_y0", "%rd_ptr", spec.io_dtype);
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y0", spec.io_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {threads};"));
         body.push("bra L_ID_O;".into());
         body.push("L_ID_OE:".into());
