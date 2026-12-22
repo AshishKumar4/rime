@@ -10,6 +10,9 @@ use crate::check::same_bytes;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Schedule {
     pub groups: Vec<Group>,
+    /// Who gets from whom in each [`Kind::Permute`]: for each place in its group, the place of the rank that the one
+    /// there gets from, or the number of ranks where it gets nothing.
+    pub permutations: Vec<Vec<usize>>,
     pub events: Vec<Event>,
 }
 
@@ -52,6 +55,9 @@ pub enum Kind {
     ReduceScatter(Reduction),
     /// Each rank gets the part meant for it of what each of them has.
     AllToAll,
+    /// Each rank gets what one of them has, or nothing, as this one of the schedule's permutations says. Every rank of
+    /// the group comes to it, those too that neither give nor get.
+    Permute(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +293,7 @@ fn makes_sense(schedule: &Schedule, inside: &[usize], event: usize) -> bool {
         Event::Collective(collective) => {
             collective.group < schedule.groups.len()
                 && (!collective.joined || joins(schedule, collective, event))
+                && kind_makes_sense(schedule, collective)
         }
         Event::Begin(Turns::Count(_)) => true,
         Event::Begin(Turns::While { first, .. }) => {
@@ -304,6 +311,39 @@ fn makes_sense(schedule: &Schedule, inside: &[usize], event: usize) -> bool {
             }
         }
     }
+}
+
+/// Whether the kind of `collective`, whose group there is, is one for as many ranks as that has.
+fn kind_makes_sense(schedule: &Schedule, collective: Collective) -> bool {
+    match collective.kind {
+        Kind::Permute(permutation) => {
+            permutation < schedule.permutations.len()
+                && permutes(
+                    &schedule.permutations[permutation],
+                    schedule.groups[collective.group].ranks.len(),
+                )
+        }
+        _ => true,
+    }
+}
+
+/// Whether `from` says for each of `ranks` places whom the rank there gets from, and no rank gives twice.
+fn permutes(from: &[usize], ranks: usize) -> bool {
+    if from.len() != ranks {
+        return false;
+    }
+    let mut gives = vec![false; ranks];
+    let mut i = 0usize;
+    while i < from.len() {
+        if from[i] > ranks || (from[i] < ranks && gives[from[i]]) {
+            return false;
+        }
+        if from[i] < ranks {
+            gives[from[i]] = true;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Whether the event before `event` is a collective of the same group.
@@ -513,7 +553,7 @@ fn same_event(schedules: &[Schedule], ranks: &Ranks, state: &State, a: usize, b:
     match (events_a[at_a], events_b[at_b]) {
         (Event::Collective(of_a), Event::Collective(of_b)) => {
             ranks.groups[a][of_a.group] == ranks.groups[b][of_b.group]
-                && of_a.kind == of_b.kind
+                && same_kind(&schedules[a], of_a.kind, &schedules[b], of_b.kind)
                 && of_a.element == of_b.element
                 && of_a.count == of_b.count
                 && of_a.joined == of_b.joined
@@ -533,6 +573,16 @@ fn same_event(schedules: &[Schedule], ranks: &Ranks, state: &State, a: usize, b:
             _ => true,
         },
         _ => false,
+    }
+}
+
+/// Whether a kind of one schedule is that of another, both of which make sense.
+fn same_kind(a: &Schedule, kind_a: Kind, b: &Schedule, kind_b: Kind) -> bool {
+    match (kind_a, kind_b) {
+        (Kind::Permute(from_a), Kind::Permute(from_b)) => {
+            same_list(&a.permutations[from_a], &b.permutations[from_b])
+        }
+        _ => kind_a == kind_b,
     }
 }
 
@@ -607,6 +657,11 @@ impl Schedule {
             words.extend([group.name, group.ranks.len() as u64]);
             words.extend(group.ranks.iter().map(|&rank| rank as u64));
         }
+        words.push(self.permutations.len() as u64);
+        for from in &self.permutations {
+            words.push(from.len() as u64);
+            words.extend(from.iter().map(|&rank| rank as u64));
+        }
         words.push(self.events.len() as u64);
         for event in &self.events {
             words.extend(match *event {
@@ -617,15 +672,16 @@ impl Schedule {
                     count,
                     joined,
                 }) => {
-                    let (kind, reduction) = match kind {
-                        Kind::AllReduce(reduction) => (0, reduction as u64),
-                        Kind::AllGather => (1, 0),
-                        Kind::ReduceScatter(reduction) => (2, reduction as u64),
-                        Kind::AllToAll => (3, 0),
+                    let (kind, reduction, permutation) = match kind {
+                        Kind::AllReduce(reduction) => (0, reduction as u64, 0),
+                        Kind::AllGather => (1, 0, 0),
+                        Kind::ReduceScatter(reduction) => (2, reduction as u64, 0),
+                        Kind::AllToAll => (3, 0, 0),
+                        Kind::Permute(permutation) => (7, 0, permutation as u64),
                     };
                     let what =
                         kind | reduction << 8 | u64::from(joined) << 16 | u64::from(element) << 32;
-                    [group as u64, what, count]
+                    [group as u64 | permutation << 32, what, count]
                 }
                 Event::Begin(Turns::Count(count)) => [0, 4, count.into()],
                 Event::Begin(Turns::While { first, again }) => [first as u64, 5, again as u64],
@@ -646,13 +702,17 @@ impl Schedule {
             return None;
         }
         let mut schedule = Self::default();
+        let list = |words: &mut dyn Iterator<Item = u64>| -> Option<Vec<usize>> {
+            let count = words.next()?;
+            (0..count).map(|_| words.next()?.try_into().ok()).collect()
+        };
         for _ in 0..words.next()? {
-            let (name, ranks) = (words.next()?, words.next()?);
-            let ranks = (0..ranks).map(|_| words.next().and_then(|rank| rank.try_into().ok()));
-            schedule.groups.push(Group {
-                name,
-                ranks: ranks.collect::<Option<_>>()?,
-            });
+            let name = words.next()?;
+            let ranks = list(&mut words)?;
+            schedule.groups.push(Group { name, ranks });
+        }
+        for _ in 0..words.next()? {
+            schedule.permutations.push(list(&mut words)?);
         }
         for _ in 0..words.next()? {
             let first = usize::try_from(words.next()?).ok()?;
@@ -673,13 +733,15 @@ impl Schedule {
                         4 => Reduction::Average,
                         _ => return None,
                     };
+                    let (group, permutation) = (first & 0xffff_ffff, first >> 32);
                     Event::Collective(Collective {
-                        group: first,
+                        group,
                         kind: match kind {
                             0 => Kind::AllReduce(reduction),
                             1 => Kind::AllGather,
                             2 => Kind::ReduceScatter(reduction),
                             3 => Kind::AllToAll,
+                            7 => Kind::Permute(permutation),
                             _ => return None,
                         },
                         element: (what >> 32) as u32,
@@ -695,4 +757,4 @@ impl Schedule {
 }
 
 /// The first word of a schedule's bytes, another for each way of writing them.
-const LAYOUT: u64 = u64::from_le_bytes(*b"rimeranK");
+const LAYOUT: u64 = u64::from_le_bytes(*b"rimeranL");

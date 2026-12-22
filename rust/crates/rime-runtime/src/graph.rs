@@ -694,7 +694,12 @@ fn bind_all(
 fn collectives(layout: &Layout, frame: &Frame, in_loop: bool, found: &mut Vec<Uncaptured>) {
     for node in &frame.nodes {
         match &node.action {
-            Action::Collective { among, kind, pairs } => {
+            Action::Collective {
+                among,
+                kind,
+                from,
+                pairs,
+            } => {
                 let part = |pair: &Pair| Part {
                     from: layout.addresses[pair.from],
                     to: layout.addresses[pair.to],
@@ -704,6 +709,7 @@ fn collectives(layout: &Layout, frame: &Frame, in_loop: bool, found: &mut Vec<Un
                 found.push(Uncaptured {
                     among: among.clone(),
                     kind: *kind,
+                    from: from.clone(),
                     parts: pairs.iter().map(part).collect(),
                     in_loop,
                 });

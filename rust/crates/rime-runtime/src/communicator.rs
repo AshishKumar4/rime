@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use cuda_core::{Context, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
 
-use crate::nccl::{self, Handle, Nccl, Part};
+use crate::nccl::{self, Handle, Nccl, Part, Peers};
 use crate::retire::{Retired, Retirement};
 use crate::{CommunicatorId, RuntimeError};
 
@@ -22,6 +22,8 @@ struct Joined {
     /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
     failed: OnceLock<(&'static str, i32)>,
     group: Group,
+    /// The place of this rank in `group`.
+    own: usize,
     network: Arc<Network>,
     context: Arc<Context>,
     end: End,
@@ -62,7 +64,7 @@ impl Communicator {
         Ok(Self::new(
             nccl,
             handle,
-            group,
+            (group, own),
             context,
             network,
             End::Destroy(retirement),
@@ -81,7 +83,7 @@ impl Communicator {
     ) -> Result<Self, RuntimeError> {
         let (nccl, handle) = (Nccl::get()?, Handle(handle));
         // SAFETY: the caller's promise.
-        let (count, _) = unsafe { nccl.place(handle) }?;
+        let (count, own) = unsafe { nccl.place(handle) }?;
         check_ranks(ranks)?;
         if count != ranks.len() {
             let what = format!("the communicator is among {count}, not {ranks:?}");
@@ -94,7 +96,7 @@ impl Communicator {
         Ok(Self::new(
             nccl,
             handle,
-            group,
+            (group, own),
             context,
             network,
             End::Owner(owner),
@@ -104,7 +106,7 @@ impl Communicator {
     fn new(
         nccl: &'static Nccl,
         handle: Handle,
-        group: Group,
+        (group, own): (Group, usize),
         context: &Arc<Context>,
         network: &Arc<Network>,
         end: End,
@@ -115,6 +117,7 @@ impl Communicator {
             handle: Mutex::new(handle),
             failed: OnceLock::new(),
             group,
+            own,
             network,
             context,
             end,
@@ -133,6 +136,11 @@ impl Communicator {
         self.with(|handle| unsafe { self.0.nccl.status(handle) })
     }
 
+    /// The place of this process's rank among them.
+    pub(crate) fn own(&self) -> usize {
+        self.0.own
+    }
+
     pub(crate) fn group(&self) -> &Group {
         &self.0.group
     }
@@ -147,11 +155,16 @@ impl Communicator {
     pub(crate) unsafe fn start(
         &self,
         kind: Kind,
+        from: &[usize],
         parts: &[Part],
         stream: sys::CUstream,
     ) -> Result<(), RuntimeError> {
+        let peers = Peers {
+            gives: from.iter().position(|&giver| giver == self.0.own),
+            gets: (from.get(self.0.own).copied()).filter(|&giver| giver < from.len()),
+        };
         // SAFETY: the handle is live until `self` is dropped, and no other thread uses it now.
-        self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, parts, stream) })
+        self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, peers, parts, stream) })
     }
 
     /// The error it is known to have met. Unlike [`status`](Self::status) this never waits for a thread that is

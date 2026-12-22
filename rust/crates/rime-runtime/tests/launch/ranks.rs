@@ -296,6 +296,77 @@ fn collectives_leave_each_rank_what_it_should_have() {
     assert_sound(&mut driver);
 }
 
+/// Every rank of a permutation takes its turn, though it neither gives nor gets, and one that gets nothing is left
+/// with zeros.
+#[test]
+fn ranks_get_from_whom_a_permutation_says() {
+    let mut driver = Driver::take();
+    let permutations: [[Option<usize>; 4]; 5] = [
+        [Some(3), Some(0), Some(1), Some(2)],
+        [Some(0), Some(2), Some(1), Some(3)],
+        [None, Some(0), None, None],
+        [Some(1), None, Some(2), None],
+        [None; 4],
+    ];
+    for delays in [false, true] {
+        driver.refuse(b"stand_in_delay", delays);
+        on_ranks(4, |mut rank| {
+            let own = rank.number;
+            let world = rank.world();
+            let mine = rank.words(&[10 + own as u32, 20 + own as u32]);
+            // A type NCCL does not have.
+            let halves = [30 + own as u16; 3];
+            let halves = (rank.gpu)
+                .from_host(&mut rank.stream, BufferDType::U16, &[3], &halves)
+                .unwrap();
+            let results: Vec<[Tensor; 3]> = permutations
+                .iter()
+                .map(|_| {
+                    let got = rank.words(&[9; 2]);
+                    let half = rank.gpu.zeros(&mut rank.stream, BufferDType::U16, &[3]);
+                    [got, half.unwrap(), rank.words(&[0; 2])]
+                })
+                .collect();
+            let mut step = Step::new();
+            let [mine_, halves_] = [&mine, &halves].map(|tensor| step.tensor(tensor));
+            for (from, results) in permutations.iter().zip(&results) {
+                let [got, half, sum] = results.each_ref().map(|tensor| step.tensor(tensor));
+                step.permute(&world, from, &[(mine_, got), (halves_, half)])
+                    .unwrap();
+                // What comes after is kept in its place.
+                step.collective(&world, SUM, &[(got, sum)]).unwrap();
+            }
+            // Around the ring in a loop, back to where it was.
+            let [around, next] = [(); 2].map(|()| step.workspace(BufferDType::U32, &[2]).unwrap());
+            step.copy(mine_, around).unwrap();
+            step.repeat(4, |step| {
+                step.permute(&world, &permutations[0], &[(around, next)])?;
+                step.copy(next, around)
+            })
+            .unwrap();
+            let back = rank.words(&[0; 2]);
+            let back_ = step.tensor(&back);
+            step.copy(around, back_).unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            for _ in 0..2 {
+                rank.replay(&mut graph);
+                for (from, [got, half, sum]) in permutations.iter().zip(&results) {
+                    let of = |rank: usize| {
+                        from[rank].map_or([0, 0], |giver| [10, 20].map(|word| word + giver as u32))
+                    };
+                    assert_eq!(rank.read(got), of(own), "{from:?}");
+                    let half = half.to_host::<u16>(&mut rank.stream).unwrap();
+                    assert_eq!(half, [from[own].map_or(0, |giver| 30 + giver as u16); 3]);
+                    let total = |i: usize| (0..4).map(|rank| of(rank)[i]).sum::<u32>();
+                    assert_eq!(rank.read(sum), [total(0), total(1)]);
+                }
+                assert_eq!(rank.read(&back), [10 + own as u32, 20 + own as u32]);
+            }
+        });
+    }
+    assert_sound(&mut driver);
+}
+
 /// Compute that needs nothing of a collective runs while other ranks are still to come to it. Collectives of
 /// one device wait for each other, though they are among other ranks and share no memory.
 #[test]
@@ -420,6 +491,20 @@ fn ranks_that_do_not_fit_together_all_get_an_error() {
             event: 1,
             other: 1,
             at: 1,
+        },
+    );
+    // One rank that means to get from another than the rest have it do.
+    let errors = refused(&|rank, step, world, [a, b, _]| {
+        let from = [Some(2), Some(0), if rank == 2 { None } else { Some(1) }];
+        step.permute(world, &from, &[(a, b)]).unwrap();
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 0,
+            other: 2,
+            at: 0,
         },
     );
     // Two communicators of the same ranks, used the other way round on one.
@@ -967,6 +1052,22 @@ fn collectives_that_make_no_sense_are_refused() {
                 "{kind:?}: {refused:?}"
             );
         }
+        // One that gives twice, a rank there is none of, one too few, and tensors that are not alike.
+        for (from, pair) in [
+            (&[Some(0), Some(0)][..], (two_, halves)),
+            (&[Some(2), None], (two_, two_)),
+            (&[Some(0)], (two_, two_)),
+            (&[Some(1), Some(0)], (two_, four_)),
+            (&[Some(1), Some(0)], (two_, two_)),
+        ] {
+            let refused = step.permute(&world, from, &[pair]);
+            assert!(
+                matches!(refused, Err(RuntimeError::Collective(_))),
+                "{from:?}: {refused:?}"
+            );
+        }
+        let refused = step.collective(&world, Collective::Permute(0), &[(two_, three)]);
+        assert!(matches!(refused, Err(RuntimeError::Collective(_))));
         step.collective(&world, scatter, &[(four_, two_)]).unwrap();
         // Alone, no rank can know what the others do.
         let alone = rank.gpu.compile(&mut rank.stream, step).map(drop);

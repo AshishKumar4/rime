@@ -11,7 +11,7 @@
 
 namespace {
 
-enum class Kind { AllReduce, AllGather, ReduceScatter, AllToAll };
+enum class Kind { AllReduce, AllGather, ReduceScatter, AllToAll, Send, Receive };
 struct Call {
     Kind kind;
     const uint8_t* from;
@@ -19,6 +19,7 @@ struct Call {
     size_t count;
     ncclDataType_t type;
     ncclRedOp_t op;
+    int peer = -1;  // Who gets what is sent, or sends what is received.
 
     bool like(const Call& other) const {
         return kind == other.kind && count == other.count && type == other.type && op == other.op;
@@ -33,6 +34,8 @@ struct Meeting {
 struct World {
     int joined = 0, connected = 0, left = 0;
     std::map<uint64_t, Meeting> meetings;
+    // What was sent and is still to be received, by who sent it and to whom, with its number and type.
+    std::map<std::pair<int, int>, std::deque<std::pair<Call, std::vector<uint8_t>>>> sent;
 };
 struct Comm {
     World* world;
@@ -127,9 +130,48 @@ std::vector<std::vector<uint8_t>> exchange(const std::vector<Call>& calls) {
             case Kind::AllToAll:
                 for (const Call& from : calls)
                     left[rank].insert(left[rank].end(), from.from + rank * part, from.from + (rank + 1) * part);
+                break;
+            case Kind::Send: case Kind::Receive: note("mismatched-collective");
         }
     }
     return left;
+}
+
+bool is_sent(const Call& call) { return call.kind == Kind::Send || call.kind == Kind::Receive; }
+
+// Sends and receives of one group. Only the ranks they name have to come.
+Op trade(Comm* comm, const std::vector<Call>& calls, Meeting** out) {
+    if (comm->error != ncclSuccess) note("used-after-error");
+    auto* meeting = *out = new Meeting;
+    meeting->left[comm->rank].resize(calls.size());
+    auto own = calls[0].to ? calls[0].to : calls[0].from;
+    note("collective-starts ", id(comm->context), " ", id(own));
+    if (under_way[comm->context]++) note("overlapping-collectives");
+    for (const Call& call : calls) {
+        size_t bytes = call.count * width(call.type);
+        const uint8_t* buffer = call.kind == Kind::Send ? call.from : call.to;
+        within(buffer, bytes);
+        touch("collective", reinterpret_cast<CUdeviceptr>(buffer));
+        if (call.kind == Kind::Send)
+            comm->world->sent[{comm->rank, call.peer}].push_back({call, {buffer, buffer + bytes}});
+    }
+    return [=] {
+        std::map<int, size_t> wanted;
+        for (const Call& call : calls)
+            if (call.kind == Kind::Receive && comm->world->sent[{call.peer, comm->rank}].size() < ++wanted[call.peer])
+                return false;
+        for (size_t i = 0; i < calls.size(); ++i) {
+            if (calls[i].kind != Kind::Receive) continue;
+            auto& sent = comm->world->sent[{calls[i].peer, comm->rank}];
+            auto& [call, bytes] = sent.front();
+            if (call.count != calls[i].count || call.type != calls[i].type) note("mismatched-collective");
+            else meeting->left[comm->rank][i] = bytes;
+            sent.pop_front();
+        }
+        --under_way[comm->context];
+        note("collective-ends ", id(comm->context), " ", id(own));
+        return true;
+    };
 }
 
 Op come(Comm* comm, const std::vector<Call>& calls, bool posts, Meeting** out) {
@@ -182,8 +224,11 @@ ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t ha
     // This one has no products, and a communicator is of no use after an error.
     if (std::any_of(calls.begin(), calls.end(), [](auto& call) { return call.op == ncclProd; }))
         return comm->error = ncclSystemError;
-    // The first collective of a communicator connects its ranks, which each has to come for.
-    if (!std::exchange(comm->connected, true)) {
+    bool trades = is_sent(calls[0]);
+    if (std::any_of(calls.begin(), calls.end(), [=](auto& call) { return is_sent(call) != trades; }))
+        return ncclInvalidUsage;
+    // The first collective of a communicator connects its ranks, which each has to come for. Sending connects two.
+    if (!trades && !std::exchange(comm->connected, true)) {
         {
             Guard guard(lock);
             ++comm->world->connected;
@@ -202,8 +247,8 @@ ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t ha
         return node;
     };
     for (const Call& call : calls) {
-        name("collective", reinterpret_cast<CUdeviceptr>(call.from));
-        name("collective", reinterpret_cast<CUdeviceptr>(call.to));
+        if (call.from) name("collective", reinterpret_cast<CUdeviceptr>(call.from));
+        if (call.to) name("collective", reinterpret_cast<CUdeviceptr>(call.to));
     }
     ++comm->captured;
     stream->capture->comms.push_back(comm);
@@ -214,13 +259,14 @@ ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t ha
     // The call to the host waits for nothing, not even what the stream had before.
     auto device = reinterpret_cast<int*>(comm->context) - primary_contexts;
     bool posts = device >= 0 && device < kDevices && reaching_out >> device & 1;
+    posts = posts && !trades;
     if (posts) {
         stream->last.push_back(add(CU_GRAPH_NODE_TYPE_HOST, {}));
         stream->last.back()->run = [=] { comm->posted.push_back(calls[0]); };
     }
     Node* node = add(CU_GRAPH_NODE_TYPE_KERNEL, stream->last);
     auto* meeting = new Meeting*;
-    node->meet = [=] { return come(comm, calls, posts, meeting); };
+    node->meet = [=] { return trades ? trade(comm, calls, meeting) : come(comm, calls, posts, meeting); };
     // Its results are there once its last nodes have run, of which NCCL may have several.
     size_t ends = std::min<size_t>(calls.size(), 2);
     stream->last.assign(ends, nullptr);
@@ -229,7 +275,8 @@ ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t ha
         stream->last[end] = add(CU_GRAPH_NODE_TYPE_KERNEL, {node});
         stream->last[end]->run = [=] {
             const auto& left = (*meeting)->left[comm->rank];
-            for (size_t i = end; i < left.size(); i += ends) std::memcpy(calls[i].to, left[i].data(), left[i].size());
+            for (size_t i = end; i < left.size(); i += ends)
+                if (!left[i].empty()) std::memcpy(calls[i].to, left[i].data(), left[i].size());
         };
     }
     if (!comm->one_graph) add(CU_GRAPH_NODE_TYPE_EVENT_RECORD, {node});
@@ -399,6 +446,16 @@ ncclResult_t ncclReduceScatter(const void* from, void* to, size_t count, ncclDat
 ncclResult_t ncclAlltoAll(const void* from, void* to, size_t count, ncclDataType_t type, ncclComm_t comm,
                           cudaStream_t stream) {
     return call(comm, stream, {Kind::AllToAll, static_cast<const uint8_t*>(from), static_cast<uint8_t*>(to), count, type, ncclSum});
+}
+
+ncclResult_t ncclSend(const void* from, size_t count, ncclDataType_t type, int peer, ncclComm_t comm,
+                      cudaStream_t stream) {
+    if (peer < 0 || peer >= of(comm)->ranks) return ncclInvalidArgument;
+    return call(comm, stream, {Kind::Send, static_cast<const uint8_t*>(from), nullptr, count, type, ncclSum, peer});
+}
+ncclResult_t ncclRecv(void* to, size_t count, ncclDataType_t type, int peer, ncclComm_t comm, cudaStream_t stream) {
+    if (peer < 0 || peer >= of(comm)->ranks) return ncclInvalidArgument;
+    return call(comm, stream, {Kind::Receive, nullptr, static_cast<uint8_t*>(to), count, type, ncclSum, peer});
 }
 
 }  // extern "C"

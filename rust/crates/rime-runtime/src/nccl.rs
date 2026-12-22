@@ -134,6 +134,8 @@ functions! {
     all_gather = "ncclAllGather": fn(*const c_void, *mut c_void, usize, c_int, Handle, CUstream);
     reduce_scatter = "ncclReduceScatter": fn(*const c_void, *mut c_void, usize, c_int, c_int, Handle, CUstream);
     all_to_all = "ncclAlltoAll": fn(*const c_void, *mut c_void, usize, c_int, Handle, CUstream);
+    send = "ncclSend": fn(*const c_void, usize, c_int, c_int, Handle, CUstream);
+    receive = "ncclRecv": fn(*mut c_void, usize, c_int, c_int, Handle, CUstream);
 }
 
 /// One buffer of a collective: where it is read and written, its element type by NCCL's number, and the count
@@ -144,6 +146,13 @@ pub(crate) struct Part {
     pub(crate) to: u64,
     pub(crate) element: c_int,
     pub(crate) count: u64,
+}
+
+/// The rank that this one gives to in a permutation, and the one it gets from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Peers {
+    pub(crate) gives: Option<usize>,
+    pub(crate) gets: Option<usize>,
 }
 
 impl Nccl {
@@ -303,6 +312,7 @@ impl Nccl {
         &self,
         handle: Handle,
         kind: Kind,
+        peers: Peers,
         parts: &[Part],
         stream: CUstream,
     ) -> Result<(), RuntimeError> {
@@ -339,6 +349,22 @@ impl Nccl {
                         "ncclAlltoAll",
                         (self.all_to_all)(from, to, count, element, handle, stream),
                     ),
+                    Kind::Permute(_) => {
+                        // Grouped as they are, no rank waits for one to get before it gives. One may be both.
+                        let gives = peers.gives.map(|peer| {
+                            (self.send)(from, count, element, peer as c_int, handle, stream)
+                        });
+                        let gets = peers.gets.map(|peer| {
+                            (self.receive)(to, count, element, peer as c_int, handle, stream)
+                        });
+                        match (gives, gets) {
+                            (Some(code), None) => ("ncclSend", code),
+                            (Some(code), _) if code != 0 && code != IN_PROGRESS => {
+                                ("ncclSend", code)
+                            }
+                            (_, code) => ("ncclRecv", code.unwrap_or(0)),
+                        }
+                    }
                 }
             };
             // Within a group nothing is begun yet.
