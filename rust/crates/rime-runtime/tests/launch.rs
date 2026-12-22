@@ -127,10 +127,10 @@ impl Driver {
         }
     }
 
-    /// The handle of the graph last created, as the journal has it.
-    fn last_graph(&mut self) -> String {
-        let created = |line: &String| line.strip_prefix("create-graph ").map(str::to_owned);
-        self.journal().iter().rev().find_map(created).unwrap()
+    /// The handle in the journal's last line that starts with `made`, such as "create-graph ".
+    fn last(&mut self, made: &str) -> String {
+        let handle = |line: &String| line.strip_prefix(made).map(str::to_owned);
+        self.journal().iter().rev().find_map(handle).unwrap()
     }
 
     fn assert_no_misuse(&mut self) {
@@ -422,7 +422,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let (left, right) = (normed(), normed());
     step.launch(&gemm, &[left, right], &[to], &[]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
-    let handle = driver.last_graph();
+    let handle = driver.last("create-graph ");
     let size = format!(" {}", graph.plan().plan.bytes);
     let allocated = |line: &&String| line.starts_with("allocate ") && line.ends_with(&size);
     let workspace = driver.journal().iter().rev().find(allocated).unwrap();
@@ -482,7 +482,7 @@ fn a_replayed_graph_holds_its_buffers_until_it_is_done() {
         .compile(&mut stream, product(&kernel, &a, &b, &y))
         .unwrap();
     let freed = format!("free {}", address(&a));
-    let destroyed = format!("destroy-graph {}", driver.last_graph());
+    let destroyed = format!("destroy-graph {}", driver.last("create-graph "));
     drop(kernel);
     driver.hold(handle);
     stream.replay(&mut graph).unwrap();
@@ -697,10 +697,25 @@ fn a_loop_that_may_not_run_can_still_use_workspace_around_it() {
         Err(RuntimeError::Plan(PlanError::ReadBeforeWrite { op: 2, .. }))
     );
     assert!(unwritten, "{refused:?}");
+
+    // A turn that may write it and then surely does has written it.
+    let mut step = Step::new();
+    let [flag, zero, x, y] = [&flag, &zero, &x, &y].map(|tensor| step.tensor(tensor));
+    let between = step.workspace(BufferDType::U32, &[1]).unwrap();
+    step.repeat(2, |step| {
+        step.repeat_while(flag, |step| {
+            step.copy(x, between)?;
+            step.copy(zero, flag)
+        })?;
+        step.copy(zero, between)
+    })
+    .unwrap();
+    step.copy(between, y).unwrap();
+    gpu.compile(&mut stream, step).unwrap();
 }
 
 /// Letting a graph go destroys it whatever error its context has yet to report, and leaves that error to
-/// be reported.
+/// be reported, though the last use of a kernel's module goes with it.
 #[test]
 fn a_dropped_graph_is_destroyed_and_hides_no_error() {
     let mut driver = Driver::take();
@@ -708,14 +723,24 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
     // SAFETY: the stand-in never destroys its host context.
     let gpu = unsafe { Gpu::borrow(context, 0, 0, Arc::new(())) }.unwrap();
     let mut stream = gpu.stream().unwrap();
-    let graph = gpu.compile(&mut stream, Step::new()).unwrap();
-    let handle = driver.last_graph();
+    let kernel = load(&gpu, &norm());
+    let unloaded = format!("unload {}", driver.last("load "));
+    let tensors = norm_buffers(&gpu, &mut stream);
+    let mut step = Step::new();
+    let values = tensors.each_ref().map(|tensor| step.tensor(tensor));
+    step.launch(&kernel, &values[..1], &values[1..], &[EPS])
+        .unwrap();
+    let graph = gpu.compile(&mut stream, step).unwrap();
+    let handle = driver.last("create-graph ");
+    drop(kernel);
+    assert_eq!(driver.position(&unloaded), None);
     let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
     gpu.context().record_err(Err::<(), _>(DriverError(lost)));
     drop(graph);
     for destroyed in ["destroy-exec", "destroy-graph"] {
         assert!(driver.position(&format!("{destroyed} {handle}")).is_some());
     }
+    assert!(driver.position(&unloaded).is_some());
     assert_driver_error(stream.synchronize(), lost);
 }
 
@@ -740,6 +765,18 @@ fn a_step_refuses_what_could_not_run() {
             tensor: 0
         }))
     ));
+    // Zeroing it is writing it.
+    x.write(&mut stream, &[1u16; 3 * 2560]).unwrap();
+    let mut zeroed = Step::new();
+    let to = zeroed.tensor(&x);
+    let from = zeroed.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    zeroed.zero(from).unwrap();
+    zeroed.copy(from, to).unwrap();
+    let mut zeroed = gpu.compile(&mut stream, zeroed).unwrap();
+    for _ in 0..2 {
+        stream.replay(&mut zeroed).unwrap();
+        assert_eq!(x.to_host::<u16>(&mut stream).unwrap(), [0; 3 * 2560]);
+    }
     let mut perhaps = Step::new();
     let word = gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
     let word_pair = gpu.zeros(&mut stream, BufferDType::U32, &[2]).unwrap();
@@ -794,6 +831,27 @@ fn a_step_refuses_what_could_not_run() {
         Ok(())
     });
     assert!(matches!(refused, Err(RuntimeError::OutOfScope)));
+
+    // One that takes its own step away from inside a loop, and puts it back a loop further out.
+    let mut swapped = Step::new();
+    let [from, to] = [(); 2].map(|()| swapped.tensor(&word));
+    let refused = swapped.repeat(1, |step| {
+        let between = step.workspace(BufferDType::U32, &[1])?;
+        step.copy(from, between)?;
+        let mut taken = Step::new();
+        let inner = step.repeat(1, |step| {
+            step.copy(between, to)?;
+            std::mem::swap(step, &mut taken);
+            Ok(())
+        });
+        assert!(matches!(inner, Err(RuntimeError::OutOfScope)));
+        std::mem::swap(step, &mut taken);
+        Ok(())
+    });
+    assert!(matches!(refused, Err(RuntimeError::OutOfScope)));
+    swapped.zero(to).unwrap();
+    let swapped = gpu.compile(&mut stream, swapped).unwrap();
+    assert_eq!(swapped.plan().program.ops.len(), 1);
 
     // Another step's value, shapes that differ, and results that overlap.
     let mut step = Step::new();

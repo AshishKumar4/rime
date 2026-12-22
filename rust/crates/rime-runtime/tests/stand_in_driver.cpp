@@ -448,10 +448,16 @@ CUresult CUDAAPI cuModuleLoadData(CUmodule* module, const void* image) {
     auto* loaded = new Module;
     loaded->cubin = std::memcmp(image, "\x7f" "ELF", 4) == 0;
     if (!loaded->cubin) parse(static_cast<const char*>(image), *loaded);
+    Guard guard(lock);
+    note("load ", id(loaded));
     *module = reinterpret_cast<CUmodule>(loaded);
     return CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuModuleUnload(CUmodule) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuModuleUnload(CUmodule module) {
+    Guard guard(lock);
+    note("unload ", id(module));
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuModuleGetFunction(CUfunction* function, CUmodule handle, const char* name) {
     Guard guard(lock);
     auto* module = reinterpret_cast<Module*>(handle);

@@ -1,14 +1,14 @@
 use std::ptr::null_mut;
 use std::sync::Arc;
 
-use cuda_core::{Context, DriverError, Function, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Memory, Plan, Program, Writes};
+use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, sys};
+use rime_graph::{Memory, Plan, Program};
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::error::INVALID_CONTEXT;
 use crate::kernel::Buffer;
 use crate::step::{Action, Frame, Slot};
-use crate::work::{Param, Work, add_node, zeroed_node};
+use crate::work::{EntryPoint, Param, Work, add_node, zeroed_node};
 use crate::{Gpu, RuntimeError, Step, Stream};
 
 /// A [`Step`] built into one CUDA graph, to be put on a stream again and again.
@@ -132,7 +132,7 @@ pub(crate) struct Executable {
     /// Null until the graph is complete.
     launchable: sys::CUgraphExec,
     /// The kernels its nodes launch.
-    functions: Vec<Arc<Function>>,
+    functions: Vec<Arc<EntryPoint>>,
 }
 
 // SAFETY: the handles belong to the driver, which lets any thread use them, one at a time. They are used
@@ -197,8 +197,7 @@ impl Graph {
                     return Err(INVALID_CONTEXT.into());
                 }
                 let mut uses = plan.program.ops.iter().flatten();
-                let written =
-                    uses.any(|access| access.tensor == tensor && access.writes != Writes::Nothing);
+                let written = uses.any(|access| access.tensor == tensor && access.writes());
                 buffers.push((bound.storage().clone(), written));
             }
         }
@@ -250,8 +249,8 @@ fn kernels_in(frame: &Frame, context: &Arc<Context>) -> bool {
 
 /// The kernels of `conditions.ptx`.
 struct ConditionKernels {
-    count: Arc<Function>,
-    test: Arc<Function>,
+    count: Arc<EntryPoint>,
+    test: Arc<EntryPoint>,
 }
 
 struct Builder<'a> {
@@ -450,8 +449,8 @@ impl Builder<'_> {
                 let context = self.gpu.context();
                 let module = context.load_module_from_ptx_src(include_str!("conditions.ptx"))?;
                 ConditionKernels {
-                    count: Arc::new(module.load_function("rime_count")?),
-                    test: Arc::new(module.load_function("rime_test")?),
+                    count: EntryPoint::new(module.load_function("rime_count")?),
+                    test: EntryPoint::new(module.load_function("rime_test")?),
                 }
             }
         };
@@ -459,7 +458,7 @@ impl Builder<'_> {
     }
 }
 
-fn one_thread(function: Arc<Function>, params: Vec<Param>) -> Work {
+fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
     Work {
         function,
         grid: [1; 3],

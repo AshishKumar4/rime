@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cuda_core::{Context, Function, Module, RawDeviceBuffer};
+use cuda_core::{Context, Module, RawDeviceBuffer};
 use rime_facts::TargetSm;
 use rime_ffi::bundle::ImageEntry;
 use rime_ffi::tma_encode::encode_tma_tiled;
@@ -12,13 +12,13 @@ use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding, TmaTiledSpec};
 
 use crate::error::INVALID_CONTEXT;
-use crate::work::{Param, Work};
+use crate::work::{EntryPoint, Param, Work};
 use crate::{Gpu, RuntimeError, Tensor};
 
 /// A Rime kernel loaded on one device, with the ABI its launches are checked against.
 #[derive(Clone, Debug)]
 pub struct Kernel {
-    function: Arc<Function>,
+    function: Arc<EntryPoint>,
     abi: Arc<FormalKernelAbi>,
     target: TargetSm,
 }
@@ -91,7 +91,7 @@ impl Kernel {
         // Above the portable limit, the driver refuses shared memory a function has not opted into.
         function.set_max_dynamic_shared_memory_bytes(abi.smem_bytes)?;
         Ok(Self {
-            function: Arc::new(function),
+            function: EntryPoint::new(function),
             abi: Arc::new(abi),
             target,
         })

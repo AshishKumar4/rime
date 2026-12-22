@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::ptr::{from_mut, null, null_mut};
 use std::sync::Arc;
 
@@ -8,13 +10,43 @@ use cuda_core::{
 };
 use rime_ffi::tma_encode::RawTensorMap;
 
+/// A kernel's function, whose module is unloaded with the last of its functions.
+#[derive(Debug)]
+pub(crate) struct EntryPoint(ManuallyDrop<Function>);
+
+impl EntryPoint {
+    pub(crate) fn new(function: Function) -> Arc<Self> {
+        Arc::new(Self(ManuallyDrop::new(function)))
+    }
+}
+
+impl Deref for EntryPoint {
+    type Target = Function;
+
+    fn deref(&self) -> &Function {
+        &self.0
+    }
+}
+
+impl Drop for EntryPoint {
+    fn drop(&mut self) {
+        // To unload its module, cuda-core makes the context current, which takes any error the context has
+        // yet to report, and drops it. This puts it back.
+        let context = self.0.context().clone();
+        let unreported = context.check_err();
+        // SAFETY: nothing uses the function after this.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+        context.record_err(unreported);
+    }
+}
+
 /// A kernel with its launch shape and parameters, ready to put on a stream or in a graph.
 ///
 /// Whoever makes one promises that the parameters are what the kernel takes, and that the shape is one
 /// it is written for. Whoever runs it holds the memory its parameters point into until it is done.
 #[derive(Clone, Debug)]
 pub(crate) struct Work {
-    pub(crate) function: Arc<Function>,
+    pub(crate) function: Arc<EntryPoint>,
     pub(crate) grid: [u32; 3],
     pub(crate) block: [u32; 3],
     pub(crate) cluster: [u32; 3],

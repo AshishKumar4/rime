@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rime_graph::{Access, Writes};
+use rime_graph::{Access, AccessKind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -33,11 +33,9 @@ use crate::{Kernel, RuntimeError, Scalar, Tensor};
 /// # }
 /// ```
 pub struct Step {
-    id: u64,
     pub(crate) slots: Vec<Slot>,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
-    frames_made: usize,
 }
 
 /// A tensor of a [`Step`].
@@ -57,13 +55,24 @@ pub(crate) struct Slot {
     /// The tensor it is, or none where the plan places it.
     pub(crate) tensor: Option<Tensor>,
     /// The frame it lives in.
-    pub(crate) frame: usize,
+    pub(crate) frame: u64,
 }
 
 /// Operations that run in one graph: the step's, or one turn of a loop's.
 pub(crate) struct Frame {
-    pub(crate) id: usize,
+    /// No other frame has it, of this step or another.
+    pub(crate) id: u64,
     pub(crate) nodes: Vec<Node>,
+}
+
+impl Frame {
+    fn new() -> Self {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: MADE.fetch_add(1, Ordering::Relaxed),
+            nodes: Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct Node {
@@ -113,24 +122,27 @@ pub(crate) enum Action {
 fn read(tensor: usize) -> Access {
     Access {
         tensor,
-        reads: true,
-        writes: Writes::Nothing,
+        kind: AccessKind::Read,
     }
 }
 
 fn write(tensor: usize) -> Access {
     Access {
         tensor,
-        reads: false,
-        writes: Writes::All,
+        kind: AccessKind::Write {
+            reads: false,
+            all: true,
+        },
     }
 }
 
 fn update(tensor: usize) -> Access {
     Access {
         tensor,
-        reads: true,
-        writes: Writes::All,
+        kind: AccessKind::Write {
+            reads: true,
+            all: true,
+        },
     }
 }
 
@@ -142,16 +154,15 @@ impl Default for Step {
 
 impl Step {
     pub fn new() -> Self {
-        static STEPS: AtomicU64 = AtomicU64::new(0);
         Self {
-            id: STEPS.fetch_add(1, Ordering::Relaxed),
             slots: Vec::new(),
-            frames: vec![Frame {
-                id: 0,
-                nodes: Vec::new(),
-            }],
-            frames_made: 1,
+            frames: vec![Frame::new()],
         }
+    }
+
+    /// The step's own frame outlives every loop's, so its id is the step's.
+    fn id(&self) -> u64 {
+        self.frames[0].id
     }
 
     /// `tensor`, for operations to read and write. The graph holds it.
@@ -163,7 +174,7 @@ impl Step {
             least: bytes,
             tensor: Some(tensor.clone()),
             // Usable everywhere, loops included.
-            frame: 0,
+            frame: self.id(),
         });
         self.last_value()
     }
@@ -213,6 +224,19 @@ impl Step {
                 certified,
                 args,
                 rets,
+            },
+        );
+        Ok(())
+    }
+
+    /// Fills `value` with zeros, as a kernel that adds into one of its arguments may need.
+    pub fn zero(&mut self, value: Value) -> Result<(), RuntimeError> {
+        let (_, slots) = self.operands(&[value])?;
+        self.push(
+            vec![write(slots[0])],
+            Action::Fill {
+                slot: slots[0],
+                byte: 0,
             },
         );
         Ok(())
@@ -302,20 +326,17 @@ impl Step {
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
         decide: impl FnOnce(&mut Self),
     ) -> Result<(), RuntimeError> {
-        let (id, depth) = (self.id, self.frames.len());
-        self.frames.push(Frame {
-            id: self.frames_made,
-            nodes: Vec::new(),
-        });
-        self.frames_made += 1;
+        let frame = Frame::new();
         let open = OpenLoop {
+            frame: frame.id,
+            depth: self.frames.len(),
             step: self,
-            id,
-            depth,
         };
+        open.step.frames.push(frame);
         body(open.step)?;
-        if open.step.id != id {
-            // `body` has put another step in this one's place, whose slots are not ours.
+        // Not so where `body` has put another step in this one's place, or put this one back with a loop
+        // inside this one still open.
+        if open.step.frames.last().map(|last| last.id) != Some(open.frame) {
             return Err(RuntimeError::OutOfScope);
         }
         decide(open.step);
@@ -367,7 +388,7 @@ impl Step {
 
     fn last_value(&self) -> Value {
         Value {
-            step: self.id,
+            step: self.id(),
             slot: self.slots.len() - 1,
         }
     }
@@ -388,7 +409,10 @@ impl Step {
         values: &[Value],
     ) -> Result<(Vec<BufferContract>, Vec<usize>), RuntimeError> {
         let operand = |value: &Value| {
-            let slot = self.slots.get(value.slot).filter(|_| value.step == self.id);
+            let slot = self
+                .slots
+                .get(value.slot)
+                .filter(|_| value.step == self.id());
             let open = |slot: &&Slot| self.frames.iter().any(|frame| frame.id == slot.frame);
             let contract = slot.filter(open).and_then(|slot| slot.contract);
             contract
@@ -402,14 +426,14 @@ impl Step {
 /// A loop being written in `step`. Dropping this closes it, whether its body returned or panicked.
 struct OpenLoop<'a> {
     step: &'a mut Step,
-    id: u64,
-    /// How many frames are around it.
+    /// Its frame, and how many are around it.
+    frame: u64,
     depth: usize,
 }
 
 impl Drop for OpenLoop<'_> {
     fn drop(&mut self) {
-        if self.step.id == self.id {
+        if self.step.frames.get(self.depth).map(|frame| frame.id) == Some(self.frame) {
             self.step.frames.truncate(self.depth);
         }
     }
@@ -426,23 +450,23 @@ fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
             if slots[access.tensor].frame == body.id && slots[access.tensor].tensor.is_none() {
                 continue;
             }
-            match found.iter_mut().find(|other| other.tensor == access.tensor) {
-                Some(other) => {
-                    other.reads |= access.reads && other.writes != Writes::All;
-                    if other.writes == Writes::Nothing || access.writes == Writes::All {
-                        other.writes = access.writes;
-                    }
-                }
-                None => found.push(*access),
+            let Some(other) = found.iter_mut().find(|other| other.tensor == access.tensor) else {
+                found.push(*access);
+                continue;
+            };
+            if other.writes() || access.writes() {
+                other.kind = AccessKind::Write {
+                    reads: other.reads() || (access.reads() && !other.writes_all()),
+                    all: other.writes_all() || access.writes_all(),
+                };
             }
         }
     }
     if !runs {
-        for access in found
-            .iter_mut()
-            .filter(|access| access.writes == Writes::All)
-        {
-            access.writes = Writes::Some;
+        for access in &mut found {
+            if let AccessKind::Write { all, .. } = &mut access.kind {
+                *all = false;
+            }
         }
     }
     found
