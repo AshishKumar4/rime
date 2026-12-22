@@ -26,6 +26,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
     epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
 };
@@ -1717,7 +1718,7 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_rowmajor_tile_to_smem(
+            emit_stage_rowmajor_tile_to_smem_aligned(
                 &mut body,
                 req.dtype,
                 local_m,

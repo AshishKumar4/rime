@@ -33,6 +33,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
@@ -903,7 +904,7 @@ fn build_gmm_hopper(
                 // The tensor cores have read this stage; what follows writes it.
                 body.push("fence.proxy.async.shared::cta;".into());
                 body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-                emit_stage_rowmajor_tile_to_smem(
+                emit_stage_rowmajor_tile_to_smem_aligned(
                     body,
                     req.dtype,
                     tile_m,
