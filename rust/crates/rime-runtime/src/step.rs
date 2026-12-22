@@ -14,7 +14,8 @@ use crate::{Communicator, Kernel, RuntimeError, Scalar, Tensor, nccl};
 ///
 /// An operation works on [`Value`]s: tensors that exist already ([`tensor`](Self::tensor)), or
 /// workspace the step only needs while it runs ([`workspace`](Self::workspace)), which shares memory
-/// where that costs no waiting.
+/// where that costs no waiting. Tensors that are others each time are its arguments
+/// ([`argument`](Self::argument)).
 ///
 /// ```no_run
 /// use rime_runtime::{BufferDType, Gpu, Kernel, RuntimeError, Scalar, Step, Stream, Tensor};
@@ -45,17 +46,26 @@ pub struct Step {
 pub struct Value {
     step: u64,
     slot: usize,
+    /// What its memory is seen as.
+    contract: BufferContract,
+}
+
+/// A buffer of a launch.
+#[derive(Clone, Copy)]
+pub(crate) struct Operand {
+    pub(crate) slot: usize,
+    pub(crate) contract: BufferContract,
 }
 
 /// Memory the step names.
 pub(crate) struct Slot {
-    /// Its type and shape, where an operation can be given it.
-    pub(crate) contract: Option<BufferContract>,
     pub(crate) bytes: u64,
     /// The least `bytes` could be: see [`rime_graph::Memory::Workspace`].
     pub(crate) least: u64,
     /// The tensor it is, or none where the plan places it.
     pub(crate) tensor: Option<Tensor>,
+    /// What each run has to give for it, if it is an argument. They are numbered in the order of the slots.
+    pub(crate) argument: Option<BufferContract>,
     /// The frame it lives in.
     pub(crate) frame: u64,
 }
@@ -87,8 +97,8 @@ pub(crate) enum Action {
     Launch {
         kernel: Kernel,
         certified: CertifiedLaunch,
-        args: Vec<usize>,
-        rets: Vec<usize>,
+        args: Vec<Operand>,
+        rets: Vec<Operand>,
     },
     /// Sets every byte of `slot`.
     Fill {
@@ -142,6 +152,8 @@ pub(crate) struct Pair {
     pub(crate) to: usize,
     pub(crate) element: i32,
     pub(crate) count: u64,
+    /// What it is taken from, as the step sees it.
+    pub(crate) shape: BufferContract,
 }
 
 fn read(tensor: usize) -> Access {
@@ -195,14 +207,51 @@ impl Step {
     pub fn tensor(&mut self, tensor: &Tensor) -> Value {
         let bytes = tensor.storage().len_bytes() as u64;
         self.slots.push(Slot {
-            contract: Some(tensor.contract()),
             bytes,
             least: bytes,
             tensor: Some(tensor.clone()),
+            argument: None,
             // Usable everywhere, loops included.
             frame: self.id(),
         });
-        self.last_value()
+        self.last_value(tensor.contract())
+    }
+
+    /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
+    /// takes them in the order of these calls.
+    ///
+    /// Neither a loop nor a collective can use one. Copy it to workspace for them.
+    pub fn argument(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        let (contract, bytes) = contract(dtype, dims)?;
+        self.slots.push(Slot {
+            bytes: bytes as u64,
+            least: bytes as u64,
+            tensor: None,
+            argument: Some(contract),
+            frame: self.id(),
+        });
+        Ok(self.last_value(contract))
+    }
+
+    /// The memory of `value` as a `dtype` array of `dims`, which must be exactly its size.
+    pub fn view(
+        &self,
+        value: Value,
+        dtype: BufferDType,
+        dims: &[u64],
+    ) -> Result<Value, RuntimeError> {
+        let (_, slots) = self.operands(&[value])?;
+        let (contract, expected) = contract(dtype, dims)?;
+        let got = self.slots[slots[0]].bytes as usize;
+        if got != expected {
+            return Err(RuntimeError::Bytes {
+                dtype,
+                dims: dims.to_vec(),
+                expected,
+                got,
+            });
+        }
+        Ok(Value { contract, ..value })
     }
 
     /// A tensor only the step sees. All of it must be written before anything reads it, and a loop that
@@ -210,8 +259,8 @@ impl Step {
     /// turn of it.
     pub fn workspace(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
-        self.place(Some(contract), bytes as u64);
-        Ok(self.last_value())
+        self.place(bytes as u64);
+        Ok(self.last_value(contract))
     }
 
     /// Launches `kernel` as [`Kernel::launch`] does.
@@ -243,13 +292,19 @@ impl Step {
             .map(|&slot| read(slot));
         let accesses = inputs.chain(results).collect();
         let kernel = kernel.clone();
+        let operands = |slots: Vec<usize>, contracts: Vec<BufferContract>| -> Vec<Operand> {
+            let pairs = slots.into_iter().zip(contracts);
+            pairs
+                .map(|(slot, contract)| Operand { slot, contract })
+                .collect()
+        };
         self.push(
             accesses,
             Action::Launch {
                 kernel,
                 certified,
-                args,
-                rets,
+                args: operands(args, arg_contracts),
+                rets: operands(rets, ret_contracts),
             },
         );
         Ok(())
@@ -311,6 +366,10 @@ impl Step {
         for &(from, to) in pairs {
             let (contracts, slots) = self.operands(&[from, to])?;
             let (from, to) = (slots[0], slots[1]);
+            if self.is_argument(from) || self.is_argument(to) {
+                // NCCL is given their addresses when the graph is made.
+                return Err(RuntimeError::ArgumentIn("a collective"));
+            }
             let (element, count) = exchange(kind, ranks, contracts[0], contracts[1])?;
             let in_place = from == to && matches!(kind, Kind::AllReduce(_));
             let used = |slot| accesses.iter().any(|access: &Access| access.tensor == slot);
@@ -328,16 +387,17 @@ impl Step {
                 to,
                 element,
                 count,
+                shape: contracts[0],
             });
         }
         let network = match self.network {
             Some(network) => network,
             None => {
                 self.slots.push(Slot {
-                    contract: None,
                     bytes: 0,
                     least: 0,
                     tensor: None,
+                    argument: None,
                     frame: self.id(),
                 });
                 *self.network.insert(self.slots.len() - 1)
@@ -365,8 +425,8 @@ impl Step {
         if count == 0 {
             return Ok(());
         }
-        let condition = self.place(None, 0);
-        let counter = self.place(None, size_of::<u32>() as u64);
+        let condition = self.place(0);
+        let counter = self.place(size_of::<u32>() as u64);
         let advance = |step: &mut Self| {
             let action = Action::Count {
                 condition,
@@ -403,7 +463,10 @@ impl Step {
             });
         }
         let flag = slots[0];
-        let condition = self.place(None, 0);
+        if self.is_argument(flag) {
+            return Err(RuntimeError::ArgumentIn("a loop"));
+        }
+        let condition = self.place(0);
         let test = |step: &mut Self| {
             step.push(
                 vec![read(flag), write(condition)],
@@ -444,7 +507,7 @@ impl Step {
             .expect("the loop is open until `open` is dropped");
         drop(open);
         // Its size is one turn's plan, which `Graph::compile` makes.
-        let workspace = self.place(None, 0);
+        let workspace = self.place(0);
         // A counted loop takes at least one turn.
         let runs = matches!(until, Until::Turns(_));
         let mut accesses = outside(&body, &self.slots, runs);
@@ -476,23 +539,28 @@ impl Step {
     }
 
     /// Memory of the innermost frame for the plan to place.
-    fn place(&mut self, contract: Option<BufferContract>, bytes: u64) -> usize {
+    fn place(&mut self, bytes: u64) -> usize {
         let frame = self.innermost().id;
         self.slots.push(Slot {
-            contract,
             bytes,
             least: bytes,
             tensor: None,
+            argument: None,
             frame,
         });
         self.slots.len() - 1
     }
 
-    fn last_value(&self) -> Value {
+    fn last_value(&self, contract: BufferContract) -> Value {
         Value {
             step: self.id(),
             slot: self.slots.len() - 1,
+            contract,
         }
+    }
+
+    fn is_argument(&self, slot: usize) -> bool {
+        self.slots[slot].argument.is_some()
     }
 
     fn innermost(&mut self) -> &mut Frame {
@@ -516,10 +584,14 @@ impl Step {
                 .get(value.slot)
                 .filter(|_| value.step == self.id());
             let open = |slot: &&Slot| self.frames.iter().any(|frame| frame.id == slot.frame);
-            let contract = slot.filter(open).and_then(|slot| slot.contract);
-            contract
-                .map(|contract| (contract, value.slot))
-                .ok_or(RuntimeError::OutOfScope)
+            if slot.filter(open).is_none() {
+                return Err(RuntimeError::OutOfScope);
+            }
+            // CUDA changes the nodes of the graph that was made executable, and says nothing of those in a loop.
+            if self.frames.len() > 1 && self.is_argument(value.slot) {
+                return Err(RuntimeError::ArgumentIn("a loop"));
+            }
+            Ok((value.contract, value.slot))
         };
         values.iter().map(operand).collect()
     }

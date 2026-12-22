@@ -67,7 +67,7 @@ fn a_row_norm_computes_each_row() {
 }
 
 /// `a @ b.T` over small integers, which BF16 holds and F32 sums exactly: launched, then replayed
-/// from a graph after its input changes.
+/// from a graph after its input changes, then from a graph that is given other tensors each time.
 #[test]
 fn a_matrix_product_is_exact_launched_and_replayed() {
     let (gpu, mut stream, target) = device();
@@ -115,6 +115,28 @@ fn a_matrix_product_is_exact_launched_and_replayed() {
         for left in [&second, &first] {
             a.write(&mut stream, &bf16(left)).unwrap();
             stream.replay(&mut graph).unwrap();
+            assert!(
+                y.to_host::<f32>(&mut stream).unwrap() == product(left, &right),
+                "{shape:?}"
+            );
+        }
+
+        // And from one graph of whatever matrices it is given.
+        let mut step = Step::new();
+        let [from, by] = [m, n].map(|rows| step.argument(BufferDType::Bf16, &[rows, k]).unwrap());
+        let to = step.argument(BufferDType::F32, &[m, n]).unwrap();
+        step.launch(&kernel, &[from, by], &[to], &[]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        let mut made = Vec::new();
+        for left in [&first, &second, &first] {
+            let a = gpu
+                .from_host(&mut stream, BufferDType::Bf16, &[m, k], &bf16(left))
+                .unwrap();
+            let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+            stream.replay_with(&mut graph, &[&a, &b, &y]).unwrap();
+            made.push((left, y));
+        }
+        for (left, y) in made {
             assert!(
                 y.to_host::<f32>(&mut stream).unwrap() == product(left, &right),
                 "{shape:?}"

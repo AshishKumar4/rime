@@ -43,9 +43,7 @@ impl Writer<'_> {
                     let group = self.group(among.group().clone());
                     for (i, pair) in pairs.iter().enumerate() {
                         // As the step has them. What NCCL is asked for may be alike where these are not.
-                        let from = self.slots[pair.from]
-                            .contract
-                            .expect("an operand has a shape");
+                        let from = pair.shape;
                         self.schedule.events.push(Event::Collective(Collective {
                             group,
                             kind: *kind,
