@@ -1654,6 +1654,7 @@ mod tests {
                  setp.eq.u32 %p0, %r0, 0;
                  setp.ne.u32 %p1, %r0, 96;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 fence.proxy.async.shared::cta;
                  bar.sync 0;
                  @%p0 st.shared.u32 [%r1+8], %r1;
                  @%p0 {arrive}
@@ -1711,6 +1712,38 @@ mod tests {
             let why = unseen.expect_err("nobody has seen the first phase end");
             assert!(why.contains("before a wait has seen phase 1 end"), "{why}");
         }
+    }
+
+    /// Bytes that come after one lane polled may come before another lane of its warp does, and then end the phase that
+    /// one is still to see.
+    #[test]
+    fn bytes_come_after_the_polls_of_their_own_thread() {
+        let kernel = |late: u32| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, {late};
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p0 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 16;
+                 @%p1 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @%p0 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r1+16], [%r1];
+                 @%p0 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p4, [%r1], 1;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel(0), Ok(()));
+        let missed = kernel(1).expect_err("thread 1 may poll after the phase ended");
+        assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
     }
 
     /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
