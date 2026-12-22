@@ -807,13 +807,25 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         body.push("bra L_B;".into());
         body.push("L_B_END:".into());
 
-        // Rows of whole vectors all start at a multiple of 16 bytes.
-        for k in 0..w_len {
-            if !w_len.is_multiple_of(4) {
-                body.push(format!("st.global.f32 [%rd_dwrow + {}], %f_dw{k};", k * 4));
-            } else if k.is_multiple_of(4) {
+        // Guard 16-byte `st.global.v4.f32` against unaligned foreign subviews (`base % 16 != 0`).
+        if w_len.is_multiple_of(4) {
+            body.push("cvt.u32.u64 %r_t, %rd_dwrow;".into());
+            body.push("and.b32 %r_t, %r_t, 15;".into());
+            body.push("setp.ne.u32 %p_dw_v4, %r_t, 0;".into());
+            body.push("@%p_dw_v4 bra L_DW_SHORT_SCAL;".into());
+            for k in (0..w_len).step_by(4) {
                 let taps: Vec<String> = (k..k + 4).map(|k| format!("%f_dw{k}")).collect();
                 body.push(format!("st.global.v4.f32 [%rd_dwrow + {}], {{{}}};", k * 4, taps.join(", ")));
+            }
+            body.push("bra L_DW_SHORT_DONE;".into());
+            body.push("L_DW_SHORT_SCAL:".into());
+            for k in 0..w_len {
+                body.push(format!("st.global.f32 [%rd_dwrow + {}], %f_dw{k};", k * 4));
+            }
+            body.push("L_DW_SHORT_DONE:".into());
+        } else {
+            for k in 0..w_len {
+                body.push(format!("st.global.f32 [%rd_dwrow + {}], %f_dw{k};", k * 4));
             }
         }
     } else {
@@ -1176,8 +1188,9 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
             "%f_dw3".into(),
         ]);
         u32_names.extend(["%r_k", "%r_s", "%r_lim"]);
-        pred_names.extend(["%p_kdone", "%p_b0", "%p_dw_v4"]);
+        pred_names.extend(["%p_kdone", "%p_b0"]);
     }
+    pred_names.push("%p_dw_v4");
 
     let reg_decls = vec![
         PtxRegDecl::named(PtxType::Pred, &pred_names),

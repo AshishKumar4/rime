@@ -3519,17 +3519,24 @@ def gainBytes (decay : codegen.recurrence.DecayKind) (key_dim : Nat) : Nat :=
   | .PerKeyDim => key_dim * 4
   | .None | .PerHead => 0
 
+/-- Causal convolution history length (`conv_width - 1` when `conv_width >= 2`, else `0`). -/
+def histLen (conv_width : Nat) : Nat :=
+  if conv_width ≥ 2 then conv_width - 1 else 0
+
 /-- Exact disjointness and alignment invariant of `StagedStepSmemLayout`. -/
 def StagedStepSmemLayoutOk (l : codegen.recurrence.plan.StagedStepSmemLayout)
-    (decay : codegen.recurrence.DecayKind) (key_dim value_dim conv_width state_elem_bytes : Nat) : Prop :=
+    (decay : codegen.recurrence.DecayKind)
+    (key_dim value_dim conv_width state_elem_bytes hist_elem_bytes : Nat) : Prop :=
   l.q_off.val = 128 ∧
   l.k_off.val = l.q_off.val + key_dim * 4 ∧
   l.g_off.val = l.k_off.val + key_dim * 4 ∧
   l.v_off.val = l.g_off.val + gainBytes decay key_dim ∧
   l.out_off.val = l.v_off.val + value_dim * 4 ∧
   l.out_off.val + value_dim * 4 ≤ l.held_v_off.val ∧ l.held_v_off.val % 16 = 0 ∧
-  l.held_v_off.val ≤ l.held_q_off.val ∧ l.held_q_off.val ≤ l.held_k_off.val ∧
-  l.held_k_off.val ≤ l.state_off.val ∧ l.state_off.val % 16 = 0 ∧
+  l.held_q_off.val = l.held_v_off.val + histLen conv_width * value_dim * hist_elem_bytes ∧
+  l.held_k_off.val = l.held_q_off.val + histLen conv_width * key_dim * hist_elem_bytes ∧
+  l.held_k_off.val + histLen conv_width * key_dim * hist_elem_bytes ≤ l.state_off.val ∧
+  l.state_off.val % 16 = 0 ∧
   l.state_off.val + key_dim * value_dim * state_elem_bytes ≤ l.total_bytes.val ∧
   l.total_bytes.val % 1024 = 0 ∧
   conv_width ≠ 1
@@ -3545,7 +3552,7 @@ theorem derive_staged_step_smem_layout_spec
       state_elem_bytes hist_elem_bytes ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val ⦄ := by
+      | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val hist_elem_bytes.val ⦄ := by
   unfold codegen.recurrence.plan.derive_staged_step_smem_layout
   have hbody : conv_width.val ≠ 1 →
       (do
@@ -3639,7 +3646,7 @@ theorem derive_staged_step_smem_layout_spec
                                                     codegen.recurrence.plan.StagedStepSmemLayout))) ⦃ r =>
         match r with
         | .Err _ => True
-        | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val ⦄ := by
+        | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val hist_elem_bytes.val ⦄ := by
     intro hcw1
     rw [show lift (U32.checked_mul key_dim 4#u32) = ok (U32.checked_mul key_dim 4#u32) from rfl, bind_ok]
     cases hm0 : U32.checked_mul key_dim 4#u32 with
@@ -3703,32 +3710,46 @@ theorem derive_staged_step_smem_layout_spec
                   | some v7 =>
                     have hv7_ge : v6.val ≤ v7.val := ho7.2.2.1
                     have hv7_mod : v7.val % 16 = 0 := ho7.2.2.2.2
-                    have hhl : (if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32) ⦃ _ => True ⦄ := by
+                    have hhl : (if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32) ⦃ hl =>
+                        hl.val = histLen conv_width.val ⦄ := by
                       by_cases h2 : conv_width ≥ 2#u32
-                      · simp only [h2, ↓reduceIte]; step as ⟨_, _⟩
+                      · simp only [h2, ↓reduceIte]
+                        step as ⟨hl, hhl_eq⟩
+                        have hc2 : conv_width.val ≥ 2 := by scalar_tac
+                        dsimp only [histLen]
+                        rw [ite_eq_left hc2]
+                        scalar_tac
                       · simp only [h2, ↓reduceIte, WP.spec_ok]
+                        have hc2 : ¬ conv_width.val ≥ 2 := by scalar_tac
+                        dsimp only [histLen]
+                        rw [ite_eq_right hc2]
+                        rfl
                     apply WP.spec_bind hhl
-                    intro hist_len _
+                    intro hist_len hhl_val
                     rw [show lift (U32.checked_mul hist_len value_dim) = ok (U32.checked_mul hist_len value_dim) from rfl, bind_ok]
                     cases hm8 : U32.checked_mul hist_len value_dim with
                     | none => simp only [WP.spec_ok]
                     | some v8 =>
                       dsimp only
+                      have hv8 : v8.val = hist_len.val * value_dim.val := rec_u32_checked_mul_some hm8
                       rw [show lift (U32.checked_mul v8 hist_elem_bytes) = ok (U32.checked_mul v8 hist_elem_bytes) from rfl, bind_ok]
                       cases hm9 : U32.checked_mul v8 hist_elem_bytes with
                       | none => simp only [WP.spec_ok]
                       | some b1 =>
                         dsimp only
+                        have hb1 : b1.val = v8.val * hist_elem_bytes.val := rec_u32_checked_mul_some hm9
                         rw [show lift (U32.checked_mul hist_len key_dim) = ok (U32.checked_mul hist_len key_dim) from rfl, bind_ok]
                         cases hm10 : U32.checked_mul hist_len key_dim with
                         | none => simp only [WP.spec_ok]
                         | some v9 =>
                           dsimp only
+                          have hv9 : v9.val = hist_len.val * key_dim.val := rec_u32_checked_mul_some hm10
                           rw [show lift (U32.checked_mul v9 hist_elem_bytes) = ok (U32.checked_mul v9 hist_elem_bytes) from rfl, bind_ok]
                           cases hm11 : U32.checked_mul v9 hist_elem_bytes with
                           | none => simp only [WP.spec_ok]
                           | some b2 =>
                             dsimp only
+                            have hb2 : b2.val = v9.val * hist_elem_bytes.val := rec_u32_checked_mul_some hm11
                             rw [show lift (U32.checked_add v7 b1) = ok (U32.checked_add v7 b1) from rfl, bind_ok]
                             cases ha12 : U32.checked_add v7 b1 with
                             | none => simp only [WP.spec_ok]
@@ -3783,6 +3804,10 @@ theorem derive_staged_step_smem_layout_spec
                                             refine (WP.spec_ok _).mpr ?_
                                             dsimp only [StagedStepSmemLayoutOk]
                                             have h128 : (128#u32 : Std.U32).val = 128 := rfl
+                                            have hb1_eq : b1.val = histLen conv_width.val * value_dim.val * hist_elem_bytes.val := by
+                                              rw [hb1, hv8, hhl_val]
+                                            have hb2_eq : b2.val = histLen conv_width.val * key_dim.val * hist_elem_bytes.val := by
+                                              rw [hb2, hv9, hhl_val]
                                             exact ⟨by decide, by omega, by omega, by omega, by omega,
                                               by omega, hv7_mod, by omega, by omega, by omega, hv13_mod,
                                               by rw [hv14] at hb3; omega, hv16_mod, hcw1⟩
@@ -3818,7 +3843,7 @@ theorem derive_staged_step_plan_spec
         p.tmem_columns.val = 0 ∧
         req.batch.val * req.num_heads.val ≤ 2147483647 ∧
         (req.uses_pdl = true → facts.supports_pdl = true) ∧
-        StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val ⦄ := by
+        StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val hist_elem_bytes.val ⦄ := by
   unfold codegen.recurrence.plan.derive_staged_step_plan
   by_cases hb : req.batch = 0#u32
   · simp only [hb, ↓reduceIte, WP.spec_ok]
@@ -3890,7 +3915,7 @@ theorem derive_staged_step_plan_spec
                       p.tmem_columns.val = 0 ∧
                       req.batch.val * req.num_heads.val ≤ 2147483647 ∧
                       (req.uses_pdl = true → facts.supports_pdl = true) ∧
-                      StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val ⦄ := by
+                      StagedStepSmemLayoutOk l req.decay req.key_dim.val req.value_dim.val req.conv_width.val state_elem_bytes.val hist_elem_bytes.val ⦄ := by
                 intro hpdl hcw_ne1
                 simp only [lift, bind_ok]
                 have hbmul : (UScalar.cast .U64 req.batch).val * (UScalar.cast .U64 req.num_heads).val ≤ U64.max := by

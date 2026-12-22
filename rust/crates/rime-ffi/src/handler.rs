@@ -1792,7 +1792,6 @@ mod tests {
     fn launch_dims_validate_cuda_grid_limits_and_allow_grid_stride_skinny_matrices() {
         // Skinny M = 1_048_561, N = 1, K = 1 maps to legal grid [1, 65_535, 1] and passes FFI check.
         let skinny_grid = [1, CUDA_MAX_GRID_Y, 1];
-        assert_eq!(skinny_grid, [1, CUDA_MAX_GRID_Y, 1]);
         let skinny_state = sample_site_state(skinny_grid, 0);
         let dims = validate_launch_dims(&skinny_state.desc).expect("legal skinny grid");
         assert_eq!(dims.grid.x, 1);

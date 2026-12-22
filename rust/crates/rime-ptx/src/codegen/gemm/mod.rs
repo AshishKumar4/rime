@@ -2985,6 +2985,112 @@ mod tests {
             }
         }
 
+        // 1b. Non-power-of-two `requested_tile_k = 96` MXFP8 TGMM with `offsets = [0, 32, 1024]`
+        //     and `requested_splits = 2`: power-of-two bitmask alignment `(32+95)&!95 == 32` would
+        //     drop group 0 (`[0, 32)`) completely; behavioral `ptx_eval` verifies group 0 == 32.0
+        //     and group 1 == 992.0 on all-one data (`0x38` E4M3FN, `0x7F` UE8M0).
+        {
+            let (m_tok, n_dim, k_dim) = (1024usize, 128usize, 128usize);
+            let kblks = m_tok / 32;
+            let dy = vec![0x38u8; n_dim * m_tok];
+            let x = vec![0x38u8; k_dim * m_tok];
+            let sfa = vec![0x7Fu8; n_dim * kblks];
+            let sfb = vec![0x7Fu8; k_dim * kblks];
+            let offsets = [0i32, 32, 1024];
+            let groups = 2usize;
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::F8E4M3,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                m: m_tok as u32,
+                n: n_dim as u32,
+                k: k_dim as u32,
+                groups: groups as u32,
+                accumulate: false,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_k: 96,
+                ..base
+            };
+            let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm100a,
+                    req,
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b200_2sm,
+                true,
+                2,
+            )
+            .unwrap();
+            let tma_a = kern.formal_abi.tma_expectations[0];
+            let tma_b = kern.formal_abi.tma_expectations[1];
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [2, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    (
+                        "tmap_a",
+                        ParamVal::Tma2d {
+                            buf: 0,
+                            rows: n_dim as u32,
+                            cols: m_tok as u32,
+                            box_rows: tma_a.box_dim[1],
+                            box_cols: tma_a.box_dim[0],
+                            elem_bytes: 1,
+                        },
+                    ),
+                    (
+                        "tmap_b",
+                        ParamVal::Tma2d {
+                            buf: 1,
+                            rows: k_dim as u32,
+                            cols: m_tok as u32,
+                            box_rows: tma_b.box_dim[1],
+                            box_cols: tma_b.box_dim[0],
+                            elem_bytes: 1,
+                        },
+                    ),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_sfa", ParamVal::Buf(3)),
+                    ("p_sfb", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n_dim as u32)),
+                    ("p_k", ParamVal::U32(k_dim as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                ],
+                vec![
+                    dy,
+                    x,
+                    s32_bytes(&offsets),
+                    sfa,
+                    sfb,
+                    f32_bytes(&vec![0.0f32; groups * n_dim * k_dim]),
+                ],
+            );
+            let out = read_f32s(&res.buffers[5]);
+            for (g, want) in [(0usize, 32.0f32), (1usize, 992.0f32)] {
+                for r in [0usize, 63, 127] {
+                    for c in [0usize, 63, 127] {
+                        let got = out[(g * n_dim + r) * k_dim + c];
+                        assert!(
+                            (got - want).abs() <= 1e-2,
+                            "MXFP8 tgmm tile_k=96 sp=2 g={g} ({r},{c}): got={got} want={want}"
+                        );
+                    }
+                }
+            }
+        }
+
         // 2. NVFP4 `grouped_tgmm` with `offsets = [0, 3, 3, 37, 64]` (odd nibble boundaries at 3
         //    and 37! Block 3 `[48, 64)` belongs purely to group 3 and is poisoned with `0xFF`
         //    UE4M3 NaN scales; group 2 `[3, 37)` must match clean f64 truth with zero NaNs and
@@ -3882,6 +3988,67 @@ mod tests {
             );
             assert_eq!(res.is_ok(), ok, "Blackwell TF32 recurrence stage {stage:?}");
         }
+
+        // Non-TMA block-scaled TGMM must pass the real `certify_kernel` / `audit_protocol`
+        // execution (including inter-warp AUX sync before K-bound masking) without races.
+        let mxfp8_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::F8E4M3,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            gather_mode: GemmGatherMode::None,
+            m: 1024,
+            n: 128,
+            k: 128,
+            groups: 2,
+            persistent: true,
+            accumulate: false,
+            tiled_scales: false,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 64,
+            requested_stages: 0,
+        };
+        let sm100_no_tma = NvidiaTargetFacts {
+            supports_tma: false,
+            ..NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap()
+        };
+        let _tgmm_notma = grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: mxfp8_tgmm_req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm100_no_tma,
+            true,
+            1,
+        )
+        .unwrap();
+
+        // Unscaled FP4 `GroupedTgmm` (`scale_mode=None`) must be refused cleanly.
+        assert!(
+            grouped::emit_grouped_tgmm_ptx(GroupedGemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::NvFp4,
+                    scale_mode: GemmScaleMode::None,
+                    requested_tile_k: 64,
+                    ..mxfp8_tgmm_req
+                },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .is_err()
+        );
         let decode_e2m1 = |nib: u8| -> f64 {
             const MAG: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
             let v = MAG[(nib & 0x7) as usize];
@@ -5015,6 +5182,20 @@ mod tests {
             requested_splits: 0,
         };
 
+        // What a plan admits can be launched: tiles of columns go along the axis with the most room, rows along another.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let plan = |req: GemmPlanRequest| derive_gemm_plan(req, facts);
+        let sized = |m: u32, n: u32| GemmPlanRequest { m, n, requested_splits: 2, ..base };
+        assert!(plan(sized(1, 1 << 20)).is_ok());
+        assert!(plan(sized(65_535, 64)).is_ok());
+        assert!(plan(sized(65_536, 64)).is_err());
+        // A split may not end within a block of 32 elements that share a scale.
+        for scale_mode in [GemmScaleMode::BlockScaledMxFp8, GemmScaleMode::WeightOnlyMxFp8] {
+            let blocks = |tile_k| GemmPlanRequest { scale_mode, requested_tile_k: tile_k, ..sized(3, 32) };
+            assert!(plan(blocks(32)).is_ok(), "{scale_mode:?}");
+            assert!(plan(blocks(16)).is_err(), "{scale_mode:?}");
+        }
+
         // 1. K in parts, then merged: more parts than steps, 11 parts of 19 steps, and the same with gated halves.
         let (m, out_n) = (3usize, 20usize);
         for (epilogue, k, splits, tile_k) in [
@@ -5045,7 +5226,7 @@ mod tests {
             assert_eq!(k_sp.smem_bytes, 0);
             let sp_res = run_ptx_grid_3d(
                 &k_sp.ptx_text,
-                [m as u32, out_n.div_ceil(16) as u32, splits as u32],
+                [out_n.div_ceil(16) as u32, m as u32, splits as u32],
                 k_sp.threads_per_block,
                 0,
                 &[
@@ -5133,7 +5314,7 @@ mod tests {
         .unwrap();
         let rt_res = run_ptx_grid_3d(
             &k_rt.ptx_text,
-            [m_out as u32, (out_n as u32).div_ceil(16), 1],
+            [(out_n as u32).div_ceil(16), m_out as u32, 1],
             k_rt.threads_per_block,
             0,
             &[
@@ -5203,7 +5384,7 @@ mod tests {
             for (x_at, w_at) in [(0, 0), (2, 0), (0, 2)] {
                 let res_192 = run_ptx_grid_3d(
                     &k_192_sp1.ptx_text,
-                    [m192 as u32, 1, 1],
+                    [1, m192 as u32, 1],
                     k_192_sp1.threads_per_block,
                     0,
                     &[
@@ -5336,7 +5517,7 @@ mod tests {
             // 5a. `splits = 1` routed bias with dropped routes `-1` and `G`.
             let sp1_res = run_ptx_grid_3d(
                 &k_r_bias_sp1.ptx_text,
-                [mob as u32, 1, 1],
+                [1, mob as u32, 1],
                 k_r_bias_sp1.threads_per_block,
                 0,
                 &[
@@ -5382,7 +5563,7 @@ mod tests {
             .unwrap();
             let sp2_res = run_ptx_grid_3d(
                 &k_r_sp2.ptx_text,
-                [mob as u32, 1, 2],
+                [1, mob as u32, 2],
                 k_r_sp2.threads_per_block,
                 0,
                 &[

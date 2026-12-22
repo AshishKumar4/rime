@@ -1359,3 +1359,35 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
             == gen["ptx_blake3"]
         )
+
+    # XLA composite admission returns admitted=True/False for Accepted/Declined and propagates
+    # contract errors as ValueError (never silently returning admitted=False).
+    plan_ok = rime.codegen_plan_xla_composite(
+        "sm_103a",
+        "rime.row_norm_fwd",
+        [("bf16", [64, 128]), ("bf16", [128])],
+        [("bf16", [64, 128]), ("f32", [64])],
+        {"kind": "rmsnorm", "eps": 1e-6},
+    )
+    assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None
+    plan_no = rime.codegen_plan_xla_composite(
+        "sm_103a",
+        "rime.sinkhorn",
+        [("f32", [8, 12, 12])],
+        [("f32", [8, 12, 12])],
+        {"dim": 12, "iters": 4, "backward": False},
+    )
+    assert plan_no["admitted"] is False and plan_no["reason"]
+    with pytest.raises(ValueError):
+        rime.codegen_plan_xla_composite(
+            "sm_103a",
+            "rime.sinkhorn",
+            [("f32", [8, 12, 12])],
+            [("f32", [8, 12, 12])],
+            {"iters": 4},
+        )
+    # Planner and emitter both refuse unscaled FP4 grouped_tgmm (`scale_mode="none"`).
+    with pytest.raises(ValueError):
+        rime.codegen_plan_gemm_launch(
+            "sm_100a", 64, 128, 128, kind="grouped_tgmm", dtype="nvfp4", output_dtype="f32"
+        )

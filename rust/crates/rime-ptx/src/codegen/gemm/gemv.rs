@@ -529,8 +529,8 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
-        GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 },
         GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
+        GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 },
         GridDimRule::Fixed(splits),
     ],
     smem_bytes: 0,
@@ -579,8 +579,8 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     body.push("ld.param.u32 %r_G, [p_groups];".into());
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_m, %ctaid.x;".into());
-    body.push("mov.u32 %r_nt, %ctaid.y;".into());
+    body.push("mov.u32 %r_nt, %ctaid.x;".into());
+    body.push("mov.u32 %r_m, %ctaid.y;".into());
     body.push("mov.u32 %r_sp, %ctaid.z;".into());
     body.push("setp.ge.u32 %p_oob, %r_m, %r_M_out;".into());
     body.push("@%p_oob bra L_EXIT;".into());

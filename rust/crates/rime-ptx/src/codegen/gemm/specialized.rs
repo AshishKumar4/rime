@@ -3379,7 +3379,7 @@ mod tests {
             .unwrap();
             let res = run_ptx_grid(
                 &gk.ptx_text,
-                [m as u32, (n as u32).div_ceil(16)],
+                [(n as u32).div_ceil(16), m as u32],
                 64,
                 0,
                 &[
@@ -3474,7 +3474,7 @@ mod tests {
         .unwrap();
         let res_fp4 = run_ptx_grid(
             &gk_fp4.ptx_text,
-            [m_out as u32, (out_n as u32).div_ceil(16)],
+            [(out_n as u32).div_ceil(16), m_out as u32],
             64,
             0,
             &[

@@ -597,6 +597,28 @@ fn emit_decode_common_prologue(
     body.push("min.u32 %r_kend, %r_kend, %r_khi;".into());
 }
 
+/// Puts a row's number in the 64-bit `%rd_row`, as a buffer may have more rows than 32 bits count: `first`, and for each
+/// `(count, at)` then `count` times what is there and `at` more. Overwrites `%rd_count`.
+fn emit_row(body: &mut Vec<String>, first: &str, within: &[(&str, &str)]) {
+    body.push(format!("cvt.u64.u32 %rd_row, {first};"));
+    for (count, at) in within {
+        if count.starts_with('%') {
+            body.push(format!("cvt.u64.u32 %rd_count, {count};"));
+            body.push("mul.lo.u64 %rd_row, %rd_row, %rd_count;".into());
+        } else {
+            body.push(format!("mul.lo.u64 %rd_row, %rd_row, {count};"));
+        }
+        body.push(format!("cvt.u64.u32 %rd_count, {at};"));
+        body.push("add.u64 %rd_row, %rd_row, %rd_count;".into());
+    }
+}
+
+/// Puts the address of row `%rd_row` of the buffer at `base` in `dst`.
+fn emit_row_address(body: &mut Vec<String>, dst: &str, base: &str, row_bytes: u64) {
+    body.push(format!("mul.lo.u64 {dst}, %rd_row, {row_bytes};"));
+    body.push(format!("add.u64 {dst}, {base}, {dst};"));
+}
+
 /// Vectorized `LDG.E.128` KV-once GQA-packed FlashDecoding kernel (`g_blk = plan.gqa_group_tile`
 /// query heads staged once into SMEM, streaming each K/V token ONCE per `g_blk` heads).
 fn build_vec_gqa_decode_kernel(
@@ -652,10 +674,8 @@ fn build_vec_gqa_decode_kernel(
         body.push(format!("@!%p_gok bra L_INIT_SKIP_{g};"));
         body.push(format!("add.u32 %r_gi, %r_gbase, {g};"));
         body.push(format!("mad.lo.u32 %r_hq, %r_hkv, {gqa}, %r_gi;"));
-        body.push("mad.lo.u32 %r_qrow, %r_b, %r_Sq, %r_qi;".into());
-        body.push(format!("mad.lo.u32 %r_qrow, %r_qrow, {h_q}, %r_hq;"));
-        body.push(format!("mul.wide.u32 %rd_qrow, %r_qrow, {};", dqk * elem_bytes));
-        body.push("add.u64 %rd_qrow, %rd_q, %rd_qrow;".into());
+        emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
+        emit_row_address(&mut body, "%rd_qrow", "%rd_q", u64::from(dqk * elem_bytes));
         let q_goff = g * q_head_stride_bytes;
         let o_goff = g * o_head_stride_bytes;
         if vec_k {
@@ -735,29 +755,24 @@ fn build_vec_gqa_decode_kernel(
         body.push(format!("rem.u32 %r_poff, %r_k, {pg};"));
         body.push("setp.ge.u32 %p_tmp, %r_pidx, %r_max_pg;".into());
         body.push("@%p_tmp bra L_KV_DONE;".into());
-        body.push("mad.lo.u32 %r_pt_i, %r_b, %r_max_pg, %r_pidx;".into());
-        body.push("mul.wide.u32 %rd_off, %r_pt_i, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_pt, %rd_off;".into());
+        emit_row(&mut body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
+        emit_row_address(&mut body, "%rd_ptr", "%rd_pt", 4);
         body.push("ld.global.u32 %r_phys_pg, [%rd_ptr];".into());
         body.push("setp.ge.u32 %p_tmp, %r_phys_pg, 0x80000000;".into());
         body.push("@%p_tmp bra L_KV_NEXT;".into());
         body.push("setp.ge.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into());
         body.push("@%p_tmp bra L_KV_NEXT;".into());
+        let page = pg.to_string();
         if spec.kv_head_major_pages {
-            body.push("mad.lo.u32 %r_kv_row, %r_hkv, %r_num_pg, %r_phys_pg;".into());
-            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {pg}, %r_poff;"));
+            emit_row(&mut body, "%r_hkv", &[("%r_num_pg", "%r_phys_pg"), (&page, "%r_poff")]);
         } else {
-            body.push(format!("mad.lo.u32 %r_kv_row, %r_phys_pg, {pg}, %r_poff;"));
-            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
+            emit_row(&mut body, "%r_phys_pg", &[(&page, "%r_poff"), (&h_kv.to_string(), "%r_hkv")]);
         }
     } else {
-        body.push("mad.lo.u32 %r_kv_row, %r_b, %r_kv_str, %r_k;".into());
-        body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
+        emit_row(&mut body, "%r_b", &[("%r_kv_str", "%r_k"), (&h_kv.to_string(), "%r_hkv")]);
     }
-    body.push(format!("mul.wide.u32 %rd_krow, %r_kv_row, {};", dqk * elem_bytes));
-    body.push("add.u64 %rd_krow, %rd_k, %rd_krow;".into());
-    body.push(format!("mul.wide.u32 %rd_vrow, %r_kv_row, {};", dv * elem_bytes));
-    body.push("add.u64 %rd_vrow, %rd_v, %rd_vrow;".into());
+    emit_row_address(&mut body, "%rd_krow", "%rd_k", u64::from(dqk * elem_bytes));
+    emit_row_address(&mut body, "%rd_vrow", "%rd_v", u64::from(dv * elem_bytes));
 
     // 2a. Read K[k, 0..dqk] ONCE via LDG.E.128 (or scalar) and dot against all `g_blk` Q rows!
     for g in 0..g_blk {
@@ -923,17 +938,14 @@ fn build_vec_gqa_decode_kernel(
 
         body.push(format!("mad.lo.u32 %r_bh, %r_b, {h_q}, %r_hq;"));
         if is_direct {
-            body.push("mad.lo.u32 %r_slot, %r_bh, %r_Sq, %r_qi;".into());
+            emit_row(&mut body, "%r_bh", &[("%r_Sq", "%r_qi")]);
             body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
             body.push(format!("@!%p_t0 bra L_SLSE_{g};"));
-            body.push("mul.wide.u32 %rd_off, %r_slot, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_plse, %rd_off;".into());
+            emit_row_address(&mut body, "%rd_ptr", "%rd_plse", 4);
             body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
             body.push(format!("L_SLSE_{g}:"));
-            body.push("mad.lo.u32 %r_qrow, %r_b, %r_Sq, %r_qi;".into());
-            body.push(format!("mad.lo.u32 %r_qrow, %r_qrow, {h_q}, %r_hq;"));
-            body.push(format!("mul.wide.u32 %rd_orow, %r_qrow, {};", dv * elem_bytes));
-            body.push("add.u64 %rd_orow, %rd_po, %rd_orow;".into());
+            emit_row(&mut body, "%r_b", &[("%r_Sq", "%r_qi"), (&h_q.to_string(), "%r_hq")]);
+            emit_row_address(&mut body, "%rd_orow", "%rd_po", u64::from(dv * elem_bytes));
             body.push("mov.u32 %r_d, %r_tid;".into());
             body.push(format!("L_STO_{g}:"));
             body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
@@ -949,16 +961,13 @@ fn build_vec_gqa_decode_kernel(
             body.push(format!("add.u32 %r_d, %r_d, {threads};"));
             body.push(format!("bra L_STO_{g};"));
         } else {
-            body.push("mad.lo.u32 %r_slot, %r_bh, %r_Sq, %r_qi;".into());
-            body.push(format!("mad.lo.u32 %r_slot, %r_slot, {splits}, %r_sp;"));
+            emit_row(&mut body, "%r_bh", &[("%r_Sq", "%r_qi"), (&splits.to_string(), "%r_sp")]);
             body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
             body.push(format!("@!%p_t0 bra L_SLSE_{g};"));
-            body.push("mul.wide.u32 %rd_off, %r_slot, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_plse, %rd_off;".into());
+            emit_row_address(&mut body, "%rd_ptr", "%rd_plse", 4);
             body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
             body.push(format!("L_SLSE_{g}:"));
-            body.push(format!("mul.wide.u32 %rd_orow, %r_slot, {};", dv * 4));
-            body.push("add.u64 %rd_orow, %rd_po, %rd_orow;".into());
+            emit_row_address(&mut body, "%rd_orow", "%rd_po", u64::from(dv * 4));
             body.push("mov.u32 %r_d, %r_tid;".into());
             body.push(format!("L_STO_{g}:"));
             body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
@@ -1008,15 +1017,15 @@ fn build_vec_gqa_decode_kernel(
                 "%r_warp", "%r_sp", "%r_bkv", "%r_qi", "%r_b", "%r_hkv", "%r_smem_base",
                 "%r_q_base", "%r_o_base", "%r_kv_len", "%r_klo", "%r_khi", "%r_tmp", "%r_qpos",
                 "%r_span", "%r_sp_sz", "%r_kstart", "%r_kend", "%r_gbase", "%r_gcur", "%r_gi",
-                "%r_hq", "%r_qrow", "%r_d", "%r_soff", "%r_saddr", "%r_k", "%r_pidx", "%r_poff",
-                "%r_pt_i", "%r_phys_pg", "%r_kv_row", "%r_bh", "%r_slot", "%r_cvt", "%r_u0",
+                "%r_hq", "%r_d", "%r_soff", "%r_saddr", "%r_k", "%r_pidx", "%r_poff",
+                "%r_phys_pg", "%r_bh", "%r_cvt", "%r_u0",
             ],
         ),
         PtxRegDecl::named(
             PtxType::U64,
             &[
                 "%rd_q", "%rd_k", "%rd_v", "%rd_lens", "%rd_pt", "%rd_sinks", "%rd_po", "%rd_plse",
-                "%rd_smem", "%rd_off", "%rd_ptr", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_orow",
+                "%rd_smem", "%rd_off", "%rd_ptr", "%rd_row", "%rd_count", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_orow",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f_m", g_blk),
@@ -1085,9 +1094,8 @@ fn emit_stage_decode_kv_tile(
         body.push("setp.lt.u32 %p_tmp, %r_pidx, %r_max_pg;".into());
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
         body.push(format!("@!%p_kin bra L_KVAL_ST_{suffix};"));
-        body.push("mad.lo.u32 %r_pt_i, %r_b, %r_max_pg, %r_pidx;".into());
-        body.push("mul.wide.u32 %rd_off, %r_pt_i, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_pt, %rd_off;".into());
+        emit_row(body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
+        emit_row_address(body, "%rd_ptr", "%rd_pt", 4);
         body.push("ld.global.u32 %r_phys_pg, [%rd_ptr];".into());
         body.push("setp.lt.u32 %p_tmp, %r_phys_pg, 0x80000000;".into());
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
@@ -1110,7 +1118,7 @@ fn emit_stage_decode_kv_tile(
     body.push(format!("rem.u32 %r_lc, %r_cp_bytes, {row_bytes};"));
     body.push("add.u32 %r_k, %r_load_kbase, %r_lr;".into());
     body.push("setp.lt.u32 %p_kin, %r_k, %r_kend;".into());
-    body.push("mov.u32 %r_kv_row, 0;".into());
+    body.push("mov.u64 %rd_row, 0;".into());
     body.push(format!("@!%p_kin bra L_KV_ADDR_OK_{suffix};"));
     if is_paged {
         body.push(format!("div.u32 %r_pidx, %r_k, {page_size};"));
@@ -1118,29 +1126,26 @@ fn emit_stage_decode_kv_tile(
         body.push("setp.lt.u32 %p_tmp, %r_pidx, %r_max_pg;".into());
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
         body.push(format!("@!%p_kin bra L_KV_ADDR_OK_{suffix};"));
-        body.push("mad.lo.u32 %r_pt_i, %r_b, %r_max_pg, %r_pidx;".into());
-        body.push("mul.wide.u32 %rd_off, %r_pt_i, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_pt, %rd_off;".into());
+        emit_row(body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
+        emit_row_address(body, "%rd_ptr", "%rd_pt", 4);
         body.push("ld.global.u32 %r_phys_pg, [%rd_ptr];".into());
         body.push("setp.lt.u32 %p_tmp, %r_phys_pg, 0x80000000;".into());
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
         body.push("setp.lt.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into());
         body.push("and.pred %p_kin, %p_kin, %p_tmp;".into());
+        let page = page_size.to_string();
         if kv_head_major_pages {
-            body.push("mad.lo.u32 %r_kv_row, %r_hkv, %r_num_pg, %r_phys_pg;".into());
-            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {page_size}, %r_poff;"));
+            emit_row(body, "%r_hkv", &[("%r_num_pg", "%r_phys_pg"), (&page, "%r_poff")]);
         } else {
-            body.push(format!("mad.lo.u32 %r_kv_row, %r_phys_pg, {page_size}, %r_poff;"));
-            body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
+            emit_row(body, "%r_phys_pg", &[(&page, "%r_poff"), (&h_kv.to_string(), "%r_hkv")]);
         }
     } else {
-        body.push("mad.lo.u32 %r_kv_row, %r_b, %r_kv_str, %r_k;".into());
-        body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
+        emit_row(body, "%r_b", &[("%r_kv_str", "%r_k"), (&h_kv.to_string(), "%r_hkv")]);
     }
     body.push(format!("L_KV_ADDR_OK_{suffix}:"));
-    body.push("selp.u32 %r_kv_row, %r_kv_row, 0, %p_kin;".into());
+    body.push("@!%p_kin mov.u64 %rd_row, 0;".into());
     body.push("selp.u32 %r_src_sz, 16, 0, %p_kin;".into());
-    body.push(format!("mul.wide.u32 %rd_off, %r_kv_row, {row_bytes};"));
+    body.push(format!("mul.lo.u64 %rd_off, %rd_row, {row_bytes};"));
     body.push("cvt.u64.u32 %rd_tmp, %r_lc;".into());
     body.push("add.u64 %rd_off, %rd_off, %rd_tmp;".into());
     if core_matrix {
@@ -1756,14 +1761,12 @@ fn build_tc_gqa_decode_kernel(
             body.push(format!("mul.wide.u32 %rd_orow, %r_bh, {row_bytes};"));
             body.push("add.u64 %rd_orow, %rd_po, %rd_orow;".into());
         } else {
-            body.push(format!("mad.lo.u32 %r_slot, %r_bh, {splits}, %r_sp;"));
+            emit_row(&mut body, "%r_bh", &[(&splits.to_string(), "%r_sp")]);
             body.push("@!%p_row_act bra L_BW_LSE_SKIP;".into());
-            body.push("mul.wide.u32 %rd_off, %r_slot, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_plse, %rd_off;".into());
+            emit_row_address(&mut body, "%rd_ptr", "%rd_plse", 4);
             body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
             body.push("L_BW_LSE_SKIP:".into());
-            body.push(format!("mul.wide.u32 %rd_orow, %r_slot, {};", d * 4));
-            body.push("add.u64 %rd_orow, %rd_po, %rd_orow;".into());
+            emit_row_address(&mut body, "%rd_orow", "%rd_po", u64::from(d * 4));
         }
         for c8 in 0..(d / 8) {
             let off = c8 * 8;
@@ -1822,26 +1825,17 @@ fn build_tc_gqa_decode_kernel(
             body.push(format!("add.u32 %r_gi, %r_gbase, {row_r};"));
             body.push(format!("mad.lo.u32 %r_hq, %r_hkv, {gqa}, %r_gi;"));
             body.push(format!("mad.lo.u32 %r_bh, %r_b, {h_q}, %r_hq;"));
+            let split = splits.to_string();
+            let of_split = [(split.as_str(), "%r_sp")];
+            emit_row(&mut body, "%r_bh", if is_direct { &[] } else { &of_split });
             body.push("setp.eq.u32 %p_c0, %r_clane, 0;".into());
             body.push("and.pred %p_tmp, %p_row_act, %p_c0;".into());
             body.push(format!("@!%p_tmp bra L_T2_LSE_{ri};"));
-            if is_direct {
-                body.push("mul.wide.u32 %rd_off, %r_bh, 4;".into());
-            } else {
-                body.push(format!("mad.lo.u32 %r_slot, %r_bh, {splits}, %r_sp;"));
-                body.push("mul.wide.u32 %rd_off, %r_slot, 4;".into());
-            }
-            body.push("add.u64 %rd_ptr, %rd_plse, %rd_off;".into());
+            emit_row_address(&mut body, "%rd_ptr", "%rd_plse", 4);
             body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
             body.push(format!("L_T2_LSE_{ri}:"));
             body.push(format!("@!%p_row_act bra L_T2_ROW_{ri};"));
-            if is_direct {
-                body.push(format!("mul.wide.u32 %rd_orow, %r_bh, {row_bytes};"));
-            } else {
-                body.push(format!("mad.lo.u32 %r_slot, %r_bh, {splits}, %r_sp;"));
-                body.push(format!("mul.wide.u32 %rd_orow, %r_slot, {};", d * 4));
-            }
-            body.push("add.u64 %rd_orow, %rd_po, %rd_orow;".into());
+            emit_row_address(&mut body, "%rd_orow", "%rd_po", u64::from(if is_direct { row_bytes } else { d * 4 }));
             for g in 0..o_groups {
                 let r_lo = g * 4 + (ri as u32) * 2;
                 let r_hi = r_lo + 1;
@@ -1917,8 +1911,8 @@ fn build_tc_gqa_decode_kernel(
                 "%r_cp_bytes", "%r_lr", "%r_lc", "%r_src_sz", "%r_dst_q", "%r_dst_k", "%r_dst_v",
                 "%r_dst_p", "%r_cm_t", "%r_kbase", "%r_load_kbase", "%r_load_v", "%r_tiles", "%r_ring", "%r_kidx", "%r_stage",
                 "%r_sbase", "%r_k", "%r_pidx", "%r_poff",
-                "%r_pt_i", "%r_phys_pg", "%r_kv_row", "%r_da", "%r_db", "%r_ktok", "%r_pcolb",
-                "%r_bh", "%r_slot", "%r_c2", "%r_col", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow",
+                "%r_phys_pg", "%r_da", "%r_db", "%r_ktok", "%r_pcolb",
+                "%r_bh", "%r_c2", "%r_col", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow",
                 "%r_lm_bcol", "%r_q_wrow", "%r_ld", "%r_k_r",
             ],
         ),
@@ -1927,7 +1921,7 @@ fn build_tc_gqa_decode_kernel(
             PtxType::U64,
             &[
                 "%rd_q", "%rd_k", "%rd_v", "%rd_lens", "%rd_pt", "%rd_sinks", "%rd_po", "%rd_plse",
-                "%rd_smem", "%rd_off", "%rd_ptr", "%rd_tmp", "%rd_orow",
+                "%rd_smem", "%rd_off", "%rd_ptr", "%rd_row", "%rd_count", "%rd_tmp", "%rd_orow",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
@@ -2232,9 +2226,8 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
 
     body.push("mov.u64 %rd_smem, smem_mrg;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
-    body.push("mad.lo.u32 %r_row, %r_bh, %r_Sq, %r_qi;".into());
-    body.push(format!("mul.wide.u32 %rd_lse_base, %r_row, {};", splits * 4));
-    body.push("add.u64 %rd_lse_base, %rd_plse, %rd_lse_base;".into());
+    emit_row(&mut body, "%r_bh", &[("%r_Sq", "%r_qi")]);
+    emit_row_address(&mut body, "%rd_lse_base", "%rd_plse", u64::from(splits) * 4);
 
     // The log sums of all splits, each thread loading every `threads`th.
     body.push("mov.u32 %r_s, %r_tid;".into());
@@ -2292,8 +2285,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
     body.push("lg2.approx.f32 %f_tmp, %f_den;".into());
     body.push("add.f32 %f_lse, %f_m, %f_tmp;".into());
     body.push("selp.f32 %f_lse, %f_lse, 0fff800000, %p_pos;".into());
-    body.push("mul.wide.u32 %rd_off, %r_row, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_lse, %rd_off;".into());
+    emit_row_address(&mut body, "%rd_ptr", "%rd_lse", 4);
     body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
 
     each_split(
@@ -2305,10 +2297,8 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
     body.push("L_AFTER_W:".into());
     body.push("bar.sync 0;".into());
 
-    body.push(format!("mul.wide.u32 %rd_po_base, %r_row, {};", splits * dv * 4));
-    body.push("add.u64 %rd_po_base, %rd_po, %rd_po_base;".into());
-    body.push(format!("mul.wide.u32 %rd_out_base, %r_row, {};", dv * elem_bytes));
-    body.push("add.u64 %rd_out_base, %rd_out, %rd_out_base;".into());
+    emit_row_address(&mut body, "%rd_po_base", "%rd_po", u64::from(splits) * u64::from(dv * 4));
+    emit_row_address(&mut body, "%rd_out_base", "%rd_out", u64::from(dv * elem_bytes));
 
     // Each thread sums some columns over the splits, whose loads for it are under way several at a time. A split of
     // weight 0 may hold anything.
@@ -2386,14 +2376,14 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_BH", "%r_Sq", "%r_tid", "%r_bh", "%r_qi", "%r_smem_base", "%r_row", "%r_s",
+                "%r_BH", "%r_Sq", "%r_tid", "%r_bh", "%r_qi", "%r_smem_base", "%r_s",
                 "%r_saddr", "%r_d",
             ],
         ),
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_po", "%rd_plse", "%rd_out", "%rd_lse", "%rd_smem", "%rd_lse_base", "%rd_off",
+                "%rd_po", "%rd_plse", "%rd_out", "%rd_lse", "%rd_smem", "%rd_lse_base", "%rd_row", "%rd_count", "%rd_off",
                 "%rd_ptr", "%rd_po_base", "%rd_out_base",
             ],
         ),
