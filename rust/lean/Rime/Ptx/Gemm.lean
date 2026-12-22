@@ -1751,7 +1751,7 @@ private theorem check_gemm_grouped_caps_spec (req : codegen.gemm.plan.GemmPlanRe
               · step as ⟨bfp4, _⟩
                 cases bfp4
                 · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                  exact fun _ _ => trivial
+                  exact fun _ => ⟨hnss, fun _ => trivial⟩
                 · simp only [↓reduceIte, WP.spec_ok]
               all_goals
                 cases req.gather_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -4173,6 +4173,25 @@ private theorem can_launch_spec (x : Std.U64) (y z : Std.U32) :
   · exact (WP.spec_ok _).mpr fun h => absurd h Bool.false_ne_true
   · exact (WP.spec_ok _).mpr fun h => absurd h Bool.false_ne_true
 
+/-- A GEMV that CUDA launches has at most 65535 rows, and as many splits. -/
+@[step]
+private theorem launches_gemv_spec (req : codegen.gemm.plan.GemmPlanRequest) (n_tiles splits : Std.U32) :
+    codegen.gemm.plan.launches_gemv req n_tiles splits ⦃ b =>
+      b = true → req.m.val ≤ 65535 ∧ splits.val ≤ 65535 ⦄ := by
+  unfold codegen.gemm.plan.launches_gemv
+  simp only [lift, bind_ok]
+  have h := can_launch_spec (UScalar.cast .U64 n_tiles) req.m splits
+  by_cases hs : splits = 1#u32
+  · rw [ite_eq_left hs]
+    step as ⟨merge, _⟩
+    cases merge
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      exact h
+    · simp only [↓reduceIte]
+      exact (WP.spec_ok _).mpr fun h1 => absurd h1 Bool.false_ne_true
+  · rw [ite_eq_right hs]
+    exact h
+
 /-- Splits that a launch can number are at most 65535. -/
 @[step]
 private theorem numbers_splits_spec (tiles : Std.U64) (splits : Std.U32) :
@@ -4329,18 +4348,10 @@ private theorem plan_splitk_gemv_spec
       exact ⟨hs1, fun h => absurd (by scalar_tac) hasked⟩
   rintro splits ⟨hs1, hasked⟩
   step as ⟨launches, hlaunches⟩
-  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · split_ifs <;> simp only [WP.spec_ok]
-  intro merges _
-  apply WP.spec_bind (Pₘ := fun (run : Bool) => run = true → launches = true)
-  · split_ifs with h
-    · exact (WP.spec_ok _).mpr fun _ => h
-    · exact (WP.spec_ok _).mpr fun h1 => absurd h1 Bool.false_ne_true
-  intro run hrun
-  cases run
+  cases launches
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   simp only [↓reduceIte]
-  obtain ⟨hrows, hnumbered⟩ := hlaunches (hrun rfl)
+  obtain ⟨hrows, hnumbered⟩ := hlaunches rfl
   apply WP.spec_bind (gemv_active_ctas_spec req out_n tiles splits hm_pos hout_n_pos htiles1 hs1)
   intro act hact
   refine (WP.spec_ok _).mpr ?_
@@ -5221,21 +5232,19 @@ private theorem gemm_grid_spec (req : codegen.gemm.plan.GemmPlanRequest)
     · omega
     · exact hsplits h
   have hone : (1#u32 : Std.U32).val = 1 := rfl
+  have hmul : (UScalar.cast .U64 tiles_n).val * (UScalar.cast .U64 cluster_ctas).val ≤ U64.max := by
+    have h4 : tiles_n.val ≤ U32.max := by scalar_tac
+    rw [U32.cast_U64_val_eq, U32.cast_U64_val_eq, U64.max_eq]
+    rw [U32.max_eq] at h4
+    have := Nat.mul_le_mul h4 hcl2; omega
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · split_ifs <;> simp only [WP.spec_ok]
-  intro of_tiles _
-  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · split_ifs
-    · simp only [lift, bind_ok]
-      have hmul : (UScalar.cast .U64 tiles_n).val * (UScalar.cast .U64 cluster_ctas).val ≤ U64.max := by
-        have h4 : tiles_n.val ≤ U32.max := by scalar_tac
-        rw [U32.cast_U64_val_eq, U32.cast_U64_val_eq, U64.max_eq]
-        rw [U32.max_eq] at h4
-        have := Nat.mul_le_mul h4 hcl2; omega
-      step as ⟨blocks, _⟩
+  · simp only [lift, bind_ok]
+    split_ifs
+    · step as ⟨blocks, _⟩
       exact WP.spec_mono (can_launch_spec blocks tiles_m splits) fun _ _ => trivial
-    · simp only [lift, bind_ok]
-      exact WP.spec_mono (can_launch_spec _ _ _) fun _ _ => trivial
+    · exact WP.spec_mono (can_launch_spec _ _ _) fun _ _ => trivial
+    · step as ⟨blocks, _⟩
+      exact WP.spec_mono (can_launch_spec blocks tiles_m splits) fun _ _ => trivial
   intro launches _
   by_cases hl : launches = true
   swap

@@ -1725,11 +1725,7 @@ fn plan_splitk_gemv(
     } else {
         split_parts(tiles, k_steps, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(4))
     };
-    let launches = can_launch(n_tiles as u64, req.m, splits);
-    // A merge has parts to bring together.
-    let merges = splits > 1 || !req.kind.is_gemv_merge();
-    let runs = launches && merges;
-    if !runs {
+    if !launches_gemv(req, n_tiles, splits) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let active_ctas = gemv_active_ctas(req, out_n, tiles, splits);
@@ -1792,6 +1788,16 @@ pub const PARTS_MERGED_AT_ONCE: u32 = 8;
 /// Whether CUDA launches `x` by `y` by `z` blocks.
 const fn can_launch(x: u64, y: u32, z: u32) -> bool {
     x <= CUDA_MAX_GRID_X as u64 && y <= CUDA_MAX_GRID_Y && z <= CUDA_MAX_GRID_Z
+}
+
+/// Whether a GEMV of `n_tiles` in `splits` parts can be launched, a block for each row, tile and part. A merge has parts
+/// to bring together.
+const fn launches_gemv(req: GemmPlanRequest, n_tiles: u32, splits: u32) -> bool {
+    if splits == 1 && req.kind.is_gemv_merge() {
+        false
+    } else {
+        can_launch(n_tiles as u64, req.m, splits)
+    }
 }
 
 /// Whether a kernel can number `splits` parts of each of `tiles` tiles: along one axis of a launch, and all in 32 bits.
@@ -2097,11 +2103,10 @@ fn gemm_grid(
         output_steps(req.dtype, tile_m, tile_n, tile_k),
     )?;
     // Blocks take a tile each, or as many as are at work share all tiles.
-    let of_tiles = req.uses_clc || !persistent;
-    let launches = if of_tiles {
-        can_launch(tiles_n as u64 * cluster_ctas as u64, tiles_m, splits)
-    } else {
+    let launches = if persistent && !req.uses_clc {
         can_launch(active_ctas as u64, 1, 1)
+    } else {
+        can_launch(tiles_n as u64 * cluster_ctas as u64, tiles_m, splits)
     };
     if !launches {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
