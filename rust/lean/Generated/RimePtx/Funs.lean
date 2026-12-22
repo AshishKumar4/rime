@@ -15109,7 +15109,7 @@ def codegen.gemm.plan.uses_blackwell_warp_spec
         then
           match gkk with
           | codegen.gemm.plan.GemmKernelKind.Dense => ok true
-          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
           | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
           | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
           | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
@@ -15130,7 +15130,7 @@ def codegen.gemm.plan.uses_blackwell_warp_spec
       then
         match req.kind with
         | codegen.gemm.plan.GemmKernelKind.Dense => ok true
-        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
         | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
         | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
         | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false

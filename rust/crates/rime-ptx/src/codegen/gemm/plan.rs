@@ -1832,7 +1832,7 @@ pub const fn uses_blackwell_warp_spec(
         ))
         || (matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
             && uses_tma
-            && matches!(req.kind, GemmKernelKind::Dense))
+            && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm))
 }
 
 /// Number of `tcgen05.cp.32x128b.warpx4` scale subtile slots staged per K-step on Blackwell
