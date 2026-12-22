@@ -592,15 +592,13 @@ impl Pass<'_, '_> {
                 let (inputs, inits) = node.operands.split_at(results.len());
                 let input = self.shape(inputs[0]).dims.clone();
                 let kept: Vec<usize> = (0..input.len()).filter(|dim| !dims.contains(dim)).collect();
-                let mut over = dims.clone();
-                over.sort_unstable();
                 let size = |dims: &[usize]| -> Vec<u64> { dims.iter().map(|dim| input[*dim]).collect() };
                 let place = |at: &[Index], turn: &[Index]| -> Vec<Vec<Index>> {
                     let mut own = vec![Index::default(); input.len()];
-                    kept.iter().zip(at).chain(over.iter().zip(turn)).for_each(|(dim, at)| own[*dim].clone_from(at));
+                    kept.iter().zip(at).chain(dims.iter().zip(turn)).for_each(|(dim, at)| own[*dim].clone_from(at));
                     vec![own; inputs.len()]
                 };
-                self.fold(&folding, (inputs, inits), (&size(&kept), &size(&over)), &place, &node.results);
+                self.fold(&folding, (inputs, inits), (&size(&kept), &size(dims)), &place, &node.results);
             }
             Op::Dot(dot) => self.dot(dot, node, &results[0]),
             Op::Concatenate { dim } => self.concatenate(*dim, node, &results[0]),

@@ -12,6 +12,7 @@ use crate::Error;
 use crate::eval::{self, Bytes};
 use crate::exchange::{Kind, Peers};
 use crate::frames::{Doing, Frame, Turns, Work};
+use crate::number::Element;
 use crate::program::{Node, Op, Program, Value};
 use crate::sharding::Split;
 
@@ -70,7 +71,7 @@ struct Alike<'p> {
     devices: u32,
     wanted: HashSet<Value>,
     groups: HashMap<Value, Groups>,
-    /// What each device has of those wanted values that only the program and its own number decide.
+    /// What each device has of those wanted integers that only the program and its own number decide.
     known: HashMap<Value, Vec<Bytes>>,
     refused: &'p mut BTreeSet<String>,
 }
@@ -105,7 +106,9 @@ impl Alike<'_> {
         for Work { reads, writes, doing } in &frame.work {
             let found = match doing {
                 Doing::Node(node) => self.node(node, reads),
-                Doing::Kernel(_) | Doing::Loops(_) => vec![self.of(reads); writes.len()],
+                Doing::Loops(_) => vec![self.of(reads); writes.len()],
+                // Threads of a kernel may add up floats in any order.
+                Doing::Kernel(_) => vec![(0..self.devices).collect(); writes.len()],
                 Doing::Exchange(what) => {
                     let met = match what.kind {
                         Kind::AllReduce(_) | Kind::AllGather { .. } => {
@@ -166,11 +169,21 @@ impl Alike<'_> {
         state
     }
 
+    /// Whether `node` computes the same bytes by its definition as on a device. Of integers it does, but for reductions:
+    /// a device takes them in pieces, and what combines them need not be the same for any grouping.
+    fn is_exact(&self, node: &Node, reads: &[Value]) -> bool {
+        !matches!(node.op, Op::Reduce { .. })
+            && reads.iter().chain(&node.results).all(|value| {
+                let element = self.program.values[*value].element;
+                element == Element::Pred || element.is_integer()
+            })
+    }
+
     /// The groups of `node`'s results: by what each device computes, where that is known now, else by what from.
     fn node(&mut self, node: &Node, reads: &[Value]) -> Vec<Groups> {
         let own = if matches!(node.op, Op::PartitionId) { (0..self.devices).collect() } else { self.of(reads) };
         let groups = vec![own.clone(); node.results.len()];
-        if !node.results.iter().any(|value| self.wanted.contains(value)) {
+        if !node.results.iter().any(|value| self.wanted.contains(value)) || !self.is_exact(node, reads) {
             return groups;
         }
         let mut found: Vec<Vec<Bytes>> = Vec::with_capacity(self.devices as usize);

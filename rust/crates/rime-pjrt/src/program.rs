@@ -1126,7 +1126,9 @@ impl Builder {
 
     fn reduce(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
         let (inputs, starts) = ins.split_at(outs.len());
-        let dims = self.dims(op, "dimensions", inputs[0].dims.len())?;
+        // Whichever way it goes over them is as good, so it is one way everywhere: row after row.
+        let mut dims = self.dims(op, "dimensions", inputs[0].dims.len())?;
+        dims.sort_unstable();
         let kept = |shape: &Shape| -> Vec<u64> {
             let kept = shape.dims.iter().enumerate().filter(|(i, _)| !dims.contains(i));
             kept.map(|(_, size)| *size).collect()
