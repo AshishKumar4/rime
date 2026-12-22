@@ -52,8 +52,9 @@ A tensor that is another each time is an argument: `Step::argument` gives its ty
 the tensors, whatever earlier replays still run on. They are checked as those of a launch are, and share no memory that
 the step writes. CUDA takes the addresses with the graph, so `Gpu::compile` does all but build it, and the first replay
 does that. Later ones change the nodes that use an argument, if any has moved: `cuda.h` promises that this leaves alone
-what already runs. Neither loops nor collectives can use one, since CUDA says nothing of changing a loop's nodes, and
-NCCL is given addresses only once.
+what already runs. Nodes in loops are changed in the same way. That is XLA's precedent and not `cuda.h`'s word, which
+speaks only of nodes of the graph itself; `tests/numerics.rs` checks it on a device. Collectives cannot use an argument,
+since NCCL is given addresses only once.
 
 The plan never makes an operation wait for one it does not need. Which of the operations that may run at once do is up to
 CUDA.
