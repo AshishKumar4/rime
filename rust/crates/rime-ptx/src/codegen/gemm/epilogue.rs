@@ -332,7 +332,10 @@ pub fn derive_gemm_plan_for_layout_and_split(
     allow_dense_split_k: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     let (mut plan, b_kn_swz) = derive_gemm_plan_for_layout(req, facts, b_kn)?;
-    if !allow_dense_split_k && matches!(req.kind, GemmKernelKind::Dense) && plan.splits > 1 {
+    if !allow_dense_split_k
+        && matches!(req.kind, super::plan::GemmKernelKind::Dense)
+        && plan.splits > 1
+    {
         plan.splits = 1;
         let cluster = plan.cluster_ctas.max(1);
         let tiles_m = req.m.div_ceil(plan.tile_m);
