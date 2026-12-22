@@ -27,6 +27,10 @@ use rime_ptx::codegen::gemm::{
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaIsaFamily;
 use rime_ptx::codegen::pipeline::OverlapRule;
+use rime_ptx::codegen::loops::{
+    self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Store, Ty, Unary, has_binary,
+    has_unary,
+};
 use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
@@ -85,7 +89,7 @@ fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
     };
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
-    let families: [fn(&Path, Version) -> Report; 9] = [
+    let families: [fn(&Path, Version) -> Report; 10] = [
         certify_reduction,
         certify_gemm,
         certify_specialized_gemm,
@@ -95,6 +99,7 @@ fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
         certify_stage4_gemm,
         certify_decode_and_qsa,
         certify_recurrence_steps,
+        certify_loops,
     ];
     let reports: Vec<Report> = std::thread::scope(|scope| {
         let ptxas = &ptxas;
@@ -3250,6 +3255,124 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 .unwrap();
                 check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
+        }
+    }
+    report
+}
+
+/// Every operation on elements of every type that has it, on vectors and what is left over of them, and a fold.
+fn certify_loops(ptxas: &Path, version: Version) -> Report {
+    const TYPES: [Ty; 13] = [
+        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
+        Ty::F64,
+    ];
+    const UNARY: [Unary; 23] = [
+        Unary::Abs, Unary::Cbrt, Unary::Ceil, Unary::Cosine, Unary::Exp, Unary::ExpMinusOne, Unary::Floor,
+        Unary::IsFinite, Unary::LeadingZeros, Unary::Log, Unary::LogPlusOne, Unary::Logistic, Unary::Negate,
+        Unary::Not, Unary::Popcnt, Unary::RoundAwayFromZero, Unary::RoundEven, Unary::Rsqrt, Unary::Sign,
+        Unary::Sine, Unary::Sqrt, Unary::Tan, Unary::Tanh,
+    ];
+    const BINARY: [Binary; 15] = [
+        Binary::Add, Binary::And, Binary::Atan2, Binary::Divide, Binary::Maximum, Binary::Minimum, Binary::Multiply,
+        Binary::Or, Binary::Power, Binary::Remainder, Binary::ShiftLeft, Binary::ShiftRightArithmetic,
+        Binary::ShiftRightLogical, Binary::Subtract, Binary::Xor,
+    ];
+    const COMPARE: [Compare; 6] =
+        [Compare::Eq, Compare::Ne, Compare::Ge, Compare::Gt, Compare::Le, Compare::Lt];
+    let scratch = scratch_root();
+    let mut report = Report::default();
+    let load = |input| Node::Load { input, at: Index::dim(0) };
+    let mut kernels = Vec::new();
+    for ty in TYPES {
+        // Two operands, then an operation on them for each output, with the type that it gives.
+        let mut nodes = vec![load(0), load(1)];
+        let mut outputs = Vec::new();
+        for op in UNARY.into_iter().filter(|op| has_unary(*op, ty)) {
+            nodes.push(Node::Unary(op, 0));
+            outputs.push(if op == Unary::IsFinite { Ty::Pred } else { ty });
+        }
+        for op in BINARY.into_iter().filter(|op| has_binary(*op, ty)) {
+            nodes.push(Node::Binary(op, 0, 1));
+            outputs.push(ty);
+        }
+        for op in COMPARE {
+            nodes.push(Node::Compare(op, 0, 1));
+            outputs.push(Ty::Pred);
+        }
+        for to in TYPES {
+            nodes.push(Node::Convert(to, 0));
+            outputs.push(to);
+        }
+        let stores = (0..outputs.len()).map(|nth| Store { output: nth, at: Index::dim(0), of: nth + 2 });
+        let count = 70;
+        kernels.push((
+            format!("loops_{ty:?}"),
+            Loops {
+                parts: vec![Part { dims: vec![count], nodes, fold: None, stores: stores.collect() }],
+                inputs: vec![Buffer { ty, count }; 2],
+                outputs: outputs.into_iter().map(|ty| Buffer { ty, count }).collect(),
+                in_place: Vec::new(),
+            },
+        ));
+        // The least of each of 5 rows.
+        let (rows, columns) = (5, 1000);
+        let nodes = vec![
+            Node::Const(ty, 0),
+            Node::Held(0),
+            Node::Load { input: 0, at: Index::dim(0).times(columns).plus(&Index::dim(1)) },
+            Node::Binary(Binary::Minimum, 1, 2),
+        ];
+        let fold = Fold { dims: vec![columns as u64], inits: vec![0], next: vec![3] };
+        kernels.push((
+            format!("loops_fold_{ty:?}"),
+            Loops {
+                parts: vec![Part {
+                    dims: vec![rows],
+                    nodes,
+                    fold: Some(fold),
+                    stores: vec![Store { output: 0, at: Index::dim(0), of: 1 }],
+                }],
+                inputs: vec![Buffer { ty, count: rows * columns as u64 }],
+                outputs: vec![Buffer { ty, count: rows }],
+                in_place: Vec::new(),
+            },
+        ));
+    }
+    // More elements than a signed index of 32 bits counts, by a start that is only known when it runs.
+    let (many, some) = (3 << 30, 1 << 10);
+    let nodes = vec![
+        Node::Load { input: 1, at: Index::default() },
+        Node::Start { of: 0, most: many - some },
+        Node::Load { input: 0, at: Index::start(1, many - some).plus(&Index::dim(0)) },
+    ];
+    kernels.push((
+        "loops_large".into(),
+        Loops {
+            parts: vec![Part {
+                dims: vec![some],
+                nodes,
+                fold: None,
+                stores: vec![Store { output: 0, at: Index::dim(0), of: 2 }],
+            }],
+            inputs: vec![Buffer { ty: Ty::F32, count: many }, Buffer { ty: Ty::S64, count: 1 }],
+            outputs: vec![Buffer { ty: Ty::F32, count: some }],
+            in_place: Vec::new(),
+        },
+    ));
+    for sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (label, kernel) in &kernels {
+            let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
+            check_clean_cubin(label, &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
         }
     }
     report
