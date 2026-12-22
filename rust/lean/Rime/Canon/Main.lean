@@ -283,6 +283,114 @@ theorem acycFrom_acyclic (g : cert.GraphView) (node_scc : Slice Std.U32) (marked
     · simp [h]
   · simp [hacyc, hku]
 
+/-- `mk` marks components by `reaches_cycle_of`'s rule. -/
+def Marks (g : cert.GraphView) (t : cert.TarjanResult) (mk : alloc.vec.Vec Bool) : Prop :=
+  mk.length = t.scc_offsets.length - 1 ∧
+  ∀ i < t.scc_offsets.length - 1, (mk.val[i]! = true ↔
+    CompCyclic g (alloc.vec.Vec.deref t.scc_offsets) (alloc.vec.Vec.deref t.scc_members)
+      (alloc.vec.Vec.deref t.node_scc) (fun c => c < i ∧ mk.val[c]! = true) i)
+
+/-- An acyclic node is its component's only one. -/
+theorem acyc_place {g : cert.GraphView} {roots : Slice Std.Usize} {t : cert.TarjanResult}
+    (ht : TarjanOk g roots t) {mk : alloc.vec.Vec Bool} (hmk : Marks g t mk) {v : ℕ}
+    (hv : v < g.kinds.length)
+    (ha : Acyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) v) :
+    atv! t.scc_offsets (atv! t.node_scc v + 1) - atv! t.scc_offsets (atv! t.node_scc v) = 1 ∧
+      atv! t.scc_members (atv! t.scc_offsets (atv! t.node_scc v)) = v := by
+  obtain ⟨hvc, hvm⟩ := ha
+  rw [deref_length, hmk.1, at!_deref] at hvc
+  rw [get!_deref, at!_deref] at hvm
+  obtain ⟨j, hj, hjv⟩ := ht.scc_members v hv hvc
+  obtain ⟨i, hi, hi1, hi2⟩ := comp_of_member ht.offsets_zero ht.offsets_lt
+    (show j < atv! t.scc_offsets (t.scc_offsets.length - 1) by rw [ht.offsets_count]; exact hj)
+  have hs := ht.members_scc i hi j hi1 hi2
+  rw [hjv] at hs
+  rw [hs] at hvm ⊢
+  have hsz : ¬ 1 < atv! t.scc_offsets (i + 1) - atv! t.scc_offsets i := fun h => by
+    have := (hmk.2 i hi).mpr (Or.inl (by rw [at!_deref, at!_deref]; exact h))
+    rw [hvm] at this
+    exact absurd this (by decide)
+  have hj0 : atv! t.scc_offsets i = j := by omega
+  exact ⟨by omega, by rw [hj0]; exact hjv⟩
+
+/-- An acyclic node's child is acyclic, in a component before its own. -/
+theorem acyc_kid {g : cert.GraphView} (hg : ValidCsr g) {roots : Slice Std.Usize}
+    {t : cert.TarjanResult} (ht : TarjanOk g roots t) {mk : alloc.vec.Vec Bool} (hmk : Marks g t mk)
+    {v c : ℕ} (hv : v < g.kinds.length)
+    (ha : Acyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) v) (hc : c ∈ kidsOf g v) :
+    c < g.kinds.length ∧ Acyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) c ∧
+      at! (alloc.vec.Vec.deref t.node_scc) c < at! (alloc.vec.Vec.deref t.node_scc) v := by
+  obtain ⟨e, h1, h2, rfl⟩ := mem_kidsOf.mp hc
+  obtain ⟨hone, hmem⟩ := acyc_place ht hmk hv ha
+  have hcn := (hg.node v hv).2.2.2.2 e h1 h2
+  obtain ⟨hvc, hvm⟩ := ha
+  rw [deref_length, hmk.1, at!_deref] at hvc
+  rw [get!_deref, at!_deref] at hvm
+  have hcc := ht.reach v hv hvc e h1 h2
+  have hno : ¬ CompCyclic g (alloc.vec.Vec.deref t.scc_offsets) (alloc.vec.Vec.deref t.scc_members)
+      (alloc.vec.Vec.deref t.node_scc) (fun c => c < atv! t.node_scc v ∧ mk.val[c]! = true)
+      (atv! t.node_scc v) := fun h => by
+    have := (hmk.2 _ hvc).mpr h
+    rw [hvm] at this
+    exact absurd this (by decide)
+  have hle := ht.numbering.reverse_topological v (at! g.edges e) ((ht.reached v hv).mp hvc)
+    ⟨hv, e, h1, h2, rfl⟩
+  have hlt : atv! t.node_scc (at! g.edges e) < atv! t.node_scc v := by
+    refine lt_of_le_of_ne hle fun heq => hno (Or.inr (Or.inl ⟨by rw [at!_deref, at!_deref]; exact hone, ?_⟩))
+    -- in the same component, the child is the node: an edge to itself
+    obtain ⟨j, hj, hjc⟩ := ht.scc_members _ hcn hcc
+    obtain ⟨i, hi, hi1, hi2⟩ := comp_of_member ht.offsets_zero ht.offsets_lt
+      (show j < atv! t.scc_offsets (t.scc_offsets.length - 1) by rw [ht.offsets_count]; exact hj)
+    have hs := ht.members_scc i hi j hi1 hi2
+    rw [hjc, heq] at hs
+    subst hs
+    have hj0 : j = atv! t.scc_offsets (atv! t.node_scc v) := by omega
+    rw [at!_deref, at!_deref, hmem]
+    exact ⟨e, h1, h2, by rw [← hjc, hj0, hmem]⟩
+  refine ⟨hcn, ⟨by rw [at!_deref, deref_length, hmk.1]; exact hcc, ?_⟩,
+    by rw [at!_deref, at!_deref]; exact hlt⟩
+  rw [get!_deref, at!_deref]
+  cases hb : mk.val[atv! t.node_scc (at! g.edges e)]! with
+  | false => rfl
+  | true =>
+    refine absurd (Or.inr (Or.inr ⟨atv! t.scc_offsets (atv! t.node_scc v), ?_⟩)) hno
+    simp only [at!_deref, hmem]
+    exact ⟨le_refl _, by omega, e, h1, h2, hlt, hb⟩
+
+/-- The acyclic nodes in components before `k` hashed (`HashOf`). -/
+def Hashed (g : cert.GraphView) (t : cert.TarjanResult) (mk : alloc.vec.Vec Bool)
+    (dag : Slice (Std.Array Std.U8 32#usize)) (k : ℕ) : Prop :=
+  ∀ v < g.kinds.length, Acyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) v →
+    at! (alloc.vec.Vec.deref t.node_scc) v < k →
+    HashOf g (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) dag v (get! dag v)
+
+/-- Hashing the node of acyclic component `k` keeps the ones before it hashed. -/
+theorem hashed_step {g : cert.GraphView} (hg : ValidCsr g) {roots : Slice Std.Usize}
+    {t : cert.TarjanResult} (ht : TarjanOk g roots t) {mk : alloc.vec.Vec Bool} (hmk : Marks g t mk)
+    {dag dag' : Slice (Std.Array Std.U8 32#usize)} {k u : ℕ} (hh : Hashed g t mk dag k)
+    (hu : u < g.kinds.length)
+    (hau : Acyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) u)
+    (huk : at! (alloc.vec.Vec.deref t.node_scc) u = k) (hkeep : ∀ v, v ≠ u → get! dag' v = get! dag v)
+    (hnew : HashOf g (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) dag u (get! dag' u)) :
+    Hashed g t mk dag' (k + 1) := by
+  intro v hv hav hvk
+  have hbelow : ∀ w, at! (alloc.vec.Vec.deref t.node_scc) w < k → get! dag' w = get! dag w :=
+    fun w hw => hkeep w fun h => by rw [h, huk] at hw; omega
+  refine HashOf.congr (dag := dag) (fun c hc => ?_) ?_
+  · obtain ⟨hcn, hac, hcv⟩ := acyc_kid hg ht hmk hv hav hc
+    refine ⟨hbelow c (by omega), fun d hd => hbelow d ?_⟩
+    have := (acyc_kid hg ht hmk hcn hac hd).2.2
+    omega
+  · by_cases hvu : v = u
+    · rw [hvu]; exact hnew
+    · have hvk' : at! (alloc.vec.Vec.deref t.node_scc) v ≠ k := fun h => hvu (by
+        have h1 := (acyc_place ht hmk hv hav).2
+        have h2 := (acyc_place ht hmk hu hau).2
+        rw [at!_deref] at h huk
+        rw [← h1, ← h2, h, huk])
+      rw [hbelow v (by omega)]
+      exact hh v hv hav (by omega)
+
 /-- The components loop's state, as the extraction threads it. -/
 abbrev SState := alloc.vec.Vec (Std.Array Std.U8 32#usize) × alloc.vec.Vec Bool ×
   alloc.vec.Vec (Std.Array Std.U8 32#usize) × alloc.vec.Vec Bool ×
@@ -296,7 +404,7 @@ abbrev Memo.ofVecs (sc : alloc.vec.Vec Bool) (cache : alloc.vec.Vec (Std.Array S
   ⟨sc.slice, cache.slice, dc.slice, dcache.slice, we, enc, cmp⟩
 
 /-- The components loop's invariant: components before `k` done, room for the acyclic ones left
-(`A`, `B`, `C` beside), the cyclic nodes counted by their components' sizes. -/
+(`A`, `B`, `C` beside), the cyclic nodes counted by their components' sizes, the acyclic ones hashed. -/
 def SccS (g : cert.GraphView) (t : cert.TarjanResult) (mk : alloc.vec.Vec Bool) (A B C N : ℕ) :
     SState → Prop
   | (dag, sc, cache, dc, dcache, acyc, cyc, wn, we, enc, cmp, _, k) =>
@@ -311,7 +419,7 @@ def SccS (g : cert.GraphView) (t : cert.TarjanResult) (mk : alloc.vec.Vec Bool) 
       (fun _ => 1) + N ≤ Usize.max ∧
     cyc.val = sumUpTo (fun i => (if mk.val[i]! = true then 1 else 0) *
       (atv! t.scc_offsets (i + 1) - atv! t.scc_offsets i)) k.val ∧
-    acyc.val ≤ k.val
+    acyc.val ≤ k.val ∧ Hashed g t mk dag.slice k.val
 
 /-- The components loop's result: its state past the last component. -/
 abbrev SResult := alloc.vec.Vec (Std.Array Std.U8 32#usize) × alloc.vec.Vec Bool ×
@@ -330,10 +438,7 @@ set_option maxHeartbeats 4000000 in
 hashed, each cyclic one's size counted. -/
 theorem scc_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slice Std.Usize)
     (t : cert.TarjanResult) (ht : TarjanOk g roots t) (mk : alloc.vec.Vec Bool)
-    (hmkl : mk.length = t.scc_offsets.length - 1)
-    (hmk : ∀ i < t.scc_offsets.length - 1, (mk.val[i]! = true ↔
-      CompCyclic g (alloc.vec.Vec.deref t.scc_offsets) (alloc.vec.Vec.deref t.scc_members)
-        (alloc.vec.Vec.deref t.node_scc) (fun c => c < i ∧ mk.val[c]! = true) i))
+    (hmks : Marks g t mk)
     (num : Std.Usize) (hnum : num.val = t.scc_offsets.length - 1) (A B C N : ℕ)
     (dag : alloc.vec.Vec (Std.Array Std.U8 32#usize)) (sc : alloc.vec.Vec Bool)
     (cache : alloc.vec.Vec (Std.Array Std.U8 32#usize)) (dc : alloc.vec.Vec Bool)
@@ -344,6 +449,7 @@ theorem scc_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slice Std.
       g.edge_starts g.edge_ends g.edges t.scc_offsets t.scc_members t.node_scc t.visited_nodes
       t.visited_edges mk dag sc cache dc dcache acyc cyc wn we enc cmp tie num k ⦃ r =>
       SccDone g t mk A B C N r ⦄ := by
+  obtain ⟨hmkl, hmk⟩ := id hmks
   have hn := hg.nodes
   have hol := ht.offsets_length
   have hlay := tarjan_layout ht
@@ -361,8 +467,8 @@ theorem scc_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slice Std.
   apply loop.spec_decr_nat (fun s : SState => num.val - s.2.2.2.2.2.2.2.2.2.2.2.2.val)
     (SccS g t mk A B C N)
   · rintro ⟨dag, sc, cache, dc, dcache, acyc, cyc, wn, we, enc, cmp, tie, k⟩
-      ⟨hk, hdag, hmo, hroom, hwn, hcyc, hacyc⟩
-    dsimp only at hk hdag hmo hroom hwn hcyc hacyc ⊢
+      ⟨hk, hdag, hmo, hroom, hwn, hcyc, hacyc, hhash⟩
+    dsimp only at hk hdag hmo hroom hwn hcyc hacyc hhash ⊢
     unfold cert.canonicalize_many_loop0.body
     split
     · rename_i hlt
@@ -411,13 +517,19 @@ theorem scc_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slice Std.
           have := ht.members_length; have := u32_le_usize; omega
         step with Usize.add_spec as ⟨cyc1, hcyc1⟩
         step with Usize.add_spec as ⟨k1, hk1⟩
-        refine ⟨⟨by omega, hdag, hmo, ?_, ?_, ?_, by omega⟩, by omega⟩
+        refine ⟨⟨by omega, hdag, hmo, ?_, ?_, ?_, by omega, ?_⟩, by omega⟩
         · rw [hk1, acycFrom_cyclic g _ _ hmt', acycFrom_cyclic g _ _ hmt',
             acycFrom_cyclic g _ _ hmt']
           exact hroom
         · rw [hk1, acycFrom_cyclic g _ _ hmt']; exact hwn
         · rw [hk1, sumUpTo_succ, hcyc1, hlenv, hcyc]
           simp [hmt]
+        · -- no acyclic node is in it
+          intro v hv hav hvk
+          rw [hk1] at hvk
+          have hne : at! (alloc.vec.Vec.deref t.node_scc) v ≠ k.val := fun h => by
+            have := hav.2; rw [h, hmt'] at this; exact absurd this (by decide)
+          exact hhash v hv hav (by omega)
       · -- an acyclic component: its one node hashed
         rename_i hbf
         have hmf : mk.val[k.val]! = false := by
@@ -459,71 +571,96 @@ theorem scc_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slice Std.
           (alloc.vec.Vec.deref mk) dag.slice (Memo.ofVecs sc cache dc dcache we enc cmp) tie hNSl
           hcl (by rw [husc, hMKl]; exact hlt') hdag hmo
           (hroomH.mono (Nat.le_add_right _ _) (Nat.le_add_right _ _) (Nat.le_add_right _ _))
-          as ⟨res, hdl1, hdo, hsp, _⟩
+          as ⟨res, hdl1, hdo, hsp, hnew⟩
         obtain ⟨dag1, sc1, cache1, dc1, dcache1, we1, enc1, cmp1, tie1⟩ := res
         step with Usize.add_spec as ⟨k1, hk1⟩
         have hr' := hroomH.after hsp
-        refine ⟨⟨by omega, hdl1, hsp.ok hmo, ?_, ?_, ?_, by omega⟩, by omega⟩
+        refine ⟨⟨by omega, hdl1, hsp.ok hmo, ?_, ?_, ?_, by omega, ?_⟩, by omega⟩
         · rw [hk1]; exact hr'
         · rw [hk1, hwn1]; omega
         · rw [hk1, sumUpTo_succ, hcyc]
           simp [hmf]
+        · rw [hk1]; exact hashed_step hg ht hmks hhash hun hacycu husc hdo hnew
     · rename_i hge
       have hk' : k.val = num.val := by scalar_tac
       simp only [WP.spec_ok]
-      exact ⟨k, by omega, hk, hdag, hmo, hroom, hwn, hcyc, hacyc⟩
+      exact ⟨k, by omega, hk, hdag, hmo, hroom, hwn, hcyc, hacyc, hhash⟩
   · exact hs
 
+/-- What a root's digest is: of a node reaching a cycle, the digest of the cyclic root schema over
+the document's digest and its ordinal; of any other, its bottom-up hash. -/
+def RootDigest (node_scc : Slice Std.U32) (marked : Slice Bool) (local_ord : Slice Std.U32)
+    (dag : Slice (Std.Array Std.U8 32#usize)) (doc : Std.Array Std.U8 32#usize) (r : ℕ)
+    (h : Std.Array Std.U8 32#usize) : Prop :=
+  (Cyc node_scc marked r → DigestOf h cert.DOMAIN_CYC_DOC_ROOT_V4
+    (rootBody (digestBytes doc) (at! local_ord r))) ∧
+  (¬ Cyc node_scc marked r → h = get! dag r)
+
+theorem pushed_all {α : Type} [Inhabited α] {P : ℕ → α → Prop} {l : List α} {x : α}
+    (h : ∀ i < l.length, P i l[i]!) (hx : P l.length x) :
+    ∀ i < l.length + 1, P i (l ++ [x])[i]! := by
+  intro i hi
+  rw [getElem!_push]
+  split
+  · exact h i (by assumption)
+  · have hil : i = l.length := by omega
+    rw [if_pos hil, hil]; exact hx
+
 /-- The digests before `s.2` pushed. -/
-def Pushed (len : ℕ) : alloc.vec.Vec (Std.Array Std.U8 32#usize) × Std.Usize → Prop
-  | (digests, r) => r.val ≤ len ∧ digests.length = r.val
+def Pushed (roots : Slice Std.Usize) (P : ℕ → Std.Array Std.U8 32#usize → Prop) :
+    alloc.vec.Vec (Std.Array Std.U8 32#usize) × Std.Usize → Prop
+  | (digests, r) => r.val ≤ roots.length ∧ digests.val.length = r.val ∧
+    ∀ i < digests.val.length, P (at! roots i) digests.val[i]!
 
 /-- Without cyclic nodes, each root's digest is its bottom-up hash. -/
 @[step]
 theorem roots_acyclic_spec (roots : Slice Std.Usize) (dag : alloc.vec.Vec (Std.Array Std.U8 32#usize))
     (hroots : ∀ i < roots.length, at! roots i < dag.length)
     (digests : alloc.vec.Vec (Std.Array Std.U8 32#usize)) (hd : digests.length = 0) :
-    cert.canonicalize_many_loop1 roots dag digests 0#usize ⦃ r => r.length = roots.length ⦄ := by
+    cert.canonicalize_many_loop1 roots dag digests 0#usize ⦃ r => r.length = roots.length ∧
+      ∀ i < roots.length, r.val[i]! = dag.val[at! roots i]! ⦄ := by
   unfold cert.canonicalize_many_loop1
   apply loop.spec_decr_nat
     (fun (s : alloc.vec.Vec (Std.Array Std.U8 32#usize) × Std.Usize) => roots.length - s.2.val)
-    (Pushed roots.length)
-  · rintro ⟨ds, r⟩ ⟨hr, hdl⟩
-    dsimp only at hr hdl ⊢
+    (Pushed roots fun r h => h = dag.val[r]!)
+  · rintro ⟨ds, r⟩ ⟨hr, hdl, hall⟩
+    dsimp only at hr hdl hall ⊢
     unfold cert.canonicalize_many_loop1.body
     dsimp only
     split
     · rename_i hlt
       have hlt' : r.val < roots.length := by simpa [Slice.len] using hlt
       step with Slice.index_usize_spec as ⟨root, hroot⟩
-      have hrv : root.val < dag.length := by
-        rw [hroot, at!_eq _ _ hlt']; exact hroots _ hlt'
+      have hrr : root.val = at! roots r.val := by rw [hroot, at!_eq _ _ hlt']
+      have hrv : root.val < dag.val.length := by rw [hrr]; exact hroots _ hlt'
       step as ⟨a, ha⟩
       have hpush : ds.val.length < Usize.max := by
         have h1 : roots.val.length ≤ Usize.max := roots.property
         have h2 : roots.length = roots.val.length := rfl
-        have h3 : ds.length = ds.val.length := rfl
         omega
       step with alloc.vec.Vec.push_spec as ⟨ds1, hds1⟩
       step with Usize.add_spec as ⟨r1, hr1⟩
-      refine ⟨⟨by omega, ?_⟩, by omega⟩
-      simp only [alloc.vec.Vec.length, hds1, List.length_append, List.length_singleton]
-      simp only [alloc.vec.Vec.length] at hdl
-      omega
+      have hl1 : ds1.val.length = ds.val.length + 1 := by rw [hds1]; simp
+      refine ⟨⟨by omega, by omega, ?_⟩, by omega⟩
+      rw [hl1, hds1]
+      refine pushed_all hall ?_
+      rw [hdl, ← hrr, ha]
+      exact (getElem!_pos dag.val root.val hrv).symm
     · rename_i hge
-      have : r.val = roots.length := by simp only [Slice.len] at hge; scalar_tac
+      have hrl : r.val = roots.length := by simp only [Slice.len] at hge; scalar_tac
       simp only [WP.spec_ok]
-      omega
-  · exact ⟨by simp, by simpa using hd⟩
+      exact ⟨by show ds.val.length = _; omega, fun i hi => hall i (by omega)⟩
+  · have h0 : digests.val.length = 0 := hd
+    exact ⟨by simp, by simpa using h0, fun i hi => by omega⟩
 
 /-- The roots' digests and the bytes before `s.2`, room for `69` a root left. -/
-def RootsPushed (len : ℕ) :
+def RootsPushed (roots : Slice Std.Usize) (P : ℕ → Std.Array Std.U8 32#usize → Prop) :
     Std.U64 × alloc.vec.Vec (Std.Array Std.U8 32#usize) × Std.Usize → Prop
-  | (enc, digests, r) => r.val ≤ len ∧ digests.length = r.val ∧
-    enc.val + 69 * (len - r.val) ≤ U64.max
+  | (enc, digests, r) => Pushed roots P (digests, r) ∧
+    enc.val + 69 * (roots.length - r.val) ≤ U64.max
 
 /-- With cyclic nodes, each root's digest: its ordinal in the cyclic document where it reaches a
-cycle, its bottom-up hash otherwise. -/
+cycle, its bottom-up hash otherwise (`RootDigest`). -/
 @[step]
 theorem roots_cyclic_spec (roots : Slice Std.Usize) (node_scc : alloc.vec.Vec Std.U32)
     (marked : alloc.vec.Vec Bool) (dag : alloc.vec.Vec (Std.Array Std.U8 32#usize))
@@ -534,14 +671,18 @@ theorem roots_cyclic_spec (roots : Slice Std.Usize) (node_scc : alloc.vec.Vec St
     (henc : enc.val + 69 * roots.length ≤ U64.max)
     (digests : alloc.vec.Vec (Std.Array Std.U8 32#usize)) (hd : digests.length = 0) :
     cert.canonicalize_many_loop2 roots node_scc marked dag enc digests local_ord doc 0#usize
-      ⦃ r => r.2.length = roots.length ⦄ := by
+      ⦃ r => r.2.length = roots.length ∧ ∀ i < roots.length,
+        RootDigest (alloc.vec.Vec.deref node_scc) (alloc.vec.Vec.deref marked)
+          (alloc.vec.Vec.deref local_ord) (alloc.vec.Vec.deref dag) doc (at! roots i)
+          r.2.val[i]! ⦄ := by
   unfold cert.canonicalize_many_loop2
   apply loop.spec_decr_nat
     (fun (s : Std.U64 × alloc.vec.Vec (Std.Array Std.U8 32#usize) × Std.Usize) =>
       roots.length - s.2.2.val)
-    (RootsPushed roots.length)
-  · rintro ⟨e, ds, r⟩ ⟨hr, hdl, he⟩
-    dsimp only at hr hdl he ⊢
+    (RootsPushed roots (RootDigest (alloc.vec.Vec.deref node_scc) (alloc.vec.Vec.deref marked)
+      (alloc.vec.Vec.deref local_ord) (alloc.vec.Vec.deref dag) doc))
+  · rintro ⟨e, ds, r⟩ ⟨⟨hr, hdl, hall⟩, he⟩
+    dsimp only at hr hdl hall he ⊢
     unfold cert.canonicalize_many_loop2.body
     dsimp only
     split
@@ -555,47 +696,65 @@ theorem roots_cyclic_spec (roots : Slice Std.Usize) (node_scc : alloc.vec.Vec St
       have hrn'' : root.val < node_scc.val.length := hrn'
       step as ⟨k, hk⟩
       simp only [lift, bind_ok]
-      have hkm : (UScalar.cast .Usize k).val < marked.length := by
-        rw [cast_u32_usize, hk, ← getElem!_pos node_scc.val root.val hrn']; exact hrm
+      have hkv : (UScalar.cast .Usize k).val = atv! node_scc root.val := by
+        rw [cast_u32_usize, hk, ← getElem!_pos node_scc.val root.val hrn']
+      have hkm : (UScalar.cast .Usize k).val < marked.length := by rw [hkv]; exact hrm
       have hkm' : (UScalar.cast .Usize k).val < marked.val.length := hkm
       step as ⟨b, hb⟩
+      have hbv : b = marked.val[atv! node_scc root.val]! := by
+        rw [hb, ← getElem!_pos marked.val (UScalar.cast .Usize k).val hkm', hkv]
+      have hcyc : Cyc (alloc.vec.Vec.deref node_scc) (alloc.vec.Vec.deref marked) root.val ↔
+          b = true := by
+        rw [Cyc, get!_deref, at!_deref, deref_length, hbv]
+        exact ⟨fun h => h.2, fun h => ⟨hrm, h⟩⟩
       have hpush : ds.val.length < Usize.max := by
         have h1 : roots.val.length ≤ Usize.max := roots.property
         have h2 : roots.length = roots.val.length := rfl
-        have h3 : ds.length = ds.val.length := rfl
         omega
       have hroom : e.val + 69 ≤ U64.max := by
         have : 69 ≤ 69 * (roots.length - r.val) := by omega
         omega
       apply WP.spec_bind (Pₘ := fun (x : Std.U64 × alloc.vec.Vec (Std.Array Std.U8 32#usize)) =>
-        x.1.val ≤ e.val + 69 ∧ x.2.length = ds.length + 1)
+        x.1.val ≤ e.val + 69 ∧ ∃ h, x.2.val = ds.val ++ [h] ∧
+          RootDigest (alloc.vec.Vec.deref node_scc) (alloc.vec.Vec.deref marked)
+            (alloc.vec.Vec.deref local_ord) (alloc.vec.Vec.deref dag) doc root.val h)
       · split
-        · have hlr : root.val < local_ord.length := by omega
+        · rename_i hbt
+          have hlr : root.val < local_ord.length := by omega
           have hlr' : root.val < local_ord.val.length := hlr
           step as ⟨o, ho⟩
           step with cyclic_root_digest_spec as ⟨h, b1, hb1, hex⟩
           step with U64.add_spec as ⟨e2, he2⟩
           step with alloc.vec.Vec.push_spec as ⟨ds2, hds2⟩
-          refine ⟨by omega, by simp [alloc.vec.Vec.length, hds2]⟩
-        · have hdr : root.val < dag.length := by omega
+          refine ⟨by omega, h, hds2, fun _ => ?_, fun hn => absurd (hcyc.mpr hbt) hn⟩
+          have hov : at! (alloc.vec.Vec.deref local_ord) root.val = o.val := by
+            rw [at!_deref, ho, atv!, getElem!_pos local_ord.val root.val hlr']
+          rw [hov]
+          exact hex
+        · rename_i hbf
+          have hdr : root.val < dag.length := by omega
           have hdr' : root.val < dag.val.length := hdr
           step as ⟨a, ha⟩
           step with alloc.vec.Vec.push_spec as ⟨ds2, hds2⟩
-          exact ⟨by omega, by simp [alloc.vec.Vec.length, hds2]⟩
-      rintro ⟨e2, ds2⟩ ⟨he2, hds2⟩
+          refine ⟨by omega, a, hds2, fun hc => absurd (hcyc.mp hc) hbf, fun _ => ?_⟩
+          rw [get!_deref, ha, getElem!_pos dag.val root.val hdr']
+      rintro ⟨e2, ds2⟩ ⟨he2, h, hds2, hrd⟩
       dsimp only at he2 hds2 ⊢
       step with Usize.add_spec as ⟨r1, hr1⟩
-      refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
-      · omega
+      have hl2 : ds2.val.length = ds.val.length + 1 := by rw [hds2]; simp
+      refine ⟨⟨⟨by omega, by omega, ?_⟩, ?_⟩, by omega⟩
+      · rw [hl2, hds2]
+        exact pushed_all hall (by rw [hdl, ← hroot]; exact hrd)
       · have : 69 * (roots.length - r.val) = 69 * (roots.length - r1.val) + 69 := by
           rw [hr1, show roots.length - r.val = (roots.length - (r.val + 1)) + 1 by omega,
             Nat.mul_succ]
         omega
     · rename_i hge
-      have : r.val = roots.length := by simp only [Slice.len] at hge; scalar_tac
+      have hrl : r.val = roots.length := by simp only [Slice.len] at hge; scalar_tac
       simp only [WP.spec_ok]
-      omega
-  · exact ⟨by simp, by simpa using hd, by simpa using henc⟩
+      exact ⟨by show ds.val.length = _; omega, fun i hi => hall i (by omega)⟩
+  · have h0 : digests.val.length = 0 := hd
+    exact ⟨⟨by simp, by simpa using h0, fun i hi => by omega⟩, by simpa using henc⟩
 
 /-! ## The budgets at the start, and what is left of them -/
 
@@ -692,13 +851,129 @@ theorem cyc_count {g : cert.GraphView} {roots : Slice Std.Usize} {t : cert.Tarja
   intro v _
   simp only [Cyc, at!_deref, get!_deref, deref_length, hmkl]
 
+/-- The children of document node `k`: an unordered container's as cached, any other's in edge
+order. -/
+def docChildren (g : cert.GraphView) (order : Slice Std.Usize)
+    (cached : Slice (alloc.vec.Vec Std.U32)) (k : ℕ) : List ℕ :=
+  if Unordered g (at! order k) then (get! cached k).val.map (·.val) else kidsOf g (at! order k)
+
+theorem docNode_eq (g : cert.GraphView) (order : Slice Std.Usize)
+    (cached : Slice (alloc.vec.Vec Std.U32)) (node_scc : Slice Std.U32) (marked : Slice Bool)
+    (local_ord : Slice Std.U32) (dag : Slice (Std.Array Std.U8 32#usize)) (k : ℕ) :
+    docNode g order cached node_scc marked local_ord dag k =
+      ⟨k % 256 ^ 4, (g.kinds.val[at! order k]!).val, payloadOf g (at! order k),
+        (docChildren g order cached k).map (docKid node_scc marked local_ord dag)⟩ := by
+  have hkids : (docNode g order cached node_scc marked local_ord dag k).kids =
+      (docChildren g order cached k).map (docKid node_scc marked local_ord dag) := by
+    unfold docNode docChildren
+    dsimp only
+    split
+    · exact (map_range_at! (alloc.vec.Vec.deref (get! cached k))
+        (docKid node_scc marked local_ord dag)).trans (by rw [deref_val])
+    · rw [docKidsAt, kidsOf, List.map_map]; rfl
+  rw [← hkids]; rfl
+
+/-- The document's numbering: `order` lists nodes reaching a cycle, `local_ord` places each it
+numbers, every root and every child of a listed node that reaches a cycle is numbered, and each
+listed node's children are written in some order, the edges' where it is not unordered. -/
+structure Numbering (g : cert.GraphView) (roots : Slice Std.Usize) (node_scc : Slice Std.U32)
+    (marked : Slice Bool) (local_ord : Slice Std.U32) (order : Slice Std.Usize)
+    (cached : Slice (alloc.vec.Vec Std.U32)) : Prop where
+  count : order.length ≤ g.kinds.length
+  listed : ∀ k < order.length, at! order k < g.kinds.length ∧ at! local_ord (at! order k) = k ∧
+    Cyc node_scc marked (at! order k)
+  placed : ∀ v < g.kinds.length, Numbered local_ord v →
+    at! local_ord v < order.length ∧ at! order (at! local_ord v) = v
+  children : ∀ k < order.length, (docChildren g order cached k).Perm (kidsOf g (at! order k))
+  closed : ∀ k < order.length, ∀ c ∈ kidsOf g (at! order k), Cyc node_scc marked c →
+    Numbered local_ord c
+  roots_in : ∀ i < roots.length, Cyc node_scc marked (at! roots i) → Numbered local_ord (at! roots i)
+
+/-- The preorder with no frame left, its order cut to the nodes it numbered, is a numbering. -/
+theorem numbering_of_pre {g : cert.GraphView} (hg : ValidCsr g) {roots : Slice Std.Usize}
+    (hroots : ∀ i < roots.length, at! roots i < g.kinds.length) {node_scc : Slice Std.U32}
+    {marked : Slice Bool} {C : ℕ} {lo : Slice Std.U32} {ord order : Slice Std.Usize}
+    {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)} {cn ce : Slice Std.Usize} {L : ℕ}
+    (p : Pre g node_scc marked C lo ord cached cn ce L 0)
+    (w : Walked g node_scc marked (RootsBefore node_scc marked roots roots.length) (Numbered lo) lo
+      cached cn ce 0)
+    (hol : order.length = L) (ho : ∀ k < L, at! order k = at! ord k) :
+    Numbering g roots node_scc marked lo order (alloc.vec.Vec.deref cached) := by
+  have hLn : L ≤ g.kinds.length := by
+    have h1 := countUpTo_le (Numbered lo) g.kinds.length
+    rwa [← p.numbered] at h1
+  have hnum : ∀ k < L, Numbered lo (at! ord k) := fun k hk => by
+    simp only [Numbered]
+    rw [(p.order_ok k hk).2.1]
+    have := hg.nodes
+    omega
+  have hkids : ∀ k < L, docChildren g order (alloc.vec.Vec.deref cached) k =
+      if Unordered g (at! ord k) then (cached.val[k]!).val.map (·.val) else kidsOf g (at! ord k) :=
+    fun k hk => by rw [docChildren, ho k hk, get!_deref]
+  have hperm : ∀ k < L, (docChildren g order (alloc.vec.Vec.deref cached) k).Perm
+      (kidsOf g (at! ord k)) := fun k hk => by
+    rw [hkids k hk]
+    split
+    · rename_i hU; exact ((p.order_ok k hk).2.2.1 hU).2
+    · exact List.Perm.refl _
+  refine ⟨by omega, fun k hk => ?_, fun v hv hn => ?_, fun k hk => ?_, fun k hk c hc hcyc => ?_,
+    fun i hi hc => w.1 _ ⟨hc, i, hi, rfl⟩⟩
+  · rw [hol] at hk
+    rw [ho k hk]
+    exact ⟨(p.order_ok k hk).1, (p.order_ok k hk).2.1, p.cyc _ (p.order_ok k hk).1 (hnum k hk)⟩
+  · have h := p.lo_lt v hv hn
+    rw [hol, ho _ h.1]
+    exact h
+  · rw [hol] at hk
+    rw [ho k hk]; exact hperm k hk
+  · -- a listed node's child stands somewhere in the walk of its children
+    rw [hol] at hk
+    rw [ho k hk] at hc
+    obtain ⟨hun, hlk, hco⟩ := p.order_ok k hk
+    have hstep : ∀ e, cursorStart g (at! ord k) ≤ e → e < cursorEnd g (at! ord k) →
+        childAt g lo cached (at! ord k) e = c → Numbered lo c := fun e h1 h2 he => by
+      rcases w.2 _ hun (hnum k hk) e h1 h2 (by rw [he]; exact hcyc) with h | ⟨j, hj, -⟩
+      · rwa [he] at h
+      · omega
+    by_cases hU : Unordered g (at! ord k)
+    · obtain ⟨hcl, hcp⟩ := hco.1 hU
+      obtain ⟨x, hx, hxc⟩ := List.mem_map.mp (hcp.mem_iff.mpr hc)
+      obtain ⟨e, he, hex⟩ := List.getElem_of_mem hx
+      have hed : e < degree g (at! ord k) := by rw [← hcl]; exact he
+      refine hstep e (by rw [cursorStart, if_pos hU]; omega) (by rw [cursorEnd, if_pos hU]; exact hed)
+        ?_
+      rw [childAt, if_pos hU, hlk, getElem!_pos (cached.val[k]!).val e he, hex, hxc]
+    · obtain ⟨e, h1, h2, h3⟩ := mem_kidsOf.mp hc
+      exact hstep e (by rw [cursorStart, if_neg hU]; exact h1) (by rw [cursorEnd, if_neg hU]; exact h2)
+        (by rw [childAt, if_neg hU]; exact h3.symm)
+
+/-- What `canonicalize_many` computes of a valid graph's roots: Tarjan's components, which of them
+reach a cycle, every acyclic node's bottom-up hash, and each root's digest, that hash or, where some
+node reaches a cycle, its place in the numbered document. -/
+def Canonicalized (g : cert.GraphView) (roots : Slice Std.Usize)
+    (digests : alloc.vec.Vec (Std.Array Std.U8 32#usize)) : Prop :=
+  ValidCsr g ∧ (∀ i < roots.length, at! roots i < g.kinds.length) ∧
+  ∃ (t : cert.TarjanResult) (mk : alloc.vec.Vec Bool) (dag : Slice (Std.Array Std.U8 32#usize)),
+    TarjanOk g roots t ∧ Marks g t mk ∧ Hashed g t mk dag mk.length ∧
+    (((∀ v < g.kinds.length, ¬ Cyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) v) ∧
+        ∀ i < roots.length, digests.val[i]! = get! dag (at! roots i)) ∨
+      ∃ (lo : Slice Std.U32) (order : Slice Std.Usize) (cached : Slice (alloc.vec.Vec Std.U32))
+        (doc : Std.Array Std.U8 32#usize),
+        Numbering g roots (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) lo order cached ∧
+        DigestOf doc cert.DOMAIN_CYC_DOC_V4 (docBody ((List.range order.length).map
+          (docNode g order cached (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) lo
+            dag))) ∧
+        ∀ i < roots.length, RootDigest (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk) lo
+          dag doc (at! roots i) digests.val[i]!)
+
 set_option maxHeartbeats 16000000 in
 /-- `canonicalize_many(g, roots)` never panics, for any graph and roots: where it accepts them, one
-digest a root. -/
+digest a root, and those of `Canonicalized`. -/
 @[step]
 theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
     cert.canonicalize_many g roots ⦃ r => match r with
-      | .Ok res => res.digests.length = roots.length
+      | .Ok res => res.digests.length = roots.length ∧
+        (1 ≤ roots.length → Canonicalized g roots res.digests)
       | .Err _ => True ⦄ := by
   unfold cert.canonicalize_many
   step with core.slice.Slice.is_empty_spec as ⟨b, hb⟩
@@ -706,7 +981,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
   · rename_i hbt
     simp only [WP.spec_ok]
     have h0 : roots.length = 0 := by simpa [hbt] using hb
-    rw [h0]; rfl
+    rw [h0]; exact ⟨rfl, fun h => absurd h (by omega)⟩
   rename_i hbf
   have hR : 1 ≤ roots.length := by
     have : ¬ roots.length = 0 := by simpa [hbf] using hb
@@ -786,7 +1061,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               (dag, scv, cachev, scv, dcachev, 0#usize, 0#usize, t.visited_nodes, t.visited_edges,
                 0#u64, 0#usize, false, 0#usize) := by
             refine ⟨by simp, hdagl, ⟨hscl, hcachel, hscl, hdcachel⟩, ⟨?_, ?_, ?_⟩, ?_, by simp,
-              by simp⟩
+              by simp, fun v _ _ h => absurd h (by simp)⟩
             · simp only [memoBytes, unspent_none hscf, h0, acycFrom_zero]
               have h0e : (0#u64 : Std.U64).val = 0 := by simp
               rw [h0e]
@@ -799,21 +1074,33 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               have h1 := sumUpTo_const 1 g.kinds.length
               unfold countUpTo at hcount ⊢
               omega
-          apply WP.spec_bind (scc_loop_spec g hg roots t ht mk hmkl hmk num hnum _ _ _ _ _ _ _ _ _
+          apply WP.spec_bind (scc_loop_spec g hg roots t ht mk ⟨hmkl, hmk⟩ num hnum _ _ _ _ _ _ _ _ _
             _ _ _ _ _ _ _ _ hS0)
           rintro ⟨dag1, sc1, cache1, dc1, dcache1, acyc1, cyc1, wn1, we1, enc1, cmp1, tie1⟩
-            ⟨kf, hkf, hk, hdag1, hmo1, hroom1, hwn1, hcyc1, hacyc1⟩
+            ⟨kf, hkf, hk, hdag1, hmo1, hroom1, hwn1, hcyc1, hacyc1, hhash1⟩
           have hkf' : kf.val = (alloc.vec.Vec.deref mk).length := by rw [deref_length]; exact hkf
           rw [hkf', acycFrom_end, acycFrom_end, acycFrom_end] at hroom1
           rw [hkf', acycFrom_end] at hwn1
           rw [hkf, hmkl, hC] at hcyc1
+          rw [hkf] at hhash1
           simp only [Nat.zero_add] at hroom1 hwn1
           simp only [Std.uncurry_apply_pair]
           split
           · -- no cyclic node: each root's bottom-up hash
+            rename_i hc0
+            have hnone : ∀ v < g.kinds.length, ¬ Cyc (alloc.vec.Vec.deref t.node_scc)
+                (alloc.vec.Vec.deref mk) v := fun v hv hc => by
+              have h1 := sumUpTo_ge (fun v => if Cyc (alloc.vec.Vec.deref t.node_scc)
+                (alloc.vec.Vec.deref mk) v then 1 else 0) hv
+              simp only [hc, ↓reduceIte] at h1
+              have h2 : cyc1.val = 0 := by rw [hc0]; simp
+              unfold countUpTo at hcyc1
+              omega
             step with roots_acyclic_spec roots dag1 (fun i hi => by rw [hdag1]; exact hroots i hi)
-              (alloc.vec.Vec.with_capacity (Std.Array Std.U8 32#usize) roots.len) rfl as ⟨ds, hds⟩
-            exact hds
+              (alloc.vec.Vec.with_capacity (Std.Array Std.U8 32#usize) roots.len) rfl as ⟨ds, hds, hdv⟩
+            refine ⟨hds, fun _ => ⟨hg, hroots, t, mk, alloc.vec.Vec.deref dag1, ht, ⟨hmkl, hmk⟩, ?_,
+              Or.inl ⟨hnone, fun i hi => by rw [hdv i hi, get!_deref]⟩⟩⟩
+            exact hhash1
           · -- the cyclic preorder and document
             rename_i hcne
             have hCn := countUpTo_le (Cyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk))
@@ -852,7 +1139,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               (alloc.vec.Vec.with_capacity (alloc.vec.Vec Std.U32) cyc1) ordv.slice ordv.slice wn1
               tie1 hmo1 hlol hlonone hordl rfl hordl hordl hroomP (by omega))
             rintro ⟨L, sc2, cache2, dc2, dcache2, lo2, ord2, ca2, cn2, ce2, wn2, we2, enc2, cmp2,
-              tie2⟩ ⟨p, hmo2, hroom2, hwn2⟩
+              tie2⟩ ⟨p, hmo2, hroom2, hwn2, hwk2⟩
             simp only [Std.uncurry_apply_pair]
             have hLC := pre_count_le p hcyc1
             have hord2 := p.order_length
@@ -884,7 +1171,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               rw [horderL] at hk
               rw [hordT k hk, get!_deref]
               obtain ⟨h1, -, h3⟩ := p.order_ok k hk
-              exact ⟨h1, (p.cyc _ h1 (hnumd k hk)).1, fun hU => h3.1 hU⟩
+              exact ⟨h1, (p.cyc _ h1 (hnumd k hk)).1, fun hU => ⟨(h3.1 hU).1, kids_of_perm (h3.1 hU).2⟩⟩
             have hsB : sumUpTo (fun k => docBytes g (at! (alloc.vec.Vec.deref order') k))
                 (alloc.vec.Vec.deref order').length =
                 sumUpTo (fun k => docBytes g (at! ord2 k)) L.val := by
@@ -904,8 +1191,8 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               (alloc.vec.Vec.deref dag1) wn2 we2 hdoc hclT hNSl
               (by rw [deref_length]; exact hlo2) (by rw [deref_length]; exact hdag1)
               (by rw [hsB]; omega) (by rw [horderL]; omega) (by rw [hsE]; omega))
-            rintro ⟨⟨doc, docb⟩, wn3, we3⟩ ⟨hdb, hwn3, hwe3, _⟩
-            dsimp only at hdb hwn3 hwe3 ⊢
+            rintro ⟨⟨doc, docb⟩, wn3, we3⟩ ⟨hdb, hwn3, hwe3, hdocd⟩
+            dsimp only at hdb hwn3 hwe3 hdocd ⊢
             rw [hsB] at hdb
             have hpre : enc2.val + docb.val ≤ U64.max := by omega
             step with U64.add_spec as ⟨enc3, henc3⟩
@@ -913,17 +1200,20 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               g.kinds.length ht.node_scc_length hdag1 hlo2
               (fun i hi => ⟨hroots i hi, by rw [hmkl]; exact ht.roots_in i hi⟩) (by omega)
               (alloc.vec.Vec.with_capacity (Std.Array Std.U8 32#usize) roots.len) rfl
-              as ⟨encF, res, hres⟩
-            exact hres
+              as ⟨encF, res, hres, hresd⟩
+            rw [h0] at p hwk2
+            exact ⟨hres, fun _ => ⟨hg, hroots, t, mk, alloc.vec.Vec.deref dag1, ht, ⟨hmkl, hmk⟩, hhash1,
+              Or.inr ⟨_, _, _, doc, numbering_of_pre hg hroots p hwk2 horderL hordT, hdocd, hresd⟩⟩⟩
         · simp only [WP.spec_ok]
       · simp only [WP.spec_ok]
 
 /-- `canonicalize_graph_many(g, roots)` never panics, for any graph view and roots: where it accepts
-them, one digest a root. -/
+them, one digest a root, and those of `Canonicalized`. -/
 @[step]
 theorem canonicalize_graph_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
     cert.canonicalize_graph_many g roots ⦃ r => match r with
-      | .Ok res => res.digests.length = roots.length
+      | .Ok res => res.digests.length = roots.length ∧
+        (1 ≤ roots.length → Canonicalized g roots res.digests)
       | .Err _ => True ⦄ := by
   unfold cert.canonicalize_graph_many
   exact canonicalize_many_spec g roots
@@ -940,7 +1230,7 @@ theorem canonicalize_graph_spec (g : cert.GraphView) (root : Std.Usize) :
     simp only [Rime.Facts.branch_err, bind_ok, Rime.Facts.from_residual_err, WP.spec_ok]
   | Ok val =>
     simp only [Rime.Facts.branch_ok, bind_ok]
-    simp only at hr
+    obtain ⟨hr, -⟩ := hr
     have h1 : 0 < val.digests.val.length := by
       have : val.digests.length = 1 := by rw [hr]; rfl
       simp only [alloc.vec.Vec.length] at this; omega

@@ -25,6 +25,16 @@ theorem at!_eq {ty : UScalarTy} (s : Slice (UScalar ty)) (i : ℕ) (h : i < s.le
     (s.val[i]'h).val = at! s i := by
   simp [at!, getElem!_pos s.val i h]
 
+/-- `f` of a slice's entries, a position at a time. -/
+theorem map_range_at! {ty : UScalarTy} {β : Type} (s : Slice (UScalar ty)) (f : ℕ → β) :
+    ((List.range' 0 s.length).map fun i => f (at! s i)) = (s.val.map (·.val)).map f := by
+  apply List.ext_getElem
+  · simp [Slice.length]
+  · intro i h1 h2
+    have hi : i < s.val.length := by simpa using h2
+    simp only [List.getElem_map, List.getElem_range', Nat.zero_add, Nat.one_mul, at!,
+      getElem!_pos s.val i hi]
+
 @[simp] theorem get!_set {α : Type} [Inhabited α] (s : Slice α) (i : Std.Usize) (x : α) (j : ℕ)
     (h : i.val < s.length) : get! (s.set i x) j = if j = i.val then x else get! s j := by
   simp only [get!, Slice.set_val_eq]

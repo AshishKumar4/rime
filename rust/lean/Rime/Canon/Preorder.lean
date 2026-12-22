@@ -16,24 +16,17 @@ open Aeneas Aeneas.Std Result rime_canon
 
 namespace Rime.Canon
 
-/-- Node `u` is an unordered container. -/
-def Unord (g : cert.GraphView) (u : ℕ) : Prop :=
-  g.kinds.val[u]! = cert.KIND_UNORDERED_SET ∨ g.kinds.val[u]! = cert.KIND_UNORDERED_MAP
-
-instance (g : cert.GraphView) (u : ℕ) : Decidable (Unord g u) := by unfold Unord; infer_instance
-
 /-- What the preorder caches for node `u`: an unordered container's children (as many as it has,
-each one of them), nothing for an ordered node. -/
+in some order), nothing for an ordered node. -/
 def CachedOk (g : cert.GraphView) (u : ℕ) (c : alloc.vec.Vec Std.U32) : Prop :=
-  (Unord g u → c.length = degree g u ∧ ∀ i < c.length, ∃ e, at! g.edge_starts u ≤ e ∧
-    e < at! g.edge_ends u ∧ (c.val[i]!).val = at! g.edges e) ∧
-  (¬ Unord g u → c.length = 0)
+  (Unordered g u → c.length = degree g u ∧ (c.val.map (·.val)).Perm (kidsOf g u)) ∧
+  (¬ Unordered g u → c.length = 0)
 
 /-- Where a frame of node `u` starts and ends its cursor: in its cached children, or its edges. -/
-def cursorStart (g : cert.GraphView) (u : ℕ) : ℕ := if Unord g u then 0 else at! g.edge_starts u
+def cursorStart (g : cert.GraphView) (u : ℕ) : ℕ := if Unordered g u then 0 else at! g.edge_starts u
 
 def cursorEnd (g : cert.GraphView) (u : ℕ) : ℕ :=
-  if Unord g u then degree g u else at! g.edge_ends u
+  if Unordered g u then degree g u else at! g.edge_ends u
 
 theorem cursor_span (g : cert.GraphView) (hg : ValidCsr g) {u : ℕ} (hu : u < g.kinds.length) :
     cursorEnd g u - cursorStart g u = degree g u ∧ cursorStart g u ≤ cursorEnd g u := by
@@ -43,13 +36,6 @@ theorem cursor_span (g : cert.GraphView) (hg : ValidCsr g) {u : ℕ} (hu : u < g
 
 /-- Numbered in the preorder. -/
 abbrev Numbered (local_ord : Slice Std.U32) (v : ℕ) : Prop := at! local_ord v ≠ U32.max
-
-/-- A node Tarjan reached whose component reaches a cycle. -/
-def Cyc (node_scc : Slice Std.U32) (marked : Slice Bool) (v : ℕ) : Prop :=
-  at! node_scc v < marked.length ∧ get! marked (at! node_scc v) = true
-
-instance (node_scc : Slice Std.U32) (marked : Slice Bool) (v : ℕ) :
-    Decidable (Cyc node_scc marked v) := by unfold Cyc; infer_instance
 
 /-- The preorder's state: `L` nodes numbered and listed, `T` frames. -/
 structure Pre (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool) (C : ℕ)
@@ -260,6 +246,95 @@ theorem pre_visit {g : cert.GraphView} (hg : ValidCsr g) {node_scc : Slice Std.U
         obtain ⟨h1, h2, h3, h4⟩ := p.frame k (by omega)
         exact ⟨h1, (hN _).mpr (Or.inr h2), h3, h4⟩ }
 
+/-- The child node `v`'s cursor is at when it stands at `e`: in its cached children, or its edges. -/
+def childAt (g : cert.GraphView) (local_ord : Slice Std.U32)
+    (cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)) (v e : ℕ) : ℕ :=
+  if Unordered g v then ((cached.val[at! local_ord v]!).val[e]!).val else at! g.edges e
+
+/-- The walk so far: each node of `W` numbered, and each child of a numbered node that reaches a
+cycle `seen`, or still ahead of one of the node's `T` frames. -/
+def Walked (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool) (W : ℕ → Prop)
+    (seen : ℕ → Prop) (local_ord : Slice Std.U32)
+    (cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)) (call_node call_edge : Slice Std.Usize)
+    (T : ℕ) : Prop :=
+  (∀ v, W v → Numbered local_ord v) ∧
+  ∀ v < g.kinds.length, Numbered local_ord v → ∀ e, cursorStart g v ≤ e → e < cursorEnd g v →
+    Cyc node_scc marked (childAt g local_ord cached v e) →
+    seen (childAt g local_ord cached v e) ∨ ∃ k < T, at! call_node k = v ∧ at! call_edge k ≤ e
+
+theorem Walked.seen_mono {g : cert.GraphView} {node_scc : Slice Std.U32} {marked : Slice Bool}
+    {W seen seen' : ℕ → Prop} {lo : Slice Std.U32} {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)}
+    {cn ce : Slice Std.Usize} {T : ℕ} (w : Walked g node_scc marked W seen lo cached cn ce T)
+    (h : ∀ c, Cyc node_scc marked c → seen c → seen' c) :
+    Walked g node_scc marked W seen' lo cached cn ce T :=
+  ⟨w.1, fun v hv hn e h1 h2 hc => (w.2 v hv hn e h1 h2 hc).imp_left (h _ hc)⟩
+
+/-- A finished frame has nothing ahead of it. -/
+theorem walked_pop {g : cert.GraphView} {node_scc : Slice Std.U32} {marked : Slice Bool}
+    {W seen : ℕ → Prop} {lo : Slice Std.U32} {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)}
+    {cn ce : Slice Std.Usize} {T : ℕ} (w : Walked g node_scc marked W seen lo cached cn ce T)
+    (hend : cursorEnd g (at! cn (T - 1)) ≤ at! ce (T - 1)) :
+    Walked g node_scc marked W seen lo cached cn ce (T - 1) := by
+  refine ⟨w.1, fun v hv hn e h1 h2 hc => (w.2 v hv hn e h1 h2 hc).imp_right ?_⟩
+  rintro ⟨k, hk, hkv, hke⟩
+  have hkT : k ≠ T - 1 := by
+    intro h; subst h; rw [hkv] at hend; omega
+  exact ⟨k, by omega, hkv, hke⟩
+
+/-- The top frame's cursor past a child: the child seen. -/
+theorem walked_step {g : cert.GraphView} {node_scc : Slice Std.U32} {marked : Slice Bool}
+    {W seen : ℕ → Prop} {lo : Slice Std.U32} {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)}
+    {cn ce : Slice Std.Usize} {T : ℕ} (w : Walked g node_scc marked W seen lo cached cn ce T)
+    (hT : T ≤ ce.length) (top : Std.Usize) (htop : top.val = T - 1) (e₁ : Std.Usize)
+    (he1 : e₁.val = at! ce (T - 1) + 1) :
+    Walked g node_scc marked W
+      (fun c => seen c ∨ c = childAt g lo cached (at! cn (T - 1)) (at! ce (T - 1)))
+      lo cached cn (ce.set top e₁) T := by
+  refine ⟨w.1, fun v hv hn e h1 h2 hc => ?_⟩
+  rcases w.2 v hv hn e h1 h2 hc with h | ⟨k, hk, hkv, hke⟩
+  · exact Or.inl (Or.inl h)
+  by_cases hkT : k = T - 1
+  · subst hkT
+    by_cases hee : e = at! ce (T - 1)
+    · exact Or.inl (Or.inr (by rw [hkv, hee]))
+    · exact Or.inr ⟨T - 1, hk, hkv, by
+        rw [at!_set _ _ _ _ (by omega), if_pos' htop.symm, he1]; omega⟩
+  · exact Or.inr ⟨k, hk, hkv, by rw [at!_set _ _ _ _ (by omega), if_neg' (by omega)]; exact hke⟩
+
+/-- Numbering `u` and pushing its frame: `u` seen, and all its children ahead of the frame. -/
+theorem walked_visit {g : cert.GraphView} {node_scc : Slice Std.U32} {marked : Slice Bool} {C : ℕ}
+    {W : ℕ → Prop} {lo : Slice Std.U32} {order : Slice Std.Usize}
+    {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)} {cn ce : Slice Std.Usize} {L T : ℕ}
+    (p : Pre g node_scc marked C lo order cached cn ce L T) (hTC : T < C) (u : Std.Usize)
+    (hu : u.val < g.kinds.length)
+    (w : Walked g node_scc marked W (fun c => Numbered lo c ∨ c = u.val) lo cached cn ce T)
+    (o : Std.U32) (hN : ∀ v, Numbered (lo.set u o) v ↔ v = u.val ∨ Numbered lo v)
+    (c : alloc.vec.Vec Std.U32) (cached' : alloc.vec.Vec (alloc.vec.Vec Std.U32))
+    (hcached' : cached'.val = cached.val ++ [c]) (Tu : Std.Usize) (hTu : Tu.val = T)
+    (st : Std.Usize) (hst : st.val = cursorStart g u.val) :
+    Walked g node_scc marked W (Numbered (lo.set u o)) (lo.set u o) cached' (cn.set Tu u)
+      (ce.set Tu st) (T + 1) := by
+  have hlo := p.lo_length
+  have hcnl := p.cn_length
+  have hcel := p.ce_length
+  have hcal : cached.val.length = L := p.cached_length
+  refine ⟨fun v hv => (hN v).mpr (Or.inr (w.1 v hv)), fun v hv hnum e h1 h2 hc => ?_⟩
+  by_cases hvu : v = u.val
+  · refine Or.inr ⟨T, by omega, ?_, ?_⟩
+    · rw [at!_set _ _ _ _ (by omega), if_pos' hTu.symm, hvu]
+    · rw [at!_set _ _ _ _ (by omega), if_pos' hTu.symm, hst, ← hvu]; exact h1
+  · have hold := ((hN v).mp hnum).resolve_left hvu
+    have hch : childAt g (lo.set u o) cached' v e = childAt g lo cached v e := by
+      unfold childAt
+      rw [at!_set _ _ _ _ (by omega), if_neg' hvu, hcached', getElem!_push,
+        if_pos' (show at! lo v < cached.val.length by rw [hcal]; exact (p.lo_lt v hv hold).1)]
+    rw [hch] at hc ⊢
+    rcases w.2 v hv hold e h1 h2 hc with h | ⟨k, hk, hkv, hke⟩
+    · exact Or.inl ((hN _).mpr h.symm)
+    · exact Or.inr ⟨k, by omega,
+        by rw [at!_set _ _ _ _ (by omega), if_neg' (by omega)]; exact hkv,
+        by rw [at!_set _ _ _ _ (by omega), if_neg' (by omega)]; exact hke⟩
+
 /-- Numbering `u` spends its terms of an unnumbered cyclic node's sum. -/
 theorem unnumbered_mark {node_scc : Slice Std.U32} {marked : Slice Bool} {lo lo' : Slice Std.U32}
     {n : ℕ} (f : ℕ → ℕ) {u : ℕ} (hu : u < n) (hcyc : Cyc node_scc marked u)
@@ -308,9 +383,9 @@ def VisitOut (g : cert.GraphView) (u : Std.Usize) (m : Memo) (local_ord : Slice 
 theorem unord_iff (g : cert.GraphView) (u : Std.Usize) (hu : u.val < g.kinds.length)
     (k : Std.U8) (hk : k = g.kinds.val[u.val]) (b : Bool)
     (hb : b = true ↔ (k = cert.KIND_UNORDERED_SET ∨ k = cert.KIND_UNORDERED_MAP)) :
-    Unord g u.val ↔ b = true := by
+    Unordered g u.val ↔ b = true := by
   have : g.kinds.val[u.val]! = k := by rw [hk]; exact getElem!_pos g.kinds.val u.val hu
-  rw [hb, Unord, this]
+  rw [hb, Unordered, this]
 
 /-- `visit_cyclic(g, u, …, ordinal, …)`: numbers `u` `ordinal`, lists it, caches its children in
 canonical order where it is an unordered container. -/
@@ -337,7 +412,7 @@ theorem visit_cyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
   have hU := unord_iff g u hu k hk b hb
   split
   · rename_i hbt
-    have hUt : Unord g u.val := hU.mpr hbt
+    have hUt : Unordered g u.val := hU.mpr hbt
     step with sorted_unordered_children_spec g hg u hu node_scc marked dag_hashes m tie hscc hcl
       hm hdag hmo hroom as ⟨sorted, sc1, cache1, dc1, dcache1, we1, enc1, cmp1, tie1, hsl, hsk, hsp⟩
     step with alloc.vec.Vec.push_spec as ⟨ca1, hca1⟩
@@ -347,7 +422,7 @@ theorem visit_cyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
       exact ⟨hsl, hsk⟩
     · intro h; exact absurd hUt h
   · rename_i hbf
-    have hUf : ¬ Unord g u.val := fun h => hbf (hU.mp h)
+    have hUf : ¬ Unordered g u.val := fun h => hbf (hU.mp h)
     step with alloc.vec.Vec.push_spec as ⟨ca1, hca1⟩
     step with Slice.index_usize_spec as ⟨st, hst⟩
     refine ⟨?_, by rw [hback], by rw [hback1], ⟨alloc.vec.Vec.new Std.U32, hca1, ?_, ?_⟩,
@@ -364,15 +439,18 @@ abbrev PState := Slice Bool × Slice (Std.Array Std.U8 32#usize) × Slice Bool �
   Std.Usize × Std.U64 × Std.Usize × Bool × Std.Usize × Std.Usize
 
 /-- The preorder's invariant over a loop state: `Pre`, the memo's buffers, room for what is left
-(`A` bytes, `B` edges beside the preorder's own, its sorts), and the nodes it may still count. -/
-def PreS (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool) (C A B N : ℕ) :
+(`A` bytes, `B` edges beside the preorder's own, its sorts), the nodes it may still count, and the walk
+so far from the nodes `W`. -/
+def PreS (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool) (C A B N : ℕ)
+    (W : ℕ → Prop) :
     PState → Prop
   | (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, _, L, T) =>
     Pre g node_scc marked C lo order cached cn ce L.val T.val ∧
     MemoOk g ⟨sc, cache, dc, dcache, we, enc, cmp⟩ ∧
     Room g ⟨sc, cache, dc, dcache, we, enc, cmp⟩ A
       (preEdges g node_scc marked lo cn ce T.val + B) (preCmps g node_scc marked lo) ∧
-    wn.val + (C - L.val) + N ≤ Usize.max
+    wn.val + (C - L.val) + N ≤ Usize.max ∧
+    Walked g node_scc marked W (Numbered lo) lo cached cn ce T.val
 
 def preMeasureS (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool) :
     PState → ℕ
@@ -384,9 +462,9 @@ theorem frame_child {g : cert.GraphView} {node_scc : Slice Std.U32}
     {lo : Slice Std.U32} {order : Slice Std.Usize} {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)}
     {cn ce : Slice Std.Usize} {L T : ℕ} (p : Pre g node_scc marked C lo order cached cn ce L T)
     {k : ℕ} (hk : k < T) (hlt : at! ce k < cursorEnd g (at! cn k)) :
-    (Unord g (at! cn k) → ∃ e, at! g.edge_starts (at! cn k) ≤ e ∧ e < at! g.edge_ends (at! cn k) ∧
+    (Unordered g (at! cn k) → ∃ e, at! g.edge_starts (at! cn k) ≤ e ∧ e < at! g.edge_ends (at! cn k) ∧
       ((cached.val[at! lo (at! cn k)]!).val[at! ce k]!).val = at! g.edges e) ∧
-    (¬ Unord g (at! cn k) → at! g.edge_starts (at! cn k) ≤ at! ce k ∧
+    (¬ Unordered g (at! cn k) → at! g.edge_starts (at! cn k) ≤ at! ce k ∧
       at! ce k < at! g.edge_ends (at! cn k)) := by
   obtain ⟨hun, hnum, hcs, hce⟩ := p.frame k hk
   have hl := p.lo_lt _ hun hnum
@@ -397,7 +475,7 @@ theorem frame_child {g : cert.GraphView} {node_scc : Slice Std.U32}
   · intro hU
     obtain ⟨hlen, hkids⟩ := hc1 hU
     simp only [cursorEnd, hU, ↓reduceIte] at hlt
-    exact hkids _ (by omega)
+    exact kids_of_perm hkids _ (by omega)
   · intro hU
     simp only [cursorStart, cursorEnd, hU, ↓reduceIte] at hcs hlt
     exact ⟨hcs, hlt⟩
@@ -406,7 +484,7 @@ set_option maxHeartbeats 4000000 in
 /-- The preorder's walk from the frames on the stack to none: each node it reaches numbered once,
 within the room it was given. -/
 theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : Slice Std.U32)
-    (marked : Slice Bool) (dag_hashes : Slice (Std.Array Std.U8 32#usize)) (C A B N : ℕ)
+    (marked : Slice Bool) (dag_hashes : Slice (Std.Array Std.U8 32#usize)) (C A B N : ℕ) (W : ℕ → Prop)
     (hscc : node_scc.length = g.kinds.length) (hcl : Closed g node_scc marked.length)
     (hdag : dag_hashes.length = g.kinds.length)
     (hC : C = countUpTo (Cyc node_scc marked) g.kinds.length) (hCn : C ≤ g.kinds.length)
@@ -414,21 +492,21 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
     (dcache : Slice (Std.Array Std.U8 32#usize)) (lo : Slice Std.U32) (order : Slice Std.Usize)
     (cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)) (cn ce : Slice Std.Usize)
     (wn we : Std.Usize) (enc : Std.U64) (cmp : Std.Usize) (tie : Bool) (L T : Std.Usize)
-    (hs : PreS g node_scc marked C A B N
+    (hs : PreS g node_scc marked C A B N W
       (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, T)) :
     cert.cyclic_preorder_loop0_loop0 g.kinds g.payload_starts g.payload_ends g.payloads
       g.edge_starts g.edge_ends g.edges node_scc marked dag_hashes sc cache dc dcache lo order
       cached cn ce wn we enc cmp tie L T ⦃ r =>
-      PreS g node_scc marked C A B N r ∧ r.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.val = 0 ⦄ := by
+      PreS g node_scc marked C A B N W r ∧ r.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.val = 0 ⦄ := by
   have hn := hg.nodes
   have hES := hg.edge_starts
   have hEE := hg.edge_ends
   unfold cert.cyclic_preorder_loop0_loop0
   apply loop.spec_decr_nat (fun s : PState => preMeasureS g node_scc marked s)
-    (PreS g node_scc marked C A B N)
+    (PreS g node_scc marked C A B N W)
   · rintro ⟨sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, T⟩
-      ⟨p, hmo, hroom, hwn⟩
-    dsimp only at p hmo hroom hwn ⊢
+      ⟨p, hmo, hroom, hwn, hwk⟩
+    dsimp only at p hmo hroom hwn hwk ⊢
     unfold cert.cyclic_preorder_loop0_loop0.body
     have hlol := p.lo_length
     have hcnl := p.cn_length
@@ -461,7 +539,7 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
       apply WP.spec_bind (Pₘ := fun (e : Std.Usize) => e.val = cursorEnd g u.val)
       · split
         · rename_i hut
-          have hUt : Unord g u.val := hU.mpr hut
+          have hUt : Unordered g u.val := hU.mpr hut
           step with Slice.index_usize_spec as ⟨i1, hi1⟩
           simp only [lift, bind_ok]
           have hi1v : (UScalar.cast .Usize i1).val = at! lo u.val := by
@@ -475,7 +553,7 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
           rw [hv']
           exact (hc1 hUt).1
         · rename_i huf
-          have hUf : ¬ Unord g u.val := fun h => huf (hU.mp h)
+          have hUf : ¬ Unordered g u.val := fun h => huf (hU.mp h)
           step with Slice.index_usize_spec as ⟨e, he⟩
           simp only [cursorEnd, hUf, ↓reduceIte]
           rw [he, at!_eq _ _ (by omega)]
@@ -498,25 +576,37 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
         step with Usize.add_spec as ⟨we1, hwe1⟩
         obtain ⟨p1, hsum1⟩ := pre_step p (by omega) hT' top htop e₁ (by rw [he1, hedge]) hlt'
         rw [← hback] at p1 hsum1
-        -- the next state, the cursor past the child, where the child is not visited
-        have hkeep : PreS g node_scc marked C A B N (sc, cache, dc, dcache, lo, order, cached, cn,
-            back e₁, wn, we1, enc, cmp, tie, L, T) ∧
-            preMeasureS g node_scc marked (sc, cache, dc, dcache, lo, order, cached, cn,
+        have hTc : T.val ≤ ce.length := by omega
+        have hwk1 := walked_step hwk hTc top htop e₁ (by rw [he1, hedge])
+        rw [← hback, ← hu, ← hedge] at hwk1
+        have hroomk : Room g ⟨sc, cache, dc, dcache, we1, enc, cmp⟩ A
+            (preEdges g node_scc marked lo cn (back e₁) T.val + B)
+            (preCmps g node_scc marked lo) := by
+          have := hroom.1; have := hroom.2.1; have := hroom.2.2
+          refine ⟨by assumption, ?_, by assumption⟩
+          simp only [preEdges] at *
+          omega
+        have hmeas : preMeasureS g node_scc marked (sc, cache, dc, dcache, lo, order, cached, cn,
               back e₁, wn, we1, enc, cmp, tie, L, T) <
             preMeasureS g node_scc marked (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn,
               we, enc, cmp, tie, L, T) := by
-          refine ⟨⟨p1, hmo, ?_, hwn⟩, ?_⟩
-          · have := hroom.1; have := hroom.2.1; have := hroom.2.2
-            refine ⟨by assumption, ?_, by assumption⟩
-            simp only [preEdges] at *
-            omega
-          · simp only [preMeasureS, preMeasure]
-            omega
+          simp only [preMeasureS, preMeasure]
+          omega
+        -- the next state, the cursor past the child, where the child is not visited
+        have hkeep : Walked g node_scc marked W (Numbered lo) lo cached cn (back e₁) T.val →
+            PreS g node_scc marked C A B N W (sc, cache, dc, dcache, lo, order, cached, cn,
+              back e₁, wn, we1, enc, cmp, tie, L, T) ∧
+            preMeasureS g node_scc marked (sc, cache, dc, dcache, lo, order, cached, cn,
+              back e₁, wn, we1, enc, cmp, tie, L, T) <
+            preMeasureS g node_scc marked (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn,
+              we, enc, cmp, tie, L, T) :=
+          fun hw => ⟨⟨p1, hmo, hroomk, hwn, hw⟩, hmeas⟩
         apply WP.spec_bind (Pₘ := fun (ci : Std.Usize) =>
-          ci.val < g.kinds.length ∧ at! node_scc ci.val < marked.length)
+          ci.val < g.kinds.length ∧ at! node_scc ci.val < marked.length ∧
+            ci.val = childAt g lo cached u.val edge.val)
         · split
           · rename_i hut
-            have hUt : Unord g u.val := hU.mpr hut
+            have hUt : Unordered g u.val := hU.mpr hut
             obtain ⟨e, h1, h2, h3⟩ := hfc.1 hUt
             have hok := hg.node _ hun'
             step with Slice.index_usize_spec as ⟨i2, hi2⟩
@@ -542,19 +632,23 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
               rw [hc, ← getElem!_pos v.val edge.val hel, hvv]
             have hcv : (UScalar.cast .Usize c).val = at! g.edges e := by
               rw [cast_u32_usize, hc', h3]
-            rw [hcv]
-            exact ⟨hok.2.2.2.2 e h1 h2, hcl _ hun' (p.cyc _ hun' hnum).1 e h1 h2⟩
+            have hci : (UScalar.cast .Usize c).val = childAt g lo cached u.val edge.val := by
+              rw [childAt, if_pos' hUt, cast_u32_usize, hc']
+            refine ⟨by rw [hcv]; exact hok.2.2.2.2 e h1 h2,
+              by rw [hcv]; exact hcl _ hun' (p.cyc _ hun' hnum).1 e h1 h2, hci⟩
           · rename_i huf
-            have hUf : ¬ Unord g u.val := fun h => huf (hU.mp h)
+            have hUf : ¬ Unordered g u.val := fun h => huf (hU.mp h)
             obtain ⟨h1, h2⟩ := hfc.2 hUf
             have hok := hg.node _ hun'
             have hel := hok.2.2.2.1
             step with Slice.index_usize_spec as ⟨c, hc⟩
             have hcv : (UScalar.cast .Usize c).val = at! g.edges edge.val := by
               rw [cast_u32_usize, hc, at!_eq _ _ (by omega)]
-            rw [hcv]
-            exact ⟨hok.2.2.2.2 _ h1 h2, hcl _ hun' (p.cyc _ hun' hnum).1 _ h1 h2⟩
-        rintro ci ⟨hcn', hcm'⟩
+            exact ⟨by rw [hcv]; exact hok.2.2.2.2 _ h1 h2,
+              by rw [hcv]; exact hcl _ hun' (p.cyc _ hun' hnum).1 _ h1 h2,
+              by rw [childAt, if_neg' hUf, hcv]⟩
+        rintro ci ⟨hcn', hcm', hcia⟩
+        rw [← hcia] at hwk1
         have hciS : ci.val < node_scc.length := by omega
         step with Slice.index_usize_spec as ⟨k, hk⟩
         simp only [lift, bind_ok]
@@ -579,11 +673,8 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
                 heapCost (degree g v) else 0) hcn'
               simp only [hcyc, hnew, not_false_eq_true, and_self, ↓reduceIte] at this
               exact this
-            have hroom1 : Room g ⟨sc, cache, dc, dcache, we1, enc, cmp⟩ A
-                (preEdges g node_scc marked lo cn (back e₁) T.val + B)
-                (preCmps g node_scc marked lo) := (hkeep.1).2.2.1
             have hroomV : Room g ⟨sc, cache, dc, dcache, we1, enc, cmp⟩ 0 0
-                (heapCost (degree g ci.val)) := hroom1.mono (Nat.zero_le _) (Nat.zero_le _) hcostC
+                (heapCost (degree g ci.val)) := hroomk.mono (Nat.zero_le _) (Nat.zero_le _) hcostC
             have hcaM : cached.val.length < Usize.max := by
               simp only [alloc.vec.Vec.length] at hcal; have := u32_le_usize; omega
             step with visit_cyclic_spec g hg ci hcn' node_scc marked dag_hashes
@@ -608,14 +699,17 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
               by_cases hv : v = ci.val
               · simp [hv, hLv]; have := hg.nodes; omega
               · simp [hv]
+            have hTC : T.val < C := by omega
+            have hwV := walked_visit p1 hTC ci hcn' hwk1 (UScalar.cast .U32 L) hN c ca1 hca1 T rfl st
+              hst
             have hE := unnumbered_mark (degree g) hcn' hcyc hnew hN
             have hCm := unnumbered_mark (fun v => heapCost (degree g v)) hcn' hcyc hnew hN
             have hM := unnumbered_mark (fun v => degree g v + 2) hcn' hcyc hnew hN
             have hF := frames_push g hg (call_node := cn) (call_edge := back e₁) T rfl
               (by omega) (by omega) ci hcn' st hst
-            have hr2 := hroom1.spend hsp hcostC
+            have hr2 := hroomk.spend hsp hcostC
             rw [hlo1, hord1, hcn2, hce2]
-            refine ⟨⟨by rw [hT1, hL1]; exact pV, hsp.ok hmo, ?_, ?_⟩, ?_⟩
+            refine ⟨⟨by rw [hT1, hL1]; exact pV, hsp.ok hmo, ?_, ?_, by rw [hT1]; exact hwV⟩, ?_⟩
             · rw [hT1]
               refine ⟨hr2.1, ?_, ?_⟩
               · have := hr2.2.1
@@ -625,24 +719,31 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
                 simp only [preCmps] at this ⊢
                 omega
             · rw [hwn1, hL1]; omega
-            · have := hkeep.2
+            · have := hmeas
               simp only [preMeasureS, preMeasure] at this ⊢
               rw [hT1]
               omega
           · -- already numbered
+            rename_i hoM
             simp only [WP.spec_ok]
-            exact hkeep
+            have hnumd : Numbered lo ci.val := fun he => hoM (scalar_eq_of_val (by
+              rw [ho, at!_eq _ _ (by omega), he, u32_max_val]))
+            exact hkeep (hwk1.seen_mono fun c _ h => h.elim id fun h => by rw [h]; exact hnumd)
         · -- not cyclic
+          rename_i hbf
           simp only [WP.spec_ok]
-          exact hkeep
+          refine hkeep (hwk1.seen_mono fun c hc h => h.elim id fun h => absurd ?_ hbf)
+          rw [h] at hc
+          rw [hb, get!_eq _ _ hkm, hkv]; exact hc.2
       · -- the frame finished: pop it
         rename_i hge
         have hend : cursorEnd g (at! cn (T.val - 1)) ≤ at! ce (T.val - 1) := by
           rw [← hu, ← hedge, ← hen]; scalar_tac
         obtain ⟨p2, hsum2⟩ := pre_pop p hT' hend
+        have hwk2 := walked_pop hwk hend
         simp only [WP.spec_ok]
-        rw [← htop] at p2 hsum2
-        refine ⟨⟨p2, hmo, ?_, hwn⟩, ?_⟩
+        rw [← htop] at p2 hsum2 hwk2
+        refine ⟨⟨p2, hmo, ?_, hwn, hwk2⟩, ?_⟩
         · have := hroom.2.1
           refine ⟨hroom.1, ?_, hroom.2.2⟩
           simp only [preEdges] at this ⊢
@@ -651,7 +752,7 @@ theorem preorder_inner_spec (g : cert.GraphView) (hg : ValidCsr g) (node_scc : S
           omega
     · rename_i hT0
       simp only [WP.spec_ok]
-      exact ⟨⟨p, hmo, hroom, hwn⟩, by scalar_tac⟩
+      exact ⟨⟨p, hmo, hroom, hwn, hwk⟩, by scalar_tac⟩
   · exact hs
 
 /-- The roots loop's state. -/
@@ -660,10 +761,15 @@ abbrev RootState := Slice Bool × Slice (Std.Array Std.U8 32#usize) × Slice Boo
   alloc.vec.Vec (alloc.vec.Vec Std.U32) × Slice Std.Usize × Slice Std.Usize × Std.Usize ×
   Std.Usize × Std.U64 × Std.Usize × Bool × Std.Usize × Std.Usize × Std.Usize
 
+/-- The roots before `ri` that reach a cycle. -/
+def RootsBefore (node_scc : Slice Std.U32) (marked : Slice Bool) (roots : Slice Std.Usize) (ri : ℕ)
+    (v : ℕ) : Prop :=
+  Cyc node_scc marked v ∧ ∃ i < ri, at! roots i = v
+
 def RootsDone (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool)
     (C A B N : ℕ) (roots : Slice Std.Usize) : RootState → Prop
   | (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, T, ri) =>
-    PreS g node_scc marked C A B N
+    PreS g node_scc marked C A B N (RootsBefore node_scc marked roots ri.val)
       (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, T) ∧
     T.val = 0 ∧ ri.val ≤ roots.length
 
@@ -674,9 +780,9 @@ abbrev PreResult := Std.Usize × Slice Bool × Slice (Std.Array Std.U8 32#usize)
   Std.Usize × Std.U64 × Std.Usize × Bool
 
 def PreDone (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool)
-    (C A B N : ℕ) : PreResult → Prop
+    (C A B N : ℕ) (W : ℕ → Prop) : PreResult → Prop
   | (L, sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie) =>
-    PreS g node_scc marked C A B N
+    PreS g node_scc marked C A B N W
       (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, 0#usize)
 
 set_option maxHeartbeats 4000000 in
@@ -698,7 +804,8 @@ theorem preorder_roots_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slic
       (sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, T, ri)) :
     cert.cyclic_preorder_loop0 g.kinds g.payload_starts g.payload_ends g.payloads g.edge_starts
       g.edge_ends g.edges roots node_scc marked dag_hashes sc cache dc dcache lo order cached cn ce
-      wn we enc cmp tie L T ri ⦃ r => PreDone g node_scc marked C A B N r ⦄ := by
+      wn we enc cmp tie L T ri ⦃ r =>
+      PreDone g node_scc marked C A B N (RootsBefore node_scc marked roots roots.length) r ⦄ := by
   have hn := hg.nodes
   have hES := hg.edge_starts
   unfold cert.cyclic_preorder_loop0
@@ -706,8 +813,8 @@ theorem preorder_roots_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slic
     (fun s : RootState => roots.length - s.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.val)
     (RootsDone g node_scc marked C A B N roots)
   · rintro ⟨sc, cache, dc, dcache, lo, order, cached, cn, ce, wn, we, enc, cmp, tie, L, T, ri⟩
-      ⟨⟨p, hmo, hroom, hwn⟩, hT0, hri⟩
-    dsimp only at p hmo hroom hwn hT0 hri ⊢
+      ⟨⟨p, hmo, hroom, hwn, hwk⟩, hT0, hri⟩
+    dsimp only at p hmo hroom hwn hwk hT0 hri ⊢
     unfold cert.cyclic_preorder_loop0.body
     dsimp only
     have hlol := p.lo_length
@@ -730,10 +837,20 @@ theorem preorder_roots_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slic
         rw [cast_u32_usize, hk, at!_eq _ _ (by omega)]
       have hkm : (UScalar.cast .Usize k).val < marked.length := by rw [hkv]; exact hrm
       step with Slice.index_usize_spec as ⟨b, hb⟩
-      have hkeep : RootsDone g node_scc marked C A B N roots (sc, cache, dc, dcache, lo, order,
+      -- the roots before the next one numbered where this one is
+      have hbefore : ∀ lo' : Slice Std.U32, (∀ v, Numbered lo v → Numbered lo' v) →
+          (Cyc node_scc marked root.val → Numbered lo' root.val) →
+          ∀ v, RootsBefore node_scc marked roots ri1.val v → Numbered lo' v := by
+        rintro lo' hmono hthis v ⟨hc, i, hi, hiv⟩
+        by_cases hir : i = ri.val
+        · subst hir; rw [← hiv, ← hroot]; exact hthis (by rw [hroot, hiv]; exact hc)
+        · exact hmono v (hwk.1 v ⟨hc, i, by omega, hiv⟩)
+      have hkeep : (Cyc node_scc marked root.val → Numbered lo root.val) →
+          RootsDone g node_scc marked C A B N roots (sc, cache, dc, dcache, lo, order,
           cached, cn, ce, wn, we, enc, cmp, tie, L, T, ri1) ∧
           roots.length - ri1.val < roots.length - ri.val :=
-        ⟨⟨⟨p, hmo, hroom, hwn⟩, hT0, by omega⟩, by omega⟩
+        fun h => ⟨⟨⟨p, hmo, hroom, hwn, hbefore lo (fun _ h => h) h, hwk.2⟩, hT0, by omega⟩,
+          by omega⟩
       split
       · rename_i hbt
         have hcyc : Cyc node_scc marked root.val :=
@@ -775,15 +892,19 @@ theorem preorder_roots_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slic
             by_cases hv : v = root.val
             · simp [hv, hLv]; omega
             · simp [hv]
+          have hTC : T.val < C := by omega
+          have hwV := walked_visit p hTC root hrn (hwk.seen_mono fun _ _ h => Or.inl h)
+            (UScalar.cast .U32 L) hN c ca1 hca1 T rfl st hst
           have hE := unnumbered_mark (degree g) hrn hcyc hnew hN
           have hCm := unnumbered_mark (fun v => heapCost (degree g v)) hrn hcyc hnew hN
           have hF := frames_push g hg (call_node := cn) (call_edge := ce) T rfl (by omega)
             (by omega) root hrn st hst
           have hr2 := hroom.spend hsp hcostC
-          have hS1 : PreS g node_scc marked C A B N (sc1, cache1, dc1, dcache1, lo1, ord1, ca1,
+          have hS1 : PreS g node_scc marked C A B N (Numbered lo1) (sc1, cache1, dc1, dcache1, lo1, ord1, ca1,
               cn2, ce2, wn1, we2, enc1, cmp1, tie1, L1, T1) := by
             rw [hlo1, hord1, hcn2, hce2]
-            refine ⟨by rw [hT1, hL1]; exact pV, hsp.ok hmo, ?_, ?_⟩
+            refine ⟨by rw [hT1, hL1]; exact pV, hsp.ok hmo, ?_, ?_, fun _ h => h,
+              by rw [hT1]; exact hwV.2⟩
             · rw [hT1]
               refine ⟨hr2.1, ?_, ?_⟩
               · have := hr2.2.1
@@ -793,23 +914,31 @@ theorem preorder_roots_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slic
                 simp only [preCmps] at this ⊢
                 omega
             · rw [hwn1, hL1]; omega
-          apply WP.spec_bind (preorder_inner_spec g hg node_scc marked dag_hashes C A B N hscc hcl
+          apply WP.spec_bind (preorder_inner_spec g hg node_scc marked dag_hashes C A B N _ hscc hcl
             hdag hC hCn _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hS1)
           rintro ⟨sc3, cache3, dc3, dcache3, lo3, ord3, ca3, cn3, ce3, wn3, we3, enc3, cmp3,
             tie3, L3, T3⟩ ⟨hS3, hT3⟩
           dsimp only at hS3 hT3 ⊢
           simp only [Std.uncurry_apply_pair, WP.spec_ok]
-          exact ⟨⟨hS3, hT3, by omega⟩, by omega⟩
-        · simp only [WP.spec_ok]
-          exact hkeep
-      · simp only [WP.spec_ok]
-        exact hkeep
+          obtain ⟨p3, hmo3, hroom3, hwn3, hwk3⟩ := hS3
+          have hlo1n : ∀ v, Numbered lo1 v ↔ v = root.val ∨ Numbered lo v := by rw [hlo1]; exact hN
+          exact ⟨⟨⟨p3, hmo3, hroom3, hwn3, hbefore lo3
+            (fun v h => hwk3.1 v ((hlo1n v).mpr (Or.inr h)))
+            (fun _ => hwk3.1 _ ((hlo1n _).mpr (Or.inl rfl))), hwk3.2⟩, hT3, by omega⟩, by omega⟩
+        · rename_i hoM
+          simp only [WP.spec_ok]
+          exact hkeep fun _ he => hoM (scalar_eq_of_val (by
+            rw [ho, at!_eq _ _ (by omega), he, u32_max_val]))
+      · rename_i hbf
+        simp only [WP.spec_ok]
+        exact hkeep fun hc => absurd (by rw [hb, get!_eq _ _ hkm, hkv]; exact hc.2) hbf
     · rename_i hge
       have hri' : ri.val = roots.length := by simp only [Slice.len] at hge; scalar_tac
       simp only [WP.spec_ok]
       have hT0' : T = 0#usize := by scalar_tac
-      rw [hT0'] at p hroom
-      exact ⟨p, hmo, hroom, hwn⟩
+      rw [hT0'] at p hroom hwk
+      rw [hri'] at hwk
+      exact ⟨p, hmo, hroom, hwn, hwk⟩
   · exact hs
 
 /-- `cyclic_preorder(g, roots, …)` from nothing numbered: the nodes reaching a cycle numbered,
@@ -834,7 +963,8 @@ theorem cyclic_preorder_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Sli
         g.kinds.length))
     (hwn : wn.val + C + N ≤ Usize.max) :
     cert.cyclic_preorder g roots node_scc marked dag_hashes m.sc m.cache m.dc m.dcache lo order
-      cached cn ce wn m.we m.enc m.cmp tie ⦃ r => PreDone g node_scc marked C A B N r ⦄ := by
+      cached cn ce wn m.we m.enc m.cmp tie ⦃ r =>
+      PreDone g node_scc marked C A B N (RootsBefore node_scc marked roots roots.length) r ⦄ := by
   have hV : ∀ v < g.kinds.length, ¬ Numbered lo v := fun v hv h => h (hnone v hv)
   have hun : ∀ (f : ℕ → ℕ), sumUpTo (fun v => if Cyc node_scc marked v ∧ ¬ Numbered lo v then
       f v else 0) g.kinds.length =
@@ -844,7 +974,7 @@ theorem cyclic_preorder_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Sli
   unfold cert.cyclic_preorder
   apply preorder_roots_spec g hg roots node_scc marked dag_hashes C A B N hscc hcl hdag hC hCn
     hroots
-  refine ⟨⟨?_, hmo, ?_, ?_⟩, h0, by rw [h0]; omega⟩
+  refine ⟨⟨?_, hmo, ?_, ?_, ?_, fun v hv h => absurd h (hV v hv)⟩, h0, by rw [h0]; omega⟩
   · exact {
       lo_length := hlol, order_length := hol, cn_length := hcnl, ce_length := hcel,
       cached_length := by simp [alloc.vec.Vec.length, hcal]
@@ -862,5 +992,6 @@ theorem cyclic_preorder_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Sli
       simp only [preCmps, hun (fun v => heapCost (degree g v))]
       exact this
   · rw [h0]; omega
+  · rintro v ⟨-, i, hi, -⟩; rw [h0] at hi; omega
 
 end Rime.Canon

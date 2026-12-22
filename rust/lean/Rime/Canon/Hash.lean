@@ -82,19 +82,45 @@ theorem write_child_hashes_spec (w : framing.DigestWriter) (children : Slice Std
   · exact ⟨le_refl _, hlh, by simp, by simp, by simp [fieldsAt]⟩
 
 /-- `h` is node `u`'s bottom-up hash over its children's hashes `dag_hashes`: the digest, after
-`DOMAIN_DAG_V4`, of its node body (`nodeBody`) — its kind, payload and its children's hashes, an
-unordered container's in the order its sort returns (each a child's), any other node's in edge
-order. -/
-def HashOf (g : cert.GraphView) (dag_hashes : Slice (Std.Array Std.U8 32#usize)) (u : ℕ)
-    (h : Std.Array Std.U8 32#usize) : Prop :=
-  ∃ kids : List (List ℕ), kids.length = degree g u ∧
-    (Unordered g u → ∃ s : Slice Std.U32, s.length = degree g u ∧
-      (∀ i < s.length, ∃ e, at! g.edge_starts u ≤ e ∧ e < at! g.edge_ends u ∧
-        at! s i = at! g.edges e) ∧
-      kids = fieldsAt (hashAt dag_hashes s) 0 s.length) ∧
-    (¬ Unordered g u →
-      kids = fieldsAt (hashAt dag_hashes g.edges) (at! g.edge_starts u) (degree g u)) ∧
-    DigestOf h cert.DOMAIN_DAG_V4 (nodeBody (g.kinds.val[u]!).val (payloadOf g u) kids)
+`DOMAIN_DAG_V4`, of its node body (`nodeBody`) — its kind, payload and its children's hashes `s`, in
+edge order, an unordered container's in some order: that of what they sort by (`hashKey`) where
+all are settled. -/
+def HashOf (g : cert.GraphView) (node_scc : Slice Std.U32) (marked : Slice Bool)
+    (dag_hashes : Slice (Std.Array Std.U8 32#usize)) (u : ℕ) (h : Std.Array Std.U8 32#usize) :
+    Prop :=
+  ∃ s : List ℕ, s.Perm (kidsOf g u) ∧ (¬ Unordered g u → s = kidsOf g u) ∧
+    (Unordered g u → (∀ c ∈ kidsOf g u, Settled g (g.kinds.val[u]!) node_scc marked c) →
+      (s.map (hashKey g (g.kinds.val[u]!) (get! dag_hashes))).Pairwise
+        fun a b => lexLt b a = false) ∧
+    DigestOf h cert.DOMAIN_DAG_V4 (nodeBody (g.kinds.val[u]!).val (payloadOf g u)
+      (s.map fun c => digestBytes (get! dag_hashes c)))
+
+/-- A pair entry's key and value are its children. -/
+theorem pair_kids {g : cert.GraphView} {kind : Std.U8} {c : ℕ} (h : PairEntry g kind c) :
+    entryKey g c ∈ kidsOf g c ∧ entryValue g c ∈ kidsOf g c := by
+  have h2 := h.2.2
+  unfold degree at h2
+  exact ⟨mem_kidsOf.mpr ⟨_, le_refl _, by omega, rfl⟩, mem_kidsOf.mpr ⟨_, by omega, by omega, rfl⟩⟩
+
+/-- A node's hash reads its children's hashes and its pair entries' keys' and values'. -/
+theorem HashOf.congr {g : cert.GraphView} {node_scc : Slice Std.U32} {marked : Slice Bool}
+    {dag dag' : Slice (Std.Array Std.U8 32#usize)} {u : ℕ} {h : Std.Array Std.U8 32#usize}
+    (hk : ∀ c ∈ kidsOf g u, get! dag' c = get! dag c ∧
+      ∀ d ∈ kidsOf g c, get! dag' d = get! dag d)
+    (hh : HashOf g node_scc marked dag u h) : HashOf g node_scc marked dag' u h := by
+  obtain ⟨s, hp, ho, hs, hd⟩ := hh
+  have h1 : s.map (hashKey g (g.kinds.val[u]!) (get! dag')) =
+      s.map (hashKey g (g.kinds.val[u]!) (get! dag)) := List.map_congr_left fun c hc => by
+    have h := hk c (hp.subset hc)
+    unfold hashKey
+    split
+    · rename_i hpe
+      have hkv := pair_kids hpe
+      rw [h.1, h.2 _ hkv.1, h.2 _ hkv.2]
+    · rw [h.1]
+  have h2 : (s.map fun c => digestBytes (get! dag' c)) = s.map fun c => digestBytes (get! dag c) :=
+    List.map_congr_left fun c hc => by rw [(hk c (hp.subset hc)).1]
+  exact ⟨s, hp, ho, fun hU hset => by rw [h1]; exact hs hU hset, by rw [h2]; exact hd⟩
 
 /-- The memo returned beside the bottom-up hashes. -/
 def Memo.ofHash (r : Slice (Std.Array Std.U8 32#usize) × Slice Bool ×
@@ -117,7 +143,7 @@ theorem hash_acyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
       r.1.length = g.kinds.length ∧ (∀ v, v ≠ u.val → get! r.1 v = get! dag_hashes v) ∧
       Spends g m (Memo.ofHash r) (hashBytes g u.val) (degree g u.val)
         (heapCost (degree g u.val)) ∧
-      HashOf g dag_hashes u.val (get! r.1 u.val) ⦄ := by
+      HashOf g node_scc marked dag_hashes u.val (get! r.1 u.val) ⦄ := by
   have hok := hg.node _ hu
   have hPS := hg.payload_starts
   have hPE := hg.payload_ends
@@ -173,7 +199,8 @@ theorem hash_acyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
       (Nat.zero_le _) (le_refl _)
     step with sorted_unordered_children_spec g hg u hu node_scc marked dag_hashes m tie hscc hcl hm
       hdag hmo hroom'
-      as ⟨sorted, sc1, cache1, dc1, dcache1, we1, enc1, cmp1, tie1, hsl, hskids, hsp⟩
+      as ⟨sorted, sc1, cache1, dc1, dcache1, we1, enc1, cmp1, tie1, hsl, hperm, hbyhash, hsp⟩
+    have hskids := kids_of_perm hperm
     have hsl' : (alloc.vec.Vec.deref sorted).length = degree g u.val := by
       rw [deref_length]; exact hsl
     have hkids : ∀ ci, (0#usize : Std.Usize).val ≤ ci →
@@ -220,14 +247,15 @@ theorem hash_acyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
         rw [hdag1, get!_set _ _ _ _ (by omega)]; simp
       simp only [Nat.sub_zero, hlenv] at hw4
       rw [hget]
-      refine ⟨fieldsAt (hashAt dag_hashes (alloc.vec.Vec.deref sorted)) 0 (degree g u.val),
-        fieldsAt_length _ _ _,
-        fun _ => ⟨alloc.vec.Vec.deref sorted, hsl', fun i hi => ?_, by rw [hsl']⟩,
-        fun hnu => absurd hun hnu, w4, hhash, ?_⟩
-      · obtain ⟨e, h1, h2, h3⟩ := hskids i (by rw [hsl', ← hsl] at hi; exact hi)
-        exact ⟨e, h1, h2, by simp only [at!, deref_val]; exact h3⟩
-      · rw [hw4, hw3s]
-        simp only [framed, nodeBody, fieldsAt_length, List.append_assoc, List.cons_append]
+      have hfields : fieldsAt (hashAt dag_hashes (alloc.vec.Vec.deref sorted)) 0 (degree g u.val) =
+          (sorted.val.map (·.val)).map fun c => digestBytes (get! dag_hashes c) := by
+        rw [← hsl', fieldsAt]
+        exact (map_range_at! (alloc.vec.Vec.deref sorted)
+          fun c => digestBytes (get! dag_hashes c)).trans (by rw [deref_val])
+      refine ⟨sorted.val.map (·.val), hperm, fun hnu => absurd hun hnu, fun _ => hbyhash, w4, hhash,
+        ?_⟩
+      rw [← hfields, hw4, hw3s]
+      simp only [framed, nodeBody, fieldsAt_length, List.append_assoc, List.cons_append]
   · -- an ordered node: its children's hashes in edge order
     rename_i hbf
     have hnu : ¬ Unordered g u.val := by rw [Unordered, ← hkv]; exact fun h => hbf (hb.mpr h)
@@ -258,9 +286,11 @@ theorem hash_acyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
         rw [hdag1, get!_set _ _ _ _ (by omega)]; simp
       rw [hget]
       rw [hdeg, hes] at hw4
-      exact ⟨fieldsAt (hashAt dag_hashes g.edges) (at! g.edge_starts u.val) (degree g u.val),
-        fieldsAt_length _ _ _, fun hun => absurd hun hnu, fun _ => rfl, w4, hhash,
-        by rw [hw4, hw3s]; simp only [framed, nodeBody, fieldsAt_length, List.append_assoc,
-          List.cons_append]⟩
+      have hfields : fieldsAt (hashAt dag_hashes g.edges) (at! g.edge_starts u.val) (degree g u.val) =
+          (kidsOf g u.val).map fun c => digestBytes (get! dag_hashes c) := by
+        rw [fieldsAt, kidsOf, List.map_map]; rfl
+      refine ⟨kidsOf g u.val, List.Perm.refl _, fun _ => rfl, fun hun => absurd hun hnu, w4, hhash, ?_⟩
+      rw [← hfields, hw4, hw3s]
+      simp only [framed, nodeBody, fieldsAt_length, List.append_assoc, List.cons_append]
 
 end Rime.Canon

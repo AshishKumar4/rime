@@ -24,6 +24,25 @@ def payloadLen (g : cert.GraphView) (u : ℕ) : ℕ := at! g.payload_ends u - at
 /-- Node `u`'s children: its edge range's length. -/
 def degree (g : cert.GraphView) (u : ℕ) : ℕ := at! g.edge_ends u - at! g.edge_starts u
 
+/-- Node `u`'s children, in edge order. -/
+def kidsOf (g : cert.GraphView) (u : ℕ) : List ℕ :=
+  (List.range' (at! g.edge_starts u) (degree g u)).map (at! g.edges)
+
+theorem mem_kidsOf {g : cert.GraphView} {u c : ℕ} : c ∈ kidsOf g u ↔
+    ∃ e, at! g.edge_starts u ≤ e ∧ e < at! g.edge_ends u ∧ c = at! g.edges e := by
+  simp only [kidsOf, degree, List.mem_map, List.mem_range'_1]
+  constructor
+  · rintro ⟨e, ⟨h1, h2⟩, rfl⟩; exact ⟨e, h1, by omega, rfl⟩
+  · rintro ⟨e, h1, h2, rfl⟩; exact ⟨e, ⟨h1, by omega⟩, rfl⟩
+
+/-- Each entry of a list that is the children in some order is an edge's. -/
+theorem kids_of_perm {g : cert.GraphView} {u : ℕ} {l : List Std.U32}
+    (h : (l.map (·.val)).Perm (kidsOf g u)) : ∀ i < l.length, ∃ e, at! g.edge_starts u ≤ e ∧
+      e < at! g.edge_ends u ∧ (l[i]!).val = at! g.edges e := by
+  intro i hi
+  rw [getElem!_pos l i hi]
+  exact mem_kidsOf.mp (h.subset (List.mem_map.mpr ⟨_, List.getElem_mem hi, rfl⟩))
+
 /-- Node `u`'s ranges are ordered and in bounds, and each of its edges names one of `n` nodes. -/
 def NodeOk (g : cert.GraphView) (n u : ℕ) : Prop :=
   at! g.payload_starts u ≤ at! g.payload_ends u ∧ at! g.payload_ends u ≤ g.payloads.length ∧

@@ -226,7 +226,9 @@ theorem get_cyclic_discriminator_spec (g : cert.GraphView) (hg : ValidCsr g) (u 
     have htl' : tags.slice.length = degree g u.val := by
       simp only [alloc.vec.Vec.length, alloc.vec.Vec.val] at htl; rw [← hdeg]; exact htl
     have hpreC : cmp.val + heapCost tags.slice.length ≤ Usize.max := by rw [htl']; omega
-    step with heapsort_spec _ digest_counts tags.slice cmp hpreC as ⟨s1, cmp1, hs1l, hcmp1, hent⟩
+    step with heapsort_spec _ digestLt digest_compares digestLt_order tags.slice cmp hpreC
+      as ⟨s1, cmp1, hs1l, hcmp1, hperm, -⟩
+    have hent := entriesOf_of_perm hperm
     have hs2l : (alloc.vec.Vec.deref ({ slice := s1 } : alloc.vec.Vec _)).length =
         degree g u.val := by rw [deref_length, ← htl', ← hs1l]; rfl
     have hpre4 : w3.bytes_written.val +

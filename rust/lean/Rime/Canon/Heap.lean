@@ -1,5 +1,6 @@
 import RimeCanon.Funs
 import Rime.Facts.Walk
+import Rime.Canon.Frame
 import Rime.Canon.HeapOrder
 
 /-!
@@ -756,10 +757,15 @@ theorem edge_key_less_spec (a b : cert.EdgeSortKey) (c : Std.Usize) (hc : c.val 
   simp only [decide_true, Bool.true_and, Bool.false_or, WP.spec_ok, hc1, and_true, lexLt,
     Bool.and_false, Bool.or_false, UScalar.lt_equiv]
 
+/-- Edge sort keys, by their fields. -/
+def edgeKeyLt (a b : cert.EdgeSortKey) : Bool := lexLt (edgeKey a) (edgeKey b)
+
+theorem edgeKeyLt_order : WeakOrder edgeKeyLt := lexLt_order.comap edgeKey
+
 /-- Sort keys compare by `edge_key_less`, one comparison counted. -/
-theorem edge_key_counts : Counts cert.EdgeSortKey.Insts.Rime_canonCertSortKey := by
+theorem edge_key_compares : Compares cert.EdgeSortKey.Insts.Rime_canonCertSortKey edgeKeyLt := by
   intro a b c hc
   simp only [cert.EdgeSortKey.Insts.Rime_canonCertSortKey.less]
-  exact WP.spec_mono (edge_key_less_spec a b c hc) (fun r h => h.2)
+  exact edge_key_less_spec a b c hc
 
 end Rime.Canon
