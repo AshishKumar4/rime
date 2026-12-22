@@ -41,8 +41,8 @@ const fn threads(steps: u64) -> u64 {
     if steps > 224 { 256 } else { steps.next_multiple_of(32) }
 }
 
-/// Inputs a kernel can have, and outputs: its ABI numbers each in a byte.
-pub const MOST_BUFFERS: usize = 1 << u8::BITS;
+/// Inputs and outputs that a kernel can have together: its ABI counts its parameters in a byte.
+pub const MOST_BUFFERS: usize = u8::MAX as usize;
 
 /// The type of a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -221,7 +221,7 @@ pub struct Loops {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoopsError {
     Target(IsaLegalityError),
-    /// More elements than a kernel's ABI, or more steps than one launch, can count.
+    /// More buffers, or more elements in one, than a kernel's ABI can count, or more steps than one launch.
     TooLarge,
     /// The loops themselves make no sense.
     Malformed(String),
@@ -422,8 +422,14 @@ impl Part {
 
 impl Loops {
     /// Whether `output` can be `input`'s own memory: no step loads from it what another may already have stored. A step
-    /// loads all it does from there before it stores anything.
+    /// loads all it does from there before it stores anything. Elements are as large in both, or a place in one would be
+    /// another in the other.
     pub fn can_update(&self, output: usize, input: usize) -> bool {
+        let size = |buffer: &Buffer| (buffer.ty.bytes(), buffer.count);
+        let (to, from) = (self.outputs.get(output).map(size), self.inputs.get(input).map(size));
+        if to.is_none() || to != from {
+            return false;
+        }
         let stores = |part: &Part| part.stores.iter().any(|store| store.output == output);
         let alone = self.parts.iter().filter(|part| stores(part)).count() == 1;
         self.parts.iter().all(|part| {
@@ -439,8 +445,17 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
         part.check(loops)?;
     }
     if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
-        let why = format!("input {input} is loaded where another step may have stored output {output}");
+        let why = format!("output {output} cannot be the memory of input {input}");
         return Err(LoopsError::Malformed(why).into());
+    }
+    let shared = |nth: usize, (output, input): &(usize, usize)| {
+        loops.in_place[..nth].iter().any(|(other, from)| other == output || from == input)
+    };
+    if loops.in_place.iter().enumerate().any(|(nth, pair)| shared(nth, pair)) {
+        return Err(LoopsError::Malformed("two outputs are one input's memory, or one is two inputs'".into()).into());
+    }
+    if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
+        return Err(LoopsError::TooLarge.into());
     }
     if loops.parts.is_empty() || loops.outputs.is_empty() {
         return Err(LoopsError::Malformed("there is nothing to compute".into()).into());

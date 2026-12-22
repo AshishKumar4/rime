@@ -545,6 +545,20 @@ fn a_step_can_load_what_it_updates() {
             assert_eq!([&read(&found[0]), &read(&found[1])], want);
         }
     }
+    // As many bytes, but the elements of one lie elsewhere than the other's.
+    let bytes = Loops {
+        inputs: vec![buffer(Ty::F32, 16)],
+        outputs: vec![buffer(Ty::U8, 64)],
+        parts: vec![each(&[16], vec![load(0, Index::dim(0)), Node::Convert(Ty::U8, 0)])],
+        in_place: vec![(0, 0)],
+    };
+    // One input is the memory of two outputs.
+    let f32s = |count| vec![buffer(Ty::F32, 37); count];
+    let part = Part { dims: vec![37], nodes: vec![Node::Const(Ty::F32, 0)], fold: None, stores: vec![of(0, 0), of(1, 0)] };
+    let twice = Loops { inputs: f32s(1), outputs: f32s(2), parts: vec![part], in_place: vec![(0, 0), (1, 0)] };
+    for refused in [bytes, twice] {
+        assert!(matches!(emit(&refused, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_)))));
+    }
     let backwards = own(Index::constant(36).plus(&Index::dim(0).times(-1)));
     assert!(matches!(emit(&backwards, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_)))));
 }
