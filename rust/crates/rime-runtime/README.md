@@ -5,6 +5,9 @@ Loads Rime kernels on a CUDA device and launches them, one at a time or a whole 
 pools and access tracking; this crate adds the kernels, the checks their ABIs ask for, and graphs. `src/lib.rs` and
 `Step` in `src/step.rs` have examples.
 
+Tensors, graphs and streams can be dropped at any time. Each `Gpu` has a thread that lets go of them once the device is
+done with them. Where CUDA fails and cannot show that work is done, what the work uses is leaked rather than freed.
+
 ## What the caller promises, and what is checked
 
 | `unsafe` in the public API | The caller promises |
