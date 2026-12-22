@@ -3,17 +3,14 @@
 //! Zero `String`, zero `Vec`, zero floats, zero panics: derives GQA ratios, GQA query-head packing,
 //! FlashDecoding split-KV wave counts, paged-KV alignment, arbitrary hardware-bounded `head_dim`/
 //! `value_dim` (including absorbed MLA `576/512`), CUDA grid legality, and exact SMEM/TMEM budgets
-//! directly from `AttentionHardwareFacts` (`rime-facts`), serving as the single source of truth
+//! directly from `NvidiaTargetFacts` (`rime-facts`), serving as the single source of truth
 //! shared with `attention/mod.rs` and certified unboundedly in Lean 4 (`Rime/Ptx/Attention.lean`).
-
-use rime_facts::TargetSm;
-use rime_facts::catalog::target_by_generation;
 
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::gemm::plan::derive_gemm_swizzle;
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
-    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, isa_family_for,
+    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
 
 /// Maximum FlashDecoding split-KV partitions auto-derived to fill an SM wave.
@@ -66,54 +63,6 @@ pub enum AttentionPlanError {
     TmemBudgetExceeded,
     TileUnsupportedOnFamily,
     Legalize(IsaLegalityError),
-}
-
-/// Pure hardware capability record for attention planning (derived from `rime_facts::TargetSm`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttentionHardwareFacts {
-    pub target_sm: TargetSm,
-    pub family: NvidiaIsaFamily,
-    pub max_smem_bytes: u32,
-    pub max_tmem_columns: u32,
-    pub max_threads_per_block: u32,
-    pub multiprocessors: u32,
-    pub supports_tma: bool,
-    pub supports_pdl: bool,
-    pub supports_cta_group_2: bool,
-    pub supports_fp8: bool,
-}
-
-impl AttentionHardwareFacts {
-    /// Derives exact attention planning facts from `rime_facts::TargetSm`.
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let family = isa_family_for(sm)?;
-        let gen_name = match sm {
-            TargetSm::Sm80 => "sm80",
-            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
-            TargetSm::Sm89 => "sm89",
-            TargetSm::Sm90a => "sm90",
-            TargetSm::Sm100a => "sm100",
-            TargetSm::Sm103a => "sm103",
-            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
-            _ => return Err(IsaLegalityError::NotCudaTarget),
-        };
-        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
-        let nf = NvidiaTargetFacts::from_target_spec(&spec);
-        let multiprocessors = spec.multiprocessors.map_or(108, |n| n.get()).clamp(1, 4096);
-        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        Ok(Self {
-            target_sm: sm,
-            family,
-            max_smem_bytes: nf.max_smem_bytes,
-            max_tmem_columns: nf.max_tmem_columns,
-            max_threads_per_block: nf.max_threads_per_block,
-            multiprocessors,
-            supports_tma: nf.supports_tma,
-            supports_pdl: nf.supports_pdl,
-            supports_cta_group_2: is_blackwell_dc,
-            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
-        })
-    }
 }
 
 /// Complete Stage 4 attention / decode / QSA planning request.
@@ -270,7 +219,7 @@ pub fn derive_decode_kv_splits(
 
 fn check_attention_request(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<u32, AttentionPlanError> {
     if req.batch == 0
         || req.seq_q == 0
@@ -369,7 +318,7 @@ pub fn derive_decode_gqa_group_tile(
 /// (`gqa_ratio >= 8`, `head_dim == value_dim`, `Bf16`/`F16`, `seq_q == 1`, `tile_m = 64`).
 #[allow(clippy::question_mark, clippy::manual_range_contains)] fn try_decode_tensor_core(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
     block_kv: u32,
 ) -> Option<(u32, u32, u32)> {
@@ -493,7 +442,7 @@ fn decode_default_block_kv(page_size: u32, prefer_64: bool) -> u32 {
 
 fn try_decode_tc_aligned(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
     block_kv: u32,
 ) -> Option<(u32, u32, u32, u32)> {
@@ -511,7 +460,7 @@ fn try_decode_tc_aligned(
 
 fn pick_decode_tc_candidate(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
     default_block_kv: u32,
     prefer_64: bool,
@@ -552,7 +501,7 @@ fn pick_decode_tc_candidate(
 
 fn plan_attention_decode(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_decode_caps(req)?;
@@ -801,7 +750,7 @@ fn qsa_allows_auto_tc(req: AttentionPlanRequest) -> bool {
 
 fn plan_attention_qsa_scalar(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
     is_bwd: bool,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
@@ -836,7 +785,7 @@ fn plan_attention_qsa_scalar(
 #[allow(clippy::question_mark, clippy::manual_range_contains)]
 fn try_qsa_tensor_core(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_bwd: bool,
     block_q: u32,
     block_kv: u32,
@@ -905,7 +854,7 @@ fn try_qsa_tensor_core(
 
 fn pick_qsa_tc_for_bq(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_bwd: bool,
     bq: u32,
 ) -> Option<(u32, u32, u32, u32)> {
@@ -931,7 +880,7 @@ fn pick_qsa_tc_for_bq(
 
 fn pick_qsa_tc_tile(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_bwd: bool,
 ) -> Option<(u32, u32, u32, u32)> {
     if req.requested_block_q > 0 {
@@ -949,7 +898,7 @@ fn pick_qsa_tc_tile(
 
 fn plan_attention_qsa(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_qsa_caps(req)?;
@@ -1314,7 +1263,7 @@ pub fn derive_prefill_resources(
 }
 
 fn try_prefill_candidate(
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_bwd: bool,
     dtype: MmaDType,
     block_q: u32,
@@ -1347,7 +1296,7 @@ fn try_prefill_candidate(
 
 fn pick_prefill_kv(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_bwd: bool,
     block_q: u32,
     stages: u32,
@@ -1394,7 +1343,7 @@ fn pick_prefill_kv(
 
 fn pick_prefill_for_stages(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_bwd: bool,
     stages: u32,
 ) -> Result<(u32, u32, PrefillResources), AttentionPlanError> {
@@ -1454,7 +1403,7 @@ fn check_prefill_caps(
 
 fn plan_attention_prefill(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     gqa_ratio: u32,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let is_bwd = matches!(req.kind, AttentionScheduleKind::PrefillBackward);
@@ -1498,7 +1447,7 @@ fn plan_attention_prefill(
 /// (split-KV + paged KV + GQA packing), or QSA (sinks + packed doc IDs + asymmetric `D_qk`/`D_v`).
 pub fn derive_attention_plan(
     req: AttentionPlanRequest,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let gqa_ratio = check_attention_request(req, facts)?;
     match req.kind {

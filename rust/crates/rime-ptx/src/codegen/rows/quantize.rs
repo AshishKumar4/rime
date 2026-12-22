@@ -5,11 +5,13 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, GateActivation,
-    GatherRowKind, GatherRowSpec, RowHardwareFacts, RowSpecError, RouterSpec,
+    GatherRowKind, GatherRowSpec, RowSpecError, RouterSpec,
     validate_block_quant_spec, validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
@@ -25,16 +27,16 @@ use crate::codegen::tma::BufferDType;
 /// Supports row-major, transposed, single-read dual-orientation MXFP8 (`[32×32]` padded SMEM),
 /// 3D `[B, R, D]` batching, `live` row masking, in-register `rounded_to`, Blackwell 128×4 tiled
 /// scales, dynamic NVFP4 tensor scale, and fused gated SwiGLU+MXFP8.
-pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_block_quantize_ptx_with_facts(spec, facts)
 }
 
-/// Like [`emit_block_quantize_ptx`], using caller-supplied target [`RowHardwareFacts`].
+/// Like [`emit_block_quantize_ptx`], using caller-supplied target [`NvidiaTargetFacts`].
 pub fn emit_block_quantize_ptx_with_facts(
     spec: BlockQuantizeSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let threads = validate_block_quant_spec(spec, facts)?;
     if spec.dual_orientation {
         return emit_block_quantize_dual_ptx(spec, facts, threads);
@@ -535,9 +537,9 @@ pub fn emit_block_quantize_ptx_with_facts(
 /// columns-orientation `(codes_c, scales_c)` with coalesced 32-lane stores and independent tiling flags.
 fn emit_block_quantize_dual_ptx(
     spec: BlockQuantizeSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
     threads: u32,
-) -> Result<GeneratedKernel, RowSpecError> {
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
     let elem_bytes = spec.io_dtype.element_bytes();
     let round_tag = match spec.rounded_to {
@@ -867,15 +869,15 @@ fn emit_block_quantize_dual_ptx(
 /// Emits fused MoE Softmax + Top-K router kernel (replaces 13 XLA launches per MoE layer):
 /// arbitrary expert count `E` (zero static cap), NaN-safe lowest-index tie breaking, optional
 /// renormalized softmax weights over chosen experts, and optional single-row expert counts.
-pub fn emit_router_ptx(spec: RouterSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_router_ptx(spec: RouterSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_router_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_router_ptx_with_facts(
     spec: RouterSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_router_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let stride = plan.threads_per_block;
@@ -1135,17 +1137,17 @@ pub fn emit_router_ptx_with_facts(
 }
 
 /// Emits zero-atomic routed gather kernels (`GatherSum` combine & `GatherDot` route-weight cotangent).
-pub fn emit_gather_row_ptx(spec: GatherRowSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_gather_row_ptx(spec: GatherRowSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_gather_row_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_gather_row_ptx_with_facts(
     spec: GatherRowSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     if matches!(spec.kind, GatherRowKind::GatherDot) && spec.out_dtype != ReductionIoDType::F32 {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
+        return Err(RowSpecError::InvalidBlockQuantConfig.into());
     }
     let plan = validate_gather_row_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

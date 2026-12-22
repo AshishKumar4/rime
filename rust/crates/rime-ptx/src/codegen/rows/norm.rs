@@ -9,10 +9,12 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    ResidualMode, RowHardwareFacts, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
+    ResidualMode, RowLaunchPlan, RowNormEpilogue, RowNormKind, RowNormSpec,
     RowSpecError, validate_row_norm_spec,
 };
 use crate::codegen::rows::primitives::{
@@ -173,15 +175,15 @@ fn emit_fwd_norm_elem(
 
 /// Emits one complete certified Stage 4 forward row-norm kernel (RMSNorm / LayerNorm /
 /// StreamRmsNorm / Injected mHC seam / GatedRMSNorm 4 forms / periodic QK-norm / FP8 quantize).
-pub fn emit_row_norm_fwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_row_norm_fwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_row_norm_fwd_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_row_norm_fwd_ptx_with_facts(
     spec: RowNormSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_row_norm_spec(spec, facts)?;
     let kernel_name = norm_kernel_name(spec, false);
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -878,17 +880,17 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
 /// Emits one complete certified Stage 4 persistent backward row-norm kernel (RMSNorm / LayerNorm /
 /// StreamRmsNorm with fused `ds` add / Injected `dinject` row dot / GatedRMSNorm 4 forms /
 /// periodic-weight `dw` & `db` persistent partial-row accumulation in SMEM or disjoint GMEM).
-pub fn emit_row_norm_bwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_row_norm_bwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_row_norm_bwd_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_row_norm_bwd_ptx_with_facts(
     spec: RowNormSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
+        return Err(RowSpecError::InvalidBlockQuantConfig.into());
     }
     // Backward SMEM staging holds fp32 `dw` (and `db` for LayerNorm) partials across the persistent walk!
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);

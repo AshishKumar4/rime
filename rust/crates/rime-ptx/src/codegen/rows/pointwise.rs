@@ -5,10 +5,12 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::rows::plan::{
     GateActivation, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec,
-    RowHardwareFacts, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
+    RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
     validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
     validate_sinkhorn_spec, validate_swiglu_spec,
 };
@@ -56,15 +58,15 @@ fn emit_swiglu_dgate(
 
 /// Emits vectorized Stage 4 SwiGLU kernel (separate `gate`/`up` or zero-copy packed `[R, 2*H]`,
 /// forward or backward, arbitrary non-power-of-2 widths via 128-bit `v4` bulk + scalar tail).
-pub fn emit_swiglu_ptx(spec: SwigluSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_swiglu_ptx(spec: SwigluSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_swiglu_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_swiglu_ptx_with_facts(
     spec: SwigluSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_swiglu_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let packed = matches!(spec.layout, SwigluLayout::Packed);
@@ -374,15 +376,15 @@ pub fn emit_swiglu_ptx_with_facts(
 /// persistent `dw_partials` in one pass.
 pub fn emit_mhc_collapsed_norm_ptx(
     spec: MhcCollapsedNormSpec,
-) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_mhc_collapsed_norm_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_mhc_collapsed_norm_ptx_with_facts(
     spec: MhcCollapsedNormSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_mhc_collapsed_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -397,7 +399,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
         (pre_smem_off + pre_smem_bytes, 0, plan.reduce_scratch_bytes + pre_smem_bytes)
     };
     if final_smem > facts.max_smem_bytes {
-        return Err(RowSpecError::SmemBudgetInsufficient);
+        return Err(RowSpecError::SmemBudgetInsufficient.into());
     }
 
     let kernel_name = format!(
@@ -857,15 +859,15 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
 /// Emits fused multi-stream mixing / cross-pass memory blend kernel (forward or backward):
 /// caches `[S, S]` mixing matrix and `[S]` rate vector in SMEM once per row, then streams
 /// all `S` lanes in a single pass with zero intermediate stream materialization.
-pub fn emit_mhc_stream_mix_ptx(spec: MhcStreamMixSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_mhc_stream_mix_ptx(spec: MhcStreamMixSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_mhc_stream_mix_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_mhc_stream_mix_ptx_with_facts(
     spec: MhcStreamMixSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_mhc_stream_mix_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -874,7 +876,7 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     let ss = s_cnt * s_cnt;
     let smem_bytes = align_up((ss + s_cnt) * 4, 128);
     if smem_bytes > facts.max_smem_bytes {
-        return Err(RowSpecError::SmemBudgetInsufficient);
+        return Err(RowSpecError::SmemBudgetInsufficient.into());
     }
     let is_blend = matches!(spec.kind, StreamMixKind::MemoryBlend);
     let kernel_name = format!(
@@ -1109,15 +1111,15 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
 /// Consumes `validate_sinkhorn_spec`'s exact SMEM workspace and checkpoint plan (`kept_checkpoints`,
 /// `checkpoint_every`, `per_thread_floats`, `smem_bytes`) so backward saves real SMEM checkpoints
 /// and replays at most `checkpoint_every - 1` rounds per backward step with zero register spills.
-pub fn emit_sinkhorn_ptx(spec: SinkhornSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_sinkhorn_ptx(spec: SinkhornSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_sinkhorn_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_sinkhorn_ptx_with_facts(
     spec: SinkhornSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_sinkhorn_spec(spec, facts)?;
     let threads = plan.threads_per_block;
     let kept = plan.kept_checkpoints;
@@ -1500,15 +1502,15 @@ pub fn emit_sinkhorn_ptx_with_facts(
 /// Emits fused LoopRes+ multi-source depth read (`anchored` or `mixture`):
 /// computes per-source squares and query dots in Pass 1, exact RMS-scaled softmax / anchored
 /// `n * softmax` shares in SMEM, and weighted departure (+ optional shifted state add) in Pass 2.
-pub fn emit_mixed_sources_ptx(spec: MixedSourcesSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_mixed_sources_ptx(spec: MixedSourcesSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_mixed_sources_ptx_with_facts(spec, facts)
 }
 
 pub fn emit_mixed_sources_ptx_with_facts(
     spec: MixedSourcesSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_mixed_sources_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();

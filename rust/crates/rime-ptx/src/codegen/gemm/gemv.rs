@@ -17,21 +17,22 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
     emit_epilogue_elem_f32, emit_epilogue_store_f32, resolve_gemm_ptx_version,
 };
 use crate::codegen::gemm::hooks::{emit_gelu_f32, emit_round_to_io_f32};
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl,
-    PtxType, audit_kernel_ir,
+    GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
+    PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
@@ -272,21 +273,21 @@ fn emit_nvfp4_8_dot_acc(body: &mut Vec<String>, w_ptr_reg: &str, acc_reg: &str) 
 /// Grid: `(M_out, ceil(out_n / 16), splits)`, block: `(64, 1, 1)` (`num_warps = 2`, `smem = 0`).
 /// When `splits == 1`, fuses gated SwiGLU/GeGLU + bias + residual + direct narrow-dtype store in
 /// one launch; when `splits > 1`, emits FP32 partials consumed by [`emit_splitk_gemv_merge_ptx`].
-pub fn emit_splitk_gemv_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+pub fn emit_splitk_gemv_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_splitk_gemv_ptx_with_facts(spec, facts)
 }
 
-/// Emits Stage 4 skinny-M / decode Split-K GEMV under explicit [`GemmHardwareFacts`].
+/// Emits Stage 4 skinny-M / decode Split-K GEMV under explicit [`NvidiaTargetFacts`].
 pub fn emit_splitk_gemv_ptx_with_facts(
     spec: SplitKGemvSpec,
-    facts: GemmHardwareFacts,
-) -> Result<GeneratedKernel, GemmPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::SplitKGemv) || facts.target_sm != spec.target_sm {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(GemmPlanError::UnsupportedDTypeOnTarget);
+        return Err(GemmPlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
     let req = spec.req;
@@ -295,7 +296,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
     let splits = if spec.requested_splits > 0 {
         if spec.requested_splits > 16 {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
+            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
         }
         spec.requested_splits
     } else {
@@ -553,7 +554,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     }
 
     let grid_n_div = if paired { block_n * 2 } else { block_n };
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -1117,42 +1118,23 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: 0,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }
 
 /// Emits the companion Split-K GEMV reduction + fused gated activation + direct narrow-dtype
 /// store kernel (`emit_splitk_gemv_merge_ptx`) when `splits > 1`.
-pub fn emit_splitk_gemv_merge_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+pub fn emit_splitk_gemv_merge_ptx(spec: SplitKGemvSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_splitk_gemv_merge_ptx_with_facts(spec, facts)
 }
 
-/// Emits the companion Split-K GEMV reduction kernel under explicit [`GemmHardwareFacts`].
+/// Emits the companion Split-K GEMV reduction kernel under explicit [`NvidiaTargetFacts`].
 pub fn emit_splitk_gemv_merge_ptx_with_facts(
     spec: SplitKGemvSpec,
-    facts: GemmHardwareFacts,
-) -> Result<GeneratedKernel, GemmPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if facts.target_sm != spec.target_sm {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let merge_req = GemmPlanRequest {
         kind: GemmKernelKind::SplitKGemvMerge,
@@ -1165,7 +1147,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
     let splits = if spec.requested_splits > 0 {
         if spec.requested_splits < 2 || spec.requested_splits > 16 {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
+            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
         }
         spec.requested_splits
     } else {
@@ -1302,7 +1284,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: b_arg, dim: 0 });
     }
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -1487,24 +1469,5 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: 0,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

@@ -7,10 +7,12 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    ChunkedPrefixScanSpec, PrefixScanOp, RowHardwareFacts, RowSpecError, TopKMaskSpec,
+    ChunkedPrefixScanSpec, PrefixScanOp, RowSpecError, TopKMaskSpec,
     validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
@@ -27,16 +29,16 @@ use crate::codegen::tma::BufferDType;
 ///
 /// Supports optional `U8 [R, V]` eligibility mask (`has_keep`) and direct `U8 [R, V]` 0/1 mask
 /// output (`mask_output`).
-pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_top_k_mask_ptx_with_facts(spec, facts)
 }
 
 /// Emits high-occupancy Top-K logit/mask kernel using caller-supplied hardware facts.
 pub fn emit_top_k_mask_ptx_with_facts(
     spec: TopKMaskSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_top_k_mask_spec(spec, facts)?;
     if !spec.emit_indices && !spec.emit_values {
         return emit_top_k_mask_radix_ptx(spec, plan);
@@ -398,7 +400,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
 fn emit_top_k_mask_radix_ptx(
     spec: TopKMaskSpec,
     plan: crate::codegen::rows::plan::RowLaunchPlan,
-) -> Result<GeneratedKernel, RowSpecError> {
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
@@ -771,16 +773,16 @@ fn emit_scan_combine(
 /// `(p_out_a[rows, seq_len], p_out_b[rows, seq_len])` solving `h_t = a_t * h_{t-1} + b_t` in parallel!
 pub fn emit_chunked_prefix_scan_ptx(
     spec: ChunkedPrefixScanSpec,
-) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_chunked_prefix_scan_ptx_with_facts(spec, facts)
 }
 
 /// Emits hierarchical chunked prefix scan kernel using caller-supplied hardware facts.
 pub fn emit_chunked_prefix_scan_ptx_with_facts(
     spec: ChunkedPrefixScanSpec,
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_chunked_prefix_scan_spec(spec, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;

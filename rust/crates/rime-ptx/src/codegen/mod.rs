@@ -3,6 +3,7 @@
 
 pub mod abi;
 pub mod attention;
+pub mod certify;
 pub mod gemm;
 pub mod ir;
 pub mod legalize;

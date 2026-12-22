@@ -15,26 +15,26 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
-    verify_ptx_header_matches_abi,
+    ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
     TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
     emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan,
     next_tmem_pow2,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, audit_kernel_ir, checked_align_up,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, checked_align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
 
 fn spec_output_mask(out: GemmOutputDType) -> u16 {
@@ -175,16 +175,16 @@ pub struct SyrkSpec {
 }
 
 /// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` (`rime.syrk`) across `sm_80`..`sm_120a`.
-pub fn emit_syrk_ptx(spec: SyrkSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+pub fn emit_syrk_ptx(spec: SyrkSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_syrk_ptx_with_facts(spec, facts)
 }
 
-/// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`GemmHardwareFacts`].
+/// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`NvidiaTargetFacts`].
 pub fn emit_syrk_ptx_with_facts(
     spec: SyrkSpec,
-    facts: GemmHardwareFacts,
-) -> Result<GeneratedKernel, GemmPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if facts.target_sm != spec.target_sm
         || spec.dtype.is_block_scaled_fp4()
         || !matches!(
@@ -192,7 +192,7 @@ pub fn emit_syrk_ptx_with_facts(
             GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
         )
     {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let tile_req = if spec.requested_tile > 0 {
         spec.requested_tile
@@ -225,7 +225,7 @@ pub fn emit_syrk_ptx_with_facts(
     };
     let plan = derive_gemm_plan(req, facts)?;
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let tile = plan.tile_m;
     let tile_k = plan.tile_k;
@@ -268,7 +268,7 @@ pub fn emit_syrk_ptx_with_facts(
         param_roles.push(FormalParamRole::TmaInput(0));
         tma_expectations.push(
             derive_expected_tma_spec(0, 2, tile, tile_k, spec.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+                .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
     } else {
         params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -317,7 +317,7 @@ pub fn emit_syrk_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
@@ -341,26 +341,7 @@ pub fn emit_syrk_ptx_with_facts(
             build_syrk_mma_sync(spec, plan, kernel_name, params)
         }
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        uses_tma: plan.uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 fn build_syrk_blackwell(
@@ -1166,16 +1147,16 @@ pub struct ChainedGemmSpec {
 }
 
 /// Emits shared-`X` multi-output QKV / Gate+Up GEMM (`rime.chained_gemm`) across `sm_80`..`sm_120a`.
-pub fn emit_chained_gemm_ptx(spec: ChainedGemmSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+pub fn emit_chained_gemm_ptx(spec: ChainedGemmSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_chained_gemm_ptx_with_facts(spec, facts)
 }
 
-/// Emits shared-`X` multi-output GEMM under explicit [`GemmHardwareFacts`].
+/// Emits shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`].
 pub fn emit_chained_gemm_ptx_with_facts(
     spec: ChainedGemmSpec,
-    facts: GemmHardwareFacts,
-) -> Result<GeneratedKernel, GemmPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let p_cnt = usize::from(spec.num_outputs);
     if facts.target_sm != spec.target_sm
         || !(2..=3).contains(&p_cnt)
@@ -1185,14 +1166,14 @@ pub fn emit_chained_gemm_ptx_with_facts(
             GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
         )
     {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     if spec.m == 0 || spec.k == 0 || spec.n_dims[0] == 0 {
-        return Err(GemmPlanError::InvalidDimensions);
+        return Err(GemmPlanError::InvalidDimensions.into());
     }
     for p in 0..p_cnt {
         if spec.n_dims[p] == 0 || spec.n_dims[p] > spec.n_dims[0] {
-            return Err(GemmPlanError::InvalidDimensions);
+            return Err(GemmPlanError::InvalidDimensions.into());
         }
     }
     // Derive base tile/swizzle/K via `derive_gemm_plan`, sizing N-tile so all `P` accumulators
@@ -1237,11 +1218,11 @@ pub fn emit_chained_gemm_ptx_with_facts(
     let stage_stride = checked_align_up(raw_stage, 1024).ok_or(GemmPlanError::SmemBudgetExceeded)?;
     let trailer = 1024u32;
     if facts.max_smem_bytes <= trailer {
-        return Err(GemmPlanError::SmemBudgetExceeded);
+        return Err(GemmPlanError::SmemBudgetExceeded.into());
     }
     let max_stages = ((facts.max_smem_bytes - trailer) / stage_stride).min(4);
     if max_stages < 2 {
-        return Err(GemmPlanError::SmemBudgetExceeded);
+        return Err(GemmPlanError::SmemBudgetExceeded.into());
     }
     plan.stages = max_stages;
     plan.stage_stride_bytes = stage_stride;
@@ -1249,7 +1230,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
     if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         let total_cols = next_tmem_pow2(plan.tile_n * (p_cnt as u32))?;
         if total_cols > facts.max_tmem_columns {
-            return Err(GemmPlanError::TmemBudgetExceeded);
+            return Err(GemmPlanError::TmemBudgetExceeded.into());
         }
         plan.tmem_columns = total_cols;
         plan.tmem_turns = 1;
@@ -1298,7 +1279,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         param_roles.push(FormalParamRole::TmaInput(0));
         tma_expectations.push(
             derive_expected_tma_spec(0, 2, plan.tile_m, plan.tile_k, spec.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+                .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
     } else {
         params.push(PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1320,7 +1301,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
             param_roles.push(FormalParamRole::TmaInput(arg_i));
             tma_expectations.push(
                 derive_expected_tma_spec(param_idx, 2, plan.tile_n, plan.tile_k, spec.dtype, plan.swizzle)
-                    .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+                    .map_err(EmitError::<GemmPlanError>::Internal)?,
             );
         } else {
             params.push(PtxParam { name: format!("p_w{p}"), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1368,7 +1349,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: (1 + p) as u8, dim: 0 });
     }
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
@@ -1392,26 +1373,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
             build_chained_mma_sync(spec, plan, kernel_name, params)
         }
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        uses_tma: plan.uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 fn build_chained_blackwell(
@@ -2315,23 +2277,23 @@ pub struct BatchedGemmSpec {
 }
 
 /// Emits 3D Batched GEMM (`rime.batched_gemm`) across `sm_80`..`sm_120a`.
-pub fn emit_batched_gemm_ptx(spec: BatchedGemmSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+pub fn emit_batched_gemm_ptx(spec: BatchedGemmSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_batched_gemm_ptx_with_facts(spec, facts)
 }
 
-/// Emits 3D Batched GEMM under explicit [`GemmHardwareFacts`].
+/// Emits 3D Batched GEMM under explicit [`NvidiaTargetFacts`].
 pub fn emit_batched_gemm_ptx_with_facts(
     spec: BatchedGemmSpec,
-    facts: GemmHardwareFacts,
-) -> Result<GeneratedKernel, GemmPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if facts.target_sm != spec.target_sm
         || spec.batch == 0
         || spec.dtype.is_block_scaled_fp4()
         || spec.output_dtype.is_block_quant()
         || spec.epilogue.is_gated_packed()
     {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let tile_m_req = if matches!(
         facts.family,
@@ -2366,7 +2328,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
     };
     let plan = derive_gemm_plan(req, facts)?;
     if plan.uses_cta_group_2 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let exec_family = if !plan.uses_tma {
         NvidiaIsaFamily::AmpereAdaMmaSync
@@ -2416,11 +2378,11 @@ pub fn emit_batched_gemm_ptx_with_facts(
         param_roles.push(FormalParamRole::TmaInput(1));
         tma_expectations.push(
             derive_expected_tma_spec(0, 3, plan.tile_m, plan.tile_k, spec.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+                .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
         tma_expectations.push(
             derive_expected_tma_spec(1, 3, plan.tile_n, plan.tile_k, spec.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+                .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
     } else {
         params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -2497,7 +2459,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 2 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
@@ -2521,26 +2483,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
             build_batched_mma_sync(spec, plan, kernel_name, params)
         }
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        uses_tma: plan.uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 fn emit_batched_ptr_offsets(body: &mut Vec<String>, spec: BatchedGemmSpec) {
@@ -3939,7 +3882,7 @@ mod tests {
 
     #[test]
     fn witness_grouped_gmm_and_tgmm_blackwell_2cta_cluster_multicast() {
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let gmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
             dtype: MmaDType::Bf16,

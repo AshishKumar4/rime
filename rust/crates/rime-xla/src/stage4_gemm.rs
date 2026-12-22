@@ -6,8 +6,9 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmHardwareFacts,
+    GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
@@ -20,8 +21,9 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
-    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
-    mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
+    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, planned_emission,
+    positive_u32_dim, wire_dtype_to_io_dtype,
     wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
@@ -268,22 +270,6 @@ fn validate_out_tensor_scale(
     }
 }
 
-pub(crate) fn effective_gemm_facts(
-    target_sm: TargetSm,
-    max_smem_bytes: u32,
-    sm_count: u32,
-) -> Result<GemmHardwareFacts, String> {
-    let mut facts = GemmHardwareFacts::for_sm(target_sm)
-        .map_err(|err| format!("unsupported GEMM target {target_sm}: {err:?}"))?;
-    if max_smem_bytes > 0 {
-        facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
-    }
-    if sm_count > 0 {
-        facts.multiprocessors = sm_count.clamp(1, 4096);
-    }
-    Ok(facts)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage4GemmPlan {
     pub target_sm: TargetSm,
@@ -516,8 +502,8 @@ impl Stage4GemmPlan {
         Ok(())
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
-        let facts = effective_gemm_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
+        let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let res = match self.req.kind {
             GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts(
                 Stage4GemmSpec {
@@ -587,8 +573,7 @@ impl Stage4GemmPlan {
                 facts,
             ),
         };
-        let generated = res.map_err(|err| format!("{err:?}"))?;
-        EmittedStage4Kernel::from_generated(generated, self.composite_name())
+        res.map(EmittedStage4Kernel::from_generated).map_err(emit_reason)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -1559,14 +1544,9 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match plan.emit_kernel() {
-        Ok(k) => k,
-        Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
-                "Stage 4 {} kernel rejected: {reason}",
-                plan.composite_name()
-            )));
-        }
+    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
+        Ok(kernel) => kernel,
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let output_aliases = if req.has_inplace_accumulator {
         let Some(rule) = emitted
@@ -1611,12 +1591,9 @@ pub fn compile_stage4_gemm_kernel(
 ) -> Result<CompileKernelResponse, XlaError> {
     let plan = Stage4GemmPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
-    let emitted = plan.emit_kernel().map_err(|reason| {
-        XlaError::Verification(format!(
-            "Stage 4 {} PTX emission failed: {reason}",
-            plan.composite_name()
-        ))
-    })?;
+    let emitted = plan
+        .emit_kernel()
+        .map_err(|err| emission_failure(plan.composite_name(), err))?;
     let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],

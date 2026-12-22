@@ -13,7 +13,7 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::ir::{MmaDType, SwizzleMode, effective_local_swizzle};
 use crate::codegen::legalize::{
-    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, legalize_nvidia_request,
+    IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
@@ -286,7 +286,7 @@ pub fn gemm_kn_b_tma_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Opti
 /// fabricating another SM's hardware facts.
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
-    facts: super::plan::GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
     b_kn: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
@@ -312,7 +312,7 @@ pub fn derive_gemm_plan_for_layout(
     if !plan.uses_tma {
         return Ok((plan, None));
     }
-    let no_tma_facts = super::plan::GemmHardwareFacts {
+    let no_tma_facts = NvidiaTargetFacts {
         supports_tma: false,
         supports_cta_group_2: false,
         ..facts
@@ -327,7 +327,7 @@ pub fn derive_gemm_plan_for_layout(
 /// kernel directly overwrites its output buffer (`zeroed_ret_indices = []`).
 pub fn derive_gemm_plan_for_layout_and_split(
     req: GemmPlanRequest,
-    facts: super::plan::GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
     b_kn: bool,
     allow_dense_split_k: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {

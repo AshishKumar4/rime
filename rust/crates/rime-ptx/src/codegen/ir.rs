@@ -631,6 +631,8 @@ pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u
 /// ready for `ptxas` assembly and `.nv.info` zero-spill audit.
 #[derive(Debug, Clone)]
 pub struct GeneratedKernel {
+    /// `.visible .entry` symbol of the module's one kernel.
+    pub symbol: String,
     pub plan: crate::codegen::legalize::LegalizedIsaPlan,
     pub smem_bytes: u32,
     pub tmem_columns: u32,

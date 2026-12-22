@@ -10,10 +10,12 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::EmitError;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    GateActivation, RowCacheTier, RowChainReduce, RowChainSpec, RowHardwareFacts, RowSpecError,
+    GateActivation, RowCacheTier, RowChainReduce, RowChainSpec, RowSpecError,
     validate_row_chain_spec,
 };
 use crate::codegen::rows::primitives::{
@@ -261,8 +263,8 @@ pub fn emit_row_chain_ptx(
     spec: RowChainSpec,
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
-) -> Result<GeneratedKernel, RowSpecError> {
-    let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_row_chain_ptx_with_facts(spec, pre_ops, post_ops, facts)
 }
 
@@ -271,8 +273,8 @@ pub fn emit_row_chain_ptx_with_facts(
     spec: RowChainSpec,
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
-    facts: RowHardwareFacts,
-) -> Result<GeneratedKernel, RowSpecError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let plan = validate_row_chain_spec(spec, facts)?;
     validate_row_chain_ops(pre_ops, post_ops, spec)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");

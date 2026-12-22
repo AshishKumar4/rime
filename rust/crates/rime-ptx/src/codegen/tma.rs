@@ -340,8 +340,6 @@ pub enum TmaSpecError {
     InterleaveB32RequiresSwizzleB32,
     GlobalAddressMisaligned { required_align: u64 },
     NonCanonicalUnusedSlot { dim_idx: u32 },
-    BindingArgOutOfBounds { arg_index: u8, expected_args: u8 },
-    BindingRetOutOfBounds { ret_index: u8, expected_rets: u8 },
     ArithmeticOverflow,
 }
 
@@ -1104,60 +1102,6 @@ pub fn decode_param_bindings(bytes: &[u8]) -> Result<Vec<KernelParamBinding>, Tm
     Ok(out)
 }
 
-/// Validates all buffer indices and TMA hardware invariants once at `INSTANTIATE` time.
-pub fn validate_param_bindings(
-    bindings: &[KernelParamBinding],
-    target: TargetSm,
-    expected_args: u8,
-    expected_rets: u8,
-) -> Result<(), TmaSpecError> {
-    let mut i = 0usize;
-    while i < bindings.len() {
-        match bindings[i] {
-            KernelParamBinding::DeviceArg(idx) => {
-                if idx >= expected_args {
-                    return Err(TmaSpecError::BindingArgOutOfBounds {
-                        arg_index: idx,
-                        expected_args,
-                    });
-                }
-            }
-            KernelParamBinding::DeviceRet(idx) => {
-                if idx >= expected_rets {
-                    return Err(TmaSpecError::BindingRetOutOfBounds {
-                        ret_index: idx,
-                        expected_rets,
-                    });
-                }
-            }
-            KernelParamBinding::TmaInput { arg_index, ref spec } => {
-                if arg_index >= expected_args {
-                    return Err(TmaSpecError::BindingArgOutOfBounds {
-                        arg_index,
-                        expected_args,
-                    });
-                }
-                validate_tma_tiled_spec(spec, target, None)?;
-            }
-            KernelParamBinding::TmaOutput { ret_index, ref spec } => {
-                if ret_index >= expected_rets {
-                    return Err(TmaSpecError::BindingRetOutOfBounds {
-                        ret_index,
-                        expected_rets,
-                    });
-                }
-                validate_tma_tiled_spec(spec, target, None)?;
-            }
-            KernelParamBinding::ScalarU32(_)
-            | KernelParamBinding::ScalarU64(_)
-            | KernelParamBinding::ScalarF32Bits(_)
-            | KernelParamBinding::ScalarF64Bits(_) => {}
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
 /// Canonical XLA operand/result primitive dtype for Stage 4 buffer contract validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -1206,11 +1150,6 @@ impl BufferDType {
             Self::F32 | Self::S32 | Self::U32 => 4,
             Self::F64 | Self::S64 | Self::U64 => 8,
         }
-    }
-
-    #[inline]
-    pub const fn matches_tma_dtype(self, tma: TmaDataType) -> bool {
-        self.logical_elems_per_storage(tma).is_some()
     }
 
     /// Logical elements per storage element when a buffer of `self` is loaded via `tma`:
@@ -1288,30 +1227,6 @@ impl BufferContract {
             numel.checked_mul(self.dtype.element_bytes())
         }
     }
-}
-
-/// Exact byte extent from `global_address` to the end of the last element addressable by `spec`.
-pub fn tma_accessed_span_bytes(spec: &TmaTiledSpec) -> Option<u64> {
-    if spec.rank == 0 || (spec.rank as usize) > TMA_MAX_RANK {
-        return None;
-    }
-    let rank = spec.rank as usize;
-    let mut d = 0usize;
-    while d < rank {
-        if spec.global_dim[d] == 0 {
-            return None;
-        }
-        d += 1;
-    }
-    let mut span = spec.data_type.inner_extent_bytes(spec.global_dim[0]).ok()?;
-    let mut s = 0usize;
-    while s + 1 < rank {
-        let step_count = spec.global_dim[s + 1] - 1;
-        let outer = step_count.checked_mul(spec.global_stride_bytes[s])?;
-        span = span.checked_add(outer)?;
-        s += 1;
-    }
-    Some(span)
 }
 
 /// Encodes `(arg_contracts, ret_contracts)` into canonical fixed-width little-endian wire bytes.
@@ -1401,99 +1316,6 @@ pub fn decode_buffer_contracts(
         rets.push(decode_one(&mut pos)?);
     }
     Ok((args, rets))
-}
-
-/// Validates all Stage 4 bindings against target hardware AND reconciles every TMA descriptor's
-/// dtype and accessed byte span against its contracted XLA operand/result buffer.
-pub fn reconcile_bindings_with_contracts(
-    bindings: &[KernelParamBinding],
-    target: TargetSm,
-    arg_contracts: &[BufferContract],
-    ret_contracts: &[BufferContract],
-) -> Result<(), String> {
-    if arg_contracts.len() > u8::MAX as usize || ret_contracts.len() > u8::MAX as usize {
-        return Err("buffer contract count exceeds u8::MAX".to_string());
-    }
-    validate_param_bindings(
-        bindings,
-        target,
-        arg_contracts.len() as u8,
-        ret_contracts.len() as u8,
-    )
-    .map_err(|e| format!("illegal Stage 4 param bindings for {target}: {e:?}"))?;
-
-    for b in bindings {
-        let (label, contract, spec) = match *b {
-            KernelParamBinding::TmaInput { arg_index, spec } => {
-                ("TmaInput", &arg_contracts[arg_index as usize], spec)
-            }
-            KernelParamBinding::TmaOutput { ret_index, spec } => {
-                ("TmaOutput", &ret_contracts[ret_index as usize], spec)
-            }
-            _ => continue,
-        };
-        let rank = contract.rank as usize;
-        if spec.rank as usize != rank || !(2..=4).contains(&rank) {
-            return Err(format!(
-                "{label} TMA rank {} mismatches row-major buffer contract rank {rank}",
-                spec.rank
-            ));
-        }
-        let Some(expected_inner) = contract
-            .dtype
-            .tma_inner_extent(contract.dims[rank - 1], spec.data_type)
-        else {
-            return Err(format!(
-                "{label} dtype/extent mismatch: buffer is {:?} (inner={}), TMA spec is {:?}",
-                contract.dtype,
-                contract.dims[rank - 1],
-                spec.data_type
-            ));
-        };
-        if spec.global_dim[0] != expected_inner {
-            return Err(format!(
-                "{label} TMA global_dim[0]={} != expected inner extent {expected_inner} (storage={})",
-                spec.global_dim[0],
-                contract.dims[rank - 1]
-            ));
-        }
-        for d in 1..rank {
-            let expected = contract.dims[rank - 1 - d];
-            if spec.global_dim[d] != expected {
-                return Err(format!(
-                    "{label} TMA global_dim[{d}]={} != buffer dim[{}]={expected}",
-                    spec.global_dim[d],
-                    rank - 1 - d
-                ));
-            }
-        }
-        let mut expected_stride = spec
-            .data_type
-            .inner_extent_bytes(expected_inner)
-            .map_err(|e| format!("{label} inner extent bytes invalid: {e:?}"))?;
-        for s in 0..(rank - 1) {
-            if spec.global_stride_bytes[s] != expected_stride {
-                return Err(format!(
-                    "{label} TMA global_stride_bytes[{s}]={} B != row-major buffer stride {expected_stride} B",
-                    spec.global_stride_bytes[s]
-                ));
-            }
-            expected_stride = expected_stride
-                .checked_mul(spec.global_dim[s + 1])
-                .ok_or_else(|| format!("{label} TMA outer stride overflow"))?;
-        }
-        let buf_bytes = contract
-            .checked_byte_len()
-            .ok_or_else(|| format!("{label} buffer byte length overflow"))?;
-        let tma_bytes = tma_accessed_span_bytes(&spec)
-            .ok_or_else(|| format!("{label} TMA accessed byte span overflow"))?;
-        if tma_bytes != buf_bytes {
-            return Err(format!(
-                "{label} TMA span ({tma_bytes} B) != buffer allocation ({buf_bytes} B)"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Validates that an inner TMA row of `inner_elems` elements of `dtype` is hardware-legal for
@@ -1967,14 +1789,6 @@ mod tests {
         );
 
         let bindings = tma_gemm_bindings(a, b, 32, 4096);
-        validate_param_bindings(&bindings, TargetSm::Sm100a, 2, 1).unwrap();
-        assert_eq!(
-            validate_param_bindings(&bindings, TargetSm::Sm100a, 1, 1),
-            Err(TmaSpecError::BindingArgOutOfBounds {
-                arg_index: 1,
-                expected_args: 1,
-            })
-        );
         let encoded = encode_param_bindings(&bindings).unwrap();
         assert_eq!(decode_param_bindings(&encoded).unwrap(), bindings);
         assert_eq!(

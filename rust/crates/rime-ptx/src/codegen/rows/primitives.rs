@@ -6,12 +6,10 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
-use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxRegDecl,
-    audit_kernel_ir,
-};
-use crate::codegen::legalize::{IsaLegalityError, IsaRequest, legalize_nvidia_request};
+use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
+use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{GateActivation, RowSpecError};
 use crate::codegen::tma::BufferDType;
@@ -703,9 +701,8 @@ pub fn emit_warp_argmax_key_idx(
     }
 }
 
-/// Shared finalizer for every Stage 4 `rows` kernel: legalizes ISA request against `rime-facts`,
-/// audits structured PTX IR (`audit_kernel_ir`), emits text, and cross-checks `.visible .entry`
-/// against `formal_abi` (`verify_ptx_header_matches_abi`).
+/// Shared finalizer for every Stage 4 `rows` kernel: legalizes the ISA request against `rime-facts`
+/// and certifies the assembled kernel (`certify_kernel`).
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_row_kernel(
     target_sm: TargetSm,
@@ -719,8 +716,8 @@ pub fn finalize_row_kernel(
     extern_shared_sym: Option<String>,
     reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
-    mut formal_abi: FormalKernelAbi,
-) -> Result<GeneratedKernel, RowSpecError> {
+    formal_abi: FormalKernelAbi,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let body = normalize_ptx_body(body);
     let legalize_req = IsaRequest {
         target_sm,
@@ -754,26 +751,5 @@ pub fn finalize_row_kernel(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| RowSpecError::AuditFailed)?;
-    let module = PtxModule {
-        ptx_version: plan.ptx_version,
-        target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| RowSpecError::Legalize(IsaLegalityError::NotCudaTarget))?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| RowSpecError::AuditFailed)?;
-    Ok(GeneratedKernel {
-        plan,
-        smem_bytes,
-        tmem_columns: 0,
-        threads_per_block,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(target_sm, plan, 0, kernel, formal_abi)
 }

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmGateActivation,
     GemmHookKernelSpec, GemmHookOp, GemmOutputDType, SyrkSpec, emit_batched_gemm_ptx_with_facts,
@@ -21,13 +22,13 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
-    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
-    mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
+    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, planned_emission,
+    positive_u32_dim, wire_dtype_to_io_dtype,
     wire_dtype_to_mma_dtype,
 };
 use crate::stage4_gemm::{
-    effective_gemm_facts, epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8,
-    output_dtype_to_u8,
+    epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8, output_dtype_to_u8,
 };
 use crate::wire::{CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -335,8 +336,8 @@ impl Stage4GemmExtPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
-        let facts = effective_gemm_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
+        let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let generated = match &self.kind {
             Stage4GemmExtKind::HookEpilogue {
                 ops,
@@ -354,7 +355,7 @@ impl Stage4GemmExtPlan {
                 uses_pdl: self.uses_pdl,
             })
             .map(|(k, _)| k)
-            .map_err(|e| format!("{e:?}"))?,
+            .map_err(emit_reason)?,
             Stage4GemmExtKind::HookEpilogueVjp {
                 ops,
                 out_dtype,
@@ -371,7 +372,7 @@ impl Stage4GemmExtPlan {
                 uses_pdl: self.uses_pdl,
             })
             .map(|(k, _)| k)
-            .map_err(|e| format!("{e:?}"))?,
+            .map_err(emit_reason)?,
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
@@ -392,7 +393,7 @@ impl Stage4GemmExtPlan {
                 },
                 facts,
             )
-            .map_err(|e| format!("{e:?}"))?,
+            .map_err(emit_reason)?,
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
                 output_dtype,
@@ -415,7 +416,7 @@ impl Stage4GemmExtPlan {
                 },
                 facts,
             )
-            .map_err(|e| format!("{e:?}"))?,
+            .map_err(emit_reason)?,
             Stage4GemmExtKind::BatchedGemm {
                 dtype,
                 output_dtype,
@@ -442,9 +443,9 @@ impl Stage4GemmExtPlan {
                 },
                 facts,
             )
-            .map_err(|e| format!("{e:?}"))?,
+            .map_err(emit_reason)?,
         };
-        EmittedStage4Kernel::from_generated(generated, self.composite_name())
+        Ok(EmittedStage4Kernel::from_generated(generated))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -1014,14 +1015,9 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match plan.emit_kernel() {
-        Ok(k) => k,
-        Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
-                "Stage 5.4 {} kernel rejected: {reason}",
-                plan.composite_name()
-            )));
-        }
+    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
+        Ok(kernel) => kernel,
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let output_aliases = if req.has_inplace_accumulator {
         let Some(rule) = emitted
@@ -1060,12 +1056,9 @@ pub fn compile_stage4_gemm_ext_kernel(
 ) -> Result<CompileKernelResponse, XlaError> {
     let plan = Stage4GemmExtPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
-    let emitted = plan.emit_kernel().map_err(|reason| {
-        XlaError::Verification(format!(
-            "Stage 5.4 {} PTX emission failed: {reason}",
-            plan.composite_name()
-        ))
-    })?;
+    let emitted = plan
+        .emit_kernel()
+        .map_err(|err| emission_failure(plan.composite_name(), err))?;
     finalize_stage4_compile(
         req,
         target_sm,

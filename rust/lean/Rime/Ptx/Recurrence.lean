@@ -338,7 +338,7 @@ positive channels, PDL legality, and warp-aligned threads `∈ {128, 256}` withi
 @[step]
 theorem validate_conv1d_spec_sound
     (kernel_width channels : Std.U32) (uses_pdl : Bool)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.recurrence.plan.validate_conv1d_spec kernel_width channels uses_pdl facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1618,7 +1618,7 @@ theorem derive_chunked_recurrence_resources_spec
             fun _ hnd => absurd hpkd hnd⟩
 
 /-- Bundled invariants of a certified chunked recurrence candidate `(res, k_swz, v_swz)`. -/
-def ChunkedCandOk (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage) (decay : codegen.recurrence.DecayKind)
     (dtype : codegen.ir.MmaDType) (c dk vb stages : Std.U32)
     (res : codegen.recurrence.plan.ChunkedRecurrenceResources)
@@ -1642,7 +1642,7 @@ def ChunkedCandOk (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
 
 @[step]
 private theorem try_chunked_candidate_spec
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig)
     (hfam : cfg.family = facts.family) :
     codegen.recurrence.plan.try_chunked_candidate facts cfg ⦃ r =>
@@ -1748,7 +1748,7 @@ private theorem try_chunked_candidate_spec
 @[step]
 private theorem try_vb_divisor_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (base_cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (vb : Std.U32)
     (hfam : base_cfg.family = facts.family) :
     codegen.recurrence.plan.try_vb_divisor req facts base_cfg vb ⦃ r =>
@@ -1779,7 +1779,7 @@ private theorem try_vb_divisor_spec
 @[step]
 private theorem pick_chunked_vb_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage) (chunk_size stages : Std.U32) :
     codegen.recurrence.plan.pick_chunked_vb req facts stage chunk_size stages ⦃ r =>
       match r with
@@ -1856,7 +1856,7 @@ private theorem pick_chunked_vb_spec
 @[step]
 private theorem try_chunk_divisor_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage) (stages c : Std.U32) :
     codegen.recurrence.plan.try_chunk_divisor req facts stage stages c ⦃ r =>
       match r with
@@ -1885,7 +1885,7 @@ private theorem try_chunk_divisor_spec
 @[step]
 private theorem pick_chunked_for_stages_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage) (stages : Std.U32) :
     codegen.recurrence.plan.pick_chunked_for_stages req facts stage stages ⦃ r =>
       match r with
@@ -1920,7 +1920,7 @@ private theorem pick_chunked_for_stages_spec
 /-- End-to-end certified invariants of `RecurrenceLaunchPlan` across all 10 recurrence & conv1d kinds. -/
 def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) : Prop :=
+    (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   p.family = facts.family ∧
   p.chunk_size.val > 0 ∧ p.key_dim.val > 0 ∧ p.value_block.val > 0 ∧
   1 ≤ p.stages.val ∧ p.stages.val ≤ 8 ∧
@@ -2084,7 +2084,7 @@ private theorem check_conv1d_caps_spec
 
 private theorem plan_conv1d_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (hkind : req.kind = .DepthwiseConv1dFwd ∨ req.kind = .DepthwiseConv1dBwd) :
     codegen.recurrence.plan.plan_conv1d req facts ⦃ r =>
       match r with
@@ -2174,7 +2174,7 @@ private theorem step_or_bwd_state_ok_spec
 set_option maxHeartbeats 400000 in
 private theorem plan_step_or_bwd_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (hkind : req.kind = .RecurrentStep ∨ req.kind = .RecurrentStepPool ∨ req.kind = .RecurrentBackward)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true) :
     codegen.recurrence.plan.plan_step_or_bwd req facts ⦃ r =>
@@ -2474,7 +2474,7 @@ private theorem plan_step_or_bwd_spec
 
 private theorem plan_chunked_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage)
     (hmatch : (stage = .IntraChunkSolve ∧ req.kind = .ChunkIntra) ∨
               (stage = .InterChunkState ∧ req.kind = .ChunkState) ∨
@@ -2859,7 +2859,7 @@ theorem derive_chunk_bwd_smem_layout_spec
 @[step]
 private theorem try_chunk_bwd_vb_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_wy_key : Bool) (chunk_size vb : Std.U32) :
     codegen.recurrence.plan.try_chunk_bwd_vb req facts is_wy_key chunk_size vb ⦃ r =>
       match r with
@@ -2949,7 +2949,7 @@ private theorem try_chunk_bwd_vb_spec
 @[step]
 private theorem pick_chunk_bwd_vb_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_wy_key : Bool) (chunk_size : Std.U32) :
     codegen.recurrence.plan.pick_chunk_bwd_vb req facts is_wy_key chunk_size ⦃ r =>
       match r with
@@ -2988,7 +2988,7 @@ private theorem pick_chunk_bwd_vb_spec
 set_option maxHeartbeats 600000 in
 private theorem plan_chunk_bwd_core_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_wy_key : Bool) (md : codegen.ir.MmaDType)
     (hmd : md = req.dtype)
     (hbf16 : req.dtype = .Bf16 ∨ req.dtype = .F16)
@@ -3210,7 +3210,7 @@ private theorem plan_chunk_bwd_core_spec
 
 private theorem plan_chunk_bwd_spec
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_wy_key : Bool)
     (hmatch : (is_wy_key = false ∧ req.kind = .ChunkBwdDqDh) ∨ (is_wy_key = true ∧ req.kind = .ChunkBwdWyKey))
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true) :
@@ -3277,7 +3277,7 @@ bounds, forked state-pool decode legality, option scope, thread, stage, and PDL 
 `RecurrencePlanOk`. -/
 theorem derive_recurrence_plan_sound
     (req : codegen.recurrence.plan.RecurrencePlanRequest)
-    (facts : codegen.recurrence.plan.RecurrenceHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.recurrence.plan.derive_recurrence_plan req facts ⦃ r =>
       match r with
       | .Err _ => True

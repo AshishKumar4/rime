@@ -11,12 +11,13 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::plan::GemmPlanError;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl,
-    PtxType, audit_kernel_ir,
+    GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
+    PtxType,
 };
 use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
 use crate::codegen::reduction::ReductionIoDType;
@@ -777,7 +778,7 @@ fn hook_chain_tag(ops: &[GemmHookOp]) -> String {
 /// `acc0[M, N]` (and optional `acc1[M, N]` for `GatedMul`) + `num_sides` side buffers -> `out[M, N]`.
 pub fn emit_gemm_hook_epilogue_ptx(
     spec: &GemmHookKernelSpec,
-) -> Result<(GeneratedKernel, DerivedEpilogueVjp), GemmPlanError> {
+) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
     let side_specs = derive_hook_side_specs(&spec.ops, spec.num_sides)?;
     let vjp = derive_epilogue_vjp(&spec.ops, spec.out_dtype, spec.cotangent_dtype)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -859,7 +860,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -994,29 +995,9 @@ pub fn emit_gemm_hook_epilogue_ptx(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok((
-        GeneratedKernel {
-            plan: isa_plan,
-            smem_bytes: 0,
-            tmem_columns: 0,
-            threads_per_block: threads,
-            uses_tma: false,
-            formal_abi,
-            module,
-            ptx_text,
-        },
-        vjp,
-    ))
+    let generated =
+        certify_kernel::<GemmPlanError>(spec.target_sm, isa_plan, 0, kernel, formal_abi)?;
+    Ok((generated, vjp))
 }
 
 /// Emits the symbolically derived reverse-mode VJP kernel for any [`GemmHookKernelSpec`], taking
@@ -1024,7 +1005,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
 /// `d_acc0[M, N]` (and `d_acc1[M, N]` for `GatedMul`).
 pub fn emit_gemm_hook_epilogue_vjp_ptx(
     spec: &GemmHookKernelSpec,
-) -> Result<(GeneratedKernel, DerivedEpilogueVjp), GemmPlanError> {
+) -> Result<(GeneratedKernel, DerivedEpilogueVjp), EmitError<GemmPlanError>> {
     let side_specs = derive_hook_side_specs(&spec.ops, spec.num_sides)?;
     let vjp = derive_epilogue_vjp(&spec.ops, spec.out_dtype, spec.cotangent_dtype)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -1125,7 +1106,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -1299,27 +1280,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    Ok((
-        GeneratedKernel {
-            plan: isa_plan,
-            smem_bytes: 0,
-            tmem_columns: 0,
-            threads_per_block: threads,
-            uses_tma: false,
-            formal_abi,
-            module,
-            ptx_text,
-        },
-        vjp,
-    ))
+    let generated =
+        certify_kernel::<GemmPlanError>(spec.target_sm, isa_plan, 0, kernel, formal_abi)?;
+    Ok((generated, vjp))
 }

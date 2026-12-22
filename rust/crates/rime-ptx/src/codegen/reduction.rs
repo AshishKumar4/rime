@@ -10,9 +10,10 @@
 
 use rime_facts::TargetSm;
 
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, align_up, audit_kernel_ir,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
+    PtxType, align_up,
 };
 use crate::codegen::legalize::{IsaLegalityError, IsaRequest, legalize_nvidia_request};
 use crate::codegen::rows::primitives::{
@@ -118,7 +119,6 @@ pub enum ReductionSpecError {
     EpilogueUnsupportedForScalarReduction,
     Fp8QuantizeRequiresSm89OrNewer,
     Legalize(IsaLegalityError),
-    AuditFailed,
 }
 
 /// Validated reduction launch layout derived deterministically from `ReductionSpec`.
@@ -171,7 +171,7 @@ pub const fn validate_reduction_spec(
 }
 
 /// Emits one complete certified PTX row/block reduction kernel across ALL NVIDIA SMs.
-pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, ReductionSpecError> {
+pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, EmitError<ReductionSpecError>> {
     let layout = validate_reduction_spec(spec)?;
     let legalize_req = IsaRequest {
         target_sm: spec.target_sm,
@@ -762,39 +762,13 @@ pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, Red
         body,
     };
 
-    audit_kernel_ir(&kernel).map_err(|_| ReductionSpecError::AuditFailed)?;
-    let module = PtxModule {
-        ptx_version: plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| ReductionSpecError::Legalize(IsaLegalityError::NotCudaTarget))?;
-    let ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
-    let formal_abi = build_reduction_formal_abi(spec, layout, ptx_blake3);
-    crate::codegen::abi::verify_ptx_header_matches_abi(
-        &ptx_text,
-        &module.kernels[0].name,
-        &formal_abi,
-    )
-    .map_err(|_| ReductionSpecError::AuditFailed)?;
-    Ok(GeneratedKernel {
-        plan,
-        smem_bytes: layout.smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: layout.threads_per_block,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    let formal_abi = build_reduction_formal_abi(spec, layout);
+    certify_kernel(spec.target_sm, plan, 0, kernel, formal_abi)
 }
 
 fn build_reduction_formal_abi(
     spec: ReductionSpec,
     layout: ReductionLayout,
-    ptx_blake3: [u8; 32],
 ) -> crate::codegen::abi::FormalKernelAbi {
     use crate::codegen::abi::{
         DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -918,7 +892,7 @@ fn build_reduction_formal_abi(
     ],
     smem_bytes: layout.smem_bytes,
     subbyte_fp4: false,
-    ptx_blake3, }
+    ptx_blake3: [0u8; 32], }
 }
 
 fn emit_epilogue_and_store(
@@ -1050,7 +1024,7 @@ mod tests {
             threads_per_block: 256,
             row_width_hint: 2048,
         });
-        assert_eq!(fp8_sm80.unwrap_err(), ReductionSpecError::Fp8QuantizeRequiresSm89OrNewer);
+        assert_eq!(fp8_sm80.unwrap_err(), ReductionSpecError::Fp8QuantizeRequiresSm89OrNewer.into());
 
         let fp8_sm100 = emit_reduction_kernel(ReductionSpec {
             target_sm: TargetSm::Sm100a,

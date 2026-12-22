@@ -548,7 +548,7 @@ prefill tile constraints, Blackwell TMEM sufficiency, and exact layout-size SMEM
 bounds covering every emitted scratch, Q, KV-stage, P, and dS allocation. -/
 def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts) : Prop :=
+    (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   p.family = facts.family ∧
   p.head_dim = req.head_dim ∧ p.value_dim = req.value_dim ∧
   p.head_dim.val > 0 ∧ p.value_dim.val > 0 ∧
@@ -644,7 +644,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
 @[step]
 private theorem check_attention_request_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.attention.plan.check_attention_request req facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1672,7 +1672,7 @@ private theorem derive_prefill_resources_spec
                   exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
 
 private def PrefillCandOk
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (dtype : codegen.ir.MmaDType)
     (block_q block_kv head_dim stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
@@ -1689,7 +1689,7 @@ private def PrefillCandOk
 
 @[step]
 private theorem try_prefill_candidate_spec
-    (facts : codegen.attention.plan.AttentionHardwareFacts) (is_bwd : Bool)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (block_q block_kv head_dim stages : Std.U32) :
     codegen.attention.plan.try_prefill_candidate facts is_bwd dtype block_q block_kv head_dim stages ⦃ r =>
       match r with
@@ -1724,7 +1724,7 @@ private theorem try_prefill_candidate_spec
 @[step]
 private theorem pick_prefill_kv_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts) (is_bwd : Bool)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (block_q stages : Std.U32) :
     codegen.attention.plan.pick_prefill_kv req facts is_bwd block_q stages ⦃ r =>
       match r with
@@ -1761,7 +1761,7 @@ private theorem pick_prefill_kv_spec
 @[step]
 private theorem pick_prefill_for_stages_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts) (is_bwd : Bool) (stages : Std.U32) :
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (stages : Std.U32) :
     codegen.attention.plan.pick_prefill_for_stages req facts is_bwd stages ⦃ r =>
       match r with
       | .Err _ => True
@@ -1794,7 +1794,7 @@ private theorem pick_prefill_for_stages_spec
           | .Err _ => True
           | .Ok t => PrefillCandOk facts is_bwd req.dtype t.1 t.2.1 req.head_dim stages t.2.2 ⦄ := by
       intro nif hnif
-      have hfeq : ({ facts with family := nif } : codegen.attention.plan.AttentionHardwareFacts) = facts := by
+      have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
         cases facts; cases hnif; rfl
       rw [hfeq]
       step as ⟨r, hr⟩
@@ -1823,7 +1823,7 @@ private theorem pick_prefill_for_stages_spec
           | .Err _ => True
           | .Ok t => PrefillCandOk facts false req.dtype t.1 t.2.1 req.head_dim stages t.2.2 ⦄ := by
       intro nif hnif
-      have hfeq : ({ facts with family := nif } : codegen.attention.plan.AttentionHardwareFacts) = facts := by
+      have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
         cases facts; cases hnif; rfl
       rw [hfeq]
       step as ⟨r, hr⟩
@@ -1943,7 +1943,7 @@ private theorem check_prefill_caps_spec
 @[step]
 private theorem try_decode_tensor_core_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (gqa_ratio block_kv : Std.U32) :
     codegen.attention.plan.try_decode_tensor_core req facts gqa_ratio block_kv ⦃ o =>
       match o with
@@ -2196,7 +2196,7 @@ private theorem decode_default_block_kv_spec (page_size : Std.U32) (prefer_64 : 
 @[step]
 private theorem try_decode_tc_aligned_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (gqa_ratio block_kv : Std.U32) :
     codegen.attention.plan.try_decode_tc_aligned req facts gqa_ratio block_kv ⦃ o =>
       match o with
@@ -2230,7 +2230,7 @@ private theorem try_decode_tc_aligned_spec
 @[step]
 private theorem pick_decode_tc_candidate_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (gqa_ratio default_block_kv : Std.U32)
     (prefer_64 : Bool) :
     codegen.attention.plan.pick_decode_tc_candidate req facts gqa_ratio default_block_kv prefer_64 ⦃ o =>
@@ -2532,7 +2532,7 @@ private theorem qsa_allows_auto_tc_spec (req : codegen.attention.plan.AttentionP
 @[step]
 private theorem try_qsa_tensor_core_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (block_q block_kv : Std.U32) :
     codegen.attention.plan.try_qsa_tensor_core req facts is_bwd block_q block_kv ⦃ o =>
       match o with
@@ -2718,7 +2718,7 @@ private theorem try_qsa_tensor_core_spec
 @[step]
 private theorem pick_qsa_tc_for_bq_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (bq : Std.U32) :
     codegen.attention.plan.pick_qsa_tc_for_bq req facts is_bwd bq ⦃ o =>
       match o with
@@ -2769,7 +2769,7 @@ private theorem pick_qsa_tc_for_bq_spec
 @[step]
 private theorem pick_qsa_tc_tile_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) :
     codegen.attention.plan.pick_qsa_tc_tile req facts is_bwd ⦃ o =>
       match o with
@@ -2804,7 +2804,7 @@ private theorem pick_qsa_tc_tile_spec
     apply attn_spec_bind_prod2 hfam
     intro nif is_blackwell_dc hnif
     dsimp only at hnif
-    have hfacts_eq : ({ facts with family := nif } : codegen.attention.plan.AttentionHardwareFacts) = facts := by
+    have hfacts_eq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
       cases facts; cases hnif; rfl
     rw [hfacts_eq]
     cases is_blackwell_dc
@@ -2856,7 +2856,7 @@ private theorem pick_qsa_tc_tile_spec
 
 private theorem plan_attention_decode_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (gqa : Std.U32)
     (hkind : req.kind = .DecodeSplitKv ∨ req.kind = .DecodeMerge ∨ req.kind = .DecodeDirect)
     (hsq_pos : req.seq_q.val > 0)
@@ -2942,7 +2942,7 @@ private theorem plan_attention_decode_spec
       have htp_le : 128 ≤ facts.max_threads_per_block.val := by scalar_tac
       have hreq_eq : ({ req with kind := ask, dtype := md } : codegen.attention.plan.AttentionPlanRequest) = req := by
         cases req; cases hask; cases hmd; rfl
-      have hfacts_eq : ({ facts with family := nif } : codegen.attention.plan.AttentionHardwareFacts) = facts := by
+      have hfacts_eq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
         cases facts; cases hnif; rfl
       have hnot_qsa_f : req.kind ≠ .QsaForward := by rcases hkind with h | h | h <;> simp [h]
       have hnot_qsa_b : req.kind ≠ .QsaBackward := by rcases hkind with h | h | h <;> simp [h]
@@ -3144,7 +3144,7 @@ private theorem plan_attention_decode_spec
 
 private theorem plan_attention_qsa_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (gqa : Std.U32)
     (hkind : req.kind = .QsaForward ∨ req.kind = .QsaBackward)
     (hhd_pos : req.head_dim.val > 0) (hvd_pos : req.value_dim.val > 0)
@@ -3319,7 +3319,7 @@ private theorem plan_attention_qsa_spec
 
 private theorem plan_attention_prefill_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (gqa : Std.U32)
     (hkind : req.kind = .PrefillForward ∨ req.kind = .PrefillBackward)
     (hhd_pos : req.head_dim.val > 0) (hvd_pos : req.value_dim.val > 0)
@@ -3495,7 +3495,7 @@ tensor-core QSA, CUDA grid, per-family tile legality, thread, layout-size SMEM l
 stage, and PDL invariant in `AttentionPlanOk`. -/
 theorem derive_attention_plan_sound
     (req : codegen.attention.plan.AttentionPlanRequest)
-    (facts : codegen.attention.plan.AttentionHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.attention.plan.derive_attention_plan req facts ⦃ r =>
       match r with
       | .Err _ => True

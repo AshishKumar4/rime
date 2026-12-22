@@ -3,13 +3,12 @@
 //!
 //! Derives warp counts (`ROW_SHARE = 40` ungated sizing), single-load SMEM staging budgets,
 //! persistent backward partial-row CTA counts, Sinkhorn register checkpoint intervals, and ISA
-//! legality directly from `RowHardwareFacts` (sourced from `rime-facts`). Zero static width caps.
+//! legality directly from `NvidiaTargetFacts` (sourced from `rime-facts`). Zero static width caps.
 
 use rime_facts::TargetSm;
-use rime_facts::catalog::target_by_generation;
 
-use crate::codegen::ir::{MmaDType, align_up, checked_align_up};
-use crate::codegen::legalize::{IsaLegalityError, dtype_supported_on, isa_family_for};
+use crate::codegen::ir::{align_up, checked_align_up};
+use crate::codegen::legalize::{IsaLegalityError, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 
 /// Maximum per-thread elements for 2-warp ungated row walks (`ROW_SHARE = 40`:
@@ -23,64 +22,6 @@ pub const SINKHORN_WORKING_MATRICES: u32 = 5;
 pub const MAX_FUSED_STREAMS: u32 = 16;
 /// Maximum Sinkhorn square matrix dimension (`H <= 8` -> 64 elements/matrix).
 pub const MAX_SINKHORN_DIM: u32 = 8;
-
-/// Plain `Copy` hardware envelope extracted once from `rime-facts::catalog::TargetSpec`,
-/// keeping the certifying planner 100% Aeneas-extractable while preserving `rime-facts` as the
-/// single source of truth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowHardwareFacts {
-    pub max_smem_bytes: u32,
-    pub max_threads_per_block: u32,
-    pub resident_threads: u32,
-    pub thread_registers: u32,
-    pub block_registers: u32,
-    pub multiprocessors: u32,
-    pub supports_pdl: bool,
-    pub supports_fp8: bool,
-    pub supports_fp4: bool,
-}
-
-impl RowHardwareFacts {
-    /// Resolves `sm` from `rime-facts`' single catalog (no duplicated SMEM/register tables).
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let _ = isa_family_for(sm)?;
-        let gen_name = match sm {
-            TargetSm::Sm80 => "sm80",
-            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
-            TargetSm::Sm89 => "sm89",
-            TargetSm::Sm90a => "sm90",
-            TargetSm::Sm100a => "sm100",
-            TargetSm::Sm103a => "sm103",
-            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
-            _ => return Err(IsaLegalityError::NotCudaTarget),
-        };
-        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
-        let arch = spec.architecture();
-        let max_smem_bytes = spec.shared_budget().clamp(0, u32::MAX as i64) as u32;
-        let (max_threads_per_block, resident_threads, thread_registers, block_registers) =
-            match arch.multiprocessor {
-                Some(mp) => (
-                    mp.block_threads.clamp(32, 1024) as u32,
-                    mp.resident_threads.max(mp.block_threads).clamp(32, 4096) as u32,
-                    mp.thread_registers.clamp(32, 255) as u32,
-                    mp.block_registers.clamp(1024, 65536) as u32,
-                ),
-                None => (1024, 1536, 255, 65536),
-            };
-        let multiprocessors = spec.multiprocessors.map_or(1, |n| n.get()).clamp(1, 4096);
-        Ok(Self {
-            max_smem_bytes,
-            max_threads_per_block,
-            resident_threads,
-            thread_registers,
-            block_registers,
-            multiprocessors,
-            supports_pdl: arch.legality.dependent_launch,
-            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
-            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
-        })
-    }
-}
 
 /// Single-load row caching tier derived from hardware SMEM budget and row width hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +75,6 @@ pub enum RowSpecError {
     InvalidBlockQuantConfig,
     InvalidChainConfig,
     Legalize(IsaLegalityError),
-    AuditFailed,
 }
 
 /// Norm algorithm variant in the unified Stage 4 `rows` norm family.
@@ -461,7 +401,7 @@ pub const fn derive_row_warps(
     width_hint: u32,
     gated: bool,
     requested_threads: u32,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<u32, RowSpecError> {
     if requested_threads > 0 {
         if !requested_threads.is_multiple_of(32) {
@@ -512,7 +452,7 @@ pub const fn derive_row_launch_plan(
     staged_rows_count: u32,
     gated: bool,
     requested_threads: u32,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     let warps = match derive_row_warps(width_hint, gated, requested_threads, facts) {
         Ok(w) => w,
@@ -567,7 +507,7 @@ pub const fn derive_persistent_ctas(
     rows: u32,
     warps: u32,
     period: u32,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<u32, RowSpecError> {
     if rows == 0 {
         Err(RowSpecError::ZeroRows)
@@ -627,7 +567,7 @@ pub const fn derive_sinkhorn_plan(
     iters: u32,
     backward: bool,
     warps: u32,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<SinkhornPlan, RowSpecError> {
     if dim == 0 || dim > MAX_SINKHORN_DIM {
         return Err(RowSpecError::InvalidSinkhornDim);
@@ -705,7 +645,7 @@ const fn norm_stage_rows_count(gate_form: GateForm, io_dtype: ReductionIoDType) 
 /// Certifies `RowNormSpec` against `facts` and derives its exact launch & SMEM plan (Aeneas-clean).
 pub const fn validate_row_norm_spec(
     spec: RowNormSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -737,7 +677,7 @@ pub const fn validate_row_norm_spec(
 /// Certifies `SwigluSpec` against `facts` and derives its exact launch plan (Aeneas-clean).
 pub const fn validate_swiglu_spec(
     spec: SwigluSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -754,7 +694,7 @@ pub const fn validate_swiglu_spec(
 /// Certifies `MhcCollapsedNormSpec` against `facts` and derives its launch plan (Aeneas-clean).
 pub const fn validate_mhc_collapsed_spec(
     spec: MhcCollapsedNormSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -776,7 +716,7 @@ pub const fn validate_mhc_collapsed_spec(
 /// Certifies `MhcStreamMixSpec` against `facts` and derives its launch plan (Aeneas-clean).
 pub const fn validate_mhc_stream_mix_spec(
     spec: MhcStreamMixSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -795,7 +735,7 @@ pub const fn validate_mhc_stream_mix_spec(
 /// Certifies `SinkhornSpec` against `facts` and derives its complete SMEM workspace and checkpoint plan.
 pub const fn validate_sinkhorn_spec(
     spec: SinkhornSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<SinkhornPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -824,7 +764,7 @@ pub const fn validate_sinkhorn_spec(
 /// Certifies `MixedSourcesSpec` against `facts` and derives its launch plan (Aeneas-clean).
 pub const fn validate_mixed_sources_spec(
     spec: MixedSourcesSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -859,7 +799,7 @@ pub const fn validate_mixed_sources_spec(
 
 const fn check_block_quant_hw(
     spec: BlockQuantizeSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(), RowSpecError> {
     let bad_pdl = spec.uses_pdl && !facts.supports_pdl;
     if bad_pdl {
@@ -908,7 +848,7 @@ const fn check_block_quant_config(spec: BlockQuantizeSpec) -> Result<(), RowSpec
 
 const fn validate_block_quant_threads(
     spec: BlockQuantizeSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<u32, RowSpecError> {
     if spec.dual_orientation {
         let bad_threads = spec.threads_per_block != 0 && spec.threads_per_block != 128;
@@ -938,7 +878,7 @@ const fn validate_block_quant_threads(
 /// Certifies `BlockQuantizeSpec` against `facts` and derives `threads_per_block` (Aeneas-clean).
 pub const fn validate_block_quant_spec(
     spec: BlockQuantizeSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<u32, RowSpecError> {
     if let Err(e) = check_block_quant_hw(spec, facts) {
         return Err(e);
@@ -957,7 +897,7 @@ const fn validate_topk_workspace_plan(
     needs_chosen_table: bool,
     uses_pdl: bool,
     requested_threads: u32,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -1029,7 +969,7 @@ const fn validate_topk_workspace_plan(
 /// Certifies `RouterSpec` against `facts` and derives its launch plan (Aeneas-clean).
 pub const fn validate_router_spec(
     spec: RouterSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     validate_topk_workspace_plan(spec.top_k, true, spec.uses_pdl, spec.threads_per_block, facts)
 }
@@ -1038,7 +978,7 @@ pub const fn validate_router_spec(
 /// Route capacity is derived directly from `facts.max_smem_bytes` (zero artificial 32-route cap).
 pub const fn validate_gather_row_spec(
     spec: GatherRowSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -1213,7 +1153,7 @@ pub struct ChunkedPrefixScanSpec {
 /// (zero artificial 8-side or 4-aux ceiling).
 pub const fn validate_row_chain_spec(
     spec: RowChainSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -1274,7 +1214,7 @@ const fn validate_topk_radix_plan(
     top_k: u32,
     uses_pdl: bool,
     requested_threads: u32,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)
@@ -1323,7 +1263,7 @@ const fn validate_topk_radix_plan(
 /// sorted indices nor values are requested, and the shared frontier workspace otherwise.
 pub const fn validate_top_k_mask_spec(
     spec: TopKMaskSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if !spec.emit_indices && !spec.emit_values {
         validate_topk_radix_plan(spec.top_k, spec.uses_pdl, spec.threads_per_block, facts)
@@ -1335,7 +1275,7 @@ pub const fn validate_top_k_mask_spec(
 /// Certifies `ChunkedPrefixScanSpec` against `facts` and derives its launch & SMEM plan (Aeneas-clean).
 pub const fn validate_chunked_prefix_scan_spec(
     spec: ChunkedPrefixScanSpec,
-    facts: RowHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RowLaunchPlan, RowSpecError> {
     if spec.uses_pdl && !facts.supports_pdl {
         Err(RowSpecError::PdlUnsupportedOnTarget)

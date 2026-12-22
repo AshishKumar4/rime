@@ -543,7 +543,7 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         } else {
             desc.cluster
         };
-        if let Err(msg) = validate_stage4_launch_against_abi(
+        if let Err(violation) = validate_stage4_launch_against_abi(
             &abi,
             bindings,
             desc.target_sm,
@@ -555,7 +555,9 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
             desc.smem_bytes,
             None,
         ) {
-            return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+            return unsafe {
+                make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &violation.to_string())
+            };
         }
         if !abi.zeroed_ret_indices.is_empty() {
             let msg = format!(
@@ -1898,15 +1900,7 @@ mod tests {
         let buf_null = XLA_FFI_Buffer { data: ptr::null_mut(), ..buf_bf16 };
         assert!(unsafe { validate_xla_buffer_against_contract(&buf_null, &contract, "arg", 1) }.is_err());
 
-        // Buffer contract wire roundtrip + TMA span overrun rejection.
-        let tma_spec = derive_tma_2d_plan(128, 64, true, 64, 64, TmaDataType::BFloat16, TargetSm::Sm100a)
-            .unwrap()
-            .spec;
-        let small_buf = BufferContract {
-            dtype: BufferDType::Bf16,
-            rank: 2,
-            dims: [64, 64, 0, 0],
-        };
+        // Buffer contract wire roundtrip.
         let full_buf = BufferContract {
             dtype: BufferDType::Bf16,
             rank: 2,
@@ -1916,11 +1910,6 @@ mod tests {
         let (dec_a, dec_r) = decode_buffer_contracts(&wire).unwrap();
         assert_eq!(dec_a, vec![full_buf]);
         assert_eq!(dec_r, vec![full_buf]);
-        let bindings = [KernelParamBinding::TmaInput { arg_index: 0, spec: tma_spec }];
-        assert!(rime_ptx::codegen::tma::reconcile_bindings_with_contracts(&bindings, TargetSm::Sm100a, &[full_buf], &[]).is_ok());
-        assert!(rime_ptx::codegen::tma::reconcile_bindings_with_contracts(&bindings, TargetSm::Sm100a, &[small_buf], &[]).is_err());
-        let wrong_dtype = BufferContract { dtype: BufferDType::F32, ..full_buf };
-        assert!(rime_ptx::codegen::tma::reconcile_bindings_with_contracts(&bindings, TargetSm::Sm100a, &[wrong_dtype], &[]).is_err());
 
         // FormalKernelAbi rejects binding RMSNorm `p_out` to `DeviceArg(0)`, wrong weight dtype,
         // short weight, wrong block geometry, and disallowed runtime aliasing.

@@ -247,6 +247,30 @@ impl TargetSm {
                 | Self::Sm121a
         )
     }
+
+    /// Generation key of the `catalog` entry whose hardware facts describe this target: the ONE
+    /// mapping from a compute capability to its SKU facts. `sm_87` (Orin) and `sm_121` share the
+    /// multiprocessor of `sm_86` and `sm_120`; `None` means the catalog holds no facts for the target.
+    pub const fn catalog_generation(self) -> Option<&'static str> {
+        match self {
+            Self::Sm75 => Some("sm75"),
+            Self::Sm80 => Some("sm80"),
+            Self::Sm86 | Self::Sm87 => Some("sm86"),
+            Self::Sm89 => Some("sm89"),
+            Self::Sm90 | Self::Sm90a => Some("sm90"),
+            Self::Sm100 | Self::Sm100a => Some("sm100"),
+            Self::Sm103 | Self::Sm103a => Some("sm103"),
+            Self::Sm110 | Self::Sm110a => None,
+            Self::Sm120 | Self::Sm120a | Self::Sm121 | Self::Sm121a => Some("sm120"),
+            Self::TpuV2 => Some("v2"),
+            Self::TpuV3 => Some("v3"),
+            Self::TpuV4 => Some("v4"),
+            Self::TpuV5e => Some("v5e"),
+            Self::TpuV5p => Some("v5p"),
+            Self::TpuV6e => Some("v6e"),
+            Self::Tpu7x => Some("tpu7x"),
+        }
+    }
 }
 
 impl std::fmt::Display for TargetSm {

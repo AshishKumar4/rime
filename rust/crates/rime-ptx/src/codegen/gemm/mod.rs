@@ -51,7 +51,7 @@ pub use persistent::{
 };
 pub use plan::{
     GEMM_MAX_BAND, GEMM_MAX_SPLITS, GEMM_MAX_STAGES, GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode,
-    GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
+    GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
     derive_gemm_stage_budget, derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
     derive_gemm_tma_box_mn, derive_gemv_splits, derive_planar_snake_band,
@@ -135,9 +135,10 @@ impl GemmGatherMode {
 
 use rime_facts::TargetSm;
 
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, checked_align_up,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, checked_align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
@@ -164,9 +165,6 @@ pub struct GemmCodegenSpec {
     pub uses_pdl: bool,
     pub swizzle: SwizzleMode,
 }
-
-/// Complete certified PTX artifact ready for `ptxas` assembly and `.nv.info` zero-spill audit.
-pub type GeneratedGemmKernel = GeneratedKernel;
 
 impl GemmCodegenSpec {
     /// Derives SMEM, TMEM, and thread counts mechanically from `(target_sm, tile, stages, cta_group)`.
@@ -309,12 +307,10 @@ impl GemmCodegenSpec {
 }
 
 /// Legalizes `spec` through the certifying ISA legalizer and emits native PTX for its GPU family.
-pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedGemmKernel, String> {
-    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) = spec
-        .to_isa_request()
-        .map_err(|e| format!("ISA request derivation failed: {e:?}"))?;
-    let plan = legalize_nvidia_request(req)
-        .map_err(|e| format!("ISA legality rejected {:?}: {e:?}", spec.target_sm))?;
+pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
+        spec.to_isa_request().map_err(GemmPlanError::Legalize)?;
+    let plan = legalize_nvidia_request(req).map_err(GemmPlanError::Legalize)?;
 
     let kernel = match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -327,7 +323,6 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedGemmKernel, Stri
         NvidiaIsaFamily::AmpereAdaMmaSync => build_ampere_ada_mma_kernel(spec, threads_per_block),
     };
 
-    audit_kernel_ir(&kernel)?;
     let cta_div = plan.cta_group_size;
     let local_m = spec.tile_m / cta_div;
     let local_n = spec.tile_n / cta_div;
@@ -367,33 +362,17 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedGemmKernel, Stri
         requires_tcgen05_tmem: matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem),
         requires_tma: uses_tma,
     };
-    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)?;
-    let module = PtxModule {
-        ptx_version: plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text()?;
-    let ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
+    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)
+        .map_err(EmitError::<GemmPlanError>::Internal)?;
     let formal_abi = build_gemm_formal_abi(
         spec,
         &plan,
         smem_bytes,
         threads_per_block,
         uses_tma,
-        ptx_blake3,
-    )?;
-    crate::codegen::abi::verify_ptx_header_matches_abi(&ptx_text, &spec.symbol, &formal_abi)?;
-    Ok(GeneratedGemmKernel {
-        plan,
-        smem_bytes,
-        tmem_columns,
-        threads_per_block,
-        uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    )
+    .map_err(EmitError::<GemmPlanError>::Internal)?;
+    certify_kernel(spec.target_sm, plan, tmem_columns, kernel, formal_abi)
 }
 
 fn build_gemm_formal_abi(
@@ -402,7 +381,6 @@ fn build_gemm_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
-    ptx_blake3: [u8; 32],
 ) -> Result<crate::codegen::abi::FormalKernelAbi, String> {
     use crate::codegen::abi::{
         DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -507,7 +485,7 @@ fn build_gemm_formal_abi(
     ],
     smem_bytes,
     subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-    ptx_blake3, })
+    ptx_blake3: [0u8; 32], })
 }
 
 /// Emits contiguous swizzle-atom 2D TMA loads for both A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
@@ -1836,6 +1814,8 @@ fn build_ampere_ada_mma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::ir::PtxModule;
+    use crate::codegen::legalize::NvidiaTargetFacts;
 
     #[test]
     fn emits_all_four_nvidia_families_cleanly() {
@@ -2011,7 +1991,7 @@ mod tests {
     #[test]
     fn stage4_gemm_planner_preserves_measured_blackwell_hopper_and_moe_policies() {
         // Blackwell B200/B300: 2-CTA 256×128 on large dense, 1-CTA on GatheredRows, 2 TMEM turns on N=128.
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let dense_req = GemmPlanRequest {
             kind: GemmKernelKind::Dense,
             dtype: MmaDType::Bf16,
@@ -2079,7 +2059,7 @@ mod tests {
         assert!(p_tgmm.splits >= 2);
 
         // Hopper persistent selects ping-pong (`tile_m = 64` per WG, `warpgroups = 2`).
-        let h100 = GemmHardwareFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let p_h100 = derive_gemm_plan(dense_req, h100).unwrap();
         assert!(p_h100.pingpong && p_h100.warpgroups == 2 && p_h100.tile_m == 64);
 
@@ -2187,7 +2167,7 @@ mod tests {
         let base = base_stage4_req();
         // Exact ungathered TGMM repro: BF16 N=K=128, G=2 across both M_tok=64 (splits=1) and
         // M_tok=128 (splits=2) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
-        let facts = GemmHardwareFacts::for_sm(TargetSm::Sm80).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         for (m_tok, expected_splits) in [(64u32, 1u32), (128u32, 2u32)] {
             let tgmm_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
@@ -2447,7 +2427,7 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        let facts = GemmHardwareFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let plan = derive_gemm_plan(req, facts).unwrap();
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
         let k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default() }).unwrap();
@@ -2608,7 +2588,7 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        let facts = GemmHardwareFacts::for_sm(TargetSm::Sm80).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
         let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
             target_sm: TargetSm::Sm80,
@@ -2807,7 +2787,7 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        let facts = GemmHardwareFacts::for_sm(TargetSm::Sm80).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let plan = derive_gemm_plan(req, facts).unwrap();
         let splits = plan.splits as usize;
         assert!(splits >= 2, "expected split-K tgmm, got splits={splits}");
@@ -2969,7 +2949,7 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        let facts80 = GemmHardwareFacts::for_sm(TargetSm::Sm80).unwrap();
+        let facts80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let plan_gsw = derive_gemm_plan(gmm_sw_req, facts80).unwrap();
         let gmm_sw = emit_grouped_gmm_ptx(GroupedGemmSpec {
             target_sm: TargetSm::Sm80,
@@ -3020,7 +3000,7 @@ mod tests {
             requested_tile_n: 24,
             ..base
         };
-        let facts100 = GemmHardwareFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let facts100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let plan_bw = derive_gemm_plan(bw_req, facts100).unwrap();
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan_bw, bw_req.epilogue);
         assert_eq!((box_m, box_n), (128, 12));
@@ -3140,7 +3120,7 @@ mod tests {
             requested_stages: 2,
             ..base
         };
-        let h_facts = GemmHardwareFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let h_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let h_plan = derive_gemm_plan(h_req, h_facts).unwrap();
         assert_eq!(h_plan.cluster_ctas, 1);
         let h_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm90a, req: h_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default() }).unwrap();
@@ -3309,7 +3289,7 @@ mod tests {
 
         // 3. Auto tile output block geometry + independent lone tile override + unaligned K=65 on TMA targets:
         // - sm_120a 512x256x256 F8E4M3 step128 + SwiGLU -> MXFP8 auto-selects (32, 128) (32-col segment).
-        let s120_facts = GemmHardwareFacts::for_sm(TargetSm::Sm120a).unwrap();
+        let s120_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap();
         let s120_sw_mx = GemmPlanRequest {
             dtype: MmaDType::F8E4M3,
             scale_mode: GemmScaleMode::StepScales1x128,
@@ -3326,7 +3306,7 @@ mod tests {
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm120a, req: s120_sw_mx, b_kn: false, epilogue_scales: GemmEpilogueScales::default() }).unwrap();
 
         // - sm_100a BF16 256x64x64 SwiGLU -> MXFP8 auto-selects 1-CTA (128, 64) (32-col segment).
-        let b200 = GemmHardwareFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let b200_sw_mx = GemmPlanRequest {
             epilogue: GemmEpilogue::SwigluPacked,
             output_dtype: GemmOutputDType::MxFp8,
@@ -3341,7 +3321,7 @@ mod tests {
         emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: b200_sw_mx, b_kn: false, epilogue_scales: GemmEpilogueScales::default() }).unwrap();
 
         // - Lone requested_tile_n=64 on 512^3 sm_103a is honored (not dropped!).
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let lone_n = GemmPlanRequest {
             m: 512,
             n: 512,
@@ -3356,7 +3336,7 @@ mod tests {
         // - Dense sm_90a & sm_100a BF16 128x128x65 (130-byte unaligned row stride) derives
         // `uses_tma == false`, passes launch ABI with device pointers, and executes cleanly on ptx_eval vs f64!
         for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
-            let f_sm = GemmHardwareFacts::for_sm(sm).unwrap();
+            let f_sm = NvidiaTargetFacts::for_sm(sm).unwrap();
             let req65 = GemmPlanRequest {
                 output_dtype: GemmOutputDType::F32,
                 m: 32,
@@ -3570,20 +3550,20 @@ mod tests {
         use crate::codegen::abi::validate_stage4_launch_against_abi;
         use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_stage4_gemm_ptx};
         use crate::codegen::gemm::plan::{
-            GemmEpilogue, GemmHardwareFacts, GemmOutputDType, GemmPlanError, GemmPlanRequest,
+            GemmEpilogue, GemmOutputDType, GemmPlanError, GemmPlanRequest,
             GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
         };
         use crate::codegen::rows::ptx_eval::{ParamVal, read_f32s, run_ptx_grid};
         use crate::codegen::tma::{BufferDType as Bt, KernelParamBinding as Kpb};
 
-        let b200 = GemmHardwareFacts::for_sm(TargetSm::Sm100a).unwrap();
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let sm120 = GemmHardwareFacts::for_sm(TargetSm::Sm120a).unwrap();
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let sm120 = NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap();
         let base = base_stage4_req();
 
         // 1. Odd-K FP4 (`K=63`, `K=65`) is rejected consistently by planner & emitter across all Blackwell targets.
         for sm in [TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
-            let facts = GemmHardwareFacts::for_sm(sm).unwrap();
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             for odd_k in [63u32, 65] {
                 for dt in [MmaDType::NvFp4, MmaDType::MxFp4] {
                     let req = GemmPlanRequest {
@@ -4457,8 +4437,8 @@ mod tests {
             derive_tma_2d_plan_with_swizzle, derive_tma_3d_plan_with_swizzle,
         };
 
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let h100 = GemmHardwareFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let base = GemmPlanRequest {
             kind: GemmKernelKind::Dense,
             dtype: MmaDType::Bf16,
@@ -5603,7 +5583,7 @@ mod tests {
         // scratch register ONLY for repeated side 4, and MUST accumulate `dr3 = 1.0`, `dr4 = 2.0`.
         {
             use crate::codegen::gemm::hooks::epilogue_vjp_repeated_residual_regs;
-            use crate::codegen::ir::{KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+            use crate::codegen::ir::{KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
             let ops = vec![
                 GemmHookOp::ResidualAdd { side_idx: 3, io_dtype: ReductionIoDType::F32 },
                 GemmHookOp::ResidualAdd { side_idx: 4, io_dtype: ReductionIoDType::F32 },
@@ -5740,7 +5720,7 @@ mod tests {
             SwizzleMode::None
         );
         {
-            let facts103 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let facts103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             let mut req48 = base_stage4_req();
             req48.m = 64;
             req48.n = 48;
@@ -5831,7 +5811,7 @@ mod tests {
             req.requested_tile_n = 16;
             req.requested_tile_k = 16;
             req.requested_stages = 1;
-            let facts = GemmHardwareFacts::for_sm(TargetSm::Sm80).unwrap();
+            let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
             let p = derive_gemm_plan(req, facts).unwrap();
             assert!(p.smem_bytes >= 384 * 40, "mma.sync LinearCe SMEM {} < 15360", p.smem_bytes);
         }
@@ -5979,7 +5959,7 @@ mod tests {
 
         // 2. Dense 4096-class B300 `sm103a` BF16 (fwd/dX/dW) auto-derives 2-CTA `256x256x64`
         //    with double-buffered TMEM (`turns=2, 512 cols`) and supports 2-CTA persistent CLC!
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         for (m, n, k, clc) in [
             (4096, 4096, 4096, false),
             (8192, 4096, 4096, false),
@@ -6542,7 +6522,7 @@ mod tests {
         use crate::codegen::gemm::gemv::{SplitKGemvSpec, emit_splitk_gemv_ptx};
         use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_stage4_gemm_ptx};
         use crate::codegen::gemm::plan::{
-            GemmEpilogue, GemmHardwareFacts, GemmKernelKind, GemmOutputDType, GemmPlanError,
+            GemmEpilogue, GemmKernelKind, GemmOutputDType, GemmPlanError,
             GemmPlanRequest, GemmScaleMode,
         };
         use crate::codegen::reduction::ReductionIoDType;
@@ -6551,11 +6531,11 @@ mod tests {
         };
 
         let base = base_stage4_req();
-        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
 
         // 1. Packed FP4 KN (`scale_mode=None, b_kn=true`) rejected consistently on sm103a & sm120a.
         for sm in [TargetSm::Sm103a, TargetSm::Sm120a] {
-            let facts = GemmHardwareFacts::for_sm(sm).unwrap();
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let req = GemmPlanRequest {
                 dtype: MmaDType::NvFp4,
                 output_dtype: GemmOutputDType::F32,

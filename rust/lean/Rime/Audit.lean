@@ -779,52 +779,52 @@ def guarantees : List Guarantee := [
     runs := [`rime_ptx.codegen.legalize.dtype_supported_on] },
   { entry := `rime_ptx.codegen.rows.plan.derive_row_warps,
     proof := `Rime.Ptx.derive_row_warps_spec
-    domain := "every width_hint, gated, requested_threads and RowHardwareFacts: panic-free warp count in [1,32] respecting hardware limits and ROW_SHARE=40 sizing" },
+    domain := "every width_hint, gated, requested_threads and NvidiaTargetFacts: panic-free warp count in [1,32] respecting hardware limits and ROW_SHARE=40 sizing" },
   { entry := `rime_ptx.codegen.rows.plan.derive_row_launch_plan,
     proof := `Rime.Ptx.derive_row_launch_plan_spec
-    domain := "every io_dtype, width_hint, staged_rows_count, gated, requested_threads and RowHardwareFacts: panic-free RowPlanOk with 128B-aligned SMEM <= max_smem_bytes and zero static width cap" },
+    domain := "every io_dtype, width_hint, staged_rows_count, gated, requested_threads and NvidiaTargetFacts: panic-free RowPlanOk with 128B-aligned SMEM <= max_smem_bytes and zero static width cap" },
   { entry := `rime_ptx.codegen.rows.plan.derive_persistent_ctas,
     proof := `Rime.Ptx.derive_persistent_ctas_spec
-    domain := "every rows, warps, period and RowHardwareFacts: panic-free positive period-divisible persistent CTA count bounded by ceil(rows/period)*period" },
+    domain := "every rows, warps, period and NvidiaTargetFacts: panic-free positive period-divisible persistent CTA count bounded by ceil(rows/period)*period" },
   { entry := `rime_ptx.codegen.rows.plan.derive_sinkhorn_plan,
     proof := `Rime.Ptx.derive_sinkhorn_plan_spec
-    domain := "every dim, iters, backward, warps and RowHardwareFacts: panic-free exact SMEM-backed workspace (5*h^2+2*h+kept*h^2 backward, h^2 forward), 128B-aligned smem_bytes <= max_smem_bytes, scalar register feasibility and complete checkpoint coverage over all iters-1 backward rounds" },
+    domain := "every dim, iters, backward, warps and NvidiaTargetFacts: panic-free exact SMEM-backed workspace (5*h^2+2*h+kept*h^2 backward, h^2 forward), 128B-aligned smem_bytes <= max_smem_bytes, scalar register feasibility and complete checkpoint coverage over all iters-1 backward rounds" },
   { entry := `rime_ptx.codegen.rows.plan.validate_row_norm_spec,
     proof := `Rime.Ptx.validate_row_norm_spec_sound
-    domain := "every RowNormSpec and RowHardwareFacts: panic-free certification of PDL, period, bias, gate, injected-group, FP8 epilogue and RowPlanOk" },
+    domain := "every RowNormSpec and NvidiaTargetFacts: panic-free certification of PDL, period, bias, gate, injected-group, FP8 epilogue and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_swiglu_spec,
     proof := `Rime.Ptx.validate_swiglu_spec_sound
-    domain := "every SwigluSpec and RowHardwareFacts: panic-free certification of PDL and RowPlanOk" },
+    domain := "every SwigluSpec and NvidiaTargetFacts: panic-free certification of PDL and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_mhc_collapsed_spec,
     proof := `Rime.Ptx.validate_mhc_collapsed_spec_sound
-    domain := "every MhcCollapsedNormSpec and RowHardwareFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
+    domain := "every MhcCollapsedNormSpec and NvidiaTargetFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_mhc_stream_mix_spec,
     proof := `Rime.Ptx.validate_mhc_stream_mix_spec_sound
-    domain := "every MhcStreamMixSpec and RowHardwareFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
+    domain := "every MhcStreamMixSpec and NvidiaTargetFacts: panic-free certification of PDL, streams in [1,16] and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_sinkhorn_spec,
     proof := `Rime.Ptx.validate_sinkhorn_spec_sound
-    domain := "every SinkhornSpec and RowHardwareFacts: panic-free certification of PDL, dim in [1,8], iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
+    domain := "every SinkhornSpec and NvidiaTargetFacts: panic-free certification of PDL, dim in [1,8], iters > 0, exact SMEM-backed workspace <= max_smem_bytes, warp-aligned threads and complete checkpoint coverage" },
   { entry := `rime_ptx.codegen.rows.plan.validate_mixed_sources_spec,
     proof := `Rime.Ptx.validate_mixed_sources_spec_sound
-    domain := "every MixedSourcesSpec and RowHardwareFacts: panic-free certification of PDL, sources in [1,16], 128B-aligned extra SMEM and RowPlanOk" },
+    domain := "every MixedSourcesSpec and NvidiaTargetFacts: panic-free certification of PDL, sources in [1,16], 128B-aligned extra SMEM and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_block_quant_spec,
     proof := `Rime.Ptx.validate_block_quant_spec_sound
-    domain := "every BlockQuantizeSpec and RowHardwareFacts: panic-free certification of PDL, FP8/FP4 hardware support, fused SwiGLU/keep-activation legality and warp-aligned threads" },
+    domain := "every BlockQuantizeSpec and NvidiaTargetFacts: panic-free certification of PDL, FP8/FP4 hardware support, fused SwiGLU/keep-activation legality and warp-aligned threads" },
   { entry := `rime_ptx.codegen.rows.plan.validate_router_spec,
     proof := `Rime.Ptx.validate_router_spec_sound
-    domain := "every RouterSpec and RowHardwareFacts: panic-free certification of PDL, top_k >= 1, SMEM-derived 128B-aligned extra SMEM holding warps*8 + top_k*4 + 8 bytes and RowPlanOk" },
+    domain := "every RouterSpec and NvidiaTargetFacts: panic-free certification of PDL, top_k >= 1, SMEM-derived 128B-aligned extra SMEM holding warps*8 + top_k*4 + 8 bytes and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_gather_row_spec,
     proof := `Rime.Ptx.validate_gather_row_spec_sound
-    domain := "every GatherRowSpec and RowHardwareFacts: panic-free certification of PDL, routes >= 1, SMEM-derived route/weight table fit <= max_smem_bytes, GatherDot legality and RowPlanOk" },
+    domain := "every GatherRowSpec and NvidiaTargetFacts: panic-free certification of PDL, routes >= 1, SMEM-derived route/weight table fit <= max_smem_bytes, GatherDot legality and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_row_chain_spec,
     proof := `Rime.Ptx.validate_row_chain_spec_sound
-    domain := "every RowChainSpec and RowHardwareFacts: panic-free certification of PDL, valid weight-offset config, joint ABI param count <= 255 and RowPlanOk with zero static row-width cap" },
+    domain := "every RowChainSpec and NvidiaTargetFacts: panic-free certification of PDL, valid weight-offset config, joint ABI param count <= 255 and RowPlanOk with zero static row-width cap" },
   { entry := `rime_ptx.codegen.rows.plan.validate_top_k_mask_spec,
     proof := `Rime.Ptx.validate_top_k_mask_spec_sound
-    domain := "every TopKMaskSpec and RowHardwareFacts: panic-free certification of PDL, top_k >= 1, 128B-aligned extra SMEM holding warps*8 + 8 bytes and RowPlanOk" },
+    domain := "every TopKMaskSpec and NvidiaTargetFacts: panic-free certification of PDL, top_k >= 1, 128B-aligned extra SMEM holding warps*8 + 8 bytes and RowPlanOk" },
   { entry := `rime_ptx.codegen.rows.plan.validate_chunked_prefix_scan_spec,
     proof := `Rime.Ptx.validate_chunked_prefix_scan_spec_sound
-    domain := "every ChunkedPrefixScanSpec and RowHardwareFacts: panic-free certification of PDL, 128B-aligned per-warp prefix SMEM holding warps*8 bytes and RowPlanOk" },
+    domain := "every ChunkedPrefixScanSpec and NvidiaTargetFacts: panic-free certification of PDL, 128B-aligned per-warp prefix SMEM holding warps*8 bytes and RowPlanOk" },
   { entry := `rime_ptx.codegen.gemm.plan.next_tmem_pow2,
     proof := `Rime.Ptx.next_tmem_pow2_spec
     domain := "every cols: u32: panic-free exact Blackwell TMEM allocation column rounding in {32,64,128,256,512}" },
@@ -845,7 +845,7 @@ def guarantees : List Guarantee := [
     domain := "every dtype, tile, cta_group, scale flag, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
   { entry := `rime_ptx.codegen.gemm.plan.validate_gemm_epilogue_and_scales,
     proof := `Rime.Ptx.validate_gemm_epilogue_and_scales_sound
-    domain := "every GemmPlanRequest and GemmHardwareFacts: panic-free certification of dims, groups, PDL, CLC, FP8/FP4, SwiGLU/GeGLU, LinearCe, SplitKGemv, accumulate and scale alignments" },
+    domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free certification of dims, groups, PDL, CLC, FP8/FP4, SwiGLU/GeGLU, LinearCe, SplitKGemv, accumulate and scale alignments" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_swizzle,
     proof := `Rime.Ptx.derive_gemm_swizzle_spec
     domain := "every NvidiaIsaFamily, MmaDType and tile_k: panic-free TMA swizzle forcing None on Ampere/Ada and SM120 FP4" },
@@ -860,7 +860,7 @@ def guarantees : List Guarantee := [
     domain := "every NvidiaIsaFamily, MmaDType, tile_k and SwizzleMode: panic-free TMA core-matrix descriptor legality forbidding SwizzleMode.None with k_row_bytes > 16 on Hopper WGMMA and Blackwell DC tcgen05" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan,
     proof := `Rime.Ptx.derive_gemm_plan_sound
-    domain := "every GemmPlanRequest and GemmHardwareFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada for Dense, native Blackwell/Hopper GroupedGmm/GroupedTgmm, SplitKGemv/Merge and LinearCe/Merge" },
+    domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada for Dense, native Blackwell/Hopper GroupedGmm/GroupedTgmm, SplitKGemv/Merge and LinearCe/Merge" },
   { entry := `rime_ptx.codegen.attention.plan.derive_attention_gqa_ratio,
     proof := `Rime.Ptx.derive_attention_gqa_ratio_spec
     domain := "every num_q_heads and num_kv_heads: panic-free exact positive GQA divisibility" },
@@ -875,7 +875,7 @@ def guarantees : List Guarantee := [
     domain := "every gqa_ratio, head_dim, value_dim and max_smem_bytes: panic-free KV-once GQA group tile in [1,min(gqa,16)] with aligned SMEM budget" },
   { entry := `rime_ptx.codegen.attention.plan.derive_attention_plan,
     proof := `Rime.Ptx.derive_attention_plan_sound
-    domain := "every AttentionPlanRequest and AttentionHardwareFacts: panic-free end-to-end AttentionPlanOk across DecodeSplitKv, DecodeMerge, DecodeDirect, QSA (tensor-core and scalar) and Prefill" },
+    domain := "every AttentionPlanRequest and NvidiaTargetFacts: panic-free end-to-end AttentionPlanOk across DecodeSplitKv, DecodeMerge, DecodeDirect, QSA (tensor-core and scalar) and Prefill" },
   { entry := `rime_ptx.codegen.recurrence.plan.validate_chunked_recurrence_tiles,
     proof := `Rime.Ptx.validate_chunked_recurrence_tiles_spec
     domain := "every ChunkedRecurrenceConfig: panic-free exact family, dtype, decay, and K-alignment legality (ChunkedFamilyTilesOk)" },
@@ -884,13 +884,13 @@ def guarantees : List Guarantee := [
     domain := "every ChunkedRecurrenceConfig: panic-free exact layout SMEM lower bound, Blackwell TMEM sufficiency, thread count, and ChunkedFamilyTilesOk" },
   { entry := `rime_ptx.codegen.recurrence.plan.validate_conv1d_spec,
     proof := `Rime.Ptx.validate_conv1d_spec_sound
-    domain := "every kernel_width, channels, uses_pdl and RecurrenceHardwareFacts: panic-free positive width (no arbitrary cutoff), positive channels, PDL and threads in {128,256}" },
+    domain := "every kernel_width, channels, uses_pdl and NvidiaTargetFacts: panic-free positive width (no arbitrary cutoff), positive channels, PDL and threads in {128,256}" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_chunk_bwd_smem_layout,
     proof := `Rime.Ptx.derive_chunk_bwd_smem_layout_spec
     domain := "every is_wy_key, decay, delta_rule, chunk_size, key_dim and value_block: panic-free exact 1024B-aligned SMEM layout and exact prefix-sum disjoint offsets for chunked GDN/KDA/SSD backward" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan,
     proof := `Rime.Ptx.derive_recurrence_plan_sound
-    domain := "every RecurrencePlanRequest and RecurrenceHardwareFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (T%C=0, Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
+    domain := "every RecurrencePlanRequest and NvidiaTargetFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (T%C=0, Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

@@ -11,83 +11,82 @@
 //! directly to Lean 4 and verify soundness against `nvgpu-lean` ISA rules.
 
 use rime_facts::TargetSm;
-use rime_facts::catalog::{TargetSpec, target_by_generation};
+use rime_facts::catalog::target_for_sm;
 
 use crate::codegen::ir::MmaDType;
 
-/// Plain `Copy` hardware legality envelope extracted once from `rime-facts` (`TargetSpec`),
-/// keeping the certifying core (`legalize_nvidia_request_with_facts`) 100% Aeneas-extractable
-/// (zero `BTreeMap`/heap lookups) while guaranteeing `rime-facts` is the ONE source of truth.
+/// Every hardware fact a Stage 4 planner, legalizer or audit reads about one NVIDIA target:
+/// plain `Copy` data taken once from the `rime-facts` catalog, so the certifying planners stay
+/// Aeneas-extractable (no heap lookups) and no planner keeps its own SM table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvidiaTargetFacts {
+    pub target_sm: TargetSm,
+    pub family: NvidiaIsaFamily,
     pub max_smem_bytes: u32,
     pub max_tmem_columns: u32,
     pub max_threads_per_block: u32,
     pub resident_threads: u32,
+    /// Architectural per-thread register ceiling (`255` on every CUDA target).
+    pub thread_registers: u32,
+    /// Registers one CTA may hold in total.
+    pub block_registers: u32,
+    /// Streaming multiprocessors of the catalog part (a caller launching on a smaller part passes
+    /// that part's own count).
+    pub multiprocessors: u32,
     pub portable_cluster_ctas: u32,
     pub hw_cluster_ctas: u32,
     pub supports_tma: bool,
     pub supports_pdl: bool,
+    /// `clusterlaunchcontrol` dynamic tile claims.
     pub supports_clc: bool,
+    /// 2-CTA `tcgen05` products.
+    pub supports_cta_group_2: bool,
+    pub supports_fp8: bool,
+    pub supports_fp4: bool,
+    /// Two consumer warpgroups alternating tiles behind one producer.
+    pub supports_pingpong: bool,
+}
+
+/// A catalog count as the `u32` the planners take; one outside `u32` is a catalog defect.
+fn catalog_u32(value: i64) -> Result<u32, IsaLegalityError> {
+    u32::try_from(value).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
 }
 
 impl NvidiaTargetFacts {
-    /// Extracts exact hardware legality bounds directly from `rime-facts::catalog::TargetSpec`.
-    pub fn from_target_spec(spec: &TargetSpec) -> Self {
+    /// Resolves `sm` from `rime-facts`' single catalog. A target the catalog does not describe
+    /// completely is an error: no fact is ever filled in with a guess.
+    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
+        let family = isa_family_for(sm)?;
+        let spec = target_for_sm(sm).map_err(|_| IsaLegalityError::CatalogFactUnavailable)?;
         let arch = spec.architecture();
-        let max_smem_bytes = spec.shared_budget().clamp(0, u32::MAX as i64) as u32;
-        let max_tmem_columns = arch
-            .legality
-            .tmem_columns
-            .unwrap_or(0)
-            .clamp(0, u32::MAX as i64) as u32;
-        let max_threads_per_block = arch
+        let mp = arch
             .multiprocessor
-            .map_or(1024, |mp| mp.block_threads.clamp(1, 1024) as u32);
-        let resident_threads = arch
-            .multiprocessor
-            .map_or(max_threads_per_block, |mp| {
-                mp.resident_threads
-                    .max(mp.block_threads)
-                    .clamp(1, u32::MAX as i64) as u32
-            });
-        let portable_cluster_ctas = arch
-            .legality
-            .portable_max_cluster_ctas
-            .clamp(1, u32::MAX as i64) as u32;
-        let hw_cluster_ctas = arch
-            .legality
-            .nonportable_max_cluster_ctas
-            .max(arch.legality.portable_max_cluster_ctas)
-            .clamp(1, u32::MAX as i64) as u32;
-        Self {
-            max_smem_bytes,
-            max_tmem_columns,
-            max_threads_per_block,
-            resident_threads,
-            portable_cluster_ctas,
-            hw_cluster_ctas,
+            .ok_or(IsaLegalityError::CatalogFactUnavailable)?;
+        let multiprocessors = spec
+            .multiprocessors
+            .ok_or(IsaLegalityError::CatalogFactUnavailable)?
+            .get();
+        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        Ok(Self {
+            target_sm: sm,
+            family,
+            max_smem_bytes: catalog_u32(spec.shared_budget())?,
+            max_tmem_columns: catalog_u32(arch.legality.tmem_columns.unwrap_or(0))?,
+            max_threads_per_block: catalog_u32(mp.block_threads)?,
+            resident_threads: catalog_u32(mp.resident_threads)?,
+            thread_registers: catalog_u32(mp.thread_registers)?,
+            block_registers: catalog_u32(mp.block_registers)?,
+            multiprocessors,
+            portable_cluster_ctas: catalog_u32(arch.legality.portable_max_cluster_ctas)?,
+            hw_cluster_ctas: catalog_u32(arch.legality.nonportable_max_cluster_ctas)?,
             supports_tma: arch.legality.tma,
             supports_pdl: arch.legality.dependent_launch,
-            supports_clc: max_tmem_columns > 0,
-        }
-    }
-
-    /// Resolves `sm` from `rime-facts`' single catalog (no duplicated SMEM/TMEM/cluster tables).
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let _ = isa_family_for(sm)?;
-        let gen_name = match sm {
-            TargetSm::Sm80 => "sm80",
-            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
-            TargetSm::Sm89 => "sm89",
-            TargetSm::Sm90a => "sm90",
-            TargetSm::Sm100a => "sm100",
-            TargetSm::Sm103a => "sm103",
-            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
-            _ => return Err(IsaLegalityError::NotCudaTarget),
-        };
-        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
-        Ok(Self::from_target_spec(&spec))
+            supports_clc: is_blackwell_dc,
+            supports_cta_group_2: is_blackwell_dc,
+            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
+            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
+            supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
+        })
     }
 }
 
@@ -141,6 +140,8 @@ pub struct LegalizedIsaPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsaLegalityError {
     NotCudaTarget,
+    /// The `rime-facts` catalog does not describe this target completely.
+    CatalogFactUnavailable,
     RequiresArchAcceleratedTarget,
     UnsupportedDTypeForTarget,
     TmaUnsupportedOnTarget,
@@ -187,11 +188,6 @@ pub const fn isa_family_for(sm: TargetSm) -> Result<NvidiaIsaFamily, IsaLegality
         | TargetSm::TpuV6e
         | TargetSm::Tpu7x => Err(IsaLegalityError::NotCudaTarget),
     }
-}
-
-/// Maximum per-CTA opt-in shared memory in bytes for `sm`, sourced from `rime-facts`.
-pub fn max_cta_smem_bytes(sm: TargetSm) -> u32 {
-    NvidiaTargetFacts::for_sm(sm).map_or(0, |f| f.max_smem_bytes)
 }
 
 /// Whether `dtype` is legally supported by hardware tensor cores on `sm`.
@@ -452,72 +448,6 @@ pub fn legalize_nvidia_request(req: IsaRequest) -> Result<LegalizedIsaPlan, IsaL
     legalize_nvidia_request_with_facts(req, facts)
 }
 
-/// Concrete NVIDIA implementation of `rime-schedule`'s backend-agnostic `IsaLegalizer` trait.
-///
-/// Sourced strictly from `rime-facts` (`TargetSpec`); verifies every schedule variant through
-/// `rime_schedule::verify::verify_schedule` before any PTX emission can proceed.
-#[derive(Debug, Clone)]
-pub struct NvidiaIsaLegalizer {
-    target_name: String,
-    target_sm: TargetSm,
-    caps: rime_schedule::ir::TargetCapabilities,
-}
-
-impl NvidiaIsaLegalizer {
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let _ = isa_family_for(sm)?;
-        let gen_name = match sm {
-            TargetSm::Sm80 => "sm80",
-            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
-            TargetSm::Sm89 => "sm89",
-            TargetSm::Sm90a => "sm90",
-            TargetSm::Sm100a => "sm100",
-            TargetSm::Sm103a => "sm103",
-            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
-            _ => return Err(IsaLegalityError::NotCudaTarget),
-        };
-        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
-        let target_name = sm.ptx_arch_name().unwrap_or(gen_name).to_string();
-        let caps = rime_schedule::ir::TargetCapabilities::from_target_spec(&spec);
-        Ok(Self {
-            target_name,
-            target_sm: sm,
-            caps,
-        })
-    }
-}
-
-impl rime_schedule::ir::IsaLegalizer for NvidiaIsaLegalizer {
-    fn target_name(&self) -> &str {
-        &self.target_name
-    }
-
-    fn target_sm(&self) -> Option<TargetSm> {
-        Some(self.target_sm)
-    }
-
-    fn capabilities(&self) -> rime_schedule::ir::TargetCapabilities {
-        self.caps
-    }
-
-    fn legalize(
-        &self,
-        schedule: &rime_schedule::ir::KernelSchedule,
-    ) -> Result<rime_schedule::ir::LegalizedSchedule, rime_schedule::ir::ScheduleError> {
-        let report = rime_schedule::verify::verify_schedule(schedule, self.caps)
-            .map_err(|f| rime_schedule::ir::ScheduleError::Verification(format!("{f:?}")))?;
-        let est_regs = rime_schedule::plan::estimate_register_pressure(schedule);
-        Ok(rime_schedule::ir::LegalizedSchedule {
-            schedule: schedule.clone(),
-            derived_dims: schedule.derive_dims(),
-            target_name: self.target_name.clone(),
-            estimated_regs_per_thread: est_regs,
-            smem_bytes: report.smem_bytes,
-            tmem_columns: report.peak_tmem_columns,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,7 +632,10 @@ pub(crate) fn kani_any_nvidia_target_and_facts() -> (TargetSm, MmaDType, crate::
         TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a | TargetSm::Sm121a
     );
     let is_blackwell_dc = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
+    let family = isa_family_for(target_sm).unwrap();
     let facts = NvidiaTargetFacts {
+        target_sm,
+        family,
         max_smem_bytes: match target_sm {
             TargetSm::Sm80 => 163 * 1024,
             TargetSm::Sm86 | TargetSm::Sm89 | TargetSm::Sm120a | TargetSm::Sm121a => 99 * 1024,
@@ -711,11 +644,18 @@ pub(crate) fn kani_any_nvidia_target_and_facts() -> (TargetSm, MmaDType, crate::
         max_tmem_columns: if is_blackwell_dc { 512 } else { 0 },
         max_threads_per_block: 1024,
         resident_threads: 2048,
+        thread_registers: 255,
+        block_registers: 65536,
+        multiprocessors: 148,
         portable_cluster_ctas: if is_hopper_or_newer { 8 } else { 1 },
         hw_cluster_ctas: if is_hopper_or_newer { 16 } else { 1 },
         supports_tma: is_hopper_or_newer,
         supports_pdl: is_hopper_or_newer,
         supports_clc: is_blackwell_dc,
+        supports_cta_group_2: is_blackwell_dc,
+        supports_fp8: dtype_supported_on(target_sm, MmaDType::F8E4M3),
+        supports_fp4: dtype_supported_on(target_sm, MmaDType::NvFp4),
+        supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
     };
     (target_sm, dtype, swizzle, facts)
 }
@@ -768,15 +708,24 @@ mod kani_proofs {
             uses_pdl: kani::any(),
         };
         let facts = NvidiaTargetFacts {
+            target_sm,
+            family: isa_family_for(target_sm).unwrap_or(NvidiaIsaFamily::AmpereAdaMmaSync),
             max_smem_bytes: kani::any(),
             max_tmem_columns: kani::any(),
             max_threads_per_block: kani::any(),
             resident_threads: kani::any(),
+            thread_registers: kani::any(),
+            block_registers: kani::any(),
+            multiprocessors: kani::any(),
             portable_cluster_ctas: kani::any(),
             hw_cluster_ctas: kani::any(),
             supports_tma: kani::any(),
             supports_pdl: kani::any(),
             supports_clc: kani::any(),
+            supports_cta_group_2: kani::any(),
+            supports_fp8: kani::any(),
+            supports_fp4: kani::any(),
+            supports_pingpong: kani::any(),
         };
         kani::assume(facts.portable_cluster_ctas >= 1 && facts.portable_cluster_ctas <= 8);
         kani::assume(facts.hw_cluster_ctas >= facts.portable_cluster_ctas && facts.hw_cluster_ctas <= 16);

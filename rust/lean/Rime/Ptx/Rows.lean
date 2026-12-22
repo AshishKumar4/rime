@@ -86,7 +86,7 @@ private theorem gate_form_is_gated_eq (gf : codegen.rows.plan.GateForm) :
 
 /-- Certified hardware-legality invariant satisfied by every accepted `RowLaunchPlan`. -/
 def RowPlanOk (p : codegen.rows.plan.RowLaunchPlan)
-    (facts : codegen.rows.plan.RowHardwareFacts) : Prop :=
+    (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   32 ≤ p.threads_per_block.val ∧
   p.threads_per_block.val ≤ 1024 ∧
   p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
@@ -118,7 +118,7 @@ private theorem pdl_imp_true {u s : Bool} (h : ¬ (u = true ∧ s = false)) :
 @[step]
 theorem derive_row_warps_spec
     (width_hint : Std.U32) (gated : Bool) (requested_threads : Std.U32)
-    (facts : codegen.rows.plan.RowHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.derive_row_warps width_hint gated requested_threads facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -203,7 +203,7 @@ theorem derive_row_warps_spec
 theorem derive_row_launch_plan_spec
     (io_dtype : codegen.reduction.ReductionIoDType) (width_hint staged_rows_count : Std.U32)
     (gated : Bool) (requested_threads : Std.U32)
-    (facts : codegen.rows.plan.RowHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.derive_row_launch_plan io_dtype width_hint staged_rows_count gated
       requested_threads facts ⦃ r =>
       match r with
@@ -317,7 +317,7 @@ theorem derive_row_launch_plan_spec
 `period`, and bounded by `ceil(rows / period) * period`. -/
 @[step]
 theorem derive_persistent_ctas_spec
-    (rows warps period : Std.U32) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (rows warps period : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.derive_persistent_ctas rows warps period facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -439,7 +439,7 @@ private theorem norm_stage_rows_count_spec
 /-- Certified SMEM workspace, register feasibility, and checkpoint coverage invariant for every
 accepted `SinkhornPlan`. -/
 def SinkhornPlanOk (p : codegen.rows.plan.SinkhornPlan)
-    (dim iters : Std.U32) (backward : Bool) (facts : codegen.rows.plan.RowHardwareFacts) : Prop :=
+    (dim iters : Std.U32) (backward : Bool) (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   1 ≤ dim.val ∧ dim.val ≤ 8 ∧
   iters.val > 0 ∧
   1 ≤ p.warps_per_block.val ∧ p.warps_per_block.val ≤ 32 ∧
@@ -473,7 +473,7 @@ private theorem bool_ite_false {α : Type} {b : Bool} {a c : α} (h : ¬ b = tru
 
 private theorem sinkhorn_choose_checkpoints_spec
     (iters threads hh base_smem : Std.U32) (backward : Bool)
-    (facts : codegen.rows.plan.RowHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (hit_pos : iters.val > 0) (hth_pos : 1 ≤ threads.val) (hth_hi : threads.val ≤ 1024)
     (hhh_lo : 1 ≤ hh.val) (hhh_hi : hh.val ≤ 64)
     (hbs_le : base_smem.val ≤ facts.max_smem_bytes.val) :
@@ -620,7 +620,7 @@ private theorem sinkhorn_choose_checkpoints_spec
 @[step]
 theorem derive_sinkhorn_plan_spec
     (dim iters : Std.U32) (backward : Bool) (warps : Std.U32)
-    (facts : codegen.rows.plan.RowHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.derive_sinkhorn_plan dim iters backward warps facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -816,7 +816,7 @@ theorem derive_sinkhorn_plan_spec
 FP8 epilogue, and `RowPlanOk` launch invariants. -/
 theorem validate_row_norm_spec_sound
     (spec : codegen.rows.plan.RowNormSpec)
-    (facts : codegen.rows.plan.RowHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_row_norm_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -945,7 +945,7 @@ theorem validate_row_norm_spec_sound
 
 /-- `validate_swiglu_spec` never panics and certifies PDL + `RowPlanOk`. -/
 theorem validate_swiglu_spec_sound
-    (spec : codegen.rows.plan.SwigluSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.SwigluSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_swiglu_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -961,7 +961,7 @@ theorem validate_swiglu_spec_sound
 
 /-- `validate_mhc_collapsed_spec` never panics and certifies PDL, `streams ∈ [1, 16]`, and `RowPlanOk`. -/
 theorem validate_mhc_collapsed_spec_sound
-    (spec : codegen.rows.plan.MhcCollapsedNormSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.MhcCollapsedNormSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_mhc_collapsed_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -990,7 +990,7 @@ theorem validate_mhc_collapsed_spec_sound
 
 /-- `validate_mhc_stream_mix_spec` never panics and certifies PDL, `streams ∈ [1, 16]`, and `RowPlanOk`. -/
 theorem validate_mhc_stream_mix_spec_sound
-    (spec : codegen.rows.plan.MhcStreamMixSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.MhcStreamMixSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_mhc_stream_mix_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1023,7 +1023,7 @@ theorem validate_mhc_stream_mix_spec_sound
 (SMEM-backed workspace `<= facts.max_smem_bytes`, 128B alignment, warp-aligned threads,
 register feasibility, and complete checkpoint coverage). -/
 theorem validate_sinkhorn_spec_sound
-    (spec : codegen.rows.plan.SinkhornSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.SinkhornSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_sinkhorn_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1063,7 +1063,7 @@ theorem validate_sinkhorn_spec_sound
 /-- `validate_mixed_sources_spec` never panics and certifies PDL, `sources ∈ [1, 16]`,
 128B-aligned extra SMEM holding `sources * 8` bytes, and `RowPlanOk`. -/
 theorem validate_mixed_sources_spec_sound
-    (spec : codegen.rows.plan.MixedSourcesSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.MixedSourcesSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_mixed_sources_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1110,7 +1110,7 @@ theorem validate_mixed_sources_spec_sound
 
 @[step]
 private theorem check_block_quant_hw_spec
-    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.check_block_quant_hw spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1210,7 +1210,7 @@ private theorem check_block_quant_config_spec
 
 @[step]
 private theorem validate_block_quant_threads_spec
-    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_block_quant_threads spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1254,7 +1254,7 @@ private theorem validate_block_quant_threads_spec
 gated-SwiGLU/keep-activation/dual-orientation/dynamic-scale legality, and warp-aligned
 thread count within hardware limit. -/
 theorem validate_block_quant_spec_sound
-    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.BlockQuantizeSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_block_quant_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1301,7 +1301,7 @@ extra SMEM holding warp scratch + 8B frontier + optional `top_k * 4` chosen-valu
 `RowPlanOk` (zero artificial `K = 64` ceiling). -/
 private theorem validate_topk_workspace_plan_spec
     (top_k : Std.U32) (needs_chosen_table uses_pdl : Bool) (requested_threads : Std.U32)
-    (facts : codegen.rows.plan.RowHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_topk_workspace_plan top_k needs_chosen_table uses_pdl requested_threads facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1456,7 +1456,7 @@ private theorem validate_topk_workspace_plan_spec
 SMEM holding `warps * 8 + top_k * 4 + 8` bytes (warp scratch + 8B frontier + chosen values),
 and `RowPlanOk` (SMEM-derived capacity, zero artificial `K = 64` ceiling). -/
 theorem validate_router_spec_sound
-    (spec : codegen.rows.plan.RouterSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.RouterSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_router_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1477,7 +1477,7 @@ theorem validate_router_spec_sound
 and optional weight table capacity fitting `facts.max_smem_bytes`, `GatherDot` legality, and
 `RowPlanOk` (zero artificial 32-route cap). -/
 theorem validate_gather_row_spec_sound
-    (spec : codegen.rows.plan.GatherRowSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.GatherRowSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_gather_row_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1661,7 +1661,7 @@ def rowChainExtraNormParams (reduce : codegen.rows.plan.RowChainReduce) : Nat :=
 config, joint ABI parameter count `4 + extra_norm + num_sides + num_aux_outs <= 255` (zero
 artificial 8-side or 4-aux cap), and `RowPlanOk` (with zero static row-width cap). -/
 theorem validate_row_chain_spec_sound
-    (spec : codegen.rows.plan.RowChainSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.RowChainSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_row_chain_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1778,7 +1778,7 @@ theorem validate_row_chain_spec_sound
 
 private theorem validate_topk_radix_plan_spec
     (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
-    (facts : codegen.rows.plan.RowHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_topk_radix_plan top_k uses_pdl requested_threads facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1850,7 +1850,7 @@ private theorem validate_topk_radix_plan_spec
 SMEM holding at least `warps * 8 + 8` bytes (and exact 8,448B SMEM radix workspace when mask-only),
 and `RowPlanOk` (zero artificial `K = 64` ceiling). -/
 theorem validate_top_k_mask_spec_sound
-    (spec : codegen.rows.plan.TopKMaskSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.TopKMaskSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_top_k_mask_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1891,7 +1891,7 @@ theorem validate_top_k_mask_spec_sound
 /-- `validate_chunked_prefix_scan_spec` never panics and certifies PDL,
 128B-aligned per-warp prefix SMEM holding `warps * 8` bytes, and `RowPlanOk`. -/
 theorem validate_chunked_prefix_scan_spec_sound
-    (spec : codegen.rows.plan.ChunkedPrefixScanSpec) (facts : codegen.rows.plan.RowHardwareFacts) :
+    (spec : codegen.rows.plan.ChunkedPrefixScanSpec) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.rows.plan.validate_chunked_prefix_scan_spec spec facts ⦃ r =>
       match r with
       | .Err _ => True

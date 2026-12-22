@@ -3,15 +3,12 @@
 //! Zero `String`, zero `Vec`, zero floats, zero panics: every tile, stage count, SMEM budget,
 //! Blackwell TMEM double-buffering turn count, Hopper cooperative/ping-pong warpgroup schedule,
 //! 2-CTA cluster multicast rule, planar-snake L2 swizzle band, and `tgmm` split-K count is derived
-//! mechanically from `GemmHardwareFacts` (`rime-facts`) and proved unbounded in Lean 4
+//! mechanically from `NvidiaTargetFacts` (`rime-facts`) and proved unbounded in Lean 4
 //! (`Rime/Ptx/Gemm.lean`).
-
-use rime_facts::TargetSm;
-use rime_facts::catalog::target_by_generation;
 
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
-    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, isa_family_for,
+    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
 
 /// Maximum ring stages auto-derived by the GEMM planner.
@@ -173,61 +170,6 @@ pub enum GemmPlanError {
     SmemBudgetExceeded,
     TileUnsupportedOnFamily,
     Legalize(IsaLegalityError),
-}
-
-/// Pure hardware capability record for GEMM planning (derived from `rime_facts::TargetSm`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GemmHardwareFacts {
-    pub target_sm: TargetSm,
-    pub family: NvidiaIsaFamily,
-    pub max_smem_bytes: u32,
-    pub max_tmem_columns: u32,
-    pub max_threads_per_block: u32,
-    pub multiprocessors: u32,
-    pub supports_tma: bool,
-    pub supports_pdl: bool,
-    pub supports_clc: bool,
-    pub supports_cta_group_2: bool,
-    pub supports_fp8: bool,
-    pub supports_fp4: bool,
-    pub supports_pingpong: bool,
-}
-
-impl GemmHardwareFacts {
-    /// Derives exact GEMM planning facts from `rime_facts::TargetSm`.
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let family = isa_family_for(sm)?;
-        let gen_name = match sm {
-            TargetSm::Sm80 => "sm80",
-            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
-            TargetSm::Sm89 => "sm89",
-            TargetSm::Sm90a => "sm90",
-            TargetSm::Sm100a => "sm100",
-            TargetSm::Sm103a => "sm103",
-            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
-            _ => return Err(IsaLegalityError::NotCudaTarget),
-        };
-        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
-        let nf = NvidiaTargetFacts::from_target_spec(&spec);
-        let multiprocessors = spec.multiprocessors.map_or(108, |n| n.get()).clamp(1, 4096);
-        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
-        Ok(Self {
-            target_sm: sm,
-            family,
-            max_smem_bytes: nf.max_smem_bytes,
-            max_tmem_columns: nf.max_tmem_columns,
-            max_threads_per_block: nf.max_threads_per_block,
-            multiprocessors,
-            supports_tma: nf.supports_tma,
-            supports_pdl: nf.supports_pdl,
-            supports_clc: nf.supports_clc && is_blackwell_dc,
-            supports_cta_group_2: is_blackwell_dc,
-            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
-            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
-            supports_pingpong: is_hopper,
-        })
-    }
 }
 
 /// Complete Stage 4 GEMM / MoE grouped-GEMM planning request.
@@ -618,7 +560,7 @@ fn check_gemm_clc(uses_clc: bool, supports_clc: bool) -> Result<(), GemmPlanErro
 
 fn check_gemm_target_caps(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(), GemmPlanError> {
     if !dtype_supported_on(facts.target_sm, req.dtype) {
         return Err(GemmPlanError::UnsupportedDTypeOnTarget);
@@ -874,7 +816,7 @@ fn bq_min_tile_n(
 /// any Stage 4 GEMM request.
 pub fn validate_gemm_epilogue_and_scales(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(), GemmPlanError> {
     check_gemm_dims_groups(req)?;
     check_gemm_grouped_caps(req)?;
@@ -1160,7 +1102,7 @@ fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
 
 fn is_dense_2cta_256n(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
     eff_m: u32,
     eff_n: u32,
     min_1cta_tn: u32,
@@ -1206,7 +1148,7 @@ fn is_dense_2cta_256n(
     tm * tn >= clusters
 }
 
-fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u32) -> bool {
+fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u32) -> bool {
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
@@ -1253,7 +1195,7 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
 
 fn blackwell_select_raw_tile(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> (u32, u32, u32) {
     let needs_m128 = req.dtype.is_block_scaled_fp4()
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
@@ -1347,7 +1289,7 @@ fn blackwell_select_raw_tile(
 
 fn derive_blackwell_dc_tile(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     let needs_m128 = req.dtype.is_block_scaled_fp4()
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
@@ -1410,7 +1352,7 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     (tm, tn)
 }
 
-fn hopper_uses_pingpong(req: GemmPlanRequest, facts: GemmHardwareFacts, cwg: u32) -> bool {
+fn hopper_uses_pingpong(req: GemmPlanRequest, facts: NvidiaTargetFacts, cwg: u32) -> bool {
     if !facts.supports_pingpong {
         return false;
     }
@@ -1431,7 +1373,7 @@ fn hopper_cluster_ctas(_req: GemmPlanRequest, _cwg: u32, _pp: bool) -> u32 {
 
 fn derive_hopper_tile(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     let (tm, tn) = hopper_select_raw_tile(req);
     if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
@@ -1458,7 +1400,7 @@ fn derive_hopper_tile(
 
 fn derive_mma_sync_tile(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     let is_fp4 = req.dtype.is_block_scaled_fp4();
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
@@ -1542,7 +1484,7 @@ fn derive_mma_sync_tile(
 fn derive_gemm_family_tile(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     if matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
         && matches!(
@@ -1666,7 +1608,7 @@ fn derive_gemm_active_ctas(
 /// - Split-K (`splits`) derived for `GroupedTgmm` when output tiles underfill the SM wave.
 fn plan_splitk_gemv(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let paired = req.epilogue.is_gated_packed();
     let out_n = if paired { req.n / 2 } else { req.n };
@@ -1778,7 +1720,7 @@ fn linear_ce_summary_scratch_bytes(
 fn derive_plan_splits_and_ctas(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
     cluster_ctas: u32,
     effective_persistent: bool,
     has_step_scales: bool,
@@ -1841,7 +1783,7 @@ fn derive_plan_splits_and_ctas(
 #[allow(clippy::question_mark)]
 fn plan_gemm_for_tma(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
     uses_tma: bool,
 ) -> Result<Option<GemmLaunchPlan>, GemmPlanError> {
     let is_grouped = matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm);
@@ -2013,7 +1955,7 @@ fn plan_gemm_for_tma(
 
 pub fn derive_gemm_plan(
     req: GemmPlanRequest,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     validate_gemm_epilogue_and_scales(req, facts)?;
 

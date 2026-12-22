@@ -15,17 +15,20 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, legalize_nvidia_request};
+use crate::codegen::legalize::{
+    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+};
 use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::plan::{
-    RecurrenceHardwareFacts, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
+    RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
     RecurrencePlanRequest, derive_chunk_bwd_smem_layout, derive_recurrence_plan,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -497,25 +500,25 @@ fn slice_byte_offset(slice_start: u32, row_bytes: u32, is_mn: bool, core_matrix:
 ///   initial-state adjoint `p_dh0[BH, Dk, Dv]`, and total value gradient `p_dv_new[BH, T, Dv]`.
 pub fn emit_recurrence_chunk_bwd_dq_dh_ptx(
     spec: ChunkRecurrenceBwdSpec,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(spec, facts)
 }
 
-/// Emits `ChunkBwdDqDh` under explicit [`RecurrenceHardwareFacts`].
+/// Emits `ChunkBwdDqDh` under explicit [`NvidiaTargetFacts`].
 pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
-    facts: RecurrenceHardwareFacts,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -640,7 +643,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         allowed_aliases.push(AliasRule { arg_index, ret_index: 1, required: false });
     }
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -1385,26 +1388,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 // ===========================================================================
@@ -1419,25 +1403,25 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
 ///   `[BH, T]` or `PerKeyDim` `[BH, T, Dk]`) using `tcgen05` / `wgmma` / `mma.sync`.
 pub fn emit_recurrence_chunk_bwd_wy_key_ptx(
     spec: ChunkRecurrenceBwdSpec,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(spec, facts)
 }
 
-/// Emits `ChunkBwdWyKey` under explicit [`RecurrenceHardwareFacts`].
+/// Emits `ChunkBwdWyKey` under explicit [`NvidiaTargetFacts`].
 pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
-    facts: RecurrenceHardwareFacts,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1574,7 +1558,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -2452,24 +2436,5 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text().map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }

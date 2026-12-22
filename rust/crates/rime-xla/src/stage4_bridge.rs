@@ -7,23 +7,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::{
-    FormalKernelAbi, FormalParamRole, FormalTmaExpectation, GridDimRule, ScalarParamRule,
-    eval_scalar_param_rule, validate_stage4_launch_against_abi,
-};
-use rime_ptx::codegen::attention::{AttentionHardwareFacts, AttentionMask};
+use rime_ptx::codegen::abi::FormalKernelAbi;
+use rime_ptx::codegen::attention::AttentionMask;
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::recurrence::{DecayKind, RecurrenceHardwareFacts};
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::recurrence::DecayKind;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaInterleave, TmaL2Promotion, TmaOobFill,
-    TmaSwizzle, TmaTiledSpec, derive_tma_2d_plan_with_swizzle, derive_tma_3d_plan_with_swizzle,
+    TmaSwizzle, TmaTiledSpec,
 };
-use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
 use crate::compile::{assemble_or_wrap_ptx, compute_kernel_digest};
 use crate::plan::{PlanOutcome, driver_ptx_supports_target};
@@ -458,96 +456,21 @@ impl<'a> AttrMap<'a> {
     }
 }
 
-fn eval_u64_scalar_rule(
-    rule: ScalarParamRule,
-    arg_contracts: &[BufferContract],
-    subbyte_fp4: bool,
-) -> Result<u64, XlaError> {
-    eval_scalar_param_rule(rule, arg_contracts, subbyte_fp4)
-        .map_err(XlaError::Verification)?
-        .ok_or_else(|| {
-            XlaError::Verification(
-                "unbound integer scalar parameter with ScalarParamRule::Any".into(),
-            )
-        })
-}
-
-fn derive_tma_spec_for_expectation(
-    contract: &BufferContract,
-    exp: &FormalTmaExpectation,
-    target_sm: TargetSm,
-) -> Result<(TmaTiledSpec, u8), XlaError> {
-    let elem_bytes = exp.data_type.element_bytes().ok_or_else(|| {
-        XlaError::Verification(format!(
-            "subbyte TMA data type {:?} unsupported by XLA StreamExecutor TmaDescriptor",
-            exp.data_type
-        ))
-    })?;
-    let elem_byte_width = u8::try_from(elem_bytes).map_err(|_| {
-        XlaError::Verification(format!("TMA element byte width {elem_bytes} out of range"))
-    })?;
-    if contract.rank != exp.rank {
-        return Err(XlaError::Verification(format!(
-            "TMA param #{} expects rank {}, buffer has rank {}",
-            exp.param_index, exp.rank, contract.rank
-        )));
-    }
-    let rank = contract.rank as usize;
-    let tma_inner = contract
-        .dtype
-        .tma_inner_extent(contract.dims[rank - 1], exp.data_type)
+/// Translates a certified tensor map into the descriptor XLA's `KernelArguments` encodes.
+fn tma_spec_to_wire(
+    (is_result, buffer_index): (bool, u32),
+    spec: &TmaTiledSpec,
+) -> Result<TmaDescriptorBinding, XlaError> {
+    let element_byte_width = spec
+        .data_type
+        .element_bytes()
+        .and_then(|bytes| u8::try_from(bytes).ok())
         .ok_or_else(|| {
             XlaError::Verification(format!(
-                "TMA param #{} dtype {:?} (inner={}) incompatible with {:?}",
-                exp.param_index,
-                contract.dtype,
-                contract.dims[rank - 1],
-                exp.data_type
+                "TMA data type {:?} is not representable in XLA StreamExecutor TmaDescriptor",
+                spec.data_type
             ))
         })?;
-    let plan = match exp.rank {
-        2 => derive_tma_2d_plan_with_swizzle(
-            [contract.dims[0], tma_inner],
-            true,
-            [exp.box_dim[1], exp.box_dim[0]],
-            exp.data_type,
-            target_sm,
-            Some(exp.swizzle),
-        ),
-        3 => derive_tma_3d_plan_with_swizzle(
-            [contract.dims[0], contract.dims[1], tma_inner],
-            [exp.box_dim[1], exp.box_dim[0]],
-            exp.data_type,
-            target_sm,
-            Some(exp.swizzle),
-        ),
-        r => {
-            return Err(XlaError::Verification(format!(
-                "unsupported TMA expectation rank {r} (expected 2 or 3)"
-            )));
-        }
-    }
-    .map_err(|err| {
-        XlaError::Verification(format!(
-            "failed to derive TMA descriptor for param #{}: {err:?}",
-            exp.param_index
-        ))
-    })?;
-    Ok((plan.spec, elem_byte_width))
-}
-
-fn tma_spec_to_wire(
-    is_result: bool,
-    buffer_index: u32,
-    spec: &TmaTiledSpec,
-    element_byte_width: u8,
-) -> Result<TmaDescriptorBinding, XlaError> {
-    if !(1..=5).contains(&spec.rank) {
-        return Err(XlaError::Verification(format!(
-            "TMA rank {} outside supported [1, 5]",
-            spec.rank
-        )));
-    }
     let rank = spec.rank as usize;
     let mut global_dims = [0u64; 5];
     let mut global_strides = [0u64; 4];
@@ -556,8 +479,7 @@ fn tma_spec_to_wire(
     global_dims[..rank].copy_from_slice(&spec.global_dim[..rank]);
     box_dims[..rank].copy_from_slice(&spec.box_dim[..rank]);
     element_strides[..rank].copy_from_slice(&spec.element_stride[..rank]);
-    let stride_rank = rank.saturating_sub(1);
-    global_strides[..stride_rank].copy_from_slice(&spec.global_stride_bytes[..stride_rank]);
+    global_strides[..rank - 1].copy_from_slice(&spec.global_stride_bytes[..rank - 1]);
     let swizzle = match spec.swizzle {
         TmaSwizzle::None => 0,
         TmaSwizzle::B32 => 1,
@@ -602,17 +524,17 @@ fn tma_spec_to_wire(
     Ok(binding)
 }
 
-pub(crate) struct EvaluatedAbiLaunch {
+/// One certified launch as XLA's custom kernel thunk takes it.
+pub(crate) struct XlaLaunch {
     pub(crate) grid_dims: [u32; 3],
     pub(crate) arg_bindings: Vec<KernelArgBinding>,
     pub(crate) tma_descriptors: Vec<TmaDescriptorBinding>,
 }
 
-/// Evaluates and certifies a Stage 4 `FormalKernelAbi` launch (supporting raw buffer pointers,
-/// 2D/3D hardware TMA descriptors, typed scalar arguments, and verified in-place aliases) through
-/// `validate_stage4_launch_against_abi`.
+/// Evaluates `abi`'s launch rules on XLA's tensors ([`FormalKernelAbi::eval_launch`], their one
+/// owner) and translates the certified launch to XLA's kernel arguments.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_formal_abi_launch(
+pub(crate) fn certify_xla_launch(
     abi: &FormalKernelAbi,
     target_sm: TargetSm,
     operands: &[TensorDesc],
@@ -621,263 +543,117 @@ pub(crate) fn evaluate_formal_abi_launch(
     scalar_f32_bits: &[u32],
     require_finalized_layout: bool,
     family_label: &str,
-) -> Result<EvaluatedAbiLaunch, XlaError> {
-    let arg_contracts = operands
-        .iter()
-        .map(|t| tensor_to_buffer_contract(t, require_finalized_layout, family_label))
-        .collect::<Result<Vec<_>, _>>()?;
-    let ret_contracts = results
-        .iter()
-        .map(|t| tensor_to_buffer_contract(t, require_finalized_layout, family_label))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if arg_contracts.len() != abi.arg_specs.len() || ret_contracts.len() != abi.ret_specs.len() {
-        return Err(XlaError::Verification(format!(
-            "tensor arity ({}, {}) != formal ABI ({}, {})",
-            arg_contracts.len(),
-            ret_contracts.len(),
-            abi.arg_specs.len(),
-            abi.ret_specs.len()
-        )));
-    }
-
-    let grid_caps = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
-    let mut grid = [1u32; 3];
-    for (axis, rule) in abi.grid_rules.iter().enumerate() {
-        let dim_u64 = match *rule {
-            GridDimRule::Fixed(n) => u64::from(n),
-            GridDimRule::EqArgDim { arg, dim } => arg_contracts[arg as usize].dims[dim as usize],
-            GridDimRule::CeilDivArgDim { arg, dim, div, mul } => arg_contracts[arg as usize].dims
-                [dim as usize]
-                .div_ceil(u64::from(div))
-                .checked_mul(u64::from(mul))
-                .ok_or_else(|| XlaError::Verification(format!("grid[{axis}] overflow")))?,
-            GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
-            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => arg_contracts
-                [arg as usize]
-                .dims[dim as usize]
-                .div_ceil(u64::from(div))
-                .checked_mul(u64::from(mul))
-                .ok_or_else(|| XlaError::Verification(format!("grid[{axis}] overflow")))?
-                .min(u64::from(max)),
-        };
-        let val = u32::try_from(dim_u64).map_err(|_| {
-            XlaError::Verification(format!(
-                "grid[{axis}]={dim_u64} exceeds u32 CUDA grid limit"
-            ))
-        })?;
-        if val == 0 || val > grid_caps[axis] {
-            return Err(XlaError::Verification(format!(
-                "grid[{axis}]={val} outside CUDA hardware range [1, {}]",
-                grid_caps[axis]
-            )));
-        }
-        let cluster_dim = abi.required_cluster[axis];
-        if cluster_dim > 1 && !val.is_multiple_of(cluster_dim) {
-            return Err(XlaError::Verification(format!(
-                "grid[{axis}]={val} must be a multiple of cluster[{axis}]={cluster_dim}"
-            )));
-        }
-        grid[axis] = val;
-    }
-
-    // Map each aliased result buffer to its canonical operand index so raw-vs-TMA uniqueness holds
-    // even across XLA's deduplicated `KernelArguments` slice table.
-    let mut alias_of_ret: BTreeMap<u32, u32> = BTreeMap::new();
-    for a in output_aliases {
-        if a.operand_index as usize >= operands.len() || a.result_index as usize >= results.len() {
-            return Err(XlaError::Verification(format!(
-                "output_alias (result {} -> operand {}) out of range for ({} operands, {} results)",
-                a.result_index,
-                a.operand_index,
-                operands.len(),
-                results.len()
-            )));
-        }
-        if alias_of_ret.insert(a.result_index, a.operand_index).is_some() {
-            return Err(XlaError::Verification(format!(
-                "duplicate output_alias for result {}",
-                a.result_index
-            )));
-        }
-    }
-    let canonical_buf = |is_result: bool, idx: u32| -> (bool, u32) {
-        if is_result
-            && let Some(&op_idx) = alias_of_ret.get(&idx)
-        {
-            return (false, op_idx);
-        }
-        (is_result, idx)
+) -> Result<XlaLaunch, XlaError> {
+    let contracts = |tensors: &[TensorDesc]| {
+        tensors
+            .iter()
+            .map(|t| tensor_to_buffer_contract(t, require_finalized_layout, family_label))
+            .collect::<Result<Vec<_>, _>>()
     };
+    let arg_contracts = contracts(operands)?;
+    let ret_contracts = contracts(results)?;
+    let free_scalars: Vec<KernelParamBinding> = scalar_f32_bits
+        .iter()
+        .map(|&bits| KernelParamBinding::ScalarF32Bits(bits))
+        .collect();
 
-    let mut abi_bindings = Vec::with_capacity(abi.param_roles.len());
-    let mut wire_bindings = Vec::with_capacity(abi.param_roles.len());
+    let mut operand_of_result: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut aliases = Vec::with_capacity(output_aliases.len());
+    for alias in output_aliases {
+        let (Ok(arg), Ok(ret)) = (
+            u8::try_from(alias.operand_index),
+            u8::try_from(alias.result_index),
+        ) else {
+            return Err(XlaError::Verification(format!(
+                "output alias (result {} -> operand {}) is beyond any kernel's buffers",
+                alias.result_index, alias.operand_index
+            )));
+        };
+        if operand_of_result
+            .insert(alias.result_index, alias.operand_index)
+            .is_some()
+        {
+            return Err(XlaError::Verification(format!(
+                "duplicate output alias for result {}",
+                alias.result_index
+            )));
+        }
+        aliases.push((arg, ret));
+    }
+
+    let launch = abi
+        .eval_launch(
+            target_sm,
+            &arg_contracts,
+            &ret_contracts,
+            &free_scalars,
+            Some(&aliases),
+        )
+        .map_err(|violation| XlaError::Verification(violation.to_string()))?;
+
+    // XLA's `KernelArguments` keeps one slot per distinct buffer, an aliased result sharing its
+    // operand's, so one buffer cannot be both a raw pointer and a tensor map, nor two maps.
+    let result_slot = |index: u8| match operand_of_result.get(&u32::from(index)) {
+        Some(&operand) => (false, operand),
+        None => (true, u32::from(index)),
+    };
+    let mut slots: BTreeMap<(bool, u32), Option<TmaDescriptorBinding>> = BTreeMap::new();
+    let mut arg_bindings = Vec::with_capacity(launch.bindings().len());
     let mut tma_descriptors = Vec::new();
-    let mut raw_bufs: BTreeSet<(bool, u32)> = BTreeSet::new();
-    let mut tma_bufs: BTreeMap<(bool, u32), TmaDescriptorBinding> = BTreeMap::new();
-    let mut f32_cursor = 0usize;
-
-    for (param_idx, (role, rule)) in abi.param_roles.iter().zip(&abi.scalar_rules).enumerate() {
-        match *role {
-            FormalParamRole::DeviceArg(idx) => {
-                let key = canonical_buf(false, u32::from(idx));
-                if tma_bufs.contains_key(&key) {
-                    return Err(XlaError::Verification(format!(
-                        "operand {idx} bound as both TMA descriptor and raw pointer"
-                    )));
-                }
-                raw_bufs.insert(key);
-                abi_bindings.push(KernelParamBinding::DeviceArg(idx));
-                wire_bindings.push(KernelArgBinding::Operand(u32::from(idx)));
+    for binding in launch.bindings() {
+        let (slot, map, wire) = match *binding {
+            KernelParamBinding::DeviceArg(arg) => {
+                let index = u32::from(arg);
+                ((false, index), None, KernelArgBinding::Operand(index))
             }
-            FormalParamRole::DeviceRet(idx) => {
-                let key = canonical_buf(true, u32::from(idx));
-                if tma_bufs.contains_key(&key) {
-                    return Err(XlaError::Verification(format!(
-                        "result {idx} bound as both TMA descriptor and raw pointer"
-                    )));
-                }
-                raw_bufs.insert(key);
-                abi_bindings.push(KernelParamBinding::DeviceRet(idx));
-                wire_bindings.push(KernelArgBinding::Result(u32::from(idx)));
+            KernelParamBinding::DeviceRet(ret) => {
+                let index = u32::from(ret);
+                (result_slot(ret), None, KernelArgBinding::Result(index))
             }
-            FormalParamRole::TmaInput(idx) => {
-                let key = canonical_buf(false, u32::from(idx));
-                if raw_bufs.contains(&key) {
-                    return Err(XlaError::Verification(format!(
-                        "operand {idx} bound as both raw pointer and TMA descriptor"
-                    )));
-                }
-                let exp = abi
-                    .tma_expectations
-                    .iter()
-                    .find(|e| usize::from(e.param_index) == param_idx)
-                    .ok_or_else(|| {
-                        XlaError::Verification(format!(
-                            "missing FormalTmaExpectation for TmaInput param #{param_idx}"
-                        ))
-                    })?;
-                let (tma_spec, elem_w) =
-                    derive_tma_spec_for_expectation(&arg_contracts[idx as usize], exp, target_sm)?;
-                let wire_tma = tma_spec_to_wire(key.0, key.1, &tma_spec, elem_w)?;
-                if let Some(prev) = tma_bufs.get(&key) {
-                    if *prev != wire_tma {
-                        return Err(XlaError::Verification(format!(
-                            "conflicting TMA descriptors bound to operand {idx}"
-                        )));
-                    }
-                } else {
-                    tma_bufs.insert(key, wire_tma);
-                    tma_descriptors.push(wire_tma);
-                }
-                abi_bindings.push(KernelParamBinding::TmaInput {
-                    arg_index: idx,
-                    spec: tma_spec,
-                });
-                wire_bindings.push(KernelArgBinding::Operand(u32::from(idx)));
+            KernelParamBinding::TmaInput { arg_index, spec } => {
+                let index = u32::from(arg_index);
+                let slot = (false, index);
+                let map = tma_spec_to_wire(slot, &spec)?;
+                (slot, Some(map), KernelArgBinding::Operand(index))
             }
-            FormalParamRole::TmaOutput(idx) => {
-                let key = canonical_buf(true, u32::from(idx));
-                if raw_bufs.contains(&key) {
-                    return Err(XlaError::Verification(format!(
-                        "result {idx} bound as both raw pointer and TMA descriptor"
-                    )));
-                }
-                let exp = abi
-                    .tma_expectations
-                    .iter()
-                    .find(|e| usize::from(e.param_index) == param_idx)
-                    .ok_or_else(|| {
-                        XlaError::Verification(format!(
-                            "missing FormalTmaExpectation for TmaOutput param #{param_idx}"
-                        ))
-                    })?;
-                let (tma_spec, elem_w) =
-                    derive_tma_spec_for_expectation(&ret_contracts[idx as usize], exp, target_sm)?;
-                let wire_tma = tma_spec_to_wire(key.0, key.1, &tma_spec, elem_w)?;
-                if let Some(prev) = tma_bufs.get(&key) {
-                    if *prev != wire_tma {
-                        return Err(XlaError::Verification(format!(
-                            "conflicting TMA descriptors bound to result {idx}"
-                        )));
-                    }
-                } else {
-                    tma_bufs.insert(key, wire_tma);
-                    tma_descriptors.push(wire_tma);
-                }
-                abi_bindings.push(KernelParamBinding::TmaOutput {
-                    ret_index: idx,
-                    spec: tma_spec,
-                });
-                wire_bindings.push(KernelArgBinding::Result(u32::from(idx)));
+            KernelParamBinding::TmaOutput { ret_index, spec } => {
+                let index = u32::from(ret_index);
+                let slot = result_slot(ret_index);
+                let map = tma_spec_to_wire(slot, &spec)?;
+                (slot, Some(map), KernelArgBinding::Result(index))
             }
-            FormalParamRole::ScalarU32 => {
-                let raw = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
-                let val = u32::try_from(raw).map_err(|_| {
-                    XlaError::Verification(format!(
-                        "u32 scalar param value {raw} exceeds u32::MAX"
-                    ))
-                })?;
-                abi_bindings.push(KernelParamBinding::ScalarU32(val));
-                wire_bindings.push(KernelArgBinding::ScalarU32(val));
+            KernelParamBinding::ScalarU32(value) => {
+                arg_bindings.push(KernelArgBinding::ScalarU32(value));
+                continue;
             }
-            FormalParamRole::ScalarU64 => {
-                let val = eval_u64_scalar_rule(*rule, &arg_contracts, abi.subbyte_fp4)?;
-                abi_bindings.push(KernelParamBinding::ScalarU64(val));
-                wire_bindings.push(KernelArgBinding::ScalarU64(val));
+            KernelParamBinding::ScalarU64(value) => {
+                arg_bindings.push(KernelArgBinding::ScalarU64(value));
+                continue;
             }
-            FormalParamRole::ScalarF32 => {
-                let &bits = scalar_f32_bits.get(f32_cursor).ok_or_else(|| {
-                    XlaError::Verification(format!(
-                        "missing required f32 scalar parameter #{f32_cursor}"
-                    ))
-                })?;
-                f32_cursor += 1;
-                abi_bindings.push(KernelParamBinding::ScalarF32Bits(bits));
-                wire_bindings.push(KernelArgBinding::ScalarF32Bits(bits));
+            KernelParamBinding::ScalarF32Bits(bits) => {
+                arg_bindings.push(KernelArgBinding::ScalarF32Bits(bits));
+                continue;
             }
-            FormalParamRole::ScalarF64 => {
-                return Err(XlaError::Verification(
-                    "unsupported Stage 4 ScalarF64 param role".into(),
-                ));
+            KernelParamBinding::ScalarF64Bits(bits) => {
+                arg_bindings.push(KernelArgBinding::ScalarF64Bits(bits));
+                continue;
+            }
+        };
+        match slots.insert(slot, map) {
+            None => tma_descriptors.extend(map),
+            Some(bound) if bound == map => {}
+            Some(_) => {
+                return Err(XlaError::Verification(format!(
+                    "{family_label} binds one buffer two ways ({wire:?}): XLA passes each buffer once"
+                )));
             }
         }
-    }
-    if f32_cursor != scalar_f32_bits.len() {
-        return Err(XlaError::Verification(format!(
-            "unused f32 scalar parameters ({} provided, {f32_cursor} consumed)",
-            scalar_f32_bits.len()
-        )));
+        arg_bindings.push(wire);
     }
 
-    let mut aliases_u8 = Vec::with_capacity(output_aliases.len());
-    for a in output_aliases {
-        let arg_i = u8::try_from(a.operand_index).map_err(|_| {
-            XlaError::Verification(format!("alias operand_index {} > 255", a.operand_index))
-        })?;
-        let ret_i = u8::try_from(a.result_index).map_err(|_| {
-            XlaError::Verification(format!("alias result_index {} > 255", a.result_index))
-        })?;
-        aliases_u8.push((arg_i, ret_i));
-    }
-
-    validate_stage4_launch_against_abi(
-        abi,
-        &abi_bindings,
-        target_sm,
-        &arg_contracts,
-        &ret_contracts,
-        grid,
-        abi.required_block,
-        abi.required_cluster,
-        abi.smem_bytes,
-        Some(&aliases_u8),
-    )
-    .map_err(XlaError::Verification)?;
-
-    Ok(EvaluatedAbiLaunch {
-        grid_dims: grid,
-        arg_bindings: wire_bindings,
+    Ok(XlaLaunch {
+        grid_dims: launch.grid(),
+        arg_bindings,
         tma_descriptors,
     })
 }
@@ -893,31 +669,49 @@ pub(crate) struct EmittedStage4Kernel {
 }
 
 impl EmittedStage4Kernel {
-    pub(crate) fn from_generated(
-        generated: GeneratedKernel,
-        family_label: &str,
-    ) -> Result<Self, String> {
-        let entry_symbol = generated
-            .module
-            .kernels
-            .first()
-            .map(|k| k.name.clone())
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| format!("{family_label} emitter returned empty PTX module"))?;
+    pub(crate) fn from_generated(generated: GeneratedKernel) -> Self {
         let zeroed_output_indices = generated
             .formal_abi
             .zeroed_ret_indices
             .iter()
             .map(|&i| u32::from(i))
             .collect();
-        Ok(Self {
-            entry_symbol,
+        Self {
+            entry_symbol: generated.symbol,
             ptx_version: generated.module.ptx_version,
             ptx_text: generated.ptx_text,
             formal_abi: generated.formal_abi,
             zeroed_output_indices,
-        })
+        }
     }
+}
+
+/// A family's planning error as the reason XLA logs for falling back; an internal defect stays one.
+pub(crate) fn emit_reason<P: std::fmt::Debug>(err: EmitError<P>) -> EmitError<String> {
+    match err {
+        EmitError::Plan(reason) => EmitError::Plan(format!("{reason:?}")),
+        EmitError::Internal(diagnosis) => EmitError::Internal(diagnosis),
+    }
+}
+
+/// Splits an emission at plan time: a request the planner rejects declines, so XLA falls back to its
+/// own lowering, while a kernel its own audit rejects fails the compile instead of hiding as one.
+pub(crate) fn planned_emission(
+    emission: Result<EmittedStage4Kernel, EmitError<String>>,
+    composite_name: &str,
+) -> Result<Result<EmittedStage4Kernel, String>, XlaError> {
+    match emission {
+        Ok(kernel) => Ok(Ok(kernel)),
+        Err(EmitError::Plan(reason)) => Ok(Err(format!(
+            "Stage 4 {composite_name} kernel rejected: {reason}"
+        ))),
+        Err(internal) => Err(emission_failure(composite_name, internal)),
+    }
+}
+
+/// Any emission failure after a plan was accepted, or an internal one at plan time, fails the compile.
+pub(crate) fn emission_failure(composite_name: &str, err: EmitError<String>) -> XlaError {
+    XlaError::Verification(format!("Stage 4 {composite_name} PTX emission failed: {err}"))
 }
 
 /// Canonical `(tag, window_size)` wire encoding for [`AttentionMask`].
@@ -1077,40 +871,21 @@ pub(crate) fn parse_recurrence_decay_attr(s: &str) -> Result<DecayKind, String> 
     }
 }
 
-/// Builds target-bound `AttentionHardwareFacts` honoring nonzero `smem_per_block_optin` and
-/// `sm_count` ceilings from XLA's `DeviceTarget`. Shared by prefill (`stage4_families`) and
-/// FlashDecoding/QSA (`stage4_attention`).
-pub(crate) fn effective_attention_facts(
+/// Hardware facts of the exact launch device: the catalog's facts for `target_sm`, narrowed to the
+/// opt-in shared memory and multiprocessor count XLA's `DeviceTarget` reports (`0` = unreported).
+/// The ONE place every Stage 4 composite takes its planning facts from.
+pub(crate) fn device_facts(
     target_sm: TargetSm,
     max_smem_bytes: u32,
     sm_count: u32,
-) -> Result<AttentionHardwareFacts, String> {
-    let mut facts = AttentionHardwareFacts::for_sm(target_sm)
-        .map_err(|err| format!("unsupported attention target {target_sm}: {err:?}"))?;
+) -> Result<NvidiaTargetFacts, String> {
+    let mut facts = NvidiaTargetFacts::for_sm(target_sm)
+        .map_err(|err| format!("no hardware facts for target {target_sm}: {err:?}"))?;
     if max_smem_bytes > 0 {
         facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
     }
     if sm_count > 0 {
-        facts.multiprocessors = sm_count.clamp(1, 4096);
-    }
-    Ok(facts)
-}
-
-/// Builds target-bound `RecurrenceHardwareFacts` honoring nonzero `smem_per_block_optin` and
-/// `sm_count` ceilings from XLA's `DeviceTarget`. Shared by chunked (`stage4_families`) and
-/// step/backward/conv1d (`stage4_recurrence`) composites.
-pub(crate) fn effective_recurrence_facts(
-    target_sm: TargetSm,
-    max_smem_bytes: u32,
-    sm_count: u32,
-) -> Result<RecurrenceHardwareFacts, String> {
-    let mut facts = RecurrenceHardwareFacts::for_sm(target_sm)
-        .map_err(|err| format!("unsupported recurrence target {target_sm}: {err:?}"))?;
-    if max_smem_bytes > 0 {
-        facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem_bytes);
-    }
-    if sm_count > 0 {
-        facts.multiprocessors = sm_count.clamp(1, 4096);
+        facts.multiprocessors = sm_count;
     }
     Ok(facts)
 }
@@ -1175,7 +950,7 @@ pub(crate) fn finalize_stage4_plan(
             req.target.driver_ptx_major, req.target.driver_ptx_minor, ptx_maj, ptx_min
         )));
     }
-    if let Err(err) = evaluate_formal_abi_launch(
+    if let Err(err) = certify_xla_launch(
         &emitted.formal_abi,
         target_sm,
         &req.operands,
@@ -1301,7 +1076,7 @@ pub(crate) fn finalize_stage4_compile(
         )));
     }
 
-    let evaluated = evaluate_formal_abi_launch(
+    let evaluated = certify_xla_launch(
         &emitted.formal_abi,
         target_sm,
         &req.operands,

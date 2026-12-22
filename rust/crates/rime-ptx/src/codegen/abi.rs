@@ -13,9 +13,11 @@ use rime_facts::TargetSm;
 
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::tma::{
-    BufferContract, BufferDType, KernelParamBinding, TmaDataType, TmaInterleave, TmaOobFill,
-    TmaSwizzle, reconcile_bindings_with_contracts, select_inner_box_swizzle_with_override,
+    BufferContract, BufferDType, KernelParamBinding, TmaDataType, TmaInterleave, TmaL2Promotion,
+    TmaOobFill, TmaSpecError, TmaSwizzle, TmaTiledSpec, select_inner_box_swizzle_with_override,
+    validate_tma_tiled_spec,
 };
+use crate::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
 const ABI_VERSION: u8 = 2;
@@ -499,6 +501,12 @@ impl FormalKernelAbi {
         for rule in &self.allowed_aliases {
             if rule.arg_index >= n_args || rule.ret_index >= n_rets {
                 return Err("AliasRule index out of range".into());
+            }
+            if self.zeroed_ret_indices.contains(&rule.ret_index) {
+                return Err(format!(
+                    "FormalKernelAbi result {} is both zeroed before launch and aliased to operand {}",
+                    rule.ret_index, rule.arg_index
+                ));
             }
         }
         for gr in self.grid_rules {
@@ -1260,321 +1268,642 @@ pub fn verify_ptx_header_matches_abi(
     Ok(())
 }
 
-fn check_buffer_against_spec(
-    label: &str,
-    contract: &BufferContract,
-    spec: &FormalBufferSpec,
-    arg_contracts: &[BufferContract],
-    ret_contracts: &[BufferContract],
-    subbyte_fp4: bool,
-) -> Result<(), String> {
-    if (spec.dtype_mask & dtype_bit(contract.dtype)) == 0 {
-        return Err(format!(
-            "{label} dtype {:?} rejected by formal ABI mask {:#06x}",
-            contract.dtype, spec.dtype_mask
-        ));
-    }
-    if let Some(ref_arg) = spec.same_dtype_as_arg {
-        let ref_dt = arg_contracts[ref_arg as usize].dtype;
-        if contract.dtype != ref_dt {
-            return Err(format!(
-                "{label} dtype {:?} must match arg[{ref_arg}] dtype {ref_dt:?}",
-                contract.dtype
-            ));
-        }
-    }
-    match spec.rank {
-        Some(expected_rank) => {
-            if contract.rank != expected_rank {
-                return Err(format!(
-                    "{label} rank {} != formal ABI required rank {expected_rank}",
-                    contract.rank
-                ));
-            }
-            for d in 0..(expected_rank as usize) {
-                let val = contract.dims[d];
-                match spec.dims[d] {
-                    DimConstraint::AnyPos => {
-                        if val == 0 {
-                            return Err(format!("{label} dim[{d}] must be > 0"));
-                        }
-                    }
-                    DimConstraint::Fixed(c) => {
-                        if val != u64::from(c) {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != required fixed {c}"
-                            ));
-                        }
-                    }
-                    DimConstraint::MultipleOf(m) => {
-                        if val == 0 || !val.is_multiple_of(u64::from(m)) {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} must be a positive multiple of {m}"
-                            ));
-                        }
-                    }
-                    DimConstraint::LogicalMultipleOf(m) => {
-                        let pack = logical_pack_factor(contract.dtype, subbyte_fp4);
-                        let logical = val
-                            .checked_mul(pack)
-                            .ok_or_else(|| format!("{label} dim[{d}] logical extent overflow"))?;
-                        if logical == 0 || !logical.is_multiple_of(u64::from(m)) {
-                            return Err(format!(
-                                "{label} logical dim[{d}]={logical} (storage={val}, pack={pack}) must be a positive multiple of {m}"
-                            ));
-                        }
-                    }
-                    DimConstraint::LogicalFixed(c) => {
-                        let pack = logical_pack_factor(contract.dtype, subbyte_fp4);
-                        let logical = val
-                            .checked_mul(pack)
-                            .ok_or_else(|| format!("{label} dim[{d}] logical extent overflow"))?;
-                        if logical != u64::from(c) {
-                            return Err(format!(
-                                "{label} logical dim[{d}]={logical} (storage={val}, pack={pack}) != required fixed {c}"
-                            ));
-                        }
-                    }
-                    DimConstraint::EqArgDim { arg, dim } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let expected = a.dims[dim as usize];
-                        if val != expected {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != arg[{arg}].dim[{dim}]={expected}"
-                            ));
-                        }
-                    }
-                    DimConstraint::DivArgDim { arg, dim, div } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let base = a.dims[dim as usize];
-                        let d_u64 = u64::from(div);
-                        if !base.is_multiple_of(d_u64) || val != base / d_u64 {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != arg[{arg}].dim[{dim}] ({base}) / {div}"
-                            ));
-                        }
-                    }
-                    DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let base = a.dims[dim as usize];
-                        let prod = base
-                            .checked_mul(u64::from(mul))
-                            .ok_or_else(|| format!("{label} dim[{d}] MulDiv overflow"))?;
-                        let d_u64 = u64::from(div);
-                        if !prod.is_multiple_of(d_u64) || val != prod / d_u64 {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != arg[{arg}].dim[{dim}] ({base}) * {mul} / {div}"
-                            ));
-                        }
-                    }
-                    DimConstraint::EqRetDim { ret, dim } => {
-                        let r = &ret_contracts[ret as usize];
-                        if dim >= r.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing ret[{ret}].dim[{dim}]"
-                            ));
-                        }
-                        let expected = r.dims[dim as usize];
-                        if val != expected {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != ret[{ret}].dim[{dim}]={expected}"
-                            ));
-                        }
-                    }
-                    DimConstraint::AtLeast(min) => {
-                        if val < u64::from(min) {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} < required minimum {min}"
-                            ));
-                        }
-                    }
-                    DimConstraint::AddArgDim { arg, dim, add } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let expected = a.dims[dim as usize]
-                            .checked_add(u64::from(add))
-                            .ok_or_else(|| format!("{label} dim[{d}] AddArgDim overflow"))?;
-                        if val != expected {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != arg[{arg}].dim[{dim}] + {add} ({expected})"
-                            ));
-                        }
-                    }
-                    DimConstraint::LogicalDivArgDim { arg, dim, div } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let pack = logical_pack_factor(a.dtype, subbyte_fp4);
-                        let logical = a.dims[dim as usize]
-                            .checked_mul(pack)
-                            .ok_or_else(|| format!("{label} dim[{d}] LogicalDiv overflow"))?;
-                        let d_u64 = u64::from(div);
-                        if !logical.is_multiple_of(d_u64) || val != logical / d_u64 {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != logical arg[{arg}].dim[{dim}] ({logical}) / {div}"
-                            ));
-                        }
-                    }
-                    DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let base = a.dims[dim as usize];
-                        let sub_u64 = u64::from(sub);
-                        if base <= sub_u64 {
-                            return Err(format!(
-                                "{label} dim[{d}] requires arg[{arg}].dim[{dim}] ({base}) > {sub}"
-                            ));
-                        }
-                        let expected = (base - sub_u64)
-                            .checked_mul(u64::from(mul))
-                            .ok_or_else(|| format!("{label} dim[{d}] SubMulArgDim overflow"))?;
-                        if val != expected {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != (arg[{arg}].dim[{dim}] - {sub}) * {mul} ({expected})"
-                            ));
-                        }
-                    }
-                    DimConstraint::CeilDivArgDim { arg, dim, div } => {
-                        let base = arg_contracts[arg as usize].dims[dim as usize];
-                        let expected = base.div_ceil(u64::from(div));
-                        if val != expected {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} != ceil(arg[{arg}].dim[{dim}] / {div}) ({expected})"
-                            ));
-                        }
-                    }
-                    DimConstraint::MultipleOfArgDim { arg, dim } => {
-                        let a = &arg_contracts[arg as usize];
-                        if dim >= a.rank {
-                            return Err(format!(
-                                "{label} dim[{d}] references missing arg[{arg}].dim[{dim}]"
-                            ));
-                        }
-                        let base = a.dims[dim as usize];
-                        if base == 0 || val == 0 || !val.is_multiple_of(base) {
-                            return Err(format!(
-                                "{label} dim[{d}]={val} must be a positive multiple of arg[{arg}].dim[{dim}] ({base})"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        None => {
-            if contract.rank == 0 || contract.rank > 4 {
-                return Err(format!("{label} rank {} out of 1..=4", contract.rank));
-            }
-            for (d, &val) in contract.dims.iter().enumerate().take(contract.rank as usize) {
-                if val == 0 {
-                    return Err(format!("{label} dim[{d}] must be > 0"));
-                }
-            }
-        }
-    }
-    Ok(())
+/// One operand or result buffer of a launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferRef {
+    Arg(u8),
+    Ret(u8),
 }
 
-/// Evaluates one `ScalarParamRule` against validated argument buffer contracts (`Ok(None)` for
-/// `ScalarParamRule::Any`), shared across `validate_stage4_launch_against_abi` and `rime-xla`.
-pub fn eval_scalar_param_rule(
-    rule: ScalarParamRule,
-    arg_contracts: &[BufferContract],
+/// Why a launch does not fit its kernel's formal ABI: plain data naming the violated rule (no text),
+/// so the evaluator returning it stays Aeneas-extractable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbiError {
+    Arity { args: u32, rets: u32, expected_args: u32, expected_rets: u32 },
+    DTypeRejected { buffer: BufferRef, dtype: BufferDType },
+    /// The buffer must share the dtype of the operand its spec names.
+    DTypeDiffersFromArg { buffer: BufferRef, dtype: BufferDType },
+    RankRejected { buffer: BufferRef, rank: u8 },
+    DimRejected { buffer: BufferRef, dim: u8, extent: u64, rule: DimConstraint },
+    /// The rule names a missing dimension, does not divide exactly, or overflows.
+    GridUndefined { axis: u8, rule: GridDimRule },
+    GridOutOfRange { axis: u8, extent: u64, max: u32 },
+    GridSplitsCluster { axis: u8, extent: u64, cluster: u32 },
+    /// The rule names a missing dimension, does not divide exactly, or overflows the parameter.
+    ScalarUndefined { param: u8, rule: ScalarParamRule },
+    /// A caller-chosen scalar is absent or of another type than the parameter.
+    FreeScalarMissing { param: u8, role: FormalParamRole },
+    FreeScalarsUnused { given: u32, used: u32 },
+    BufferMissing { param: u8, role: FormalParamRole },
+    TmaExpectationMissing { param: u8 },
+    /// The buffer's rank or dtype has no tensor map of the shape the kernel copies.
+    TmaIncompatible { param: u8, rank: u8, dtype: BufferDType },
+    TmaIllegal { param: u8, error: TmaSpecError },
+    AliasNotAllowed { arg: u8, ret: u8 },
+    AliasMissing { arg: u8, ret: u8 },
+    BlockMismatch { got: [u32; 3], expected: [u32; 3] },
+    ClusterMismatch { got: [u32; 3], expected: [u32; 3] },
+    SmemMismatch { got: u32, expected: u32 },
+    GridMismatch { got: [u32; 3], expected: [u32; 3] },
+    BindingCount { got: u32, expected: u32 },
+    BindingMismatch { param: u8, role: FormalParamRole },
+}
+
+impl std::fmt::Display for AbiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "launch violates its kernel's formal ABI: {self:?}")
+    }
+}
+
+/// A launch its kernel's formal ABI accepts. Only [`FormalKernelAbi::eval_launch`] makes one, so
+/// holding it is the certificate: XLA launches from it, and `rime-ffi` and Python compare against it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedLaunch {
+    grid: [u32; 3],
+    bindings: Vec<KernelParamBinding>,
+}
+
+impl CertifiedLaunch {
+    pub fn grid(&self) -> [u32; 3] {
+        self.grid
+    }
+
+    /// One binding per kernel parameter, in parameter order.
+    pub fn bindings(&self) -> &[KernelParamBinding] {
+        &self.bindings
+    }
+}
+
+fn extent_of(buffers: &[BufferContract], index: u8, dim: u8) -> Option<u64> {
+    if index as usize >= buffers.len() {
+        return None;
+    }
+    let buffer = buffers[index as usize];
+    if dim >= buffer.rank || dim >= 4 {
+        None
+    } else {
+        Some(buffer.dims[dim as usize])
+    }
+}
+
+fn logical_extent_of(
+    buffers: &[BufferContract],
+    index: u8,
+    dim: u8,
     subbyte_fp4: bool,
-) -> Result<Option<u64>, String> {
-    match rule {
-        ScalarParamRule::Any => Ok(None),
-        ScalarParamRule::EqArgDim { arg, dim } => {
-            let a = arg_contracts
-                .get(arg as usize)
-                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
-            if dim >= a.rank {
-                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
-            }
-            Ok(Some(a.dims[dim as usize]))
+) -> Option<u64> {
+    match extent_of(buffers, index, dim) {
+        Some(extent) => {
+            extent.checked_mul(logical_pack_factor(buffers[index as usize].dtype, subbyte_fp4))
         }
+        None => None,
+    }
+}
+
+const fn exact_quotient(value: Option<u64>, div: u64) -> Option<u64> {
+    match value {
+        Some(v) if div != 0 && v.is_multiple_of(div) => Some(v / div),
+        _ => None,
+    }
+}
+
+const fn ceil_quotient(value: Option<u64>, div: u64) -> Option<u64> {
+    match value {
+        Some(v) if div != 0 => Some(v.div_ceil(div)),
+        _ => None,
+    }
+}
+
+const fn times(value: Option<u64>, mul: u64) -> Option<u64> {
+    match value {
+        Some(v) => v.checked_mul(mul),
+        None => None,
+    }
+}
+
+/// `value - sub`, defined only while something is left (`value > sub`).
+const fn remainder_above(value: Option<u64>, sub: u64) -> Option<u64> {
+    match value {
+        Some(v) if v > sub => Some(v - sub),
+        _ => None,
+    }
+}
+
+const fn equals(value: Option<u64>, extent: u64) -> bool {
+    match value {
+        Some(v) => v == extent,
+        None => false,
+    }
+}
+
+const fn positive_multiple(value: Option<u64>, of: u64) -> bool {
+    match value {
+        Some(v) => v > 0 && of > 0 && v.is_multiple_of(of),
+        None => false,
+    }
+}
+
+/// Whether `extent` (holding `pack` logical elements per stored one) satisfies `rule`. A rule naming
+/// a dimension the launch does not have never holds.
+fn dim_rule_holds(
+    rule: DimConstraint,
+    extent: u64,
+    pack: u64,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+    subbyte_fp4: bool,
+) -> bool {
+    match rule {
+        DimConstraint::AnyPos => extent > 0,
+        DimConstraint::Fixed(c) => extent == c as u64,
+        DimConstraint::AtLeast(min) => extent >= min as u64,
+        DimConstraint::MultipleOf(m) => positive_multiple(Some(extent), m as u64),
+        DimConstraint::LogicalMultipleOf(m) => {
+            positive_multiple(extent.checked_mul(pack), m as u64)
+        }
+        DimConstraint::LogicalFixed(c) => equals(extent.checked_mul(pack), c as u64),
+        DimConstraint::EqArgDim { arg, dim } => equals(extent_of(args, arg, dim), extent),
+        DimConstraint::EqRetDim { ret, dim } => equals(extent_of(rets, ret, dim), extent),
+        DimConstraint::DivArgDim { arg, dim, div } => {
+            equals(exact_quotient(extent_of(args, arg, dim), div as u64), extent)
+        }
+        DimConstraint::MulDivArgDim { arg, dim, mul, div } => equals(
+            exact_quotient(times(extent_of(args, arg, dim), mul as u64), div as u64),
+            extent,
+        ),
+        DimConstraint::AddArgDim { arg, dim, add } => match extent_of(args, arg, dim) {
+            Some(base) => equals(base.checked_add(add as u64), extent),
+            None => false,
+        },
+        DimConstraint::LogicalDivArgDim { arg, dim, div } => equals(
+            exact_quotient(logical_extent_of(args, arg, dim, subbyte_fp4), div as u64),
+            extent,
+        ),
+        DimConstraint::SubMulArgDim { arg, dim, sub, mul } => equals(
+            times(remainder_above(extent_of(args, arg, dim), sub as u64), mul as u64),
+            extent,
+        ),
+        DimConstraint::CeilDivArgDim { arg, dim, div } => {
+            equals(ceil_quotient(extent_of(args, arg, dim), div as u64), extent)
+        }
+        DimConstraint::MultipleOfArgDim { arg, dim } => match extent_of(args, arg, dim) {
+            Some(base) => positive_multiple(Some(extent), base),
+            None => false,
+        },
+    }
+}
+
+fn buffer_violation(
+    at: BufferRef,
+    buffer: BufferContract,
+    spec: FormalBufferSpec,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+    subbyte_fp4: bool,
+) -> Option<AbiError> {
+    let dtype = buffer.dtype;
+    if (spec.dtype_mask & dtype_bit(dtype)) == 0 {
+        return Some(AbiError::DTypeRejected { buffer: at, dtype });
+    }
+    let dtype_agrees = match spec.same_dtype_as_arg {
+        Some(arg) => (arg as usize) < args.len() && args[arg as usize].dtype as u8 == dtype as u8,
+        None => true,
+    };
+    if !dtype_agrees {
+        return Some(AbiError::DTypeDiffersFromArg { buffer: at, dtype });
+    }
+    let rank = buffer.rank;
+    let rank_ok = match spec.rank {
+        Some(expected) => rank == expected,
+        None => true,
+    };
+    if !rank_ok || rank == 0 || rank > 4 {
+        return Some(AbiError::RankRejected { buffer: at, rank });
+    }
+    let pack = logical_pack_factor(dtype, subbyte_fp4);
+    let mut found: Option<AbiError> = None;
+    let mut d = 0usize;
+    while found.is_none() && d < rank as usize {
+        let rule = match spec.rank {
+            Some(_) => spec.dims[d],
+            None => DimConstraint::AnyPos,
+        };
+        let extent = buffer.dims[d];
+        if !dim_rule_holds(rule, extent, pack, args, rets, subbyte_fp4) {
+            found = Some(AbiError::DimRejected {
+                buffer: at,
+                dim: d as u8,
+                extent,
+                rule,
+            });
+        }
+        d += 1;
+    }
+    found
+}
+
+fn check_buffers(
+    abi: &FormalKernelAbi,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+) -> Result<(), AbiError> {
+    if args.len() != abi.arg_specs.len() || rets.len() != abi.ret_specs.len() {
+        return Err(AbiError::Arity {
+            args: args.len() as u32,
+            rets: rets.len() as u32,
+            expected_args: abi.arg_specs.len() as u32,
+            expected_rets: abi.ret_specs.len() as u32,
+        });
+    }
+    let mut found: Option<AbiError> = None;
+    let mut a = 0usize;
+    while found.is_none() && a < args.len() {
+        let at = BufferRef::Arg(a as u8);
+        found = buffer_violation(at, args[a], abi.arg_specs[a], args, rets, abi.subbyte_fp4);
+        a += 1;
+    }
+    let mut r = 0usize;
+    while found.is_none() && r < rets.len() {
+        let at = BufferRef::Ret(r as u8);
+        found = buffer_violation(at, rets[r], abi.ret_specs[r], args, rets, abi.subbyte_fp4);
+        r += 1;
+    }
+    match found {
+        Some(violation) => Err(violation),
+        None => Ok(()),
+    }
+}
+
+fn eval_grid_rule(
+    rule: GridDimRule,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+) -> Option<u64> {
+    match rule {
+        GridDimRule::Fixed(v) => Some(v as u64),
+        GridDimRule::EqArgDim { arg, dim } => extent_of(args, arg, dim),
+        GridDimRule::EqRetDim { ret, dim } => extent_of(rets, ret, dim),
+        GridDimRule::CeilDivArgDim { arg, dim, div, mul } => {
+            times(ceil_quotient(extent_of(args, arg, dim), div as u64), mul as u64)
+        }
+        GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
+            match times(ceil_quotient(extent_of(args, arg, dim), div as u64), mul as u64) {
+                Some(tiles) if tiles > max as u64 => Some(max as u64),
+                tiles => tiles,
+            }
+        }
+    }
+}
+
+fn eval_grid(
+    abi: &FormalKernelAbi,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+) -> Result<[u32; 3], AbiError> {
+    let limits = [CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z];
+    let mut grid = [1u32; 3];
+    let mut found: Option<AbiError> = None;
+    let mut axis = 0usize;
+    while found.is_none() && axis < 3 {
+        let rule = abi.grid_rules[axis];
+        let cluster = abi.required_cluster[axis];
+        match eval_grid_rule(rule, args, rets) {
+            None => {
+                found = Some(AbiError::GridUndefined { axis: axis as u8, rule });
+            }
+            Some(extent) => {
+                if extent == 0 || extent > limits[axis] as u64 {
+                    found = Some(AbiError::GridOutOfRange {
+                        axis: axis as u8,
+                        extent,
+                        max: limits[axis],
+                    });
+                } else if !positive_multiple(Some(extent), cluster as u64) {
+                    found = Some(AbiError::GridSplitsCluster {
+                        axis: axis as u8,
+                        extent,
+                        cluster,
+                    });
+                } else {
+                    grid[axis] = extent as u32;
+                }
+            }
+        }
+        axis += 1;
+    }
+    match found {
+        Some(violation) => Err(violation),
+        None => Ok(grid),
+    }
+}
+
+/// The value `rule` fixes for an integer parameter; `None` where it leaves the value to the caller
+/// (`Any`) or is undefined on this launch.
+fn eval_scalar_rule(
+    rule: ScalarParamRule,
+    args: &[BufferContract],
+    subbyte_fp4: bool,
+) -> Option<u64> {
+    match rule {
+        ScalarParamRule::Any => None,
+        ScalarParamRule::Fixed(v) => Some(v as u64),
+        ScalarParamRule::EqArgDim { arg, dim } => extent_of(args, arg, dim),
         ScalarParamRule::EqArgDiv { arg, dim, div } => {
-            let a = arg_contracts
-                .get(arg as usize)
-                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
-            if dim >= a.rank {
-                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
-            }
-            let base = a.dims[dim as usize];
-            let d_u64 = u64::from(div);
-            if d_u64 == 0 || !base.is_multiple_of(d_u64) {
-                return Err(format!(
-                    "arg[{arg}].dim[{dim}]={base} not divisible by {div}"
-                ));
-            }
-            Ok(Some(base / d_u64))
+            exact_quotient(extent_of(args, arg, dim), div as u64)
         }
         ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
-            let a = arg_contracts
-                .get(arg as usize)
-                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
-            if dim >= a.rank {
-                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
-            }
-            let pack = logical_pack_factor(a.dtype, subbyte_fp4);
-            let logical = a.dims[dim as usize]
-                .checked_mul(pack)
-                .ok_or_else(|| format!("arg[{arg}].dim[{dim}] logical dim overflow"))?;
-            let d_u64 = u64::from(div);
-            if d_u64 == 0 || !logical.is_multiple_of(d_u64) {
-                return Err(format!(
-                    "logical arg[{arg}].dim[{dim}]={logical} not divisible by {div}"
-                ));
-            }
-            Ok(Some(logical / d_u64))
+            exact_quotient(logical_extent_of(args, arg, dim, subbyte_fp4), div as u64)
         }
         ScalarParamRule::SubArgDim { arg, dim, sub } => {
-            let a = arg_contracts
-                .get(arg as usize)
-                .ok_or_else(|| format!("scalar rule arg[{arg}] out of range"))?;
-            if dim >= a.rank {
-                return Err(format!("scalar rule arg[{arg}].dim[{dim}] out of range"));
-            }
-            let base = a.dims[dim as usize];
-            let sub_u64 = u64::from(sub);
-            if base <= sub_u64 {
-                return Err(format!(
-                    "requires arg[{arg}].dim[{dim}] ({base}) > {sub}"
-                ));
-            }
-            Ok(Some(base - sub_u64))
+            remainder_above(extent_of(args, arg, dim), sub as u64)
         }
-        ScalarParamRule::Fixed(val) => Ok(Some(u64::from(val))),
     }
 }
 
-/// Complete single-source-of-truth validation of a Stage 4 launch against its authenticated
-/// `FormalKernelAbi` (used by BOTH Python `invoke_stage4_kernel` and Rust FFI `INSTANTIATE`).
+const fn is_scalar_role(role: FormalParamRole) -> bool {
+    matches!(
+        role,
+        FormalParamRole::ScalarU32
+            | FormalParamRole::ScalarU64
+            | FormalParamRole::ScalarF32
+            | FormalParamRole::ScalarF64
+    )
+}
+
+/// Whether the caller, not the ABI, chooses this parameter's value (e.g. an epsilon or a scale).
+const fn is_free_scalar(role: FormalParamRole, rule: ScalarParamRule) -> bool {
+    is_scalar_role(role) && matches!(rule, ScalarParamRule::Any)
+}
+
+/// The tensor map covering all of a contiguous row-major `buffer` with the copy box `exp` fixes.
+fn eval_tma_spec(
+    exp: FormalTmaExpectation,
+    buffer: BufferContract,
+    target: TargetSm,
+) -> Result<TmaTiledSpec, AbiError> {
+    let param = exp.param_index;
+    let incompatible = AbiError::TmaIncompatible {
+        param,
+        rank: buffer.rank,
+        dtype: buffer.dtype,
+    };
+    let rank = buffer.rank as usize;
+    if buffer.rank != exp.rank || rank == 0 || rank > 4 {
+        return Err(incompatible);
+    }
+    let Some(inner) = buffer
+        .dtype
+        .tma_inner_extent(buffer.dims[rank - 1], exp.data_type)
+    else {
+        return Err(incompatible);
+    };
+    let mut stride = match exp.data_type.inner_extent_bytes(inner) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(AbiError::TmaIllegal { param, error }),
+    };
+    let mut global_dim = [1u64; 5];
+    let mut global_stride_bytes = [0u64; 4];
+    global_dim[0] = inner;
+    let mut overflow = false;
+    let mut d = 1usize;
+    while !overflow && d < rank {
+        global_dim[d] = buffer.dims[rank - 1 - d];
+        global_stride_bytes[d - 1] = stride;
+        match stride.checked_mul(global_dim[d]) {
+            Some(next) => stride = next,
+            None => overflow = true,
+        }
+        d += 1;
+    }
+    if overflow {
+        return Err(AbiError::TmaIllegal {
+            param,
+            error: TmaSpecError::ArithmeticOverflow,
+        });
+    }
+    let spec = TmaTiledSpec {
+        rank: exp.rank as u32,
+        data_type: exp.data_type,
+        global_dim,
+        global_stride_bytes,
+        box_dim: exp.box_dim,
+        element_stride: exp.element_stride,
+        interleave: exp.interleave,
+        swizzle: exp.swizzle,
+        l2_promotion: TmaL2Promotion::B128,
+        oob_fill: exp.oob_fill,
+    };
+    match validate_tma_tiled_spec(&spec, target, None) {
+        Ok(()) => Ok(spec),
+        Err(error) => Err(AbiError::TmaIllegal { param, error }),
+    }
+}
+
+fn eval_tma_param(
+    abi: &FormalKernelAbi,
+    param: u8,
+    buffer: BufferContract,
+    target: TargetSm,
+) -> Result<TmaTiledSpec, AbiError> {
+    let mut found: Option<FormalTmaExpectation> = None;
+    let mut i = 0usize;
+    while found.is_none() && i < abi.tma_expectations.len() {
+        if abi.tma_expectations[i].param_index == param {
+            found = Some(abi.tma_expectations[i]);
+        }
+        i += 1;
+    }
+    match found {
+        Some(exp) => eval_tma_spec(exp, buffer, target),
+        None => Err(AbiError::TmaExpectationMissing { param }),
+    }
+}
+
+/// Binds parameter `param`; `free` is the caller's value where the ABI leaves the choice to them.
+fn eval_param(
+    abi: &FormalKernelAbi,
+    param: usize,
+    target: TargetSm,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+    free: Option<KernelParamBinding>,
+) -> Result<KernelParamBinding, AbiError> {
+    let role = abi.param_roles[param];
+    let rule = abi.scalar_rules[param];
+    let param = param as u8;
+    let missing = AbiError::BufferMissing { param, role };
+    match role {
+        FormalParamRole::DeviceArg(a) if (a as usize) < args.len() => {
+            Ok(KernelParamBinding::DeviceArg(a))
+        }
+        FormalParamRole::DeviceRet(r) if (r as usize) < rets.len() => {
+            Ok(KernelParamBinding::DeviceRet(r))
+        }
+        FormalParamRole::TmaInput(a) if (a as usize) < args.len() => {
+            let spec = eval_tma_param(abi, param, args[a as usize], target)?;
+            Ok(KernelParamBinding::TmaInput { arg_index: a, spec })
+        }
+        FormalParamRole::TmaOutput(r) if (r as usize) < rets.len() => {
+            let spec = eval_tma_param(abi, param, rets[r as usize], target)?;
+            Ok(KernelParamBinding::TmaOutput { ret_index: r, spec })
+        }
+        FormalParamRole::DeviceArg(_)
+        | FormalParamRole::DeviceRet(_)
+        | FormalParamRole::TmaInput(_)
+        | FormalParamRole::TmaOutput(_) => Err(missing),
+        FormalParamRole::ScalarU32
+        | FormalParamRole::ScalarU64
+        | FormalParamRole::ScalarF32
+        | FormalParamRole::ScalarF64 => {
+            if is_free_scalar(role, rule) {
+                return match free {
+                    Some(value) if role.matches_binding(&value) => Ok(value),
+                    _ => Err(AbiError::FreeScalarMissing { param, role }),
+                };
+            }
+            match (role, eval_scalar_rule(rule, args, abi.subbyte_fp4)) {
+                (FormalParamRole::ScalarU32, Some(value)) if value <= u32::MAX as u64 => {
+                    Ok(KernelParamBinding::ScalarU32(value as u32))
+                }
+                (FormalParamRole::ScalarU64, Some(value)) => {
+                    Ok(KernelParamBinding::ScalarU64(value))
+                }
+                _ => Err(AbiError::ScalarUndefined { param, rule }),
+            }
+        }
+    }
+}
+
+fn eval_bindings(
+    abi: &FormalKernelAbi,
+    target: TargetSm,
+    args: &[BufferContract],
+    rets: &[BufferContract],
+    free_scalars: &[KernelParamBinding],
+) -> Result<Vec<KernelParamBinding>, AbiError> {
+    let mut bindings = Vec::with_capacity(abi.param_roles.len());
+    let mut used = 0usize;
+    let mut found: Option<AbiError> = None;
+    let mut p = 0usize;
+    while found.is_none() && p < abi.param_roles.len() && p < abi.scalar_rules.len() {
+        let takes_free = is_free_scalar(abi.param_roles[p], abi.scalar_rules[p]);
+        let free = if takes_free && used < free_scalars.len() {
+            Some(free_scalars[used])
+        } else {
+            None
+        };
+        match eval_param(abi, p, target, args, rets, free) {
+            Ok(binding) => {
+                bindings.push(binding);
+                if takes_free {
+                    used += 1;
+                }
+            }
+            Err(violation) => found = Some(violation),
+        }
+        p += 1;
+    }
+    match found {
+        Some(violation) => Err(violation),
+        None if used != free_scalars.len() => Err(AbiError::FreeScalarsUnused {
+            given: free_scalars.len() as u32,
+            used: used as u32,
+        }),
+        None => Ok(bindings),
+    }
+}
+
+fn allows_alias(rules: &[AliasRule], arg: u8, ret: u8) -> bool {
+    let mut allowed = false;
+    let mut i = 0usize;
+    while !allowed && i < rules.len() {
+        allowed = rules[i].arg_index == arg && rules[i].ret_index == ret;
+        i += 1;
+    }
+    allowed
+}
+
+fn declares_alias(aliases: &[(u8, u8)], arg: u8, ret: u8) -> bool {
+    let mut declared = false;
+    let mut i = 0usize;
+    while !declared && i < aliases.len() {
+        declared = aliases[i].0 == arg && aliases[i].1 == ret;
+        i += 1;
+    }
+    declared
+}
+
+fn check_aliases(rules: &[AliasRule], aliases: &[(u8, u8)]) -> Result<(), AbiError> {
+    let mut found: Option<AbiError> = None;
+    let mut i = 0usize;
+    while found.is_none() && i < aliases.len() {
+        let (arg, ret) = aliases[i];
+        if !allows_alias(rules, arg, ret) {
+            found = Some(AbiError::AliasNotAllowed { arg, ret });
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while found.is_none() && j < rules.len() {
+        let (arg, ret) = (rules[j].arg_index, rules[j].ret_index);
+        if rules[j].required && !declares_alias(aliases, arg, ret) {
+            found = Some(AbiError::AliasMissing { arg, ret });
+        }
+        j += 1;
+    }
+    match found {
+        Some(violation) => Err(violation),
+        None => Ok(()),
+    }
+}
+
+impl FormalKernelAbi {
+    /// Evaluates every launch rule once: buffer contracts, grid, parameter bindings with their TMA
+    /// descriptors, and aliases. The ONE owner of the launch rules, whoever launches.
+    ///
+    /// `free_scalars` are the caller's values for the parameters the ABI leaves open, in parameter
+    /// order. `aliases` are `(operand, result)` pairs, or `None` where the caller learns them only
+    /// from runtime addresses (`validate_runtime_buffer_aliases` checks those).
+    pub fn eval_launch(
+        &self,
+        target: TargetSm,
+        args: &[BufferContract],
+        rets: &[BufferContract],
+        free_scalars: &[KernelParamBinding],
+        aliases: Option<&[(u8, u8)]>,
+    ) -> Result<CertifiedLaunch, AbiError> {
+        check_buffers(self, args, rets)?;
+        let grid = eval_grid(self, args, rets)?;
+        let bindings = eval_bindings(self, target, args, rets, free_scalars)?;
+        if let Some(declared) = aliases {
+            check_aliases(&self.allowed_aliases, declared)?;
+        }
+        Ok(CertifiedLaunch { grid, bindings })
+    }
+}
+
+/// Whether two bindings launch the same kernel: equal but for the L2 promotion of a tensor map,
+/// which only moves how much of a line the L2 prefetches.
+fn same_binding(got: KernelParamBinding, expected: KernelParamBinding) -> bool {
+    let aligned = |got: TmaTiledSpec, expected: TmaTiledSpec| TmaTiledSpec {
+        l2_promotion: expected.l2_promotion,
+        ..got
+    };
+    match (got, expected) {
+        (
+            KernelParamBinding::TmaInput { arg_index, spec },
+            KernelParamBinding::TmaInput { arg_index: expected_index, spec: expected_spec },
+        ) => arg_index == expected_index && aligned(spec, expected_spec) == expected_spec,
+        (
+            KernelParamBinding::TmaOutput { ret_index, spec },
+            KernelParamBinding::TmaOutput { ret_index: expected_index, spec: expected_spec },
+        ) => ret_index == expected_index && aligned(spec, expected_spec) == expected_spec,
+        _ => got == expected,
+    }
+}
+
+/// Checks a launch someone else assembled (Python `invoke_stage4_kernel`, FFI `INSTANTIATE`) against
+/// the one [`FormalKernelAbi::eval_launch`] derives from the same buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_stage4_launch_against_abi(
     abi: &FormalKernelAbi,
@@ -1587,205 +1916,56 @@ pub fn validate_stage4_launch_against_abi(
     cluster: [u32; 3],
     smem_bytes: u32,
     declared_aliases: Option<&[(u8, u8)]>,
-) -> Result<(), String> {
-    abi.validate_self()?;
+) -> Result<(), AbiError> {
     if block != abi.required_block {
-        return Err(format!(
-            "launch block {block:?} != formal ABI required block {:?}",
-            abi.required_block
-        ));
+        return Err(AbiError::BlockMismatch {
+            got: block,
+            expected: abi.required_block,
+        });
     }
     if cluster != abi.required_cluster {
-        return Err(format!(
-            "launch cluster {cluster:?} != formal ABI required cluster {:?}",
-            abi.required_cluster
-        ));
+        return Err(AbiError::ClusterMismatch {
+            got: cluster,
+            expected: abi.required_cluster,
+        });
     }
     if smem_bytes != abi.smem_bytes {
-        return Err(format!(
-            "launch smem_bytes={smem_bytes} != formal ABI smem_bytes={}",
-            abi.smem_bytes
-        ));
+        return Err(AbiError::SmemMismatch {
+            got: smem_bytes,
+            expected: abi.smem_bytes,
+        });
     }
-    if arg_contracts.len() != abi.arg_specs.len() || ret_contracts.len() != abi.ret_specs.len() {
-        return Err(format!(
-            "buffer contract arity ({}, {}) != formal ABI ({}, {})",
-            arg_contracts.len(),
-            ret_contracts.len(),
-            abi.arg_specs.len(),
-            abi.ret_specs.len()
-        ));
-    }
-    for (i, (c, spec)) in arg_contracts.iter().zip(abi.arg_specs.iter()).enumerate() {
-        check_buffer_against_spec(
-            &format!("arg[{i}]"),
-            c,
-            spec,
-            arg_contracts,
-            ret_contracts,
-            abi.subbyte_fp4,
-        )?;
-    }
-    for (i, (c, spec)) in ret_contracts.iter().zip(abi.ret_specs.iter()).enumerate() {
-        check_buffer_against_spec(
-            &format!("ret[{i}]"),
-            c,
-            spec,
-            arg_contracts,
-            ret_contracts,
-            abi.subbyte_fp4,
-        )?;
-    }
-
-    // Validate grid dimensions against formal grid rules.
-    for (axis, (&got, &rule)) in grid.iter().zip(abi.grid_rules.iter()).enumerate() {
-        let expected = match rule {
-            GridDimRule::Fixed(v) => u64::from(v),
-            GridDimRule::EqArgDim { arg, dim } => arg_contracts[arg as usize].dims[dim as usize],
-            GridDimRule::CeilDivArgDim { arg, dim, div, mul } => {
-                let base = arg_contracts[arg as usize].dims[dim as usize];
-                base.div_ceil(u64::from(div))
-                    .checked_mul(u64::from(mul))
-                    .ok_or_else(|| format!("grid[{axis}] overflow"))?
-            }
-            GridDimRule::EqRetDim { ret, dim } => ret_contracts[ret as usize].dims[dim as usize],
-            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
-                let base = arg_contracts[arg as usize].dims[dim as usize];
-                base.div_ceil(u64::from(div))
-                    .checked_mul(u64::from(mul))
-                    .ok_or_else(|| format!("grid[{axis}] overflow"))?
-                    .min(u64::from(max))
-            }
-        };
-        if u64::from(got) != expected {
-            return Err(format!(
-                "launch grid[{axis}]={got} != formal ABI expected {expected}"
-            ));
-        }
-    }
-
-    // Validate exact param binding count, formal roles/indices, and scalar values.
     if bindings.len() != abi.param_roles.len() {
-        return Err(format!(
-            "param binding count {} != formal ABI count {}",
-            bindings.len(),
-            abi.param_roles.len()
-        ));
+        return Err(AbiError::BindingCount {
+            got: bindings.len() as u32,
+            expected: abi.param_roles.len() as u32,
+        });
     }
-    for (idx, ((binding, &role), &srule)) in bindings
+    let free_scalars: Vec<KernelParamBinding> = bindings
         .iter()
-        .zip(abi.param_roles.iter())
-        .zip(abi.scalar_rules.iter())
-        .enumerate()
-    {
-        if !role.matches_binding(binding) {
-            return Err(format!(
-                "param #{idx} binding {binding:?} violates formal ABI role {role:?}"
-            ));
-        }
-        if let Some(expected) = eval_scalar_param_rule(srule, arg_contracts, abi.subbyte_fp4)
-            .map_err(|e| format!("scalar param #{idx}: {e}"))?
-        {
-            let got = match *binding {
-                KernelParamBinding::ScalarU32(v) => u64::from(v),
-                KernelParamBinding::ScalarU64(v) => v,
-                _ => {
-                    return Err(format!(
-                        "param #{idx} expected integer scalar for {srule:?}"
-                    ));
-                }
-            };
-            if got != expected {
-                return Err(format!(
-                    "scalar param #{idx} value {got} != expected {expected} ({srule:?})"
-                ));
-            }
-        }
+        .zip(abi.param_roles.iter().zip(&abi.scalar_rules))
+        .filter(|&(_, (&role, &rule))| is_free_scalar(role, rule))
+        .map(|(&binding, _)| binding)
+        .collect();
+    let launch = abi.eval_launch(
+        target,
+        arg_contracts,
+        ret_contracts,
+        &free_scalars,
+        declared_aliases,
+    )?;
+    if grid != launch.grid {
+        return Err(AbiError::GridMismatch {
+            got: grid,
+            expected: launch.grid,
+        });
     }
-
-    // Reconcile hardware TMA legality, packed/native extents, row strides, and full byte spans.
-    reconcile_bindings_with_contracts(bindings, target, arg_contracts, ret_contracts)?;
-
-    // Enforce exact per-operand TMA box, encoding, element stride, swizzle, interleave, and OOB fill.
-    for exp in &abi.tma_expectations {
-        let p_idx = exp.param_index as usize;
-        let spec = match &bindings[p_idx] {
-            KernelParamBinding::TmaInput { spec, .. }
-            | KernelParamBinding::TmaOutput { spec, .. } => spec,
-            other => {
-                return Err(format!(
-                    "param #{p_idx} expected TMA binding for FormalTmaExpectation, got {other:?}"
-                ));
-            }
-        };
-        if spec.rank != u32::from(exp.rank) {
-            return Err(format!(
-                "TMA param #{p_idx} rank {} != formal ABI expected {}",
-                spec.rank, exp.rank
-            ));
-        }
-        if spec.data_type != exp.data_type {
-            return Err(format!(
-                "TMA param #{p_idx} data_type {:?} != formal ABI expected {:?}",
-                spec.data_type, exp.data_type
-            ));
-        }
-        let r = exp.rank as usize;
-        if spec.box_dim[..r] != exp.box_dim[..r] {
-            return Err(format!(
-                "TMA param #{p_idx} box_dim {:?} != formal ABI expected {:?}",
-                &spec.box_dim[..r],
-                &exp.box_dim[..r]
-            ));
-        }
-        if spec.element_stride[..r] != exp.element_stride[..r] {
-            return Err(format!(
-                "TMA param #{p_idx} element_stride {:?} != formal ABI expected {:?}",
-                &spec.element_stride[..r],
-                &exp.element_stride[..r]
-            ));
-        }
-        if spec.swizzle != exp.swizzle {
-            return Err(format!(
-                "TMA param #{p_idx} swizzle {:?} != formal ABI expected {:?}",
-                spec.swizzle, exp.swizzle
-            ));
-        }
-        if spec.interleave != exp.interleave {
-            return Err(format!(
-                "TMA param #{p_idx} interleave {:?} != formal ABI expected {:?}",
-                spec.interleave, exp.interleave
-            ));
-        }
-        if spec.oob_fill != exp.oob_fill {
-            return Err(format!(
-                "TMA param #{p_idx} oob_fill {:?} != formal ABI expected {:?}",
-                spec.oob_fill, exp.oob_fill
-            ));
-        }
-    }
-
-    // Validate caller-declared XLA input_output_aliases when provided (Python tracing seam).
-    if let Some(aliases) = declared_aliases {
-        for &(a, r) in aliases {
-            if !abi
-                .allowed_aliases
-                .iter()
-                .any(|rule| rule.arg_index == a && rule.ret_index == r)
-            {
-                return Err(format!(
-                    "disallowed input_output_alias ({a} -> {r}): formal ABI allows {:?}",
-                    abi.allowed_aliases
-                ));
-            }
-        }
-        for rule in &abi.allowed_aliases {
-            if rule.required && !aliases.contains(&(rule.arg_index, rule.ret_index)) {
-                return Err(format!(
-                    "missing required input_output_alias ({} -> {})",
-                    rule.arg_index, rule.ret_index
-                ));
-            }
+    for (param, (&got, &expected)) in bindings.iter().zip(&launch.bindings).enumerate() {
+        if !same_binding(got, expected) {
+            return Err(AbiError::BindingMismatch {
+                param: param as u8,
+                role: abi.param_roles[param],
+            });
         }
     }
     Ok(())

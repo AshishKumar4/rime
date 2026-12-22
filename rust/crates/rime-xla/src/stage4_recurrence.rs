@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx_with_facts,
@@ -19,9 +20,9 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
-    decay_kind_from_u8, decay_kind_to_u8, effective_recurrence_facts, finalize_stage4_compile,
-    finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, parse_recurrence_decay_attr,
-    positive_u32_dim, wire_dtype_to_io_dtype,
+    decay_kind_from_u8, decay_kind_to_u8, device_facts, emission_failure, emit_reason,
+    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
+    parse_recurrence_decay_attr, planned_emission, positive_u32_dim, wire_dtype_to_io_dtype,
 };
 use crate::wire::{CompileKernelRequest, CompileKernelResponse, OutputAlias, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -265,9 +266,9 @@ impl Stage4RecurrencePlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
+    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
         let facts =
-            effective_recurrence_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+            device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let req = self.to_plan_request();
         let res = match self.kind {
             Stage4RecurrenceKind::RecurrentStep => emit_recurrence_step_ptx_with_facts(
@@ -327,8 +328,7 @@ impl Stage4RecurrencePlan {
                 facts,
             ),
         };
-        let generated = res.map_err(|err| format!("{err:?}"))?;
-        EmittedStage4Kernel::from_generated(generated, self.composite_name())
+        res.map(EmittedStage4Kernel::from_generated).map_err(emit_reason)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -772,14 +772,9 @@ pub fn plan_stage4_recurrence_composite(req: &RegionPlanRequest) -> Result<PlanO
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match plan.emit_kernel() {
-        Ok(k) => k,
-        Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
-                "Stage 4 {} kernel rejected: {reason}",
-                plan.composite_name()
-            )));
-        }
+    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
+        Ok(kernel) => kernel,
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let mut output_aliases = Vec::new();
     for rule in &emitted.formal_abi.allowed_aliases {
@@ -816,12 +811,9 @@ pub fn compile_stage4_recurrence_kernel(
 ) -> Result<CompileKernelResponse, XlaError> {
     let plan = Stage4RecurrencePlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
-    let emitted = plan.emit_kernel().map_err(|reason| {
-        XlaError::Verification(format!(
-            "Stage 4 {} PTX emission failed: {reason}",
-            plan.composite_name()
-        ))
-    })?;
+    let emitted = plan
+        .emit_kernel()
+        .map_err(|err| emission_failure(plan.composite_name(), err))?;
     finalize_stage4_compile(
         req,
         target_sm,
@@ -1105,7 +1097,7 @@ mod tests {
         assert_eq!(c_bwd_compiled.grid_dims, [1, 1, 1]);
 
         // Mismatched `facts.target_sm != spec.target_sm` is rejected across all 4 `*_with_facts` entry points.
-        let h100_facts = effective_recurrence_facts(TargetSm::Sm90a, 0, 0).unwrap();
+        let h100_facts = device_facts(TargetSm::Sm90a, 0, 0).unwrap();
         let b300_step_plan = Stage4RecurrencePlan::decode(&bwd_plan.backend_config).unwrap();
         assert!(emit_recurrence_bwd_ptx_with_facts(
             RecurrenceStepSpec {

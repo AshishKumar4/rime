@@ -1,4 +1,4 @@
-//! Strictly backend-agnostic typed kernel schedule IR and `IsaLegalizer` / `BackendEmitter` traits.
+//! Strictly backend-agnostic typed kernel schedule IR.
 //!
 //! Design invariants:
 //! - One shared role-, address-space-, phase-, and scope-typed event vocabulary across GEMM,
@@ -7,9 +7,6 @@
 //!   every schedule so no kernel variant can omit buffer dimension provenance.
 //! - Every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`, `Backward`, `Hooked`) is represented
 //!   in this IR and MUST pass `verify::verify_schedule` before emission (zero side-door launches).
-
-use rime_facts::TargetSm;
-use thiserror::Error;
 
 pub type BufferId = u32;
 pub type RoleId = u32;
@@ -479,7 +476,7 @@ impl KernelSchedule {
     }
 }
 
-/// Hardware legality capabilities supplied by an `IsaLegalizer` (derived from `rime-facts`).
+/// Hardware legality capabilities a schedule is verified against (derived from `rime-facts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
     pub max_smem_bytes: u64,
@@ -538,43 +535,4 @@ impl TargetCapabilities {
             supports_cta_group_2,
         }
     }
-}
-
-#[derive(Debug, Error)]
-pub enum ScheduleError {
-    #[error("static schedule verification failed: {0}")]
-    Verification(String),
-    #[error("ISA legalization failed for {target}: {reason}")]
-    Legalization { target: String, reason: String },
-    #[error("backend emission failed: {0}")]
-    Emission(String),
-}
-
-/// Legalized schedule artifact ready for a backend emitter.
-#[derive(Debug, Clone)]
-pub struct LegalizedSchedule {
-    pub schedule: KernelSchedule,
-    pub derived_dims: DerivedDims,
-    pub target_name: String,
-    pub estimated_regs_per_thread: u32,
-    pub smem_bytes: u64,
-    pub tmem_columns: u32,
-}
-
-/// Backend-agnostic ISA legalizer trait.
-///
-/// Family legalizers (`sm_100a`/`sm_103a`, `sm_90a`, `sm_120a`, `sm_80`/`sm_86`/`sm_89`, TPU VMEM)
-/// implement this trait; ONLY legalizers know ISA specifics.
-pub trait IsaLegalizer {
-    fn target_name(&self) -> &str;
-    fn target_sm(&self) -> Option<TargetSm>;
-    fn capabilities(&self) -> TargetCapabilities;
-    fn legalize(&self, schedule: &KernelSchedule) -> Result<LegalizedSchedule, ScheduleError>;
-}
-
-/// Backend-agnostic kernel code emitter trait (NVIDIA PTX, TPU Mosaic, future AMD/ROCm).
-pub trait BackendEmitter {
-    type Output;
-    fn backend_name(&self) -> &str;
-    fn emit(&self, legalized: &LegalizedSchedule) -> Result<Self::Output, ScheduleError>;
 }

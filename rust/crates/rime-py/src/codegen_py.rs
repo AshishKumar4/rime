@@ -4,7 +4,7 @@
 //! - Pure-safe TMA 2D tiled descriptor derivation & validation (never exporting pointer-bound maps)
 //! - Pure-safe NVIDIA ISA request legalizer
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyMapping, PySequence, PyString};
 
@@ -15,15 +15,16 @@ use rime_ptx::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionHardwareFacts, AttentionMask,
+    AttentionCodegenSpec, AttentionDirection, AttentionMask,
     AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     emit_flash_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
-    GemmHardwareFacts, GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
+    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
     derive_gemm_plan_for_layout_and_split, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
     emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
@@ -31,10 +32,10 @@ use rime_ptx::codegen::gemm::{
     emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
+use rime_ptx::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
-    RecurrenceHardwareFacts, RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
+    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
     RecurrenceStepSpec, derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx, emit_recurrence_step_pool_ptx,
@@ -47,7 +48,7 @@ use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
     GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
     MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowCacheTier, RowChainOp,
-    RowChainReduce, RowChainSpec, RowHardwareFacts, RowNormEpilogue, RowNormKind, RowNormSpec,
+    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec,
     SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
     derive_row_launch_plan, emit_block_quantize_ptx, emit_chunked_prefix_scan_ptx,
     emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx,
@@ -62,6 +63,17 @@ use rime_ptx::codegen::tma::{
 
 fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
+}
+
+/// A request the planner rejects is the caller's `ValueError`; a kernel Rime's own audit rejects is a
+/// defect in Rime, raised as `RuntimeError` so no caller falls back over it.
+fn emit_err<P: std::fmt::Debug>(kernel: &str, err: EmitError<P>) -> PyErr {
+    match err {
+        EmitError::Plan(reason) => val_err(format!("{kernel} codegen rejected: {reason:?}")),
+        EmitError::Internal(diagnosis) => PyRuntimeError::new_err(format!(
+            "{kernel} codegen failed its own audit: {diagnosis}"
+        )),
+    }
 }
 
 fn parse_target_sm(s: &str) -> PyResult<TargetSm> {
@@ -179,7 +191,7 @@ fn codegen_emit_gemm_ptx<'py>(
         uses_pdl,
         swizzle: parse_swizzle(swizzle)?,
     };
-    let generated = emit_gemm_ptx(&spec).map_err(val_err)?;
+    let generated = emit_gemm_ptx(&spec).map_err(|err| emit_err("gemm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -251,7 +263,7 @@ fn codegen_emit_attention_ptx<'py>(
         gqa_ratio,
         swizzle: parse_swizzle(swizzle)?,
     };
-    let generated = emit_attention_ptx(&spec).map_err(val_err)?;
+    let generated = emit_attention_ptx(&spec).map_err(|err| emit_err("attention", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -307,7 +319,7 @@ fn codegen_emit_recurrence_ptx<'py>(
         uses_pdl,
         swizzle: parse_swizzle(swizzle)?,
     };
-    let generated = emit_recurrence_ptx(&spec).map_err(val_err)?;
+    let generated = emit_recurrence_ptx(&spec).map_err(|err| emit_err("recurrence", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -374,7 +386,7 @@ fn codegen_emit_reduction_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_reduction_kernel(spec)
-        .map_err(|err| val_err(format!("reduction codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("reduction", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -870,7 +882,7 @@ fn codegen_plan_row_launch<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let dt = parse_io_dtype(io_dtype)?;
-    let facts = RowHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let plan = derive_row_launch_plan(
         dt,
         width_hint,
@@ -1012,7 +1024,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     } else {
         emit_row_norm_fwd_ptx(spec)
     }
-    .map_err(|err| val_err(format!("row norm codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("row norm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1054,7 +1066,7 @@ fn codegen_emit_swiglu_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_swiglu_ptx(spec)
-        .map_err(|err| val_err(format!("swiglu codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("swiglu", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1104,7 +1116,7 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_mhc_collapsed_norm_ptx(spec)
-        .map_err(|err| val_err(format!("mhc collapsed norm codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("mhc collapsed norm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1147,7 +1159,7 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_mhc_stream_mix_ptx(spec)
-        .map_err(|err| val_err(format!("mhc stream mix codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("mhc stream mix", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1185,7 +1197,7 @@ fn codegen_emit_sinkhorn_ptx<'py>(
         threads_per_block,
     };
     let generated = emit_sinkhorn_ptx(spec)
-        .map_err(|err| val_err(format!("sinkhorn codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("sinkhorn", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1240,7 +1252,7 @@ fn codegen_emit_mixed_sources_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_mixed_sources_ptx(spec)
-        .map_err(|err| val_err(format!("mixed sources codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("mixed sources", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1311,7 +1323,7 @@ fn codegen_emit_block_quantize_ptx<'py>(
         threads_per_block,
     };
     let generated = emit_block_quantize_ptx(spec)
-        .map_err(|err| val_err(format!("block quantize codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("block quantize", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1346,7 +1358,7 @@ fn codegen_emit_router_ptx<'py>(
         threads_per_block,
     };
     let generated = emit_router_ptx(spec)
-        .map_err(|err| val_err(format!("router codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("router", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1403,7 +1415,7 @@ fn codegen_emit_gather_row_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_gather_row_ptx(spec)
-        .map_err(|err| val_err(format!("gather row codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("gather row", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1539,7 +1551,7 @@ fn codegen_plan_gemm_launch<'py>(
         }
     };
     let sm = parse_target_sm(target_sm)?;
-    let facts = GemmHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let req = build_gemm_plan_request(
         kind,
         dtype,
@@ -1695,7 +1707,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     } else {
         emit_stage4_gemm_ptx_overwrite(spec)
     })
-    .map_err(|err| val_err(format!("stage4 gemm codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("stage4 gemm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1778,7 +1790,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
             has_out_tensor_scale_buf: false,
         },
     })
-    .map_err(|err| val_err(format!("grouped gmm codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("grouped gmm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1841,7 +1853,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         b_kn: false,
         epilogue_scales: GemmEpilogueScales::default(),
     })
-    .map_err(|err| val_err(format!("grouped tgmm codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("grouped tgmm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1931,7 +1943,7 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     } else {
         emit_splitk_gemv_ptx(spec)
     }
-    .map_err(|err| val_err(format!("splitk gemv codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("splitk gemv", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2019,7 +2031,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
     } else {
         emit_linear_ce_fwd_ptx(spec)
     }
-    .map_err(|err| val_err(format!("linear_ce codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("linear_ce", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2160,7 +2172,7 @@ fn codegen_emit_gemm_hook_epilogue_ptx<'py>(
     } else {
         emit_gemm_hook_epilogue_ptx(&spec)
     }
-    .map_err(|err| val_err(format!("gemm hook codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("gemm hook", err))?;
     let d = kernel_to_py(py, &generated)?;
     d.set_item("read_rounded_alone", vjp.read_rounded_alone)?;
     d.set_item("passes_cotangent_narrow", vjp.passes_cotangent_narrow)?;
@@ -2230,7 +2242,7 @@ fn codegen_plan_attention_launch<'py>(
     requested_splits: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
-    let facts = AttentionHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let req = AttentionPlanRequest {
         kind: parse_attention_schedule_kind(kind)?,
         dtype: parse_mma_dtype(dtype)?,
@@ -2370,7 +2382,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
     } else {
         emit_flash_decode_split_kv_ptx(spec)
     }
-    .map_err(|err| val_err(format!("flash decode codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("flash decode", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2457,7 +2469,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
     } else {
         emit_qsa_attention_fwd_ptx(spec)
     }
-    .map_err(|err| val_err(format!("qsa attention codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("qsa attention", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2536,7 +2548,7 @@ fn codegen_plan_recurrence_launch<'py>(
     requested_value_block: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
-    let facts = RecurrenceHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let parsed_kind = parse_recurrence_kind(kind)?;
     let is_conv = matches!(
         parsed_kind,
@@ -2669,7 +2681,7 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     } else {
         emit_recurrence_step_ptx(spec)
     }
-    .map_err(|err| val_err(format!("recurrence step/bwd codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("recurrence step/bwd", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2744,7 +2756,7 @@ fn codegen_emit_depthwise_conv1d_ptx<'py>(
     } else {
         emit_depthwise_conv1d_fwd_ptx(spec)
     }
-    .map_err(|err| val_err(format!("depthwise conv1d codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("depthwise conv1d", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2807,7 +2819,7 @@ fn codegen_emit_recurrence_step_pool_ptx<'py>(
         },
     };
     let generated = emit_recurrence_step_pool_ptx(spec)
-        .map_err(|err| val_err(format!("recurrence step_pool codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("recurrence step_pool", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -2891,7 +2903,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     } else {
         emit_recurrence_chunk_bwd_dq_dh_ptx(spec)
     }
-    .map_err(|err| val_err(format!("recurrence chunk_bwd codegen rejected: {err:?}")))?;
+    .map_err(|err| emit_err("recurrence chunk_bwd", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -3085,7 +3097,7 @@ fn codegen_emit_row_chain_ptx<'py>(
         row_width_hint,
     };
     let generated = emit_row_chain_ptx(spec, &pre, &post)
-        .map_err(|err| val_err(format!("row chain codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("row chain", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -3128,7 +3140,7 @@ fn codegen_emit_top_k_mask_ptx<'py>(
         threads_per_block,
     };
     let generated = emit_top_k_mask_ptx(spec)
-        .map_err(|err| val_err(format!("top_k_mask codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("top_k_mask", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -3175,7 +3187,7 @@ fn codegen_emit_chunked_prefix_scan_ptx<'py>(
         threads_per_block,
     };
     let generated = emit_chunked_prefix_scan_ptx(spec)
-        .map_err(|err| val_err(format!("chunked prefix scan codegen rejected: {err:?}")))?;
+        .map_err(|err| emit_err("chunked prefix scan", err))?;
     kernel_to_py(py, &generated)
 }
 

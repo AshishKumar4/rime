@@ -27,24 +27,27 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::attention::decode::{
     emit_core_matrix_k_major_addr, emit_unpack_ldg128_to_f32,
 };
 use crate::codegen::attention::plan::{
-    AttentionHardwareFacts, AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
+    AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
     AttentionScheduleKind, derive_attention_plan,
 };
 use crate::codegen::attention::{
     AttentionMask, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, legalize_nvidia_request};
+use crate::codegen::legalize::{
+    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
     ReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
@@ -63,24 +66,24 @@ pub struct QsaAttentionSpec {
 /// Emits QSA / sink-augmented / packed-doc / asymmetric-dim Forward Attention PTX (`sm_80`..`sm_120a`).
 pub fn emit_qsa_attention_fwd_ptx(
     spec: QsaAttentionSpec,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     emit_qsa_attention_fwd_ptx_with_facts(spec, facts)
 }
 
 /// Emits QSA Forward Attention PTX using caller-supplied hardware facts.
 pub fn emit_qsa_attention_fwd_ptx_with_facts(
     spec: QsaAttentionSpec,
-    facts: AttentionHardwareFacts,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::QsaForward)
         || facts.target_sm != spec.target_sm
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -235,7 +238,7 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     } else {
         GridDimRule::EqArgDim { arg: 0, dim: 1 }
     };
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -275,52 +278,31 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    audit_kernel_ir(&kernel).map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits QSA / sink-augmented / packed-doc / asymmetric-dim Backward Attention PTX (`dQ`, `dK`,
 /// `dV`, and optional `d_sinks[H]` via exact `d_sink = -sum_q P_sink(q) * D_row(q)`).
 pub fn emit_qsa_attention_bwd_ptx(
     spec: QsaAttentionSpec,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     emit_qsa_attention_bwd_ptx_with_facts(spec, facts)
 }
 
 /// Emits QSA Backward Attention PTX using caller-supplied hardware facts.
 pub fn emit_qsa_attention_bwd_ptx_with_facts(
     spec: QsaAttentionSpec,
-    facts: AttentionHardwareFacts,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::QsaBackward)
         || facts.target_sm != spec.target_sm
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -493,7 +475,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     } else {
         GridDimRule::EqArgDim { arg: 0, dim: 1 }
     };
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -533,28 +515,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    audit_kernel_ir(&kernel).map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits `ld.param.u64` + `cvta.to.global.u64` for a pointer parameter.

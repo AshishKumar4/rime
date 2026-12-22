@@ -26,7 +26,7 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    ATTENTION_MAX_KV_SPLITS, ATTENTION_MAX_STAGES, AttentionHardwareFacts, AttentionLaunchPlan,
+    ATTENTION_MAX_KV_SPLITS, ATTENTION_MAX_STAGES, AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, derive_attention_gqa_ratio,
     derive_attention_plan, derive_decode_gqa_group_tile, derive_decode_kv_splits,
@@ -39,9 +39,10 @@ pub use qsa::{
 
 use rime_facts::TargetSm;
 
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
@@ -208,9 +209,6 @@ pub(super) fn emit_softcap_tanh_f32(
     emit_softcap_from_z_f32(body, "%f_sc_z", score_reg, "%f_cap_log2e", dcap_reg, accurate);
 }
 
-/// Complete certified PTX artifact for Attention forward or backward.
-pub type GeneratedAttentionKernel = GeneratedKernel;
-
 pub(super) use crate::codegen::ir::effective_local_swizzle;
 
 impl AttentionCodegenSpec {
@@ -317,24 +315,27 @@ impl AttentionCodegenSpec {
 }
 
 /// Legalizes `spec` through `legalize_nvidia_request` and emits native FlashAttention PTX.
-pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttentionKernel, String> {
+pub fn emit_attention_ptx(
+    spec: &AttentionCodegenSpec,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
-        return Err("gqa_ratio must be in [1, 65535]".to_string());
-    }
-    if spec.stages == 0 {
-        return Err("stages must be >= 1".to_string());
+        return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
     if matches!(spec.mask, AttentionMask::SlidingWindow { window_size: 0 }) {
-        return Err("sliding window_size must be >= 1".to_string());
+        return Err(AttentionPlanError::InvalidWindowSize.into());
     }
     if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
-        return Err("Attention backward does not support cluster_ctas > 1".to_string());
+        return Err(AttentionPlanError::Legalize(
+            IsaLegalityError::ClusterExceedsHardwareLimit {
+                ctas: spec.cluster_ctas,
+                max: 1,
+            },
+        )
+        .into());
     }
-    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) = spec
-        .to_isa_request()
-        .map_err(|e| format!("Attention ISA request derivation failed: {e:?}"))?;
-    let plan = legalize_nvidia_request(req)
-        .map_err(|e| format!("Attention QK ISA legality rejected {:?}: {e:?}", spec.target_sm))?;
+    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
+        spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
+    let plan = legalize_nvidia_request(req).map_err(AttentionPlanError::Legalize)?;
     // Legalize PV (`[block_q, head_dim, pv_k]`) and backward dV/dK (`[block_kv, head_dim, block_q]`)
     // separately so small `block_kv` on narrow dtypes (e.g. F8E4M3 `tc_k = 32`) is never missed.
     let pv_k = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -350,8 +351,7 @@ pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttent
         tile_k: pv_k,
         ..req
     };
-    legalize_nvidia_request(pv_req)
-        .map_err(|e| format!("Attention PV ISA legality rejected {:?}: {e:?}", spec.target_sm))?;
+    legalize_nvidia_request(pv_req).map_err(AttentionPlanError::Legalize)?;
     if matches!(spec.direction, AttentionDirection::BackwardDkvDq) {
         let dk_dv_req = IsaRequest {
             tile_m: spec.block_kv,
@@ -359,8 +359,7 @@ pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttent
             tile_k: spec.block_q,
             ..req
         };
-        legalize_nvidia_request(dk_dv_req)
-            .map_err(|e| format!("Attention dK/dV ISA legality rejected {:?}: {e:?}", spec.target_sm))?;
+        legalize_nvidia_request(dk_dv_req).map_err(AttentionPlanError::Legalize)?;
     }
 
     let kernel = match (spec.direction, plan.family) {
@@ -390,7 +389,6 @@ pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttent
         }
     };
 
-    audit_kernel_ir(&kernel)?;
     let cta_div = plan.cta_group_size;
     let (prologue_tx_bytes, stage_tx_bytes) = if uses_tma {
         match spec.direction {
@@ -490,33 +488,17 @@ pub fn emit_attention_ptx(spec: &AttentionCodegenSpec) -> Result<GeneratedAttent
         requires_tcgen05_tmem: matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem),
         requires_tma: uses_tma,
     };
-    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)?;
-    let module = PtxModule {
-        ptx_version: plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text()?;
-    let ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
+    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)
+        .map_err(EmitError::<AttentionPlanError>::Internal)?;
     let formal_abi = build_attention_formal_abi(
         spec,
         &plan,
         smem_bytes,
         threads_per_block,
         uses_tma,
-        ptx_blake3,
-    )?;
-    crate::codegen::abi::verify_ptx_header_matches_abi(&ptx_text, &spec.symbol, &formal_abi)?;
-    Ok(GeneratedAttentionKernel {
-        plan,
-        smem_bytes,
-        tmem_columns,
-        threads_per_block,
-        uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    )
+    .map_err(EmitError::<AttentionPlanError>::Internal)?;
+    certify_kernel(spec.target_sm, plan, tmem_columns, kernel, formal_abi)
 }
 
 fn build_attention_formal_abi(
@@ -525,7 +507,6 @@ fn build_attention_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
-    ptx_blake3: [u8; 32],
 ) -> Result<crate::codegen::abi::FormalKernelAbi, String> {
     use crate::codegen::abi::{
         AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -787,7 +768,7 @@ fn build_attention_formal_abi(
     grid_rules,
     smem_bytes,
     subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-    ptx_blake3, })
+    ptx_blake3: [0u8; 32], })
 }
 
 pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {
@@ -2877,6 +2858,7 @@ fn build_mma_sync_attn_kernel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
 
     #[test]
@@ -3175,7 +3157,7 @@ mod tests {
     fn stage4_attention_planner_decode_paged_split_merge_and_qsa_emit_cleanly() {
         use crate::codegen::reduction::ReductionIoDType;
 
-        let b300 = AttentionHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let dec_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::DecodeSplitKv,
             dtype: MmaDType::Bf16,
@@ -3282,14 +3264,14 @@ mod tests {
                 kv_head_major_pages: false,
             })
             .unwrap_err(),
-            AttentionPlanError::UnsupportedDTypeOnTarget
+            AttentionPlanError::UnsupportedDTypeOnTarget.into()
         );
 
         // Exact planner-to-emitter parity across ALL 4 NVIDIA families for Prefill Forward/Backward,
         // Decode Split/Merge, and QSA Forward/Backward.
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let pdl = !matches!(sm, TargetSm::Sm80);
-            let hw = AttentionHardwareFacts::for_sm(sm).unwrap();
+            let hw = NvidiaTargetFacts::for_sm(sm).unwrap();
             for (kind, dir) in [
                 (AttentionScheduleKind::PrefillForward, AttentionDirection::Forward),
                 (AttentionScheduleKind::PrefillBackward, AttentionDirection::BackwardDkvDq),
@@ -3547,7 +3529,7 @@ mod tests {
         // Auto prefill tile/stage selection on tight-SMEM sm_89 (L4, 99 KiB) for D=192 BF16:
         // auto picks (64, 32, 2) = 74752 B; explicit block_kv=64 auto-falls back to stages=1;
         // explicit (64, 64, 2) rejects SmemBudgetExceeded without silently overriding.
-        let l4 = AttentionHardwareFacts::for_sm(TargetSm::Sm89).unwrap();
+        let l4 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         let l4_base = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillForward,
             dtype: MmaDType::Bf16,
@@ -4396,7 +4378,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 0,
             };
-            let facts = AttentionHardwareFacts::for_sm(sm).unwrap();
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let dir_plan = derive_attention_plan(base_req, facts).unwrap();
             assert!(dir_plan.uses_tensor_core, "expected TC decode on {sm:?}");
             assert_eq!(dir_plan.kv_splits, 1);
@@ -5226,7 +5208,7 @@ mod tests {
         //        kinds; tight `max_smem=49,152` BF16 D=192 finds legal `64x16` TC for decode,
         //        QSA auto, and QSA partial `block_q=64` override.
         {
-            let facts103 = AttentionHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let facts103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             for kind in [
                 AttentionScheduleKind::DecodeSplitKv,
                 AttentionScheduleKind::DecodeDirect,
@@ -5260,7 +5242,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
             }
-            let tight = AttentionHardwareFacts { max_smem_bytes: 49_152, ..facts103 };
+            let tight = NvidiaTargetFacts { max_smem_bytes: 49_152, ..facts103 };
             let p_dec = derive_attention_plan(
                 AttentionPlanRequest {
                     kind: AttentionScheduleKind::DecodeDirect,
@@ -5336,7 +5318,7 @@ mod tests {
             };
             let check_split_merge_abi = |label: &str,
                                          req_base: AttentionPlanRequest,
-                                         facts_in: AttentionHardwareFacts,
+                                         facts_in: NvidiaTargetFacts,
                                          want_bkv: u32,
                                          want_tc: bool| {
                 let sp_req = AttentionPlanRequest {

@@ -3,17 +3,14 @@
 //!
 //! Zero `String`, zero `Vec`, zero floats, zero panics: derives chunk size, value-block tiling,
 //! conv1d workspace budgets, exact SMEM/TMEM layouts, CUDA grid bounds, per-operand TMA swizzle
-//! legality, and per-family legality from `RecurrenceHardwareFacts` (`rime-facts`), shared as the
+//! legality, and per-family legality from `NvidiaTargetFacts` (`rime-facts`), shared as the
 //! single source of truth with `RecurrenceCodegenSpec::to_isa_request`, `step.rs`, and `conv1d.rs`,
 //! and verified unboundedly in Lean 4 (`Rime/Ptx/Recurrence.lean`).
-
-use rime_facts::TargetSm;
-use rime_facts::catalog::target_by_generation;
 
 use crate::codegen::gemm::plan::derive_gemm_swizzle;
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
-    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, isa_family_for,
+    IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
 use crate::codegen::recurrence::{DecayKind, RecurrenceStage};
 
@@ -68,49 +65,6 @@ pub enum RecurrencePlanError {
     TmemBudgetExceeded,
     TileUnsupportedOnFamily,
     Legalize(IsaLegalityError),
-}
-
-/// Pure hardware capability record for recurrence planning (derived from `rime_facts::TargetSm`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecurrenceHardwareFacts {
-    pub target_sm: TargetSm,
-    pub family: NvidiaIsaFamily,
-    pub max_smem_bytes: u32,
-    pub max_tmem_columns: u32,
-    pub max_threads_per_block: u32,
-    pub multiprocessors: u32,
-    pub supports_tma: bool,
-    pub supports_pdl: bool,
-}
-
-impl RecurrenceHardwareFacts {
-    /// Derives exact recurrence planning facts from `rime_facts::TargetSm`.
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let family = isa_family_for(sm)?;
-        let gen_name = match sm {
-            TargetSm::Sm80 => "sm80",
-            TargetSm::Sm86 | TargetSm::Sm87 => "sm86",
-            TargetSm::Sm89 => "sm89",
-            TargetSm::Sm90a => "sm90",
-            TargetSm::Sm100a => "sm100",
-            TargetSm::Sm103a => "sm103",
-            TargetSm::Sm120a | TargetSm::Sm121a => "sm120",
-            _ => return Err(IsaLegalityError::NotCudaTarget),
-        };
-        let spec = target_by_generation(gen_name).map_err(|_| IsaLegalityError::NotCudaTarget)?;
-        let nf = NvidiaTargetFacts::from_target_spec(&spec);
-        let multiprocessors = spec.multiprocessors.map_or(108, |n| n.get()).clamp(1, 4096);
-        Ok(Self {
-            target_sm: sm,
-            family,
-            max_smem_bytes: nf.max_smem_bytes,
-            max_tmem_columns: nf.max_tmem_columns,
-            max_threads_per_block: nf.max_threads_per_block,
-            multiprocessors,
-            supports_tma: nf.supports_tma,
-            supports_pdl: nf.supports_pdl,
-        })
-    }
 }
 
 /// Complete Stage 4 recurrence / conv1d planning request.
@@ -192,7 +146,7 @@ pub fn validate_conv1d_spec(
     kernel_width: u32,
     channels: u32,
     uses_pdl: bool,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<u32, RecurrencePlanError> {
     if kernel_width == 0 {
         return Err(RecurrencePlanError::InvalidConvWidth);
@@ -598,7 +552,7 @@ pub fn derive_chunked_recurrence_resources(
 }
 
 fn try_chunked_candidate(
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     cfg: ChunkedRecurrenceConfig,
 ) -> Result<(ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
     let k_swz = derive_chunked_swizzle(facts.family, cfg.dtype, cfg.key_dim);
@@ -633,7 +587,7 @@ fn try_chunked_candidate(
 
 fn try_vb_divisor(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     base_cfg: ChunkedRecurrenceConfig,
     vb: u32,
 ) -> Result<(u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
@@ -650,7 +604,7 @@ fn try_vb_divisor(
 
 fn pick_chunked_vb(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     stage: RecurrenceStage,
     chunk_size: u32,
     stages: u32,
@@ -698,7 +652,7 @@ fn pick_chunked_vb(
 
 fn try_chunk_divisor(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     stage: RecurrenceStage,
     stages: u32,
     c: u32,
@@ -712,7 +666,7 @@ fn try_chunk_divisor(
 
 fn pick_chunked_for_stages(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     stage: RecurrenceStage,
     stages: u32,
 ) -> Result<(u32, u32, ChunkedRecurrenceResources, SwizzleMode, SwizzleMode), RecurrencePlanError> {
@@ -765,7 +719,7 @@ fn check_conv1d_caps(req: RecurrencePlanRequest) -> Result<(), RecurrencePlanErr
 
 fn plan_conv1d(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     check_conv1d_caps(req)?;
     let threads = validate_conv1d_spec(req.conv_width, req.value_dim, req.uses_pdl, facts)?;
@@ -811,7 +765,7 @@ fn step_or_bwd_state_ok(
 
 fn plan_step_or_bwd(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32) {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
@@ -883,7 +837,7 @@ fn plan_step_or_bwd(
 
 fn plan_chunked(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     stage: RecurrenceStage,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     if req.num_heads == 0 || req.key_dim == 0 || req.value_dim == 0 {
@@ -1207,7 +1161,7 @@ pub fn derive_chunk_bwd_smem_layout(
 
 #[allow(clippy::manual_range_contains)] fn try_chunk_bwd_vb(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_wy_key: bool,
     chunk_size: u32,
     vb: u32,
@@ -1250,7 +1204,7 @@ pub fn derive_chunk_bwd_smem_layout(
 
 fn pick_chunk_bwd_vb(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_wy_key: bool,
     chunk_size: u32,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
@@ -1275,7 +1229,7 @@ fn pick_chunk_bwd_vb(
 #[allow(clippy::manual_range_contains)]
 fn plan_chunk_bwd(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_wy_key: bool,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) {
@@ -1342,7 +1296,7 @@ fn plan_chunk_bwd(
 /// Derives a complete, hardware-certified `RecurrenceLaunchPlan` from `req` and `facts`.
 pub fn derive_recurrence_plan(
     req: RecurrencePlanRequest,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
     if req.batch == 0 || req.seq_len == 0 {
         return Err(RecurrencePlanError::InvalidDimensions);

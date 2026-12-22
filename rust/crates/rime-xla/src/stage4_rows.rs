@@ -5,19 +5,21 @@
 //! `rime.mhc_collapsed_norm`, `rime.mhc_stream_mix`, `rime.sinkhorn`, `rime.mixed_sources`,
 //! `rime.block_quantize`, `rime.router`, `rime.gather_row`) through `rime-ptx`'s hardware-derived
 //! `rows` emitters and certifies every operand, result, scalar parameter, alias, and launch
-//! geometry against the emitted [`FormalKernelAbi`] via [`validate_stage4_launch_against_abi`]
+//! geometry against the emitted `FormalKernelAbi` (`FormalKernelAbi::eval_launch`)
 //! before returning a [`CompileKernelResponse`] for `xla::gpu::CustomKernelThunk`.
 
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
     GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
     MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec,
-    RowChainOp, RowChainReduce, RowChainSpec, RowHardwareFacts, RowNormEpilogue, RowNormKind,
+    RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
     RowNormSpec, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx_with_facts, emit_chunked_prefix_scan_ptx_with_facts,
     emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_facts,
@@ -30,8 +32,8 @@ use rime_ptx::codegen::rows::{
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
-    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
-    wire_dtype_to_io_dtype,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
+    io_dtype_from_u8, io_dtype_to_u8, planned_emission, wire_dtype_to_io_dtype,
 };
 use crate::wire::{CompileKernelRequest, CompileKernelResponse, RegionPlanRequest, TensorDesc};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -386,8 +388,8 @@ impl Stage4RowsPlan {
 
     fn emit_kernel_with_facts(
         &self,
-        facts: RowHardwareFacts,
-    ) -> Result<GeneratedKernel, RowSpecError> {
+        facts: NvidiaTargetFacts,
+    ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
         match self {
             Self::RowNorm {
                 spec,
@@ -479,7 +481,7 @@ impl Stage4RowsPlan {
                 if u16::try_from(pre_ops.len()).is_err() || u16::try_from(post_ops.len()).is_err() {
                     return Err("RowChain op count exceeds u16::MAX".into());
                 }
-                let facts = RowHardwareFacts::for_sm(spec.target_sm)
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
                     .map_err(|err| format!("RowChain target unsupported: {err:?}"))?;
                 validate_row_chain_spec(*spec, facts)
                     .map_err(|err| format!("RowChain spec validation failed: {err:?}"))?;
@@ -1782,32 +1784,25 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let Ok(mut facts) = RowHardwareFacts::for_sm(target_sm) else {
-        return Ok(PlanOutcome::Declined(format!(
-            "target {target_sm} unsupported by Stage 4 rows planner"
-        )));
+    let facts = match device_facts(
+        target_sm,
+        req.target.smem_per_block_optin,
+        req.target.sm_count,
+    ) {
+        Ok(facts) => facts,
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    if req.target.smem_per_block_optin > 0 {
-        facts.max_smem_bytes = facts.max_smem_bytes.min(req.target.smem_per_block_optin);
-    }
-    if req.target.sm_count > 0 {
-        facts.multiprocessors = req.target.sm_count.clamp(1, 4096);
-    }
 
     let plan = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let generated = match plan.emit_kernel_with_facts(facts) {
-        Ok(g) => g,
-        Err(err) => {
-            return Ok(PlanOutcome::Declined(format!(
-                "Stage 4 rows spec rejected: {err:?}"
-            )));
-        }
-    };
-    let emitted = match EmittedStage4Kernel::from_generated(generated, plan.composite_name()) {
-        Ok(e) => e,
+    let emission = plan
+        .emit_kernel_with_facts(facts)
+        .map(EmittedStage4Kernel::from_generated)
+        .map_err(emit_reason);
+    let emitted = match planned_emission(emission, plan.composite_name())? {
+        Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let f32_bits = plan.scalar_f32_bits();
@@ -1832,7 +1827,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
 pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
     let (plan, planned_max_smem, planned_sm_count) = Stage4RowsPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
-    let mut facts = RowHardwareFacts::for_sm(target_sm).map_err(|err| {
+    let mut facts = NvidiaTargetFacts::for_sm(target_sm).map_err(|err| {
         XlaError::Verification(format!(
             "target {target_sm} unsupported by Stage 4 rows: {err:?}"
         ))
@@ -1844,20 +1839,16 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
         )));
     }
     facts.max_smem_bytes = planned_max_smem;
-    if planned_sm_count == 0 || planned_sm_count > 4096 {
+    if planned_sm_count == 0 {
         return Err(XlaError::Verification(format!(
-            "planned sm_count {planned_sm_count} outside [1, 4096] for {target_sm}"
+            "planned sm_count must be positive for {target_sm}"
         )));
     }
     facts.multiprocessors = planned_sm_count;
-    let generated = plan.emit_kernel_with_facts(facts).map_err(|err| {
-        XlaError::Verification(format!(
-            "Stage 4 rows PTX emission failed for {}: {err:?}",
-            plan.composite_name()
-        ))
-    })?;
-    let emitted = EmittedStage4Kernel::from_generated(generated, plan.composite_name())
-        .map_err(XlaError::Verification)?;
+    let emitted = plan
+        .emit_kernel_with_facts(facts)
+        .map(EmittedStage4Kernel::from_generated)
+        .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
     let f32_bits = plan.scalar_f32_bits();
     let f32_slice: &[u32] = match f32_bits {
         Some(ref bits) => std::slice::from_ref(bits),
@@ -2554,7 +2545,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        let mut expected_facts = RowHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut expected_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         expected_facts.max_smem_bytes = expected_facts.max_smem_bytes.min(max_smem);
         expected_facts.multiprocessors = sms;
         let expected_ptx = emit_row_chain_ptx_with_facts(

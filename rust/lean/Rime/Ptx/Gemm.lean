@@ -962,7 +962,7 @@ private theorem check_gemm_clc_spec (u s : Bool) :
 
 @[step]
 private theorem check_gemm_target_caps_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.check_gemm_target_caps req facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -1779,7 +1779,7 @@ CLC, FP8/FP4 output, SwiGLU/GeGLU, LinearCe, SplitKGemv, grouped, accumulate, an
 alignment invariant. -/
 @[step]
 theorem validate_gemm_epilogue_and_scales_sound
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.validate_gemm_epilogue_and_scales req facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -2614,7 +2614,7 @@ private theorem is_grouped_unscaled_plain_spec
 
 @[step]
 private theorem is_dense_2cta_256n_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (eff_m eff_n min_1cta_tn : Std.U32) :
     codegen.gemm.plan.is_dense_2cta_256n req facts eff_m eff_n min_1cta_tn ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.is_dense_2cta_256n
@@ -2711,7 +2711,7 @@ def KindAllows2Cta (k : codegen.gemm.plan.GemmKernelKind) : Prop :=
 
 @[step]
 private theorem blackwell_can_pair_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_n : Std.U32) :
     codegen.gemm.plan.blackwell_can_pair req facts tile_n ⦃ b =>
       b = true → KindAllows2Cta req.kind ∧ req.gather_mode ≠ .GatheredRows ⦄ := by
@@ -2908,7 +2908,7 @@ private theorem blackwell_can_pair_spec
 
 @[step]
 private theorem blackwell_select_raw_tile_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.blackwell_select_raw_tile req facts ⦃ res =>
       (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧
       (req.gather_mode = .GatheredRows → res.2.2.val = 1) ∧
@@ -3154,7 +3154,7 @@ private theorem blackwell_select_raw_tile_spec
 
 @[step]
 private theorem derive_blackwell_dc_tile_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_blackwell_dc_tile req facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -3300,7 +3300,7 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
 
 @[step]
 private theorem hopper_uses_pingpong_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) (cwg : U32) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) (cwg : U32) :
     codegen.gemm.plan.hopper_uses_pingpong req facts cwg ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.hopper_uses_pingpong
   cases facts.supports_pingpong
@@ -3327,7 +3327,7 @@ private theorem hopper_cluster_ctas_spec
 
 @[step]
 private theorem derive_hopper_tile_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_hopper_tile req facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -3439,7 +3439,7 @@ private theorem derive_hopper_tile_spec
 
 @[step]
 private theorem derive_mma_sync_tile_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_mma_sync_tile req facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -3640,7 +3640,7 @@ private theorem derive_mma_sync_tile_spec
 private theorem derive_gemm_family_tile_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
     (exec_family : codegen.legalize.NvidiaIsaFamily)
-    (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_gemm_family_tile req exec_family facts ⦃ r =>
       match r with
       | .Err _ => True
@@ -3848,7 +3848,7 @@ private theorem derive_gemm_active_ctas_spec
 seven kernel kinds (`Dense`, native Blackwell/Hopper `GroupedGmm`/`GroupedTgmm`, `SplitKGemv`/
 `SplitKGemvMerge`, and `LinearCe`/`LinearCeMerge`). -/
 def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) : Prop :=
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   p.family = facts.family ∧
   p.tile_m.val ≥ 1 ∧
   ((req.kind ≠ .SplitKGemv ∧ req.kind ≠ .SplitKGemvMerge) → p.tile_m.val ≥ 32) ∧
@@ -3904,7 +3904,7 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
 set_option maxHeartbeats 800000 in
 @[step]
 private theorem plan_splitk_gemv_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (hkind : req.kind = .SplitKGemv ∨ req.kind = .SplitKGemvMerge)
     (hm_pos : req.m.val > 0) (hn_pos : req.n.val > 0)
     (heven : (req.epilogue = .SwigluPacked ∨ req.epilogue = .GegluPacked) → req.n.val % 2 = 0)
@@ -4250,7 +4250,7 @@ private theorem linear_ce_summary_scratch_bytes_spec
 private theorem derive_plan_splits_and_ctas_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
     (exec_family : codegen.legalize.NvidiaIsaFamily)
-    (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (facts : codegen.legalize.NvidiaTargetFacts)
     (cluster_ctas : Std.U32) (effective_persistent has_step_scales : Bool)
     (tiles_m tiles_n k_tiles : Std.U32)
     (hcl1 : 1 ≤ cluster_ctas.val) (hcl2 : cluster_ctas.val ≤ 2)
@@ -4398,7 +4398,7 @@ private theorem derive_plan_splits_and_ctas_spec
 
 set_option maxHeartbeats 800000 in
 private theorem plan_gemm_post_swizzle_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (uses_tma : Bool) (gkk : codegen.gemm.plan.GemmKernelKind)
     (gsm : codegen.gemm.plan.GemmScaleMode)
     (nif exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -4815,7 +4815,7 @@ private theorem plan_gemm_post_swizzle_spec
 
 set_option maxHeartbeats 800000 in
 private theorem plan_gemm_after_bq_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (uses_tma : Bool) (gkk : codegen.gemm.plan.GemmKernelKind)
     (gsm : codegen.gemm.plan.GemmScaleMode)
     (nif exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -5193,7 +5193,7 @@ private theorem plan_gemm_after_bq_spec
 
 set_option maxHeartbeats 800000 in
 private theorem plan_gemm_for_tma_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts)
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (uses_tma : Bool)
     (hm_pos : req.m.val > 0) (hn_pos : req.n.val > 0) (hk_pos : req.k.val > 0)
     (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
@@ -5478,7 +5478,7 @@ set_option maxHeartbeats 800000 in
 planar-snake band, split-K, gather-policy, native Blackwell/Hopper grouped TMEM/TMA, TMA swizzle
 descriptor contract, Split-K GEMV, LinearCe, Hopper cluster, PDL, and CLC invariant in `GemmPlanOk`. -/
 theorem derive_gemm_plan_sound
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.gemm.plan.GemmHardwareFacts) :
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.derive_gemm_plan req facts ⦃ r =>
       match r with
       | .Err _ => True

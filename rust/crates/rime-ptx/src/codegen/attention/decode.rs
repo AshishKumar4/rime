@@ -26,22 +26,25 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::attention::plan::{
-    AttentionHardwareFacts, AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
+    AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
     AttentionScheduleKind, derive_attention_plan,
 };
 use crate::codegen::attention::{
     AttentionMask, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_tcgen05_local_row_map,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, legalize_nvidia_request};
+use crate::codegen::legalize::{
+    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
     ReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
@@ -145,21 +148,21 @@ pub(super) fn emit_core_matrix_mn_major_addr(
 /// FP32 `partial_o[B*Hq, Sq, splits, Dv]` + `partial_lse[B*Hq, Sq, splits]`).
 pub fn emit_flash_decode_split_kv_ptx(
     spec: FlashDecodeSpec,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     emit_flash_decode_split_kv_ptx_with_facts(spec, facts)
 }
 
 /// Emits GQA-packed FlashDecoding Split-KV kernel using caller-supplied hardware facts.
 pub fn emit_flash_decode_split_kv_ptx_with_facts(
     spec: FlashDecodeSpec,
-    facts: AttentionHardwareFacts,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeSplitKv)
         || facts.target_sm != spec.target_sm
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     emit_flash_decode_core(spec, facts, false)
 }
@@ -169,21 +172,21 @@ pub fn emit_flash_decode_split_kv_ptx_with_facts(
 /// and zero merge launch).
 pub fn emit_flash_decode_direct_ptx(
     spec: FlashDecodeSpec,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     emit_flash_decode_direct_ptx_with_facts(spec, facts)
 }
 
 /// Emits fused single-launch direct FlashDecoding kernel using caller-supplied hardware facts.
 pub fn emit_flash_decode_direct_ptx_with_facts(
     spec: FlashDecodeSpec,
-    facts: AttentionHardwareFacts,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeDirect)
         || facts.target_sm != spec.target_sm
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     emit_flash_decode_core(spec, facts, true)
 }
@@ -192,11 +195,11 @@ pub fn emit_flash_decode_direct_ptx_with_facts(
 /// `DecodeDirect` (`is_direct = true`).
 fn emit_flash_decode_core(
     spec: FlashDecodeSpec,
-    facts: AttentionHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_direct: bool,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -204,7 +207,7 @@ fn emit_flash_decode_core(
     let threads = plan.threads_per_block;
     let is_paged = plan.page_size > 0;
     if spec.kv_head_major_pages && !is_paged {
-        return Err(AttentionPlanError::InvalidPageAlignment);
+        return Err(AttentionPlanError::InvalidPageAlignment.into());
     }
     let mask_tag = attention_mask_tag(req.mask);
     let mode_tag = if is_direct { "direct" } else { "split" };
@@ -429,7 +432,7 @@ fn emit_flash_decode_core(
         ScalarParamRule::Any,
     ]);
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -478,28 +481,7 @@ fn emit_flash_decode_core(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    audit_kernel_ir(&kernel).map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits shared decode prologue: loads parameters, derives `(b, hkv, sp, qi)`, clamps `kv_len`,
@@ -2011,25 +1993,25 @@ fn emit_tc_two_row_decode_softmax_and_pack_p(
 /// using `LDG.E.128` (`ld.global.v4.f32`) vectorized loads when `Dv % 4 == 0`.
 pub fn emit_flash_decode_merge_ptx(
     spec: FlashDecodeSpec,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let facts =
-        AttentionHardwareFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
     emit_flash_decode_merge_ptx_with_facts(spec, facts)
 }
 
 /// Emits deterministic FlashDecoding Split-KV Merge kernel using caller-supplied hardware facts.
 pub fn emit_flash_decode_merge_ptx_with_facts(
     spec: FlashDecodeSpec,
-    facts: AttentionHardwareFacts,
-) -> Result<GeneratedKernel, AttentionPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if !matches!(spec.req.kind, AttentionScheduleKind::DecodeMerge)
         || facts.target_sm != spec.target_sm
         || spec.kv_head_major_pages
     {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     if spec.req.dtype != spec.io_dtype.to_mma_dtype() {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
@@ -2066,7 +2048,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         PtxParam { name: "p_bh".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         PtxParam { name: "p_seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
     ];
-    let mut formal_abi = FormalKernelAbi { param_roles: vec![
+    let formal_abi = FormalKernelAbi { param_roles: vec![
         FormalParamRole::DeviceArg(0),
         FormalParamRole::DeviceArg(1),
         FormalParamRole::DeviceRet(0),
@@ -2371,26 +2353,5 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| AttentionPlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

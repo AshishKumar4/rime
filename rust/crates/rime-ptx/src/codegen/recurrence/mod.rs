@@ -38,7 +38,7 @@ pub use conv1d::{
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
-    ChunkedRecurrenceResources, MAX_RECURRENCE_CHUNK, RecurrenceHardwareFacts,
+    ChunkedRecurrenceResources, MAX_RECURRENCE_CHUNK,
     RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError, RecurrencePlanRequest,
     compute_step_smem, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
     derive_chunked_swizzle, derive_chunked_v_swizzle, derive_recurrence_plan, tma_outer_box_dim,
@@ -52,9 +52,10 @@ pub use step::{
 
 use rime_facts::TargetSm;
 
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, audit_kernel_ir, emit_smem_desc_addr,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_smem_desc_addr,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
@@ -105,9 +106,6 @@ pub struct RecurrenceCodegenSpec {
     pub uses_pdl: bool,
     pub swizzle: SwizzleMode,
 }
-
-/// Complete certified PTX artifact for one recurrence stage.
-pub type GeneratedRecurrenceKernel = GeneratedKernel;
 
 impl RecurrenceCodegenSpec {
     /// Derives the hardware-legal TMA swizzle for the V/H operand (`tmap_v`), preserving
@@ -211,15 +209,12 @@ impl RecurrenceCodegenSpec {
 }
 
 /// Legalizes `spec` through `legalize_nvidia_request` and emits native Recurrence PTX.
-pub fn emit_recurrence_ptx(spec: &RecurrenceCodegenSpec) -> Result<GeneratedRecurrenceKernel, String> {
-    if spec.stages == 0 {
-        return Err("stages must be >= 1".to_string());
-    }
-    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) = spec
-        .to_isa_request()
-        .map_err(|e| format!("Recurrence ISA request derivation failed: {e:?}"))?;
-    let plan = legalize_nvidia_request(req)
-        .map_err(|e| format!("Recurrence ISA legality rejected {:?}: {e:?}", spec.target_sm))?;
+pub fn emit_recurrence_ptx(
+    spec: &RecurrenceCodegenSpec,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
+        spec.to_isa_request().map_err(RecurrencePlanError::Legalize)?;
+    let plan = legalize_nvidia_request(req).map_err(RecurrencePlanError::Legalize)?;
 
     let kernel = match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -234,7 +229,6 @@ pub fn emit_recurrence_ptx(spec: &RecurrenceCodegenSpec) -> Result<GeneratedRecu
         }
     };
 
-    audit_kernel_ir(&kernel)?;
     let k_tile_bytes = spec
         .dtype
         .checked_tile_bytes(spec.chunk_size * spec.key_dim)
@@ -298,33 +292,17 @@ pub fn emit_recurrence_ptx(spec: &RecurrenceCodegenSpec) -> Result<GeneratedRecu
             && !direct_pkd_gram,
         requires_tma: uses_tma,
     };
-    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)?;
-    let module = PtxModule {
-        ptx_version: plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module.emit_text()?;
-    let ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
+    crate::codegen::ir::audit_emitted_protocol(&kernel, &protocol_audit)
+        .map_err(EmitError::<RecurrencePlanError>::Internal)?;
     let formal_abi = build_recurrence_formal_abi(
         spec,
         plan.family,
         smem_bytes,
         threads_per_block,
         uses_tma,
-        ptx_blake3,
-    )?;
-    crate::codegen::abi::verify_ptx_header_matches_abi(&ptx_text, &spec.symbol, &formal_abi)?;
-    Ok(GeneratedRecurrenceKernel {
-        plan,
-        smem_bytes,
-        tmem_columns,
-        threads_per_block,
-        uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    )
+    .map_err(EmitError::<RecurrencePlanError>::Internal)?;
+    certify_kernel(spec.target_sm, plan, tmem_columns, kernel, formal_abi)
 }
 
 fn build_recurrence_formal_abi(
@@ -333,7 +311,6 @@ fn build_recurrence_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
-    ptx_blake3: [u8; 32],
 ) -> Result<crate::codegen::abi::FormalKernelAbi, String> {
     use crate::codegen::abi::{
         DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -496,7 +473,7 @@ fn build_recurrence_formal_abi(
     ],
     smem_bytes,
     subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-    ptx_blake3, })
+    ptx_blake3: [0u8; 32], })
 }
 
 fn recurrence_params(spec: &RecurrenceCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {
@@ -2868,6 +2845,7 @@ fn build_mma_sync_rec_kernel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
 
     #[test]
@@ -3047,7 +3025,7 @@ mod tests {
     fn stage4_recurrence_planner_step_bwd_and_conv1d_emit_cleanly() {
         use crate::codegen::reduction::ReductionIoDType;
 
-        let b300 = RecurrenceHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let step_req = RecurrencePlanRequest {
             kind: RecurrenceKernelKind::RecurrentStep,
             dtype: MmaDType::Bf16,
@@ -3248,7 +3226,7 @@ mod tests {
                 req: step_req, // dtype=Bf16 != F32
             })
             .unwrap_err(),
-            RecurrencePlanError::UnsupportedDTypeOnTarget
+            RecurrencePlanError::UnsupportedDTypeOnTarget.into()
         );
 
         // Shared single-source-of-truth plan -> emit -> FULL FormalKernelAbi launch validation
@@ -3266,7 +3244,7 @@ mod tests {
             (TargetSm::Sm80, RecurrenceKernelKind::ChunkIntra, RecurrenceStage::IntraChunkSolve, 2048, 64, 64, 64, 64, SwizzleMode::None, SwizzleMode::None),
             (TargetSm::Sm120a, RecurrenceKernelKind::ChunkOutput, RecurrenceStage::ChunkOutput, 2048, 64, 64, 64, 64, SwizzleMode::B128, SwizzleMode::B128),
         ] {
-            let f = RecurrenceHardwareFacts::for_sm(sm).unwrap();
+            let f = NvidiaTargetFacts::for_sm(sm).unwrap();
             let pdl = !matches!(sm, TargetSm::Sm80 | TargetSm::Sm89);
             let p = derive_recurrence_plan(
                 RecurrencePlanRequest {
@@ -4709,7 +4687,7 @@ mod tests {
         //        chunk 0 (`K[0,0]=V[0,0]=dO[0,0]=1`) yields `dQ[0,0] = 1.0` (zero double count!)
         //        and chunk 1 propagates non-zero entry state `H_1 = H_out[0]` accurately!
         {
-            let f103 = RecurrenceHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let f103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             let train_base = RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkState,
                 dtype: MmaDType::Bf16,
@@ -5262,9 +5240,9 @@ mod tests {
                 }
                 ref_dg_w[i] = ln2 * s;
             }
-            let tight_tmem = RecurrenceHardwareFacts {
+            let tight_tmem = NvidiaTargetFacts {
                 max_tmem_columns: 64,
-                ..RecurrenceHardwareFacts::for_sm(TargetSm::Sm103a).unwrap()
+                ..NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap()
             };
             let kw = emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 ChunkRecurrenceBwdSpec {

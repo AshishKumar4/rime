@@ -2454,7 +2454,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         );
     }
     if ptxas_supports_target(fp.version, TargetSm::Sm89) {
-        let l4_hw = rime_ptx::codegen::attention::AttentionHardwareFacts::for_sm(TargetSm::Sm89).unwrap();
+        let l4_hw = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         let l4_plan = rime_ptx::codegen::attention::derive_attention_plan(
             AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,

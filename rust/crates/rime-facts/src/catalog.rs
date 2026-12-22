@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::OnceLock;
 
 use crate::nvgpu_lean::NvgpuLeanFacts;
-use crate::{FactsError, Provenance, ProvenanceKind, UnitKind};
+use crate::{FactsError, Provenance, ProvenanceKind, TargetSm, UnitKind};
 
 pub const CUDA_EXPONENTIALS: f64 = 16.0;
 pub const INTEGER_PER_CLOCK: f64 = 64.0;
@@ -2489,6 +2489,14 @@ pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget,
 
 pub fn target_by_generation(generation: &str) -> Result<TargetSpec, FactsError> {
     target_with_deps_by_generation(generation).map(|t| t.spec)
+}
+
+/// Catalog facts describing the exact target `sm`, through `TargetSm::catalog_generation`.
+pub fn target_for_sm(sm: TargetSm) -> Result<TargetSpec, FactsError> {
+    let generation = sm
+        .catalog_generation()
+        .ok_or_else(|| FactsError::UnknownTarget(sm.to_string()))?;
+    target_by_generation(generation)
 }
 
 #[cfg(test)]

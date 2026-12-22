@@ -10,9 +10,9 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
-    verify_ptx_header_matches_abi,
+    ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_and_split,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
@@ -24,16 +24,16 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
+    GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, audit_kernel_ir, emit_tcgen05_local_row_map,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
+    PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::emit_gate_act_f32;
 use crate::codegen::tma::{
@@ -218,7 +218,7 @@ fn build_stage4_gemm_abi_and_params(
     exec_family: NvidiaIsaFamily,
     uses_tma: bool,
     b_kn_swz: Option<SwizzleMode>,
-) -> Result<(Vec<PtxParam>, FormalKernelAbi), GemmPlanError> {
+) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let req = spec.req;
     let b_n_dim: u8 = if spec.b_kn { 1 } else { 0 };
     let in_mask = mma_dtype_mask(req.dtype);
@@ -244,14 +244,14 @@ fn build_stage4_gemm_abi_and_params(
         param_roles.push(FormalParamRole::TmaInput(1));
         tma_expectations.push(
             derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
+                .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
         let tma_b_exp = if let Some(b_swz) = b_kn_swz {
             derive_expected_tma_spec(1, 2, plan.tile_k, tma_box_n, req.dtype, b_swz)
         } else {
             derive_expected_tma_spec(1, 2, tma_box_n, plan.tile_k, req.dtype, plan.swizzle)
         };
-        tma_expectations.push(tma_b_exp.map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?);
+        tma_expectations.push(tma_b_exp.map_err(EmitError::<GemmPlanError>::Internal)?);
     } else {
         params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -3522,8 +3522,8 @@ fn build_stage4_mma_sync(
 }
 
 /// Emits a complete, hardware-certified Stage 4 dense/persistent GEMM kernel across `sm_80`..`sm_120a`.
-pub fn emit_stage4_gemm_ptx(spec: Stage4GemmSpec) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+pub fn emit_stage4_gemm_ptx(spec: Stage4GemmSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_stage4_gemm_ptx_with_facts(spec, facts)
 }
 
@@ -3531,32 +3531,32 @@ pub fn emit_stage4_gemm_ptx(spec: Stage4GemmSpec) -> Result<GeneratedKernel, Gem
 /// raw FFI / non-pre-zeroing backends never require pre-zeroed reduction outputs.
 pub fn emit_stage4_gemm_ptx_overwrite(
     spec: Stage4GemmSpec,
-) -> Result<GeneratedKernel, GemmPlanError> {
-    let facts = GemmHardwareFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
     emit_stage4_gemm_ptx_inner(spec, facts, false)
 }
 
-/// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`GemmHardwareFacts`]
+/// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
 /// (e.g., tighter device `max_smem_bytes` or exact `multiprocessors` reported by XLA).
 pub fn emit_stage4_gemm_ptx_with_facts(
     spec: Stage4GemmSpec,
-    facts: GemmHardwareFacts,
-) -> Result<GeneratedKernel, GemmPlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     emit_stage4_gemm_ptx_inner(spec, facts, true)
 }
 
 fn emit_stage4_gemm_ptx_inner(
     spec: Stage4GemmSpec,
-    facts: GemmHardwareFacts,
+    facts: NvidiaTargetFacts,
     allow_dense_split_k: bool,
-) -> Result<GeneratedKernel, GemmPlanError> {
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     if spec.epilogue_scales.has_out_tensor_scale_buf
         && !matches!(spec.req.output_dtype, GemmOutputDType::NvFp4)
     {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let (plan, b_kn_swz) =
         derive_gemm_plan_for_layout_and_split(spec.req, facts, spec.b_kn, allow_dense_split_k)?;
@@ -3605,7 +3605,7 @@ fn emit_stage4_gemm_ptx_inner(
     };
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, uses_tma)?;
-    let (params, mut formal_abi) =
+    let (params, formal_abi) =
         build_stage4_gemm_abi_and_params(spec, plan, exec_family, uses_tma, b_kn_swz)?;
 
     let kernel = if uses_tcgen05 {
@@ -3614,7 +3614,7 @@ fn emit_stage4_gemm_ptx_inner(
         if spec.req.dtype.is_block_scaled_fp4()
             && !matches!(plan.family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
         {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
+            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
         }
         build_stage4_mma_sync(spec, plan, false, kernel_name, params)
     } else {
@@ -3630,28 +3630,5 @@ fn emit_stage4_gemm_ptx_inner(
             }
         }
     };
-
-    audit_kernel_ir(&kernel).map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
-
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        uses_tma,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }

@@ -37,7 +37,7 @@ pub use plan::{
     GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_FUSED_STREAMS, MAX_SINKHORN_DIM,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
     ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
-    RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowHardwareFacts, RowLaunchPlan,
+    RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan,
     RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES,
     SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
     TOPK_RADIX_WORKSPACE_BYTES, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
@@ -66,6 +66,7 @@ mod tests {
     use rime_facts::TargetSm;
 
     use super::*;
+    use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::abi::{
         decode_formal_abi, encode_formal_abi, validate_stage4_launch_against_abi,
     };
@@ -146,8 +147,8 @@ mod tests {
 
     #[test]
     fn row_hardware_planner_preserves_measured_warp_persistent_sinkhorn_and_gather_policies() {
-        let h100 = RowHardwareFacts::for_sm(TargetSm::Sm90a).unwrap();
-        let b200 = RowHardwareFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
 
         // ROW_SHARE = 40: 1 warp <= 128, 2 warps <= 2560, 8 warps > 2560; 4 warps gated.
         assert_eq!(derive_row_warps(128, false, 0, h100).unwrap(), 1);
@@ -1237,7 +1238,7 @@ mod tests {
                 threads_per_block: 128,
             })
             .unwrap_err(),
-            RowSpecError::Fp4UnsupportedOnTarget
+            RowSpecError::Fp4UnsupportedOnTarget.into()
         );
     }
 
@@ -1721,7 +1722,7 @@ mod tests {
         };
         assert_eq!(
             emit_row_chain_ptx(base_chain, &[RowChainOp::PreSubRed], &[]).unwrap_err(),
-            RowSpecError::InvalidChainConfig
+            RowSpecError::InvalidChainConfig.into()
         );
         assert_eq!(
             emit_row_chain_ptx(
@@ -1730,7 +1731,7 @@ mod tests {
                 &[RowChainOp::PreDivRed],
             )
             .unwrap_err(),
-            RowSpecError::InvalidChainConfig
+            RowSpecError::InvalidChainConfig.into()
         );
         assert_eq!(
             emit_row_chain_ptx(
@@ -1739,7 +1740,7 @@ mod tests {
                 &[],
             )
             .unwrap_err(),
-            RowSpecError::InvalidChainConfig
+            RowSpecError::InvalidChainConfig.into()
         );
         assert_eq!(
             emit_row_chain_ptx(
@@ -1748,7 +1749,7 @@ mod tests {
                 &[],
             )
             .unwrap_err(),
-            RowSpecError::InvalidChainConfig
+            RowSpecError::InvalidChainConfig.into()
         );
 
         // 5. Finding #4: `top_k_mask` and `router` handle `[NaN, 2.0], k=2` cleanly (valid indices
@@ -1902,7 +1903,7 @@ mod tests {
                 &[],
             )
             .unwrap_err(),
-            RowSpecError::InvalidChainConfig
+            RowSpecError::InvalidChainConfig.into()
         );
 
         let tk100 = emit_top_k_mask_ptx(TopKMaskSpec {

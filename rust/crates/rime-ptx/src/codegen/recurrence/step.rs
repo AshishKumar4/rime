@@ -6,16 +6,17 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, compute_ptx_blake3, dtype_bit, verify_ptx_header_matches_abi,
+    ScalarParamRule, dtype_bit,
 };
+use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind, PtxRegDecl,
-    PtxType, audit_kernel_ir,
+    GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
+    PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::plan::{
-    RecurrenceHardwareFacts, RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
+    RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest,
     derive_recurrence_plan,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -52,9 +53,9 @@ fn decay_tag(decay: DecayKind) -> &'static str {
 ///   (`H <- H*d + k v^T`) + readout `y = q^T H (+ skip * v)` in one zero-atomic pass.
 pub fn emit_recurrence_step_ptx(
     spec: RecurrenceStepSpec,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     emit_recurrence_step_ptx_with_facts(spec, facts)
 }
 
@@ -62,10 +63,10 @@ pub fn emit_recurrence_step_ptx(
 /// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
 pub fn emit_recurrence_step_ptx_with_facts(
     spec: RecurrenceStepSpec,
-    facts: RecurrenceHardwareFacts,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentStep) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     emit_recurrence_step_core(spec, facts, false)
 }
@@ -79,33 +80,33 @@ pub fn emit_recurrence_step_ptx_with_facts(
 /// - Uses coalesced `LDG.E.128` (`v4.f32`) state loads & stores whenever `value_dim % 4 == 0`.
 pub fn emit_recurrence_step_pool_ptx(
     spec: RecurrenceStepSpec,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     emit_recurrence_step_pool_ptx_with_facts(spec, facts)
 }
 
-/// Emits fused state-pool single-step recurrent decode under explicit [`RecurrenceHardwareFacts`].
+/// Emits fused state-pool single-step recurrent decode under explicit [`NvidiaTargetFacts`].
 pub fn emit_recurrence_step_pool_ptx_with_facts(
     spec: RecurrenceStepSpec,
-    facts: RecurrenceHardwareFacts,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentStepPool) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     emit_recurrence_step_core(spec, facts, true)
 }
 
 fn emit_recurrence_step_core(
     spec: RecurrenceStepSpec,
-    facts: RecurrenceHardwareFacts,
+    facts: NvidiaTargetFacts,
     is_pool: bool,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -263,7 +264,7 @@ fn emit_recurrence_step_core(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: pool_idx, dim: 0 });
     }
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -864,28 +865,7 @@ fn emit_recurrence_step_core(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }
 
 /// Emits reverse state-carry backward kernel for GDN / KDA / SSD / GLA (both linear and delta-rule):
@@ -896,9 +876,9 @@ fn emit_recurrence_step_core(
 /// optional `d_beta[BH, T]`, and optional zero-atomic `d_skip[BH]` in reverse time across `sm_80`..`sm_120a`.
 pub fn emit_recurrence_bwd_ptx(
     spec: RecurrenceStepSpec,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let facts =
-        RecurrenceHardwareFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
+        NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RecurrencePlanError::Legalize)?;
     emit_recurrence_bwd_ptx_with_facts(spec, facts)
 }
 
@@ -906,16 +886,16 @@ pub fn emit_recurrence_bwd_ptx(
 /// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
 pub fn emit_recurrence_bwd_ptx_with_facts(
     spec: RecurrenceStepSpec,
-    facts: RecurrenceHardwareFacts,
-) -> Result<GeneratedKernel, RecurrencePlanError> {
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     if !matches!(spec.req.kind, RecurrenceKernelKind::RecurrentBackward) {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if facts.target_sm != spec.target_sm {
-        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
-        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+        return Err(RecurrencePlanError::UnsupportedDTypeOnTarget.into());
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1083,7 +1063,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         allowed_aliases.push(AliasRule { arg_index, ret_index: 3, required: false });
     }
 
-    let mut formal_abi = FormalKernelAbi { param_roles,
+    let formal_abi = FormalKernelAbi { param_roles,
     scalar_rules,
     arg_specs,
     ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
@@ -1627,26 +1607,5 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         reg_decls,
         body,
     };
-    audit_kernel_ir(&kernel).map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let module = PtxModule {
-        ptx_version: isa_plan.ptx_version,
-        target_sm: spec.target_sm,
-        kernels: vec![kernel],
-    };
-    let ptx_text = module
-        .emit_text()
-        .map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
-    verify_ptx_header_matches_abi(&ptx_text, &module.kernels[0].name, &formal_abi)
-        .map_err(|_| RecurrencePlanError::TileUnsupportedOnFamily)?;
-    Ok(GeneratedKernel {
-        plan: isa_plan,
-        smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        uses_tma: false,
-        formal_abi,
-        module,
-        ptx_text,
-    })
+    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
 }

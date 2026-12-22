@@ -12,14 +12,16 @@ use rime_ptx::codegen::attention::{
     emit_flash_decode_merge_ptx_with_facts, emit_flash_decode_split_kv_ptx_with_facts,
     emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
 };
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
-    check_compile_target, check_plan_target, effective_attention_facts, finalize_stage4_compile,
-    finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, parse_attention_mask_attr,
-    parse_attention_scale_softcap_attrs, positive_u32_dim, validate_attention_scale_softcap_bits,
+    check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
+    finalize_stage4_compile, finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8,
+    parse_attention_mask_attr, parse_attention_scale_softcap_attrs, planned_emission,
+    positive_u32_dim, validate_attention_scale_softcap_bits,
     wire_dtype_to_io_dtype,
 };
 use crate::wire::{
@@ -159,8 +161,8 @@ impl Stage4AttentionPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
-        let facts = effective_attention_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
+        let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let plan_req = self.to_plan_request();
         let res = match self.kind {
             Stage4AttentionKind::DecodeSplitKv => emit_flash_decode_split_kv_ptx_with_facts(
@@ -207,8 +209,7 @@ impl Stage4AttentionPlan {
                 facts,
             ),
         };
-        let generated = res.map_err(|err| format!("{err:?}"))?;
-        EmittedStage4Kernel::from_generated(generated, self.composite_name())
+        res.map(EmittedStage4Kernel::from_generated).map_err(emit_reason)
     }
 
     fn scalar_f32_bits(&self) -> Vec<u32> {
@@ -740,14 +741,9 @@ pub fn plan_stage4_attention_composite(req: &RegionPlanRequest) -> Result<PlanOu
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emitted = match plan.emit_kernel() {
-        Ok(k) => k,
-        Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
-                "Stage 4 {} kernel rejected: {reason}",
-                plan.composite_name()
-            )));
-        }
+    let emitted = match planned_emission(plan.emit_kernel(), plan.composite_name())? {
+        Ok(kernel) => kernel,
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let output_aliases: Vec<OutputAlias> = emitted
         .formal_abi
@@ -780,12 +776,9 @@ pub fn compile_stage4_attention_kernel(
 ) -> Result<CompileKernelResponse, XlaError> {
     let plan = Stage4AttentionPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
-    let emitted = plan.emit_kernel().map_err(|reason| {
-        XlaError::Verification(format!(
-            "Stage 4 {} PTX emission failed: {reason}",
-            plan.composite_name()
-        ))
-    })?;
+    let emitted = plan
+        .emit_kernel()
+        .map_err(|err| emission_failure(plan.composite_name(), err))?;
     let scalar_f32 = plan.scalar_f32_bits();
     finalize_stage4_compile(
         req,
@@ -801,7 +794,7 @@ pub fn compile_stage4_attention_kernel(
 // skip under Miri so `rime-xla` Miri UB checks stay within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use rime_ptx::codegen::attention::AttentionHardwareFacts;
+    use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
     use super::*;
     use crate::compile::compile_kernel;
@@ -1072,7 +1065,7 @@ mod tests {
         assert!(matches!(plan_region(&tight).unwrap(), PlanOutcome::Declined(_)));
 
         // Mismatched facts.target_sm != spec.target_sm rejected by *_with_facts emitters.
-        let b300_facts = AttentionHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let bad_spec = FlashDecodeSpec {
             target_sm: TargetSm::Sm80,
             io_dtype: ReductionIoDType::Bf16,

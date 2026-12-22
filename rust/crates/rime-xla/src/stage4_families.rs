@@ -11,6 +11,7 @@ use rime_ptx::codegen::attention::{
     AttentionScheduleKind, PrefillTileConfig, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx, validate_prefill_tiles,
 };
+use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaIsaFamily;
@@ -27,10 +28,10 @@ use crate::plan::PlanOutcome;
 use crate::stage4_bridge::{
     AttrMap, EmittedStage4Kernel, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
-    effective_attention_facts, effective_recurrence_facts, finalize_stage4_compile,
-    finalize_stage4_plan, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
+    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
-    parse_swizzle_str, positive_u32_dim, swizzle_from_u8, swizzle_to_u8,
+    parse_swizzle_str, planned_emission, positive_u32_dim, swizzle_from_u8, swizzle_to_u8,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
@@ -201,7 +202,7 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
-    fn emit_kernel(&self, encoded_plan: &[u8]) -> Result<EmittedStage4Kernel, String> {
+    fn emit_kernel(&self, encoded_plan: &[u8]) -> Result<EmittedStage4Kernel, EmitError<String>> {
         match *self {
             Self::Reduction {
                 target_sm,
@@ -230,8 +231,9 @@ impl Stage4FamilyPlan {
                     threads_per_block,
                     row_width_hint,
                 };
-                let g = emit_reduction_kernel(spec).map_err(|e| format!("{e:?}"))?;
-                EmittedStage4Kernel::from_generated(g, "reduction")
+                emit_reduction_kernel(spec)
+                    .map(EmittedStage4Kernel::from_generated)
+                    .map_err(emit_reason)
             }
             Self::Attention {
                 target_sm,
@@ -251,9 +253,8 @@ impl Stage4FamilyPlan {
                 swizzle,
                 ..
             } => {
-                let symbol = self.canonical_symbol(encoded_plan);
                 let spec = AttentionCodegenSpec {
-                    symbol: symbol.clone(),
+                    symbol: self.canonical_symbol(encoded_plan),
                     target_sm,
                     direction,
                     dtype,
@@ -270,14 +271,9 @@ impl Stage4FamilyPlan {
                     gqa_ratio,
                     swizzle,
                 };
-                let g = emit_attention_ptx(&spec)?;
-                Ok(EmittedStage4Kernel {
-                    entry_symbol: symbol,
-                    ptx_version: g.module.ptx_version,
-                    ptx_text: g.ptx_text,
-                    formal_abi: g.formal_abi,
-                    zeroed_output_indices: Vec::new(),
-                })
+                emit_attention_ptx(&spec)
+                    .map(EmittedStage4Kernel::from_generated)
+                    .map_err(emit_reason)
             }
             Self::Recurrence {
                 target_sm,
@@ -292,9 +288,8 @@ impl Stage4FamilyPlan {
                 uses_pdl,
                 swizzle,
             } => {
-                let symbol = self.canonical_symbol(encoded_plan);
                 let spec = RecurrenceCodegenSpec {
-                    symbol: symbol.clone(),
+                    symbol: self.canonical_symbol(encoded_plan),
                     target_sm,
                     stage,
                     decay,
@@ -307,14 +302,9 @@ impl Stage4FamilyPlan {
                     uses_pdl,
                     swizzle,
                 };
-                let g = emit_recurrence_ptx(&spec)?;
-                Ok(EmittedStage4Kernel {
-                    entry_symbol: symbol,
-                    ptx_version: g.module.ptx_version,
-                    ptx_text: g.ptx_text,
-                    formal_abi: g.formal_abi,
-                    zeroed_output_indices: Vec::new(),
-                })
+                emit_recurrence_ptx(&spec)
+                    .map(EmittedStage4Kernel::from_generated)
+                    .map_err(emit_reason)
             }
         }
     }
@@ -745,7 +735,7 @@ fn build_family_plan(
                 ) {
                     (req_block_q, req_block_kv, req_stages, sw)
                 } else {
-                    let facts = match effective_attention_facts(
+                    let facts = match device_facts(
                         target_sm,
                         req.target.smem_per_block_optin,
                         req.target.sm_count,
@@ -806,7 +796,7 @@ fn build_family_plan(
                         "Attention backward does not support uses_cta_group_2".into(),
                     ));
                 }
-                let facts = match effective_attention_facts(
+                let facts = match device_facts(
                     target_sm,
                     req.target.smem_per_block_optin,
                     req.target.sm_count,
@@ -1012,7 +1002,7 @@ fn build_family_plan(
             } else {
                 0
             };
-            let facts = match effective_recurrence_facts(
+            let facts = match device_facts(
                 target_sm,
                 req.target.smem_per_block_optin,
                 req.target.sm_count,
@@ -1145,14 +1135,9 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let backend_config = plan.encode();
-    let emitted = match plan.emit_kernel(&backend_config) {
-        Ok(e) => e,
-        Err(reason) => {
-            return Ok(PlanOutcome::Declined(format!(
-                "Stage 4 family emission declined for {}: {reason}",
-                req.composite_name
-            )));
-        }
+    let emitted = match planned_emission(plan.emit_kernel(&backend_config), plan.composite_name())? {
+        Ok(kernel) => kernel,
+        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let output_aliases = plan.required_output_aliases();
     let scalar_f32_bits = plan.scalar_f32_bits();
@@ -1175,12 +1160,9 @@ pub fn compile_stage4_family_kernel(
 ) -> Result<CompileKernelResponse, XlaError> {
     let plan = Stage4FamilyPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
-    let emitted = plan.emit_kernel(&req.backend_config).map_err(|reason| {
-        XlaError::Verification(format!(
-            "Stage 4 {} PTX emission failed: {reason}",
-            plan.composite_name()
-        ))
-    })?;
+    let emitted = plan
+        .emit_kernel(&req.backend_config)
+        .map_err(|err| emission_failure(plan.composite_name(), err))?;
     let scalar_f32_bits = plan.scalar_f32_bits();
     finalize_stage4_compile(
         req,
