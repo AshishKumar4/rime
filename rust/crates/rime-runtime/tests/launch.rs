@@ -4,6 +4,7 @@
 mod common;
 
 use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -757,20 +758,41 @@ fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, handle) = driver.stream(&gpu);
     let mut other = gpu.stream().unwrap();
-    let tensor = gpu.zeros(&mut other, BufferDType::F32, &[4]).unwrap();
+    let memory = gpu.zeros(&mut other, BufferDType::F32, &[4]).unwrap();
     other.synchronize().unwrap();
-    let freed = format!("free {}", address(&tensor));
+    let released = Arc::new(AtomicBool::new(false));
+    let release = released.clone();
+    let tensor = from_host_array(&memory, move || release.store(true, Ordering::SeqCst));
     driver.hold(handle);
     tensor.write(&mut stream, &[1.0f32; 4]).unwrap();
     drop(tensor);
+
     let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
     gpu.context().record_err(Err::<(), _>(DriverError(lost)));
     drop(stream);
-    assert_driver_error(other.synchronize(), lost);
+    // Whatever waits for the work has had time to look, more than once.
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(driver.position(&freed), None);
+    assert!(!released.load(Ordering::SeqCst));
     driver.finish(handle);
-    driver.wait_for(&freed);
+    let start = Instant::now();
+    while !released.load(Ordering::SeqCst) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the buffer is leaked"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The stream itself may be on its way out, with the error put aside for a moment.
+    let reported = loop {
+        match other.synchronize() {
+            Ok(()) => assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the error is lost"
+            ),
+            error => break error,
+        }
+    };
+    assert_driver_error(reported, lost);
     driver.assert_no_misuse();
 }
 
@@ -1003,6 +1025,8 @@ fn a_dropped_stream_keeps_unfinished_buffers_whatever_their_owners_do() {
     driver.step(handle);
     drop(first);
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stream)));
+    // Whatever waits for the work has had time to see that the first is done.
+    std::thread::sleep(Duration::from_millis(50));
     assert_driver_error(
         second.to_host::<f32>(&mut other),
         sys::cudaError_enum_CUDA_ERROR_NOT_READY,

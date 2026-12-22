@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 use std::mem::{ManuallyDrop, take};
 use std::sync::Arc;
+use std::time::Duration;
 
-use cuda_core::completion::retain_until_complete;
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
-use crate::owned::{Owned, Unreported};
+use crate::owned::Owned;
 use crate::{Graph, Launch, RuntimeError};
 
 /// A queue of work on one device, run in the order it is put there.
@@ -135,13 +135,41 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if !self.running.is_empty() {
-            // With an error still to report the call below would fail, and leak.
-            let _unreported = Unreported::take(self.raw.context());
-            // Even finished submissions go along: dropping one runs its buffers' owners, and if one
-            // panicked here, the unfinished ones would be dropped too. If this call fails it has
-            // leaked what it was given, which is all that is safe.
-            let _ = retain_until_complete((take(&mut self.running), self.raw.clone()), &self.raw);
+        if self.running.is_empty() {
+            return;
+        }
+        let context = self.raw.context().clone();
+        let raw = Owned::new(context.clone(), self.raw.clone());
+        // Leaked where nothing will show that the work is done. Even finished submissions wait for the last:
+        // dropping one runs its buffers' owners, which may take long or panic.
+        let held = ManuallyDrop::new((take(&mut self.running), raw));
+        let retire = move || {
+            // Work on a stream ends in order, so all of it is done once the last is.
+            let finished = held
+                .0
+                .back()
+                .map_or(Ok(()), |last| wait_for(&last.finished));
+            match finished {
+                Ok(()) => drop(ManuallyDrop::into_inner(held)),
+                Err(error) => context.record_err(Err::<(), _>(error)),
+            }
+        };
+        // Where there is no thread to be had, `retire` is dropped, which leaks what it holds.
+        let _ = std::thread::Builder::new()
+            .name("rime-stream".into())
+            .spawn(retire);
+    }
+}
+
+fn wait_for(event: &Event) -> Result<(), DriverError> {
+    loop {
+        // SAFETY: the event is live, and CUDA takes one from any thread. Unlike cuda-core's own query, this
+        // leaves an error the context has yet to report where it is, and does not take it for the event's.
+        match unsafe { sys::cuEventQuery(event.cu_event()) }.result() {
+            Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            finished => return finished,
         }
     }
 }

@@ -51,7 +51,7 @@ impl Gpu {
 
     /// The pool behind [`zeros`](Self::zeros) and [`from_host`](Self::from_host). It keeps what is
     /// freed; lower its release threshold to share the device with another allocator.
-    pub fn pool(&self) -> &Arc<MemPool> {
+    pub fn pool(&self) -> &MemPool {
         &self.pool
     }
 
