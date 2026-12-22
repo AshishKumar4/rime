@@ -457,7 +457,9 @@ theorem spans_price_spec (blocks each joined programs : Std.U64) (wave_size coun
       step as ⟨q, hq⟩
       rw [hsplit, hjoined] at hq
       have := ceil_le_self count.val.val joined.val (by omega)
-      exact (WP.spec_ok _).mpr (by rw [hkeep q (by omega), hq])
+      refine (WP.spec_ok _).mpr ?_
+      dsimp only
+      rw [hkeep q (by omega), hq]
   intro join hjoin
   step as ⟨q, hq⟩
   rw [hblocks, hsplit] at hq
@@ -537,18 +539,22 @@ theorem waved_spans_spec (blocks each joined programs fewest : Std.U64) (wave_si
   unfold work.waved_spans core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN
   simp only [lift]
   step*
+  · rw [count_post, hsub]; omega
   have hc1 : count.val.val = max fewest.val 1 := by rw [count_post, hsub, hm64]; omega
-  step with waved_spans_loop_spec blocks each joined programs wave_size (max fewest.val 1) as ⟨best, hbest⟩
-  · refine ⟨by omega, by omega, by omega, le_refl _, best_price_post, ?_, ?_⟩
+  have hstart : WavedInv blocks.val each.val joined.val programs.val wave_size.val.val (max fewest.val 1)
+      count.val.val count.val.val (wide best_price) := by
+    refine ⟨by omega, by omega, by omega, le_refl _, best_price_post, ?_, ?_⟩
     · intro c hcl hcc
       rw [show c = count.val.val by omega]
     · intro c hcl hcc
       omega
-  · obtain ⟨-, -, hbl, hbc, -, hle, hlt⟩ := hbest
-    exact ⟨hbl, hbc, hle, hlt⟩
+  apply WP.spec_mono (waved_spans_loop_spec blocks each joined programs wave_size _ count count best_price
+    (by omega) hstart)
+  rintro best ⟨-, -, hbl, hbc, -, hle, hlt⟩
+  exact ⟨hbl, hbc, hle, hlt⟩
 
-/-- `split_parts(outputs, steps, output_steps, joined, wave)` never fails. It takes parts only where they are faster than whole
-outputs, whose own writing does not count, and then as many as take the least time of two to `steps`. It leaves
+/-- `split_parts(outputs, steps, output_steps, joined, wave)` never fails. It takes parts only where they are faster than
+whole outputs, whose own writing does not count, and then as many as take the least time of two to `steps`. It leaves
 outputs whole only where no parts are faster. -/
 @[step]
 theorem split_parts_spec (outputs : Std.U64) (steps output_steps joined wave : Std.U32) :

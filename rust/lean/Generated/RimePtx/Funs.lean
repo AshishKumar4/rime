@@ -5612,7 +5612,7 @@ def codegen.attention.plan.derive_decode_gqa_group_tile
                       else ok (core.result.Result.Ok (g_blk, v4))
 
 /-- [rime_ptx::codegen::attention::plan::derive_prefill_tmem]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1042:0-1091:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1054:0-1103:1 -/
 def codegen.attention.plan.derive_prefill_tmem
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
   (block_kv : Std.U32) (head_dim : Std.U32) (max_tmem_columns : Std.U32) :
@@ -5732,7 +5732,7 @@ def codegen.ir.MmaDType.checked_tile_bytes
     else ok none
 
 /-- [rime_ptx::codegen::attention::plan::checked_aligned_tile_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1015:0-1024:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1027:0-1036:1 -/
 def codegen.attention.plan.checked_aligned_tile_bytes
   (dtype : codegen.ir.MmaDType) (elems : Std.U32) :
   Result (core.result.Result Std.U32 codegen.attention.plan.AttentionPlanError)
@@ -6177,8 +6177,88 @@ def codegen.attention.plan.pick_decode_tc
     facts.supports_cta_group_2 facts.supports_fp8 facts.supports_fp4
     facts.supports_pingpong gqa_ratio default_block_kv prefer_64 stages
 
+/-- [rime_ptx::codegen::attention::plan::decode_splits]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 522:0-558:1 -/
+def codegen.attention.plan.decode_splits
+  (req : codegen.attention.plan.AttentionPlanRequest)
+  (facts : codegen.legalize.NvidiaTargetFacts) (block_kv : Std.U32)
+  (tile_bytes : Std.U32) :
+  Result (core.result.Result (Std.U32 × Std.U32)
+    codegen.attention.plan.AttentionPlanError)
+  := do
+  let (ask, b) ←
+    match req.kind with
+    | codegen.attention.plan.AttentionScheduleKind.PrefillForward =>
+      ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
+    | codegen.attention.plan.AttentionScheduleKind.PrefillBackward =>
+      ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward, false)
+    | codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv =>
+      ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv, false)
+    | codegen.attention.plan.AttentionScheduleKind.DecodeMerge =>
+      ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge, false)
+    | codegen.attention.plan.AttentionScheduleKind.DecodeDirect =>
+      ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect, true)
+    | codegen.attention.plan.AttentionScheduleKind.QsaForward =>
+      ok (codegen.attention.plan.AttentionScheduleKind.QsaForward, false)
+    | codegen.attention.plan.AttentionScheduleKind.QsaBackward =>
+      ok (codegen.attention.plan.AttentionScheduleKind.QsaBackward, false)
+  let (facts1, found) ←
+    if b
+    then ok (facts, core.result.Result.Ok 1#u32)
+    else
+      do
+      let found1 ←
+        codegen.attention.plan.derive_decode_kv_splits req.batch
+          req.num_kv_heads req.seq_kv block_kv facts.multiprocessors
+          req.requested_splits
+      ok (facts, found1)
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch found
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    if val > codegen.attention.plan.CUDA_MAX_GRID_YZ
+    then
+      ok (core.result.Result.Err
+        codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
+    else
+      let i ← lift (UScalar.cast .U64 val)
+      let i1 ← i * 4#u64
+      let i2 ← lift (UScalar.cast .U64 req.value_dim)
+      let i3 ← core.num.U64.saturating_mul i1 i2
+      let i4 ← lift (UScalar.cast .U64 core.num.U32.MAX)
+      if i3 > i4
+      then
+        ok (core.result.Result.Err
+          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+      else
+        let b1 ←
+          match ask with
+          | codegen.attention.plan.AttentionScheduleKind.PrefillForward =>
+            ok false
+          | codegen.attention.plan.AttentionScheduleKind.PrefillBackward =>
+            ok false
+          | codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv =>
+            ok false
+          | codegen.attention.plan.AttentionScheduleKind.DecodeMerge => ok true
+          | codegen.attention.plan.AttentionScheduleKind.DecodeDirect =>
+            ok false
+          | codegen.attention.plan.AttentionScheduleKind.QsaForward => ok false
+          | codegen.attention.plan.AttentionScheduleKind.QsaBackward =>
+            ok false
+        let bytes ← if b1
+                      then val * 4#u32
+                      else ok tile_bytes
+        if bytes > facts1.max_smem_bytes
+        then
+          ok (core.result.Result.Err
+            codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+        else ok (core.result.Result.Ok (val, bytes))
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Std.U32 × Std.U32) (core.convert.FromSame
+      codegen.attention.plan.AttentionPlanError) residual
+
 /-- [rime_ptx::codegen::attention::plan::plan_attention_decode]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 519:0-616:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 560:0-628:1 -/
 def codegen.attention.plan.plan_attention_decode
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -6206,16 +6286,6 @@ def codegen.attention.plan.plan_attention_decode
         ok (codegen.attention.plan.AttentionScheduleKind.QsaForward, false)
       | codegen.attention.plan.AttentionScheduleKind.QsaBackward =>
         ok (codegen.attention.plan.AttentionScheduleKind.QsaBackward, false)
-    let is_direct ←
-      match ask with
-      | codegen.attention.plan.AttentionScheduleKind.PrefillForward => ok false
-      | codegen.attention.plan.AttentionScheduleKind.PrefillBackward =>
-        ok false
-      | codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv => ok false
-      | codegen.attention.plan.AttentionScheduleKind.DecodeMerge => ok false
-      | codegen.attention.plan.AttentionScheduleKind.DecodeDirect => ok true
-      | codegen.attention.plan.AttentionScheduleKind.QsaForward => ok false
-      | codegen.attention.plan.AttentionScheduleKind.QsaBackward => ok false
     let (nif, is_bw_or_hop) ←
       match facts.family with
       | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
@@ -6276,230 +6346,79 @@ def codegen.attention.plan.plan_attention_decode
           let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
-            if is_direct
-            then
-              if 1#u32 > codegen.attention.plan.CUDA_MAX_GRID_YZ
-              then
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-              else
-                let smem_bytes ← if is_merge
-                                   then 1#u32 * 4#u32
-                                   else ok 0#u32
-                if smem_bytes > facts.max_smem_bytes
-                then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                else
-                  let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                  match o with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  | some v =>
-                    let o1 ← lift (U32.checked_mul 1#u32 v)
-                    let b := core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                    else
-                      ok (core.result.Result.Ok
-                        {
-                          family := nif,
-                          block_q := req.seq_q,
-                          block_kv := default_block_kv,
-                          head_dim := req.head_dim,
-                          value_dim := req.value_dim,
-                          gqa_ratio,
-                          gqa_packed_q := (gqa_ratio > 1#u32),
-                          gqa_group_tile := 1#u32,
-                          uses_tensor_core := false,
-                          stages := 1#u32,
-                          cluster_ctas := 1#u32,
-                          uses_cta_group_2 := false,
-                          threads_per_block := 128#u32,
-                          smem_bytes,
-                          tmem_columns := 0#u32,
-                          kv_splits := 1#u32,
-                          page_size := req.page_size,
-                          swizzle := codegen.ir.SwizzleMode.None
-                        })
-            else
-              let r2 ←
-                codegen.attention.plan.derive_decode_kv_splits req.batch
-                  req.num_kv_heads req.seq_kv default_block_kv
-                  facts.multiprocessors req.requested_splits
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                if val > codegen.attention.plan.CUDA_MAX_GRID_YZ
-                then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-                else
-                  let smem_bytes ← if is_merge
-                                     then val * 4#u32
-                                     else ok 0#u32
-                  if smem_bytes > facts.max_smem_bytes
-                  then
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  else
-                    let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                    match o with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                    | some v =>
-                      let o1 ← lift (U32.checked_mul val v)
-                      let b := core.option.Option.is_none o1
-                      if b
-                      then
-                        ok (core.result.Result.Err
-                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                      else
-                        ok (core.result.Result.Ok
-                          {
-                            family := nif,
-                            block_q := req.seq_q,
-                            block_kv := default_block_kv,
-                            head_dim := req.head_dim,
-                            value_dim := req.value_dim,
-                            gqa_ratio,
-                            gqa_packed_q := (gqa_ratio > 1#u32),
-                            gqa_group_tile := 1#u32,
-                            uses_tensor_core := false,
-                            stages := 1#u32,
-                            cluster_ctas := 1#u32,
-                            uses_cta_group_2 := false,
-                            threads_per_block := 128#u32,
-                            smem_bytes,
-                            tmem_columns := 0#u32,
-                            kv_splits := val,
-                            page_size := req.page_size,
-                            swizzle := codegen.ir.SwizzleMode.None
-                          })
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.attention.plan.AttentionLaunchPlan
-                  (core.convert.FromSame
-                  codegen.attention.plan.AttentionPlanError) residual
+            let r2 ←
+              codegen.attention.plan.decode_splits
+                { req with kind := ask, dtype := md }
+                { facts with family := nif } default_block_kv 0#u32
+            let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let (kv_splits, smem_bytes) := val
+              ok (core.result.Result.Ok
+                {
+                  family := nif,
+                  block_q := req.seq_q,
+                  block_kv := default_block_kv,
+                  head_dim := req.head_dim,
+                  value_dim := req.value_dim,
+                  gqa_ratio,
+                  gqa_packed_q := (gqa_ratio > 1#u32),
+                  gqa_group_tile := 1#u32,
+                  uses_tensor_core := false,
+                  stages := 1#u32,
+                  cluster_ctas := 1#u32,
+                  uses_cta_group_2 := false,
+                  threads_per_block := 128#u32,
+                  smem_bytes,
+                  tmem_columns := 0#u32,
+                  kv_splits,
+                  page_size := req.page_size,
+                  swizzle := codegen.ir.SwizzleMode.None
+                })
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.attention.plan.AttentionLaunchPlan
+                (core.convert.FromSame
+                codegen.attention.plan.AttentionPlanError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
               codegen.attention.plan.AttentionPlanError) residual
         | some t =>
           let (_, tc_bkv, _, _, _) := t
-          if is_direct
-          then
-            if 1#u32 > codegen.attention.plan.CUDA_MAX_GRID_YZ
-            then
-              ok (core.result.Result.Err
-                codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-            else
-              let smem_bytes ← if is_merge
-                                 then 1#u32 * 4#u32
-                                 else ok 0#u32
-              if smem_bytes > facts.max_smem_bytes
-              then
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-              else
-                let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                match o with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                | some v =>
-                  let o1 ← lift (U32.checked_mul 1#u32 v)
-                  let b := core.option.Option.is_none o1
-                  if b
-                  then
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  else
-                    ok (core.result.Result.Ok
-                      {
-                        family := nif,
-                        block_q := req.seq_q,
-                        block_kv := tc_bkv,
-                        head_dim := req.head_dim,
-                        value_dim := req.value_dim,
-                        gqa_ratio,
-                        gqa_packed_q := (gqa_ratio > 1#u32),
-                        gqa_group_tile := 1#u32,
-                        uses_tensor_core := false,
-                        stages := 1#u32,
-                        cluster_ctas := 1#u32,
-                        uses_cta_group_2 := false,
-                        threads_per_block := 128#u32,
-                        smem_bytes,
-                        tmem_columns := 0#u32,
-                        kv_splits := 1#u32,
-                        page_size := req.page_size,
-                        swizzle := codegen.ir.SwizzleMode.None
-                      })
-          else
-            let r1 ←
-              codegen.attention.plan.derive_decode_kv_splits req.batch
-                req.num_kv_heads req.seq_kv tc_bkv facts.multiprocessors
-                req.requested_splits
-            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              if val > codegen.attention.plan.CUDA_MAX_GRID_YZ
-              then
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-              else
-                let smem_bytes ← if is_merge
-                                   then val * 4#u32
-                                   else ok 0#u32
-                if smem_bytes > facts.max_smem_bytes
-                then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                else
-                  let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                  match o with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  | some v =>
-                    let o1 ← lift (U32.checked_mul val v)
-                    let b := core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                    else
-                      ok (core.result.Result.Ok
-                        {
-                          family := nif,
-                          block_q := req.seq_q,
-                          block_kv := tc_bkv,
-                          head_dim := req.head_dim,
-                          value_dim := req.value_dim,
-                          gqa_ratio,
-                          gqa_packed_q := (gqa_ratio > 1#u32),
-                          gqa_group_tile := 1#u32,
-                          uses_tensor_core := false,
-                          stages := 1#u32,
-                          cluster_ctas := 1#u32,
-                          uses_cta_group_2 := false,
-                          threads_per_block := 128#u32,
-                          smem_bytes,
-                          tmem_columns := 0#u32,
-                          kv_splits := val,
-                          page_size := req.page_size,
-                          swizzle := codegen.ir.SwizzleMode.None
-                        })
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                codegen.attention.plan.AttentionLaunchPlan
-                (core.convert.FromSame
-                codegen.attention.plan.AttentionPlanError) residual
+          let r1 ←
+            codegen.attention.plan.decode_splits
+              { req with kind := ask, dtype := md }
+              { facts with family := nif } tc_bkv 0#u32
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let (kv_splits, smem_bytes) := val
+            ok (core.result.Result.Ok
+              {
+                family := nif,
+                block_q := req.seq_q,
+                block_kv := tc_bkv,
+                head_dim := req.head_dim,
+                value_dim := req.value_dim,
+                gqa_ratio,
+                gqa_packed_q := (gqa_ratio > 1#u32),
+                gqa_group_tile := 1#u32,
+                uses_tensor_core := false,
+                stages := 1#u32,
+                cluster_ctas := 1#u32,
+                uses_cta_group_2 := false,
+                threads_per_block := 128#u32,
+                smem_bytes,
+                tmem_columns := 0#u32,
+                kv_splits,
+                page_size := req.page_size,
+                swizzle := codegen.ir.SwizzleMode.None
+              })
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
+              codegen.attention.plan.AttentionPlanError) residual
       else
         match tc_choice with
         | none =>
@@ -6516,117 +6435,40 @@ def codegen.attention.plan.plan_attention_decode
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val =>
               let (g_blk, sc_smem) := val
-              if is_direct
-              then
-                if 1#u32 > codegen.attention.plan.CUDA_MAX_GRID_YZ
-                then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-                else
-                  let smem_bytes ←
-                    if is_merge
-                    then 1#u32 * 4#u32
-                    else ok sc_smem
-                  if smem_bytes > facts.max_smem_bytes
-                  then
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  else
-                    let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                    match o with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                    | some v =>
-                      let o1 ← lift (U32.checked_mul 1#u32 v)
-                      let b := core.option.Option.is_none o1
-                      if b
-                      then
-                        ok (core.result.Result.Err
-                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                      else
-                        ok (core.result.Result.Ok
-                          {
-                            family := nif,
-                            block_q := req.seq_q,
-                            block_kv := default_block_kv,
-                            head_dim := req.head_dim,
-                            value_dim := req.value_dim,
-                            gqa_ratio,
-                            gqa_packed_q := (gqa_ratio > 1#u32),
-                            gqa_group_tile := g_blk,
-                            uses_tensor_core := false,
-                            stages := 1#u32,
-                            cluster_ctas := 1#u32,
-                            uses_cta_group_2 := false,
-                            threads_per_block := 128#u32,
-                            smem_bytes,
-                            tmem_columns := 0#u32,
-                            kv_splits := 1#u32,
-                            page_size := req.page_size,
-                            swizzle := codegen.ir.SwizzleMode.None
-                          })
-              else
-                let r3 ←
-                  codegen.attention.plan.derive_decode_kv_splits req.batch
-                    req.num_kv_heads req.seq_kv default_block_kv
-                    facts.multiprocessors req.requested_splits
-                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  if val1 > codegen.attention.plan.CUDA_MAX_GRID_YZ
-                  then
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-                  else
-                    let smem_bytes ←
-                      if is_merge
-                      then val1 * 4#u32
-                      else ok sc_smem
-                    if smem_bytes > facts.max_smem_bytes
-                    then
-                      ok (core.result.Result.Err
-                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                    else
-                      let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                      match o with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                      | some v =>
-                        let o1 ← lift (U32.checked_mul val1 v)
-                        let b := core.option.Option.is_none o1
-                        if b
-                        then
-                          ok (core.result.Result.Err
-                            codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                        else
-                          ok (core.result.Result.Ok
-                            {
-                              family := nif,
-                              block_q := req.seq_q,
-                              block_kv := default_block_kv,
-                              head_dim := req.head_dim,
-                              value_dim := req.value_dim,
-                              gqa_ratio,
-                              gqa_packed_q := (gqa_ratio > 1#u32),
-                              gqa_group_tile := g_blk,
-                              uses_tensor_core := false,
-                              stages := 1#u32,
-                              cluster_ctas := 1#u32,
-                              uses_cta_group_2 := false,
-                              threads_per_block := 128#u32,
-                              smem_bytes,
-                              tmem_columns := 0#u32,
-                              kv_splits := val1,
-                              page_size := req.page_size,
-                              swizzle := codegen.ir.SwizzleMode.None
-                            })
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    codegen.attention.plan.AttentionLaunchPlan
-                    (core.convert.FromSame
-                    codegen.attention.plan.AttentionPlanError) residual
+              let r3 ←
+                codegen.attention.plan.decode_splits
+                  { req with kind := ask, dtype := md }
+                  { facts with family := nif } default_block_kv sc_smem
+              let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                let (kv_splits, smem_bytes) := val1
+                ok (core.result.Result.Ok
+                  {
+                    family := nif,
+                    block_q := req.seq_q,
+                    block_kv := default_block_kv,
+                    head_dim := req.head_dim,
+                    value_dim := req.value_dim,
+                    gqa_ratio,
+                    gqa_packed_q := (gqa_ratio > 1#u32),
+                    gqa_group_tile := g_blk,
+                    uses_tensor_core := false,
+                    stages := 1#u32,
+                    cluster_ctas := 1#u32,
+                    uses_cta_group_2 := false,
+                    threads_per_block := 128#u32,
+                    smem_bytes,
+                    tmem_columns := 0#u32,
+                    kv_splits,
+                    page_size := req.page_size,
+                    swizzle := codegen.ir.SwizzleMode.None
+                  })
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.attention.plan.AttentionLaunchPlan
+                  (core.convert.FromSame
+                  codegen.attention.plan.AttentionPlanError) residual
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 codegen.attention.plan.AttentionLaunchPlan
@@ -6638,122 +6480,46 @@ def codegen.attention.plan.plan_attention_decode
               codegen.attention.plan.AttentionPlanError) residual
         | some t =>
           let (tc_stages, tc_bkv, g_tile, tc_smem, tc_tmem) := t
-          if is_direct
-          then
-            if 1#u32 > codegen.attention.plan.CUDA_MAX_GRID_YZ
-            then
-              ok (core.result.Result.Err
-                codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-            else
-              let smem_bytes ← if is_merge
-                                 then 1#u32 * 4#u32
-                                 else ok tc_smem
-              if smem_bytes > facts.max_smem_bytes
-              then
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-              else
-                let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                match o with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                | some v =>
-                  let o1 ← lift (U32.checked_mul 1#u32 v)
-                  let b := core.option.Option.is_none o1
-                  if b
-                  then
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  else
-                    ok (core.result.Result.Ok
-                      {
-                        family := nif,
-                        block_q := req.seq_q,
-                        block_kv := tc_bkv,
-                        head_dim := req.head_dim,
-                        value_dim := req.value_dim,
-                        gqa_ratio,
-                        gqa_packed_q := (gqa_ratio > 1#u32),
-                        gqa_group_tile := g_tile,
-                        uses_tensor_core := true,
-                        stages := tc_stages,
-                        cluster_ctas := 1#u32,
-                        uses_cta_group_2 := false,
-                        threads_per_block := 128#u32,
-                        smem_bytes,
-                        tmem_columns := tc_tmem,
-                        kv_splits := 1#u32,
-                        page_size := req.page_size,
-                        swizzle := codegen.ir.SwizzleMode.None
-                      })
-          else
-            let r1 ←
-              codegen.attention.plan.derive_decode_kv_splits req.batch
-                req.num_kv_heads req.seq_kv tc_bkv facts.multiprocessors
-                req.requested_splits
-            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              if val > codegen.attention.plan.CUDA_MAX_GRID_YZ
-              then
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.InvalidSplitCount)
-              else
-                let smem_bytes ← if is_merge
-                                   then val * 4#u32
-                                   else ok tc_smem
-                if smem_bytes > facts.max_smem_bytes
-                then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                else
-                  let o ← lift (U32.checked_mul req.value_dim 4#u32)
-                  match o with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                  | some v =>
-                    let o1 ← lift (U32.checked_mul val v)
-                    let b := core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                    else
-                      ok (core.result.Result.Ok
-                        {
-                          family := nif,
-                          block_q := req.seq_q,
-                          block_kv := tc_bkv,
-                          head_dim := req.head_dim,
-                          value_dim := req.value_dim,
-                          gqa_ratio,
-                          gqa_packed_q := (gqa_ratio > 1#u32),
-                          gqa_group_tile := g_tile,
-                          uses_tensor_core := true,
-                          stages := tc_stages,
-                          cluster_ctas := 1#u32,
-                          uses_cta_group_2 := false,
-                          threads_per_block := 128#u32,
-                          smem_bytes,
-                          tmem_columns := tc_tmem,
-                          kv_splits := val,
-                          page_size := req.page_size,
-                          swizzle := codegen.ir.SwizzleMode.None
-                        })
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                codegen.attention.plan.AttentionLaunchPlan
-                (core.convert.FromSame
-                codegen.attention.plan.AttentionPlanError) residual
+          let r1 ←
+            codegen.attention.plan.decode_splits
+              { req with kind := ask, dtype := md }
+              { facts with family := nif } tc_bkv tc_smem
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let (kv_splits, smem_bytes) := val
+            ok (core.result.Result.Ok
+              {
+                family := nif,
+                block_q := req.seq_q,
+                block_kv := tc_bkv,
+                head_dim := req.head_dim,
+                value_dim := req.value_dim,
+                gqa_ratio,
+                gqa_packed_q := (gqa_ratio > 1#u32),
+                gqa_group_tile := g_tile,
+                uses_tensor_core := true,
+                stages := tc_stages,
+                cluster_ctas := 1#u32,
+                uses_cta_group_2 := false,
+                threads_per_block := 128#u32,
+                smem_bytes,
+                tmem_columns := tc_tmem,
+                kv_splits,
+                page_size := req.page_size,
+                swizzle := codegen.ir.SwizzleMode.None
+              })
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
+              codegen.attention.plan.AttentionPlanError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::check_qsa_caps]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 618:0-646:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 630:0-658:1 -/
 def codegen.attention.plan.check_qsa_caps
   (req : codegen.attention.plan.AttentionPlanRequest) :
   Result (core.result.Result Unit codegen.attention.plan.AttentionPlanError)
@@ -6963,7 +6729,7 @@ def codegen.attention.plan.check_qsa_caps
       codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_valid_block_q]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 648:0-654:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 660:0-666:1 -/
 def codegen.attention.plan.qsa_tc_valid_block_q
   (is_blackwell_dc : Bool) (is_bwd : Bool) (block_q : Std.U32) :
   Result Bool
@@ -6976,7 +6742,7 @@ def codegen.attention.plan.qsa_tc_valid_block_q
   | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_valid_block_kv]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 656:0-668:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 668:0-680:1 -/
 def codegen.attention.plan.qsa_tc_valid_block_kv
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
   (block_kv : Std.U32) :
@@ -7009,7 +6775,7 @@ def codegen.attention.plan.qsa_tc_valid_block_kv
   | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_doc_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 670:0-676:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 682:0-688:1 -/
 def codegen.attention.plan.qsa_tc_doc_bytes
   (has_doc_ids : Bool) (block_q : Std.U32) (block_kv : Std.U32)
   (stages : Std.U32) :
@@ -7024,7 +6790,7 @@ def codegen.attention.plan.qsa_tc_doc_bytes
   else ok (some 0#u32)
 
 /-- [rime_ptx::codegen::attention::plan::qsa_tc_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 679:0-752:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 691:0-764:1 -/
 def codegen.attention.plan.qsa_tc_smem_bytes
   (req : codegen.attention.plan.AttentionPlanRequest) (is_blackwell_dc : Bool)
   (is_bwd : Bool) (block_q : Std.U32) (block_kv : Std.U32) (stages : Std.U32) :
@@ -7118,7 +6884,7 @@ def codegen.attention.plan.qsa_tc_smem_bytes
     | core.result.Result.Err _ => ok none
 
 /-- [rime_ptx::codegen::attention::plan::qsa_requests_scalar]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 754:0-759:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 766:0-771:1 -/
 def codegen.attention.plan.qsa_requests_scalar
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   match req.requested_block_q with
@@ -7129,7 +6895,7 @@ def codegen.attention.plan.qsa_requests_scalar
     | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_requests_explicit_tc]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 761:0-766:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 773:0-778:1 -/
 def codegen.attention.plan.qsa_requests_explicit_tc
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   if 64#u32 <= req.requested_block_q
@@ -7139,7 +6905,7 @@ def codegen.attention.plan.qsa_requests_explicit_tc
        else ok false
 
 /-- [rime_ptx::codegen::attention::plan::qsa_allows_auto_tc]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 768:0-773:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 780:0-785:1 -/
 def codegen.attention.plan.qsa_allows_auto_tc
   (req : codegen.attention.plan.AttentionPlanRequest) : Result Bool := do
   match req.requested_block_q with
@@ -7152,7 +6918,7 @@ def codegen.attention.plan.qsa_allows_auto_tc
   | _ => ok false
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_qsa_scalar]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 775:0-804:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 787:0-816:1 -/
 def codegen.attention.plan.plan_attention_qsa_scalar
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32)
@@ -7196,7 +6962,7 @@ def codegen.attention.plan.plan_attention_qsa_scalar
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::try_qsa_tensor_core]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 810:0-878:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 822:0-890:1 -/
 def codegen.attention.plan.try_qsa_tensor_core
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -7300,7 +7066,7 @@ def codegen.attention.plan.try_qsa_tensor_core
     else ok none
 
 /-- [rime_ptx::codegen::attention::plan::pick_qsa_tc_for_bq]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 880:0-905:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 892:0-917:1 -/
 def codegen.attention.plan.pick_qsa_tc_for_bq
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (bq : Std.U32)
@@ -7341,7 +7107,7 @@ def codegen.attention.plan.pick_qsa_tc_for_bq
                 ok (some (bq, 64#u32, sm, tm))
 
 /-- [rime_ptx::codegen::attention::plan::pick_qsa_tc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 907:0-924:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 919:0-936:1 -/
 def codegen.attention.plan.pick_qsa_tc_tile
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -7399,7 +7165,7 @@ def codegen.attention.plan.pick_qsa_tc_tile
         { facts with family := nif } is_bwd 64#u32 stages
 
 /-- [rime_ptx::codegen::attention::plan::pick_qsa_tc]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 928:0-941:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 940:0-953:1 -/
 def codegen.attention.plan.pick_qsa_tc
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) :
@@ -7420,7 +7186,7 @@ def codegen.attention.plan.pick_qsa_tc
     ok (some (full, bq, bkv, smem, tmem))
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_qsa]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 943:0-1013:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 955:0-1025:1 -/
 def codegen.attention.plan.plan_attention_qsa
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -7560,7 +7326,7 @@ def codegen.ir.MmaDType.tcgen05_k
   | codegen.ir.MmaDType.MxFp4 => ok 64#u32
 
 /-- [rime_ptx::codegen::attention::plan::prefill_pv_k]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1026:0-1040:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1038:0-1052:1 -/
 def codegen.attention.plan.prefill_pv_k
   (is_blackwell_dc : Bool) (is_bwd : Bool) (dtype : codegen.ir.MmaDType)
   (block_kv : Std.U32) :
@@ -7581,7 +7347,7 @@ def codegen.attention.plan.prefill_pv_k
   else ok (core.result.Result.Ok block_kv)
 
 /-- [rime_ptx::codegen::attention::plan::validate_prefill_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1095:0-1163:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1107:0-1175:1
     Visibility: public -/
 def codegen.attention.plan.validate_prefill_tiles
   (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -7819,7 +7585,7 @@ def codegen.attention.plan.validate_prefill_tiles
         codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::attention::plan::compute_prefill_smem_for_cfg]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1165:0-1281:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1177:0-1293:1 -/
 def codegen.attention.plan.compute_prefill_smem_for_cfg
   (cfg : codegen.attention.plan.PrefillTileConfig) (local_q : Std.U32)
   (local_kv : Std.U32) (local_d : Std.U32) (pv_k : Std.U32) :
@@ -8069,7 +7835,7 @@ def codegen.attention.plan.compute_prefill_smem_for_cfg
         codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::derive_prefill_resources]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1285:0-1312:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1297:0-1324:1
     Visibility: public -/
 def codegen.attention.plan.derive_prefill_resources
   (cfg : codegen.attention.plan.PrefillTileConfig) :
@@ -8283,7 +8049,7 @@ def codegen.attention.plan.derive_prefill_resources
         codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::attention::plan::try_prefill_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1314:0-1344:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1326:0-1356:1 -/
 def codegen.attention.plan.try_prefill_candidate
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
   (dtype : codegen.ir.MmaDType) (block_q : Std.U32) (block_kv : Std.U32)
@@ -8337,7 +8103,7 @@ def codegen.attention.plan.try_prefill_candidate
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_kv]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1346:0-1391:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1358:0-1403:1 -/
 def codegen.attention.plan.pick_prefill_kv
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -8397,7 +8163,7 @@ def codegen.attention.plan.pick_prefill_kv
           | core.result.Result.Err _ => ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1393:0-1416:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1405:0-1428:1 -/
 def codegen.attention.plan.pick_prefill_for_stages
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -8482,7 +8248,7 @@ def codegen.attention.plan.pick_prefill_for_stages
           residual
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1428:4-1439:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1440:4-1451:1 -/
 @[rust_loop_body]
 def codegen.attention.plan.pick_prefill_loop.body
   (ask : codegen.attention.plan.AttentionScheduleKind)
@@ -8534,7 +8300,7 @@ def codegen.attention.plan.pick_prefill_loop.body
            ok (cont stages2)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1428:4-1439:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1440:4-1451:1 -/
 @[rust_loop]
 def codegen.attention.plan.pick_prefill_loop
   (stages : Std.U32) (ask : codegen.attention.plan.AttentionScheduleKind)
@@ -8555,7 +8321,7 @@ def codegen.attention.plan.pick_prefill_loop
     stages
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1420:0-1439:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1432:0-1451:1 -/
 def codegen.attention.plan.pick_prefill
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) :
@@ -8579,7 +8345,7 @@ def codegen.attention.plan.pick_prefill
     is_bwd (req.requested_stages > 0#u32)
 
 /-- [rime_ptx::codegen::attention::plan::check_prefill_caps]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1441:0-1474:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1453:0-1486:1 -/
 def codegen.attention.plan.check_prefill_caps
   (req : codegen.attention.plan.AttentionPlanRequest) (is_bwd : Bool) :
   Result (core.result.Result Unit codegen.attention.plan.AttentionPlanError)
@@ -8773,7 +8539,7 @@ def codegen.gemm.plan.derive_gemm_swizzle
             else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_prefill]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1476:0-1505:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1488:0-1517:1 -/
 def codegen.attention.plan.plan_attention_prefill
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -8841,7 +8607,7 @@ def codegen.attention.plan.plan_attention_prefill
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::derive_attention_plan]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1509:0-1525:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1521:0-1537:1
     Visibility: public -/
 def codegen.attention.plan.derive_attention_plan
   (req : codegen.attention.plan.AttentionPlanRequest)
