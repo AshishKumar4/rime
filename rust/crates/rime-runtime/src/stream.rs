@@ -60,12 +60,27 @@ impl Stream {
     }
 
     /// Puts `graph` on the stream as one submission, without waiting for it.
+    ///
+    /// Where another stream has yet to be found finished with what the graph uses, this fails with
+    /// `CUDA_ERROR_NOT_READY` and puts nothing on the stream. Of a graph that ranks compiled together, the
+    /// others then still wait for this one: [`synchronize`](Self::synchronize) the other stream, and replay
+    /// the graph after all.
+    ///
+    /// It also fails where a communicator of the graph is known to have failed: see
+    /// [`Communicator::status`](crate::Communicator::status).
     pub fn replay(&mut self, graph: &mut Graph) -> Result<(), RuntimeError> {
         let executable = graph.executable.clone();
+        for among in &executable.communicators {
+            among.check()?;
+        }
+        let network = graph.network.as_ref();
+        let turn = network
+            .map(|network| network.take(self.raw.cu_stream()))
+            .transpose()?;
         self.submit(
             graph.context(),
             &graph.buffers,
-            graph.executable.clone(),
+            (graph.executable.clone(), turn),
             |raw| {
                 raw.context().bind_to_thread()?;
                 // SAFETY: the submission holds the graph and its buffers. CUDA wants one thread at a time on

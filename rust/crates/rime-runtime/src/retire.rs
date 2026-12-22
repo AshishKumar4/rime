@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use cuda_core::{Context, DriverError, IntoResult, sys};
 
+use crate::nccl::{Handle, Nccl};
 use crate::owned::Owned;
 use crate::stream::Submission;
 
@@ -25,6 +26,9 @@ pub(crate) enum Retired {
     /// Memory allocated on the stream, for the stream to free.
     Memory(sys::CUdeviceptr, Arc<RawStream>),
     Stream(Owned<Arc<cuda_core::Stream>>),
+    /// One of the context's device that no graph uses any more.
+    /// With whether it has failed.
+    Communicator(&'static Nccl, Handle, bool, Arc<Context>),
 }
 
 impl Retirement {
@@ -76,6 +80,7 @@ impl Retired {
         match self {
             Self::Work(_, stream) | Self::Memory(_, stream) => stream.context(),
             Self::Stream(stream) => stream.context(),
+            Self::Communicator(_, _, _, context) => context,
         }
     }
 
@@ -95,6 +100,11 @@ impl Retired {
             }
             // SAFETY: the stream is live.
             Self::Stream(stream) => unsafe { sys::cuStreamQuery(stream.cu_stream()) }.result(),
+            Self::Communicator(nccl, handle, failed, _) => {
+                // SAFETY: nothing else has the handle now.
+                unsafe { nccl.destroy(*handle, *failed) }
+                    .map_err(|_| DriverError(sys::cudaError_enum_CUDA_ERROR_UNKNOWN))
+            }
         }
     }
 }

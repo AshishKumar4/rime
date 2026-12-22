@@ -2,6 +2,8 @@
 //! back what the driver was asked to do. Run it with `sh test.sh`.
 
 mod common;
+#[path = "launch/ranks.rs"]
+mod ranks;
 
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,13 @@ impl Driver {
         driver.set_capability(10, 3);
         driver.refuse_launches(false);
         driver.refuse_events(false);
+        for setting in [
+            &b"stand_in_reach_out"[..],
+            b"stand_in_delay",
+            b"stand_in_refuse_joining",
+        ] {
+            driver.refuse(setting, false);
+        }
         driver.journal();
         driver.seen.clear();
         driver
@@ -156,9 +165,13 @@ impl Driver {
     }
 
     fn refuse(&self, function: &[u8], refuse: bool) {
-        type Refuse = unsafe extern "C" fn(c_int);
+        self.set(function, refuse.into());
+    }
+
+    fn set(&self, function: &[u8], value: c_int) {
+        type Set = unsafe extern "C" fn(c_int);
         // SAFETY: `function` is one of the stand-in's own with this signature.
-        unsafe { self.library.get::<Refuse>(function).unwrap()(refuse.into()) }
+        unsafe { self.library.get::<Set>(function).unwrap()(value) }
     }
 
     fn set_capability(&self, major: c_int, minor: c_int) {

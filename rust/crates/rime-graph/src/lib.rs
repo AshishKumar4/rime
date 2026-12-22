@@ -16,16 +16,24 @@
 //! [`check()`] decides whether a plan is right from the program alone, using nothing the planner worked
 //! out. It is what a caller should trust: run it on every plan before using it.
 //! `rust/lean/Rime/Graph` proves in Lean 4 that it accepts exactly the right plans, and what one guarantees.
+//!
+//! Where a step runs on several devices, [`agree()`] checks that the [`Schedule`]s of collectives of all fit together.
+//! Lean 4 proves there that ranks it accepts never get stuck: whatever order they go in, all are done or some rank can
+//! go on. It takes for granted that loops end, and refuses some ranks that would not get stuck.
 
 mod bound;
 mod certificate;
 mod check;
 mod order;
 mod plan;
+mod ranks;
 
 pub use certificate::certificate;
 pub use check::{Violation, check};
 pub use plan::{PlanError, plan};
+pub use ranks::{
+    Collective, Disagreement, Event, Group, Kind, Reduction, Schedule, Turns, agree, last_writer,
+};
 
 /// Workspace tensors start and end on multiples of this many bytes, so no two share a cache line.
 pub const ALIGN: u64 = 256;

@@ -2,15 +2,19 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Memory, Plan, Program};
+use rime_graph::{Access, Memory, Plan, Program, Schedule};
 use rime_ptx::codegen::tma::BufferDType;
 
+use crate::capture::{Capture, Captured, Uncaptured};
+use crate::communicator::Network;
 use crate::error::INVALID_CONTEXT;
 use crate::kernel::Buffer;
+use crate::nccl::Part;
 use crate::owned::Owned;
-use crate::step::{Action, Frame, Slot};
+use crate::schedule::schedule;
+use crate::step::{Action, Frame, Pair, Slot};
 use crate::work::{EntryPoint, Param, Work, add_node, zeroed_node};
-use crate::{Gpu, RuntimeError, Step, Stream};
+use crate::{Communicator, Gpu, RuntimeError, Step, Stream};
 
 /// A [`Step`] built into one CUDA graph, to be put on a stream again and again.
 ///
@@ -20,6 +24,8 @@ pub struct Graph {
     pub(crate) executable: Arc<Executable>,
     /// The tensors it uses and its workspace, and whether it writes each.
     pub(crate) buffers: Vec<(RawDeviceBuffer, bool)>,
+    /// That of its device, if it has collectives.
+    pub(crate) network: Option<Arc<Network>>,
     plan: StepPlan,
 }
 
@@ -30,7 +36,7 @@ pub struct StepPlan {
     /// The plan of each loop's turn, by the loop's place among the operations.
     pub loops: Vec<(usize, StepPlan)>,
     /// The step's slot for each of the program's tensors.
-    slots: Vec<usize>,
+    pub(crate) slots: Vec<usize>,
 }
 
 impl StepPlan {
@@ -134,6 +140,8 @@ pub(crate) struct Executable {
     launchable: sys::CUgraphExec,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
+    /// Those its collectives are run with. NCCL waits for the graph to be gone before it destroys one.
+    pub(crate) communicators: Vec<Communicator>,
 }
 
 // SAFETY: the handles belong to the driver, which lets any thread use them, one at a time. They are used
@@ -143,6 +151,21 @@ unsafe impl Send for Executable {}
 unsafe impl Sync for Executable {}
 
 impl Executable {
+    /// An empty graph.
+    fn new(context: &Arc<Context>) -> Result<Self, DriverError> {
+        context.bind_to_thread()?;
+        let mut graph = null_mut();
+        // SAFETY: the driver is loaded and writes one handle.
+        unsafe { sys::cuGraphCreate(&mut graph, 0) }.result()?;
+        Ok(Self {
+            context: context.clone(),
+            graph,
+            launchable: null_mut(),
+            functions: Vec::new(),
+            communicators: Vec::new(),
+        })
+    }
+
     pub(crate) fn launchable(&self) -> sys::CUgraphExec {
         self.launchable
     }
@@ -177,13 +200,77 @@ impl Graph {
         gpu: &Gpu,
         stream: &mut Stream,
         step: Step,
+        exchange: Option<Exchange>,
     ) -> Result<Self, RuntimeError> {
-        let (mut slots, frame) = step.finish()?;
+        let prepared = Prepared::new(gpu, stream, step);
+        let Some(exchange) = exchange else {
+            let prepared = prepared?;
+            if !prepared.schedule.events.is_empty() {
+                return Err(RuntimeError::Alone);
+            }
+            return prepared.build(gpu);
+        };
+        // NCCL may wait for the other ranks as soon as it is asked for a collective. So all that can fail on
+        // one rank by itself has by now, and none goes on unless all can.
+        let mine = (prepared.as_ref()).map_or(Vec::new(), |own| own.schedule.to_bytes());
+        let schedules = all_well(exchange, &mine);
+        let prepared = prepared?;
+        let schedules: Vec<Schedule> = (schedules?.iter().enumerate())
+            .map(|(rank, bytes)| Schedule::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
+            .collect::<Result<_, _>>()?;
+        rime_graph::agree(&schedules)?;
+        let built = prepared.build(gpu);
+        let built_too = all_well(exchange, if built.is_ok() { b"built" } else { b"" });
+        let built = built?;
+        built_too?;
+        Ok(built)
+    }
+}
+
+/// Gives some bytes to every rank, and returns what each gave.
+pub(crate) type Exchange<'a> = &'a mut dyn FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>;
+
+/// What each rank gives, where all give something. One that has failed gives nothing.
+fn all_well(exchange: Exchange, mine: &[u8]) -> Result<Vec<Vec<u8>>, RuntimeError> {
+    let theirs = exchange(mine).map_err(RuntimeError::Exchange)?;
+    if !theirs.iter().any(|bytes| bytes == mine) {
+        let lost = "what this rank gave is not among what came back";
+        return Err(RuntimeError::Exchange(std::io::Error::other(lost)));
+    }
+    match theirs.iter().position(Vec::is_empty) {
+        Some(rank) => Err(RuntimeError::Peer { rank }),
+        None => Ok(theirs),
+    }
+}
+
+/// A step with its plan, its workspace, its kernels' parameters and an empty graph: all that a rank can make
+/// by itself.
+struct Prepared {
+    slots: Vec<Slot>,
+    frame: Frame,
+    plan: StepPlan,
+    /// Where each slot is, for those that are memory.
+    addresses: Vec<u64>,
+    buffers: Vec<(RawDeviceBuffer, bool)>,
+    /// Its launches, in the order [`bind`](Self::bind) comes to them.
+    works: Vec<Work>,
+    schedule: Schedule,
+    /// Where its loops need them.
+    conditions: Option<ConditionKernels>,
+    /// Where it has collectives.
+    capture: Option<Capture>,
+    executable: Executable,
+}
+
+impl Prepared {
+    fn new(gpu: &Gpu, stream: &mut Stream, step: Step) -> Result<Self, RuntimeError> {
+        let (mut slots, network, frame) = step.finish()?;
         let context = gpu.context();
-        if !kernels_in(&frame, context) {
+        if !of_device(&frame, gpu) {
             return Err(INVALID_CONTEXT.into());
         }
         let plan = StepPlan::make(&mut slots, &frame)?;
+        let schedule = schedule(&plan, &frame, &slots, network)?;
 
         let mut buffers = Vec::new();
         let mut addresses = vec![0; slots.len()];
@@ -207,24 +294,146 @@ impl Graph {
             plan.place(workspace.storage().cu_deviceptr(), &frame, &mut addresses);
             buffers.push((workspace.storage().clone(), true));
         }
+        let conditions = match plan.loops.is_empty() {
+            true => None,
+            false => Some(ConditionKernels::load(context)?),
+        };
+        let mut prepared = Self {
+            slots,
+            frame,
+            plan,
+            addresses,
+            buffers,
+            works: Vec::new(),
+            schedule,
+            conditions,
+            capture: None,
+            executable: Executable::new(context)?,
+        };
+        let mut works = Vec::new();
+        prepared.bind(&prepared.frame, &mut works)?;
+        prepared.works = works;
+        if !prepared.schedule.events.is_empty() {
+            let mut collectives = Vec::new();
+            prepared.collectives(&prepared.frame, false, &mut collectives);
+            for collective in &collectives {
+                collective.among.status()?;
+            }
+            prepared.capture = Some(Capture::ready(gpu, collectives)?);
+        }
+        Ok(prepared)
+    }
 
+    /// Adds the launches of `frame` and its loops to `works`, and checks that what each operation writes is
+    /// apart from what else it uses.
+    fn bind(&self, frame: &Frame, works: &mut Vec<Work>) -> Result<(), RuntimeError> {
+        let buffers = |slots: &[usize]| -> Vec<Buffer> {
+            let buffer = |&slot: &usize| Buffer {
+                contract: self.slots[slot].contract.expect("an operand has a shape"),
+                address: self.addresses[slot],
+            };
+            slots.iter().map(buffer).collect()
+        };
+        for node in &frame.nodes {
+            match &node.action {
+                // The ABI says what a kernel's buffers may share.
+                Action::Launch {
+                    kernel,
+                    certified,
+                    args,
+                    rets,
+                } => {
+                    works.push(kernel.bind(certified, &buffers(args), &buffers(rets))?);
+                }
+                Action::Copy { .. } | Action::Collective { .. } => {
+                    self.check_apart(&node.accesses)?
+                }
+                Action::Loop { body, .. } => self.bind(body, works)?,
+                Action::Fill { .. } | Action::Count { .. } | Action::Test { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_apart(&self, accesses: &[Access]) -> Result<(), RuntimeError> {
+        let range = |access: &Access| {
+            (
+                self.addresses[access.tensor],
+                self.slots[access.tensor].bytes,
+            )
+        };
+        for (i, second) in accesses.iter().enumerate() {
+            for first in &accesses[..i] {
+                let ((a, a_bytes), (b, b_bytes)) = (range(first), range(second));
+                let shared = a < b + b_bytes && b < a + a_bytes;
+                if shared && (first.writes() || second.writes()) {
+                    return Err(RuntimeError::Aliasing(format!(
+                        "an operation writes one of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, \
+                         which overlap"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the collectives of `frame` and its loops to `found`, in the order all ranks have them.
+    fn collectives(&self, frame: &Frame, in_loop: bool, found: &mut Vec<Uncaptured>) {
+        for node in &frame.nodes {
+            match &node.action {
+                Action::Collective { among, kind, pairs } => {
+                    let part = |pair: &Pair| Part {
+                        from: self.addresses[pair.from],
+                        to: self.addresses[pair.to],
+                        element: pair.element,
+                        count: pair.count,
+                    };
+                    found.push(Uncaptured {
+                        among: among.clone(),
+                        kind: *kind,
+                        parts: pairs.iter().map(part).collect(),
+                        in_loop,
+                    });
+                }
+                Action::Loop { body, .. } => self.collectives(body, true, found),
+                _ => {}
+            }
+        }
+    }
+
+    fn build(self, gpu: &Gpu) -> Result<Graph, RuntimeError> {
+        let Self {
+            slots,
+            frame,
+            plan,
+            addresses,
+            buffers,
+            works,
+            conditions,
+            capture,
+            executable,
+            ..
+        } = self;
+        let network = capture.as_ref().map(|_| gpu.network().clone());
+        // Before anything that could fail here, and leave other ranks waiting for this one in NCCL.
+        let captured = match capture {
+            // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` made of this
+            // holds them.
+            Some(capture) => unsafe { capture.go() }?,
+            None => Vec::new(),
+        };
+        let context = gpu.context();
         context.bind_to_thread()?;
-        let mut graph = null_mut();
-        // SAFETY: the driver is loaded and writes one handle.
-        unsafe { sys::cuGraphCreate(&mut graph, 0) }.result()?;
+        let graph = executable.graph;
         let mut builder = Builder {
             gpu,
             slots: &slots,
             addresses: &addresses,
+            works: works.into_iter(),
+            captured: captured.into_iter(),
             conditions: vec![0; slots.len()],
-            condition_kernels: None,
-            // From here on, dropping this destroys the graph.
-            executable: Executable {
-                context: context.clone(),
-                graph,
-                launchable: null_mut(),
-                functions: Vec::new(),
-            },
+            condition_kernels: conditions,
+            executable,
         };
         builder.add(graph, frame, &plan)?;
         let mut executable = builder.executable;
@@ -232,19 +441,25 @@ impl Graph {
         // SAFETY: the graph is complete, and no other thread has it.
         unsafe { sys::cuGraphInstantiateWithFlags(&mut launchable, graph, 0) }.result()?;
         executable.launchable = launchable;
-        Ok(Self {
+        Ok(Graph {
             executable: Arc::new(executable),
             buffers,
+            network,
             plan,
         })
     }
 }
 
-fn kernels_in(frame: &Frame, context: &Arc<Context>) -> bool {
+/// Whether the kernels and communicators of `frame` are of the device of `gpu`.
+fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
     frame.nodes.iter().all(|node| match &node.action {
-        Action::Launch { kernel, .. } => kernel.context() == context,
-        Action::Loop { body, .. } => kernels_in(body, context),
-        _ => true,
+        Action::Launch { kernel, .. } => kernel.context() == gpu.context(),
+        // Not only of its context, but one that shares what keeps its collectives in order.
+        Action::Collective { among, .. } => Arc::ptr_eq(among.network(), gpu.network()),
+        Action::Loop { body, .. } => of_device(body, gpu),
+        Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } => {
+            true
+        }
     })
 }
 
@@ -254,11 +469,27 @@ struct ConditionKernels {
     test: Arc<EntryPoint>,
 }
 
+impl ConditionKernels {
+    fn load(context: &Arc<Context>) -> Result<Self, DriverError> {
+        let module = context.load_module_from_ptx_src(include_str!("conditions.ptx"))?;
+        let module = Owned::new(context.clone(), module);
+        let function = |name| -> Result<_, DriverError> {
+            let function = module.load_function(name)?;
+            Ok(Arc::new(EntryPoint::new(context.clone(), function)))
+        };
+        Ok(Self {
+            count: function("rime_count")?,
+            test: function("rime_test")?,
+        })
+    }
+}
+
 struct Builder<'a> {
     gpu: &'a Gpu,
     slots: &'a [Slot],
-    /// Where each slot is, for those that are memory.
     addresses: &'a [u64],
+    works: std::vec::IntoIter<Work>,
+    captured: std::vec::IntoIter<Captured>,
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
@@ -284,14 +515,9 @@ impl Builder<'_> {
         for (node, waits) in frame.nodes.into_iter().zip(&plan.plan.waits) {
             let waits: Vec<sys::CUgraphNode> = waits.iter().map(|&first| nodes[first]).collect();
             nodes.push(match node.action {
-                Action::Launch {
-                    kernel,
-                    certified,
-                    args,
-                    rets,
-                } => {
-                    let work =
-                        kernel.bind(&certified, &self.buffers(&args), &self.buffers(&rets))?;
+                Action::Collective { .. } => self.collective(graph, &waits)?,
+                Action::Launch { .. } => {
+                    let work = self.works.next().expect("every launch was bound");
                     self.launch(graph, &waits, work)?
                 }
                 Action::Fill { slot, byte } => self.fill(graph, &waits, slot, byte)?,
@@ -306,7 +532,7 @@ impl Builder<'_> {
                         Param::U64(self.addresses[counter]),
                         Param::U32(limit),
                     ];
-                    let function = self.condition_kernels()?.count.clone();
+                    let function = self.condition_kernels().count.clone();
                     self.launch(graph, &waits, one_thread(function, params))?
                 }
                 Action::Test { condition, flag } => {
@@ -314,7 +540,7 @@ impl Builder<'_> {
                         Param::U64(self.conditions[condition]),
                         Param::U64(self.addresses[flag]),
                     ];
-                    let function = self.condition_kernels()?.test.clone();
+                    let function = self.condition_kernels().test.clone();
                     self.launch(graph, &waits, one_thread(function, params))?
                 }
                 Action::Loop {
@@ -331,12 +557,39 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn buffers(&self, slots: &[usize]) -> Vec<Buffer> {
-        let buffer = |&slot: &usize| Buffer {
-            contract: self.slots[slot].contract.expect("an operand has a shape"),
-            address: self.addresses[slot],
+    fn condition_kernels(&self) -> &ConditionKernels {
+        (self.condition_kernels.as_ref()).expect("a step with loops has them")
+    }
+
+    /// Makes the next captured collective a node of `graph`.
+    fn collective(
+        &mut self,
+        graph: sys::CUgraph,
+        waits: &[sys::CUgraphNode],
+    ) -> Result<sys::CUgraphNode, DriverError> {
+        let mut captured = self.captured.next().expect("every collective was captured");
+        self.executable.communicators.push(captured.among.clone());
+        // Where NCCL had nothing to do, there is still something for others to wait for.
+        let empty = captured.nodes()?.is_empty();
+        let kind = match empty {
+            true => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EMPTY,
+            false => sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH,
         };
-        slots.iter().map(buffer).collect()
+        let mut node = zeroed_node(kind);
+        if !empty {
+            node.__bindgen_anon_1.graph = sys::CUDA_CHILD_GRAPH_NODE_PARAMS {
+                graph: captured.graph,
+                ownership:
+                    sys::CUgraphChildGraphNodeOwnership_enum_CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE,
+            };
+        }
+        // SAFETY: as in `launch`; the captured graph is no part of another.
+        let added = unsafe { add_node(graph, waits, &mut node) }?;
+        if !empty {
+            // It is `graph`'s now, and destroyed with it.
+            captured.graph = null_mut();
+        }
+        Ok(added)
     }
 
     fn launch(
@@ -378,14 +631,8 @@ impl Builder<'_> {
         waits: &[sys::CUgraphNode],
         from: usize,
         to: usize,
-    ) -> Result<sys::CUgraphNode, RuntimeError> {
+    ) -> Result<sys::CUgraphNode, DriverError> {
         let (source, target) = (self.addresses[from], self.addresses[to]);
-        if source.abs_diff(target) < self.slots[from].bytes {
-            return Err(RuntimeError::Aliasing(format!(
-                "a copy of {} bytes from {source:#x} to {target:#x} overlaps itself",
-                self.slots[from].bytes
-            )));
-        }
         let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMCPY);
         let mut params = sys::CUDA_MEMCPY_NODE_PARAMS {
             copyCtx: self.gpu.context().cu_ctx(),
@@ -401,7 +648,7 @@ impl Builder<'_> {
         params.copyParams.Depth = 1;
         node.__bindgen_anon_1.memcpy = params;
         // SAFETY: as in `launch`; both slots are `bytes` long, being of one shape.
-        Ok(unsafe { add_node(graph, waits, &mut node) }?)
+        unsafe { add_node(graph, waits, &mut node) }
     }
 
     /// A handle for the condition of a loop in `graph`, undefined until a kernel sets it.
@@ -441,26 +688,6 @@ impl Builder<'_> {
         // SAFETY: the driver has set this to an array of `size` graphs, which live as long as the node.
         let turn = unsafe { *node.__bindgen_anon_1.conditional.phGraph_out };
         Ok((added, turn))
-    }
-
-    fn condition_kernels(&mut self) -> Result<&ConditionKernels, DriverError> {
-        let kernels = match self.condition_kernels.take() {
-            Some(kernels) => kernels,
-            None => {
-                let context = self.gpu.context();
-                let module = context.load_module_from_ptx_src(include_str!("conditions.ptx"))?;
-                let module = Owned::new(context.clone(), module);
-                let function = |name| -> Result<_, DriverError> {
-                    let function = module.load_function(name)?;
-                    Ok(Arc::new(EntryPoint::new(context.clone(), function)))
-                };
-                ConditionKernels {
-                    count: function("rime_count")?,
-                    test: function("rime_test")?,
-                }
-            }
-        };
-        Ok(self.condition_kernels.insert(kernels))
     }
 }
 
