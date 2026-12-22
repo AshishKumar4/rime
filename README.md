@@ -155,6 +155,7 @@ The safe compiler crates also have machine-checked proofs in Lean 4 (extracted f
 sh tools/aeneas_lean.sh
 sh tools/verus.sh
 sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts
+sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-algebra --features kani-pure
 sh tools/miri.sh
 ```
 
