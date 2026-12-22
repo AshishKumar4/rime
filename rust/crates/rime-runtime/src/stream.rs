@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
+use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError};
 
@@ -84,6 +85,30 @@ impl Stream {
         )
     }
 
+    /// A mark behind everything put on the stream so far, for another thread to wait at while this stream takes
+    /// more work.
+    pub fn mark(&mut self) -> Result<Marker, RuntimeError> {
+        let context = self.raw.context();
+        // Whoever waits may wait long, so it sleeps.
+        let flags = sys::CUevent_flags_enum_CU_EVENT_BLOCKING_SYNC
+            | sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING;
+        let event = Owned::new(context.clone(), context.new_event_with_flags(Some(flags))?);
+        // SAFETY: the event and the stream are live, and making the event made their context current.
+        unsafe { sys::cuEventRecord(event.cu_event(), self.raw.cu_stream()) }.result()?;
+        Ok(Marker(event))
+    }
+
+    /// Lets go of the buffers of what is finished, for other streams to use, without waiting for the rest.
+    pub fn release_finished(&mut self) -> Result<(), RuntimeError> {
+        while let Some(submission) = self.running.front() {
+            if !submission.finished.query()? {
+                break;
+            }
+            self.running.pop_front();
+        }
+        Ok(())
+    }
+
     /// Waits for everything put on the stream so far.
     pub fn synchronize(&mut self) -> Result<(), RuntimeError> {
         self.wait_with(cuda_core::Stream::synchronize)
@@ -112,13 +137,8 @@ impl Stream {
         if context != self.raw.context() {
             return Err(INVALID_CONTEXT.into());
         }
-        while let Some(submission) = self.running.front() {
-            // An error here is an earlier failure, reported before any new work goes on.
-            if !submission.finished.query()? {
-                break;
-            }
-            self.running.pop_front();
-        }
+        // An error here is an earlier failure, reported before any new work goes on.
+        self.release_finished()?;
         // Without an event the work could never be let go of, so there is one before there is work.
         let finished = context.new_event_with_flags(None)?;
         let mut leases = Vec::with_capacity(buffers.len());
@@ -142,6 +162,20 @@ impl Stream {
             }
         }
         Ok(enqueued?)
+    }
+}
+
+/// A place in a [`Stream`]'s work: see [`Stream::mark`].
+pub struct Marker(Owned<Event>);
+
+impl Marker {
+    /// Waits until the work before the mark is done. An error is the device's: that work may not have run.
+    pub fn wait(&self) -> Result<(), RuntimeError> {
+        // Not through cuda-core, which would take an error the context has yet to report for this call's own.
+        // SAFETY: the context is live. Only this thread's current context changes.
+        unsafe { sys::cuCtxSetCurrent(self.0.context().cu_ctx()) }.result()?;
+        // SAFETY: the event is live.
+        Ok(unsafe { sys::cuEventSynchronize(self.0.cu_event()) }.result()?)
     }
 }
 
