@@ -6,6 +6,7 @@
 //! mechanically from `NvidiaTargetFacts` (`rime-facts`) and proved unbounded in Lean 4
 //! (`Rime/Ptx/Gemm.lean`).
 
+use crate::codegen::abi::CUDA_MAX_GRID_Z;
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
@@ -241,6 +242,9 @@ pub struct GemmPlanRequest {
     pub requested_tile_n: u32,
     pub requested_tile_k: u32,
     pub requested_stages: u32,
+    /// Parts of K that different blocks sum: `0` for as many as take the least time, `1` for none, which fixes the order
+    /// of every sum.
+    pub requested_splits: u32,
 }
 
 /// Certified hardware launch plan for dense or grouped Stage 4 GEMM kernels.
@@ -1719,7 +1723,16 @@ fn plan_splitk_gemv(
     let k_steps = (req.k - 1) / block_k + 1;
     let tiles = (req.m as u64) * (n_tiles as u64);
     // Four such blocks run on a multiprocessor at once. What one writes for the merge is less than a step loads.
-    let splits = split_parts(tiles, k_steps, 1, facts.multiprocessors.saturating_mul(4));
+    let splits = if req.requested_splits > 0 {
+        req.requested_splits
+    } else {
+        split_parts(tiles, k_steps, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(4))
+    };
+    // A merge has parts to bring together.
+    let runs = if splits > 1 { numbers_splits(tiles, splits) } else { !req.kind.is_gemv_merge() };
+    if !runs {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let active_ctas = gemv_active_ctas(req, out_n, tiles, splits);
     Ok(GemmLaunchPlan {
         family: facts.family,
@@ -1773,9 +1786,18 @@ fn linear_ce_summary_scratch_bytes(
     }
 }
 
+/// Parts a merge kernel loads at once. They come together, so it takes as many parts about as long as a step takes, which
+/// waits for a load as well.
+pub const PARTS_MERGED_AT_ONCE: u32 = 8;
+
+/// Whether a launch can number `splits` parts of each of `tiles` tiles: along one of its axes, and all of them in 32 bits.
+fn numbers_splits(tiles: u64, splits: u32) -> bool {
+    splits <= CUDA_MAX_GRID_Z && tiles.saturating_mul(splits as u64) <= u32::MAX as u64
+}
+
 /// Whether parts of K may be summed by different blocks, which add to an FP32 output that a launch of its own has
 /// zeroed, or the caller has filled.
-fn gemm_splits_k(req: GemmPlanRequest, exec_family: NvidiaIsaFamily, k_tiles: u32) -> bool {
+fn gemm_splits_k(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     if !matches!(req.output_dtype, GemmOutputDType::F32) || req.scale_mode.is_per_step() {
         return false;
     }
@@ -1784,11 +1806,10 @@ fn gemm_splits_k(req: GemmPlanRequest, exec_family: NvidiaIsaFamily, k_tiles: u3
             && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && matches!(req.epilogue, GemmEpilogue::Plain)
             && !req.accumulate
-            && !req.uses_clc
-            && k_tiles >= 8)
+            && !req.uses_clc)
 }
 
-/// Splits of K, and the blocks that are at work with them.
+/// Splits of K, those asked for or those that take the least time, and the blocks that are at work with them.
 #[allow(clippy::too_many_arguments)]
 fn derive_plan_splits_and_ctas(
     req: GemmPlanRequest,
@@ -1800,15 +1821,21 @@ fn derive_plan_splits_and_ctas(
     tiles_n: u32,
     k_tiles: u32,
     output_steps: u32,
-) -> (u32, u32) {
-    let splits = if gemm_splits_k(req, exec_family, k_tiles) {
-        let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
+) -> Result<(u32, u32), GemmPlanError> {
+    let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
+    let may_split = gemm_splits_k(req, exec_family);
+    let splits = if req.requested_splits > 0 {
+        req.requested_splits
+    } else if may_split && (req.kind.is_tgmm() || k_tiles >= 8) {
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
-        split_parts(outputs, steps, output_steps, facts.multiprocessors / cluster_ctas)
+        split_parts(outputs, steps, output_steps, 0, facts.multiprocessors / cluster_ctas)
     } else {
         1
     };
+    if splits > 1 && !(may_split && numbers_splits(outputs, splits)) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let split_m = tiles_m.saturating_mul(splits);
     let active_ctas = derive_gemm_active_ctas(
         persistent,
@@ -1817,7 +1844,7 @@ fn derive_plan_splits_and_ctas(
         split_m,
         tiles_n,
     );
-    (splits, active_ctas)
+    Ok((splits, active_ctas))
 }
 
 /// Whether a Blackwell `tcgen05` kernel uses the 256-thread 3-role warp-specialized
@@ -2044,7 +2071,7 @@ fn gemm_grid(
     tile: (u32, u32, u32),
     cluster_ctas: u32,
     persistent: bool,
-) -> (u32, u32, u32) {
+) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k) = tile;
     let is_tgmm = req.kind.is_tgmm();
     let (out_m, out_n, red_k) =
@@ -2062,14 +2089,14 @@ fn gemm_grid(
         tiles_n,
         k_tiles,
         output_steps(req.dtype, tile_m, tile_n, tile_k),
-    );
+    )?;
     let band = if is_tgmm || req.kind.is_linear_ce() {
         1
     } else {
         let programs = facts.multiprocessors / cluster_ctas;
         derive_planar_snake_band((tile_m, tile_n), (tiles_m, tiles_n), programs, req.gather_mode)
     };
-    (splits, active_ctas, band)
+    Ok((splits, active_ctas, band))
 }
 
 /// Bytes a stage keeps for operands staged by threads: none where TMA loads them, and grouped `tgmm` and
@@ -2277,7 +2304,7 @@ fn plan_gemm_rows(
     let (stages, stage_stride_bytes, smem_bytes) =
         gemm_stages(req, exec_family, facts, tile, loaded.a_tma, raw_bytes)?;
     let (splits, active_ctas, grid_block_n) =
-        gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent);
+        gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 
     Ok(GemmLaunchPlan {
         family: facts.family,
@@ -2443,6 +2470,9 @@ pub fn derive_gemm_plan_for_b(
 
     if req.kind.is_gemv() {
         return plan_splitk_gemv(req, facts);
+    }
+    if req.requested_splits > 1 && !req.kind.is_dense() && !req.kind.is_tgmm() {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.scale_mode.is_weight_only() {
         return plan_weight_only_mxfp8_gmm(req, facts);

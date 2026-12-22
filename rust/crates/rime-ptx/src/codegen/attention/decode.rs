@@ -38,6 +38,7 @@ use crate::codegen::attention::{
     AttentionMask, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
+use crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
@@ -2234,40 +2235,50 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
     body.push(format!("mul.wide.u32 %rd_lse_base, %r_row, {};", splits * 4));
     body.push("add.u64 %rd_lse_base, %rd_plse, %rd_lse_base;".into());
 
+    // The log sums of all splits, each thread loading every `threads`th.
+    body.push("mov.u32 %r_s, %r_tid;".into());
+    body.push("L_LSE:".into());
+    body.push(format!("setp.ge.u32 %p_sdone, %r_s, {splits};"));
+    body.push("@%p_sdone bra L_LSEE;".into());
+    body.push("mul.wide.u32 %rd_off, %r_s, 4;".into());
+    body.push("add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into());
+    body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
+    body.push("mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into());
+    body.push("st.shared.f32 [%r_saddr], %f_v;".into());
+    body.push(format!("add.u32 %r_s, %r_s, {threads};"));
+    body.push("bra L_LSE;".into());
+    body.push("L_LSEE:".into());
+    body.push("bar.sync 0;".into());
+
+    // One thread turns them into weights, in the order of the splits.
+    let each_split = |body: &mut Vec<String>, label: &str, what: &[&str]| {
+        body.push("mov.u32 %r_s, 0;".into());
+        body.push(format!("{label}:"));
+        body.push("mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into());
+        body.push("ld.shared.f32 %f_v, [%r_saddr];".into());
+        body.extend(what.iter().map(|&line| line.to_string()));
+        body.push("add.u32 %r_s, %r_s, 1;".into());
+        body.push(format!("setp.lt.u32 %p_sdone, %r_s, {splits};"));
+        body.push(format!("@%p_sdone bra {label};"));
+    };
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_AFTER_W;".into());
     body.push("mov.f32 %f_m, 0fff800000;".into());
-    body.push("mov.u32 %r_s, 0;".into());
-    body.push("L_MAX:".into());
-    body.push(format!("setp.ge.u32 %p_sdone, %r_s, {splits};"));
-    body.push("@%p_sdone bra L_MAXE;".into());
-    body.push("mul.wide.u32 %rd_off, %r_s, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into());
-    body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
-    body.push("max.f32 %f_m, %f_m, %f_v;".into());
-    body.push("add.u32 %r_s, %r_s, 1;".into());
-    body.push("bra L_MAX;".into());
-    body.push("L_MAXE:".into());
-
+    each_split(&mut body, "L_MAX", &["max.f32 %f_m, %f_m, %f_v;"]);
     body.push("mov.f32 %f_sum, 0f00000000;".into());
-    body.push("mov.u32 %r_s, 0;".into());
-    body.push("L_EXP:".into());
-    body.push(format!("setp.ge.u32 %p_sdone, %r_s, {splits};"));
-    body.push("@%p_sdone bra L_EXPE;".into());
-    body.push("mul.wide.u32 %rd_off, %r_s, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into());
-    body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
-    body.push("setp.gt.f32 %p_fin, %f_v, 0fff800000;".into());
-    body.push("sub.f32 %f_tmp, %f_v, %f_m;".into());
-    body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-    body.push("selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_fin;".into());
-    body.push("shl.b32 %r_soff, %r_s, 2;".into());
-    body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-    body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-    body.push("add.f32 %f_sum, %f_sum, %f_tmp;".into());
-    body.push("add.u32 %r_s, %r_s, 1;".into());
-    body.push("bra L_EXP;".into());
-    body.push("L_EXPE:".into());
+    let power = format!("{ex2} %f_tmp, %f_tmp;");
+    each_split(
+        &mut body,
+        "L_EXP",
+        &[
+            "setp.gt.f32 %p_fin, %f_v, 0fff800000;",
+            "sub.f32 %f_tmp, %f_v, %f_m;",
+            &power,
+            "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_fin;",
+            "st.shared.f32 [%r_saddr], %f_tmp;",
+            "add.f32 %f_sum, %f_sum, %f_tmp;",
+        ],
+    );
 
     body.push("setp.gt.f32 %p_pos, %f_sum, 0f00000000;".into());
     body.push("selp.f32 %f_den, %f_sum, 0f3f800000, %p_pos;".into());
@@ -2284,17 +2295,11 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
     body.push("add.u64 %rd_ptr, %rd_lse, %rd_off;".into());
     body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
 
-    body.push("mov.u32 %r_s, 0;".into());
-    body.push("L_NORM:".into());
-    body.push(format!("setp.ge.u32 %p_sdone, %r_s, {splits};"));
-    body.push("@%p_sdone bra L_AFTER_W;".into());
-    body.push("shl.b32 %r_soff, %r_s, 2;".into());
-    body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-    body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-    body.push("mul.f32 %f_tmp, %f_tmp, %f_inv;".into());
-    body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-    body.push("add.u32 %r_s, %r_s, 1;".into());
-    body.push("bra L_NORM;".into());
+    each_split(
+        &mut body,
+        "L_NORM",
+        &["mul.f32 %f_v, %f_v, %f_inv;", "st.shared.f32 [%r_saddr], %f_v;"],
+    );
 
     body.push("L_AFTER_W:".into());
     body.push("bar.sync 0;".into());
@@ -2304,87 +2309,64 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
     body.push(format!("mul.wide.u32 %rd_out_base, %r_row, {};", dv * elem_bytes));
     body.push("add.u64 %rd_out_base, %rd_out, %rd_out_base;".into());
 
-    if vec4 {
-        let dv4 = dv / 4;
-        body.push("mov.u32 %r_d, %r_tid;".into());
-        body.push("L_D:".into());
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv4};"));
-        body.push("@%p_ddone bra L_EXIT;".into());
-        body.push("shl.b32 %r_d4, %r_d, 2;".into());
-        body.push("mov.f32 %f_a0, 0f00000000;".into());
-        body.push("mov.f32 %f_a1, 0f00000000;".into());
-        body.push("mov.f32 %f_a2, 0f00000000;".into());
-        body.push("mov.f32 %f_a3, 0f00000000;".into());
-        body.push("mov.u32 %r_s, 0;".into());
-        body.push("L_S:".into());
-        body.push(format!("setp.ge.u32 %p_sdone, %r_s, {splits};"));
-        body.push("@%p_sdone bra L_SE;".into());
-        body.push("shl.b32 %r_soff, %r_s, 2;".into());
-        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_w, [%r_saddr];".into());
-        body.push("setp.eq.f32 %p_wzero, %f_w, 0f00000000;".into());
-        body.push("@%p_wzero bra L_SNEXT;".into());
-        body.push(format!("mad.lo.u32 %r_idx, %r_s, {dv}, %r_d4;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_po_base, %rd_off;".into());
-        body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ptr];".into());
-        body.push("fma.rn.f32 %f_a0, %f_w, %f_v0, %f_a0;".into());
-        body.push("fma.rn.f32 %f_a1, %f_w, %f_v1, %f_a1;".into());
-        body.push("fma.rn.f32 %f_a2, %f_w, %f_v2, %f_a2;".into());
-        body.push("fma.rn.f32 %f_a3, %f_w, %f_v3, %f_a3;".into());
-        body.push("L_SNEXT:".into());
-        body.push("add.u32 %r_s, %r_s, 1;".into());
-        body.push("bra L_S;".into());
-        body.push("L_SE:".into());
-        body.push(format!("mul.wide.u32 %rd_off, %r_d4, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_out_base, %rd_off;".into());
-        match spec.io_dtype {
-            ReductionIoDType::F32 => {
-                body.push("st.global.v4.f32 [%rd_ptr], {%f_a0, %f_a1, %f_a2, %f_a3};".into());
-            }
-            ReductionIoDType::Bf16 => {
-                body.push("cvt.rn.bf16x2.f32 %r_pk0, %f_a1, %f_a0;".into());
-                body.push("cvt.rn.bf16x2.f32 %r_pk1, %f_a3, %f_a2;".into());
-                body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
-            }
-            ReductionIoDType::F16 => {
-                body.push("cvt.rn.f16x2.f32 %r_pk0, %f_a1, %f_a0;".into());
-                body.push("cvt.rn.f16x2.f32 %r_pk1, %f_a3, %f_a2;".into());
-                body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
+    // Each thread sums some columns over the splits, whose loads for it are under way several at a time. A split of
+    // weight 0 may hold anything.
+    let width = if vec4 { 4u32 } else { 1 };
+    let sums = ["%f_a0", "%f_a1", "%f_a2", "%f_a3"];
+    let add_splits = |body: &mut Vec<String>, parts: u32| {
+        for j in 0..parts {
+            body.push(format!("ld.shared.f32 %f_w{j}, [%r_saddr + {}];", 4 * j));
+            let into = if vec4 {
+                format!("v4.f32 {{%f_v{j}_0, %f_v{j}_1, %f_v{j}_2, %f_v{j}_3}}")
+            } else {
+                format!("f32 %f_v{j}_0")
+            };
+            body.push(format!("ld.global.{into}, [%rd_ptr + {}];", j * dv * 4));
+        }
+        for j in 0..parts {
+            body.push(format!("setp.eq.f32 %p_wzero, %f_w{j}, 0f00000000;"));
+            for (c, sum) in sums.iter().enumerate().take(width as usize) {
+                body.push(format!("@!%p_wzero fma.rn.f32 {sum}, %f_w{j}, %f_v{j}_{c}, {sum};"));
             }
         }
-        body.push(format!("add.u32 %r_d, %r_d, {threads};"));
-        body.push("bra L_D;".into());
-    } else {
-        body.push("mov.u32 %r_d, %r_tid;".into());
-        body.push("L_D:".into());
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
-        body.push("@%p_ddone bra L_EXIT;".into());
-        body.push("mov.f32 %f_a0, 0f00000000;".into());
+    };
+    body.push("mov.u32 %r_d, %r_tid;".into());
+    body.push("L_D:".into());
+    body.push(format!("setp.ge.u32 %p_ddone, %r_d, {};", dv / width));
+    body.push("@%p_ddone bra L_EXIT;".into());
+    for sum in &sums[..width as usize] {
+        body.push(format!("mov.f32 {sum}, 0f00000000;"));
+    }
+    body.push("mov.u32 %r_saddr, %r_smem_base;".into());
+    body.push(format!("mul.wide.u32 %rd_off, %r_d, {};", width * 4));
+    body.push("add.u64 %rd_ptr, %rd_po_base, %rd_off;".into());
+    if splits >= PARTS_MERGED_AT_ONCE {
         body.push("mov.u32 %r_s, 0;".into());
         body.push("L_S:".into());
-        body.push(format!("setp.ge.u32 %p_sdone, %r_s, {splits};"));
-        body.push("@%p_sdone bra L_SE;".into());
-        body.push("shl.b32 %r_soff, %r_s, 2;".into());
-        body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_w, [%r_saddr];".into());
-        body.push("setp.eq.f32 %p_wzero, %f_w, 0f00000000;".into());
-        body.push("@%p_wzero bra L_SNEXT;".into());
-        body.push(format!("mad.lo.u32 %r_idx, %r_s, {dv}, %r_d;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_po_base, %rd_off;".into());
-        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
-        body.push("fma.rn.f32 %f_a0, %f_w, %f_v, %f_a0;".into());
-        body.push("L_SNEXT:".into());
+        add_splits(&mut body, PARTS_MERGED_AT_ONCE);
+        body.push(format!("add.u32 %r_saddr, %r_saddr, {};", PARTS_MERGED_AT_ONCE * 4));
+        body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", PARTS_MERGED_AT_ONCE * dv * 4));
         body.push("add.u32 %r_s, %r_s, 1;".into());
-        body.push("bra L_S;".into());
-        body.push("L_SE:".into());
-        body.push(format!("mul.wide.u32 %rd_off, %r_d, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_out_base, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_a0", spec.io_dtype);
-        body.push(format!("add.u32 %r_d, %r_d, {threads};"));
-        body.push("bra L_D;".into());
+        body.push(format!("setp.lt.u32 %p_sdone, %r_s, {};", splits / PARTS_MERGED_AT_ONCE));
+        body.push("@%p_sdone bra L_S;".into());
     }
+    add_splits(&mut body, splits % PARTS_MERGED_AT_ONCE);
+    body.push(format!("mul.wide.u32 %rd_off, %r_d, {};", width * elem_bytes));
+    body.push("add.u64 %rd_ptr, %rd_out_base, %rd_off;".into());
+    match spec.io_dtype {
+        _ if !vec4 => emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_a0", spec.io_dtype),
+        ReductionIoDType::F32 => {
+            body.push("st.global.v4.f32 [%rd_ptr], {%f_a0, %f_a1, %f_a2, %f_a3};".into());
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            let half = if matches!(spec.io_dtype, ReductionIoDType::Bf16) { "bf16x2" } else { "f16x2" };
+            body.push(format!("cvt.rn.{half}.f32 %r_pk0, %f_a1, %f_a0;"));
+            body.push(format!("cvt.rn.{half}.f32 %r_pk1, %f_a3, %f_a2;"));
+            body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
+        }
+    }
+    body.push(format!("add.u32 %r_d, %r_d, {threads};"));
+    body.push("bra L_D;".into());
 
     body.push("L_EXIT:".into());
     if req.uses_pdl {
@@ -2404,7 +2386,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
             PtxType::U32,
             &[
                 "%r_BH", "%r_Sq", "%r_tid", "%r_bh", "%r_qi", "%r_smem_base", "%r_row", "%r_s",
-                "%r_soff", "%r_saddr", "%r_d", "%r_d4", "%r_idx",
+                "%r_saddr", "%r_d",
             ],
         ),
         PtxRegDecl::named(
@@ -2417,10 +2399,16 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_m", "%f_v", "%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_sum", "%f_tmp", "%f_den",
-                "%f_inv", "%f_lse", "%f_a0", "%f_a1", "%f_a2", "%f_a3", "%f_w",
+                "%f_m", "%f_v", "%f_sum", "%f_tmp", "%f_den", "%f_inv", "%f_lse", "%f_a0", "%f_a1",
+                "%f_a2", "%f_a3",
             ],
         ),
+        PtxRegDecl::Named {
+            ty: PtxType::F32,
+            names: (0..PARTS_MERGED_AT_ONCE)
+                .flat_map(|j| (0..width).map(move |c| format!("%f_v{j}_{c}")).chain([format!("%f_w{j}")]))
+                .collect(),
+        },
     ];
 
     let legalize_req = IsaRequest {

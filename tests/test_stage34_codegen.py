@@ -1078,7 +1078,7 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
     )
     assert plan_mrg["kv_splits"] == plan_dec["kv_splits"]
-    assert plan_mrg["smem_bytes"] == 256
+    assert plan_mrg["smem_bytes"] == 4 * plan_mrg["kv_splits"]
 
     split_gen = rime.codegen_emit_flash_decode_ptx(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,

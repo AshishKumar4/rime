@@ -1187,6 +1187,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         };
         let dense = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
         req: base_req,
@@ -1790,7 +1791,6 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ..base_req
             },
             round_pre_act: false,
-            requested_splits: 0,
         })
         .unwrap();
         check_clean_cubin(
@@ -1813,10 +1813,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 n: 2560,
                 k: 512,
                 persistent: false,
+                requested_splits: 1,
                 ..base_req
             },
             round_pre_act: false,
-            requested_splits: 1,
         })
         .unwrap();
         check_clean_cubin(
@@ -1842,10 +1842,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 k: 2560,
                 groups: 8,
                 persistent: false,
+                requested_splits: 1,
                 ..base_req
             },
             round_pre_act: true,
-            requested_splits: 1,
         })
         .unwrap();
         check_clean_cubin(
@@ -1869,10 +1869,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 n: 5120,
                 k: 2560,
                 persistent: false,
+                requested_splits: 4,
                 ..base_req
             },
             round_pre_act: true,
-            requested_splits: 4,
         })
         .unwrap();
         check_clean_cubin(
@@ -1898,10 +1898,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 k: 2560,
                 groups: 8,
                 persistent: false,
+                requested_splits: 4,
                 ..base_req
             },
             round_pre_act: false,
-            requested_splits: 4,
         })
         .unwrap();
         check_clean_cubin(

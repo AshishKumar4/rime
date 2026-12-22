@@ -7,7 +7,7 @@
 //! shared with `attention/mod.rs` and certified unboundedly in Lean 4 (`Rime/Ptx/Attention.lean`).
 
 use crate::codegen::attention::AttentionMask;
-use crate::codegen::gemm::plan::derive_gemm_swizzle;
+use crate::codegen::gemm::plan::{PARTS_MERGED_AT_ONCE, derive_gemm_swizzle};
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
@@ -188,8 +188,9 @@ pub fn derive_decode_kv_splits(
     if requested_splits > 0 {
         return Ok(requested_splits);
     }
+    let blocks = batch as u64 * num_kv_heads as u64;
     // What a split writes for the merge is less than a step loads.
-    Ok(split_parts(batch as u64 * num_kv_heads as u64, kv_tiles, 1, multiprocessors.saturating_mul(2)))
+    Ok(split_parts(blocks, kv_tiles, 1, PARTS_MERGED_AT_ONCE, multiprocessors.saturating_mul(2)))
 }
 
 fn check_attention_request(
@@ -542,7 +543,7 @@ fn plan_attention_decode(
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     let tc_choice = pick_decode_tc(req, facts, gqa_ratio, default_block_kv, prefer_64);
-    let (stages, block_kv, uses_tensor_core, gqa_group_tile, smem_bytes, tmem_columns) = if is_merge {
+    let (stages, block_kv, uses_tensor_core, gqa_group_tile, tile_bytes, tmem_columns) = if is_merge {
         let merge_bkv = match tc_choice {
             Some((_, tc_bkv, _, _, _)) => tc_bkv,
             None => {
@@ -550,10 +551,7 @@ fn plan_attention_decode(
                 default_block_kv
             }
         };
-        if 256u32 > facts.max_smem_bytes {
-            return Err(AttentionPlanError::SmemBudgetExceeded);
-        }
-        (1u32, merge_bkv, false, 1u32, 256u32, 0u32)
+        (1u32, merge_bkv, false, 1u32, 0u32, 0u32)
     } else if let Some((tc_stages, tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
         (tc_stages, tc_bkv, true, g_tile, tc_smem, tc_tmem)
     } else {
@@ -578,6 +576,15 @@ fn plan_attention_decode(
             req.requested_splits,
         )?
     };
+    // Splits lie along one axis of a launch.
+    if kv_splits > CUDA_MAX_GRID_YZ {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    // A merge keeps the FP32 weight of each.
+    let smem_bytes = if is_merge { kv_splits * 4 } else { tile_bytes };
+    if smem_bytes > facts.max_smem_bytes {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
     // Check `splits * value_dim * 4` so global partial row strides never overflow `u32`.
     let dv_bytes = match req.value_dim.checked_mul(4) {
         Some(v) => v,

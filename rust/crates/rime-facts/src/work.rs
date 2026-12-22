@@ -1671,35 +1671,40 @@ const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
 }
 
-/// The time `count` splits of `programs` take, counted in blocks: their waves, times each split's blocks and the
-/// `each` it costs besides, `⌈programs · count / wave_size⌉ · (⌈blocks / count⌉ + each)`. It is exact
-/// (`wide_product`) while `blocks + each` fits a `u64`.
+/// The time `count` splits of `programs` take, counted in blocks: their waves, times each split's blocks, the `each`
+/// it costs besides, and a block for every `joined` splits that are then brought together (none where `joined` is 0),
+/// `⌈programs · count / wave_size⌉ · (⌈blocks / count⌉ + each + ⌈count / joined⌉)`. It is exact (`wide_product`) while
+/// `blocks + each + count` fits a `u64`.
 fn spans_price(
     blocks: u64,
     each: u64,
+    joined: u64,
     programs: u64,
     wave_size: NonZeroU64,
     count: NonZeroU64,
 ) -> (u128, u64) {
     let split = count.get() as u128;
     let waves = ceil_quotient(programs as u128 * split, wave_size.get() as u128);
-    wide_product(waves, (ceil_quotient(blocks as u128, split) as u64).saturating_add(each))
+    let join = if joined == 0 { 0 } else { ceil_quotient(split, joined as u128) as u64 };
+    let span = ceil_quotient(blocks as u128, split) as u64;
+    wide_product(waves, span.saturating_add(each).saturating_add(join))
 }
 
 /// The fewest splits, at least `fewest` (and one) and at most `blocks`, whose `spans_price` is least.
 pub fn waved_spans(
     blocks: u64,
     each: u64,
+    joined: u64,
     programs: u64,
     wave_size: NonZeroU64,
     fewest: u64,
 ) -> NonZeroU64 {
     let mut count = NonZeroU64::MIN.saturating_add(fewest.saturating_sub(1));
     let mut best_count = count;
-    let mut best_price = spans_price(blocks, each, programs, wave_size, count);
+    let mut best_price = spans_price(blocks, each, joined, programs, wave_size, count);
     while count.get() < blocks {
         count = count.saturating_add(1);
-        let price = spans_price(blocks, each, programs, wave_size, count);
+        let price = spans_price(blocks, each, joined, programs, wave_size, count);
         if cheaper(price, best_price) {
             best_price = price;
             best_count = count;
@@ -1710,16 +1715,17 @@ pub fn waved_spans(
 
 /// The fewest parts to split `steps` steps into, for each of `outputs` outputs, that take the least time where `wave`
 /// programs run at once, or one if no split is faster. A part takes `output_steps` steps' time besides, to write its
-/// output. Bringing the parts together is taken to cost what writing whole outputs does, so those count as free.
-pub fn split_parts(outputs: u64, steps: u32, output_steps: u32, wave: u32) -> u32 {
+/// output. Where a launch of its own then brings the parts together, `joined` of them take it a step's time; where the
+/// parts add themselves to one output, `joined` is 0. Writing whole outputs counts as free.
+pub fn split_parts(outputs: u64, steps: u32, output_steps: u32, joined: u32, wave: u32) -> u32 {
     if wave == 0 || steps < 2 {
         return 1;
     }
     let wave_size = at_least_one(wave as i64);
-    let (steps, each) = (steps as u64, output_steps as u64);
-    let parts = waved_spans(steps, each, outputs, wave_size, 2);
-    let split = spans_price(steps, each, outputs, wave_size, parts);
-    let whole = spans_price(steps, 0, outputs, wave_size, NonZeroU64::MIN);
+    let (steps, each, joined) = (steps as u64, output_steps as u64, joined as u64);
+    let parts = waved_spans(steps, each, joined, outputs, wave_size, 2);
+    let split = spans_price(steps, each, joined, outputs, wave_size, parts);
+    let whole = spans_price(steps, 0, 0, outputs, wave_size, NonZeroU64::MIN);
     // At most `steps` parts.
     if cheaper(split, whole) { parts.get() as u32 } else { 1 }
 }
@@ -2424,23 +2430,27 @@ mod tests {
         };
         assert!(ws.price(&tpu_w) > 0.0);
         let wave_296 = NonZeroU64::new(296).unwrap();
-        assert_eq!(waved_spans(192, 0, 32, wave_296, 1).get(), 64);
-        assert_eq!(waved_spans(192, 0, 32, wave_296, 65).get(), 192);
+        assert_eq!(waved_spans(192, 0, 0, 32, wave_296, 1).get(), 64);
+        assert_eq!(waved_spans(192, 0, 0, 32, wave_296, 65).get(), 192);
         // A split that costs 2 blocks besides: 9 splits of 32 programs fill a wave, and more take a second one.
-        assert_eq!(waved_spans(192, 2, 32, wave_296, 1).get(), 9);
+        assert_eq!(waved_spans(192, 2, 0, 32, wave_296, 1).get(), 9);
         // One output on 148 programs: every step apart. 32: 4 parts fill 128 of 148 places, and a fifth would start a
         // second wave. 100: halves take two waves, 68 steps where whole ones take 64; quarters take three, and 54.
-        assert_eq!(split_parts(1, 64, 2, 148), 64);
-        assert_eq!(split_parts(32, 64, 2, 148), 4);
-        assert_eq!(split_parts(100, 64, 2, 148), 4);
+        assert_eq!(split_parts(1, 64, 2, 0, 148), 64);
+        assert_eq!(split_parts(32, 64, 2, 0, 148), 4);
+        assert_eq!(split_parts(100, 64, 2, 0, 148), 4);
         // A full wave gains nothing, nor do ten and one output more, nor outputs slower to write than to compute.
-        assert_eq!(split_parts(148, 64, 2, 148), 1);
-        assert_eq!(split_parts(1481, 64, 2, 148), 1);
-        assert_eq!(split_parts(2, 2, 100, 148), 1);
-        assert_eq!(split_parts(1, 64, 2, 0), 1);
+        assert_eq!(split_parts(148, 64, 2, 0, 148), 1);
+        assert_eq!(split_parts(1481, 64, 2, 0, 148), 1);
+        assert_eq!(split_parts(2, 2, 100, 0, 148), 1);
+        assert_eq!(split_parts(1, 64, 2, 0, 0), 1);
+        // Eight parts are brought together in a step's time: 32 of them take 4 + 1 + 4 steps where the whole takes 128.
+        assert_eq!(split_parts(1, 128, 1, 8, 296), 32);
+        // Three steps apart take 1 + 1 + 1, no less than whole.
+        assert_eq!(split_parts(1, 3, 1, 8, 296), 1);
         // Both splits of 2^62 + 2 programs cost 2^62 + 2 exactly: the first is the fewest.
         let two = NonZeroU64::new(2).unwrap();
-        assert_eq!(waved_spans(2, 0, (1 << 62) + 2, two, 1).get(), 1);
+        assert_eq!(waved_spans(2, 0, 0, (1 << 62) + 2, two, 1).get(), 1);
 
         let store_w = Work {
             chains: vec![Chain {

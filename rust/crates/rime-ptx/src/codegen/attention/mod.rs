@@ -3857,6 +3857,59 @@ mod tests {
             }
         }
 
+        // A merge of more splits than it loads at once, over columns in fours and one by one. A split without any keys has
+        // weight 0, whatever else it holds.
+        for dv in [8usize, 6] {
+            let (rows, splits) = (2usize, 67usize);
+            let merge = emit_flash_decode_merge_ptx(FlashDecodeSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: AttentionPlanRequest {
+                    kind: AttentionScheduleKind::DecodeMerge,
+                    value_dim: dv as u32,
+                    requested_splits: splits as u32,
+                    ..dec_req
+                },
+                kv_head_major_pages: false,
+            })
+            .unwrap();
+            let sums: Vec<f32> = (0..rows * splits)
+                .map(|i| if i % 5 == 3 { f32::NEG_INFINITY } else { (i * 37 % 11) as f32 * 0.25 - 1.0 })
+                .collect();
+            let parts: Vec<f32> = (0..rows * splits * dv)
+                .map(|i| if sums[i / dv].is_finite() { (i * 13 % 23) as f32 * 0.125 - 1.0 } else { f32::NAN })
+                .collect();
+            let merged = run_ptx_grid(
+                &merge.ptx_text,
+                [1, rows as u32],
+                merge.threads_per_block,
+                merge.smem_bytes,
+                &[
+                    ("p_po", ParamVal::Buf(0)),
+                    ("p_plse", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_lse", ParamVal::Buf(3)),
+                    ("p_bh", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(rows as u32)),
+                ],
+                vec![f32_bytes(&parts), f32_bytes(&sums), vec![0u8; rows * dv * 4], vec![0u8; rows * 4]],
+            );
+            let (out, sum_out) = (read_f32s(&merged.buffers[2]), read_f32s(&merged.buffers[3]));
+            for row in 0..rows {
+                let weight = |split: usize| f64::from(sums[row * splits + split]).exp2();
+                let sum: f64 = (0..splits).map(weight).sum();
+                assert!((f64::from(sum_out[row]) - sum.log2()).abs() < 2e-4, "row {row}: {}", sum_out[row]);
+                for d in 0..dv {
+                    let want: f64 = (0..splits)
+                        .filter(|&split| weight(split) > 0.0)
+                        .map(|split| weight(split) / sum * f64::from(parts[(row * splits + split) * dv + d]))
+                        .sum();
+                    let got = f64::from(out[row * dv + d]);
+                    assert!((got - want).abs() < 2e-4, "row {row} column {d} of {dv}: {got}, not {want}");
+                }
+            }
+        }
+
         // 2. QSA Forward + Backward (`batch=2, hq=2` exercising nonzero ctaid.y and ctaid.z,
         // packed doc_ids, sinks + `d_sinks`, softcap, causal mask, GQA 2:1, asymmetric MLA 16/8).
         let q_batch = 2usize;
@@ -5363,7 +5416,8 @@ mod tests {
                 assert_eq!(sp_plan.uses_tensor_core, want_tc, "{label}: split uses_tc");
                 assert_eq!(mg_plan.block_kv, sp_plan.block_kv, "{label}: merge block_kv mismatch");
                 assert_eq!(mg_plan.kv_splits, sp_plan.kv_splits, "{label}: merge kv_splits mismatch");
-                assert!(!mg_plan.uses_tensor_core && mg_plan.smem_bytes == 256 && mg_plan.tmem_columns == 0);
+                assert!(!mg_plan.uses_tensor_core && mg_plan.tmem_columns == 0);
+                assert_eq!(mg_plan.smem_bytes, 4 * mg_plan.kv_splits);
 
                 let sk = emit_flash_decode_split_kv_ptx_with_facts(
                     FlashDecodeSpec { target_sm: facts_in.target_sm, io_dtype: ReductionIoDType::Bf16, req: sp_req, kv_head_major_pages: false },

@@ -75,6 +75,7 @@ pub fn gemm(target_sm: TargetSm, [m, n, k]: [u64; 3]) -> GeneratedKernel {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         },
         b_kn: false,
         epilogue_scales: GemmEpilogueScales::default(),

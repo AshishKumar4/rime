@@ -314,14 +314,16 @@ def guarantees : List Guarantee := [
     trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ [`core.num.I64.saturating_mul,
       `core.num.I64.unsigned_abs] },
   { entry := `rime_facts.work.spans_price, proof := `Rime.Facts.spans_price_spec
-    domain := "every blocks, each, programs: u64 with blocks + each in u64, and wave_size, count: NonZeroU64"
+    domain := "every blocks, each, joined, programs: u64 and wave_size, count: NonZeroU64 with blocks + each + \
+      count in u64"
     trusts := readsNonZeroU64 },
   { entry := `rime_facts.work.waved_spans, proof := `Rime.Facts.waved_spans_spec
-    domain := "every blocks, each, programs, fewest: u64 with blocks + each in u64, and wave_size: NonZeroU64"
+    domain := "every blocks, each, joined, programs, fewest: u64 with blocks + each + max(fewest, 1, blocks) in \
+      u64, and wave_size: NonZeroU64"
     trusts := readsNonZeroU64 ++ [`clamped_ne_zero, `core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
       `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add] },
   { entry := `rime_facts.work.split_parts, proof := `Rime.Facts.split_parts_spec
-    domain := "every outputs: u64 and steps, output_steps, wave: u32"
+    domain := "every outputs: u64 and steps, output_steps, joined, wave: u32"
     trusts := splitParts },
   -- Dtype containment: a cast `lossless_in` admits loses no value.
   { entry := `rime_facts.op_work.DtypeInfo.lossless_in, proof := `Rime.Facts.lossless_in_sound

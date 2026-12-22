@@ -27,7 +27,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::hooks::{emit_gelu_f32, emit_round_to_io_f32};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
-    GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan,
+    GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, PARTS_MERGED_AT_ONCE, derive_gemm_plan,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
@@ -51,8 +51,6 @@ pub struct SplitKGemvSpec {
     /// When true, rounds FP32 dot sums to `io_dtype` (BF16/F16) before gated activation
     /// (`SwigluPacked`/`GegluPacked`), preserving exact reference compute-dtype rounding points.
     pub round_pre_act: bool,
-    /// Optional explicit split-K override (`0` = derived from the device and the shape).
-    pub requested_splits: u32,
 }
 
 fn gemv_output_mask(out: GemmOutputDType) -> u16 {
@@ -296,7 +294,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let paired = req.epilogue.is_gated_packed();
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
-    let splits = if spec.requested_splits > 0 { spec.requested_splits } else { plan.splits };
+    let splits = plan.splits;
     let fused_epilogue = splits == 1;
     let block_k = plan.tile_k;
     let block_n = plan.tile_n; // 16
@@ -615,19 +613,21 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         body.push("mov.u32 %r_src_row, %r_m;".into());
     }
 
-    // Compute exact split-K range `[k_start, k_end)`.
+    // The steps `[k_start, k_end)` of this part: the first `ksteps % splits` parts take one more than the others.
     body.push(format!("add.u32 %r_ksteps, %r_K, {};", block_k - 1));
     body.push(format!("div.u32 %r_ksteps, %r_ksteps, {block_k};"));
     if splits == 1 {
         body.push("mov.u32 %r_ks, 0;".into());
         body.push("mov.u32 %r_ke, %r_K;".into());
     } else {
-        body.push("mul.lo.u32 %r_tmp, %r_sp, %r_ksteps;".into());
-        body.push(format!("div.u32 %r_ks, %r_tmp, {splits};"));
+        body.push(format!("div.u32 %r_tmp, %r_ksteps, {splits};"));
+        body.push(format!("rem.u32 %r_ke, %r_ksteps, {splits};"));
+        body.push("setp.lt.u32 %p_low, %r_sp, %r_ke;".into());
+        body.push("min.u32 %r_ke, %r_sp, %r_ke;".into());
+        body.push("mad.lo.u32 %r_ks, %r_sp, %r_tmp, %r_ke;".into());
+        body.push("add.u32 %r_ke, %r_ks, %r_tmp;".into());
+        body.push("@%p_low add.u32 %r_ke, %r_ke, 1;".into());
         body.push(format!("mul.lo.u32 %r_ks, %r_ks, {block_k};"));
-        body.push("add.u32 %r_tmp, %r_sp, 1;".into());
-        body.push("mul.lo.u32 %r_tmp, %r_tmp, %r_ksteps;".into());
-        body.push(format!("div.u32 %r_ke, %r_tmp, {splits};"));
         body.push(format!("mul.lo.u32 %r_ke, %r_ke, {block_k};"));
         body.push("min.u32 %r_ks, %r_ks, %r_K;".into());
         body.push("min.u32 %r_ke, %r_ke, %r_K;".into());
@@ -876,7 +876,19 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     let res_ptr = (fused_epilogue && req.epilogue.has_residual()).then_some("%rd_res");
     let acc_in_ptr = (fused_epilogue && req.accumulate).then_some("%rd_acc_in");
 
-    // The results of `splits` parts lie side by side as FP32: `[M_out, splits, out_n]`.
+    // The results of `splits` parts lie side by side as FP32, `[M_out, splits, out_n]`, or with both halves of a gated
+    // one `[M_out, splits, 2, out_n]`: `N` for each part.
+    let part_at = |body: &mut Vec<String>, column: &str| {
+        body.push(format!("mul.wide.u32 %rd_off, %r_m, {splits};"));
+        body.push("cvt.u64.u32 %rd_ptr, %r_sp;".into());
+        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+        body.push("cvt.u64.u32 %rd_ptr, %r_N;".into());
+        body.push("mul.lo.u64 %rd_off, %rd_off, %rd_ptr;".into());
+        body.push(format!("cvt.u64.u32 %rd_ptr, {column};"));
+        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+        body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+    };
     let in_fours = !paired && (splits > 1 || matches!(req.output_dtype, GemmOutputDType::F32));
     for c in 0..cols_per_thread {
         body.push(format!("@!%p_c{c} bra L_ST_{c};"));
@@ -951,14 +963,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
                 }
             }
         } else if paired {
-            // Layout: `[M_out, splits, 2, out_n]` FP32.
-            body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
-            body.push("shl.b32 %r_tmp, %r_tmp, 1;".into());
-            body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
-            body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
-            body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-            body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-            body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+            part_at(&mut body, "%r_col");
             body.push(format!("st.global.f32 [%rd_ptr], %f_g{c};"));
             body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
@@ -969,12 +974,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
 
     if in_fours {
         body.push("@!%p_c0 bra L_EXIT;".into());
-        body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
-        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_cbase;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+        part_at(&mut body, "%r_cbase");
         body.push("@!%p_c3 bra L_ONE_BY_ONE;".into());
         emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", "L_ONE_BY_ONE");
         let four = ["%f_g0", "%f_g1", "%f_g2", "%f_g3"];
@@ -1131,14 +1131,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let paired = req.epilogue.is_gated_packed();
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
-    let splits = if spec.requested_splits > 0 {
-        if spec.requested_splits < 2 {
-            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-        }
-        spec.requested_splits
-    } else {
-        plan.splits.max(2)
-    };
+    let splits = plan.splits;
     let threads = plan.threads_per_block; // 128
 
     let legalize_req = IsaRequest {
@@ -1336,37 +1329,35 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     if paired {
         body.push("mov.f32 %f_u, 0f00000000;".into());
     }
-    body.push("mov.u32 %r_sp, 0;".into());
-    body.push("L_SP:".into());
-    body.push(format!("setp.ge.u32 %p_done, %r_sp, {splits};"));
-    body.push("@%p_done bra L_SP_END;".into());
-    if paired {
-        body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
-        body.push("shl.b32 %r_tmp, %r_tmp, 1;".into());
-        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_part, %rd_off;".into());
-        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
-        body.push("add.f32 %f_g, %f_g, %f_v;".into());
-        body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
-        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
-        body.push("add.f32 %f_u, %f_u, %f_v;".into());
-    } else {
-        body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
-        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_part, %rd_off;".into());
-        body.push("ld.global.f32 %f_v, [%rd_ptr];".into());
-        body.push("add.f32 %f_g, %f_g, %f_v;".into());
+    // An element's parts lie rows of `out_n` apart, or two for the halves of a gated one, and are added in their order.
+    let halves = if paired { 2 } else { 1 };
+    body.push(format!("mul.wide.u32 %rd_ptr, %r_m, {};", splits * halves));
+    body.push("cvt.u64.u32 %rd_row, %r_ldo;".into());
+    body.push("mul.lo.u64 %rd_ptr, %rd_ptr, %rd_row;".into());
+    body.push("cvt.u64.u32 %rd_off, %r_col;".into());
+    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+    body.push("shl.b64 %rd_ptr, %rd_ptr, 2;".into());
+    body.push("add.u64 %rd_ptr, %rd_part, %rd_ptr;".into());
+    body.push("shl.b64 %rd_row, %rd_row, 2;".into());
+    let add_parts = |body: &mut Vec<String>, parts: u32| {
+        for i in 0..parts * halves {
+            body.push(format!("ld.global.f32 %f_v{i}, [%rd_ptr];"));
+            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_row;".into());
+        }
+        for i in 0..parts * halves {
+            let sum = if paired && i % 2 == 1 { "%f_u" } else { "%f_g" };
+            body.push(format!("add.f32 {sum}, {sum}, %f_v{i};"));
+        }
+    };
+    if splits >= PARTS_MERGED_AT_ONCE {
+        body.push("mov.u32 %r_sp, 0;".into());
+        body.push("L_SP:".into());
+        add_parts(&mut body, PARTS_MERGED_AT_ONCE);
+        body.push("add.u32 %r_sp, %r_sp, 1;".into());
+        body.push(format!("setp.lt.u32 %p_more, %r_sp, {};", splits / PARTS_MERGED_AT_ONCE));
+        body.push("@%p_more bra L_SP;".into());
     }
-    body.push("add.u32 %r_sp, %r_sp, 1;".into());
-    body.push("bra L_SP;".into());
-    body.push("L_SP_END:".into());
+    add_parts(&mut body, splits % PARTS_MERGED_AT_ONCE);
 
     if paired {
         if spec.round_pre_act {
@@ -1421,7 +1412,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     body.push("ret;".into());
 
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_dropped", "%p_sig_zero"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_more", "%p_dropped", "%p_sig_zero"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
@@ -1431,12 +1422,16 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         ),
         PtxRegDecl::named(
             PtxType::U64,
-            &["%rd_part", "%rd_routes", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_off", "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr"],
+            &["%rd_part", "%rd_routes", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_off", "%rd_ptr", "%rd_row", "%rd_ep_off", "%rd_ep_ptr"],
         ),
+        PtxRegDecl::Named {
+            ty: PtxType::F32,
+            names: (0..halves * PARTS_MERGED_AT_ONCE).map(|i| format!("%f_v{i}")).collect(),
+        },
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_g", "%f_u", "%f_v", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
+                "%f_g", "%f_u", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
                 "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
