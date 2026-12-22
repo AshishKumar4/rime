@@ -134,6 +134,9 @@ impl Stage4RecurrenceKind {
 pub struct StagedStepExtra {
     pub state_dtype: ReductionIoDType,
     pub hist_dtype: ReductionIoDType,
+    pub taps_dtype: ReductionIoDType,
+    pub cbias_dtype: ReductionIoDType,
+    pub out_weight_dtype: ReductionIoDType,
     pub key_heads: u32,
     pub conv_order: ConvChannelOrder,
     pub has_active: bool,
@@ -363,6 +366,9 @@ impl Stage4RecurrencePlan {
                         io_dtype: self.io_dtype,
                         state_dtype: st.state_dtype,
                         hist_dtype: st.hist_dtype,
+                        taps_dtype: st.taps_dtype,
+                        cbias_dtype: st.cbias_dtype,
+                        out_weight_dtype: st.out_weight_dtype,
                         req,
                         key_heads: st.key_heads,
                         conv_order: st.conv_order,
@@ -449,7 +455,11 @@ impl Stage4RecurrencePlan {
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
         if matches!(self.kind, Stage4RecurrenceKind::RecurrentStep) {
-            out.push(u8::from(self.has_active));
+            // Preserve ABI v3 wire compatibility for unmasked `RecurrentStep` plans (absent trailer
+            // means `has_active = false`); append `1u8` only when `has_active = true`.
+            if self.has_active {
+                out.push(1u8);
+            }
         } else if matches!(
             self.kind,
             Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
@@ -462,6 +472,9 @@ impl Stage4RecurrencePlan {
             })?;
             out.push(io_dtype_to_u8(st.state_dtype));
             out.push(io_dtype_to_u8(st.hist_dtype));
+            out.push(io_dtype_to_u8(st.taps_dtype));
+            out.push(io_dtype_to_u8(st.cbias_dtype));
+            out.push(io_dtype_to_u8(st.out_weight_dtype));
             out.extend_from_slice(&st.key_heads.to_le_bytes());
             out.push(conv_order_to_u8(st.conv_order));
             let flags = u8::from(st.has_active)
@@ -505,7 +518,18 @@ impl Stage4RecurrencePlan {
             kind,
             Stage4RecurrenceKind::RecurrentStep
         ) {
-            (cur.read_bool()?, 0, 0, None)
+            let act = if cur.remaining() > 0 {
+                let b = cur.read_bool()?;
+                if !b {
+                    return Err(XlaError::Wire(
+                        "non-canonical false has_active trailer in RecurrentStep RXR4 plan".into(),
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            (act, 0, 0, None)
         } else if matches!(
             kind,
             Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
@@ -514,6 +538,9 @@ impl Stage4RecurrencePlan {
         } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let state_dtype = io_dtype_from_u8(cur.read_u8()?)?;
             let hist_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+            let taps_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+            let cbias_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+            let out_weight_dtype = io_dtype_from_u8(cur.read_u8()?)?;
             let key_heads = cur.read_u32()?;
             let conv_order = conv_order_from_u8(cur.read_u8()?)?;
             let flags = cur.read_u8()?;
@@ -531,6 +558,9 @@ impl Stage4RecurrencePlan {
                 Some(StagedStepExtra {
                     state_dtype,
                     hist_dtype,
+                    taps_dtype,
+                    cbias_dtype,
+                    out_weight_dtype,
                     key_heads,
                     conv_order,
                     has_active: (flags & 1) != 0,
@@ -704,8 +734,7 @@ fn build_recurrence_plan(
             let has_skip = attrs.take_bool("has_skip", false)?;
             let has_active = attrs.take_bool("has_active", false)?;
             let qk_l2norm = attrs.take_bool("qk_l2norm", false)?;
-            let q_scale = attrs.take_f32("q_scale", 1.0)?;
-            let q_scale_bits = if q_scale == 1.0 { 0u32 } else { q_scale.to_bits() };
+            let q_scale_bits = attrs.take_f32("q_scale", 1.0)?.to_bits();
             let has_gated_rmsnorm = attrs.take_bool("has_gated_rmsnorm", false)?;
             let gate_first = attrs.take_bool("gate_first", false)?;
             let norm_eps_bits = attrs.take_f32("norm_eps", 1e-6)?.to_bits();
@@ -750,6 +779,49 @@ fn build_recurrence_plan(
                     return Ok(Err("unsupported held_in dtype for rime.recurrence_step_staged".into()));
                 };
                 hd
+            } else {
+                io_dtype
+            };
+            let parse_weight_dtype = |idx: usize, name: &str| -> Result<ReductionIoDType, String> {
+                let Some(dt) = req.operands.get(idx).and_then(|t| wire_dtype_to_io_dtype(t.dtype))
+                else {
+                    return Err(format!("unsupported {name} dtype for rime.recurrence_step_staged"));
+                };
+                if dt != io_dtype && !matches!(dt, ReductionIoDType::F32) {
+                    return Err(format!(
+                        "{name} dtype must match io_dtype or F32 for rime.recurrence_step_staged"
+                    ));
+                }
+                Ok(dt)
+            };
+            let taps_dtype = if has_conv {
+                match parse_weight_dtype(2, "taps") {
+                    Ok(dt) => dt,
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            } else {
+                io_dtype
+            };
+            let cbias_dtype = if has_conv && has_bias {
+                match parse_weight_dtype(3, "conv_bias") {
+                    Ok(dt) => dt,
+                    Err(reason) => return Ok(Err(reason)),
+                }
+            } else {
+                io_dtype
+            };
+            let ow_idx = state_idx
+                + 1
+                + usize::from(!matches!(decay, DecayKind::None))
+                + usize::from(delta_rule)
+                + usize::from(has_skip)
+                + usize::from(has_active)
+                + 1;
+            let out_weight_dtype = if has_gated_rmsnorm {
+                match parse_weight_dtype(ow_idx, "out_weight") {
+                    Ok(dt) => dt,
+                    Err(reason) => return Ok(Err(reason)),
+                }
             } else {
                 io_dtype
             };
@@ -802,6 +874,9 @@ fn build_recurrence_plan(
                 staged: Some(StagedStepExtra {
                     state_dtype,
                     hist_dtype,
+                    taps_dtype,
+                    cbias_dtype,
+                    out_weight_dtype,
                     key_heads,
                     conv_order,
                     has_active,
@@ -1609,14 +1684,14 @@ mod tests {
             operands: vec![
                 tensor(Dtype::Bf16, &[2, 4, staged_c]), // token [B, S, C]
                 tensor(Dtype::Bf16, &[2, 3, staged_c]), // held_in [B, K-1, C]
-                tensor(Dtype::Bf16, &[staged_c, 4]),    // taps [C, K]
-                tensor(Dtype::Bf16, &[staged_c]),       // conv_bias [C]
+                tensor(Dtype::F32, &[staged_c, 4]),     // taps [C, K] (mixed F32 weights)
+                tensor(Dtype::F32, &[staged_c]),        // conv_bias [C] (mixed F32 bias)
                 tensor(Dtype::Bf16, &[2, 4, 128, 128]), // state_in [B, Hv, Dk, Dv]
                 tensor(Dtype::F32, &[2, 4, 4]),         // log_g [B, S, Hv]
                 tensor(Dtype::F32, &[2, 4, 4]),         // beta [B, S, Hv]
                 tensor(Dtype::S32, &[2, 4]),            // active [B, S]
                 tensor(Dtype::Bf16, &[2, 4, 4, 128]),   // z [B, S, Hv, Dv]
-                tensor(Dtype::Bf16, &[128]),            // out_weight [Dv]
+                tensor(Dtype::F32, &[128]),             // out_weight [Dv] (mixed F32 norm weight)
             ],
             results: vec![
                 tensor(Dtype::Bf16, &[2, 4, 4, 128]),      // out [B, S, Hv, Dv]
@@ -1684,5 +1759,14 @@ mod tests {
         let act_compiled = compile_planned(&act_step_req, &act_plan);
         assert!(act_compiled.entry_symbol.contains("_act"));
         assert_eq!(act_compiled.grid_dims, [8, 1, 1]);
+
+        // Legacy ABI v3 unmasked RecurrentStep RXR4 plans end immediately after `sm_count` with
+        // no `has_active` trailer byte; verify both round-trip and legacy decoding.
+        let mut unmasked_plan = decoded_act.clone();
+        unmasked_plan.has_active = false;
+        let legacy_bytes = unmasked_plan.encode().unwrap();
+        assert_eq!(legacy_bytes.len() + 1, act_plan.backend_config.len());
+        let decoded_legacy = Stage4RecurrencePlan::decode(&legacy_bytes).unwrap();
+        assert!(!decoded_legacy.has_active);
     }
 }

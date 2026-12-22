@@ -2811,11 +2811,20 @@ pub(crate) fn emit_tgmm_tile_header(
     body.push("mov.u32 %r_sstart, %r_gstart;".into());
     body.push("mov.u32 %r_send, %r_gend;".into());
     if align_split_to > 1 {
-        let mask = !(align_split_to - 1);
         body.push("setp.lt.u32 %p_k_in, %r_gstart, %r_gend;".into());
-        body.push(format!("and.b32 %r_glen, %r_gstart, 0x{mask:08X};"));
-        body.push(format!("add.u32 %r_sp_sz, %r_gend, {};", align_split_to - 1));
-        body.push(format!("and.b32 %r_sp_sz, %r_sp_sz, 0x{mask:08X};"));
+        if align_split_to.is_power_of_two() {
+            let mask = !(align_split_to - 1);
+            body.push(format!("and.b32 %r_glen, %r_gstart, 0x{mask:08X};"));
+            body.push(format!("add.u32 %r_sp_sz, %r_gend, {};", align_split_to - 1));
+            body.push(format!("and.b32 %r_sp_sz, %r_sp_sz, 0x{mask:08X};"));
+        } else {
+            body.push(format!("div.u32 %r_glen, %r_gstart, {align_split_to};"));
+            body.push(format!("mul.lo.u32 %r_glen, %r_glen, {align_split_to};"));
+            body.push("sub.u32 %r_sp_sz, %r_gend, 1;".into());
+            body.push(format!("div.u32 %r_sp_sz, %r_sp_sz, {align_split_to};"));
+            body.push("add.u32 %r_sp_sz, %r_sp_sz, 1;".into());
+            body.push(format!("mul.lo.u32 %r_sp_sz, %r_sp_sz, {align_split_to};"));
+        }
         body.push("selp.u32 %r_sstart, %r_glen, %r_gstart, %p_k_in;".into());
         body.push("selp.u32 %r_send, %r_sp_sz, %r_gstart, %p_k_in;".into());
         if blk_shift > 0 {

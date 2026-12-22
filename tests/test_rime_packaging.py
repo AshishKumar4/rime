@@ -212,6 +212,56 @@ def _build_synthetic_elf64_obj(
     return ehdr + bytes(strtab) + bytes(symtab) + shdrs
 
 
+def _build_synthetic_elf64_cdylib(
+    *,
+    e_machine: int = 62,
+    soname: bytes = b"librime_xla.so",
+    syms: tuple[bytes, ...] = (
+        b"rime_xla_abi_version",
+        b"rime_xla_plan_region",
+        b"rime_xla_compile_kernel",
+        b"rime_xla_free_buf",
+    ),
+) -> bytes:
+    """Builds a minimal ELF64 `ET_DYN` shared object with `.text`, `.dynstr`, `.dynsym`, and
+    `.dynamic` (`DT_SONAME`), exercising `verify_xla_cdylib` across host platforms."""
+    dynstr = bytearray(b"\x00")
+    soname_off = len(dynstr)
+    dynstr.extend(soname + b"\x00")
+    dynsym = bytearray(24)  # null symbol 0
+    for name in syms:
+        name_off = len(dynstr)
+        dynstr.extend(name + b"\x00")
+        dynsym.extend(struct.pack("<IBBHQQ", name_off, (1 << 4) | 2, 0, 1, 0, 4))
+    dynamic = struct.pack("<qQ", 14, soname_off) + struct.pack("<qQ", 0, 0)
+    dynstr_off = 64
+    dynsym_off = dynstr_off + len(dynstr)
+    dynamic_off = dynsym_off + len(dynsym)
+    shoff = dynamic_off + len(dynamic)
+    shdrs = (
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)  # 0: SHT_NULL
+        + struct.pack("<IIQQQQIIQQ", 0, 1, 0x6, 0, 64, 4, 0, 0, 4, 0)  # 1: .text
+        + struct.pack("<IIQQQQIIQQ", 0, 3, 0x2, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)  # 2: .dynstr
+        + struct.pack("<IIQQQQIIQQ", 0, 11, 0x2, 0, dynsym_off, len(dynsym), 2, 1, 8, 24)  # 3: .dynsym
+        + struct.pack("<IIQQQQIIQQ", 0, 6, 0x3, 0, dynamic_off, len(dynamic), 2, 0, 8, 16)  # 4: .dynamic
+    )
+    ehdr = (
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        + struct.pack("<HHIQQQIHHHHHH", 3, e_machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 0)
+    )
+    return ehdr + bytes(dynstr) + bytes(dynsym) + dynamic + shdrs
+
+
+def _host_xla_cdylib_args(tmp_path: Path) -> list[str]:
+    if sys.platform != "linux":
+        return []
+    e_machine = 62 if platform.machine().lower() in ("x86_64", "amd64") else 183
+    so_path = tmp_path / f"synth_librime_xla_{e_machine}.so"
+    if not so_path.is_file():
+        so_path.write_bytes(_build_synthetic_elf64_cdylib(e_machine=e_machine))
+    return ["--prebuilt-xla-lib", str(so_path)]
+
+
 def _build_ar_member(name: str, body: bytes) -> bytes:
     raw = name.encode("ascii")
     if len(raw) > 16 or "/" in name:
@@ -447,24 +497,25 @@ def _assert_wheel_isolated_and_coexistence_pickle(
 
 
 def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) -> None:
+    xla_args = _host_xla_cdylib_args(tmp_path)
     bogus = tmp_path / "bogus.so"
     bogus.write_bytes(b"not-an-elf-or-macho-or-pe")
     rc, _, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_ext"),
-        "--prebuilt-ext", str(bogus), check=False,
+        "--prebuilt-ext", str(bogus), *xla_args, check=False,
     )
     assert rc != 0
 
     # PEP 440 normalization: local `+` tags and Cargo prereleases succeed; invalid fails.
     rc_badv, _, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_ver"),
-        "--prebuilt-ext", str(ext_path), "--version", "0.1.0-bad-ver", check=False,
+        "--prebuilt-ext", str(ext_path), *xla_args, "--version", "0.1.0-bad-ver", check=False,
     )
     assert rc_badv != 0
     for raw_v, norm_v in (("0.1.0+cu13", "0.1.0+cu13"), ("0.2.0-rc.1+cu13", "0.2.0rc1+cu13")):
         _, w_v, _ = _run_release(
             "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"v_{norm_v}"),
-            "--prebuilt-ext", str(ext_path), "--version", raw_v,
+            "--prebuilt-ext", str(ext_path), *xla_args, "--version", raw_v,
         )
         whl_v = Path(w_v["wheel"])
         assert len(whl_v.stem.split("-")) == 5 and whl_v.name.startswith(f"rime-{norm_v}-cp312-abi3-")
@@ -596,9 +647,19 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
             _build_synthetic_elf64_obj(syms=tuple((n, 2, 1) for n in elf_names)),
         )
     )
+    good_elf_so = tmp_path / "good_elf_x86_64.so"
+    good_elf_so.write_bytes(_build_synthetic_elf64_cdylib(e_machine=62))
+    # Linux xla-archive with `--prebuilt-lib` MUST require `--prebuilt-xla-lib` (never silently omit).
+    rc_missing_so, _, err_missing_so = _run_release(
+        "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "elf_ar_no_so"),
+        "--prebuilt-lib", str(good_elf_ar), "--target-triple", "x86_64-unknown-linux-gnu",
+        check=False,
+    )
+    assert rc_missing_so != 0 and "requires --prebuilt-xla-lib" in err_missing_so
     _, a_elf, _ = _run_release(
         "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "elf_ar_ok"),
-        "--prebuilt-lib", str(good_elf_ar), "--target-triple", "x86_64-unknown-linux-gnu",
+        "--prebuilt-lib", str(good_elf_ar), "--prebuilt-xla-lib", str(good_elf_so),
+        "--target-triple", "x86_64-unknown-linux-gnu",
     )
     assert Path(a_elf["archive"]).is_file()
     for label, bad_syms in (
@@ -611,7 +672,8 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
         )
         rc_ear, _, _ = _run_release(
             "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / f"elf_ar_{label}"),
-            "--prebuilt-lib", str(bad_elf_ar), "--target-triple", "x86_64-unknown-linux-gnu", check=False,
+            "--prebuilt-lib", str(bad_elf_ar), "--prebuilt-xla-lib", str(good_elf_so),
+            "--target-triple", "x86_64-unknown-linux-gnu", check=False,
         )
         assert rc_ear != 0
 
@@ -619,11 +681,17 @@ def _assert_cross_format_and_version_validation(ext_path: Path, tmp_path: Path) 
 def _assert_linux_manylinux_auditwheel_policies(ext_path: Path, tmp_path: Path) -> None:
     if sys.platform != "linux":
         return
+    xla_args = _host_xla_cdylib_args(tmp_path)
+    rc_no_xla, _, err_no_xla = _run_release(
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "missing_xla_so"),
+        "--prebuilt-ext", str(ext_path), check=False,
+    )
+    assert rc_no_xla != 0 and "requires --prebuilt-xla-lib" in err_no_xla
     arch = "x86_64" if platform.machine().lower() in ("x86_64", "amd64") else "aarch64"
     wrong_arch = "linux_aarch64" if arch == "x86_64" else "linux_x86_64"
     rc_arch, _, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "bad_arch"),
-        "--prebuilt-ext", str(ext_path), "--platform-tag", wrong_arch, check=False,
+        "--prebuilt-ext", str(ext_path), *xla_args, "--platform-tag", wrong_arch, check=False,
     )
     assert rc_arch != 0
 
@@ -641,7 +709,7 @@ def _assert_linux_manylinux_auditwheel_policies(ext_path: Path, tmp_path: Path) 
     no_aw_out = tmp_path / "no_auditwheel"
     rc_no_aw, _, err_no_aw = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(no_aw_out),
-        "--prebuilt-ext", str(ext_path), "--glibc", "2.28", check=False,
+        "--prebuilt-ext", str(ext_path), *xla_args, "--glibc", "2.28", check=False,
         env={**os.environ, "PATH": "", "PYTHONPATH": str(no_aw_site)},
     )
     assert rc_no_aw != 0 and "requires auditwheel" in err_no_aw and not list(no_aw_out.glob("*.whl"))
@@ -661,12 +729,12 @@ def _assert_linux_manylinux_auditwheel_policies(ext_path: Path, tmp_path: Path) 
     pkg_env = {**os.environ, "PATH": "", "PYTHONPATH": str(pkg_aw)}
     rc_pkg_bad, _, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "pkg_aw_bad"),
-        "--prebuilt-ext", str(ext_path), "--glibc", "2.17", check=False, env=pkg_env,
+        "--prebuilt-ext", str(ext_path), *xla_args, "--glibc", "2.17", check=False, env=pkg_env,
     )
     assert rc_pkg_bad != 0 and not list((tmp_path / "pkg_aw_bad").glob("*.whl"))
     rc_pkg_ok, _, _ = _run_release(
         "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "pkg_aw_ok"),
-        "--prebuilt-ext", str(ext_path), "--glibc", "2.28", check=False, env=pkg_env,
+        "--prebuilt-ext", str(ext_path), *xla_args, "--glibc", "2.28", check=False, env=pkg_env,
     )
     assert rc_pkg_ok == 0 and len(list((tmp_path / "pkg_aw_ok").glob("*.whl"))) == 1
 
@@ -689,7 +757,7 @@ def _assert_linux_manylinux_auditwheel_policies(ext_path: Path, tmp_path: Path) 
         out_dir = tmp_path / f"aw_out_{overall}_{claim}"
         rc_aw, _, _ = _run_release(
             "wheel", "--repo-root", str(ROOT), "--out-dir", str(out_dir),
-            "--prebuilt-ext", str(ext_path), "--glibc", claim,
+            "--prebuilt-ext", str(ext_path), *xla_args, "--glibc", claim,
             check=False, env={**os.environ, "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"},
         )
         if expect_ok:
@@ -707,12 +775,15 @@ def test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without
     PEP 440 local/prerelease normalization, cross-format PE/Mach-O validation, and auditwheel
     near-boundary manylinux policy enforcement."""
     ext_path = _live_extension_path(tmp_path)
+    xla_args = _host_xla_cdylib_args(tmp_path)
 
     _, w1, _ = _run_release(
-        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w1"), "--prebuilt-ext", str(ext_path)
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w1"),
+        "--prebuilt-ext", str(ext_path), *xla_args,
     )
     _, w2, _ = _run_release(
-        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w2"), "--prebuilt-ext", str(ext_path)
+        "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w2"),
+        "--prebuilt-ext", str(ext_path), *xla_args,
     )
     wheel1, wheel2 = Path(w1["wheel"]), Path(w2["wheel"])
     assert wheel1.name == wheel2.name and w1["sha256"] == w2["sha256"]
@@ -863,7 +934,7 @@ def test_rime_xla_bzlmod_archive_packages_and_links_cleanly(tmp_path: Path) -> N
     orig_sri = (arch1.parent / f"{arch1.name}.sri").read_bytes()
     rc_bad, _, _ = _run_release(
         "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(arch1.parent),
-        "--prebuilt-lib", str(bad_stub), "--smoke-link", check=False,
+        "--prebuilt-lib", str(bad_stub), *extra_xla_args, "--smoke-link", check=False,
     )
     assert rc_bad != 0
     assert arch1.read_bytes() == orig_arch
