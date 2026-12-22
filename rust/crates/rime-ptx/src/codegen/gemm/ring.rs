@@ -301,26 +301,7 @@ pub(crate) fn emit_coalesced_row_stores(
         };
         let elems_per_v4: u32 = 16 / elem_bytes;
         let n_v4 = n / elems_per_v4;
-
-        body.push(format!("add.u32 %r_tmp, {col_base_reg}, {n};"));
-        body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
-        body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
-        body.push(format!("@!%p_store bra L_V4S_{tag};"));
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if elem_bytes == 4 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        } else {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
-        }
-        body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-        body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
-        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
-        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-        body.push(format!("@!%p_col_ok bra L_V4S_{tag};"));
-
-        for v in 0..n_v4 {
+        let emit_v4_group = |body: &mut Vec<String>, v: u32| {
             let byte_off = v * 16;
             let dst = if byte_off == 0 {
                 "[%rd_ep_ptr]".to_string()
@@ -333,7 +314,7 @@ pub(crate) fn emit_coalesced_row_stores(
                     "red.global.add.v4.f32 {dst}, {{{},{},{},{}}};",
                     regs[b], regs[b + 1], regs[b + 2], regs[b + 3]
                 ));
-                continue;
+                return;
             }
             match out_dtype {
                 GemmOutputDType::F32 => {
@@ -364,9 +345,74 @@ pub(crate) fn emit_coalesced_row_stores(
                 }
                 _ => unreachable!(),
             }
+        };
+        let emit_scalar_elem = |body: &mut Vec<String>, i: usize, s_tag: &str| {
+            let reg = &regs[i];
+            body.push(format!("add.u32 %r_c1, {col_base_reg}, {i};"));
+            body.push(format!("setp.lt.u32 %p_col_ok, %r_c1, {ldo_reg};"));
+            body.push(format!("@!%p_col_ok bra {s_tag};"));
+            if dense_split_k {
+                body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
+                body.push("cvt.u64.u32 %rd_ep_ptr, %r_c1;".into());
+                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+                body.push(format!("red.global.add.f32 [%rd_ep_ptr], {reg};"));
+            } else {
+                emit_epilogue_store_f32(body, reg, out_dtype, out_ptr, row_reg, "%r_c1", ldo_reg);
+            }
+            body.push(format!("{s_tag}:"));
+        };
+
+        body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
+        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        if elem_bytes == 4 {
+            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        } else {
+            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
+        }
+        body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+        body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
+        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+        body.push("setp.eq.u32 %p_store, %r_tmp, 0;".into());
+        body.push(format!("@!%p_store bra L_V4U_{tag};"));
+
+        body.push(format!("add.u32 %r_tmp, {col_base_reg}, {n};"));
+        body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+        body.push(format!("@!%p_col_ok bra L_V4P_{tag};"));
+        for v in 0..n_v4 {
+            emit_v4_group(body, v);
         }
         body.push(format!("bra L_V4D_{tag};"));
-        body.push(format!("L_V4S_{tag}:"));
+
+        // 16B-aligned boundary tile (`col_base + n > ldo`): vectorize every full 16B group
+        // before falling back to scalar only for the final `< 16B` tail.
+        body.push(format!("L_V4P_{tag}:"));
+        for v in 0..n_v4 {
+            let end_col = (v + 1) * elems_per_v4;
+            body.push(format!("add.u32 %r_tmp, {col_base_reg}, {end_col};"));
+            body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+            body.push(format!("@!%p_col_ok bra L_V4PT_{tag}_{v};"));
+            emit_v4_group(body, v);
+            body.push(format!("bra L_V4PN_{tag}_{v};"));
+            body.push(format!("L_V4PT_{tag}_{v}:"));
+            let b = (v * elems_per_v4) as usize;
+            for k in 0..(elems_per_v4 as usize) {
+                emit_scalar_elem(body, b + k, &format!("L_V4PE_{tag}_{v}_{k}"));
+            }
+            body.push(format!("bra L_V4D_{tag};"));
+            body.push(format!("L_V4PN_{tag}_{v}:"));
+        }
+        body.push(format!("bra L_V4D_{tag};"));
+
+        body.push(format!("L_V4U_{tag}:"));
+        for i in 0..regs.len() {
+            emit_scalar_elem(body, i, &format!("L_V4UE_{tag}_{i}"));
+        }
+        body.push(format!("L_V4D_{tag}:"));
+        return;
     }
 
     for (i, reg) in regs.iter().enumerate() {
@@ -385,9 +431,6 @@ pub(crate) fn emit_coalesced_row_stores(
             emit_epilogue_store_f32(body, reg, out_dtype, out_ptr, row_reg, "%r_c1", ldo_reg);
         }
         body.push(format!("L_V4E_{tag}_{i}:"));
-    }
-    if can_vec4 {
-        body.push(format!("L_V4D_{tag}:"));
     }
 }
 
@@ -1793,6 +1836,11 @@ fn build_ws_tcgen05_kernel(
                 .into(),
         );
         body.push("@!%p_wait bra L_MMA_SPIN_PF;".into());
+    }
+    if aux_uses_cp {
+        // `cp.async.mbarrier.arrive` completes generic-proxy writes asynchronously; bridge
+        // generic -> async proxy on the consumer before issuing `tcgen05.mma`.
+        body.push("fence.proxy.async.shared::cta;".into());
     }
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));

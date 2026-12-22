@@ -1274,14 +1274,17 @@ fn tma_swizzle_addr(swz_mode: u64, addr: usize) -> usize {
     addr ^ (((addr >> 7) & mask) << 4)
 }
 
-/// `tile` as a tensor map with `swizzle` stores it: the row of each 8 selects how the 16-byte columns are
-/// exchanged.
-fn swizzled(tile: Vec<u8>, swizzle: TmaSwizzle) -> Vec<u8> {
+/// `tile` as a tensor map with `swizzle` stores it at SMEM address `base`: CuTe `Swizzle<B,4,3>`
+/// XORs bits `[9:7]` of the absolute SMEM address (`base + at`), matching hardware TMA and
+/// `tma_swizzle_addr` even when a sub-tile (e.g. SwiGLU up-half at `box_rows=12`) is 128B-aligned
+/// rather than 1024B-aligned.
+fn swizzled(tile: Vec<u8>, base: u32, swizzle: TmaSwizzle) -> Vec<u8> {
     let Some(width) = swizzle.max_inner_box_bytes() else { return tile };
     let mut stored = vec![0; tile.len()];
     for (i, column) in tile.chunks(16).enumerate() {
         let at = i * 16;
-        let to = at ^ ((at >> 3) & (width as usize - 16));
+        let abs = (base as usize) + at;
+        let to = at ^ ((abs >> 3) & (width as usize - 16));
         stored[to..to + 16].copy_from_slice(column);
     }
     stored
@@ -1458,7 +1461,7 @@ fn exec_scalar(
                     }
                 }
             }
-            smem.write(tid, dst, &swizzled(tile, desc.swizzle));
+            smem.write(tid, dst, &swizzled(tile, dst, desc.swizzle));
             let mb = astate
                 .mbars
                 .get_mut(&bar)

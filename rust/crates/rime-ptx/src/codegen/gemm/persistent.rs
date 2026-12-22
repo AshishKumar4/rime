@@ -1362,11 +1362,14 @@ fn build_stage4_mma_sync(
     body.push("shl.b32 %r_t16, %r_tid, 4;".into());
     body.push(format!("add.u32 %r_bars, %r_smem, {bar_off};"));
     if uses_tma {
+        let ebar_off = bar_off + stages * 8;
+        body.push(format!("add.u32 %r_ebars, %r_smem, {ebar_off};"));
         body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
         body.push("@!%p_t0 bra L_MBAR_DONE;".into());
         for s in 0..stages {
             let off = s * 8;
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_bars + {off}], 1;"));
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_ebars + {off}], 1;"));
         }
         body.push("L_MBAR_DONE:".into());
         body.push("fence.proxy.async.shared::cta;".into());
@@ -1379,6 +1382,12 @@ fn build_stage4_mma_sync(
 
     // Precompute warp & lane `ldmatrix` offsets once.
     body.push("shr.u32 %r_w, %r_tid, 5;".into());
+    if uses_tma {
+        // Warp-specialized `sm_120a` TMA: warps 0..3 run `ldmatrix` + `mma.sync` + epilogue;
+        // warp 4 lane 0 continuously prefetches TMA stages across persistent tile boundaries.
+        body.push("setp.ge.u32 %p_prod, %r_w, 4;".into());
+        body.push("@%p_prod bra L_SM120_PROD;".into());
+    }
     body.push("shr.u32 %r_wmi, %r_w, 1;".into());
     body.push("and.b32 %r_wni, %r_w, 1;".into());
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
@@ -1435,120 +1444,10 @@ fn build_stage4_mma_sync(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
-    emit_pipelined_mma_sync_k_loop(
-        &mut body,
-        stages,
-        !uses_tma,
-        uses_tma,
-        "%r_bars",
-        stage_stride,
-        "%r_kt",
-        "DM",
-        |body, pk, psbase, pbar, itag| {
-            if uses_tma {
-                body.push(format!("@!%p_t0 bra L_SKIP_TMA_{itag};"));
-                body.push(format!(
-                    "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{pbar}], {tx_bytes};"
-                ));
-                let tma_k_step = if req.dtype.is_block_scaled_fp4() {
-                    plan.tile_k / 2
-                } else {
-                    plan.tile_k
-                };
-                body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tma_k_step};"));
-                emit_tma_2d_atoms_stage4(
-                    body,
-                    req.dtype,
-                    plan.swizzle,
-                    plan.tile_k,
-                    plan.tile_m,
-                    plan.tile_n,
-                    psbase,
-                    "%r_bbase",
-                    "%r_kcoord",
-                    "%r_arow",
-                    "%r_bcol",
-                    "%r_ldo",
-                    pbar,
-                    a_bytes,
-                    if is_swiglu { 4 } else { 0 },
-                    None,
-                );
-                body.push(format!("L_SKIP_TMA_{itag}:"));
-            } else {
-                // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
-                body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
-                emit_stage_rowmajor_tile_to_smem(
-                    body,
-                    req.dtype,
-                    plan.tile_m,
-                    plan.tile_k,
-                    plan.threads_per_block,
-                    psbase,
-                    0,
-                    "%rd_a",
-                    "%r_kbytes",
-                    "%r_koff",
-                    TileRowSource::Direct {
-                        base_row: "%r_arow",
-                        row_lim: "%r_M",
-                    },
-                    false,
-                    &format!("MA_{itag}"),
-                );
-                let b_row_src = if is_swiglu {
-                    TileRowSource::SwigluHalves {
-                        base_out_col: "%r_bcol",
-                        ldo: "%r_ldo",
-                        warp_n,
-                    }
-                } else {
-                    TileRowSource::Direct {
-                        base_row: "%r_bcol",
-                        row_lim: "%r_N",
-                    }
-                };
-                if spec.b_kn {
-                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
-                    emit_stage_kn_b_tile_to_smem(
-                        body,
-                        req.dtype,
-                        plan.tile_n,
-                        plan.tile_k,
-                        plan.threads_per_block,
-                        psbase,
-                        a_bytes,
-                        "%rd_b",
-                        "%r_N",
-                        "%r_K",
-                        "%r_kcoord",
-                        b_row_src,
-                        false,
-                        &format!("MB_{itag}"),
-                    );
-                } else {
-                    emit_stage_rowmajor_tile_to_smem(
-                        body,
-                        req.dtype,
-                        plan.tile_n,
-                        plan.tile_k,
-                        plan.threads_per_block,
-                        psbase,
-                        a_bytes,
-                        "%rd_b",
-                        "%r_kbytes",
-                        "%r_koff",
-                        b_row_src,
-                        false,
-                        &format!("MB_{itag}"),
-                    );
-                }
-            }
-        },
-        |body, kidx, sbase| {
-            // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
-            // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
-            if has_step_scales {
+    let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+        // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
+        // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
+        if has_step_scales {
                 for mi in 0..m_atoms {
                     body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16));
                     body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
@@ -1783,8 +1682,118 @@ fn build_stage4_mma_sync(
                     }
                 }
             }
-        },
-    );
+    };
+
+    if uses_tma {
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_WS_CK:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_WS_CK_DONE;".into());
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push("add.u32 %r_fbar, %r_bars, %r_boff;".into());
+        body.push("L_WS_SPIN_F:".into());
+        body.push(
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_par;"
+                .into(),
+        );
+        body.push("@!%p_wait bra L_WS_SPIN_F;".into());
+        emit_compute_stage(&mut body, "%r_kidx", "%r_sbase");
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("bar.sync 1, 128;".into());
+        body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
+        body.push("add.u32 %r_fbar, %r_ebars, %r_boff;".into());
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+        body.push("L_WS_SKIP_E:".into());
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_WS_CK;".into());
+        body.push("L_WS_CK_DONE:".into());
+    } else {
+        emit_pipelined_mma_sync_k_loop(
+            &mut body,
+            stages,
+            true,
+            false,
+            "%r_bars",
+            stage_stride,
+            "%r_kt",
+            "DM",
+            |body, pk, psbase, _pbar, itag| {
+                // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
+                body.push(format!("mul.lo.u32 %r_koff, {pk}, {row_bytes};"));
+                emit_stage_rowmajor_tile_to_smem(
+                    body,
+                    req.dtype,
+                    plan.tile_m,
+                    plan.tile_k,
+                    plan.threads_per_block,
+                    psbase,
+                    0,
+                    "%rd_a",
+                    "%r_kbytes",
+                    "%r_koff",
+                    TileRowSource::Direct {
+                        base_row: "%r_arow",
+                        row_lim: "%r_M",
+                    },
+                    false,
+                    &format!("MA_{itag}"),
+                );
+                let b_row_src = if is_swiglu {
+                    TileRowSource::SwigluHalves {
+                        base_out_col: "%r_bcol",
+                        ldo: "%r_ldo",
+                        warp_n,
+                    }
+                } else {
+                    TileRowSource::Direct {
+                        base_row: "%r_bcol",
+                        row_lim: "%r_N",
+                    }
+                };
+                if spec.b_kn {
+                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
+                    emit_stage_kn_b_tile_to_smem(
+                        body,
+                        req.dtype,
+                        plan.tile_n,
+                        plan.tile_k,
+                        plan.threads_per_block,
+                        psbase,
+                        a_bytes,
+                        "%rd_b",
+                        "%r_N",
+                        "%r_K",
+                        "%r_kcoord",
+                        b_row_src,
+                        false,
+                        &format!("MB_{itag}"),
+                    );
+                } else {
+                    emit_stage_rowmajor_tile_to_smem(
+                        body,
+                        req.dtype,
+                        plan.tile_n,
+                        plan.tile_k,
+                        plan.threads_per_block,
+                        psbase,
+                        a_bytes,
+                        "%rd_b",
+                        "%r_kbytes",
+                        "%r_koff",
+                        b_row_src,
+                        false,
+                        &format!("MB_{itag}"),
+                    );
+                }
+            },
+            emit_compute_stage,
+        );
+    }
 
     // Bounds-checked fused epilogue for `mma.sync.m16n8`.
     body.push("L_EPILOGUE:".into());
@@ -1960,6 +1969,93 @@ fn build_stage4_mma_sync(
     if plan.persistent {
         body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
         body.push("bra L_TILE_LOOP;".into());
+    } else if uses_tma {
+        body.push("bra L_EXIT;".into());
+    }
+
+    if uses_tma {
+        body.push("L_SM120_PROD:".into());
+        body.push("setp.eq.u32 %p_p0, %r_tid, 128;".into());
+        body.push("@!%p_p0 bra L_EXIT;".into());
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_par, 0;".into());
+        if plan.persistent {
+            body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+        } else {
+            body.push("mad.lo.u32 %r_tile_idx, %r_cy, %r_tn, %r_cx;".into());
+        }
+        body.push("L_P_TILE:".into());
+        body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
+        body.push("@%p_tdone bra L_EXIT;".into());
+        if plan.persistent {
+            emit_planar_snake_coords(
+                &mut body,
+                "%r_tile_idx",
+                "%r_tm",
+                "%r_tn",
+                plan.grid_block_n,
+                "%r_mt",
+                "%r_nt",
+            );
+        } else {
+            body.push("mov.u32 %r_mt, %r_cy;".into());
+            body.push("mov.u32 %r_nt, %r_cx;".into());
+        }
+        body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
+        body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_P_K:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_P_NEXT;".into());
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push("add.u32 %r_pbar, %r_ebars, %r_boff;".into());
+        body.push("xor.b32 %r_epar, %r_par, 1;".into());
+        body.push("L_P_SPIN_E:".into());
+        body.push(
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_pbar], %r_epar;"
+                .into(),
+        );
+        body.push("@!%p_wait bra L_P_SPIN_E;".into());
+        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
+        body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
+        body.push(format!(
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {tx_bytes};"
+        ));
+        let tma_k_step = if req.dtype.is_block_scaled_fp4() {
+            plan.tile_k / 2
+        } else {
+            plan.tile_k
+        };
+        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
+        emit_tma_2d_atoms_stage4(
+            &mut body,
+            req.dtype,
+            plan.swizzle,
+            plan.tile_k,
+            plan.tile_m,
+            plan.tile_n,
+            "%r_psbase",
+            "%r_bbase",
+            "%r_kcoord",
+            "%r_arow",
+            "%r_bcol",
+            "%r_ldo",
+            "%r_pbar",
+            a_bytes,
+            if is_swiglu { 4 } else { 0 },
+            None,
+        );
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_P_K;".into());
+        body.push("L_P_NEXT:".into());
+        if plan.persistent {
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+            body.push("bra L_P_TILE;".into());
+        }
     }
 
     body.push("L_EXIT:".into());
@@ -1973,9 +2069,10 @@ fn build_stage4_mma_sync(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_tdone", "%p_kdone", "%p_wait", "%p_wrap", "%p_pref", "%p_v",
-                "%p_r_in", "%p_k_in", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0",
-                "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos", "%p_kb_ok",
+                "%p_t0", "%p_prod", "%p_p0", "%p_tdone", "%p_kdone", "%p_wait", "%p_wrap",
+                "%p_pref", "%p_v", "%p_r_in", "%p_k_in", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
+                "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
+                "%p_kb_ok",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -1993,9 +2090,9 @@ fn build_stage4_mma_sync(
             &[
                 "%r_M", "%r_N", "%r_K", "%r_ldo", "%r_kbytes", "%r_tm", "%r_tn", "%r_kt",
                 "%r_total_tiles", "%r_tid", "%r_cx", "%r_cy", "%r_smem", "%r_t16", "%r_bars",
-                "%r_w", "%r_wmi", "%r_wni", "%r_wm", "%r_wn", "%r_l0", "%r_l1", "%r_la", "%r_lb",
-                "%r_stage", "%r_par", "%r_pstage", "%r_pk", "%r_plim", "%r_psbase", "%r_pbar",
-                "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
+                "%r_ebars", "%r_epar", "%r_w", "%r_wmi", "%r_wni", "%r_wm", "%r_wn", "%r_l0",
+                "%r_l1", "%r_la", "%r_lb", "%r_stage", "%r_par", "%r_pstage", "%r_pk", "%r_plim",
+                "%r_psbase", "%r_pbar", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_bcol_u", "%r_bcol_g1", "%r_bcol_u1", "%r_src_row",
                 "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_fbar", "%r_kcoord", "%r_koff",
                 "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr", "%r_swz",
