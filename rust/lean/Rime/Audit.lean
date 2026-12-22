@@ -63,8 +63,8 @@ What is assumed, not proved:
   whose own arithmetic (`tensor_rate`'s scaling by a quotient) is outside the zero-divisor check;
 - that the allocator returns the memory a valid layout asks for (Aeneas's `Vec` never fails below
   `usize::MAX` elements; Rust's also panics past `isize::MAX` bytes, which the chain lists' guarantees
-  rule out by `ChainsFit` at the target's `size_of::<Chain>()`, every other `Vec` the pricing makes
-  holding at most a slice already in memory or a handful);
+  rule out by `ChainsFit` at the target's `size_of::<Chain>()` and the plan checker's by `Rime.Graph.Fits`,
+  every other `Vec` the pricing makes holding at most a slice already in memory or a handful);
 - that a `Rate`, `Divisor` or `PricedTarget` holds its invariant (`RateOk`, `DivisorOk`, `PricedOk`):
   their fields are private to Rust, so every value is made by a constructor, each of which has its
   guarantee here, while the extraction erases the privacy and the prices' theorems assume it.
@@ -998,8 +998,8 @@ def guarantees : List Guarantee := [
   -- A step's plan (`rime-graph`): what `check` accepts, and what an accepted plan guarantees:
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.check_spec
-    domain := "every Program and Plan, where a bit for each pair of operations and a word for each access \
-      fit in memory: no panic, and Ok exactly where the plan is Valid: its waits imply the orders the \
+    domain := "every Program and Plan, where each table check makes is at most isize::MAX bytes \
+      (Rime.Graph.Fits): no panic, and Ok exactly where the plan is Valid: its waits imply the orders the \
       program needs and no others, none of them twice; workspace is written whole before it is read, lies \
       in whole blocks inside the workspace, and shares bytes only where one tensor's uses are all before \
       the other's; and its bound is the size of tensors no two of which can share" },

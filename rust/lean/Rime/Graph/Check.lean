@@ -1,9 +1,10 @@
+import Rime.Canon.Valid
 import Rime.Graph.Waits
 
 /-!
 # `rime_graph::check` accepts exactly the valid plans
 
-`check_spec`: for any program and plan that fit in memory, `check` returns without a panic, and returns `Ok`
+`check_spec`: where its tables are allocations Rust allows (`Fits`), `check` returns without a panic, and returns `Ok`
 where the plan is `Valid` and an error where it is not. What a valid plan guarantees is `Rime.Graph.Plan`'s.
 -/
 
@@ -766,6 +767,40 @@ theorem share_spec (hw : plan.offsets.val.length = p.tensors.val.length)
   rw [WP.spec_ok, decide_eq_true_iff, UScalar.lt_equiv]
   omega
 
+theorem in_workspace_spec (users : Slice (alloc.vec.Vec Std.Usize)) (hu : UsersOf p users.val)
+    (t : Std.Usize) (ht : t.val < p.tensors.val.length) :
+    check.in_workspace p users t ⦃ r => r = true ↔ ∃ b l, Held p t.val b l ⦄ := by
+  have htu : t.val < users.val.length := by rw [hu.1]; exact ht
+  unfold check.in_workspace
+  refine WP.spec_bind (Slice.index_usize_spec _ _ htu) fun v hv => ?_
+  subst hv
+  refine WP.spec_bind (empty_spec hu htu) fun e he => ?_
+  cases e with
+  | true =>
+    simp only [↓reduceIte, WP.spec_ok, Bool.false_eq_true, false_iff]
+    rintro ⟨b, l, -, h⟩
+    exact absurd (he.mpr h) (by decide)
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ ht) fun m hm => ?_
+    have hmem : memory p t.val = m := by rw [memory_eq ht, hm]
+    cases m with
+    | At _ _ =>
+      rw [WP.spec_ok]
+      refine ⟨fun h => absurd h (by decide), ?_⟩
+      rintro ⟨_, _, ⟨_, _, h, -⟩, -⟩
+      rw [hmem] at h
+      cases h
+    | Elsewhere =>
+      rw [WP.spec_ok]
+      refine ⟨fun h => absurd h (by decide), ?_⟩
+      rintro ⟨_, _, ⟨_, _, h, -⟩, -⟩
+      rw [hmem] at h
+      cases h
+    | Workspace b l =>
+      rw [WP.spec_ok]
+      exact ⟨fun _ => ⟨b.val, l.val, ⟨b, l, hmem, rfl, rfl⟩, he.mp rfl⟩, fun _ => rfl⟩
+
 theorem check_sharing_spec (hops : p.ops.val.length = n)
     (hw : plan.offsets.val.length = p.tensors.val.length)
     (hplaced : ∀ t < p.tensors.val.length, Placed p plan t) (hk : HoldsTo kept n n (Waits plan))
@@ -782,7 +817,17 @@ theorem check_sharing_spec (hops : p.ops.val.length = n)
     have hinner : check.shares_apart p plan kept users b ⦃ r => Decides r (∀ a < b.val,
         Shares p plan a b.val → Over p plan a b.val ∨ Over p plan b.val a) ⦄ := by
       have hbu : b.val < users.val.length := by rw [hu.1]; exact hb
-      unfold check.shares_apart check.shares_apart_loop
+      unfold check.shares_apart
+      refine WP.spec_bind (in_workspace_spec users hu b hb) fun w hw1 => ?_
+      cases w with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        refine .inl ⟨rfl, fun a _ h => ?_⟩
+        obtain ⟨_, _, m, l, -, h1, -⟩ := h
+        exact absurd (hw1.mpr ⟨m, l, h1⟩) (by decide)
+      | true =>
+      simp only [↓reduceIte]
+      unfold check.shares_apart_loop
       refine scan_decides b.val (fun a => Shares p plan a b.val → Over p plan a b.val ∨ Over p plan b.val a) ?_ ?_ Iff.rfl
       · intro a ha
         have hau : a.val < users.val.length := by omega
@@ -1129,10 +1174,19 @@ end Apart
 
 /-! ## The whole check -/
 
-/-- The checker's own tables fit in memory: a bit for each pair of operations, and a word for each access. -/
+/-- Each table `check` makes is one allocation Rust allows: at most `isize::MAX` bytes at the target's sizes
+(`ArrayFits`), past which `Vec` panics. Aeneas's `Vec` has no such limit, so Lean would not notice a table left out. -/
 structure Fits (p : Program) : Prop where
-  orders : (p.ops.val.length + 63) / 64 * p.ops.val.length ≤ Usize.max
-  accesses : (p.ops.val.map (·.val.length)).sum < Usize.max
+  /-- Two matrices, a bit for each pair of operations. -/
+  orders : (p.ops.val.length + 63) / 64 * p.ops.val.length ≤ Usize.max ∧
+    ArrayFits Std.U64 ((p.ops.val.length + 63) / 64 * p.ops.val.length)
+  /-- Whether each tensor is written. -/
+  written : ArrayFits Bool p.tensors.val.length
+  /-- A list of uses for each tensor. -/
+  lists : ArrayFits (alloc.vec.Vec Std.Usize) p.tensors.val.length
+  /-- One such list, no longer than all accesses, with the room it may have doubled to, from 4. -/
+  uses : (p.ops.val.map (·.val.length)).sum < Usize.max ∧
+    ArrayFits Std.Usize (2 * (p.ops.val.map (·.val.length)).sum + 4)
 
 theorem memory_lt {p : Program} {t : ℕ} (h : IsSpace p t) : t < p.tensors.val.length := by
   obtain ⟨b, l, h1⟩ := h
@@ -1163,13 +1217,13 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
   · simp only [branch_err, from_residual_err, bind_ok, WP.spec_ok]
     exact hrefused hr fun h => ⟨h.ops, h.tensors, h.named⟩
   simp only [branch_ok, bind_ok]
-  refine WP.spec_bind (kept_order_spec plan hops hfit.orders) fun r hr => ?_
+  refine WP.spec_bind (kept_order_spec plan hops hfit.orders.1) fun r hr => ?_
   rcases hr with ⟨kept, rfl, hlisted, hk⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap
   · simp only [branch_err, from_residual_err, bind_ok, WP.spec_ok]
     exact hrefused hr fun h => ⟨h.earlier, h.rising⟩
   simp only [branch_ok, bind_ok]
-  refine WP.spec_bind (check_waits_spec p plan rfl hops hfit.orders hp hlisted hk) fun r hr => ?_
+  refine WP.spec_bind (check_waits_spec p plan rfl hops hfit.orders.1 hp hlisted hk) fun r hr => ?_
   rcases hr with ⟨rfl, hexact⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap
   · simp only [branch_err, from_residual_err, bind_ok, WP.spec_ok]
@@ -1183,7 +1237,7 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
   simp only [branch_ok, bind_ok]
   refine WP.spec_bind (users_spec p hp (by
     rw [accesses, List.take_length]
-    exact hfit.accesses)) fun us hus => ?_
+    exact hfit.uses.1)) fun us hus => ?_
   have hu : UsersOf p (alloc.vec.Vec.deref us).val := by rw [deref_val]; exact hus
   refine WP.spec_bind (check_places_spec p plan hoffsets _ hu) fun r hr => ?_
   rcases hr with ⟨rfl, hwhole, hplaced⟩ | ⟨⟨e, rfl⟩, hr⟩

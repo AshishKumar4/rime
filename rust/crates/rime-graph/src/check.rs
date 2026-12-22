@@ -353,6 +353,11 @@ fn check_sharing(
     Ok(())
 }
 
+/// Whether `tensor` is workspace that some operation uses.
+fn in_workspace(program: &Program, users: &[Vec<usize>], tensor: usize) -> bool {
+    !users[tensor].is_empty() && matches!(program.tensors[tensor], Memory::Workspace { .. })
+}
+
 /// `second` and each workspace tensor before it that it shares a byte with are apart in time.
 fn shares_apart(
     program: &Program,
@@ -361,6 +366,10 @@ fn shares_apart(
     users: &[Vec<usize>],
     second: usize,
 ) -> Result<(), Violation> {
+    // A step can touch many tensors and have little workspace: the others are not compared.
+    if !in_workspace(program, users, second) {
+        return Ok(());
+    }
     let mut first = 0usize;
     while first < second {
         if share(program, plan, users, first, second)

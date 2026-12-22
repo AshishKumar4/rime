@@ -158,7 +158,7 @@ def check.rising (list : Slice Std.Usize) (i : Std.Usize) : Result Bool := do
     ok (i2 < i3)
 
 /-- [rime_graph::check::held_together]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 437:4-444:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 446:4-453:1 -/
 @[rust_loop_body]
 def check.held_together_loop.body
   (kept : order.Order) (users : Slice (alloc.vec.Vec Std.Usize))
@@ -181,7 +181,7 @@ def check.held_together_loop.body
   else ok (done true)
 
 /-- [rime_graph::check::held_together]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 437:4-444:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 446:4-453:1 -/
 @[rust_loop]
 def check.held_together_loop
   (kept : order.Order) (users : Slice (alloc.vec.Vec Std.Usize))
@@ -194,7 +194,7 @@ def check.held_together_loop
     j
 
 /-- [rime_graph::check::held_together]:
-    Source: 'crates/rime-graph/src/check.rs', lines 431:0-444:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 440:0-453:1 -/
 def check.held_together
   (kept : order.Order) (users : Slice (alloc.vec.Vec Std.Usize))
   (tensors : Slice Std.Usize) (i : Std.Usize) :
@@ -216,7 +216,7 @@ def check.held_together
       else ok false
 
 /-- [rime_graph::check::check_bound]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 406:4-428:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 415:4-437:1 -/
 @[rust_loop_body]
 def check.check_bound_loop.body
   (program : Program) (i : Std.U64) (i1 : Std.U64) (kept : order.Order)
@@ -261,7 +261,7 @@ def check.check_bound_loop.body
     else ok (done (core.result.Result.Err check.Violation.Bound))
 
 /-- [rime_graph::check::check_bound]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 406:4-428:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 415:4-437:1 -/
 @[rust_loop]
 def check.check_bound_loop
   (program : Program) (i : Std.U64) (i1 : Std.U64) (kept : order.Order)
@@ -275,7 +275,7 @@ def check.check_bound_loop
     (bytes, i2)
 
 /-- [rime_graph::check::check_bound]:
-    Source: 'crates/rime-graph/src/check.rs', lines 397:0-428:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 406:0-437:1 -/
 @[reducible]
 def check.check_bound
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -286,7 +286,7 @@ def check.check_bound
     plan.bound.tensors 0#u64 0#usize
 
 /-- [rime_graph::check::share]:
-    Source: 'crates/rime-graph/src/check.rs', lines 377:0-394:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 386:0-403:1 -/
 def check.share
   (program : Program) (plan : Plan) (users : Slice (alloc.vec.Vec Std.Usize))
   (a : Std.Usize) (b : Std.Usize) :
@@ -334,8 +334,28 @@ def check.share
             else ok false
           else ok false
 
+/-- [rime_graph::check::in_workspace]:
+    Source: 'crates/rime-graph/src/check.rs', lines 357:0-359:1 -/
+def check.in_workspace
+  (program : Program) (users : Slice (alloc.vec.Vec Std.Usize))
+  (tensor : Std.Usize) :
+  Result Bool
+  := do
+  let v ← Slice.index_usize users tensor
+  let b ← alloc.vec.Vec.is_empty v
+  if b
+  then ok false
+  else
+    let m ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Memory)
+        program.tensors tensor
+    match m with
+    | Memory.At _ _ => ok false
+    | Memory.Elsewhere => ok false
+    | Memory.Workspace _ _ => ok true
+
 /-- [rime_graph::check::shares_apart]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 365:4-374:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 374:4-383:1 -/
 @[rust_loop_body]
 def check.shares_apart_loop.body
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -364,7 +384,7 @@ def check.shares_apart_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::shares_apart]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 365:4-374:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 374:4-383:1 -/
 @[rust_loop]
 def check.shares_apart_loop
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -378,14 +398,16 @@ def check.shares_apart_loop
     first
 
 /-- [rime_graph::check::shares_apart]:
-    Source: 'crates/rime-graph/src/check.rs', lines 357:0-374:1 -/
-@[reducible]
+    Source: 'crates/rime-graph/src/check.rs', lines 362:0-383:1 -/
 def check.shares_apart
   (program : Program) (plan : Plan) (kept : order.Order)
   (users : Slice (alloc.vec.Vec Std.Usize)) (second : Std.Usize) :
   Result (core.result.Result Unit check.Violation)
   := do
-  check.shares_apart_loop program plan kept users second 0#usize
+  let b ← check.in_workspace program users second
+  if b
+  then check.shares_apart_loop program plan kept users second 0#usize
+  else ok (core.result.Result.Ok ())
 
 /-- [rime_graph::check::check_sharing]: loop body 0:
     Source: 'crates/rime-graph/src/check.rs', lines 349:4-354:1 -/
