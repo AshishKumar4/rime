@@ -3873,6 +3873,7 @@ mod tests {
             groups: 1,
             persistent: true,
             accumulate: false,
+            tiled_scales: false,
             uses_pdl: false,
             uses_clc: false,
             accurate: false,

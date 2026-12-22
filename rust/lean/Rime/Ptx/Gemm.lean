@@ -5423,7 +5423,7 @@ private theorem plan_gemm_post_swizzle_spec
                     apply WP.spec_bind hi2_spec
                     intro i2 ⟨hi2_le, hi2_ge32⟩
                     have h1v : (1#u32).val = 1 := rfl
-                    exact (WP.spec_ok _).mpr ⟨Or.inl h1v, by omega, by omega, hi2_ge32⟩
+                    exact (WP.spec_ok _).mpr ⟨Or.inl h1v, by dsimp only; omega, by dsimp only; omega, hi2_ge32⟩
                   · simp only [↓reduceIte, WP.spec_ok]
                     exact ⟨hrt12, hrc_hw, hrc512, hrc_ge32⟩
                 apply WP.spec_bind hpair_pick
