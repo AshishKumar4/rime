@@ -142,18 +142,13 @@ pub fn agree(schedules: &[Schedule]) -> Result<(), Disagreement> {
         state.met.push(vec![0; schedules[rank].events.len()]);
         rank += 1;
     }
-    let ranks = Ranks {
-        schedules,
-        loops,
-        groups,
-    };
-    while pass(&ranks, &mut state) {}
-    finished(&ranks, &state)
+    let ranks = Ranks { loops, groups };
+    while pass(schedules, &ranks, &mut state) {}
+    finished(schedules, &ranks, &state)
 }
 
-/// What the ranks are to do.
-struct Ranks<'a> {
-    schedules: &'a [Schedule],
+/// What is worked out of the schedules before the ranks set off.
+struct Ranks {
     /// By rank and event, what [`loops_of`] says.
     loops: Vec<Vec<usize>>,
     /// By rank and its group, a number that only the same group of another rank has too.
@@ -172,40 +167,58 @@ struct State {
 
 /// A number for each group of each rank, the same for the same group.
 fn numbered(schedules: &[Schedule]) -> Vec<Vec<usize>> {
-    let mut known: Vec<&Group> = Vec::new();
+    let mut known = Vec::new();
     let mut numbers = Vec::new();
     let mut rank = 0usize;
     while rank < schedules.len() {
-        numbers.push(numbers_of(&schedules[rank].groups, &mut known));
+        numbers.push(numbers_of(schedules, rank, &mut known));
         rank += 1;
     }
     numbers
 }
 
-fn numbers_of<'a>(groups: &'a [Group], known: &mut Vec<&'a Group>) -> Vec<usize> {
+/// Where a group is first given: by which rank, and its place there.
+#[derive(Clone, Copy)]
+struct Place {
+    rank: usize,
+    group: usize,
+}
+
+/// The numbers of the groups of `rank`, those not `known` yet added.
+fn numbers_of(schedules: &[Schedule], rank: usize, known: &mut Vec<Place>) -> Vec<usize> {
     let mut numbers = Vec::new();
-    let mut i = 0usize;
-    while i < groups.len() {
-        let number = number_of(&groups[i], known);
-        if number == known.len() {
-            known.push(&groups[i]);
-        }
-        numbers.push(number);
-        i += 1;
+    let mut group = 0usize;
+    while group < schedules[rank].groups.len() {
+        numbers.push(number_in(schedules, Place { rank, group }, known));
+        group += 1;
     }
     numbers
 }
 
+/// The number of the group at `place`, which is added to the `known` where it is not among them.
+fn number_in(schedules: &[Schedule], place: Place, known: &mut Vec<Place>) -> usize {
+    let number = number_of(schedules, &schedules[place.rank].groups[place.group], known);
+    if number < known.len() {
+        return number;
+    }
+    known.push(place);
+    number
+}
+
 /// The place of `group` in `known`, or past its end.
-fn number_of(group: &Group, known: &[&Group]) -> usize {
+fn number_of(schedules: &[Schedule], group: &Group, known: &[Place]) -> usize {
     let mut i = 0usize;
     while i < known.len() {
-        if known[i].name == group.name && same_list(&known[i].ranks, &group.ranks) {
+        if same_group(&schedules[known[i].rank].groups[known[i].group], group) {
             return i;
         }
         i += 1;
     }
     i
+}
+
+fn same_group(a: &Group, b: &Group) -> bool {
+    a.name == b.name && same_list(&a.ranks, &b.ranks)
 }
 
 /// For each event of `rank`, one more than the start of the innermost loop it is in, or 0. A loop's start is
@@ -310,20 +323,27 @@ fn all_reduces(schedule: &Schedule, event: usize) -> bool {
 }
 
 /// Has each rank whose event can happen go on from it, and says whether any could.
-fn pass(ranks: &Ranks, state: &mut State) -> bool {
+fn pass(schedules: &[Schedule], ranks: &Ranks, state: &mut State) -> bool {
     let mut moved = false;
     let mut rank = 0usize;
-    while rank < ranks.schedules.len() {
-        if state.at[rank] < ranks.schedules[rank].events.len() {
-            let needed = needed(ranks, state, rank);
-            if missing(ranks, state, rank, &needed).is_none() {
-                go_on(state, needed);
-                moved = true;
-            }
-        }
+    while rank < schedules.len() {
+        moved = goes_on(schedules, ranks, state, rank) || moved;
         rank += 1;
     }
     moved
+}
+
+/// Has the event that `rank` is at happen, if it can.
+fn goes_on(schedules: &[Schedule], ranks: &Ranks, state: &mut State, rank: usize) -> bool {
+    if state.at[rank] >= schedules[rank].events.len() {
+        return false;
+    }
+    let needed = needed(schedules, ranks, state, rank);
+    if missing(schedules, ranks, state, rank, &needed).is_some() {
+        return false;
+    }
+    go_on(state, needed);
+    true
 }
 
 /// Every one of `ranks` meets at the event it is at, and goes on to its next.
@@ -341,12 +361,12 @@ fn go_on(state: &mut State, ranks: Vec<usize>) {
 }
 
 /// The ranks that have to come to the event `rank` is at.
-fn needed(ranks: &Ranks, state: &State, rank: usize) -> Vec<usize> {
-    let schedule = &ranks.schedules[rank];
+fn needed(schedules: &[Schedule], ranks: &Ranks, state: &State, rank: usize) -> Vec<usize> {
+    let schedule = &schedules[rank];
     let event = state.at[rank];
     match schedule.events[event] {
         Event::Collective(collective) => schedule.groups[collective.group].ranks.clone(),
-        Event::Begin(_) => in_loop(ranks.schedules, state, rank),
+        Event::Begin(_) => in_loop(schedules, state, rank),
         // Those that started it.
         Event::End => {
             let begin = ranks.loops[rank][event] - 1;
@@ -360,7 +380,7 @@ fn needed(ranks: &Ranks, state: &State, rank: usize) -> Vec<usize> {
 fn in_loop(schedules: &[Schedule], state: &State, rank: usize) -> Vec<usize> {
     let mut known = vec![false; schedules.len()];
     known[rank] = true;
-    let mut found = vec![rank];
+    let mut found = vec![rank; 1];
     let mut i = 0usize;
     while i < found.len() {
         let partners = partners(schedules, state, found[i]);
@@ -377,20 +397,30 @@ fn partners(schedules: &[Schedule], state: &State, rank: usize) -> Vec<bool> {
     let mut open = 0usize;
     let mut event = state.at[rank];
     while event < schedule.events.len() {
-        match schedule.events[event] {
-            Event::Begin(_) => open += 1,
-            Event::End if open > 0 => open -= 1,
-            Event::Collective(collective) if open > 0 => {
-                mark(&schedule.groups[collective.group].ranks, &mut partners);
-            }
-            _ => {}
-        }
+        open = open_after(schedule.events[event], open);
         if open == 0 {
             return partners;
         }
+        mark_group(schedule, event, &mut partners);
         event += 1;
     }
     partners
+}
+
+/// How many loops are open after `event`, where `open` were before it.
+fn open_after(event: Event, open: usize) -> usize {
+    match event {
+        Event::Begin(_) => open + 1,
+        Event::End if open > 0 => open - 1,
+        _ => open,
+    }
+}
+
+/// Marks the ranks that `event`, if it is a collective, is among.
+fn mark_group(schedule: &Schedule, event: usize, marked: &mut [bool]) {
+    if let Event::Collective(collective) = schedule.events[event] {
+        mark(&schedule.groups[collective.group].ranks, marked);
+    }
 }
 
 fn mark(ranks: &[usize], marked: &mut [bool]) {
@@ -414,16 +444,22 @@ fn add(marked: &[bool], known: &mut [bool], found: &mut Vec<usize>) {
 }
 
 /// The first of the ranks `needed` where `rank` is that is not at the same event.
-fn missing(ranks: &Ranks, state: &State, rank: usize, needed: &[usize]) -> Option<usize> {
+fn missing(
+    schedules: &[Schedule],
+    ranks: &Ranks,
+    state: &State,
+    rank: usize,
+    needed: &[usize],
+) -> Option<usize> {
     let mut i = 0usize;
     while i < needed.len() {
-        if !same_event(ranks, state, rank, needed[i]) {
+        if !same_event(schedules, ranks, state, rank, needed[i]) {
             return Some(needed[i]);
         }
         i += 1;
     }
-    match ranks.schedules[rank].events[state.at[rank]] {
-        Event::Begin(_) => elsewhere(ranks.schedules, state, needed),
+    match schedules[rank].events[state.at[rank]] {
+        Event::Begin(_) => elsewhere(schedules, state, needed),
         _ => None,
     }
 }
@@ -461,9 +497,9 @@ fn one_sided(found: &[usize], partners: &[Vec<bool>], i: usize) -> Option<usize>
 }
 
 /// Whether ranks `a` and `b` are at one same event.
-fn same_event(ranks: &Ranks, state: &State, a: usize, b: usize) -> bool {
+fn same_event(schedules: &[Schedule], ranks: &Ranks, state: &State, a: usize, b: usize) -> bool {
     let (at_a, at_b) = (state.at[a], state.at[b]);
-    let (events_a, events_b) = (&ranks.schedules[a].events, &ranks.schedules[b].events);
+    let (events_a, events_b) = (&schedules[a].events, &schedules[b].events);
     if at_b >= events_b.len() {
         return false;
     }
@@ -521,13 +557,13 @@ fn same_list(a: &[usize], b: &[usize]) -> bool {
 }
 
 /// Whether every rank is past its last event.
-fn finished(ranks: &Ranks, state: &State) -> Result<(), Disagreement> {
+fn finished(schedules: &[Schedule], ranks: &Ranks, state: &State) -> Result<(), Disagreement> {
     let mut rank = 0usize;
-    while rank < ranks.schedules.len() {
-        if state.at[rank] < ranks.schedules[rank].events.len() {
+    while rank < schedules.len() {
+        if state.at[rank] < schedules[rank].events.len() {
             // No event can happen any more, so some rank is missing at this one.
-            let needed = needed(ranks, state, rank);
-            let other = missing(ranks, state, rank, &needed).unwrap_or(rank);
+            let needed = needed(schedules, ranks, state, rank);
+            let other = missing(schedules, ranks, state, rank, &needed).unwrap_or(rank);
             return Err(Disagreement::Stuck {
                 rank,
                 event: state.at[rank],
