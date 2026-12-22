@@ -1001,7 +1001,9 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
 
     # Python binding parity: `gather_dot` defaults `out_dtype="f32"`, `gather_sum` accepts
     # `out_dtype="f32"`, and `splitk_gemv` exposes `scale_mode="mxfp8"` / `"nvfp4"`.
-    gdot_k = rime.codegen_emit_gather_row_ptx("sm_103a", io_dtype="bf16", kind="gather_dot")
+    gdot_k = rime.codegen_emit_gather_row_ptx(
+        "sm_103a", io_dtype="bf16", kind="gather_dot", has_weights=False
+    )
     gsum_k = rime.codegen_emit_gather_row_ptx(
         "sm_103a", io_dtype="bf16", kind="gather_sum", out_dtype="f32"
     )
