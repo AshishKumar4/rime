@@ -701,8 +701,8 @@ impl Audit<'_> {
             let phases = self.run_long(i, SHORT_RUNS[0])?;
             let steps = self.coverage.longest_trip;
             let reached = self.run_long(i, SHORT_RUNS[1])?;
-            // An extent that gives a tile no more steps gives the launch more tiles.
-            if ctas > 1 && self.coverage.longest_trip <= steps {
+            // An extent that gives a tile no more steps, by its copies or its barriers, gives the launch more tiles.
+            if ctas > 1 && self.coverage.longest_trip <= steps && reached <= phases {
                 let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
                     .is_some_and(is_integer);
                 let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
