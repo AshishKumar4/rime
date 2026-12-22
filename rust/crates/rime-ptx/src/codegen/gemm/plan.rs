@@ -266,7 +266,7 @@ pub fn derive_blackwell_tmem_turns_with_scales(
         return Err(GemmPlanError::TmemBudgetExceeded);
     }
     if single <= 256 {
-        let doubled = single * 2;
+        let doubled = if raw <= 16 { 32 } else { single * 2 };
         if doubled <= max_tmem_cols && doubled <= 512 {
             return Ok((2, doubled));
         }
@@ -2054,7 +2054,7 @@ fn plan_gemm_for_tma(
                 && !has_step_scales
                 && !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
             {
-                (1, raw_cols / raw_turns)
+                if raw_cols == 32 { (1, 32) } else { (1, raw_cols / raw_turns) }
             } else {
                 (raw_turns, raw_cols)
             }
