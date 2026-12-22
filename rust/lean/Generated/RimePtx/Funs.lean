@@ -28211,7 +28211,7 @@ def codegen.rows.plan.validate_topk_workspace_plan
                           p
                             with
                             stage_smem_bytes := v2,
-﻿2026-12-22T16:02:28.3726231Z                             total_smem_bytes := v3,
+                            total_smem_bytes := v3,
                             min_cta_per_sm := 2#u32
                         })
                     else
