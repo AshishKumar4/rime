@@ -70,20 +70,25 @@ pub const fn derive_pipeline_mode(
     }
 }
 
-/// Derives the epilogue TMEM drain chunk width (`<= 128` columns, exact divisor of `tile_n`) so
-/// every lane holds at most 128 FP32 accumulators in registers (zero register spills even at
-/// `tile_n = 256`) while overlapping the entire last chunk's epilogue math & stores with the next
-/// tile's MMA.
-pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
-    if tile_n <= 32 {
-        tile_n
-    } else if tile_n.is_multiple_of(32) {
+/// Derives the epilogue TMEM drain chunk width (`<= max_cols`, exact divisor of `tile_n`) so
+/// every lane holds bounded FP32 accumulators in registers (zero register spills even at
+/// `tile_n = 256` with fused epilogue/accumulate side-loads) while overlapping the last chunk's
+/// epilogue math & stores with the next tile's MMA.
+pub const fn derive_drain_chunk_cols_capped(tile_n: u32, max_cols: u32) -> u32 {
+    if max_cols >= 32 && tile_n.is_multiple_of(32) {
         32
-    } else if tile_n.is_multiple_of(16) {
+    } else if max_cols >= 16 && tile_n.is_multiple_of(16) {
         16
-    } else {
+    } else if tile_n.is_multiple_of(8) {
         8
+    } else {
+        4
     }
+}
+
+/// Derives the default epilogue TMEM drain chunk width (`<= 32` columns, exact divisor of `tile_n`).
+pub const fn derive_drain_chunk_cols(tile_n: u32) -> u32 {
+    derive_drain_chunk_cols_capped(tile_n, 32)
 }
 
 /// Mode B (`PipelinedMmaSync`): emits one overlapped `S`-stage ring K-loop shared by Ampere/Ada
@@ -548,7 +553,13 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             }
         }
     } else if !from_step_acc {
-        let chunk = derive_drain_chunk_cols(plan.tile_n);
+        let needs_elem_ops = epilogue_scales.has_input_scales()
+            || !matches!(req.epilogue, GemmEpilogue::Plain)
+            || req.accumulate;
+        let chunk = derive_drain_chunk_cols_capped(
+            plan.tile_n,
+            if needs_elem_ops { 16 } else { 32 },
+        );
         let n_chunks = plan.tile_n / chunk;
         if n_chunks > 1 {
             body.push("mov.u32 %r_ch, 0;".into());
@@ -594,9 +605,6 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             on_tmem_released(body);
             body.push("mov.u32 %r_gcol, %r_dcol;".into());
         }
-        let needs_elem_ops = epilogue_scales.has_input_scales()
-            || !matches!(req.epilogue, GemmEpilogue::Plain)
-            || req.accumulate;
         if needs_elem_ops {
             for i in 0..chunk {
                 let reg = format!("%f{i}");
@@ -3137,7 +3145,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     emit_tgmm_init(&mut body);
 
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
-    let chunk = derive_drain_chunk_cols(tile_n);
+    let needs_elem = spec.epilogue_scales.has_input_scales() || (req.accumulate && splits == 1);
+    let chunk = derive_drain_chunk_cols_capped(tile_n, if needs_elem { 16 } else { 32 });
     let n_chunks = tile_n / chunk;
     let side_eb = epilogue_side_elem_bytes(req.output_dtype);
 
@@ -3157,6 +3166,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("cvt.u64.u32 %rd_ep_off, %r_g;".into());
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_dw_stride;".into());
         body.push("add.u64 %rd_acc_g, %rd_acc_in, %rd_ep_off;".into());
+        body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_K;".into());
+        if side_eb > 1 {
+            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {side_eb};"));
+        }
+        body.push("add.u64 %rd_acc_g, %rd_acc_g, %rd_ep_off;".into());
     }
     if splits == 1 {
         // Empty group on `splits == 1`: directly store zero (or `acc_in`) without waiting on TMEM.
@@ -3169,11 +3183,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("@!%p_col_ok bra L_EP_NEXT;".into());
         body.push("mov.f32 %f0, 0f00000000;".into());
         if req.accumulate {
-            body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_K;".into());
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_c1;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             if side_eb > 1 {
-                body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {side_eb};"));
+                body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {side_eb};"));
+            } else {
+                body.push("cvt.u64.u32 %rd_ep_off, %r_c1;".into());
             }
             body.push("add.u64 %rd_ep_ptr, %rd_acc_g, %rd_ep_off;".into());
             emit_epilogue_load_f32(&mut body, "%f0", "%rd_ep_ptr", req.output_dtype);
@@ -3255,7 +3268,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     } else {
         body.push("mov.u32 %r_gcol, %r_kbase;".into());
     }
-    let needs_elem = spec.epilogue_scales.has_input_scales() || (req.accumulate && splits == 1);
     if needs_elem {
         for i in 0..chunk {
             let reg = format!("%f{i}");
@@ -3267,11 +3279,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 &mut body, &reg, "%r_c1", spec.epilogue_scales, b_col_ptr,
             );
             if req.accumulate && splits == 1 {
-                body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_K;".into());
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_c1;".into());
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 if side_eb > 1 {
-                    body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {side_eb};"));
+                    body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {side_eb};"));
+                } else {
+                    body.push("cvt.u64.u32 %rd_ep_off, %r_c1;".into());
                 }
                 body.push("add.u64 %rd_ep_ptr, %rd_acc_g, %rd_ep_off;".into());
                 emit_epilogue_load_f32(&mut body, "%f_ep_tmp", "%rd_ep_ptr", req.output_dtype);
