@@ -1152,7 +1152,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(tc_compiled.shared_memory_bytes, 58_368);
+        assert_eq!(tc_compiled.shared_memory_bytes, 123_904);
         assert_eq!(tc_compiled.grid_dims, [4, 1, 1]);
         assert!(tc_compiled.use_pdl);
 

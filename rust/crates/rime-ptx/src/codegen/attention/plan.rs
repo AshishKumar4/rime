@@ -242,11 +242,28 @@ fn check_attention_request(
     Ok(gqa_ratio)
 }
 
+/// Stages of keys and values that keep two loads on their way while the tensor cores work. Each `tcgen05`
+/// tile of a forward kernel is multiplied twice, and the first product of the next tile runs beside the
+/// second of this one, so its stage is in use too.
+const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
+    match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            if is_bwd {
+                2
+            } else {
+                3
+            }
+        }
+        _ => 2,
+    }
+}
+
 fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
     if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    if req.has_doc_ids || req.requested_stages > 1 {
+    // `overlapped_stages` decides how deep the ring is.
+    if req.has_doc_ids || req.requested_stages > 0 {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if matches!(req.kind, AttentionScheduleKind::DecodeDirect) && req.requested_splits > 1 {
@@ -321,6 +338,7 @@ pub fn derive_decode_gqa_group_tile(
     facts: NvidiaTargetFacts,
     gqa_ratio: u32,
     block_kv: u32,
+    stages: u32,
 ) -> Option<(u32, u32, u32)> {
     if gqa_ratio < 8
         || req.seq_q != 1
@@ -340,7 +358,7 @@ pub fn derive_decode_gqa_group_tile(
         Ok(v) => v,
         Err(_) => return None,
     };
-    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2) {
+    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2 * stages) {
         Ok(v) => v,
         Err(_) => return None,
     };
@@ -445,13 +463,14 @@ fn try_decode_tc_aligned(
     facts: NvidiaTargetFacts,
     gqa_ratio: u32,
     block_kv: u32,
+    stages: u32,
 ) -> Option<(u32, u32, u32, u32)> {
     match validate_paged_kv_alignment(req.page_size, block_kv) {
         Ok(()) => {}
         Err(_) => return None,
     }
     if let Some((g_tile, smem_bytes, tmem_columns)) =
-        try_decode_tensor_core(req, facts, gqa_ratio, block_kv)
+        try_decode_tensor_core(req, facts, gqa_ratio, block_kv, stages)
     {
         return Some((block_kv, g_tile, smem_bytes, tmem_columns));
     }
@@ -464,39 +483,63 @@ fn pick_decode_tc_candidate(
     gqa_ratio: u32,
     default_block_kv: u32,
     prefer_64: bool,
+    stages: u32,
 ) -> Option<(u32, u32, u32, u32)> {
     if req.requested_block_kv > 0 {
-        return try_decode_tc_aligned(req, facts, gqa_ratio, req.requested_block_kv);
+        return try_decode_tc_aligned(req, facts, gqa_ratio, req.requested_block_kv, stages);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, default_block_kv) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, default_block_kv, stages) {
         return Some(found);
     }
     let pref = if prefer_64 { 64 } else { 32 };
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, pref) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, pref, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 32) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 32, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 48) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 48, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 16) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 16, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 64) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 64, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 96) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 96, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 80) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 80, stages) {
         return Some(found);
     }
-    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 112) {
+    if let Some(found) = try_decode_tc_aligned(req, facts, gqa_ratio, 112, stages) {
         return Some(found);
     }
-    try_decode_tc_aligned(req, facts, gqa_ratio, 128)
+    try_decode_tc_aligned(req, facts, gqa_ratio, 128, stages)
+}
+
+/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`: with one stage
+/// only where no tile leaves room for the ring.
+fn pick_decode_tc(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    gqa_ratio: u32,
+    default_block_kv: u32,
+    prefer_64: bool,
+) -> Option<(u32, u32, u32, u32, u32)> {
+    let full = overlapped_stages(facts.family, false);
+    if let Some((bkv, g_tile, smem, tmem)) =
+        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, full)
+    {
+        return Some((full, bkv, g_tile, smem, tmem));
+    }
+    if let Some((bkv, g_tile, smem, tmem)) =
+        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, 1)
+    {
+        return Some((1, bkv, g_tile, smem, tmem));
+    }
+    None
 }
 
 fn plan_attention_decode(
@@ -525,11 +568,10 @@ fn plan_attention_decode(
     if threads_per_block > facts.max_threads_per_block {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
-    let tc_choice =
-        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64);
-    let (block_kv, uses_tensor_core, gqa_group_tile, smem_bytes, tmem_columns) = if is_merge {
+    let tc_choice = pick_decode_tc(req, facts, gqa_ratio, default_block_kv, prefer_64);
+    let (stages, block_kv, uses_tensor_core, gqa_group_tile, smem_bytes, tmem_columns) = if is_merge {
         let merge_bkv = match tc_choice {
-            Some((tc_bkv, _, _, _)) => tc_bkv,
+            Some((_, tc_bkv, _, _, _)) => tc_bkv,
             None => {
                 validate_paged_kv_alignment(req.page_size, default_block_kv)?;
                 default_block_kv
@@ -538,9 +580,9 @@ fn plan_attention_decode(
         if 256u32 > facts.max_smem_bytes {
             return Err(AttentionPlanError::SmemBudgetExceeded);
         }
-        (merge_bkv, false, 1u32, 256u32, 0u32)
-    } else if let Some((tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
-        (tc_bkv, true, g_tile, tc_smem, tc_tmem)
+        (1u32, merge_bkv, false, 1u32, 256u32, 0u32)
+    } else if let Some((tc_stages, tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
+        (tc_stages, tc_bkv, true, g_tile, tc_smem, tc_tmem)
     } else {
         validate_paged_kv_alignment(req.page_size, default_block_kv)?;
         let (g_blk, sc_smem) = derive_decode_gqa_group_tile(
@@ -549,7 +591,7 @@ fn plan_attention_decode(
             req.value_dim,
             facts.max_smem_bytes,
         )?;
-        (default_block_kv, false, g_blk, sc_smem, 0u32)
+        (1u32, default_block_kv, false, g_blk, sc_smem, 0u32)
     };
     let kv_splits = if is_direct {
         1
@@ -581,7 +623,7 @@ fn plan_attention_decode(
         gqa_packed_q: gqa_ratio > 1,
         gqa_group_tile,
         uses_tensor_core,
-        stages: 1,
+        stages,
         cluster_ctas: 1,
         uses_cta_group_2: false,
         threads_per_block,
@@ -603,7 +645,8 @@ fn check_qsa_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
     if req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    if req.requested_stages > 1 {
+    // `overlapped_stages` decides how deep the ring is.
+    if req.requested_stages > 0 {
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     if req.requested_block_q > 1 && req.requested_block_q != 64 && req.requested_block_q != 128 {
@@ -644,9 +687,9 @@ fn qsa_tc_valid_block_kv(family: NvidiaIsaFamily, is_bwd: bool, block_kv: u32) -
     }
 }
 
-fn qsa_tc_doc_bytes(has_doc_ids: bool, block_q: u32, block_kv: u32) -> Option<u32> {
+fn qsa_tc_doc_bytes(has_doc_ids: bool, block_q: u32, block_kv: u32, stages: u32) -> Option<u32> {
     if has_doc_ids {
-        checked_align_up((block_q + block_kv) * 4, 1024)
+        checked_align_up((block_q + block_kv * stages) * 4, 1024)
     } else {
         Some(0)
     }
@@ -659,8 +702,9 @@ fn qsa_tc_smem_bytes(
     is_bwd: bool,
     block_q: u32,
     block_kv: u32,
+    stages: u32,
 ) -> Option<u32> {
-    let doc_bytes = match qsa_tc_doc_bytes(req.has_doc_ids, block_q, block_kv) {
+    let doc_bytes = match qsa_tc_doc_bytes(req.has_doc_ids, block_q, block_kv, stages) {
         Some(v) => v,
         None => return None,
     };
@@ -668,7 +712,7 @@ fn qsa_tc_smem_bytes(
         Ok(v) => v,
         Err(_) => return None,
     };
-    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2) {
+    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2 * stages) {
         Ok(v) => v,
         Err(_) => return None,
     };
@@ -789,6 +833,7 @@ fn try_qsa_tensor_core(
     is_bwd: bool,
     block_q: u32,
     block_kv: u32,
+    stages: u32,
 ) -> Option<(u32, u32)> {
     let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     if req.head_dim != req.value_dim
@@ -808,7 +853,7 @@ fn try_qsa_tensor_core(
     if !qsa_tc_valid_block_kv(facts.family, is_bwd, block_kv) {
         return None;
     }
-    let smem_bytes = match qsa_tc_smem_bytes(req, is_blackwell_dc, is_bwd, block_q, block_kv) {
+    let smem_bytes = match qsa_tc_smem_bytes(req, is_blackwell_dc, is_bwd, block_q, block_kv, stages) {
         Some(v) => v,
         None => return None,
     };
@@ -857,22 +902,23 @@ fn pick_qsa_tc_for_bq(
     facts: NvidiaTargetFacts,
     is_bwd: bool,
     bq: u32,
+    stages: u32,
 ) -> Option<(u32, u32, u32, u32)> {
     if req.requested_block_kv > 0 {
         if let Some((sm, tm)) =
-            try_qsa_tensor_core(req, facts, is_bwd, bq, req.requested_block_kv)
+            try_qsa_tensor_core(req, facts, is_bwd, bq, req.requested_block_kv, stages)
         {
             return Some((bq, req.requested_block_kv, sm, tm));
         }
         return None;
     }
-    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 64) {
+    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 64, stages) {
         return Some((bq, 64, sm, tm));
     }
-    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 32) {
+    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 32, stages) {
         return Some((bq, 32, sm, tm));
     }
-    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 16) {
+    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 16, stages) {
         return Some((bq, 16, sm, tm));
     }
     None
@@ -882,18 +928,36 @@ fn pick_qsa_tc_tile(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
     is_bwd: bool,
+    stages: u32,
 ) -> Option<(u32, u32, u32, u32)> {
     if req.requested_block_q > 0 {
-        return pick_qsa_tc_for_bq(req, facts, is_bwd, req.requested_block_q);
+        return pick_qsa_tc_for_bq(req, facts, is_bwd, req.requested_block_q, stages);
     }
     let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     if !is_blackwell_dc || is_bwd || (req.seq_q < 128 && req.requested_block_kv == 0) {
-        return pick_qsa_tc_for_bq(req, facts, is_bwd, 64);
+        return pick_qsa_tc_for_bq(req, facts, is_bwd, 64, stages);
     }
-    if let Some(found) = pick_qsa_tc_for_bq(req, facts, is_bwd, 128) {
+    if let Some(found) = pick_qsa_tc_for_bq(req, facts, is_bwd, 128, stages) {
         return Some(found);
     }
-    pick_qsa_tc_for_bq(req, facts, is_bwd, 64)
+    pick_qsa_tc_for_bq(req, facts, is_bwd, 64, stages)
+}
+
+/// The tensor-core tile of a QSA kernel, as `(stages, block_q, block_kv, smem, tmem)`: with one stage only
+/// where no tile leaves room for the ring.
+fn pick_qsa_tc(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+) -> Option<(u32, u32, u32, u32, u32)> {
+    let full = overlapped_stages(facts.family, is_bwd);
+    if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, full) {
+        return Some((full, bq, bkv, smem, tmem));
+    }
+    if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 1) {
+        return Some((1, bq, bkv, smem, tmem));
+    }
+    None
 }
 
 fn plan_attention_qsa(
@@ -916,7 +980,7 @@ fn plan_attention_qsa(
         return plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd);
     }
     if explicit_tc {
-        let Some((bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc_tile(req, facts, is_bwd) else {
+        let Some((stages, bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc(req, facts, is_bwd) else {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         };
         return Ok(AttentionLaunchPlan {
@@ -929,7 +993,7 @@ fn plan_attention_qsa(
             gqa_packed_q: false,
             gqa_group_tile: 1,
             uses_tensor_core: true,
-            stages: 1,
+            stages,
             cluster_ctas: 1,
             uses_cta_group_2: false,
             threads_per_block,
@@ -943,7 +1007,7 @@ fn plan_attention_qsa(
     if !qsa_allows_auto_tc(req) {
         return plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd);
     }
-    if let Some((bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc_tile(req, facts, is_bwd) {
+    if let Some((stages, bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc(req, facts, is_bwd) {
         return Ok(AttentionLaunchPlan {
             family: facts.family,
             block_q: bq,
@@ -954,7 +1018,7 @@ fn plan_attention_qsa(
             gqa_packed_q: false,
             gqa_group_tile: 1,
             uses_tensor_core: true,
-            stages: 1,
+            stages,
             cluster_ctas: 1,
             uses_cta_group_2: false,
             threads_per_block,
@@ -1146,7 +1210,12 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let q2 = match q_bytes.checked_mul(2) {
+        // Each stage holds a query tile and its output gradient.
+        let q_stage = match q_bytes.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let q_total = match q_stage.checked_mul(cfg.stages) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1158,7 +1227,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let s2 = match s1.checked_add(q2) {
+        let s2 = match s1.checked_add(q_total) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };

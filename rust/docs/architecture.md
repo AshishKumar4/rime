@@ -35,15 +35,32 @@ The audit executes the kernel (`machine`) on whole clusters, over launches deriv
 
 Its limits: it covers the launches it runs, not all extents; stores whose addresses tensor data decides are not judged against each other; and a release counts for its whole warp. The executor is tested against seeded defects, not proved. The Lean proofs of `rime-schedule::protocol` are about the design of one ring, not about emitted kernels or chained rings.
 
+### Overlap rules
+
+A kernel that waits for every copy right after issuing it is correct and slow, so the same execution also judges overlap (`pipeline`). The verdict follows from what each issuer had observed when it issued an operation, not from the interleaving that ran, and needs nothing declared by the emitter:
+
+| Rule | A kernel breaks it when |
+| --- | --- |
+| `needed-waits` | a load or a tensor product waited for something other than what frees the memory it writes, makes what it reads or gives its address |
+| `loads-in-flight` | a loop issues its loads one at a time, although shared memory has room for a second stage |
+| `live-buffers` | a stage, or half of the tensor memory, never holds values at the same time as the rest |
+| `release-before-store` | a warp stores results between its last load of a tile from tensor memory and the release of that memory |
+| `coalesced-stores` | a lane fills 16 aligned bytes with scalar stores in a row, or with scalar reductions where the target has vector ones |
+
+`certify_kernel` refuses a kernel that breaks one, against the memory of the device it was planned for. Emitters written before the rules are listed in `ratchet::KNOWN_DEFECTS` by emitter, ISA family and rule. The list can only shrink: an unlisted defect fails emission, and a listed one that no kernel of the `ptxas` suite shows any more fails that suite. `prefetch` holds the loops that satisfy the rules: `emit_split_ring` for `tcgen05`, where one thread loads and another multiplies; `emit_shared_ring`, where all threads do both; and `emit_overlapped_ring`, where a step has two dependent products and the first of the next step runs beside the second of this one. A window shorter than the ring bounds the loop, and the kernel then has no stage and no refill that the loop could not reach.
+
+On one thread of a GitHub-hosted runner, an audit of the unit tests' kernels takes about 0.1 s at the median and at most 1.3 s for nine in ten. Attention takes up to 4 s, and the slowest, the recurrence backward step at 128 by 128, 5 to 7 s.
+
 ## Verification Layers
 
-CI runs clippy, the workspace tests (which assemble every kernel family with the real `ptxas`), and the first three checks below on every change:
+CI runs clippy, the workspace tests (which assemble every kernel family with the real `ptxas`), and the four checks below on every change:
 
 1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract the functions listed in `rust/lean/Generated/<Crate>/charon-args` from `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla`. `Rime.Audit` lists every guarantee and checks each with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
 2. **Unbounded SMT proofs in Verus (`tools/verus.sh`).** Five harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`, `rime_remat_live`) directly include production Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins every harness source file and the 78 functions that must be verified; they discharge 361 proof obligations over 12 audited `external_body` primitives and 0 `assume_specification` entries.
 3. **UB detection (`tools/miri.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
+4. **Bounded model checking (`tools/kani.sh`).** Kani harnesses check bounded framing and arithmetic invariants in the compiler crates and `rime-ffi`, every input within their bounds tried.
 
-Two more are run by hand, and no workflow enforces them: Kani harnesses for bounded framing and arithmetic invariants in the compiler crates and `rime-ffi` (`tools/kani.sh`), and Spock state-machine models with syscall trace replay for multi-process atomic publish, cache locking, and crash-mid-write recovery (`rust/spock/`).
+One more is run by hand, and no workflow enforces it: Spock state-machine models with syscall trace replay for multi-process atomic publish, cache locking, and crash-mid-write recovery (`rust/spock/`).
 
 ## Standalone Packaging Artifacts
 

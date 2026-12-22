@@ -11,6 +11,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
@@ -724,6 +725,7 @@ pub fn emit_row_chain_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::RowChain,
         spec.target_sm,
         spec.io_dtype,
         plan.total_smem_bytes,

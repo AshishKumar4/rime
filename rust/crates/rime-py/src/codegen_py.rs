@@ -148,6 +148,8 @@ fn kernel_to_py<'py>(py: Python<'py>, k: &GeneratedKernel) -> PyResult<Bound<'py
             k.formal_abi.required_cluster[2],
         ),
     )?;
+    let defects = k.known_defects.iter().map(|defect| (defect.rule.to_string(), &defect.what));
+    d.set_item("known_defects", PyList::new(py, defects.collect::<Vec<_>>())?)?;
     d.set_item("ptx_text", &k.ptx_text)?;
     d.set_item("ptx_blake3", ptx_blake3)?;
     Ok(d)

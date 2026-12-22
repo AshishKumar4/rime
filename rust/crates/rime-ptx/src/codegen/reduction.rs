@@ -11,11 +11,14 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType, align_up,
 };
-use crate::codegen::legalize::{IsaLegalityError, IsaRequest, legalize_nvidia_request};
+use crate::codegen::legalize::{
+    IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request,
+};
 use crate::codegen::rows::primitives::{
     ReduceOp as BlockReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32 as emit_load_to_f32,
     emit_scalar_store_from_f32 as emit_store_from_f32,
@@ -192,6 +195,7 @@ pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, Emi
         uses_pdl: spec.uses_pdl,
     };
     let plan = legalize_nvidia_request(legalize_req).map_err(ReductionSpecError::Legalize)?;
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(ReductionSpecError::Legalize)?;
 
     let arch_tag = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let prec_tag = if spec.accurate { "acc" } else { "fast" };
@@ -763,7 +767,7 @@ pub fn emit_reduction_kernel(spec: ReductionSpec) -> Result<GeneratedKernel, Emi
     };
 
     let formal_abi = build_reduction_formal_abi(spec, layout);
-    certify_kernel(spec.target_sm, plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::Reduction, facts, plan, 0, kernel, formal_abi)
 }
 
 fn build_reduction_formal_abi(

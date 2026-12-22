@@ -25,6 +25,7 @@ use crate::codegen::abi::{
     ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     derive_gemm_plan_for_layout_with_splits, emit_apply_epilogue_input_scales_f32,
@@ -685,9 +686,10 @@ fn build_gmm_hopper(
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
+    let full_arrivals = if a_uses_tma { 1u32 } else { 2u32 };
     for s in 0..stages {
         let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], 1;"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
         body.push(format!(
             "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
         ));
@@ -699,12 +701,15 @@ fn build_gmm_hopper(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
 
-    // Producer warpgroup: when ungathered, retire non-leader lanes immediately; when gathered,
-    // all 128 producer lanes cooperatively stage gathered A into core-matrix SMEM under `bar.sync 2, 128`.
+    // Producer warpgroup: Warp 0 lane 0 issues pure TMA loads (`A+W` or `W`-only); when gathered,
+    // Warps 2..3 (64 threads) independently overlap `cp.async.cg` gathered `A` staging across all
+    // `stages` ring slots without ever stalling the TMA warp.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    if a_uses_tma {
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+    if !a_uses_tma {
+        body.push("setp.ge.u32 %p_aux, %r_tid, 64;".into());
+        body.push("@%p_aux bra L_PROD_AUX;".into());
     }
+    body.push("@!%p_t0 bra L_PROD_EXIT;".into());
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
     body.push("mov.u32 %r_my_tile, %r_cx;".into());
@@ -749,110 +754,41 @@ fn build_gmm_hopper(
     body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
     body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
     body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {stages};"));
-    if a_uses_tma {
-        body.push("@%p_pre bra L_ISSUE_TMA;".into());
-        body.push("L_SPIN_EMPTY:".into());
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;".into());
-        body.push("@!%p_wait bra L_SPIN_EMPTY;".into());
-        body.push("L_ISSUE_TMA:".into());
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-        ));
-        let tma_k_step = if req.dtype.is_block_scaled_fp4() {
-            tile_k / 2
-        } else {
-            tile_k
-        };
-        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
-        emit_gmm_tma_atoms(
-            &mut body,
-            req.dtype,
-            plan.swizzle,
-            tile_k,
-            tile_m,
-            tile_n,
-            true,
-            "%r_sbase",
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
-            "%r_g",
-            "%r_ldo",
-            "%r_fbar",
-            a_bytes,
-            if is_gated { 2 } else { 0 },
-            b_kn_swz,
-        );
+    body.push("@%p_pre bra L_ISSUE_TMA;".into());
+    body.push("L_SPIN_EMPTY:".into());
+    body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;".into());
+    body.push("@!%p_wait bra L_SPIN_EMPTY;".into());
+    body.push("L_ISSUE_TMA:".into());
+    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+    body.push(format!(
+        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
+    ));
+    let tma_k_step = if req.dtype.is_block_scaled_fp4() {
+        tile_k / 2
     } else {
-        // Only thread 0 polls recycled `%r_ebar`, then `bar.sync 2, 128` releases all 128 producer lanes.
-        body.push("@%p_pre bra L_GATH_STAGE;".into());
-        body.push("@!%p_t0 bra L_WAIT_PBAR;".into());
-        body.push("L_SPIN_EMPTY:".into());
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;".into());
-        body.push("@!%p_wait bra L_SPIN_EMPTY;".into());
-        body.push("L_WAIT_PBAR:".into());
-        body.push("bar.sync 2, 128;".into());
-        body.push("L_GATH_STAGE:".into());
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-        emit_stage_rowmajor_tile_to_smem(
-            &mut body,
-            req.dtype,
-            tile_m,
-            tile_k,
-            128,
-            "%r_sbase",
-            0,
-            "%rd_a",
-            "%r_kbytes",
-            "%r_koff",
-            TileRowSource::Gathered {
-                base_row: "%r_arow",
-                row_lim: "%r_gend",
-                gather_ptr: "%rd_gath",
-                m_src: "%r_M_src",
-            },
-            true,
-            "HGA",
-        );
-        body.push("cp.async.commit_group;".into());
-        body.push("cp.async.wait_group 0;".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 2, 128;".into());
-        body.push("@!%p_t0 bra L_PK_ADV;".into());
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-        ));
-        let tma_k_step = if req.dtype.is_block_scaled_fp4() {
-            tile_k / 2
-        } else {
-            tile_k
-        };
-        body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
-        emit_gmm_tma_atoms(
-            &mut body,
-            req.dtype,
-            plan.swizzle,
-            tile_k,
-            tile_m,
-            tile_n,
-            false,
-            "%r_sbase",
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_arow",
-            "%r_bcol",
-            "%r_g",
-            "%r_ldo",
-            "%r_fbar",
-            a_bytes,
-            if is_gated { 2 } else { 0 },
-            b_kn_swz,
-        );
-        body.push("L_PK_ADV:".into());
-    }
+        tile_k
+    };
+    body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {tma_k_step};"));
+    emit_gmm_tma_atoms(
+        &mut body,
+        req.dtype,
+        plan.swizzle,
+        tile_k,
+        tile_m,
+        tile_n,
+        a_uses_tma,
+        "%r_sbase",
+        "%r_bbase",
+        "%r_kcoord",
+        "%r_arow",
+        "%r_bcol",
+        "%r_g",
+        "%r_ldo",
+        "%r_fbar",
+        a_bytes,
+        if is_gated { 2 } else { 0 },
+        b_kn_swz,
+    );
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -871,6 +807,160 @@ fn build_gmm_hopper(
     body.push("L_PG_NEXT:".into());
     body.push("add.u32 %r_g, %r_g, 1;".into());
     body.push("bra L_PG_LOOP;".into());
+
+    if !a_uses_tma {
+        let prefetch = stages.saturating_sub(1);
+        body.push("L_PROD_AUX:".into());
+        body.push("sub.u32 %r_tid, %r_tid, 64;".into());
+        body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+        body.push("setp.eq.u32 %p_a0, %r_tid, 0;".into());
+        body.push("mov.u32 %r_g, 0;".into());
+        body.push("mov.u32 %r_gtile_base, 0;".into());
+        body.push("mov.u32 %r_my_tile, %r_cx;".into());
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_astage, 0;".into());
+        body.push("mov.u32 %r_epar, 0;".into());
+        body.push("mov.u32 %r_total_k, 0;".into());
+
+        body.push("L_AG_LOOP:".into());
+        body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
+        body.push(if prefetch > 0 {
+            "@%p_gdone bra L_AUX_DRAIN;".into()
+        } else {
+            "@%p_gdone bra L_PROD_EXIT;".into()
+        });
+        body.push("mul.wide.u32 %rd_ep_off, %r_g, 4;".into());
+        body.push("add.u64 %rd_ep_ptr, %rd_off, %rd_ep_off;".into());
+        body.push("ld.global.u32 %r_gstart, [%rd_ep_ptr];".into());
+        body.push("ld.global.u32 %r_gend, [%rd_ep_ptr + 4];".into());
+        body.push("setp.ge.u32 %p_empty, %r_gstart, 0x80000000;".into());
+        body.push("selp.u32 %r_gstart, 0, %r_gstart, %p_empty;".into());
+        body.push("setp.ge.u32 %p_empty, %r_gend, 0x80000000;".into());
+        body.push("selp.u32 %r_gend, 0, %r_gend, %p_empty;".into());
+        body.push("min.u32 %r_gstart, %r_gstart, %r_M_out;".into());
+        body.push("min.u32 %r_gend, %r_gend, %r_M_out;".into());
+        body.push("setp.ge.u32 %p_empty, %r_gstart, %r_gend;".into());
+        body.push("@%p_empty bra L_AG_NEXT;".into());
+        body.push("sub.u32 %r_glen, %r_gend, %r_gstart;".into());
+        body.push(format!("add.u32 %r_gtm, %r_glen, {};", tile_m - 1));
+        body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
+        body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
+        body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
+
+        body.push("L_AT_LOOP:".into());
+        body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
+        body.push("@%p_tdone bra L_AG_ADV;".into());
+        body.push("sub.u32 %r_ltile, %r_my_tile, %r_gtile_base;".into());
+        emit_planar_snake_coords(
+            &mut body, "%r_ltile", "%r_gtm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt",
+        );
+        body.push(format!("mad.lo.u32 %r_arow, %r_mt, {tile_m}, %r_gstart;"));
+
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_AK_LOOP:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_AT_NEXT;".into());
+        body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {stages};"));
+        body.push("@%p_pre bra L_AG_STAGE;".into());
+        body.push("@!%p_a0 bra L_AG_WBAR;".into());
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
+        body.push("L_AG_SPIN_E:".into());
+        body.push(
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;"
+                .into(),
+        );
+        body.push("@!%p_wait bra L_AG_SPIN_E;".into());
+        body.push("L_AG_WBAR:".into());
+        body.push("bar.sync 2, 64;".into());
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("L_AG_STAGE:".into());
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+        body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
+        emit_stage_rowmajor_tile_to_smem(
+            &mut body,
+            req.dtype,
+            tile_m,
+            tile_k,
+            64,
+            "%r_sbase",
+            0,
+            "%rd_a",
+            "%r_kbytes",
+            "%r_koff",
+            TileRowSource::Gathered {
+                base_row: "%r_arow",
+                row_lim: "%r_gend",
+                gather_ptr: "%rd_gath",
+                m_src: "%r_M_src",
+            },
+            true,
+            "HGA",
+        );
+        body.push("cp.async.commit_group;".into());
+        if prefetch > 0 {
+            body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {prefetch};"));
+            body.push("@%p_pre bra L_AK_ADV;".into());
+            body.push(format!("cp.async.wait_group {prefetch};"));
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push("bar.sync 2, 64;".into());
+            body.push("@!%p_a0 bra L_AK_ARRD;".into());
+            body.push("shl.b32 %r_boff, %r_astage, 3;".into());
+            body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+            body.push("L_AK_ARRD:".into());
+            body.push("add.u32 %r_astage, %r_astage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_astage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_astage, 0;".into());
+        } else {
+            body.push("cp.async.wait_group 0;".into());
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push("bar.sync 2, 64;".into());
+            body.push("@!%p_a0 bra L_AK_ADV;".into());
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_full_bars];".into());
+        }
+        body.push("L_AK_ADV:".into());
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push(format!("setp.ge.u32 %p_not_pre, %r_total_k, {stages};"));
+        body.push("and.pred %p_flip, %p_wrap, %p_not_pre;".into());
+        body.push("@%p_flip xor.b32 %r_epar, %r_epar, 1;".into());
+        body.push("add.u32 %r_total_k, %r_total_k, 1;".into());
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_AK_LOOP;".into());
+
+        body.push("L_AT_NEXT:".into());
+        body.push(format!("add.u32 %r_my_tile, %r_my_tile, {active_ctas};"));
+        body.push("bra L_AT_LOOP;".into());
+        body.push("L_AG_ADV:".into());
+        body.push("mov.u32 %r_gtile_base, %r_gtile_end;".into());
+        body.push("L_AG_NEXT:".into());
+        body.push("add.u32 %r_g, %r_g, 1;".into());
+        body.push("bra L_AG_LOOP;".into());
+
+        if prefetch > 0 {
+            body.push("L_AUX_DRAIN:".into());
+            body.push(format!("min.u32 %r_rem, %r_total_k, {prefetch};"));
+            body.push("setp.eq.u32 %p_empty, %r_rem, 0;".into());
+            body.push("@%p_empty bra L_PROD_EXIT;".into());
+            body.push("cp.async.wait_group 0;".into());
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push("bar.sync 2, 64;".into());
+            body.push("@!%p_a0 bra L_PROD_EXIT;".into());
+            body.push("L_AD_LOOP:".into());
+            body.push("setp.eq.u32 %p_empty, %r_rem, 0;".into());
+            body.push("@%p_empty bra L_PROD_EXIT;".into());
+            body.push("shl.b32 %r_boff, %r_astage, 3;".into());
+            body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
+            body.push("add.u32 %r_astage, %r_astage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_astage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_astage, 0;".into());
+            body.push("sub.u32 %r_rem, %r_rem, 1;".into());
+            body.push("bra L_AD_LOOP;".into());
+        }
+    }
     body.push("L_PROD_EXIT:".into());
     body.push("ret;".into());
 
@@ -1092,9 +1182,10 @@ fn build_gmm_hopper(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone", "%p_kdone", "%p_pre",
-                "%p_wait", "%p_wrap", "%p_not_pre", "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
-                "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in", "%p_k_in",
+                "%p_t0", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
+                "%p_kdone", "%p_pre", "%p_wait", "%p_wrap", "%p_not_pre", "%p_flip", "%p_r0_ok",
+                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
+                "%p_k_in",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -1106,7 +1197,8 @@ fn build_gmm_hopper(
                 "%r_G", "%r_N", "%r_K", "%r_M_src", "%r_M_out", "%r_ldo", "%r_kbytes", "%r_tn",
                 "%r_kt", "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_smem", "%r_t16",
                 "%r_full_bars", "%r_empty_bars", "%r_g", "%r_gtile_base", "%r_gtile_end",
-                "%r_my_tile", "%r_stage", "%r_epar", "%r_fpar", "%r_total_k", "%r_gstart",
+                "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_epar", "%r_fpar",
+                "%r_total_k", "%r_gstart",
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
                 "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
@@ -2424,7 +2516,7 @@ pub fn emit_grouped_gmm_ptx_with_facts(
             }
         }
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::GroupedGmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits cooperative on-the-fly transpose staging of `dY^T[tile_m, tile_k]` and `X^T[tile_n, tile_k]`
@@ -3589,5 +3681,5 @@ pub fn emit_grouped_tgmm_ptx_with_facts_and_splits(
             build_tgmm_mma_sync(spec, plan, kernel_name, params)
         }
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }

@@ -1284,11 +1284,14 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert pool_plan["chunk_size"] == 1 and pool_plan["value_block"] == 128
 
-    bwd_dqdh_plan = rime.codegen_plan_recurrence_launch(
-        "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay="per_head", delta_rule=True, uses_pdl=True
-    )
-    assert bwd_dqdh_plan["chunk_size"] == 64 and bwd_dqdh_plan["value_block"] == 128
-    assert bwd_dqdh_plan["tmem_columns"] >= 64
+    # Two chunks of a per-head decay fit in shared memory, and one of the exponents per key.
+    for decay, stages in (("per_head", 2), ("per_key_dim", 1)):
+        bwd_dqdh_plan = rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True, uses_pdl=True
+        )
+        assert bwd_dqdh_plan["chunk_size"] == 64 and bwd_dqdh_plan["value_block"] == 128
+        assert bwd_dqdh_plan["tmem_columns"] >= 64
+        assert bwd_dqdh_plan["stages"] == stages
 
     bwd_wy_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True, uses_pdl=True

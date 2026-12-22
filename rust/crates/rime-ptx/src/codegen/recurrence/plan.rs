@@ -931,6 +931,9 @@ fn compute_chunk_bwd_g_bytes(
 /// Shared checked SMEM byte layout for chunked GDN/KDA/SSD backward (`ChunkBwdDqDh` and
 /// `ChunkBwdWyKey`), used identically by both `derive_recurrence_plan` (verified in Lean 4)
 /// and `chunk_bwd.rs` PTX emission so proved totals and emitted offsets can never drift.
+/// The operands of a `ChunkBwdDqDh` chunk lie together from `g_off` to `s_off`; its second stage holds the same
+/// block again after `total_bytes`. The Gram matrix `S` has a buffer of its own only for `PerKeyDim`, whose threads
+/// compute it there. A tensor core's waits in the accumulators and replaces `Q` once that is used up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkBwdSmemLayout {
     pub total_bytes: u32,
@@ -938,6 +941,7 @@ pub struct ChunkBwdSmemLayout {
     pub q_off: u32,
     pub k_off: u32,
     pub do_off: u32,
+    pub w_off: u32,
     pub s_off: u32,
     pub dh_f32_off: u32,
     pub dh_16_off: u32,
@@ -998,7 +1002,7 @@ pub fn derive_chunk_bwd_smem_layout(
             },
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let s_b = match checked_align_up(cc_raw, 1024) {
+        let cc_b = match checked_align_up(cc_raw, 1024) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
@@ -1034,15 +1038,24 @@ pub fn derive_chunk_bwd_smem_layout(
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let s5 = match s4.checked_add(s_b) {
+        let w_b: u32 = if delta_rule { qk_b } else { 0 };
+        let s5 = match s4.checked_add(w_b) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let s6 = match s5.checked_add(dh4_b) {
+        let s_b: u32 = match decay {
+            DecayKind::PerKeyDim => cc_b,
+            DecayKind::None | DecayKind::PerHead => 0,
+        };
+        let s6 = match s5.checked_add(s_b) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let total = match s6.checked_add(dh2_b) {
+        let s7 = match s6.checked_add(dh4_b) {
+            Some(v) => v,
+            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+        };
+        let total = match s7.checked_add(dh2_b) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
@@ -1052,9 +1065,10 @@ pub fn derive_chunk_bwd_smem_layout(
             q_off: s1,
             k_off: s2,
             do_off: s3,
-            s_off: s4,
-            dh_f32_off: s5,
-            dh_16_off: s6,
+            w_off: s4,
+            s_off: s5,
+            dh_f32_off: s6,
+            dh_16_off: s7,
             ds_off: 0,
             dq_off: 0,
             dk_off: 0,
@@ -1148,6 +1162,7 @@ pub fn derive_chunk_bwd_smem_layout(
             q_off: 0,
             k_off: 0,
             do_off: 0,
+            w_off: 0,
             s_off: 0,
             dh_f32_off: 0,
             dh_16_off: 0,
@@ -1161,12 +1176,49 @@ pub fn derive_chunk_bwd_smem_layout(
     }
 }
 
+/// SMEM bytes of `stages` stages: the layout holds one, and each other repeats its operands.
+fn chunk_bwd_smem_bytes(layout: ChunkBwdSmemLayout, stages: u32) -> Result<u32, RecurrencePlanError> {
+    if stages <= 1 {
+        return Ok(layout.total_bytes);
+    }
+    let stage = match layout.s_off.checked_sub(layout.g_off) {
+        Some(v) => v,
+        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
+    };
+    match layout.total_bytes.checked_add(stage) {
+        Some(v) => Ok(v),
+        None => Err(RecurrencePlanError::SmemBudgetExceeded),
+    }
+}
+
+/// Tensor-memory columns: one slice of a product at a time and, for `ChunkBwdDqDh`, the Gram matrix beside it
+/// where a tensor core computes that.
+fn chunk_bwd_tmem_cols(
+    is_wy_key: bool,
+    decay: DecayKind,
+    chunk_size: u32,
+    vb: u32,
+) -> Result<u32, RecurrencePlanError> {
+    if is_wy_key {
+        return Ok(chunk_size);
+    }
+    let slice: u32 = if vb < 64 { vb } else { 64 };
+    match decay {
+        DecayKind::PerKeyDim => Ok(slice),
+        DecayKind::None | DecayKind::PerHead => match slice.checked_add(chunk_size) {
+            Some(v) => Ok(v),
+            None => Err(RecurrencePlanError::TmemBudgetExceeded),
+        },
+    }
+}
+
 #[allow(clippy::manual_range_contains)] fn try_chunk_bwd_vb(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
     is_wy_key: bool,
     chunk_size: u32,
     vb: u32,
+    stages: u32,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
     if vb < 16 || vb > 128 || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
@@ -1179,20 +1231,12 @@ pub fn derive_chunk_bwd_smem_layout(
         req.key_dim,
         vb,
     )?;
-    let smem_bytes = layout.total_bytes;
+    let smem_bytes = chunk_bwd_smem_bytes(layout, stages)?;
     if smem_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
-    // Every `tcgen05` MMA in `ChunkBwdDqDh` and `ChunkBwdWyKey` reuses column 0 in `<= 64`-col
-    // slices (`n <= 64`): `ChunkBwdWyKey` and non-`PerKeyDim` `ChunkBwdDqDh` run a `64×64`
-    // `dS`/`S` MMA (live width `chunk_size = 64`), while `PerKeyDim` `ChunkBwdDqDh` computes `S`
-    // in FP32 and only runs `<= min(vb, 64)` slices.
     let tmem_columns: u32 = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        let raw_cols = if !is_wy_key && matches!(req.decay, DecayKind::PerKeyDim) {
-            if vb < 64 { vb } else { 64 }
-        } else {
-            chunk_size
-        };
+        let raw_cols = chunk_bwd_tmem_cols(is_wy_key, req.decay, chunk_size, vb)?;
         let rounded = round_tmem_cols(raw_cols)?;
         if rounded > facts.max_tmem_columns {
             return Err(RecurrencePlanError::TmemBudgetExceeded);
@@ -1211,21 +1255,40 @@ fn pick_chunk_bwd_vb(
     chunk_size: u32,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
     if req.requested_value_block > 0 {
-        return try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.requested_value_block);
+        return try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.requested_value_block, 1);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 128) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 128, 1) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.value_dim) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, req.value_dim, 1) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 64) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 64, 1) {
         return Ok(found);
     }
-    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 32) {
+    if let Ok(found) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 32, 1) {
         return Ok(found);
     }
-    try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 16)
+    try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, 16, 1)
+}
+
+/// The widest value block that fits, for every CTA of a head repeats the work on its keys. `ChunkBwdDqDh` copies
+/// the next chunk's operands while it works on one if a second stage fits beside it. The chunks of `ChunkBwdWyKey`
+/// are launched apart.
+#[allow(clippy::collapsible_if)] // The proofs' extraction takes no `let` chains.
+fn pick_chunk_bwd_stages(
+    req: RecurrencePlanRequest,
+    facts: NvidiaTargetFacts,
+    is_wy_key: bool,
+    chunk_size: u32,
+) -> Result<(u32, u32, u32, u32), RecurrencePlanError> {
+    let (vb, smem, tmem) = pick_chunk_bwd_vb(req, facts, is_wy_key, chunk_size)?;
+    if !is_wy_key {
+        if let Ok((vb, smem, tmem)) = try_chunk_bwd_vb(req, facts, is_wy_key, chunk_size, vb, 2) {
+            return Ok((2, vb, smem, tmem));
+        }
+    }
+    Ok((1, vb, smem, tmem))
 }
 
 #[allow(clippy::manual_range_contains)]
@@ -1273,8 +1336,8 @@ fn plan_chunk_bwd(
     if threads > facts.max_threads_per_block {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let (value_block, smem_bytes, tmem_columns) =
-        pick_chunk_bwd_vb(req, facts, is_wy_key, chunk_size)?;
+    let (stages, value_block, smem_bytes, tmem_columns) =
+        pick_chunk_bwd_stages(req, facts, is_wy_key, chunk_size)?;
     if !is_wy_key && (req.value_dim / value_block) > CUDA_MAX_GRID_YZ {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
@@ -1284,7 +1347,7 @@ fn plan_chunk_bwd(
         key_dim: req.key_dim,
         value_block,
         conv_width: 0,
-        stages: 1,
+        stages,
         threads_per_block: threads,
         smem_bytes,
         tmem_columns,

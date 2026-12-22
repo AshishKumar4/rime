@@ -6,6 +6,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::rows::plan::{
@@ -15,10 +16,10 @@ use crate::codegen::rows::plan::{
     validate_sinkhorn_spec, validate_swiglu_spec,
 };
 use crate::codegen::rows::primitives::{
-    ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
+    RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_results_store, emit_round_to_io_f32,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32,
     emit_smem_scalar_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
-    finalize_row_kernel, io_to_buffer_dtype,
+    finalize_row_kernel, io_to_buffer_dtype, results_per_store,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -355,6 +356,7 @@ pub fn emit_swiglu_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::Swiglu,
         spec.target_sm,
         spec.io_dtype,
         0,
@@ -841,6 +843,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::MhcCollapsedNorm,
         spec.target_sm,
         spec.io_dtype,
         final_smem,
@@ -1092,6 +1095,7 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::MhcStreamMix,
         spec.target_sm,
         spec.io_dtype,
         smem_bytes,
@@ -1288,6 +1292,19 @@ pub fn emit_sinkhorn_ptx_with_facts(
     body.push("st.shared.f32 [%r_saddr], %f_v; add.u32 %r_j, %r_j, 1; bra L_sm_n; L_sm_ne:".into());
     body.push("add.u32 %r_i, %r_i, 1; bra L_sm_r; L_sm_re:".into());
 
+    // Writes the matrix at `matrix` to global output and leaves.
+    let write_matrix = |body: &mut Vec<String>, matrix: &str| {
+        let lanes = results_per_store(hh, spec.io_dtype);
+        body.push("mov.u32 %r_idx, 0;".into());
+        body.push(format!("L_fw: setp.ge.u32 %p_d0, %r_idx, {hh}; @%p_d0 bra L_exit;"));
+        body.push(format!("shl.b32 %r_off, %r_idx, 2; add.u32 %r_saddr, {matrix}, %r_off;"));
+        for i in 0..lanes {
+            body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", 4 * i));
+        }
+        body.push(format!("mul.wide.u32 %rd_coff, %r_idx, {elem_bytes}; add.u64 %rd_ptr, %rd_out_row, %rd_coff;"));
+        emit_results_store(body, "%rd_ptr", lanes, spec.io_dtype);
+        body.push(format!("add.u32 %r_idx, %r_idx, {lanes}; bra L_fw;"));
+    };
     if !spec.backward {
         // First column normalization, then `iters - 1` rounds of row + column normalization.
         emit_norm_lines(&mut body, "%r_base", "%r_base", None, true, "f_c0");
@@ -1298,13 +1315,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
             emit_norm_lines(&mut body, "%r_base", "%r_base", None, true, "f_cn");
             body.push("add.u32 %r_it, %r_it, 1; bra L_fit; L_fite:".into());
         }
-        // Write final normalized matrix to global output.
-        body.push("mov.u32 %r_idx, 0;".into());
-        body.push(format!("L_fw: setp.ge.u32 %p_d0, %r_idx, {hh}; @%p_d0 bra L_exit;"));
-        body.push("shl.b32 %r_off, %r_idx, 2; add.u32 %r_saddr, %r_base, %r_off; ld.shared.f32 %f_v, [%r_saddr];".into());
-        body.push(format!("mul.wide.u32 %rd_coff, %r_idx, {elem_bytes}; add.u64 %rd_ptr, %rd_out_row, %rd_coff;"));
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_v", spec.io_dtype);
-        body.push("add.u32 %r_idx, %r_idx, 1; bra L_fw;".into());
+        write_matrix(&mut body, "%r_base");
     } else {
         // Backward: slots: 0=softmax, 1=state, 2=rowed, 3=col_norm, 4=cot, + sums_r/sums_c + kept checkpoints.
         body.push(format!("add.u32 %r_b_st, %r_base, {};", mat_bytes));
@@ -1449,7 +1460,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
 
         // Pull back through initial row softmax (`p * (dp - sum(dp * p))`) and store to global output.
         body.push("mov.u32 %r_i, 0;".into());
-        body.push(format!("L_bsm: setp.ge.u32 %p_d0, %r_i, {h}; @%p_d0 bra L_exit;"));
+        body.push(format!("L_bsm: setp.ge.u32 %p_d0, %r_i, {h}; @%p_d0 bra L_bsme;"));
         body.push("mov.f32 %f_sum, 0f00000000; mov.u32 %r_j, 0;".into());
         body.push(format!("L_bsd: setp.ge.u32 %p_d1, %r_j, {h}; @%p_d1 bra L_bsde;"));
         body.push(format!("mad.lo.u32 %r_idx, %r_i, {h}, %r_j; shl.b32 %r_off, %r_idx, 2;"));
@@ -1459,12 +1470,11 @@ pub fn emit_sinkhorn_ptx_with_facts(
         body.push("mov.u32 %r_j, 0;".into());
         body.push(format!("L_bsw: setp.ge.u32 %p_d1, %r_j, {h}; @%p_d1 bra L_bswe;"));
         body.push(format!("mad.lo.u32 %r_idx, %r_i, {h}, %r_j; shl.b32 %r_off, %r_idx, 2;"));
-        body.push("add.u32 %r_saddr, %r_b_ct, %r_off; ld.shared.f32 %f_v, [%r_saddr];".into());
         body.push("add.u32 %r_saddr, %r_base, %r_off; ld.shared.f32 %f_f, [%r_saddr];".into());
-        body.push("sub.f32 %f_v, %f_v, %f_sum; mul.f32 %f_v, %f_f, %f_v;".into());
-        body.push(format!("mul.wide.u32 %rd_coff, %r_idx, {elem_bytes}; add.u64 %rd_ptr, %rd_out_row, %rd_coff;"));
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_v", spec.io_dtype);
-        body.push("add.u32 %r_j, %r_j, 1; bra L_bsw; L_bswe: add.u32 %r_i, %r_i, 1; bra L_bsm;".into());
+        body.push("add.u32 %r_saddr, %r_b_ct, %r_off; ld.shared.f32 %f_v, [%r_saddr];".into());
+        body.push("sub.f32 %f_v, %f_v, %f_sum; mul.f32 %f_v, %f_f, %f_v; st.shared.f32 [%r_saddr], %f_v;".into());
+        body.push("add.u32 %r_j, %r_j, 1; bra L_bsw; L_bswe: add.u32 %r_i, %r_i, 1; bra L_bsm; L_bsme:".into());
+        write_matrix(&mut body, "%r_b_ct");
     }
 
     body.push("L_exit:".into());
@@ -1476,14 +1486,17 @@ pub fn emit_sinkhorn_ptx_with_facts(
 
     let reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_eps", "%f_v", "%f_f", "%f_max", "%f_sum", "%f_den", "%f_rcp"]),
+        PtxRegDecl::named(PtxType::F32, &RESULTS),
+        PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3"]),
         PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_tid", "%r_cta", "%r_m", "%r_smem_base", "%r_base", "%r_b_st", "%r_b_rw", "%r_b_cn", "%r_b_ct", "%r_b_sr", "%r_b_sc", "%r_b_ck", "%r_c", "%r_r0", "%r_rem", "%r_ck_src", "%r_i", "%r_j", "%r_idx", "%r_off", "%r_saddr", "%r_it", "%r_round", "%r_cvt"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_cot", "%rd_out", "%rd_smem_tmp", "%rd_row_off", "%rd_in_row", "%rd_cot_row", "%rd_out_row", "%rd_coff", "%rd_ptr"]),
-        PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d0", "%p_d1"]),
     ];
 
     finalize_row_kernel(
+        Emitter::Sinkhorn,
         spec.target_sm,
         spec.io_dtype,
         smem_bytes,
@@ -1790,6 +1803,7 @@ pub fn emit_mixed_sources_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::MixedSources,
         spec.target_sm,
         spec.io_dtype,
         plan.total_smem_bytes,

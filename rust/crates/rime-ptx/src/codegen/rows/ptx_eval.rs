@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::codegen::tma::TmaSwizzle;
+
 const SMEM_BASE: u32 = 0x1000_0000;
 const GMEM_STRIDE: u64 = 0x0100_0000;
 const GMEM_BASE: u64 = 0x2000_0000;
@@ -168,6 +170,9 @@ pub enum ParamVal {
         box_cols: u32,
         elem_bytes: u32,
     },
+    /// A tensor map whose tiles arrive swizzled, for kernels that read them with `ldmatrix`. The tensor cores
+    /// here read plain tiles whatever their descriptors say.
+    Swizzled(Box<ParamVal>, TmaSwizzle),
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -238,6 +243,7 @@ struct Tma2dDesc {
     box_rows: u32,
     box_cols: u32,
     elem_bytes: u32,
+    swizzle: TmaSwizzle,
 }
 
 #[derive(Debug, Default)]
@@ -654,7 +660,12 @@ fn run_ptx_grid_3d_with_opts(
     let mut param_map: HashMap<String, u64> = HashMap::new();
     let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
     for (idx, (name, val)) in params.iter().enumerate() {
+        let (val, swizzle) = match val {
+            ParamVal::Swizzled(map, swizzle) => (map.as_ref(), *swizzle),
+            plain => (plain, TmaSwizzle::None),
+        };
         let bits = match *val {
+            ParamVal::Swizzled(..) => panic!("`{name}` is swizzled twice"),
             ParamVal::Buf(b) => gmem.addr_of(b),
             ParamVal::U32(v) => v as u64,
             ParamVal::F32(v) => v.to_bits() as u64,
@@ -677,6 +688,7 @@ fn run_ptx_grid_3d_with_opts(
                         box_rows,
                         box_cols,
                         elem_bytes,
+                        swizzle,
                     },
                 );
                 handle
@@ -701,6 +713,7 @@ fn run_ptx_grid_3d_with_opts(
                         box_rows,
                         box_cols,
                         elem_bytes,
+                        swizzle,
                     },
                 );
                 handle
@@ -1253,6 +1266,19 @@ fn tma_swizzle_addr(swz_mode: u64, addr: usize) -> usize {
     addr ^ (((addr >> 7) & mask) << 4)
 }
 
+/// `tile` as a tensor map with `swizzle` stores it: the row of each 8 selects how the 16-byte columns are
+/// exchanged.
+fn swizzled(tile: Vec<u8>, swizzle: TmaSwizzle) -> Vec<u8> {
+    let Some(width) = swizzle.max_inner_box_bytes() else { return tile };
+    let mut stored = vec![0; tile.len()];
+    for (i, column) in tile.chunks(16).enumerate() {
+        let at = i * 16;
+        let to = at ^ ((at >> 3) & (width as usize - 16));
+        stored[to..to + 16].copy_from_slice(column);
+    }
+    stored
+}
+
 /// Decodes a `rows × 16` FP16/BF16 MMA operand tile from SMEM using either PTX ISA
 /// `SwizzleMode::None` core-matrix `(LBO, SBO)` addressing (for `cp.async.cg` non-TMA kernels)
 /// or CuTe `Swizzle<B,4,3>` TMA-staged layout.
@@ -1414,22 +1440,7 @@ fn exec_scalar(
                     }
                 }
             }
-            let swz_mode = match box_row_bytes {
-                128 => 1u64,
-                64 => 2u64,
-                32 => 3u64,
-                _ => 0u64,
-            };
-            if swz_mode == 0 {
-                smem.write(tid, dst, &tile);
-            } else {
-                let mut off = 0usize;
-                while off < total_bytes {
-                    let phys = tma_swizzle_addr(swz_mode, (dst as usize) + off) as u32;
-                    smem.write(tid, phys, &tile[off..off + 16]);
-                    off += 16;
-                }
-            }
+            smem.write(tid, dst, &swizzled(tile, desc.swizzle));
             let mb = astate
                 .mbars
                 .get_mut(&bar)
@@ -1990,13 +2001,17 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.wrapping_shr(y));
         }
-        "red.global.add.f32" => {
+        "red.global.add.f32" | "red.global.add.v4.f32" => {
             let ftz = |x: f32| if x.is_subnormal() { 0.0f32.copysign(x) } else { x };
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
-            let delta = ftz(st.get_f32(&a[1], t, cx, cy, nx));
-            let b = gmem.read(addr, 4);
-            let cur = ftz(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            gmem.write(addr, &ftz(cur + delta).to_le_bytes());
+            let srcs = strip_braces(&a[1]);
+            assert_eq!(addr % (4 * srcs.len() as u64), 0, "unaligned {op} at {addr:#x}");
+            for (at, src) in (addr..).step_by(4).zip(&srcs) {
+                let delta = ftz(st.get_f32(src, t, cx, cy, nx));
+                let b = gmem.read(at, 4);
+                let cur = ftz(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                gmem.write(at, &ftz(cur + delta).to_le_bytes());
+            }
         }
         "cvt.u32.u64" | "cvt.u32.s32" | "cvt.s32.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
         "cvt.u64.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
@@ -2032,6 +2047,10 @@ fn exec_scalar(
             let hi = f32_to_e2m1_satfinite(st.get_f32(&a[1], t, cx, cy, nx)) & 0x0f;
             let lo = f32_to_e2m1_satfinite(st.get_f32(&a[2], t, cx, cy, nx)) & 0x0f;
             st.set(&a[0], ((hi << 4) | lo) as u64);
+        }
+        "mov.pred" => {
+            let v = st.get(&a[1], t, cx, cy, nx);
+            st.set(&a[0], v);
         }
         "and.pred" => {
             let x = st.get(&a[1], t, cx, cy, nx) != 0;

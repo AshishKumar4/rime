@@ -15,6 +15,8 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
+    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
+    emit_syrk_ptx,
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
     GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
     GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
@@ -22,7 +24,10 @@ use rime_ptx::codegen::gemm::{
     emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
-use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
+use rime_ptx::codegen::legalize::NvidiaIsaFamily;
+use rime_ptx::codegen::pipeline::OverlapRule;
+use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
@@ -61,27 +66,82 @@ fn scratch_root() -> PathBuf {
     ptxas_scratch_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))).expect("create ptxas scratch dir")
 }
 
+type Version = (u32, u32, u32);
+
+/// What the kernels of one family showed.
+#[derive(Default)]
+struct Report {
+    failures: Vec<String>,
+    /// The overlap rules they break.
+    broken: Vec<(Emitter, NvidiaIsaFamily, OverlapRule)>,
+}
+
+/// One test for all families, so that every defect still listed in `KNOWN_DEFECTS` is looked for in all
+/// kernels.
+#[test]
+fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
+    let Some(ptxas) = resolve_ptxas() else {
+        return;
+    };
+    let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
+    require_blackwell_targets_if_enforced(version);
+    let families: [fn(&Path, Version) -> Report; 9] = [
+        certify_reduction,
+        certify_gemm,
+        certify_specialized_gemm,
+        certify_attention,
+        certify_recurrence,
+        certify_rows,
+        certify_stage4_gemm,
+        certify_decode_and_qsa,
+        certify_recurrence_steps,
+    ];
+    let reports: Vec<Report> = std::thread::scope(|scope| {
+        let ptxas = &ptxas;
+        let running = families.map(|certify| scope.spawn(move || certify(ptxas, version)));
+        running.into_iter().map(|family| family.join().expect("a family")).collect()
+    });
+    let failures: Vec<&str> =
+        reports.iter().flat_map(|report| report.failures.iter().map(String::as_str)).collect();
+    assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
+    // An older `ptxas` skipped the kernels of the targets it does not know.
+    if ptxas_supports_target(version, TargetSm::Sm120a) {
+        let fixed: Vec<_> = KNOWN_DEFECTS
+            .iter()
+            .filter(|row| !reports.iter().any(|report| report.broken.contains(row)))
+            .collect();
+        assert!(fixed.is_empty(), "no kernel shows these, so take them off KNOWN_DEFECTS: {fixed:#?}");
+    }
+}
+
 fn check_clean_cubin(
+
     label: &str,
-    ptx: &str,
+    kernel: &GeneratedKernel,
     sm: TargetSm,
     expected_symbol: &str,
     ptxas: &Path,
     scratch: &Path,
-    failures: &mut Vec<String>,
+    report: &mut Report,
 ) {
-    let assembled = match assemble_ptx(ptx, sm, ptxas, scratch, &[]) {
+    for defect in &kernel.known_defects {
+        let row = (kernel.emitter, kernel.plan.family, defect.rule);
+        if !report.broken.contains(&row) {
+            report.broken.push(row);
+        }
+    }
+    let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
             let short = err.to_string();
             let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
             eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
-            failures.push(format!("{label} ({sm}): {first_lines}"));
+            report.failures.push(format!("{label} ({sm}): {first_lines}"));
             return;
         }
     };
     if !assembled.info.is_executable() {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
             assembled.info.elf_type
         ));
@@ -93,20 +153,20 @@ fn check_clean_cubin(
         .iter()
         .find(|k| k.name == expected_symbol)
     else {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
             assembled.info.kernels
         ));
         return;
     };
     if !entry.is_kernel_entry || !entry.has_text {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
         ));
         return;
     }
     if !entry.has_regcount || entry.registers == 0 {
-        failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
+        report.failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
         return;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
@@ -115,7 +175,7 @@ fn check_clean_cubin(
             entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
         );
         eprintln!("[PTXAS SPILL] {msg}");
-        failures.push(msg);
+        report.failures.push(msg);
         return;
     }
     let bad_notes: Vec<_> = assembled
@@ -124,7 +184,7 @@ fn check_clean_cubin(
         .filter(|n| n.code == "C7507")
         .collect();
     if !bad_notes.is_empty() {
-        failures.push(format!(
+        report.failures.push(format!(
             "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
         ));
         return;
@@ -141,15 +201,9 @@ fn check_clean_cubin(
     );
 }
 
-#[test]
-fn ptxas_certifies_reduction_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_reduction(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     for sm in [
         TargetSm::Sm80,
@@ -160,7 +214,7 @@ fn ptxas_certifies_reduction_across_all_nvidia_sms_zero_spills() {
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pdl = matches!(
@@ -236,7 +290,7 @@ fn ptxas_certifies_reduction_across_all_nvidia_sms_zero_spills() {
         for (tag, spec) in specs {
             let generated = emit_reduction_kernel(spec).expect("emit reduction");
             let sym = &generated.module.kernels[0].name;
-            check_clean_cubin(tag, &generated.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &generated, sm, sym, ptxas, &scratch, &mut report);
         }
         if matches!(
             sm,
@@ -263,27 +317,21 @@ fn ptxas_certifies_reduction_across_all_nvidia_sms_zero_spills() {
             let sym = &fp8.module.kernels[0].name;
             check_clean_cubin(
                 "rmsnorm_bf16_fp8_quant",
-                &fp8.ptx_text,
+                &fp8,
                 sm,
                 sym,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
     }
-    assert!(failures.is_empty(), "reduction ptxas failures:\n{}", failures.join("\n"));
+    report
 }
 
-#[test]
-fn ptxas_certifies_gemm_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_gemm(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     let cases = [
         (
@@ -459,32 +507,91 @@ fn ptxas_certifies_gemm_across_all_nvidia_sms_zero_spills() {
     ];
 
     for (label, spec) in cases {
-        if !ptxas_supports_target(fp.version, spec.target_sm) {
+        if !ptxas_supports_target(version, spec.target_sm) {
             continue;
         }
         let generated = emit_gemm_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
             label,
-            &generated.ptx_text,
+            &generated,
             spec.target_sm,
             &spec.symbol,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
-    assert!(failures.is_empty(), "gemm ptxas failures:\n{}", failures.join("\n"));
+    report
 }
 
-#[test]
-fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
+    for target_sm in [
+        TargetSm::Sm80,
+        TargetSm::Sm89,
+        TargetSm::Sm90a,
+        TargetSm::Sm100a,
+        TargetSm::Sm103a,
+        TargetSm::Sm120a,
+    ] {
+        if !ptxas_supports_target(version, target_sm) {
+            continue;
+        }
+        let (dtype, output_dtype) = (MmaDType::Bf16, GemmOutputDType::F32);
+        let mut kernels = Vec::new();
+        for accumulate in [false, true] {
+            let syrk = SyrkSpec {
+                target_sm,
+                dtype,
+                output_dtype,
+                m: 256,
+                k: 256,
+                accumulate,
+                uses_pdl: false,
+                requested_tile: 0,
+            };
+            kernels.push(("syrk", emit_syrk_ptx(syrk).expect("syrk")));
+            let batched = BatchedGemmSpec {
+                target_sm,
+                dtype,
+                output_dtype,
+                epilogue: GemmEpilogue::Bias,
+                batch: 3,
+                m: 256,
+                n: 256,
+                k: 256,
+                accumulate,
+                uses_pdl: false,
+                accurate: false,
+            };
+            kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
+        }
+        for (num_outputs, n_dims) in [(2, [256, 256, 0]), (3, [256, 128, 128])] {
+            let chained = ChainedGemmSpec {
+                target_sm,
+                dtype,
+                output_dtype,
+                num_outputs,
+                m: 256,
+                k: 256,
+                n_dims,
+                has_bias: num_outputs == 3,
+                uses_pdl: false,
+            };
+            kernels.push(("chained", emit_chained_gemm_ptx(chained).expect("chained")));
+        }
+        for (label, kernel) in &kernels {
+            check_clean_cubin(label, kernel, target_sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        }
+    }
+    report
+}
+
+fn certify_attention(
+ptxas: &Path, version: Version) -> Report {
+    let scratch = scratch_root();
+    let mut report = Report::default();
 
     let fwd_cases = [
         ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
@@ -495,7 +602,7 @@ fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
         ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
     ];
     for (label, sm, bq, bkv, hd, stages, cluster, g2, swz) in fwd_cases {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let spec = AttentionCodegenSpec {
@@ -519,16 +626,16 @@ fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
             label,
-            &generated.ptx_text,
+            &generated,
             sm,
             &spec.symbol,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
 
-    if ptxas_supports_target(fp.version, TargetSm::Sm100a) {
+    if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
             symbol: "rime_attn_fwd_fp8_bkv16_sm100a".into(),
             target_sm: TargetSm::Sm100a,
@@ -551,12 +658,12 @@ fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
             .unwrap_or_else(|e| panic!("emit attn_fwd_fp8_bkv16_sm100a: {e}"));
         check_clean_cubin(
             "attn_fwd_fp8_bkv16_sm100a",
-            &generated.ptx_text,
+            &generated,
             TargetSm::Sm100a,
             &fp8_bkv16.symbol,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
 
@@ -568,7 +675,7 @@ fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
     for (label, sm, bq, bkv, hd, swz) in bwd_cases {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let spec = AttentionCodegenSpec {
@@ -592,26 +699,20 @@ fn ptxas_certifies_attention_fwd_and_bwd_across_all_nvidia_sms_zero_spills() {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(
             label,
-            &generated.ptx_text,
+            &generated,
             sm,
             &spec.symbol,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
-    assert!(failures.is_empty(), "attention ptxas failures:\n{}", failures.join("\n"));
+    report
 }
 
-#[test]
-fn ptxas_certifies_recurrence_all_stages_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     for sm in [
         TargetSm::Sm80,
@@ -620,7 +721,7 @@ fn ptxas_certifies_recurrence_all_stages_across_all_nvidia_sms_zero_spills() {
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let swz = if matches!(sm, TargetSm::Sm80) {
@@ -654,27 +755,21 @@ fn ptxas_certifies_recurrence_all_stages_across_all_nvidia_sms_zero_spills() {
             let generated = emit_recurrence_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(
                 &label,
-                &generated.ptx_text,
+                &generated,
                 sm,
                 &spec.symbol,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
     }
-    assert!(failures.is_empty(), "recurrence ptxas failures:\n{}", failures.join("\n"));
+    report
 }
 
-#[test]
-fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_rows(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     for sm in [
         TargetSm::Sm80,
@@ -684,7 +779,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pdl = matches!(
@@ -719,7 +814,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             ("rows_stream_rmsnorm_bwd_2560", emit_row_norm_bwd_ptx(stream_rms).unwrap()),
         ] {
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         let gated_rms = RowNormSpec {
@@ -734,7 +829,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             ("rows_gated_rmsnorm_bwd", emit_row_norm_bwd_ptx(gated_rms).unwrap()),
         ] {
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         let ln_inj = RowNormSpec {
@@ -753,7 +848,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             ("rows_layernorm_inj_bwd_3072", emit_row_norm_bwd_ptx(ln_inj).unwrap()),
         ] {
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         // 2. SwiGLU packed Fwd + Bwd (fast & accurate).
@@ -773,7 +868,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             })
             .unwrap();
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         // 3. LoopRes+/mHC collapsed RMSNorm + StreamMix + Sinkhorn + MixedSources.
@@ -797,7 +892,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             })
             .unwrap();
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         for (tag, backward) in [
@@ -816,7 +911,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             })
             .unwrap();
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         for (tag, dim, backward) in [
@@ -836,7 +931,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             })
             .unwrap();
             let sym = &g.module.kernels[0].name;
-            check_clean_cubin(tag, &g.ptx_text, sm, sym, &ptxas, &scratch, &mut failures);
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
         // Single-warp accurate LayerNorm + FP8 row norm + GateFirst BF16 (SMEM ordering & FP32 staging).
@@ -863,7 +958,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             row_width_hint: 128,
         })
         .unwrap();
-        check_clean_cubin("rows_ln_1warp_acc", &ln_1w.ptx_text, sm, &ln_1w.module.kernels[0].name, &ptxas, &scratch, &mut failures);
+        check_clean_cubin("rows_ln_1warp_acc", &ln_1w, sm, &ln_1w.module.kernels[0].name, ptxas, &scratch, &mut report);
 
         let gf_rms = emit_row_norm_fwd_ptx(RowNormSpec {
             target_sm: sm,
@@ -888,7 +983,7 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             row_width_hint: 128,
         })
         .unwrap();
-        check_clean_cubin("rows_rms_gate_first_fp32_stage", &gf_rms.ptx_text, sm, &gf_rms.module.kernels[0].name, &ptxas, &scratch, &mut failures);
+        check_clean_cubin("rows_rms_gate_first_fp32_stage", &gf_rms, sm, &gf_rms.module.kernels[0].name, ptxas, &scratch, &mut report);
 
         let ms = emit_mixed_sources_ptx(MixedSourcesSpec {
             target_sm: sm,
@@ -907,12 +1002,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
         .unwrap();
         check_clean_cubin(
             "rows_mixed_sources_anchored",
-            &ms.ptx_text,
+            &ms,
             sm,
             &ms.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         // 4. Router + GatherSum + GatherDot.
@@ -928,12 +1023,31 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
         .unwrap();
         check_clean_cubin(
             "rows_router_top8",
-            &rt.ptx_text,
+            &rt,
             sm,
             &rt.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
+        );
+        let weights_only = emit_router_ptx(RouterSpec {
+            target_sm: sm,
+            top_k: 8,
+            renormalize: true,
+            emit_counts: false,
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rows_router_top8_no_counts",
+            &weights_only,
+            sm,
+            &weights_only.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
         );
         for (tag, kind, routes, hw, hi, tpb) in [
             ("rows_gather_sum_k8", GatherRowKind::GatherSum, 8u32, true, true, 128u32),
@@ -959,12 +1073,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             .unwrap();
             check_clean_cubin(
                 tag,
-                &g.ptx_text,
+                &g,
                 sm,
                 &g.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -991,12 +1105,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             .unwrap();
             check_clean_cubin(
                 "rows_mxfp8_gated_tiled",
-                &mx.ptx_text,
+                &mx,
                 sm,
                 &mx.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
@@ -1021,27 +1135,21 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             .unwrap();
             check_clean_cubin(
                 "rows_nvfp4_transposed_tiled",
-                &fp4.ptx_text,
+                &fp4,
                 sm,
                 &fp4.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
     }
-    assert!(failures.is_empty(), "rows family ptxas failures:\n{}", failures.join("\n"));
+    report
 }
 
-#[test]
-fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     for sm in [
         TargetSm::Sm80,
@@ -1051,7 +1159,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pdl = matches!(
@@ -1086,12 +1194,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_dense_persist_bias_res",
-            &dense.ptx_text,
+            &dense,
             sm,
             &dense.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let swiglu = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1103,12 +1211,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_swiglu_packed",
-            &swiglu.ptx_text,
+            &swiglu,
             sm,
             &swiglu.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
@@ -1122,12 +1230,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_clc_gelu",
-                &clc.ptx_text,
+                &clc,
                 sm,
                 &clc.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let nvfp4 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1143,12 +1251,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_nvfp4_tiled",
-                &nvfp4.ptx_text,
+                &nvfp4,
                 sm,
                 &nvfp4.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let step128 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1163,12 +1271,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_step128",
-                &step128.ptx_text,
+                &step128,
                 sm,
                 &step128.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let mxfp8_in = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1183,12 +1291,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_mxfp8_in",
-                &mxfp8_in.ptx_text,
+                &mxfp8_in,
                 sm,
                 &mxfp8_in.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let mxfp8_m64 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1204,12 +1312,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_mxfp8_m64",
-                &mxfp8_m64.ptx_text,
+                &mxfp8_m64,
                 sm,
                 &mxfp8_m64.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             for (label, dt, n_len, req_tn, k_len) in [
@@ -1236,12 +1344,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 .unwrap();
                 check_clean_cubin(
                     label,
-                    &fp4_nt.ptx_text,
+                    &fp4_nt,
                     sm,
                     &fp4_nt.module.kernels[0].name,
-                    &ptxas,
+                    ptxas,
                     &scratch,
-                    &mut failures,
+                    &mut report,
                 );
             }
 
@@ -1261,12 +1369,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_nvfp4_block_scaled_n192",
-                &bs_nv_192.ptx_text,
+                &bs_nv_192,
                 sm,
                 &bs_nv_192.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let bs_mx_192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1285,12 +1393,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_mxfp8_block_scaled_n192",
-                &bs_mx_192.ptx_text,
+                &bs_mx_192,
                 sm,
                 &bs_mx_192.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             for tn in [192u32, 248] {
@@ -1311,12 +1419,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 .unwrap();
                 check_clean_cubin(
                     &format!("gemm_sibling_dc_nvfp4_n{tn}"),
-                    &sib.ptx_text,
+                    &sib,
                     sm,
                     &sib.module.kernels[0].name,
-                    &ptxas,
+                    ptxas,
                     &scratch,
-                    &mut failures,
+                    &mut report,
                 );
             }
 
@@ -1334,12 +1442,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_swiglu_mxfp8_n192",
-                &lone_n192.ptx_text,
+                &lone_n192,
                 sm,
                 &lone_n192.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let sw_tail24 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1356,12 +1464,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_swiglu_tail24",
-                &sw_tail24.ptx_text,
+                &sw_tail24,
                 sm,
                 &sw_tail24.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let sw_fp4 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1375,12 +1483,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_blackwell_swiglu_nvfp4",
-                &sw_fp4.ptx_text,
+                &sw_fp4,
                 sm,
                 &sw_fp4.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -1397,12 +1505,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_nvfp4_block_scaled",
-                &sm120_nvfp4.ptx_text,
+                &sm120_nvfp4,
                 sm,
                 &sm120_nvfp4.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let sm120_mxfp8 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1417,12 +1525,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_mxfp8_block_scaled",
-                &sm120_mxfp8.ptx_text,
+                &sm120_mxfp8,
                 sm,
                 &sm120_mxfp8.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let sm120_fp4_k80 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1441,12 +1549,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_nvfp4_k80_nontma",
-                &sm120_fp4_k80.ptx_text,
+                &sm120_fp4_k80,
                 sm,
                 &sm120_fp4_k80.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let sm120_step128_m128 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1462,12 +1570,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_sm120_step128_lone_m128",
-                &sm120_step128_m128.ptx_text,
+                &sm120_step128_m128,
                 sm,
                 &sm120_step128_m128.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -1484,12 +1592,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_step128_fp8",
-                &step128_other.ptx_text,
+                &step128_other,
                 sm,
                 &step128_other.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -1509,12 +1617,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             assert!(!unaligned_k65.uses_tma);
             check_clean_cubin(
                 "gemm_s4_unaligned_k65_non_tma",
-                &unaligned_k65.ptx_text,
+                &unaligned_k65,
                 sm,
                 &unaligned_k65.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -1533,12 +1641,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_hopper_nonpersist_odd_n",
-                &h_nonpersist.ptx_text,
+                &h_nonpersist,
                 sm,
                 &h_nonpersist.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -1554,12 +1662,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_f8e4m3_residual_accumulate",
-                &f8_res_acc.ptx_text,
+                &f8_res_acc,
                 sm,
                 &f8_res_acc.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let mx = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
@@ -1573,12 +1681,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_mxfp8_epilogue",
-                &mx.ptx_text,
+                &mx,
                 sm,
                 &mx.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -1594,12 +1702,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_gmm_gathered_swiglu",
-            &gmm.ptx_text,
+            &gmm,
             sm,
             &gmm.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let gmm_acc = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
@@ -1614,12 +1722,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_gmm_accumulate",
-            &gmm_acc.ptx_text,
+            &gmm_acc,
             sm,
             &gmm_acc.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
@@ -1639,12 +1747,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_tgmm_splitk_gathered_acc",
-            &tgmm.ptx_text,
+            &tgmm,
             sm,
             &tgmm.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let gmm_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
@@ -1658,12 +1766,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_moe_gmm_seq_geglu",
-            &gmm_geglu.ptx_text,
+            &gmm_geglu,
             sm,
             &gmm_geglu.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         // Theme #6: Split-K GEMV (unpaired 128x16, paired routed GeGLU 64x16 + narrow FP8/BF16,
@@ -1687,12 +1795,38 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_splitk_gemv_unpaired",
-            &gemv_unp.ptx_text,
+            &gemv_unp,
             sm,
             &gemv_unp.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
+        );
+        let gemv_f32 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                epilogue: GemmEpilogue::Plain,
+                output_dtype: GemmOutputDType::F32,
+                m: 4,
+                n: 2560,
+                k: 512,
+                persistent: false,
+                ..base_req
+            },
+            round_pre_act: false,
+            requested_splits: 1,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_gemv_f32",
+            &gemv_f32,
+            sm,
+            &gemv_f32.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
         );
 
         let gemv_routed = emit_splitk_gemv_ptx(SplitKGemvSpec {
@@ -1716,12 +1850,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_splitk_gemv_routed_geglu",
-            &gemv_routed.ptx_text,
+            &gemv_routed,
             sm,
             &gemv_routed.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let gemv_merge = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
@@ -1743,12 +1877,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_splitk_gemv_merge_swiglu",
-            &gemv_merge.ptx_text,
+            &gemv_merge,
             sm,
             &gemv_merge.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let gemv_merge_rbias = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
@@ -1772,12 +1906,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_splitk_gemv_merge_routed_bias",
-            &gemv_merge_rbias.ptx_text,
+            &gemv_merge_rbias,
             sm,
             &gemv_merge_rbias.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let lce_fwd = emit_linear_ce_fwd_ptx(LinearCeSpec {
@@ -1799,12 +1933,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_linear_ce_fwd_bias_best",
-            &lce_fwd.ptx_text,
+            &lce_fwd,
             sm,
             &lce_fwd.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let lce_merge = emit_linear_ce_merge_ptx(LinearCeSpec {
@@ -1826,12 +1960,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         .unwrap();
         check_clean_cubin(
             "gemm_s4_linear_ce_merge_best",
-            &lce_merge.ptx_text,
+            &lce_merge,
             sm,
             &lce_merge.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let hook_spec = GemmHookKernelSpec {
@@ -1853,22 +1987,22 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         let (hk_fwd, _) = emit_gemm_hook_epilogue_ptx(&hook_spec).unwrap();
         check_clean_cubin(
             "gemm_s4_hook_epilogue_fwd",
-            &hk_fwd.ptx_text,
+            &hk_fwd,
             sm,
             &hk_fwd.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
         let (hk_vjp, _) = emit_gemm_hook_epilogue_vjp_ptx(&hook_spec).unwrap();
         check_clean_cubin(
             "gemm_s4_hook_epilogue_vjp",
-            &hk_vjp.ptx_text,
+            &hk_vjp,
             sm,
             &hk_vjp.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         if matches!(sm, TargetSm::Sm90a) {
@@ -1933,12 +2067,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             ] {
                 check_clean_cubin(
                     label,
-                    &k_gen.ptx_text,
+                    &k_gen,
                     sm,
                     &k_gen.module.kernels[0].name,
-                    &ptxas,
+                    ptxas,
                     &scratch,
-                    &mut failures,
+                    &mut report,
                 );
             }
         }
@@ -1959,12 +2093,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_tcgen05_rings64_halves_swizzle_192",
-                &halves.ptx_text,
+                &halves,
                 sm,
                 &halves.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             // Odd-K (`K=65`) non-TMA `mma.sync` fallback on Blackwell DC for both `GroupedGmm` & `LinearCe`.
             let odd_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
@@ -1980,12 +2114,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_odd_k65_gmm",
-                &odd_gmm.ptx_text,
+                &odd_gmm,
                 sm,
                 &odd_gmm.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             let odd_lce = emit_linear_ce_fwd_ptx(LinearCeSpec {
                 target_sm: sm,
@@ -2006,12 +2140,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_s4_dc_odd_k65_linear_ce",
-                &odd_lce.ptx_text,
+                &odd_lce,
                 sm,
                 &odd_lce.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             let m64_n48 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
             req: GemmPlanRequest {
@@ -2030,12 +2164,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             assert!(!m64_n48.uses_tma && m64_n48.formal_abi.tma_expectations.is_empty());
             check_clean_cubin(
                 "gemm_s4_dc_m64_n48_k64_non_tma",
-                &m64_n48.ptx_text,
+                &m64_n48,
                 sm,
                 &m64_n48.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             // Zero-copy N-minor `b_kn = true` (`B[K, N]` / `W[G, K, N]`): dense BF16, SwiGLU,
             // FP8, unaligned-N (`N=260`), and grouped `gmm` (`W[8, K, N]`, `SwigluPacked` + gather).
@@ -2059,12 +2193,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 .unwrap();
                 check_clean_cubin(
                     tag,
-                    &kn_k.ptx_text,
+                    &kn_k,
                     sm,
                     &kn_k.module.kernels[0].name,
-                    &ptxas,
+                    ptxas,
                     &scratch,
-                    &mut failures,
+                    &mut report,
                 );
             }
             let gmm_kn = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
@@ -2082,12 +2216,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gmm_kn_swiglu_gath",
-                &gmm_kn.ptx_text,
+                &gmm_kn,
                 sm,
                 &gmm_kn.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             // Traced device-buffer tensor/column scales (+ NVFP4 output tensor scale buffer on Blackwell).
             let dev_scales = GemmEpilogueScales {
@@ -2116,12 +2250,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gemm_traced_dev_scales_swiglu",
-                &sc_dense.ptx_text,
+                &sc_dense,
                 sm,
                 &sc_dense.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             let sc_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
             req: GemmPlanRequest {
@@ -2142,12 +2276,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             .unwrap();
             check_clean_cubin(
                 "gmm_kn_traced_dev_scales_swiglu",
-                &sc_gmm.ptx_text,
+                &sc_gmm,
                 sm,
                 &sc_gmm.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
             // v0.1.6: rank-4/5 tiled input scales + block-scaled MXFP8/NVFP4 GroupedGmm & GroupedTgmm.
             if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
@@ -2175,12 +2309,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     .unwrap();
                     check_clean_cubin(
                         tag,
-                        &k_dt.ptx_text,
+                        &k_dt,
                         sm,
                         &k_dt.module.kernels[0].name,
-                        &ptxas,
+                        ptxas,
                         &scratch,
-                        &mut failures,
+                        &mut report,
                     );
                 }
                 for (tag, dt, scale_mode, ep, gath, tiled_in) in [
@@ -2225,12 +2359,12 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     .unwrap();
                     check_clean_cubin(
                         tag,
-                        &k_gmm.ptx_text,
+                        &k_gmm,
                         sm,
                         &k_gmm.module.kernels[0].name,
-                        &ptxas,
+                        ptxas,
                         &scratch,
-                        &mut failures,
+                        &mut report,
                     );
                 }
                 for (tag, dt, scale_mode, tiled_in) in [
@@ -2262,29 +2396,23 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     .unwrap();
                     check_clean_cubin(
                         tag,
-                        &k_tgmm.ptx_text,
+                        &k_tgmm,
                         sm,
                         &k_tgmm.module.kernels[0].name,
-                        &ptxas,
+                        ptxas,
                         &scratch,
-                        &mut failures,
+                        &mut report,
                     );
                 }
             }
         }
     }
-    assert!(failures.is_empty(), "Stage 4 GEMM/MoE ptxas failures:\n{}", failures.join("\n"));
+    report
 }
 
-#[test]
-fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     for sm in [
         TargetSm::Sm80,
@@ -2294,7 +2422,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pdl = matches!(
@@ -2332,12 +2460,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_decode_split_paged_sink_cap",
-            &sp.ptx_text,
+            &sp,
             sm,
             &sp.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let mg = emit_flash_decode_merge_ptx(FlashDecodeSpec {
@@ -2352,12 +2480,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_decode_merge",
-            &mg.ptx_text,
+            &mg,
             sm,
             &mg.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let qf = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
@@ -2375,12 +2503,40 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_qsa_fwd_doc_sink_mla",
-            &qf.ptx_text,
+            &qf,
             sm,
             &qf.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
+        );
+
+        let qf_plain = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaForward,
+                seq_q: 1024,
+                seq_kv: 1024,
+                num_q_heads: 8,
+                num_kv_heads: 2,
+                head_dim: 128,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_qsa_fwd_causal",
+            &qf_plain,
+            sm,
+            &qf_plain.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
         );
 
         let qb = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
@@ -2398,17 +2554,46 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_qsa_bwd_doc_sink_mla",
-            &qb.ptx_text,
+            &qb,
             sm,
             &qb.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
+        );
+
+        let qb_plain = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                seq_q: 1024,
+                seq_kv: 1024,
+                num_q_heads: 8,
+                num_kv_heads: 1,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::SlidingWindow { window_size: 40 },
+                softcap: false,
+                has_sinks: false,
+                ..base_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_s4_qsa_bwd_short_window",
+            &qb_plain,
+            sm,
+            &qb_plain.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
         );
     }
 
     // Absorbed MLA `Dqk=576 (512+64), Dv=512` on Blackwell B300 + tight-SMEM auto prefill on L4 (`sm_89`).
-    if ptxas_supports_target(fp.version, TargetSm::Sm103a) {
+    if ptxas_supports_target(version, TargetSm::Sm103a) {
         let mla576_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::DecodeSplitKv,
             dtype: MmaDType::Bf16,
@@ -2440,12 +2625,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_decode_split_mla576",
-            &sp576.ptx_text,
+            &sp576,
             TargetSm::Sm103a,
             &sp576.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
         let qb576 = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm103a,
@@ -2462,15 +2647,15 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_qsa_bwd_mla576",
-            &qb576.ptx_text,
+            &qb576,
             TargetSm::Sm103a,
             &qb576.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
-    if ptxas_supports_target(fp.version, TargetSm::Sm89) {
+    if ptxas_supports_target(version, TargetSm::Sm89) {
         let l4_hw = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         let l4_plan = rime_ptx::codegen::attention::derive_attention_plan(
             AttentionPlanRequest {
@@ -2519,12 +2704,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_s4_l4_d192_auto_prefill",
-            &l4_gen.ptx_text,
+            &l4_gen,
             TargetSm::Sm89,
             &l4_gen.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
 
@@ -2538,7 +2723,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pdl = matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a);
@@ -2573,12 +2758,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_t7_tc_decode_direct",
-            &dec_dir.ptx_text,
+            &dec_dir,
             sm,
             &dec_dir.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
         let dec_sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -2592,12 +2777,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_t7_tc_decode_split",
-            &dec_sp.ptx_text,
+            &dec_sp,
             sm,
             &dec_sp.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
         let tc_qsa_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::QsaForward,
@@ -2629,12 +2814,12 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_t7_tc_qsa_fwd",
-            &qsa_f.ptx_text,
+            &qsa_f,
             sm,
             &qsa_f.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
         let qsa_b = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -2647,15 +2832,15 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_t7_tc_qsa_bwd",
-            &qsa_b.ptx_text,
+            &qsa_b,
             sm,
             &qsa_b.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
-    if ptxas_supports_target(fp.version, TargetSm::Sm103a) {
+    if ptxas_supports_target(version, TargetSm::Sm103a) {
         let mla_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
@@ -2686,30 +2871,20 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "attn_t7_mla576_decode_direct",
-            &mla_dir.ptx_text,
+            &mla_dir,
             TargetSm::Sm103a,
             &mla_dir.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
     }
-    assert!(
-        failures.is_empty(),
-        "Stage 4 FlashDecoding/QSA ptxas failures:\n{}",
-        failures.join("\n")
-    );
+    report
 }
 
-#[test]
-fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_zero_spills() {
-    let Some(ptxas) = resolve_ptxas() else {
-        return;
-    };
-    let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
-    require_blackwell_targets_if_enforced(fp.version);
+fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
-    let mut failures = Vec::new();
+    let mut report = Report::default();
 
     for sm in [
         TargetSm::Sm80,
@@ -2719,7 +2894,7 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         TargetSm::Sm103a,
         TargetSm::Sm120a,
     ] {
-        if !ptxas_supports_target(fp.version, sm) {
+        if !ptxas_supports_target(version, sm) {
             continue;
         }
         let pdl = matches!(
@@ -2755,12 +2930,27 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rec_s4_step_pkd_delta_skip",
-            &step_k.ptx_text,
+            &step_k,
             sm,
             &step_k.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
+        );
+        let step_f32 = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::F32,
+            req: RecurrencePlanRequest { dtype: MmaDType::Tf32, ..base_req },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_step_f32",
+            &step_f32,
+            sm,
+            &step_f32.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
         );
 
         let step_stateless = emit_recurrence_step_ptx(RecurrenceStepSpec {
@@ -2775,12 +2965,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rec_s4_step_pkd_delta_stateless",
-            &step_stateless.ptx_text,
+            &step_stateless,
             sm,
             &step_stateless.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let bwd_k = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
@@ -2797,12 +2987,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rec_s4_bwd_pkd_delta_skip_dhf",
-            &bwd_k.ptx_text,
+            &bwd_k,
             sm,
             &bwd_k.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let bwd_lin = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
@@ -2821,12 +3011,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rec_s4_bwd_phd_linear_skip",
-            &bwd_lin.ptx_text,
+            &bwd_lin,
             sm,
             &bwd_lin.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         for w in [4u32, 16u32, 31u32] {
@@ -2859,12 +3049,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
             .unwrap();
             check_clean_cubin(
                 &format!("rec_s4_conv1d_fwd_w{w}_silu_state_2560"),
-                &cf.ptx_text,
+                &cf,
                 sm,
                 &cf.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
 
             let cb = emit_depthwise_conv1d_bwd_ptx(DepthwiseConv1dSpec {
@@ -2879,12 +3069,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
             .unwrap();
             check_clean_cubin(
                 &format!("rec_s4_conv1d_bwd_w{w}_silu_dsin_dsout_2560"),
-                &cb.ptx_text,
+                &cb,
                 sm,
                 &cb.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -2902,12 +3092,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rec_s4_step_pool_pkd_delta_ldg128",
-            &pool_k.ptx_text,
+            &pool_k,
             sm,
             &pool_k.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let cbwd_dim = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
@@ -2936,21 +3126,24 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
             requested_chunk_size: 64,
             requested_value_block: 0,
         };
-        let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: cbwd_base,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "rec_s4_chunk_bwd_dq_dh",
-            &dqdh_k.ptx_text,
-            sm,
-            &dqdh_k.module.kernels[0].name,
-            &ptxas,
-            &scratch,
-            &mut failures,
-        );
+        // Per-key exponents take so much shared memory that some of these hold one chunk.
+        for decay in [DecayKind::PerHead, DecayKind::PerKeyDim] {
+            let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: RecurrencePlanRequest { decay, ..cbwd_base },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "rec_s4_chunk_bwd_dq_dh",
+                &dqdh_k,
+                sm,
+                &dqdh_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
             target_sm: sm,
@@ -2964,12 +3157,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rec_s4_chunk_bwd_wy_key_vq_held",
-            &wykey_k.ptx_text,
+            &wykey_k,
             sm,
             &wykey_k.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let rch_k = emit_row_chain_ptx(
@@ -2992,12 +3185,12 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rows_s4_chain_rmsnorm_silu_mul",
-            &rch_k.ptx_text,
+            &rch_k,
             sm,
             &rch_k.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
         let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
@@ -3014,37 +3207,38 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
         .unwrap();
         check_clean_cubin(
             "rows_s4_top_k_mask_k100",
-            &tkm_k.ptx_text,
+            &tkm_k,
             sm,
             &tkm_k.module.kernels[0].name,
-            &ptxas,
+            ptxas,
             &scratch,
-            &mut failures,
+            &mut report,
         );
 
-        for (tag, op, excl, rev) in [
-            ("rows_s4_prefix_scan_add_rev", PrefixScanOp::Add, true, true),
-            ("rows_s4_prefix_scan_affine_fwd", PrefixScanOp::Affine, false, false),
+        for (tag, op, excl, rev, chunked) in [
+            ("rows_s4_prefix_scan_add_rev", PrefixScanOp::Add, true, true, true),
+            ("rows_s4_prefix_scan_affine_fwd", PrefixScanOp::Affine, false, false, true),
+            ("rows_s4_prefix_scan_add_fwd", PrefixScanOp::Add, false, false, false),
         ] {
             let sc_k = emit_chunked_prefix_scan_ptx(ChunkedPrefixScanSpec {
                 target_sm: sm,
                 op,
                 exclusive: excl,
                 reverse: rev,
-                emit_chunk_totals: true,
-                has_carry_in: true,
+                emit_chunk_totals: chunked,
+                has_carry_in: chunked,
                 uses_pdl: pdl,
                 threads_per_block: 0,
             })
             .unwrap();
             check_clean_cubin(
                 tag,
-                &sc_k.ptx_text,
+                &sc_k,
                 sm,
                 &sc_k.module.kernels[0].name,
-                &ptxas,
+                ptxas,
                 &scratch,
-                &mut failures,
+                &mut report,
             );
         }
 
@@ -3071,13 +3265,9 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
                     swizzle: swz,
                 })
                 .unwrap();
-                check_clean_cubin(tag, &g.ptx_text, sm, &g.module.kernels[0].name, &ptxas, &scratch, &mut failures);
+                check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "Stage 4 Recurrence/Conv1d ptxas failures:\n{}",
-        failures.join("\n")
-    );
+    report
 }

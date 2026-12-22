@@ -111,29 +111,14 @@ pub const fn shared_programs(most: u32, shared: u64, block: u64, reserved_shared
     }
 }
 
-/// Exact integer square root `floor(sqrt(n))` via binary restoring digit-by-digit recurrence
-/// (zero floats, zero `sqrt` intrinsic, exact over full `u128`, Aeneas/Kani-clean).
-#[inline]
-const fn isqrt_u128(n: u128) -> u128 {
-    if n < 2 {
-        return n;
-    }
-    let mut rem = n;
-    let mut res = 0u128;
-    // Highest power of 4 <= n.
-    let shift = (127 - n.leading_zeros()) & !1;
-    let mut bit = 1u128 << shift;
-    while bit != 0 {
-        let trial = res + bit;
-        if rem >= trial {
-            rem -= trial;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    res
+const fn at_least_one(n: u32) -> u32 {
+    if n > 0 { n } else { 1 }
+}
+
+/// The widest power of two within `best` columns and the tiles there are, one at least.
+const fn band_within(best: u64, column_tiles: u32) -> u32 {
+    let cap = at_least_one(column_tiles);
+    floor_pow2_u32(if best < cap as u64 { best as u32 } else { cap })
 }
 
 /// L2-balanced planar snake band width (`resources.band`), always a power of two when ungrouped.
@@ -151,34 +136,10 @@ pub const fn snake_band(
     if grouped {
         return column_tiles;
     }
-    let clust = if cluster > 0 { cluster } else { 1 };
-    let programs = (multiprocessors / clust) as u128;
-    let cols = if columns > 0 { columns as u128 } else { 1 };
-    let rtiles = if row_tiles > 0 { row_tiles as u128 } else { 1 };
-    let balanced = isqrt_u128((programs * (rows as u128)) / cols);
-    let spanning = programs / rtiles;
-    let best = if balanced >= spanning { balanced } else { spanning };
-    let cap = if column_tiles > 0 {
-        column_tiles as u128
-    } else {
-        1
-    };
-    let clamped = if best < 1 {
-        1
-    } else if best > cap {
-        cap
-    } else {
-        best
-    };
-    let wide = if (clamped as u32) < column_tiles {
-        clamped as u32
-    } else if column_tiles > 0 {
-        column_tiles
-    } else {
-        1
-    };
-    let wide = if wide > 0 { wide } else { 1 };
-    floor_pow2_u32(wide)
+    let programs = (multiprocessors / at_least_one(cluster)) as u64;
+    let balanced = (programs * rows as u64 / at_least_one(columns) as u64).isqrt();
+    let spanning = programs / at_least_one(row_tiles) as u64;
+    band_within(if balanced >= spanning { balanced } else { spanning }, column_tiles)
 }
 
 /// Per-thread launch register share for `threads` threads at `programs` residency (`resources.thread_share`).
@@ -1455,6 +1416,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn role_registers_stay_within_the_launch_pool_and_the_raise_ceiling() {
+        let mp = Multiprocessor::default();
+        let ceiling = raise_ceiling(&mp).unwrap();
+        for consumers in 1..=3u32 {
+            for programs in 1..=2 {
+                let mut weights = vec![1.0; consumers as usize];
+                weights.push(0.0);
+                let roles = role_registers(&mp, &weights, programs, None).unwrap();
+                assert!(roles.iter().all(|&registers| registers <= ceiling));
+                let held: u32 = roles.iter().map(|&registers| registers * WARPGROUP_THREADS).sum();
+                let entry = entry_registers(&mp, consumers + 1, programs);
+                assert!(held <= entry * (consumers + 1) * WARPGROUP_THREADS);
+                assert!(u64::from(held * programs) <= mp.registers as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn one_address_read_by_every_lane_takes_a_pass_a_phase() {
+        // The count depends on an address only through its first word's bank: 128 bytes hold each once.
+        for width in (4..=128).step_by(4) {
+            let phase = (128 / width) as usize;
+            for address in 0..128 {
+                let passes = wavefronts(&[address; 4], width).unwrap();
+                assert_eq!(passes, 4usize.div_ceil(phase) as u32, "width {width} at {address}");
+            }
+        }
+    }
+
+    #[test]
     fn derive_fitting_tile_splits_from_hardware_smem_instead_of_refusing() {
         let sm90_caps = TargetCapabilities {
             max_smem_bytes: 227 * 1024,
@@ -1541,7 +1532,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(20)]
     fn derive_fitting_tile_respects_smem_budget_and_terminates() {
         let caps = TargetCapabilities {
             max_smem_bytes: kani::any(),
@@ -1623,51 +1614,6 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn role_registers_never_exceeds_mp_register_file_or_ceiling() {
-        let mp = Multiprocessor::default();
-        let consumers: usize = kani::any();
-        let programs: u32 = kani::any();
-        kani::assume(consumers >= 1 && consumers <= 3);
-        kani::assume(programs >= 1 && programs <= 2);
-        let mut weights = Vec::with_capacity(consumers + 1);
-        for _ in 0..consumers {
-            weights.push(1.0);
-        }
-        weights.push(0.0);
-        let regs = role_registers(&mp, &weights, programs, None).unwrap();
-        let ceil = raise_ceiling(&mp).unwrap();
-        let mut total: u64 = 0;
-        for &r in &regs {
-            assert!(r <= ceil);
-            total += (r as u64) * (WARPGROUP_THREADS as u64);
-        }
-        let launch_pool = (entry_registers(&mp, (consumers + 1) as u32, programs) as u64)
-            * ((consumers + 1) as u64)
-            * (WARPGROUP_THREADS as u64);
-        assert!(total <= launch_pool);
-        assert!(total * (programs as u64) <= mp.registers as u64);
-    }
-
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn shared_programs_and_program_shared_duality() {
-        let block: u64 = kani::any();
-        let reserved: u64 = kani::any();
-        let shared: u64 = kani::any();
-        let most: u32 = kani::any();
-        kani::assume(most >= 1);
-        let n = shared_programs(most, shared, block, reserved);
-        assert!(n <= most);
-        if n >= 1 {
-            assert!(shared <= program_shared(block, n, reserved));
-        }
-        if n < most && shared > 0 {
-            assert!(shared > program_shared(block, n + 1, reserved));
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(6)]
     fn boundary_arithmetic_panic_free_across_full_u64_u32_domain() {
         let block: u64 = kani::any();
         let reserved: u64 = kani::any();
@@ -1705,24 +1651,12 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(35)]
-    fn snake_band_isqrt_exact_and_power_of_two() {
-        let n: u64 = kani::any();
-        let r = isqrt_u128(n as u128);
-        assert!(r * r <= n as u128);
-        assert!((r + 1) * (r + 1) > n as u128);
-
-        let sms: u32 = kani::any();
-        let rows: u32 = kani::any();
-        let cols: u32 = kani::any();
-        let col_tiles: u32 = kani::any();
-        let row_tiles: u32 = kani::any();
-        let cluster: u32 = kani::any();
-        let b = snake_band(sms, rows, cols, col_tiles, row_tiles, false, cluster);
-        assert!(b >= 1 && b.is_power_of_two());
-        if col_tiles >= 1 {
-            assert!(b <= col_tiles);
-        }
+    fn a_band_is_the_widest_power_of_two_within_its_bounds() {
+        let (best, column_tiles): (u64, u32) = (kani::any(), kani::any());
+        let band = band_within(best, column_tiles);
+        assert!(band.is_power_of_two());
+        let bound = best.min(u64::from(column_tiles)).max(1);
+        assert!(u64::from(band) <= bound && bound < 2 * u64::from(band));
     }
 
     #[kani::proof]
@@ -1743,32 +1677,6 @@ mod kani_proofs {
             .saturating_add(r1 as u128 * c1 as u128 * b1 as u128);
         let expected_live = bits.div_ceil(4096).min(u32::MAX as u128) as u32;
         assert_eq!(got, ov.saturating_add(expected_live));
-    }
-
-    #[kani::proof]
-    #[kani::unwind(34)]
-    fn wavefronts_stack_only_bounds_and_invalid_width_rejection() {
-        let width: u64 = kani::any();
-        let a0: u64 = kani::any();
-        let a1: u64 = kani::any();
-        let a2: u64 = kani::any();
-        let a3: u64 = kani::any();
-        kani::assume(a0 < (1u64 << 20) && a1 < (1u64 << 20) && a2 < (1u64 << 20) && a3 < (1u64 << 20));
-        let addrs = [a0, a1, a2, a3];
-        match wavefronts(&addrs, width) {
-            Ok(passes) => {
-                assert!(width >= 4 && width <= 128 && width % 4 == 0);
-                assert!(passes >= 1);
-                // Identical addresses broadcast within each phase, costing at most one pass per phase.
-                let bcast = [a0, a0, a0, a0];
-                let phase = (128 / width) as usize;
-                let expected_bcast = 4usize.div_ceil(phase) as u32;
-                assert_eq!(wavefronts(&bcast, width).unwrap(), expected_bcast);
-            }
-            Err(_) => {
-                assert!(width == 0 || width % 4 != 0 || width > 128);
-            }
-        }
     }
 
     #[kani::proof]

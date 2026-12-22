@@ -26,6 +26,7 @@ import Rime.Ptx.Gemm
 import Rime.Ptx.Attention
 import Rime.Ptx.Recurrence
 import Rime.Ptx.Tma
+import Rime.Schedule.Pipeline
 import Rime.Schedule.Plan
 import Rime.Schedule.Protocol
 import Rime.Schedule.Verify

@@ -9,6 +9,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
@@ -898,7 +899,7 @@ fn emit_recurrence_step_core(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::RecurrenceStep, facts, isa_plan, 0, kernel, formal_abi)
 }
 /// Emits reverse state-carry backward kernel for GDN / KDA / SSD / GLA (both linear and delta-rule):
 /// Given pre-step forward states `h_states[BH, T, Dk*Dv]` (`H_{t-1}`), `dO[BH, T, Dv]`, optional
@@ -1725,7 +1726,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::RecurrenceStepBackward, facts, isa_plan, 0, kernel, formal_abi)
 }
 
 /// Channel ordering of `[V, Q, K]` inside the pre-conv token tensor `[rows, S, C]` and history
@@ -2931,7 +2932,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::RecurrenceStep, facts, isa_plan, 0, kernel, formal_abi)
 }
 
 #[cfg(test)]

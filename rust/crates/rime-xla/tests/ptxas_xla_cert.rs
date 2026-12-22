@@ -271,7 +271,7 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
     // Pin hardware grid/SMEM footprints on tensor-core attention cases so a silent scalar fallback
     // (identical ABI/aliases/0-TMA) cannot pass certification falsely.
     let expected_tc_launch: Option<([u32; 3], Option<u32>)> = match case.label {
-        "attn_decode_direct_tc_gqa8_b300" => Some(([4, 1, 1], Some(58_368))),
+        "attn_decode_direct_tc_gqa8_b300" => Some(([4, 1, 1], Some(123_904))),
         "qsa_fwd_tc_b300_sink_doc" => Some(([1, 2, 8], None)),
         "qsa_bwd_tc_b300_sink_doc" => Some(([2, 2, 8], None)),
         _ => None,

@@ -1,0 +1,52 @@
+//! Loads Rime kernels on a CUDA device and launches them.
+//!
+//! `cuda-core` and `cuda-async` own contexts, streams, memory pools, access tracking and graph
+//! replay. This crate adds what they cannot know: which image a Rime kernel is, what its
+//! [`FormalKernelAbi`](rime_ptx::codegen::abi::FormalKernelAbi) demands of a launch, and how its
+//! buffers are shaped.
+//!
+//! ```no_run
+//! use rime_runtime::{BufferDType, Gpu, Kernel, Scalar};
+//!
+//! # fn run(image: &rime_ffi::bundle::ImageEntry) -> Result<(), rime_runtime::RuntimeError> {
+//! let gpu = Gpu::open(0)?;
+//! let mut stream = gpu.stream()?;
+//! // SAFETY: `image` is a row-norm kernel this program built with rime-ptx.
+//! let norm = unsafe { Kernel::load(&gpu, image)? };
+//!
+//! let x = gpu.from_host(&mut stream, BufferDType::F32, &[2, 4], &[1.0f32; 8])?;
+//! let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 4])?;
+//! let scale = gpu.zeros(&mut stream, BufferDType::F32, &[2])?;
+//! stream.run(norm.launch(&[&x], &[&y, &scale], &[Scalar::F32(1e-6)])?)?;
+//! let rows: Vec<f32> = y.to_host(&mut stream)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What is unsafe
+//!
+//! Three promises cannot be checked, so the caller makes them:
+//!
+//! - [`Kernel::load`] and [`Kernel::load_ptx`]: the image's code does what the ABI it carries says.
+//! - [`Gpu::borrow`] and [`Gpu::borrow_stream`]: another runtime's handles are what they claim.
+//! - [`Tensor::from_storage`]: other users of the memory are ordered with this one and accept
+//!   whatever is written there, and its bytes are initialized.
+//!
+//! Every launch after that is safe. [`Kernel::launch`] checks each thing the ABI demands, and a
+//! [`Stream`] takes one submission at a time from whoever holds it mutably.
+
+mod error;
+mod gpu;
+mod kernel;
+mod stream;
+mod tensor;
+
+pub use cuda_async::error::DeviceError;
+pub use cuda_core;
+pub use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+
+pub use error::RuntimeError;
+pub use gpu::Gpu;
+pub use kernel::{Kernel, Launch, Scalar};
+pub use stream::{Graph, Stream};
+pub use tensor::Tensor;

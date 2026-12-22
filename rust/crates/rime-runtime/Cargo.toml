@@ -1,0 +1,29 @@
+# Its own workspace: building it needs CUDA 13 headers, which `cargo test --workspace` in rust/ never does.
+[workspace]
+
+[package]
+name = "rime-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Loads Rime kernels on a CUDA device and launches them with checked arguments"
+publish = false
+
+[dependencies]
+# The commit that made `Function::set_max_dynamic_shared_memory_bytes` public; no release has it yet.
+cuda-async = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+rime-facts = { path = "../rime-facts" }
+rime-ffi = { path = "../rime-ffi" }
+rime-ptx = { path = "../rime-ptx" }
+thiserror = "2.0"
+
+[dev-dependencies]
+libloading = "0.8"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "warn"
