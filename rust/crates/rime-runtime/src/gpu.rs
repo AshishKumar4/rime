@@ -16,6 +16,9 @@ use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Ten
 
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
 /// what was dropped before the device was done with it.
+///
+/// Clones are one `Gpu`. Open a device once: of two, neither knows of the other's collectives, which a device
+/// must run one at a time.
 #[derive(Clone, Debug)]
 pub struct Gpu {
     context: Arc<Context>,
@@ -95,7 +98,8 @@ impl Gpu {
     /// Joins the communicator `id` once every one of `ranks` has. `ranks` are its ranks in its own order, by
     /// the numbers all ranks of the job know each other by, and `rank` is this process's.
     ///
-    /// This waits for the others. A rank of its own thread and [`Gpu`] is needed for each device.
+    /// This waits for the others. Each device needs a rank with a thread and a [`Gpu`] of its own. NCCL uses the
+    /// device's primary context, which is what [`open`](Self::open) gives.
     pub fn join(
         &self,
         id: &CommunicatorId,

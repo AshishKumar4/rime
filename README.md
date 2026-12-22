@@ -133,14 +133,14 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries 
 | `rime-canon` | Linear-time graph canonicalization, Merkle hashing, typed Region DAG IR, cache keys |
 | `rime-algebra` | Typed relational e-graph, parallel saturation, rewrite certificates, MILP formulation, extraction validator |
 | `rime-schedule` | Async/TMA/tcgen05 schedule IR, tile and staging legality across `sm_80` through `sm_120a` |
-| `rime-graph` | Orders a step's operations with the fewest waits they need, packs its workspace, and checks every plan |
+| `rime-graph` | Orders a step's operations with the fewest waits they need, packs its workspace, checks every plan, and decides whether the collectives of all ranks fit together |
 | `rime-ptx` | Direct PTX codegen, isolated `ptxas` assembly, ELF64 CUBIN and SASS inspection |
 | `rime-xla` | Static `librime_xla.a` pass (36 `rime.*` composites) and C99/C++17 wire codec for XLA:GPU |
 | `rime-ffi` | XLA FFI v0.5 handlers, `.rimekb` bundle codec, `ImageRegistry` |
 | `rime-highs` | Static MIT HiGHS C-API solver wrapper; solver outputs are checked by `rime-algebra` |
 | `rime-fs` | Root-anchored, handle-relative no-follow filesystem I/O, bounded framed reads, atomic temp-file writes |
 | `rime-py` | PyO3 `abi3-py312` bridge exposing `_rime` to Python |
-| `rime-runtime` | Loads and launches Rime kernels on a CUDA device, one at a time or a whole step in one CUDA graph; a workspace of its own, since building it needs CUDA 13 headers |
+| `rime-runtime` | Loads and launches Rime kernels on a CUDA device, one at a time or a whole step in one CUDA graph, NCCL collectives included; a workspace of its own, since building it needs CUDA 13 headers |
 
 ## Building and checking
 
@@ -182,7 +182,7 @@ python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link
 | Stage 3 | Async/TMA/tcgen05 schedule IR (`rime-schedule`) | On `main` |
 | Stage 4 | Direct PTX/CUBIN codegen across `sm_80` through `sm_120a` (GEMM, Grouped GEMM, GEMV, Linear-CE, Attention/QSA/Decode, Recurrence/Conv1D, Rows) | On `main` |
 | Stage 5 | In-process `librime_xla.a` pass (`rime-xla`) inside XLA:GPU over 36 `stablehlo.composite` ops | On `main` (`v0.1.4`) |
-| Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Whole-step ordering and workspace planning (`rime-graph`) and the GPU runtime (`rime-runtime`) on `main`; the rest planned |
+| Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Whole-step ordering, workspace planning and collectives (`rime-graph`) and the GPU runtime (`rime-runtime`) on `main`; the rest planned |
 
 ## Related
 

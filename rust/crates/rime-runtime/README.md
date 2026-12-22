@@ -14,6 +14,7 @@ done with them. Where CUDA fails and cannot show that work is done, what the wor
 | --- | --- |
 | `Kernel::load`, `Kernel::load_ptx` | The image is whole. In every launch its ABI accepts, its code stays within the buffers the launch describes, writes only its results and all of each, uses nothing a result held before unless it is zeroed or shared with an argument, and has no data races. |
 | `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live while `owner` is. A borrowed stream is one stream on every thread, is left alone while a call here uses it, and records no graph until `owner` is released. |
+| `Gpu::borrow_communicator` | The NCCL communicator is of this device, live while `owner` is, and allows graphs. Nothing else calls NCCL with it during a call here, and its other work is ordered with the graphs that use it. |
 | `Tensor::from_storage` | Other users of the memory are ordered with the streams that use the tensor, and accept any bytes written to it. Every byte is initialized when it is read. |
 
 Launching is safe, alone or in a graph:
@@ -50,16 +51,48 @@ workspace.
 The plan never makes an operation wait for one it does not need. Which of the operations that may run at once do is up to
 CUDA.
 
+## Ranks
+
+`Step::collective` runs an all-reduce, all-gather, reduce-scatter or all-to-all among the ranks of a `Communicator`.
+NVIDIA's NCCL does the work, captured into the step's one graph. Compute that needs nothing of a collective runs beside it.
+
+Ranks that run collectives in different orders wait for each other forever. So `Gpu::compile_among` has them compare first:
+
+1. Every rank makes its plan and all else that could fail on it alone.
+2. The ranks exchange the collectives they are about to run, through a function the caller gives.
+3. `rime_graph::agree` finds whether all ranks would get to the end. If not, its error names a rank that would wait forever
+   and the one it would wait for.
+4. Only then is NCCL asked for anything. If a graph cannot be built after all, every rank hears of it.
+
+A device runs one collective at a time, in the order the step has them, whichever ranks they are among: NCCL can hang
+otherwise. Two streams of a `Gpu` cannot have collectives under way at once.
+
+What is left to the caller:
+
+- One thread and one `Gpu` for each device. CUDA may hold up a thread that launches a graph until other ranks launch theirs.
+- Ranks replay graphs they compiled together in the same order.
+- If a rank is lost while a graph runs, the others wait. `Communicator::status` tells of it. Nothing here ends the wait.
+
+In a loop, NCCL can run collectives only where it needs no help from the host. CUDA allows no calls to the host in a loop,
+and NCCL makes some to reach another machine. Such a loop is refused, with an error that says so. Outside loops there is no
+such limit, and a loop of a few turns can be written out.
+
+The ranks of a loop must take the same number of turns. One that goes on while a word is not zero needs an all-reduce to be
+the last to write that word, before the loop and in every turn.
+
 ## Building and testing
 
-Building reads CUDA 13 headers through `CUDA_TOOLKIT_PATH` and needs libclang. Nothing links to CUDA: the driver is
-loaded when first used, and must be version 13 or later. The crate is its own workspace so that the rest of `rust/` keeps
+Building reads CUDA 13 headers through `CUDA_TOOLKIT_PATH` and needs libclang. Nothing links to CUDA or NCCL. The driver
+is loaded when first used, and must be version 13 or later. NCCL is loaded for the first communicator, and must be 2.29 or
+later. The crate is its own workspace so that the rest of `rust/` keeps
 building without any of this.
 
 `sh test.sh` needs no GPU. It launches kernels `rime-ptx` emits against a stand-in driver that records each call, which
 shows the driver is asked for the right thing. The stand-in runs a graph's nodes in as different an order from the
-program's as their waits allow.
+program's as their waits allow. A stand-in NCCL moves and reduces real bytes for two to eight ranks, each a thread, and
+reports what the real one could hang on. It is built from NVIDIA's own `nccl.h`, and the real library is loaded once to
+check that it has every function by the name used here. `NCCL_PATH` names one.
 
 `cargo test --test numerics` checks the numbers those kernels compute, on whichever device the process sees. CI runs it on
 [nvgpu-lean](https://github.com/AshishKumar4/nvgpu-lean)'s emulated B200, which runs one node at a time: it shows a graph
-computes what its launches do, not how fast.
+computes what its launches do, not how fast. No test has run collectives on real devices yet.
