@@ -361,11 +361,14 @@ pub fn derive_decode_gqa_group_tile(
     if smem_bytes > facts.max_smem_bytes {
         return None;
     }
+    // Decode has one warpgroup of 64 rows, and the scores of one tile at a time.
     let tmem_columns = match derive_prefill_tmem(
         facts.family,
         false,
+        64,
         block_kv,
         req.head_dim,
+        1,
         facts.max_tmem_columns,
     ) {
         Ok(v) => v,
