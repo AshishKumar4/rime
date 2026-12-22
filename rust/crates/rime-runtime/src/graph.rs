@@ -307,6 +307,19 @@ impl Graph {
         self.gpu.context()
     }
 
+    /// The error that a communicator of the step is known to have met.
+    pub(crate) fn check_communicators(&self) -> Result<(), RuntimeError> {
+        let executable = match &self.state {
+            State::Unbuilt(prepared) => &prepared.executable,
+            State::Built { executable, .. } => executable,
+            State::Lost => return Err(RuntimeError::Unbuilt),
+        };
+        executable
+            .communicators
+            .iter()
+            .try_for_each(Communicator::check)
+    }
+
     /// All that a replay on `arguments` uses, and whether it writes each.
     pub(crate) fn buffers(&self, arguments: &[&Tensor]) -> Vec<(RawDeviceBuffer, bool)> {
         let given = arguments.iter().zip(&self.arguments);
@@ -455,6 +468,11 @@ impl Graph {
             // No argument is among their tensors, so all their addresses are known.
             let mut found = Vec::new();
             collectives(&layout, &prepared.frame, false, &mut found);
+            for collective in &found {
+                collective.among.status()?;
+            }
+            let communicators = found.iter().map(|collective| collective.among.clone());
+            prepared.executable.communicators = communicators.collect();
             prepared.capture = Some(Capture::ready(gpu, found)?);
         }
         let graph = Self {
@@ -818,7 +836,6 @@ impl Builder<'_> {
         waits: &[sys::CUgraphNode],
     ) -> Result<sys::CUgraphNode, DriverError> {
         let mut captured = self.captured.next().expect("every collective was captured");
-        self.executable.communicators.push(captured.among.clone());
         // Where NCCL had nothing to do, there is still something for others to wait for.
         let empty = captured.nodes()?.is_empty();
         let kind = match empty {

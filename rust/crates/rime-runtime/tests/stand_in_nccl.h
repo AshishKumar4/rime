@@ -133,6 +133,7 @@ std::vector<std::vector<uint8_t>> exchange(const std::vector<Call>& calls) {
 }
 
 Op come(Comm* comm, const std::vector<Call>& calls, bool posts, Meeting** out) {
+    if (comm->error != ncclSuccess) note("used-after-error");
     // Reversed calls to the host have NCCL send what is meant for another collective.
     if (posts) {
         if (comm->posted.empty() || !comm->posted.front().like(calls[0])) note("wrong-post");

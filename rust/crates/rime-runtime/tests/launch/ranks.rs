@@ -818,19 +818,39 @@ fn a_communicator_that_fails_is_aborted_and_others_go_on() {
         on_ranks(2, |mut rank| {
             let joined = rank.join(&[&[0, 1], &[0, 1]]);
             let word = rank.words(&[1]);
-            let mut step = Step::new();
-            let word = step.tensor(&word);
             let [failing, sound] = [&joined[0], &joined[1]].map(|among| among.as_ref().unwrap());
+            let step = |collectives: &[(&Communicator, Collective)]| {
+                let mut step = Step::new();
+                let word = step.tensor(&word);
+                for &(among, kind) in collectives {
+                    step.collective(among, kind, &[(word, word)]).unwrap();
+                }
+                step
+            };
+            let mut earlier = rank.compile(step(&[(failing, SUM)])).unwrap();
+            rank.replay(&mut earlier);
+
+            let failed = |outcome| matches!(outcome, Err(RuntimeError::Nccl { code: 2, .. }));
             // The stand-in has no products.
             let product = Collective::AllReduce(Reduction::Product);
-            for (among, kind) in [(failing, product), (sound, SUM), (failing, SUM)] {
-                step.collective(among, kind, &[(word, word)]).unwrap();
-            }
-            let failed = |outcome| matches!(outcome, Err(RuntimeError::Nccl { code: 2, .. }));
-            // Its own rank or the other's: both have failed.
-            assert!(failed(rank.compile(step).map(drop)));
+            let fails = step(&[(failing, product), (sound, SUM), (failing, SUM)]);
+            assert!(failed(rank.compile(fails).map(drop)));
             assert!(failed(failing.status()));
             sound.status().unwrap();
+
+            // Nothing more is done with it: not by a graph from before, nor by a new one, of which the ranks hear
+            // before any of them is in NCCL.
+            assert!(failed(rank.stream.replay(&mut earlier)));
+            assert_eq!(rank.read(&word), [2]);
+            let (gpu, mut stream) = (rank.gpu.clone(), rank.gpu.stream().unwrap());
+            let mut said = Vec::new();
+            let again =
+                gpu.compile_among(&mut stream, step(&[(sound, SUM), (failing, SUM)]), |mine| {
+                    said.push(mine.to_vec());
+                    rank.exchange(mine)
+                });
+            assert!(failed(again.map(drop)));
+            assert_eq!(said, [b""]);
         });
     }
     let made = communicators(&mut driver);
