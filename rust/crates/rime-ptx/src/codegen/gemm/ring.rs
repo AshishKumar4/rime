@@ -807,7 +807,9 @@ fn build_ws_tcgen05_kernel(
     } else {
         plan.tile_k
     };
-    let drain_regs = if has_step_scales {
+    let drain_regs = if is_swiglu && matches!(req.output_dtype, GemmOutputDType::MxFp8) {
+        64
+    } else if has_step_scales {
         32
     } else {
         derive_drain_chunk_cols(plan.tile_n).max(32)
