@@ -176,7 +176,7 @@ theorem sift_down_spec {K : Type} [Inhabited K] (inst : cert.SortKey K) (lt : K 
         · rename_i hrf'
           have hrf'' : ¬ right.val < fin.val := by scalar_tac
           simp only [WP.spec_ok]
-          exact ⟨by omega, Or.inl ⟨rfl, fun h => absurd h (by omega)⟩, hlgf⟩
+          exact ⟨by omega, Or.inl ⟨by trivial, fun h => absurd h (by omega)⟩, hlgf⟩
       rintro ⟨cc2, lg1⟩ ⟨hcc2, hlg1, hlg1f⟩
       dsimp only at hcc2 hlg1 hlg1f
       simp only [Std.uncurry_apply_pair]
@@ -314,7 +314,6 @@ theorem heapsort_spec {K : Type} [Inhabited K] (inst : cert.SortKey K) (lt : K �
         have hal' : a.val.length = arr.length := hal
         have h0 : (0#usize : Std.Usize).val = 0 := by simp
         step as ⟨a1, hs1, hs2, hs3, hs4⟩
-        rw [h0] at hs2 hs3 hs4
         have hmvS : Moved fin.val a1 a :=
           moved_swap (a := 0) (b := fin1.val) (by omega) (by omega) (by omega) hs1 hs2 hs3 hs4
         have hS := siftCost_mono (show fin1.val ≤ arr.length by omega)
@@ -550,6 +549,7 @@ theorem fromLEBytes_toNat : ∀ l : List (BitVec 8),
     have hb := b.isLt
     have hp : 2 ^ (8 * (l.length + 1)) = 2 ^ (8 * l.length) * 256 := by
       rw [show 8 * (l.length + 1) = 8 * l.length + 8 by omega, pow_add]
+      norm_num
     have hp1 : 0 < 2 ^ (8 * l.length) := by positivity
     rw [List.map_cons, unle, ← ih]
     generalize hv : (BitVec.fromLEBytes l).toNat = v at hlt ⊢
@@ -567,9 +567,9 @@ theorem fromLEBytes_toNat : ∀ l : List (BitVec 8),
 
 theorem from_be_bytes_val (x : Std.Array Std.U8 8#usize) :
     (core.num.U64.from_be_bytes x).val = beNat (x.val.map (·.val)) := by
-  show ((core.num.U64.from_be_bytes x).bv).toNat = _
-  simp only [core.num.U64.from_be_bytes, BitVec.fromBEBytes, BitVec.toNat_cast, beNat]
-  rw [fromLEBytes_toNat, List.map_reverse, List.map_map]
+  have h : (core.num.U64.from_be_bytes x).val =
+      (BitVec.fromLEBytes (x.val.map U8.bv).reverse).toNat := rfl
+  rw [h, fromLEBytes_toNat, beNat, List.map_reverse, List.map_map]
   rfl
 
 /-- A digest's four 8-byte words, as the numbers their big-endian bytes spell. -/
@@ -581,7 +581,7 @@ def digestWords (a : Std.Array Std.U8 32#usize) : List ℕ :=
 theorem bytes32_to_be_words_spec (a : Std.Array Std.U8 32#usize) :
     cert.bytes32_to_be_words a ⦃ r =>
       [r.1.val, r.2.1.val, r.2.2.1.val, r.2.2.2.val] = digestWords a ⦄ := by
-  have hl : a.val.length = 32 := by have := a.property; simpa using this
+  have hl : a.val.length = 32 := by simp
   have hi : ∀ k : Std.Usize, k.val < 32 → Std.Array.index_usize a k = ok (a.val[k.val]!) := by
     intro k hk
     have h := Std.Array.index_usize_spec a k (by simpa using hk)
@@ -631,9 +631,9 @@ theorem unle_injective : ∀ {l l' : List ℕ}, l.length = l'.length → (∀ b 
 theorem digestWords_injective {a b : Std.Array Std.U8 32#usize} (h : digestWords a = digestWords b) :
     a = b := by
   have hla : (a.val.map (·.val)).length = 32 := by
-    have := a.property; simp only [List.length_map]; simpa using this
+    simp
   have hlb : (b.val.map (·.val)).length = 32 := by
-    have := b.property; simp only [List.length_map]; simpa using this
+    simp
   have hbytes : ∀ (c : Std.Array Std.U8 32#usize) (k : ℕ),
       ∀ x ∈ ((c.val.map (·.val)).drop (8 * k)).take 8, x < 256 := by
     intro c k x hx

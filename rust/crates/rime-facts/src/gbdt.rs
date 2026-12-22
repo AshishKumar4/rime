@@ -60,20 +60,29 @@ pub const RESIDUAL_FEATURE_NAMES: [&str; RESIDUAL_FEATURE_COUNT] = [
     "log_seconds_scale",
 ];
 
-/// Validates a canonical 23-element residual feature vector and extracts its unambiguous
-/// `rime_priced` provenance (`1.0` -> `true`, `0.0` -> `false`), refusing malformed lengths,
-/// non-finite values, or non-binary `rime_priced` entries.
-pub fn features_indicate_rime_base(features: &[f64]) -> Result<bool, BoundsError> {
+/// Why a residual feature vector is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeatureFault {
+    /// Not `RESIDUAL_FEATURE_COUNT` features.
+    Count,
+    /// A feature is NaN or infinite.
+    NonFinite,
+    /// `rime_priced` is neither `0.0` nor `1.0`.
+    Provenance,
+}
+
+/// Whether `features` are of a Rime-priced launch: `rime_priced` is `1.0`, or `0.0`, among as many
+/// finite features as a calibrator reads.
+pub fn rime_priced(features: &[f64]) -> Result<bool, FeatureFault> {
     if features.len() != RESIDUAL_FEATURE_COUNT {
-        return Err(BoundsError::InvalidModel(format!(
-            "residual features must have length {RESIDUAL_FEATURE_COUNT}, got {}",
-            features.len()
-        )));
+        return Err(FeatureFault::Count);
     }
-    if features.iter().any(|v| !v.is_finite()) {
-        return Err(BoundsError::InvalidModel(
-            "residual features must be finite".into(),
-        ));
+    let mut i = 0usize;
+    while i < features.len() {
+        if !features[i].is_finite() {
+            return Err(FeatureFault::NonFinite);
+        }
+        i += 1;
     }
     let flag = features[RIME_PRICED_FEATURE_IDX];
     if flag == 1.0 {
@@ -81,10 +90,25 @@ pub fn features_indicate_rime_base(features: &[f64]) -> Result<bool, BoundsError
     } else if flag == 0.0 {
         Ok(false)
     } else {
-        Err(BoundsError::InvalidModel(format!(
-            "residual feature rime_priced (index {RIME_PRICED_FEATURE_IDX}) must be 0.0 or 1.0, got {flag}"
-        )))
+        Err(FeatureFault::Provenance)
     }
+}
+
+/// [`rime_priced`], its refusal said in words.
+pub fn features_indicate_rime_base(features: &[f64]) -> Result<bool, BoundsError> {
+    rime_priced(features).map_err(|fault| {
+        BoundsError::InvalidModel(match fault {
+            FeatureFault::Count => format!(
+                "residual features must have length {RESIDUAL_FEATURE_COUNT}, got {}",
+                features.len()
+            ),
+            FeatureFault::NonFinite => "residual features must be finite".into(),
+            FeatureFault::Provenance => format!(
+                "residual feature rime_priced (index {RIME_PRICED_FEATURE_IDX}) must be 0.0 or 1.0, got {}",
+                features[RIME_PRICED_FEATURE_IDX]
+            ),
+        })
+    })
 }
 
 /// Per-launch workload summary consumed by `extract_residual_features`.

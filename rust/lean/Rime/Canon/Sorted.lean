@@ -64,8 +64,8 @@ theorem disc_or_hash_spec (g : cert.GraphView) (hg : ValidCsr g) (x : Std.Usize)
 theorem ite_zero_spec (b : Bool) (x : Result Std.U32) (hx : b = true → x ⦃ _ => True ⦄) :
     (if b then x else ok 0#u32) ⦃ e => b = false → e.val = 0 ⦄ := by
   cases b
-  · rw [if_neg (by decide), WP.spec_ok]; exact fun _ => by simp
-  · rw [if_pos rfl]; exact WP.spec_mono (hx rfl) (fun _ _ h => absurd h (by decide))
+  · rw [if_neg' (by decide), WP.spec_ok]; exact fun _ => by simp
+  · rw [if_pos' rfl]; exact WP.spec_mono (hx rfl) (fun _ _ h => absurd h (by decide))
 
 /-- A key's own digest: its child's hash where no cycle is reached. -/
 theorem own_hash_spec (b : Bool) (z : Std.Array Std.U8 32#usize)
@@ -74,9 +74,9 @@ theorem own_hash_spec (b : Bool) (z : Std.Array Std.U8 32#usize)
     (if b then ok z else Slice.index_usize dag_hashes c) ⦃ o =>
       b = false → o = get! dag_hashes c.val ⦄ := by
   cases b
-  · rw [if_neg (by decide)]
+  · rw [if_neg' (by decide)]
     exact WP.spec_mono (Slice.index_usize_spec _ _ hc) (fun o h _ => by rw [h, get!_eq _ _ hc])
-  · rw [if_pos rfl, WP.spec_ok]; exact fun h => absurd h (by decide)
+  · rw [if_pos' rfl, WP.spec_ok]; exact fun h => absurd h (by decide)
 
 /-- A node's child count, as the key's `u32`. -/
 theorem degree_u32_spec (g : cert.GraphView) (hg : ValidCsr g) (x : Std.Usize)
@@ -178,7 +178,7 @@ theorem keyOf_own {g : cert.GraphView} {kind : Std.U8} {node_scc : Slice Std.U32
   intro hs
   rw [hc] at hs ⊢
   have h0 := not_cyc_mark hcyc hm hs.1
-  rw [hk, hr h0, he h0, hp h0, ho h0, hashKey, if_neg hne]
+  rw [hk, hr h0, he h0, hp h0, ho h0, hashKey, if_neg' hne]
 
 /-- The key of a pair entry, from its key's and value's marks. -/
 theorem keyOf_pair {g : cert.GraphView} {kind : Std.U8} {node_scc : Slice Std.U32}
@@ -199,7 +199,7 @@ theorem keyOf_pair {g : cert.GraphView} {kind : Std.U8} {node_scc : Slice Std.U3
   rw [hc] at hs ⊢
   have hk0 := not_cyc_mark hkc hkm (hs.2 hpe).1
   have hv0 := not_cyc_mark hvc hvm (hs.2 hpe).2
-  rw [hk, hr hk0 hv0, he hk0 hv0, hp hk0, hv hv0, ho hk0 hv0, hashKey, if_pos hpe]
+  rw [hk, hr hk0 hv0, he hk0 hv0, hp hk0, hv hv0, ho hk0 hv0, hashKey, if_pos' hpe]
 
 @[step]
 theorem edge_key_same_structure_spec (a b : cert.EdgeSortKey) :

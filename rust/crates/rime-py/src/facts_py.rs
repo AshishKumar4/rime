@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyMapping, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyMapping, PyTuple};
 
 use rime_facts::bounds::{
-    select_candidates, CandidateSelection, ResidualCalibrator, ResidualCell, ResidualEstimate,
-    ResidualObservation, SkuBounds, WorkloadDemands,
+    select_candidates, BoundsError, CandidateSelection, ResidualCalibrator, ResidualCell,
+    ResidualEstimate, ResidualObservation, SkuBounds, WorkloadDemands,
 };
 use rime_facts::catalog::{
     self, Architecture, ArchitectureRates, CatalogTarget, Clocked, Control, FactProvenance,
@@ -25,6 +25,7 @@ type PyProvenanceRow = (String, String, String, String, String);
 use rime_facts::gbdt::{
     self, GbdtConfig, GbdtEnsemble, GbdtMember, LaunchFeatureInput, RegressionTree, TreeNode,
 };
+use rime_facts::held_out::{self, HeldOutReport};
 use rime_facts::nvgpu_lean;
 use rime_facts::op_work::{self, DotArithmeticSpec, FormsTable, OpWorkRequest};
 use rime_facts::work::{
@@ -1873,6 +1874,64 @@ impl PyCandidateSelection {
     }
 }
 
+/// A refusal of either side of a cross-validation: Rime's own, or a fold's fit's.
+struct HeldOutError(PyErr);
+
+impl From<BoundsError> for HeldOutError {
+    fn from(error: BoundsError) -> Self {
+        Self(val_err(error))
+    }
+}
+
+impl From<PyErr> for HeldOutError {
+    fn from(error: PyErr) -> Self {
+        Self(error)
+    }
+}
+
+/// How a runtime model does on observations it was not fitted to.
+#[pyclass(name = "HeldOutReport", module = "_rime", frozen)]
+#[derive(Clone)]
+pub struct PyHeldOutReport {
+    pub inner: HeldOutReport,
+}
+
+#[pymethods]
+impl PyHeldOutReport {
+    #[getter] fn rows(&self) -> usize { self.inner.rows }
+    #[getter] fn mape(&self) -> f64 { self.inner.mape }
+    #[getter] fn log_rmse(&self) -> f64 { self.inner.log_rmse }
+    #[getter]
+    fn cells(&self) -> BTreeMap<(String, String), (usize, f64)> {
+        self.inner
+            .cells
+            .iter()
+            .map(|(cell, error)| (cell.clone(), (error.rows, error.mape)))
+            .collect()
+    }
+    #[getter] fn groups(&self) -> usize { self.inner.ranking.map_or(0, |r| r.groups) }
+    #[getter] fn pairwise_accuracy(&self) -> Option<f64> { self.inner.ranking.map(|r| r.pairwise_accuracy) }
+    #[getter] fn top1_regret_mean(&self) -> Option<f64> { self.inner.ranking.map(|r| r.top1_regret_mean) }
+    #[getter] fn top1_regret_max(&self) -> Option<f64> { self.inner.ranking.map(|r| r.top1_regret_max) }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
+/// Scores one estimate an observation, each made without it: what `ResidualCalibrator.cross_validate`
+/// reports, for any model's estimates.
+#[pyfunction]
+fn facts_held_out_report(
+    observations: &Bound<'_, PyAny>,
+    estimates: Vec<PyResidualEstimate>,
+) -> PyResult<PyHeldOutReport> {
+    let parsed = parse_residual_observations(observations)?;
+    let estimates: Vec<ResidualEstimate> = estimates.into_iter().map(|e| e.inner).collect();
+    let inner = held_out::held_out_report(&parsed, &estimates).map_err(val_err)?;
+    Ok(PyHeldOutReport { inner })
+}
+
 #[pyclass(name = "ResidualCalibrator", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyResidualCalibrator {
@@ -2277,6 +2336,55 @@ impl PyResidualCalibrator {
             )
             .map_err(val_err)?;
         Ok(PyResidualEstimate { inner: est })
+    }
+
+    /// The calibrator's canonical bytes: one calibrator, bit for bit, has one.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.to_bytes())
+    }
+
+    /// The calibrator `to_bytes` wrote; any other bytes are refused.
+    #[staticmethod]
+    fn from_bytes(data: &[u8]) -> PyResult<Self> {
+        let inner = ResidualCalibrator::from_bytes(data).map_err(val_err)?;
+        Ok(Self { inner })
+    }
+
+    /// The BLAKE3 digest of the canonical bytes, in hex.
+    fn digest(&self) -> String {
+        let bytes = self.inner.to_bytes();
+        rime_canon::framing::to_hex(&rime_canon::framing::blake3_domain(
+            b"rime.facts.residual_calibrator.digest.v1",
+            &bytes,
+        ))
+    }
+
+    /// Estimates every observation from a calibrator fitted without its group, over `folds` folds (a
+    /// group each where not given), every option of `fit` taken, and scores the estimates.
+    #[staticmethod]
+    #[pyo3(signature = (observations, folds=None, **fit_options))]
+    fn cross_validate(
+        py: Python<'_>,
+        observations: &Bound<'_, PyAny>,
+        folds: Option<usize>,
+        fit_options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<(PyHeldOutReport, Vec<PyResidualEstimate>)> {
+        let rows: Vec<Bound<'_, PyAny>> = observations.try_iter()?.collect::<PyResult<_>>()?;
+        let parsed = parse_residual_observations(PyList::new(py, &rows)?.as_any())?;
+        let cls = py.get_type::<Self>();
+        let (report, estimates) = held_out::cross_validate(&parsed, folds, |kept| {
+            let training = PyList::new(py, kept.iter().map(|&row| &rows[row]))?;
+            let fitted = cls.call_method("fit", (training,), fit_options)?;
+            Ok::<_, HeldOutError>(fitted.downcast::<Self>().map_err(PyErr::from)?.get().inner.clone())
+        })
+        .map_err(|HeldOutError(error)| error)?;
+        Ok((
+            PyHeldOutReport { inner: report },
+            estimates
+                .into_iter()
+                .map(|inner| PyResidualEstimate { inner })
+                .collect(),
+        ))
     }
 
     /// Exports the full Layer 1 + Layer 2 fitted state as a JSON-serializable Python dict.
@@ -3975,6 +4083,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyResidualEstimate>()?;
     m.add_class::<PyCandidateSelection>()?;
     m.add_class::<PyResidualCalibrator>()?;
+    m.add_class::<PyHeldOutReport>()?;
     m.add_class::<PyChain>()?;
     m.add_class::<PyWork>()?;
     m.add_class::<PyRates>()?;
@@ -3991,6 +4100,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
     m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_held_out_report, m)?)?;
     m.add_function(wrap_pyfunction!(facts_extract_residual_features, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
     m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;

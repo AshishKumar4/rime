@@ -82,6 +82,17 @@ def digestBytes (a : Std.Array Std.U8 32#usize) : List ℕ := a.val.map (·.val)
 theorem digestBytes_length (a : Std.Array Std.U8 32#usize) : (digestBytes a).length = 32 := by
   rw [digestBytes, List.length_map, Std.Array.length_eq]; rfl
 
+theorem digestBytes_injective {a b : Std.Array Std.U8 32#usize} (h : digestBytes a = digestBytes b) :
+    a = b := by
+  rw [Array.eq_iff]
+  exact List.map_injective_iff.mpr (fun x y hxy => scalar_eq_of_val hxy) h
+
+/-- A length in memory fits the 8 bytes it is written in. -/
+theorem usize_bound : Usize.max < 256 ^ 8 := by
+  have h1 := usize_le_u64
+  rw [U64.max_eq] at h1
+  omega
+
 /-- Node `v`'s payload, as numbers. -/
 def payloadOf (g : cert.GraphView) (v : ℕ) : List ℕ :=
   (g.payloads.val.slice (at! g.payload_starts v) (at! g.payload_ends v)).map (·.val)

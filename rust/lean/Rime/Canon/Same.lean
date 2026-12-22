@@ -248,8 +248,8 @@ theorem Canonicalized.transcript {g : cert.GraphView} {roots : Slice Std.Usize}
       have h1 := hcyc c hc
       rw [Cyc] at h1
       by_cases h : ReachesCycle g c
-      · rw [docKid, if_pos (h1.mpr h).2, if_pos h]
-      · rw [docKid, if_neg fun h2 => h (h1.mp ⟨hbound c hc, h2⟩), if_neg h]
+      · rw [docKid, if_pos' (h1.mpr h).2, if_pos' h]
+      · rw [docKid, if_neg' fun h2 => h (h1.mp ⟨hbound c hc, h2⟩), if_neg' h]
     refine ⟨⟨get! dag, fun v => if ReachesCycle g v then docChildren g order cached (at! lo v)
         else s v, at! (alloc.vec.Vec.deref t.node_scc), (List.range order.length).map (at! order),
         at! lo, doc⟩, ?_⟩
@@ -260,24 +260,24 @@ theorem Canonicalized.transcript {g : cert.GraphView} {roots : Slice Std.Usize}
       obtain ⟨h1, h2⟩ := N.placed v (hlt v hv) (hnum v hv hc)
       have h3 := N.children _ h1
       rw [h2] at h3
-      exact ⟨h3, fun hU => by rw [docChildren, h2, if_neg hU]⟩
+      exact ⟨h3, fun hU => by rw [docChildren, h2, if_neg' hU]⟩
     exact {
       valid := hg
       roots_lt := hroots
       children := fun v hv => by
         dsimp only
         by_cases hc : ReachesCycle g v
-        · rw [if_pos hc]; exact hkids v hv hc
-        · rw [if_neg hc]; exact ⟨(hs v hv hc).1, (hs v hv hc).2.1⟩
+        · rw [if_pos' hc]; exact hkids v hv hc
+        · rw [if_neg' hc]; exact ⟨(hs v hv hc).1, (hs v hv hc).2.1⟩
       rank := hrank
       hash := fun v hv hn => by
         rw [Transcript.node]
         dsimp only
-        rw [if_neg hn]
+        rw [if_neg' hn]
         exact (hs v hv hn).2.2.2
       sorted := fun v hv hn => by
         dsimp only
-        rw [if_neg hn]
+        rw [if_neg' hn]
         exact (hs v hv hn).2.2.1
       count := by simpa using N.count
       listed := fun v hv => by
@@ -302,7 +302,7 @@ theorem Canonicalized.transcript {g : cert.GraphView} {roots : Slice Std.Usize}
             have := N.count; have h3 := hg.nodes; rw [U32.max_eq] at h3; omega)
           rw [docNode_eq, hk32, Function.comp_apply, Transcript.entry]
           dsimp only
-          rw [if_pos hc, h2]
+          rw [if_pos' hc, h2]
           congr 1
           refine List.map_congr_left fun c hcc => ?_
           exact hdocK c (reached_kid hr (hlt _ hr) ((N.children k hk).subset hcc))
@@ -333,11 +333,6 @@ def NoCollision (T : Transcript) (g : cert.GraphView) (roots : Slice Std.Usize) 
   ∀ x y : List Std.U8, T.Stream g roots (x.map (·.val)) → T'.Stream g' roots' (y.map (·.val)) →
     blake3.digest x = blake3.digest y → x = y
 
-theorem digestBytes_injective {a b : Std.Array Std.U8 32#usize} (h : digestBytes a = digestBytes b) :
-    a = b := by
-  rw [Array.eq_iff]
-  exact List.map_injective_iff.mpr (fun x y hxy => scalar_eq_of_val hxy) h
-
 /-- A digest is a function of the domain and body it is of. -/
 theorem DigestOf.unique {h h' : Std.Array Std.U8 32#usize} {d : Slice Std.U8} {b : List ℕ}
     (hd : DigestOf h d b) (hd' : DigestOf h' d b) : h = h' := by
@@ -363,11 +358,6 @@ theorem NoCollision.stream {T T' : Transcript} {g g' : cert.GraphView}
 theorem domain_bound {d : Slice Std.U8} {n : ℕ} (h : d.length = n) (hn : n < 256 ^ 8) :
     (d.val.map (·.val)).length < 256 ^ 8 := by
   rw [List.length_map]; exact lt_of_eq_of_lt h hn
-
-theorem usize_bound : Usize.max < 256 ^ 8 := by
-  have h1 := usize_le_u64
-  rw [U64.max_eq] at h1
-  omega
 
 theorem payload_bound (g : cert.GraphView) (v : ℕ) : (payloadOf g v).length < 256 ^ 8 := by
   have h1 := g.payloads.val.slice_length_le (at! g.payload_starts v) (at! g.payload_ends v)
@@ -447,8 +437,8 @@ theorem document_ok {T : Transcript} {g : cert.GraphView} {roots : Slice Std.Usi
     · obtain ⟨c, hcm, rfl⟩ := List.mem_map.mp hk
       have hcr := (h.kid hr ((h.children v hr).1.subset hcm)).1
       by_cases hcc : ReachesCycle g c
-      · rw [Transcript.kid, if_pos hcc]; exact ord_bound h hcr hcc
-      · rw [Transcript.kid, if_neg hcc]; exact digestBytes_length _
+      · rw [Transcript.kid, if_pos' hcc]; exact ord_bound h hcr hcc
+      · rw [Transcript.kid, if_neg' hcc]; exact digestBytes_length _
 
 /-- Equal digests of two canonicalizations are of roots of one structure, where no two different
 streams the two hashed have one digest. -/
@@ -524,11 +514,11 @@ theorem same_of_digest {T T' : Transcript} {g g' : cert.GraphView} {roots roots'
         have hdr := (h'.kid hb ((h'.children b hb).1.subset hdm)).1
         rw [Transcript.kid, Transcript.kid] at hcd
         by_cases hcc : ReachesCycle g c <;> by_cases hdc : ReachesCycle g' d
-        · rw [if_pos hcc, if_pos hdc] at hcd
+        · rw [if_pos' hcc, if_pos' hdc] at hcd
           exact Or.inr ⟨hcr, hcc, hdr, hdc, DocKid.back.inj hcd⟩
-        · rw [if_pos hcc, if_neg hdc] at hcd; exact absurd hcd (by simp)
-        · rw [if_neg hcc, if_pos hdc] at hcd; exact absurd hcd (by simp)
-        · rw [if_neg hcc, if_neg hdc] at hcd
+        · rw [if_pos' hcc, if_neg' hdc] at hcd; exact absurd hcd (by simp)
+        · rw [if_neg' hcc, if_pos' hdc] at hcd; exact absurd hcd (by simp)
+        · rw [if_neg' hcc, if_neg' hdc] at hcd
           exact Or.inl ⟨hcr, hcc, hdr, hdc, digestBytes_injective (DocKid.hash.inj hcd)⟩
     · -- one place, one node
       rintro a b a' b' hab hab' hac
@@ -651,8 +641,8 @@ theorem digest_of_same {T T' : Transcript} {g g' : cert.GraphView} {roots roots'
           have h5 := map_eq_of_forall₂ k4 hgrand
           rw [kidsOf_pair hpe, kidsOf_pair hpe'] at h5
           simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h5
-          rw [hashKey, hashKey, if_pos hpe, if_pos hpe', h5.1, h5.2, hkid c hc d hd hcd]
-        · rw [hashKey, hashKey, if_neg hpe, if_neg fun hx => hpe (hiff.mpr hx), hkid c hc d hd hcd]
+          rw [hashKey, hashKey, if_pos' hpe, if_pos' hpe', h5.1, h5.2, hkid c hc d hd hcd]
+        · rw [hashKey, hashKey, if_neg' hpe, if_neg' fun hx => hpe (hiff.mpr hx), hkid c hc d hd hcd]
       have hU : Unordered g a ↔ Unordered g' b := by rw [Unordered, Unordered, hk]
       have hmap : (T.children a).map T.hash = (T'.children b).map T'.hash := by
         by_cases hu : Unordered g a

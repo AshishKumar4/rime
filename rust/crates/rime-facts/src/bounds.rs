@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
+use crate::calibrator_bytes::{self, Fitted, Row};
 use crate::catalog::pinned_facts_for;
 use crate::gbdt::{GbdtConfig, GbdtEnsemble};
 use crate::nvgpu_lean::NvgpuLeanFacts;
@@ -942,6 +943,98 @@ impl ResidualCalibrator {
             self.min_gbdt_cell_rows,
             gbdt,
         )
+    }
+
+    /// The calibrator's canonical bytes (`rime.facts.residual_calibrator.v1`): one calibrator, bit
+    /// for bit, has one, and [`Self::from_bytes`] reads it back.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let row = |sku: &str, family: &str, cell: ResidualCell| Row {
+            sku: sku.into(),
+            family: family.into(),
+            bias: cell.bias,
+            variance: cell.variance,
+            count: cell.count,
+        };
+        let fitted = Fitted {
+            global_bias: self.global_bias,
+            global_var: self.global_var,
+            global_count: self.global_count,
+            min_log_residual: self.min_log_residual,
+            max_log_residual: self.max_log_residual,
+            min_gbdt_cell_rows: self.min_gbdt_cell_rows,
+            skus: self.sku_cells.iter().map(|(sku, &cell)| row(sku, "", cell)).collect(),
+            families: self
+                .family_cells
+                .iter()
+                .map(|(family, &cell)| row("", family, cell))
+                .collect(),
+            pairs: self
+                .pair_cells
+                .iter()
+                .map(|((sku, family), &cell)| row(sku, family, cell))
+                .collect(),
+            feature_counts: self
+                .feature_cell_counts
+                .iter()
+                .map(|((sku, family), &count)| {
+                    let (bias, variance) = (0.0, 0.0);
+                    row(sku, family, ResidualCell { bias, variance, count })
+                })
+                .collect(),
+        };
+        calibrator_bytes::encode(&fitted, self.gbdt.as_ref())
+    }
+
+    /// The calibrator [`Self::to_bytes`] wrote, validated as every other is; any other bytes are
+    /// refused, whatever they would read as.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BoundsError> {
+        let refused = || BoundsError::InvalidModel("not the bytes of a residual calibrator".into());
+        let name = |text: Vec<u8>| String::from_utf8(text).map_err(|_| refused());
+        let cell = |row: &Row| ResidualCell {
+            bias: row.bias,
+            variance: row.variance,
+            count: row.count,
+        };
+        let (fitted, gbdt) = calibrator_bytes::decode(bytes).ok_or_else(refused)?;
+        let mut sku_cells = BTreeMap::new();
+        for row in fitted.skus {
+            let cell = cell(&row);
+            sku_cells.insert(name(row.sku)?, cell);
+        }
+        let mut family_cells = BTreeMap::new();
+        for row in fitted.families {
+            let cell = cell(&row);
+            family_cells.insert(name(row.family)?, cell);
+        }
+        let mut pair_cells = BTreeMap::new();
+        for row in fitted.pairs {
+            let cell = cell(&row);
+            pair_cells.insert((name(row.sku)?, name(row.family)?), cell);
+        }
+        let mut feature_cell_counts = BTreeMap::new();
+        for row in fitted.feature_counts {
+            feature_cell_counts.insert((name(row.sku)?, name(row.family)?), row.count);
+        }
+        let read = Self::from_cells_with_gbdt(
+            fitted.global_bias,
+            fitted.global_var,
+            fitted.global_count,
+            fitted.min_log_residual,
+            fitted.max_log_residual,
+            sku_cells,
+            family_cells,
+            pair_cells,
+            feature_cell_counts,
+            fitted.min_gbdt_cell_rows,
+            gbdt,
+        )?;
+        // Names out of order or given twice, a name or number where the format has none, an ensemble
+        // with no split: `to_bytes` writes none of them.
+        if read.to_bytes() == bytes {
+            Ok(read)
+        } else {
+            Err(refused())
+        }
     }
 
     /// Constructs a validated Layer 1 hierarchical calibrator from explicit fitted cells.

@@ -604,7 +604,7 @@ theorem pushed_all {α : Type} [Inhabited α] {P : ℕ → α → Prop} {l : Lis
   split
   · exact h i (by assumption)
   · have hil : i = l.length := by omega
-    rw [if_pos hil, hil]; exact hx
+    rw [if_pos' hil, hil]; exact hx
 
 /-- The digests before `s.2` pushed. -/
 def Pushed (roots : Slice Std.Usize) (P : ℕ → Std.Array Std.U8 32#usize → Prop) :
@@ -940,12 +940,12 @@ theorem numbering_of_pre {g : cert.GraphView} (hg : ValidCsr g) {roots : Slice S
       obtain ⟨x, hx, hxc⟩ := List.mem_map.mp (hcp.mem_iff.mpr hc)
       obtain ⟨e, he, hex⟩ := List.getElem_of_mem hx
       have hed : e < degree g (at! ord k) := by rw [← hcl]; exact he
-      refine hstep e (by rw [cursorStart, if_pos hU]; omega) (by rw [cursorEnd, if_pos hU]; exact hed)
+      refine hstep e (by rw [cursorStart, if_pos' hU]; omega) (by rw [cursorEnd, if_pos' hU]; exact hed)
         ?_
-      rw [childAt, if_pos hU, hlk, getElem!_pos (cached.val[k]!).val e he, hex, hxc]
+      rw [childAt, if_pos' hU, hlk, getElem!_pos (cached.val[k]!).val e he, hex, hxc]
     · obtain ⟨e, h1, h2, h3⟩ := mem_kidsOf.mp hc
-      exact hstep e (by rw [cursorStart, if_neg hU]; exact h1) (by rw [cursorEnd, if_neg hU]; exact h2)
-        (by rw [childAt, if_neg hU]; exact h3.symm)
+      exact hstep e (by rw [cursorStart, if_neg' hU]; exact h1) (by rw [cursorEnd, if_neg' hU]; exact h2)
+        (by rw [childAt, if_neg' hU]; exact h3.symm)
 
 /-- What `canonicalize_many` computes of a valid graph's roots: Tarjan's components, which of them
 reach a cycle, every acyclic node's bottom-up hash, and each root's digest, that hash or, where some

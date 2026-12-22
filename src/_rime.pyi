@@ -653,6 +653,23 @@ class LaunchFeatureDict(TypedDict):
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
 
+_ResidualObservation = (
+    tuple[str, str, float, float]
+    | tuple[str, str, float, float, Sequence[float] | None]
+    | tuple[str, str, float, float, Sequence[float] | None, bool | None]
+    | tuple[str, str, float, float, Sequence[float] | None, bool | None, str | None]
+)
+
+class HeldOutReport:
+    rows: int
+    mape: float
+    log_rmse: float
+    cells: dict[tuple[str, str], tuple[int, float]]
+    groups: int
+    pairwise_accuracy: float | None
+    top1_regret_mean: float | None
+    top1_regret_max: float | None
+
 class ResidualCalibrator:
     global_bias: float
     global_var: float
@@ -685,12 +702,7 @@ class ResidualCalibrator:
     def pure_physics() -> ResidualCalibrator: ...
     @staticmethod
     def fit(
-        observations: Sequence[
-            tuple[str, str, float, float]
-            | tuple[str, str, float, float, Sequence[float] | None]
-            | tuple[str, str, float, float, Sequence[float] | None, bool | None]
-            | tuple[str, str, float, float, Sequence[float] | None, bool | None, str | None]
-        ],
+        observations: Sequence[_ResidualObservation],
         prior_weight: float = 1.0,
         family_shrinkage: float = 3.0,
         sku_shrinkage: float = 3.0,
@@ -724,6 +736,16 @@ class ResidualCalibrator:
         features: Sequence[float] | None = None,
         base_is_rime: bool | None = None,
     ) -> ResidualEstimate: ...
+    @staticmethod
+    def cross_validate(
+        observations: Sequence[_ResidualObservation],
+        folds: int | None = None,
+        **fit_options: float,
+    ) -> tuple[HeldOutReport, list[ResidualEstimate]]: ...
+    def to_bytes(self) -> bytes: ...
+    @staticmethod
+    def from_bytes(data: bytes) -> ResidualCalibrator: ...
+    def digest(self) -> str: ...
     def to_dict(self) -> ResidualCalibratorDict: ...
     @staticmethod
     def from_dict(data: Mapping[str, object]) -> ResidualCalibrator: ...
@@ -1009,6 +1031,9 @@ def facts_select_candidates(
     num_draws: int = 256,
     seed: int = 0,
 ) -> CandidateSelection: ...
+def facts_held_out_report(
+    observations: Sequence[_ResidualObservation], estimates: Sequence[ResidualEstimate]
+) -> HeldOutReport: ...
 def facts_extract_residual_features(
     sku: str,
     launches: Sequence[LaunchFeatureDict],

@@ -113,10 +113,10 @@ theorem perm_swap {α : Type} [Inhabited α] {l l' : List α} {a b : ℕ} (ha : 
     have hi : i < l.length := by omega
     rw [List.getElem_set, List.getElem_set, ← getElem!_pos l' i hi1]
     by_cases hbi : b = i
-    · subst hbi; rw [if_pos rfl, h2, getElem!_pos l a ha]
+    · subst hbi; rw [if_pos' rfl, h2, getElem!_pos l a ha]
     · by_cases hai : a = i
-      · subst hai; rw [if_neg hbi, if_pos rfl, h1, getElem!_pos l b hb]
-      · rw [if_neg hbi, if_neg hai, h3 i (Ne.symm hai) (Ne.symm hbi), getElem!_pos l i hi]
+      · subst hai; rw [if_neg' hbi, if_pos' rfl, h1, getElem!_pos l b hb]
+      · rw [if_neg' hbi, if_neg' hai, h3 i (Ne.symm hai) (Ne.symm hbi), getElem!_pos l i hi]
   rw [this]
   exact List.set_set_perm ha hb
 

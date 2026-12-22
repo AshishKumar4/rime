@@ -100,5 +100,8 @@
 --start-from=rime_facts::gbdt::RegressionTree::predict
 --start-from=rime_facts::gbdt::GbdtMember::has_learned_split
 --start-from=rime_facts::gbdt::GbdtMember::predict
+--start-from=rime_facts::gbdt::rime_priced
+--start-from=rime_facts::calibrator_bytes::encode
+--start-from=rime_facts::calibrator_bytes::decode
 --opaque=rime_facts::catalog::_::_
 --include=rime_facts::catalog::_::below
