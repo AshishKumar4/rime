@@ -879,7 +879,7 @@ struct Warp {
     copies: Vec<VecDeque<(u32, u32)>>,
     /// Per lane, where the kernel has copies arrive at barriers.
     arriving: Vec<LaneCopies>,
-    /// The number of the last committed group.
+    /// The number of the last group that lane 0 committed.
     committed: u32,
     /// The lane that issues the warp's products, and what it had observed before the last of them.
     tracked: Option<(usize, Clock)>,
@@ -3476,7 +3476,9 @@ impl<'a> Machine<'a> {
                     }
                     warp.copies[lane].push_back((group, warp.committed));
                 }
-                warp.committed = warp.groups;
+                if mask & 1 == 1 {
+                    warp.committed = warp.groups;
+                }
                 Ok(Next::Advance)
             }
             PtxInst::CpAsyncWait { pending } => {
