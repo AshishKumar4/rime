@@ -1,0 +1,1465 @@
+//! The PJRT C API over [`crate::client`]: the only unsafe code of this crate.
+//!
+//! Every function here does the same three things: checks that its caller knows the arguments as this version does
+//! ([`call`]), turns pointers into references or values, and writes back what the client says. What it relies on is
+//! the C API's own contract, which every `SAFETY` comment below stands on:
+//!
+//! * **Arguments.** A function is given a pointer to its arguments, which only it uses until it returns. An array in
+//!   them is as long as the count beside it says, and an output may be written. Outputs may hold nothing before, so
+//!   arguments are only used field by field, and never as a whole.
+//! * **Versions.** Arguments, and the structs they point to, start with their size, which tells how many of the fields
+//!   declared here are there.
+//! * **Handles.** A client, buffer, executable, event or error a caller passes is one this plugin gave out and the
+//!   caller has not destroyed. A caller destroys a client after everything made from it.
+//! * **Threads.** Handles may be used from many threads at once, so nothing behind one is changed but through a lock.
+//!
+//! Nothing unwinds into C: a panic becomes an error.
+
+#[cfg(test)]
+mod tests;
+mod types;
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void};
+use std::mem::offset_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{self, null, null_mut};
+use std::slice;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use types::*;
+
+use crate::client::{Backend, Buffer, Client, Event, Executable, strided};
+use crate::program::Shape;
+use crate::{Code, Element, Error};
+
+/// What a plugin has to say about itself: how to make its backend.
+pub trait Plugin {
+    /// Opens the backend, with the options its caller gave.
+    fn open(options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error>;
+}
+
+/// The value of an option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Text(String),
+    Integer(i64),
+    Integers(Vec<i64>),
+    Float(f32),
+    Bool(bool),
+}
+
+/// The table of functions that `GetPjrtApi` returns a pointer to.
+#[repr(transparent)]
+pub struct Api(PJRT_Api);
+
+// SAFETY: the table holds function pointers and a pointer to a constant, and nothing changes it.
+unsafe impl Sync for Api {}
+
+#[repr(transparent)]
+struct Constant<T>(T);
+
+// SAFETY: only used for constants whose pointers are to other constants.
+unsafe impl<T> Sync for Constant<T> {}
+
+// ------------------------------------------------------------------------------------------------
+// Calls and errors
+// ------------------------------------------------------------------------------------------------
+
+/// What `PJRT_Error*` points to.
+#[repr(C)]
+struct ErrorHandle {
+    base: PJRT_Error,
+    error: Error,
+}
+
+static ERROR_FUNCTIONS: Constant<PJRT_Error_FunctionTable> = Constant(PJRT_Error_FunctionTable {
+    struct_size: size_of::<PJRT_Error_FunctionTable>(),
+    instance_size: size_of::<PJRT_Error>(),
+    extension_start: null_mut(),
+    destroy: Some(destroy_error),
+    message: Some(error_message),
+    get_code: Some(error_code),
+    for_each_payload: Some(no_payloads),
+});
+
+fn give_error(error: Error) -> *mut PJRT_Error {
+    let base = PJRT_Error { vtable: &raw const ERROR_FUNCTIONS.0 };
+    Box::into_raw(Box::new(ErrorHandle { base, error })).cast()
+}
+
+/// `from`, if whoever made it knows all the fields that are declared here.
+///
+/// # Safety
+///
+/// `from` is null, or points to a struct that starts with its size.
+unsafe fn whole<A: Args>(from: *const A) -> Result<*const A, Error> {
+    present(from)?;
+    // SAFETY: the size is there, whatever else is.
+    let size = unsafe { from.cast::<usize>().read() };
+    if size < A::SIZE {
+        let wanted = A::SIZE;
+        return Err(Error::invalid(format!("the caller has {size} bytes where this plugin has {wanted}")));
+    }
+    Ok(from)
+}
+
+/// The field of `from` that is `at` bytes into it, if whoever made it knows that one. `_of` says which it is.
+///
+/// # Safety
+///
+/// `from` points to a struct that starts with its size, and the field is an input.
+unsafe fn field<S, F: Copy>(from: *const S, at: usize, _of: fn(&S) -> &F) -> Option<F> {
+    // SAFETY: the size is there, and so is every field that ends within it.
+    unsafe {
+        let size = from.cast::<usize>().read();
+        (at + size_of::<F>() <= size).then(|| from.byte_add(at).cast::<F>().read())
+    }
+}
+
+/// An error if `pointer` is null.
+fn present<T>(pointer: *const T) -> Result<(), Error> {
+    if pointer.is_null() { Err(Error::invalid("a pointer is null")) } else { Ok(()) }
+}
+
+/// Runs `body` on the arguments of a function; what it returns is the function's result.
+///
+/// # Safety
+///
+/// `args` is null, or points to arguments as the module's documentation says.
+unsafe fn call<A: Args>(args: *mut A, body: impl FnOnce(*mut A) -> Result<(), Error>) -> *mut PJRT_Error {
+    let run = || {
+        // SAFETY: as the caller of this says.
+        unsafe { whole(args)? };
+        body(args)
+    };
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(Ok(())) => null_mut(),
+        Ok(Err(error)) => give_error(error),
+        Err(_) => give_error(Error::internal("the plugin panicked")),
+    }
+}
+
+/// The thing behind a handle.
+///
+/// # Safety
+///
+/// `handle` is null or points to a live `H`.
+unsafe fn behind<'a, O, H>(handle: *const O) -> Result<&'a H, Error> {
+    // SAFETY: as the caller of this says.
+    unsafe { handle.cast::<H>().as_ref() }.ok_or_else(|| Error::invalid("a handle is null"))
+}
+
+/// The `count` elements from `first` on; none where there are none, whatever `first` is.
+///
+/// # Safety
+///
+/// `first` points to `count` elements that live as long as `'a`, or `count` is 0.
+unsafe fn elements<'a, T>(first: *const T, count: usize) -> Result<&'a [T], Error> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if first.is_null() {
+        return Err(Error::invalid(format!("a list of {count} is null")));
+    }
+    // SAFETY: as the caller of this says.
+    Ok(unsafe { slice::from_raw_parts(first, count) })
+}
+
+/// # Safety
+///
+/// As for [`elements`].
+unsafe fn text(first: *const c_char, count: usize) -> Result<String, Error> {
+    // SAFETY: as the caller of this says; a `char` is a byte.
+    let bytes = unsafe { elements(first.cast::<u8>(), count)? };
+    String::from_utf8(bytes.to_vec()).map_err(|_| Error::invalid("a text is not UTF-8"))
+}
+
+/// Takes back a handle that was given out by [`Box::into_raw`], if there is one.
+///
+/// # Safety
+///
+/// `handle` is null, or was given out for an `H` and is not used again.
+unsafe fn drop_handle<O, H>(handle: *mut O) {
+    if !handle.is_null() {
+        // SAFETY: as the caller of this says.
+        drop(unsafe { Box::from_raw(handle.cast::<H>()) });
+    }
+}
+
+unsafe extern "C" fn destroy_error(error: *mut PJRT_Error) {
+    // SAFETY: errors are `ErrorHandle`s, and a caller destroys each once.
+    unsafe { drop_handle::<_, ErrorHandle>(error) };
+}
+
+unsafe extern "C" fn error_message(error: *const PJRT_Error, message: *mut *const c_char, size: *mut usize) {
+    // SAFETY: errors are `ErrorHandle`s, and both outputs may be written.
+    unsafe {
+        let error = &(*error.cast::<ErrorHandle>()).error;
+        message.write(error.message.as_ptr().cast());
+        size.write(error.message.len());
+    }
+}
+
+unsafe extern "C" fn error_code(error: *const PJRT_Error) -> PJRT_Error_Code {
+    // SAFETY: errors are `ErrorHandle`s.
+    unsafe { (*error.cast::<ErrorHandle>()).error.code as c_int }
+}
+
+unsafe extern "C" fn no_payloads(_: *const PJRT_Error, _: PJRT_Error_PayloadVisitor, _: *mut c_void) {}
+
+unsafe extern "C" fn api_error_destroy(args: *mut PJRT_Error_Destroy_Args) {
+    // SAFETY: the arguments are there, and hold an error or null.
+    unsafe { destroy_error((*args).error) };
+}
+
+unsafe extern "C" fn api_error_message(args: *mut PJRT_Error_Message_Args) {
+    // SAFETY: the arguments are there and hold an error, and their outputs may be written.
+    unsafe { error_message((*args).error, &raw mut (*args).message, &raw mut (*args).message_size) };
+}
+
+unsafe extern "C" fn api_error_code(args: *mut PJRT_Error_GetCode_Args) -> *mut PJRT_Error {
+    // SAFETY: arguments and handles are as the module says.
+    unsafe {
+        call(args, |args| {
+            (*args).code = behind::<_, ErrorHandle>((*args).error)?.error.code as c_int;
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn api_error_payloads(args: *mut PJRT_Error_ForEachPayload_Args) -> *mut PJRT_Error {
+    // SAFETY: arguments are as the module says. Errors have no payloads to visit.
+    unsafe { call(args, |_| Ok(())) }
+}
+
+/// A function this plugin does not have.
+unsafe extern "C" fn unsupported(_: *mut Unsupported_Args) -> *mut PJRT_Error {
+    give_error(Error::unimplemented("this part of the PJRT API"))
+}
+
+/// Defines functions of the C API, each from what it does with its arguments.
+macro_rules! functions {
+    ($($(#[$doc:meta])* fn $name:ident($args:ident: $ty:ty) $body:block)*) => {$(
+        $(#[$doc])*
+        unsafe extern "C" fn $name(args: *mut $ty) -> *mut PJRT_Error {
+            // SAFETY: arguments, and the handles and lists in them, are as the module says.
+            unsafe {
+                call(args, |$args| {
+                    $body
+                    #[allow(unreachable_code)]
+                    Ok(())
+                })
+            }
+        }
+    )*};
+}
+
+// ------------------------------------------------------------------------------------------------
+// What the handles are
+// ------------------------------------------------------------------------------------------------
+
+struct ClientHandle {
+    client: Arc<Client>,
+    name: String,
+    version: String,
+    devices: Vec<*mut PJRT_Device>,
+    memories: Vec<*mut PJRT_Memory>,
+    descriptions: Vec<*mut PJRT_DeviceDescription>,
+}
+
+struct DeviceHandle {
+    client: Arc<Client>,
+    id: i64,
+    /// Its place among the client's devices.
+    nth: usize,
+    kind: String,
+    text: String,
+    /// The one memory it has.
+    memories: [*mut PJRT_Memory; 1],
+}
+
+type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
+
+/// What a caller attached to a memory, and how to let go of it.
+struct Attached(*mut c_void, Destructor);
+
+// SAFETY: the caller that attaches it hands it over to whichever thread destroys the client.
+unsafe impl Send for Attached {}
+
+#[repr(C)]
+struct MemoryHandle {
+    base: PJRT_Memory,
+    text: String,
+    devices: [*mut PJRT_Device; 1],
+    client: Arc<Client>,
+    id: i64,
+    /// By the address of the key.
+    attached: Mutex<HashMap<usize, Attached>>,
+}
+
+struct BufferHandle {
+    buffer: Buffer,
+    device: *mut PJRT_Device,
+    memory: *mut PJRT_Memory,
+    dims: Vec<i64>,
+    minor_to_major: Vec<i64>,
+}
+
+struct LoadedHandle {
+    executable: Arc<Executable>,
+    device: [*mut PJRT_Device; 1],
+    memory: *mut PJRT_Memory,
+}
+
+struct ExecutableHandle {
+    executable: Arc<Executable>,
+    code_bytes: usize,
+    types: Vec<PJRT_Buffer_Type>,
+    /// The extents of all results one after the other, and how many each has.
+    dims: Vec<i64>,
+    ranks: Vec<usize>,
+    /// As many as there are arguments or results.
+    kinds: Vec<*const c_char>,
+    kind_sizes: Vec<usize>,
+    input_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
+    output_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
+}
+
+impl Drop for ExecutableHandle {
+    fn drop(&mut self) {
+        for layout in self.input_layouts.drain(..).chain(self.output_layouts.drain(..)) {
+            // SAFETY: they were made with this handle, which alone owns them.
+            unsafe { drop_handle::<_, String>(layout) };
+        }
+    }
+}
+
+impl Drop for ClientHandle {
+    fn drop(&mut self) {
+        // SAFETY: these were made with this handle, which alone owns them, and nothing is left that uses them.
+        unsafe {
+            for memory in self.memories.drain(..) {
+                let memory = Box::from_raw(memory.cast::<MemoryHandle>());
+                let attached = memory.attached.into_inner().unwrap_or_else(PoisonError::into_inner);
+                attached.into_values().for_each(let_go);
+            }
+            self.devices.drain(..).for_each(|device| drop_handle::<_, DeviceHandle>(device));
+        }
+    }
+}
+
+fn let_go(Attached(data, destructor): Attached) {
+    if let Some(destructor) = destructor {
+        // SAFETY: the caller gave this function for exactly this data, and it is called once.
+        unsafe { destructor(data) };
+    }
+}
+
+const MEMORY_KIND: &str = "device";
+
+static MEMORY_FUNCTIONS: Constant<PJRT_Memory_FunctionTable> = Constant(PJRT_Memory_FunctionTable {
+    struct_size: size_of::<PJRT_Memory_FunctionTable>(),
+    extension_start: null_mut(),
+    instance_struct_size: size_of::<PJRT_Memory>(),
+    get_user_data: Some(attached),
+    set_user_data: Some(attach),
+});
+
+unsafe extern "C" fn attached(memory: *mut PJRT_Memory, key: *const c_void) -> *mut c_void {
+    // SAFETY: memories are `MemoryHandle`s.
+    let memory = unsafe { &*memory.cast::<MemoryHandle>() };
+    let attached = memory.attached.lock().unwrap_or_else(PoisonError::into_inner);
+    attached.get(&key.addr()).map_or(null_mut(), |attached| attached.0)
+}
+
+unsafe extern "C" fn attach(
+    memory: *mut PJRT_Memory,
+    key: *const c_void,
+    data: *mut c_void,
+    destructor: Destructor,
+) {
+    // SAFETY: memories are `MemoryHandle`s.
+    let memory = unsafe { &*memory.cast::<MemoryHandle>() };
+    let mut attached = memory.attached.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = attached.insert(key.addr(), Attached(data, destructor));
+    drop(attached);
+    before.into_iter().for_each(let_go);
+}
+
+impl ClientHandle {
+    fn new(client: Client) -> Self {
+        let backend = client.backend();
+        let (name, version) = (backend.name().to_owned(), backend.version().to_owned());
+        let mut handle =
+            Self { name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client) };
+        for (nth, id) in handle.client.devices().iter().enumerate() {
+            let kind = handle.client.backend().kind(*id).to_owned();
+            let base =
+                PJRT_Memory { vtable: &raw const MEMORY_FUNCTIONS.0, local_device_id: nth as i32, memory_kind_id: 0 };
+            let memory = Box::into_raw(Box::new(MemoryHandle {
+                base,
+                text: format!("{}:{id} {MEMORY_KIND}", handle.name),
+                devices: [null_mut()],
+                client: Arc::clone(&handle.client),
+                id: *id,
+                attached: Mutex::default(),
+            }));
+            let text = format!("{}:{id}", handle.name);
+            let client = Arc::clone(&handle.client);
+            let device = DeviceHandle { client, id: *id, nth, kind, text, memories: [memory.cast()] };
+            let device: *mut PJRT_Device = Box::into_raw(Box::new(device)).cast();
+            // SAFETY: the memory was just made, and nothing else has it yet.
+            unsafe { (*memory).devices = [device] };
+            handle.devices.push(device);
+            // A device is its own description.
+            handle.descriptions.push(device.cast());
+            handle.memories.push(memory.cast());
+        }
+        handle
+    }
+
+    /// The handles of the device and memory of `device`.
+    fn place(&self, device: i64) -> Result<(*mut PJRT_Device, *mut PJRT_Memory), Error> {
+        let nth = self.client.devices().iter().position(|known| *known == device);
+        let nth = nth.ok_or_else(|| Error::not_found(format!("there is no device {device}")))?;
+        Ok((self.devices[nth], self.memories[nth]))
+    }
+}
+
+impl BufferHandle {
+    fn give(buffer: Buffer, (device, memory): (*mut PJRT_Device, *mut PJRT_Memory)) -> *mut PJRT_Buffer {
+        let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
+        let minor_to_major = (0..dims.len() as i64).rev().collect();
+        Box::into_raw(Box::new(Self { buffer, device, memory, dims, minor_to_major })).cast()
+    }
+}
+
+fn give_event(event: Event) -> *mut PJRT_Event {
+    Box::into_raw(Box::new(event)).cast()
+}
+
+/// The layout of tensors of `rank` dimensions, as XLA writes it down.
+fn give_layout(rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
+    let dims: Vec<String> = (0..rank).rev().map(|dim| dim.to_string()).collect();
+    Box::into_raw(Box::new(format!("{{{}}}", dims.join(",")))).cast()
+}
+
+impl ExecutableHandle {
+    fn new(executable: Arc<Executable>) -> Self {
+        let compiled = executable.compiled();
+        let outputs: Vec<&Shape> = executable.outputs().collect();
+        let layout = |shape: &Shape| give_layout(shape.dims.len());
+        let count = compiled.inputs.len().max(outputs.len());
+        Self {
+            code_bytes: executable.code_bytes(),
+            types: outputs.iter().map(|shape| shape.element.code()).collect(),
+            dims: outputs.iter().flat_map(|shape| &shape.dims).map(|size| *size as i64).collect(),
+            ranks: outputs.iter().map(|shape| shape.dims.len()).collect(),
+            kinds: vec![MEMORY_KIND.as_ptr().cast(); count],
+            kind_sizes: vec![MEMORY_KIND.len(); count],
+            input_layouts: compiled.inputs.iter().map(|input| layout(&compiled.tensors[*input].shape)).collect(),
+            output_layouts: outputs.iter().map(|shape| layout(shape)).collect(),
+            executable,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Plugin and client
+// ------------------------------------------------------------------------------------------------
+
+/// The StableHLO versions this plugin reads.
+static NEWEST_STABLEHLO: [i64; 3] = [1, 27, 3];
+static OLDEST_STABLEHLO: [i64; 3] = [0, 9, 0];
+
+const fn versions(name: &'static str, version: &'static [i64; 3]) -> PJRT_NamedValue {
+    PJRT_NamedValue {
+        struct_size: size_of::<PJRT_NamedValue>(),
+        extension_start: null_mut(),
+        name: name.as_ptr().cast(),
+        name_size: name.len(),
+        type_: PJRT_NamedValue_kInt64List,
+        value: PJRT_NamedValue_Value { int64_array_value: version.as_ptr() },
+        value_size: version.len(),
+    }
+}
+
+static ATTRIBUTES: Constant<[PJRT_NamedValue; 2]> = Constant([
+    versions("stablehlo_current_version", &NEWEST_STABLEHLO),
+    versions("stablehlo_minimum_version", &OLDEST_STABLEHLO),
+]);
+
+/// The options a caller gives, by name.
+///
+/// # Safety
+///
+/// `first` points to `count` named values as the module's documentation says.
+unsafe fn options(first: *const PJRT_NamedValue, count: usize) -> Result<Vec<(String, Value)>, Error> {
+    if count > 0 {
+        // SAFETY: there is one.
+        let size = unsafe { whole(first)?.cast::<usize>().read() };
+        // Only in a list of these is the next where it is looked for.
+        if size > size_of::<PJRT_NamedValue>() {
+            return Err(Error::invalid(format!("options of {size} bytes each are of a later version than this plugin")));
+        }
+    }
+    // SAFETY: as the caller of this says.
+    let values = unsafe { elements(first, count)? };
+    let option = |value: &PJRT_NamedValue| {
+        // SAFETY: the name is there, and the value is of the kind its type says.
+        unsafe {
+            let name = text(value.name, value.name_size)?;
+            let value = match value.type_ {
+                PJRT_NamedValue_kString => Value::Text(text(value.value.string_value, value.value_size)?),
+                PJRT_NamedValue_kInt64 => Value::Integer(value.value.int64_value),
+                PJRT_NamedValue_kInt64List => {
+                    Value::Integers(elements(value.value.int64_array_value, value.value_size)?.to_vec())
+                }
+                PJRT_NamedValue_kFloat => Value::Float(value.value.float_value),
+                PJRT_NamedValue_kBool => Value::Bool(value.value.bool_value),
+                other => return Err(Error::invalid(format!("the option {name} is of an unknown type {other}"))),
+            };
+            Ok((name, value))
+        }
+    };
+    values.iter().map(option).collect()
+}
+
+unsafe extern "C" fn client_create<P: Plugin>(args: *mut PJRT_Client_Create_Args) -> *mut PJRT_Error {
+    // SAFETY: arguments are as the module says.
+    unsafe {
+        call(args, |args| {
+            let backend = P::open(&options((*args).create_options, (*args).num_options)?)?;
+            (*args).client = Box::into_raw(Box::new(ClientHandle::new(Client::new(backend)))).cast();
+            Ok(())
+        })
+    }
+}
+
+/// Finds a device by its number.
+fn lookup(client: &ClientHandle, id: c_int) -> Result<*mut PJRT_Device, Error> {
+    client.place(id.into()).map(|(device, _)| device)
+}
+
+functions! {
+    fn plugin_initialize(_args: PJRT_Plugin_Initialize_Args) {}
+
+    fn plugin_attributes(args: PJRT_Plugin_Attributes_Args) {
+        ((*args).attributes, (*args).num_attributes) = (ATTRIBUTES.0.as_ptr(), ATTRIBUTES.0.len());
+    }
+
+    fn client_destroy(args: PJRT_Client_Destroy_Args) {
+        drop_handle::<_, ClientHandle>((*args).client);
+    }
+
+    fn client_platform_name(args: PJRT_Client_PlatformName_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        ((*args).platform_name, (*args).platform_name_size) = (client.name.as_ptr().cast(), client.name.len());
+    }
+
+    fn client_platform_version(args: PJRT_Client_PlatformVersion_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        ((*args).platform_version, (*args).platform_version_size) = (client.version.as_ptr().cast(), client.version.len());
+    }
+
+    fn client_process_index(args: PJRT_Client_ProcessIndex_Args) {
+        (*args).process_index = 0;
+    }
+
+    fn client_topology(args: PJRT_Client_TopologyDescription_Args) {
+        // The client describes its own devices.
+        (*args).topology = (*args).client.cast();
+    }
+
+    fn client_devices(args: PJRT_Client_Devices_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        ((*args).devices, (*args).num_devices) = (client.devices.as_ptr(), client.devices.len());
+    }
+
+    fn client_addressable_devices(args: PJRT_Client_AddressableDevices_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        ((*args).addressable_devices, (*args).num_addressable_devices) = (client.devices.as_ptr(), client.devices.len());
+    }
+
+    fn client_lookup_device(args: PJRT_Client_LookupDevice_Args) {
+        (*args).device = lookup(behind((*args).client)?, (*args).id)?;
+    }
+
+    fn client_lookup_addressable_device(args: PJRT_Client_LookupAddressableDevice_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let device = usize::try_from((*args).local_hardware_id).ok().and_then(|nth| client.devices.get(nth));
+        let missing = || Error::not_found(format!("there is no device in place {}", (*args).local_hardware_id));
+        (*args).addressable_device = *device.ok_or_else(missing)?;
+    }
+
+    fn client_addressable_memories(args: PJRT_Client_AddressableMemories_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        ((*args).addressable_memories, (*args).num_addressable_memories) = (client.memories.as_ptr(), client.memories.len());
+    }
+
+    fn client_default_assignment(args: PJRT_Client_DefaultDeviceAssignment_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let count = usize::try_from((*args).num_replicas).ok().zip(usize::try_from((*args).num_partitions).ok());
+        let count = count.and_then(|(replicas, partitions)| replicas.checked_mul(partitions));
+        let devices = client.client.devices();
+        let count = count.filter(|count| *count <= devices.len() && *count <= (*args).default_assignment_size);
+        let count = count.ok_or_else(|| Error::invalid(format!(
+            "{} replicas of {} partitions do not fit {} devices",
+            (*args).num_replicas, (*args).num_partitions, devices.len(),
+        )))?;
+        if count > 0 {
+            present((*args).default_assignment)?;
+        }
+        for (nth, device) in devices[..count].iter().enumerate() {
+            (*args).default_assignment.add(nth).write(*device as c_int);
+        }
+    }
+
+    fn client_compile(args: PJRT_Client_Compile_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let program = whole((*args).program)?;
+        let format = text((*program).format, (*program).format_size)?;
+        if format != "mlir" {
+            return Err(Error::unimplemented(format!("programs in the format {format}")));
+        }
+        let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
+        let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
+        let executable = Arc::new(client.client.compile(code, options)?);
+        let (device, memory) = client.place(executable.device())?;
+        (*args).executable = Box::into_raw(Box::new(LoadedHandle { executable, device: [device], memory })).cast();
+    }
+
+    fn client_buffer_from_host(args: PJRT_Client_BufferFromHostBuffer_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let (of, device) = if (*args).memory.is_null() {
+            let device: &DeviceHandle = behind((*args).device)?;
+            (&device.client, device.id)
+        } else {
+            let memory: &MemoryHandle = behind((*args).memory)?;
+            (&memory.client, memory.id)
+        };
+        if !Arc::ptr_eq(of, &client.client) {
+            return Err(Error::invalid("a buffer is to be made on a device of another client"));
+        }
+        let element = Element::from_code((*args).type_)
+            .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {}", (*args).type_)))?;
+        let dims = elements((*args).dims, (*args).num_dims)?.iter().map(|size| u64::try_from(*size));
+        let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
+        if !(*args).device_layout.is_null() {
+            let strides = layout_strides((*args).device_layout, element, &dims)?;
+            if strides != dense(element, &dims, &by_rows(dims.len())) {
+                return Err(Error::unimplemented("buffers on a device that are not stored by rows"));
+            }
+        }
+        let bytes = dims.iter().try_fold(element.bytes(), |n, size| n.checked_mul(usize::try_from(*size).ok()?));
+        let bytes = bytes.filter(|bytes| isize::try_from(*bytes).is_ok());
+        let bytes = bytes.ok_or_else(|| Error::invalid(format!("a buffer of {dims:?} is larger than memory can be")))?;
+        let strides = elements((*args).byte_strides, (*args).num_byte_strides)?;
+        let mut held = Vec::new();
+        let data = (*args).data.cast::<u8>();
+        let content = if strides.is_empty() {
+            elements(data, bytes)?
+        } else {
+            held = crate::eval::zeroed(bytes)?;
+            if bytes > 0 {
+                present(data)?;
+            }
+            strided((element, &dims), strides, |at, there, count| {
+                // The caller's strides lead from `data` to each of its elements.
+                held[at..at + count].copy_from_slice(slice::from_raw_parts(data.offset(there), count));
+            })?;
+            &held
+        };
+        let buffer = client.client.buffer(device, Shape { element, dims }, content)?;
+        drop(held);
+        (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
+        // The content was copied, so the caller's is no longer needed.
+        (*args).done_with_host_buffer = give_event(Event::over(Ok(())));
+    }
+
+    fn topology_name(args: PJRT_TopologyDescription_PlatformName_Args) {
+        let client: &ClientHandle = behind((*args).topology)?;
+        ((*args).platform_name, (*args).platform_name_size) = (client.name.as_ptr().cast(), client.name.len());
+    }
+
+    fn topology_version(args: PJRT_TopologyDescription_PlatformVersion_Args) {
+        let client: &ClientHandle = behind((*args).topology)?;
+        ((*args).platform_version, (*args).platform_version_size) = (client.version.as_ptr().cast(), client.version.len());
+    }
+
+    fn topology_devices(args: PJRT_TopologyDescription_GetDeviceDescriptions_Args) {
+        let client: &ClientHandle = behind((*args).topology)?;
+        ((*args).descriptions, (*args).num_descriptions) = (client.descriptions.as_ptr(), client.descriptions.len());
+    }
+
+    fn topology_attributes(args: PJRT_TopologyDescription_Attributes_Args) {
+        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+    }
+
+    // --- devices and memories -------------------------------------------------------------------
+
+    fn description_id(args: PJRT_DeviceDescription_Id_Args) {
+        (*args).id = behind::<_, DeviceHandle>((*args).device_description)?.id as c_int;
+    }
+
+    fn description_process(args: PJRT_DeviceDescription_ProcessIndex_Args) {
+        (*args).process_index = 0;
+    }
+
+    fn description_attributes(args: PJRT_DeviceDescription_Attributes_Args) {
+        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+    }
+
+    fn description_kind(args: PJRT_DeviceDescription_Kind_Args) {
+        let device: &DeviceHandle = behind((*args).device_description)?;
+        ((*args).device_kind, (*args).device_kind_size) = (device.kind.as_ptr().cast(), device.kind.len());
+    }
+
+    fn description_debug(args: PJRT_DeviceDescription_DebugString_Args) {
+        let device: &DeviceHandle = behind((*args).device_description)?;
+        ((*args).debug_string, (*args).debug_string_size) = (device.text.as_ptr().cast(), device.text.len());
+    }
+
+    fn description_text(args: PJRT_DeviceDescription_ToString_Args) {
+        let device: &DeviceHandle = behind((*args).device_description)?;
+        ((*args).to_string, (*args).to_string_size) = (device.text.as_ptr().cast(), device.text.len());
+    }
+
+    fn device_description(args: PJRT_Device_GetDescription_Args) {
+        (*args).device_description = (*args).device.cast();
+    }
+
+    fn device_addressable(args: PJRT_Device_IsAddressable_Args) {
+        (*args).is_addressable = true;
+    }
+
+    fn device_local_id(args: PJRT_Device_LocalHardwareId_Args) {
+        (*args).local_hardware_id = behind::<_, DeviceHandle>((*args).device)?.nth as c_int;
+    }
+
+    fn device_memories(args: PJRT_Device_AddressableMemories_Args) {
+        let device: &DeviceHandle = behind((*args).device)?;
+        ((*args).memories, (*args).num_memories) = (device.memories.as_ptr(), device.memories.len());
+    }
+
+    fn device_default_memory(args: PJRT_Device_DefaultMemory_Args) {
+        (*args).memory = behind::<_, DeviceHandle>((*args).device)?.memories[0];
+    }
+
+    fn device_attributes(args: PJRT_Device_GetAttributes_Args) {
+        unsafe extern "C" fn nothing(_: *mut PJRT_Device_Attributes) {}
+        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+        (*args).device_attributes = null_mut();
+        (*args).attributes_deleter = Some(nothing);
+    }
+
+    fn memory_id(args: PJRT_Memory_Id_Args) {
+        (*args).id = behind::<_, MemoryHandle>((*args).memory)?.id as c_int;
+    }
+
+    fn memory_kind(args: PJRT_Memory_Kind_Args) {
+        ((*args).kind, (*args).kind_size) = (MEMORY_KIND.as_ptr().cast(), MEMORY_KIND.len());
+    }
+
+    fn memory_kind_id(args: PJRT_Memory_Kind_Id_Args) {
+        (*args).kind_id = behind::<_, MemoryHandle>((*args).memory)?.base.memory_kind_id;
+    }
+
+    fn memory_debug(args: PJRT_Memory_DebugString_Args) {
+        let memory: &MemoryHandle = behind((*args).memory)?;
+        ((*args).debug_string, (*args).debug_string_size) = (memory.text.as_ptr().cast(), memory.text.len());
+    }
+
+    fn memory_text(args: PJRT_Memory_ToString_Args) {
+        let memory: &MemoryHandle = behind((*args).memory)?;
+        ((*args).to_string, (*args).to_string_size) = (memory.text.as_ptr().cast(), memory.text.len());
+    }
+
+    fn memory_devices(args: PJRT_Memory_AddressableByDevices_Args) {
+        let memory: &MemoryHandle = behind((*args).memory)?;
+        ((*args).devices, (*args).num_devices) = (memory.devices.as_ptr(), memory.devices.len());
+    }
+
+    // --- events ---------------------------------------------------------------------------------
+
+    fn event_create(args: PJRT_Event_Create_Args) {
+        (*args).event = give_event(Event::default());
+    }
+
+    fn event_set(args: PJRT_Event_Set_Args) {
+        // Those it calls may destroy the caller's handle, so that is not used from here on.
+        let event = behind::<_, Event>((*args).event)?.clone();
+        let outcome = if (*args).error_code == PJRT_Error_Code_OK {
+            Ok(())
+        } else {
+            let message = text((*args).error_message, (*args).error_message_size)?;
+            Err(Error { code: code((*args).error_code)?, message })
+        };
+        if !event.set(outcome) {
+            return Err(Error::precondition("the event was over already"));
+        }
+    }
+
+    fn event_destroy(args: PJRT_Event_Destroy_Args) {
+        drop_handle::<_, Event>((*args).event);
+    }
+
+    fn event_ready(args: PJRT_Event_IsReady_Args) {
+        (*args).is_ready = behind::<_, Event>((*args).event)?.outcome().is_some();
+    }
+
+    fn event_error(args: PJRT_Event_Error_Args) {
+        let outcome = behind::<_, Event>((*args).event)?.outcome();
+        return outcome.unwrap_or_else(|| Err(Error::precondition("the event is not over")));
+    }
+
+    fn event_await(args: PJRT_Event_Await_Args) {
+        let event = behind::<_, Event>((*args).event)?.clone();
+        return event.wait();
+    }
+
+    fn event_on_ready(args: PJRT_Event_OnReady_Args) {
+        // As in `event_set`.
+        let event = behind::<_, Event>((*args).event)?.clone();
+        let callback = (*args).callback.ok_or_else(|| Error::invalid("there is nothing to call back"))?;
+        let user = Attached((*args).user_arg, None);
+        event.on_over(move |outcome| {
+            let Attached(user, _) = { user };
+            callback(outcome.err().map_or(null_mut(), give_error), user);
+        });
+    }
+
+    // --- executables ----------------------------------------------------------------------------
+
+    fn loaded_destroy(args: PJRT_LoadedExecutable_Destroy_Args) {
+        drop_handle::<_, LoadedHandle>((*args).executable);
+    }
+
+    fn loaded_executable(args: PJRT_LoadedExecutable_GetExecutable_Args) {
+        let loaded: &LoadedHandle = behind((*args).loaded_executable)?;
+        (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::clone(&loaded.executable)))).cast();
+    }
+
+    fn loaded_devices(args: PJRT_LoadedExecutable_AddressableDevices_Args) {
+        let loaded: &LoadedHandle = behind((*args).executable)?;
+        ((*args).addressable_devices, (*args).num_addressable_devices) = (loaded.device.as_ptr(), loaded.device.len());
+    }
+
+    fn loaded_logical_ids(args: PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args) {
+        // Programs have one replica of one partition.
+        static ONLY: PJRT_LogicalDeviceIds = PJRT_LogicalDeviceIds { replica: 0, partition: 0 };
+        (*args).addressable_device_logical_ids = (&raw const ONLY).cast_mut();
+        (*args).num_addressable_device_logical_ids = 1;
+    }
+
+    fn loaded_assignment(args: PJRT_LoadedExecutable_GetDeviceAssignment_Args) {
+        unsafe extern "C" fn delete(assignment: *mut PJRT_DeviceAssignmentSerialized) {
+            // SAFETY: the caller got it from here and calls this once.
+            unsafe { drop_handle::<_, Vec<u8>>(assignment) };
+        }
+        let loaded: &LoadedHandle = behind((*args).executable)?;
+        let assignment = Box::new(assignment(loaded.executable.device()));
+        ((*args).serialized_bytes, (*args).serialized_bytes_size) = (assignment.as_ptr().cast(), assignment.len());
+        (*args).serialized_device_assignment = Box::into_raw(assignment).cast();
+        (*args).serialized_device_assignment_deleter = Some(delete);
+    }
+
+    fn loaded_delete(args: PJRT_LoadedExecutable_Delete_Args) {
+        behind::<_, LoadedHandle>((*args).executable)?.executable.delete();
+    }
+
+    fn loaded_is_deleted(args: PJRT_LoadedExecutable_IsDeleted_Args) {
+        (*args).is_deleted = behind::<_, LoadedHandle>((*args).executable)?.executable.is_deleted();
+    }
+
+    fn loaded_fingerprint(args: PJRT_LoadedExecutable_Fingerprint_Args) {
+        let fingerprint = &behind::<_, LoadedHandle>((*args).executable)?.executable.compiled().fingerprint;
+        ((*args).executable_fingerprint, (*args).executable_fingerprint_size) =
+            (fingerprint.as_ptr().cast(), fingerprint.len());
+    }
+
+    fn loaded_execute(args: PJRT_LoadedExecutable_Execute_Args) {
+        let loaded: &LoadedHandle = behind((*args).executable)?;
+        let options = (*args).options.cast_const();
+        present(options)?;
+        // What an older caller does not know of, it does not ask for.
+        macro_rules! option {
+            ($name:ident) => {
+                field(options, offset_of!(PJRT_ExecuteOptions, $name), |options| &options.$name)
+            };
+        }
+        if option!(num_send_ops).unwrap_or(0) != 0 || option!(num_recv_ops).unwrap_or(0) != 0 {
+            return Err(Error::unimplemented("programs that send to or receive from the host"));
+        }
+        if (*args).num_devices != 1 {
+            return Err(Error::invalid(format!("a program for one device is run on {}", (*args).num_devices)));
+        }
+        if !(*args).execute_device.is_null() && (*args).execute_device != loaded.device[0] {
+            return Err(Error::invalid("a program is run on another device than it was compiled for"));
+        }
+        let given = elements(*elements((*args).argument_lists, 1)?.as_ptr(), (*args).num_args)?;
+        let given: Vec<&BufferHandle> = given.iter().map(|arg| behind(*arg)).collect::<Result<_, _>>()?;
+        let buffers: Vec<&Buffer> = given.iter().map(|arg| &arg.buffer).collect();
+        let keep = option!(non_donatable_input_indices).zip(option!(num_non_donatable_input_indices));
+        let keep = keep.map_or(Ok(&[][..]), |(first, count)| elements(first, count))?;
+        // Before the program takes any argument over.
+        let into = elements((*args).output_lists, 1)?[0];
+        if loaded.executable.outputs().len() > 0 {
+            present(into)?;
+        }
+        let (results, done) = loaded.executable.execute(&buffers, keep)?;
+        for (nth, result) in results.into_iter().enumerate() {
+            let place = (loaded.device[0], loaded.memory);
+            into.add(nth).write(BufferHandle::give(result, place));
+        }
+        if !(*args).device_complete_events.is_null() {
+            (*args).device_complete_events.write(give_event(done));
+        }
+    }
+
+    fn executable_destroy(args: PJRT_Executable_Destroy_Args) {
+        drop_handle::<_, ExecutableHandle>((*args).executable);
+    }
+
+    fn executable_name(args: PJRT_Executable_Name_Args) {
+        let name = &behind::<_, ExecutableHandle>((*args).executable)?.executable.compiled().program.name;
+        ((*args).executable_name, (*args).executable_name_size) = (name.as_ptr().cast(), name.len());
+    }
+
+    fn executable_replicas(args: PJRT_Executable_NumReplicas_Args) {
+        (*args).num_replicas = 1;
+    }
+
+    fn executable_partitions(args: PJRT_Executable_NumPartitions_Args) {
+        (*args).num_partitions = 1;
+    }
+
+    fn executable_outputs(args: PJRT_Executable_NumOutputs_Args) {
+        (*args).num_outputs = behind::<_, ExecutableHandle>((*args).executable)?.types.len();
+    }
+
+    fn executable_code_size(args: PJRT_Executable_SizeOfGeneratedCodeInBytes_Args) {
+        (*args).size_in_bytes = behind::<_, ExecutableHandle>((*args).executable)?.code_bytes as i64;
+    }
+
+    fn executable_cost(args: PJRT_Executable_GetCostAnalysis_Args) {
+        ((*args).num_properties, (*args).properties) = (0, null());
+    }
+
+    fn executable_output_types(args: PJRT_Executable_OutputElementTypes_Args) {
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        ((*args).output_types, (*args).num_output_types) = (executable.types.as_ptr().cast_mut(), executable.types.len());
+    }
+
+    fn executable_output_dims(args: PJRT_Executable_OutputDimensions_Args) {
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        (*args).num_outputs = executable.ranks.len();
+        ((*args).dims, (*args).dim_sizes) = (executable.dims.as_ptr(), executable.ranks.as_ptr());
+    }
+
+    fn executable_output_memories(args: PJRT_Executable_OutputMemoryKinds_Args) {
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        (*args).num_outputs = executable.types.len();
+        ((*args).memory_kinds, (*args).memory_kind_sizes) = (executable.kinds.as_ptr(), executable.kind_sizes.as_ptr());
+    }
+
+    fn executable_parameter_memories(args: PJRT_Executable_ParameterMemoryKinds_Args) {
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        (*args).num_parameters = executable.input_layouts.len();
+        ((*args).memory_kinds, (*args).memory_kind_sizes) = (executable.kinds.as_ptr(), executable.kind_sizes.as_ptr());
+    }
+
+    fn executable_fingerprint(args: PJRT_Executable_Fingerprint_Args) {
+        let fingerprint = &behind::<_, ExecutableHandle>((*args).executable)?.executable.compiled().fingerprint;
+        ((*args).executable_fingerprint, (*args).executable_fingerprint_size) =
+            (fingerprint.as_ptr().cast(), fingerprint.len());
+    }
+
+    fn executable_memory(args: PJRT_Executable_GetCompiledMemoryStats_Args) {
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        let compiled = executable.executable.compiled();
+        let size = |tensors: &[usize]| -> i64 {
+            tensors.iter().map(|tensor| compiled.tensors[*tensor].shape.bytes() as i64).sum()
+        };
+        let shared = compiled.inputs.iter().zip(&compiled.aliases).filter(|(_, alias)| alias.is_some());
+        let shared: Vec<usize> = shared.map(|(input, _)| *input).collect();
+        let (inputs, outputs, alias) = (size(&compiled.inputs), size(&compiled.outputs), size(&shared));
+        let workspace = compiled.plan.bytes as i64;
+        let all = inputs + outputs - alias + workspace;
+        (*args).generated_code_size_in_bytes = executable.code_bytes as i64;
+        ((*args).argument_size_in_bytes, (*args).output_size_in_bytes) = (inputs, outputs);
+        ((*args).alias_size_in_bytes, (*args).temp_size_in_bytes) = (alias, workspace);
+        ((*args).host_generated_code_size_in_bytes, (*args).host_argument_size_in_bytes) = (0, 0);
+        ((*args).host_output_size_in_bytes, (*args).host_alias_size_in_bytes, (*args).host_temp_size_in_bytes) = (0, 0, 0);
+        ((*args).peak_memory_in_bytes, (*args).total_size_in_bytes, (*args).total_allocation_bytes) = (all, all, all);
+        ((*args).indefinite_allocations, (*args).peak_unpadded_heap_bytes) = (inputs + outputs - alias, workspace);
+    }
+
+    /// The program as it was given. Its size is asked for first, with no place to put it.
+    fn executable_program(args: PJRT_Executable_OptimizedProgram_Args) {
+        const FORMAT: &str = "mlir";
+        let code = behind::<_, ExecutableHandle>((*args).executable)?.executable.code();
+        let program = whole((*args).program)?.cast_mut();
+        ((*program).format, (*program).format_size) = (FORMAT.as_ptr().cast(), FORMAT.len());
+        if (*program).code.is_null() {
+            (*program).code_size = code.len();
+        } else if (*program).code_size < code.len() {
+            let size = (*program).code_size;
+            return Err(Error::invalid(format!("{size} bytes do not hold a program of {}", code.len())));
+        } else {
+            ptr::copy_nonoverlapping(code.as_ptr(), (*program).code.cast(), code.len());
+        }
+    }
+
+    fn context_create(args: PJRT_ExecuteContext_Create_Args) {
+        (*args).context = Box::into_raw(Box::new(0u8)).cast();
+    }
+
+    fn context_destroy(args: PJRT_ExecuteContext_Destroy_Args) {
+        drop_handle::<_, u8>((*args).context);
+    }
+
+    // --- buffers --------------------------------------------------------------------------------
+
+    fn buffer_destroy(args: PJRT_Buffer_Destroy_Args) {
+        drop_handle::<_, BufferHandle>((*args).buffer);
+    }
+
+    fn buffer_type(args: PJRT_Buffer_ElementType_Args) {
+        (*args).type_ = behind::<_, BufferHandle>((*args).buffer)?.buffer.shape().element.code();
+    }
+
+    fn buffer_dims(args: PJRT_Buffer_Dimensions_Args) {
+        let buffer: &BufferHandle = behind((*args).buffer)?;
+        ((*args).dims, (*args).num_dims) = (buffer.dims.as_ptr(), buffer.dims.len());
+    }
+
+    fn buffer_unpadded_dims(args: PJRT_Buffer_UnpaddedDimensions_Args) {
+        let buffer: &BufferHandle = behind((*args).buffer)?;
+        ((*args).unpadded_dims, (*args).num_dims) = (buffer.dims.as_ptr(), buffer.dims.len());
+    }
+
+    fn buffer_dynamic_dims(args: PJRT_Buffer_DynamicDimensionIndices_Args) {
+        ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) = (null(), 0);
+    }
+
+    fn buffer_layout(args: PJRT_Buffer_GetMemoryLayout_Args) {
+        let buffer: &BufferHandle = behind((*args).buffer)?;
+        let tiled = PJRT_Buffer_MemoryLayout_Tiled {
+            struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+            extension_start: null_mut(),
+            minor_to_major: buffer.minor_to_major.as_ptr(),
+            minor_to_major_size: buffer.minor_to_major.len(),
+            tile_dims: null(),
+            tile_dim_sizes: null(),
+            num_tiles: 0,
+        };
+        (*args).layout = PJRT_Buffer_MemoryLayout {
+            struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+            extension_start: null_mut(),
+            value: PJRT_Buffer_MemoryLayout_Value { tiled },
+            type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+        };
+    }
+
+    fn buffer_size(args: PJRT_Buffer_OnDeviceSizeInBytes_Args) {
+        (*args).on_device_size_in_bytes = behind::<_, BufferHandle>((*args).buffer)?.buffer.shape().bytes();
+    }
+
+    fn buffer_device(args: PJRT_Buffer_Device_Args) {
+        (*args).device = behind::<_, BufferHandle>((*args).buffer)?.device;
+    }
+
+    fn buffer_memory(args: PJRT_Buffer_Memory_Args) {
+        (*args).memory = behind::<_, BufferHandle>((*args).buffer)?.memory;
+    }
+
+    fn buffer_delete(args: PJRT_Buffer_Delete_Args) {
+        behind::<_, BufferHandle>((*args).buffer)?.buffer.delete();
+    }
+
+    fn buffer_is_deleted(args: PJRT_Buffer_IsDeleted_Args) {
+        (*args).is_deleted = behind::<_, BufferHandle>((*args).buffer)?.buffer.is_deleted();
+    }
+
+    fn buffer_copy_to_device(args: PJRT_Buffer_CopyToDevice_Args) {
+        let device: &DeviceHandle = behind((*args).dst_device)?;
+        let place = ((*args).dst_device, device.memories[0]);
+        (*args).dst_buffer = copy(behind((*args).buffer)?, (&device.client, device.id), place)?;
+    }
+
+    fn buffer_copy_to_memory(args: PJRT_Buffer_CopyToMemory_Args) {
+        let memory: &MemoryHandle = behind((*args).dst_memory)?;
+        let place = (memory.devices[0], (*args).dst_memory);
+        (*args).dst_buffer = copy(behind((*args).buffer)?, (&memory.client, memory.id), place)?;
+    }
+
+    fn buffer_to_host(args: PJRT_Buffer_ToHostBuffer_Args) {
+        let buffer = &behind::<_, BufferHandle>((*args).src)?.buffer;
+        let Shape { element, dims } = buffer.shape();
+        let strides = if (*args).host_layout.is_null() {
+            dense(*element, dims, &by_rows(dims.len()))
+        } else {
+            layout_strides((*args).host_layout, *element, dims)?
+        };
+        let size = extent(*element, dims, &strides)?;
+        if (*args).dst.is_null() {
+            ((*args).dst_size, (*args).event) = (size, null_mut());
+            return Ok(());
+        }
+        if (*args).dst_size < size {
+            return Err(Error::invalid(format!("{} bytes do not hold a buffer of {size}", (*args).dst_size)));
+        }
+        let mut bytes = crate::eval::zeroed(buffer.shape().bytes())?;
+        buffer.read(0, &mut bytes)?;
+        let into = (*args).dst.cast::<u8>();
+        strided((*element, dims), &strides, |at, there, count| {
+            // `extent` checked that all of it is inside the caller's memory.
+            ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.offset(there), count);
+        })?;
+        (*args).event = give_event(Event::over(Ok(())));
+    }
+
+    fn buffer_copy_raw(args: PJRT_Buffer_CopyRawToHost_Args) {
+        let buffer = &behind::<_, BufferHandle>((*args).buffer)?.buffer;
+        let size = usize::try_from((*args).transfer_size).ok();
+        let place = usize::try_from((*args).offset).ok().zip(size);
+        let (offset, size) = place.ok_or_else(|| Error::invalid("a part of a buffer has a negative place or size"))?;
+        if buffer.shape().bytes() < size {
+            return Err(Error::invalid(format!("{size} bytes of a buffer of {}", buffer.shape().bytes())));
+        }
+        let mut bytes = crate::eval::zeroed(size)?;
+        buffer.read(offset, &mut bytes)?;
+        if size > 0 {
+            present((*args).dst)?;
+            ptr::copy_nonoverlapping(bytes.as_ptr(), (*args).dst.cast(), size);
+        }
+        (*args).event = give_event(Event::over(Ok(())));
+    }
+
+    fn buffer_on_host(args: PJRT_Buffer_IsOnCpu_Args) {
+        // Callers may reach into the memory of buffers that are. This plugin has none to share.
+        (*args).is_on_cpu = false;
+    }
+
+    fn buffer_ready(args: PJRT_Buffer_ReadyEvent_Args) {
+        (*args).event = give_event(behind::<_, BufferHandle>((*args).buffer)?.buffer.ready());
+    }
+
+    // --- layouts --------------------------------------------------------------------------------
+
+    fn layout_destroy(args: PJRT_Layouts_MemoryLayout_Destroy_Args) {
+        drop_handle::<_, String>((*args).layout);
+    }
+
+    fn layout_serialize(args: PJRT_Layouts_MemoryLayout_Serialize_Args) {
+        unsafe extern "C" fn delete(text: *mut PJRT_Layouts_SerializedLayout) {
+            // SAFETY: it is the `String` given out below.
+            unsafe { drop_handle::<_, String>(text) };
+        }
+        let text = Box::new(behind::<_, String>((*args).layout)?.clone());
+        ((*args).serialized_bytes, (*args).serialized_bytes_size) = (text.as_ptr().cast(), text.len());
+        (*args).serialized_layout = Box::into_raw(text).cast();
+        (*args).serialized_layout_deleter = Some(delete);
+    }
+
+    fn layout_of_client(args: PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args) {
+        (*args).layout = give_layout((*args).num_dims);
+    }
+
+    fn layout_of_topology(args: PJRT_Layouts_PJRT_Topology_GetDefaultLayout_Args) {
+        (*args).layout = give_layout((*args).num_dims);
+    }
+
+    fn layout_of_buffer(args: PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args) {
+        (*args).layout = give_layout(behind::<_, BufferHandle>((*args).buffer)?.dims.len());
+    }
+
+    fn layouts_of_outputs(args: PJRT_Layouts_PJRT_Executable_GetOutputLayouts_Args) {
+        let layouts = &behind::<_, ExecutableHandle>((*args).executable)?.output_layouts;
+        ((*args).layouts, (*args).num_outputs) = (layouts.as_ptr().cast_mut(), layouts.len());
+    }
+
+    fn layouts_of_parameters(args: PJRT_Layouts_PJRT_Executable_GetParameterLayouts_Args) {
+        let layouts = &behind::<_, ExecutableHandle>((*args).executable)?.input_layouts;
+        ((*args).layouts, (*args).num_parameters) = (layouts.as_ptr().cast_mut(), layouts.len());
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Small conversions
+// ------------------------------------------------------------------------------------------------
+
+/// What `code` of the C API is here.
+fn code(code: PJRT_Error_Code) -> Result<Code, Error> {
+    let known = Code::ALL.into_iter().find(|known| *known as c_int == code);
+    known.ok_or_else(|| Error::invalid(format!("there is no error of code {code}")))
+}
+
+fn copy(
+    from: &BufferHandle,
+    (client, device): (&Client, i64),
+    place: (*mut PJRT_Device, *mut PJRT_Memory),
+) -> Result<*mut PJRT_Buffer, Error> {
+    if !from.buffer.is_of(client) {
+        return Err(Error::invalid("a buffer is to be copied to another client"));
+    }
+    Ok(BufferHandle::give(from.buffer.copy_to(device)?, place))
+}
+
+/// XLA's `DeviceAssignmentProto` for one replica of one partition on `device`.
+fn assignment(device: i64) -> Vec<u8> {
+    let mut id = Vec::new();
+    let mut left = device as u64;
+    while left >= 0x80 {
+        id.push(left as u8 | 0x80);
+        left >>= 7;
+    }
+    id.push(left as u8);
+    // Replicas and partitions, then the devices of the one partition.
+    let mut message = vec![0x08, 1, 0x10, 1, 0x1a, id.len() as u8 + 2, 0x0a, id.len() as u8];
+    message.append(&mut id);
+    message
+}
+
+/// Dimensions from the innermost outwards, where rows are stored one after the other.
+fn by_rows(rank: usize) -> Vec<i64> {
+    (0..rank as i64).rev().collect()
+}
+
+/// Bytes from each element to the next along each dimension, with dimensions stored `minor_to_major`.
+fn dense(element: Element, dims: &[u64], minor_to_major: &[i64]) -> Vec<i64> {
+    let mut strides = vec![0; dims.len()];
+    let mut stride = element.bytes() as i64;
+    for dim in minor_to_major {
+        strides[*dim as usize] = stride;
+        stride = stride.wrapping_mul(dims[*dim as usize].max(1) as i64);
+    }
+    strides
+}
+
+/// The strides that `layout` gives a tensor.
+///
+/// # Safety
+///
+/// `layout` is as the module's documentation says.
+unsafe fn layout_strides(
+    layout: *const PJRT_Buffer_MemoryLayout,
+    element: Element,
+    dims: &[u64],
+) -> Result<Vec<i64>, Error> {
+    // SAFETY: its type says which of the two it is, and its lists are as long as it says.
+    unsafe {
+        let layout = whole(layout)?;
+        if (*layout).type_ == PJRT_Buffer_MemoryLayout_Type_Strides {
+            let strides = (*layout).value.strides;
+            return Ok(elements(strides.byte_strides, strides.num_byte_strides)?.to_vec());
+        }
+        let tiled = (*layout).value.tiled;
+        if tiled.num_tiles != 0 {
+            return Err(Error::unimplemented("layouts with tiles"));
+        }
+        let order = elements(tiled.minor_to_major, tiled.minor_to_major_size)?;
+        let mut sorted = order.to_vec();
+        sorted.sort_unstable();
+        if !sorted.iter().copied().eq(0..dims.len() as i64) {
+            return Err(Error::invalid(format!("{order:?} is no order of {} dimensions", dims.len())));
+        }
+        Ok(dense(element, dims, order))
+    }
+}
+
+/// The bytes that a tensor with these strides takes, from the lowest of its elements to the highest. The first is
+/// between them where strides lead backwards.
+fn extent(element: Element, dims: &[u64], strides: &[i64]) -> Result<usize, Error> {
+    if strides.len() != dims.len() {
+        return Err(Error::invalid(format!("{} strides for {} dimensions", strides.len(), dims.len())));
+    }
+    if dims.contains(&0) {
+        return Ok(0);
+    }
+    let apart = dims.iter().zip(strides).try_fold(0u64, |apart, (size, stride)| {
+        apart.checked_add((size - 1).checked_mul(stride.unsigned_abs())?)
+    });
+    let size = apart.and_then(|apart| usize::try_from(apart).ok()?.checked_add(element.bytes()));
+    let size = size.filter(|size| isize::try_from(*size).is_ok());
+    size.ok_or_else(|| Error::invalid(format!("the strides {strides:?} lead outside of any buffer")))
+}
+
+// ------------------------------------------------------------------------------------------------
+// The table
+// ------------------------------------------------------------------------------------------------
+
+static LAYOUTS: Constant<PJRT_Layouts_Extension> = Constant(PJRT_Layouts_Extension {
+    base: PJRT_Extension_Base {
+        struct_size: size_of::<PJRT_Layouts_Extension>(),
+        type_: PJRT_Extension_Type_Layouts,
+        next: null_mut(),
+    },
+    PJRT_Layouts_MemoryLayout_Destroy: Some(layout_destroy),
+    PJRT_Layouts_MemoryLayout_Serialize: Some(layout_serialize),
+    PJRT_Layouts_PJRT_Client_GetDefaultLayout: Some(layout_of_client),
+    PJRT_Layouts_PJRT_Buffer_MemoryLayout: Some(layout_of_buffer),
+    PJRT_Layouts_PJRT_Topology_GetDefaultLayout: Some(layout_of_topology),
+    PJRT_Layouts_PJRT_Executable_GetOutputLayouts: Some(layouts_of_outputs),
+    PJRT_Layouts_PJRT_Executable_GetParameterLayouts: Some(layouts_of_parameters),
+});
+
+/// The PJRT API for the backend that `P` opens.
+pub const fn api<P: Plugin>() -> Api {
+    Api(PJRT_Api {
+        struct_size: size_of::<PJRT_Api>(),
+        extension_start: (&raw const LAYOUTS).cast_mut().cast(),
+        pjrt_api_version: PJRT_Api_Version {
+            struct_size: size_of::<PJRT_Api_Version>(),
+            extension_start: null_mut(),
+            major_version: 0,
+            minor_version: 120,
+        },
+        Error_Destroy: Some(api_error_destroy),
+        Error_Message: Some(api_error_message),
+        Error_GetCode: Some(api_error_code),
+        Plugin_Initialize: Some(plugin_initialize),
+        Plugin_Attributes: Some(plugin_attributes),
+        Event_Destroy: Some(event_destroy),
+        Event_IsReady: Some(event_ready),
+        Event_Error: Some(event_error),
+        Event_Await: Some(event_await),
+        Event_OnReady: Some(event_on_ready),
+        Client_Create: Some(client_create::<P>),
+        Client_Destroy: Some(client_destroy),
+        Client_PlatformName: Some(client_platform_name),
+        Client_ProcessIndex: Some(client_process_index),
+        Client_PlatformVersion: Some(client_platform_version),
+        Client_Devices: Some(client_devices),
+        Client_AddressableDevices: Some(client_addressable_devices),
+        Client_LookupDevice: Some(client_lookup_device),
+        Client_LookupAddressableDevice: Some(client_lookup_addressable_device),
+        Client_AddressableMemories: Some(client_addressable_memories),
+        Client_Compile: Some(client_compile),
+        Client_DefaultDeviceAssignment: Some(client_default_assignment),
+        Client_BufferFromHostBuffer: Some(client_buffer_from_host),
+        DeviceDescription_Id: Some(description_id),
+        DeviceDescription_ProcessIndex: Some(description_process),
+        DeviceDescription_Attributes: Some(description_attributes),
+        DeviceDescription_Kind: Some(description_kind),
+        DeviceDescription_DebugString: Some(description_debug),
+        DeviceDescription_ToString: Some(description_text),
+        Device_GetDescription: Some(device_description),
+        Device_IsAddressable: Some(device_addressable),
+        Device_LocalHardwareId: Some(device_local_id),
+        Device_AddressableMemories: Some(device_memories),
+        Device_DefaultMemory: Some(device_default_memory),
+        Device_MemoryStats: Some(unsupported),
+        Memory_Id: Some(memory_id),
+        Memory_Kind: Some(memory_kind),
+        Memory_DebugString: Some(memory_debug),
+        Memory_ToString: Some(memory_text),
+        Memory_AddressableByDevices: Some(memory_devices),
+        Executable_Destroy: Some(executable_destroy),
+        Executable_Name: Some(executable_name),
+        Executable_NumReplicas: Some(executable_replicas),
+        Executable_NumPartitions: Some(executable_partitions),
+        Executable_NumOutputs: Some(executable_outputs),
+        Executable_SizeOfGeneratedCodeInBytes: Some(executable_code_size),
+        Executable_GetCostAnalysis: Some(executable_cost),
+        Executable_OutputMemoryKinds: Some(executable_output_memories),
+        Executable_OptimizedProgram: Some(executable_program),
+        Executable_Serialize: Some(unsupported),
+        LoadedExecutable_Destroy: Some(loaded_destroy),
+        LoadedExecutable_GetExecutable: Some(loaded_executable),
+        LoadedExecutable_AddressableDevices: Some(loaded_devices),
+        LoadedExecutable_Delete: Some(loaded_delete),
+        LoadedExecutable_IsDeleted: Some(loaded_is_deleted),
+        LoadedExecutable_Execute: Some(loaded_execute),
+        Executable_DeserializeAndLoad: Some(unsupported),
+        LoadedExecutable_Fingerprint: Some(loaded_fingerprint),
+        Buffer_Destroy: Some(buffer_destroy),
+        Buffer_ElementType: Some(buffer_type),
+        Buffer_Dimensions: Some(buffer_dims),
+        Buffer_UnpaddedDimensions: Some(buffer_unpadded_dims),
+        Buffer_DynamicDimensionIndices: Some(buffer_dynamic_dims),
+        Buffer_GetMemoryLayout: Some(buffer_layout),
+        Buffer_OnDeviceSizeInBytes: Some(buffer_size),
+        Buffer_Device: Some(buffer_device),
+        Buffer_Memory: Some(buffer_memory),
+        Buffer_Delete: Some(buffer_delete),
+        Buffer_IsDeleted: Some(buffer_is_deleted),
+        Buffer_CopyToDevice: Some(buffer_copy_to_device),
+        Buffer_ToHostBuffer: Some(buffer_to_host),
+        Buffer_IsOnCpu: Some(buffer_on_host),
+        Buffer_ReadyEvent: Some(buffer_ready),
+        Buffer_UnsafePointer: Some(unsupported),
+        Buffer_IncreaseExternalReferenceCount: Some(unsupported),
+        Buffer_DecreaseExternalReferenceCount: Some(unsupported),
+        Buffer_OpaqueDeviceMemoryDataPointer: Some(unsupported),
+        CopyToDeviceStream_Destroy: Some(unsupported),
+        CopyToDeviceStream_AddChunk: Some(unsupported),
+        CopyToDeviceStream_TotalBytes: Some(unsupported),
+        CopyToDeviceStream_GranuleSize: Some(unsupported),
+        CopyToDeviceStream_CurrentBytes: Some(unsupported),
+        TopologyDescription_Create: Some(unsupported),
+        TopologyDescription_Destroy: Some(unsupported),
+        TopologyDescription_PlatformName: Some(topology_name),
+        TopologyDescription_PlatformVersion: Some(topology_version),
+        TopologyDescription_GetDeviceDescriptions: Some(topology_devices),
+        TopologyDescription_Serialize: Some(unsupported),
+        TopologyDescription_Attributes: Some(topology_attributes),
+        Compile: Some(unsupported),
+        Executable_OutputElementTypes: Some(executable_output_types),
+        Executable_OutputDimensions: Some(executable_output_dims),
+        Buffer_CopyToMemory: Some(buffer_copy_to_memory),
+        Client_CreateViewOfDeviceBuffer: Some(unsupported),
+        Executable_Fingerprint: Some(executable_fingerprint),
+        Client_TopologyDescription: Some(client_topology),
+        Executable_GetCompiledMemoryStats: Some(executable_memory),
+        Memory_Kind_Id: Some(memory_kind_id),
+        ExecuteContext_Create: Some(context_create),
+        ExecuteContext_Destroy: Some(context_destroy),
+        Buffer_CopyRawToHost: Some(buffer_copy_raw),
+        AsyncHostToDeviceTransferManager_Destroy: Some(unsupported),
+        AsyncHostToDeviceTransferManager_TransferData: Some(unsupported),
+        Client_CreateBuffersForAsyncHostToDevice: Some(unsupported),
+        AsyncHostToDeviceTransferManager_RetrieveBuffer: Some(unsupported),
+        AsyncHostToDeviceTransferManager_Device: Some(unsupported),
+        AsyncHostToDeviceTransferManager_BufferCount: Some(unsupported),
+        AsyncHostToDeviceTransferManager_BufferSize: Some(unsupported),
+        AsyncHostToDeviceTransferManager_SetBufferError: Some(unsupported),
+        AsyncHostToDeviceTransferManager_AddMetadata: Some(unsupported),
+        Client_DmaMap: Some(unsupported),
+        Client_DmaUnmap: Some(unsupported),
+        Client_CreateUninitializedBuffer: Some(unsupported),
+        Client_UpdateGlobalProcessInfo: Some(unsupported),
+        TopologyDescription_Deserialize: Some(unsupported),
+        Client_CreateAliasBuffer: Some(unsupported),
+        Client_FulfillAliasBuffer: Some(unsupported),
+        LoadedExecutable_GetDeviceAssignment: Some(loaded_assignment),
+        Client_CreateErrorBuffer: Some(unsupported),
+        AsyncHostToDeviceTransferManager_TransferLiteral: Some(unsupported),
+        Buffer_CopyRawToHostFuture: Some(unsupported),
+        Device_PoisonExecution: Some(unsupported),
+        Device_CreateAsyncTrackingEvent: Some(unsupported),
+        AsyncTrackingEvent_Destroy: Some(unsupported),
+        Executable_GetCompileOptions: Some(unsupported),
+        Buffer_DonateWithControlDependency: Some(unsupported),
+        Event_Create: Some(event_create),
+        Event_Set: Some(event_set),
+        Device_GetAttributes: Some(device_attributes),
+        Client_Load: Some(unsupported),
+        LoadedExecutable_AddressableDeviceLogicalIds: Some(loaded_logical_ids),
+        Buffer_Bitcast: Some(unsupported),
+        Error_ForEachPayload: Some(api_error_payloads),
+        TopologyDescription_Fingerprint: Some(unsupported),
+        Executable_ParameterMemoryKinds: Some(executable_parameter_memories),
+        Device_ClearMemoryStats: Some(unsupported),
+        TopologyDescription_MakeCanonicalShapeForMemorySpace: Some(unsupported),
+        TopologyDescription_GetMemorySpaceKindIds: Some(unsupported),
+    })
+}
+
+/// Sizes and offsets of everything declared here, by its name in C, to compare with what a C compiler says.
+#[doc(hidden)]
+pub fn layout() -> Vec<(&'static str, usize)> {
+    types::layout()
+}

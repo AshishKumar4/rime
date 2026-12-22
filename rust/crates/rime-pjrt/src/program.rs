@@ -1,0 +1,1145 @@
+//! A StableHLO module with its meaning worked out: every operation typed, its attributes and shapes checked, so
+//! that whatever runs one can rely on them.
+//!
+//! What this crate does not know is kept as [`Op::Unknown`] by name, and a program that has any is refused as a
+//! whole when it is compiled ([`crate::compile`]), with all of them listed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use crate::Error;
+use crate::number::{Class, Element};
+use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, module};
+use crate::sharding::{Meshes, Sharding};
+
+/// The extents of a tensor, and what it holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    pub element: Element,
+    pub dims: Vec<u64>,
+}
+
+impl Shape {
+    /// The number of elements. That it can be counted was checked when the program was read.
+    pub fn count(&self) -> usize {
+        self.dims.iter().product::<u64>() as usize
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.count() * self.element.bytes()
+    }
+
+    fn scalar(element: Element) -> Self {
+        Self { element, dims: Vec::new() }
+    }
+}
+
+/// The number of a value, in [`Program::values`].
+pub type Value = usize;
+
+#[derive(Debug)]
+pub struct Program {
+    pub name: String,
+    /// The shape of each value.
+    pub values: Vec<Shape>,
+    pub functions: Vec<Function>,
+    pub main: usize,
+    pub bodies: Vec<Body>,
+    pub replicas: u32,
+    pub partitions: u32,
+    pub meshes: Meshes,
+}
+
+#[derive(Debug)]
+pub struct Function {
+    pub name: String,
+    pub body: usize,
+    pub params: Vec<Param>,
+    /// How each result is split over devices, where that is said.
+    pub results: Vec<Option<Sharding>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Param {
+    /// The result that takes over its memory, if the caller lets go of it.
+    pub alias: Option<usize>,
+    pub sharding: Option<Sharding>,
+}
+
+/// Operations in order, with the values they start from and those they are for.
+#[derive(Clone, Debug, Default)]
+pub struct Body {
+    pub args: Vec<Value>,
+    pub nodes: Vec<Node>,
+    pub results: Vec<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub op: Op,
+    pub operands: Vec<Value>,
+    pub results: Vec<Value>,
+    /// What its bodies use of the values around it, each once.
+    pub captures: Vec<Value>,
+}
+
+/// Elements in row-major order; one stands for all where `splat`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Literal {
+    pub bytes: Vec<u8>,
+    pub splat: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    Constant(Literal),
+    Iota { dim: usize },
+    Unary(Unary),
+    Binary(Binary),
+    Compare(Compare),
+    Select,
+    Clamp,
+    /// The product of the first two and the third, rounded once.
+    Fma,
+    Convert,
+    /// The same bits as another type of the same size.
+    Bitcast,
+    /// Operand dimension `i` becomes dimension `dims[i]` of the result.
+    Broadcast { dims: Vec<usize> },
+    Reshape,
+    /// Dimension `i` of the result is dimension `dims[i]` of the operand.
+    Transpose { dims: Vec<usize> },
+    Slice { start: Vec<u64>, stride: Vec<u64> },
+    Concatenate { dim: usize },
+    Pad { low: Vec<i64>, interior: Vec<u64> },
+    Reverse { dims: Vec<usize> },
+    /// The operand, then a start for each dimension.
+    DynamicSlice,
+    /// The operand, the update, then a start for each dimension.
+    DynamicUpdateSlice,
+    Dot(Dot),
+    /// The inputs, then a start value for each; `body` combines what is so far with one more of each.
+    Reduce { dims: Vec<usize>, body: usize },
+    While { condition: usize, body: usize },
+    /// One body for each value of the operand; the last for all others too. An `if` has its false one first.
+    Case { bodies: Vec<usize> },
+    Call { function: usize },
+    /// A call that may be computed another way by whoever knows `name`.
+    Composite(Composite),
+    /// Each result is the operand at its place.
+    Same,
+    /// Something this crate has no meaning for.
+    Unknown(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unary {
+    Abs,
+    Cbrt,
+    Ceil,
+    Cosine,
+    Exp,
+    ExpMinusOne,
+    Floor,
+    Imag,
+    IsFinite,
+    LeadingZeros,
+    Log,
+    LogPlusOne,
+    Logistic,
+    Negate,
+    Not,
+    Popcnt,
+    Real,
+    RoundAwayFromZero,
+    RoundEven,
+    Rsqrt,
+    Sign,
+    Sine,
+    Sqrt,
+    Tan,
+    Tanh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    Add,
+    And,
+    Atan2,
+    Complex,
+    Divide,
+    Maximum,
+    Minimum,
+    Multiply,
+    Or,
+    Power,
+    Remainder,
+    ShiftLeft,
+    ShiftRightArithmetic,
+    ShiftRightLogical,
+    Subtract,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Eq,
+    Ne,
+    Ge,
+    Gt,
+    Le,
+    Lt,
+}
+
+/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dot {
+    pub batch: Vec<(usize, usize)>,
+    pub contract: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Composite {
+    pub name: String,
+    pub version: u32,
+    pub attrs: Vec<(String, Setting)>,
+    pub function: usize,
+}
+
+/// An attribute of a composite.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    Text(String),
+    Integers(Vec<i64>),
+}
+
+impl From<Malformed> for Error {
+    fn from(why: Malformed) -> Self {
+        Self::invalid(format!("the program cannot be read: {why}"))
+    }
+}
+
+impl Program {
+    /// Reads a module, in MLIR bytecode or generic text.
+    pub fn read(code: &[u8]) -> Result<Self, Error> {
+        Builder::new(module(code)?).build()
+    }
+
+    pub fn main(&self) -> &Function {
+        &self.functions[self.main]
+    }
+
+    pub fn body_of(&self, function: usize) -> &Body {
+        &self.bodies[self.functions[function].body]
+    }
+
+    /// The names of the operations that have no meaning here, each once.
+    pub fn unknown(&self) -> Vec<&str> {
+        let nodes = self.bodies.iter().flat_map(|body| &body.nodes);
+        let mut names: Vec<&str> = nodes
+            .filter_map(|node| match &node.op {
+                Op::Unknown(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+/// Bodies still to be filled, each from a block of the module.
+struct Builder {
+    module: Module,
+    /// The shape of each of the module's values; tokens and such have none.
+    shapes: Vec<Option<Value>>,
+    /// Shapes by type, so that each is worked out once.
+    known: HashMap<TypeId, Shape>,
+    symbols: BTreeMap<String, usize>,
+    values: Vec<Shape>,
+    bodies: Vec<Body>,
+    open: VecDeque<(usize, BlockId)>,
+}
+
+fn invalid<T>(why: impl Into<String>) -> Result<T, Error> {
+    Err(Error::invalid(why))
+}
+
+impl Builder {
+    fn new(module: Module) -> Self {
+        let shapes = vec![None; module.values.len()];
+        let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
+        Self { module, shapes, known, symbols, values: Vec::new(), bodies: Vec::new(), open }
+    }
+
+    fn build(mut self) -> Result<Program, Error> {
+        let root = match self.module.top[..] {
+            [op] if self.module.ops[op].name == "builtin.module" => op,
+            _ => return invalid("the program is not one module"),
+        };
+        let blocks = self.module.ops[root].regions.concat();
+        let ops: Vec<OpId> = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops).copied().collect();
+        let mut meshes = Meshes::default();
+        let mut functions = Vec::new();
+        for op in ops {
+            match self.module.ops[op].name.as_str() {
+                "func.func" => {
+                    let name = self.text(op, "sym_name")?;
+                    if self.symbols.insert(name.clone(), functions.len()).is_some() {
+                        return invalid(format!("two functions are named {name}"));
+                    }
+                    functions.push((op, name));
+                }
+                "sdy.mesh" => {
+                    let mesh = self.attr(op, "mesh").ok_or_else(|| Error::invalid("a mesh has no axes"))?;
+                    meshes.add(self.text(op, "sym_name")?, &self.module, mesh)?;
+                }
+                name => return invalid(format!("the module has a {name} outside its functions")),
+            }
+        }
+        let functions: Vec<Function> = functions
+            .into_iter()
+            .map(|(op, name)| self.function(op, name, &meshes))
+            .collect::<Result<_, Error>>()?;
+        while let Some((body, block)) = self.open.pop_front() {
+            self.fill(body, block)?;
+        }
+        let main = self.symbols.get("main").copied();
+        let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
+        let count = |name: &str| match self.attr(root, name).map(|attr| &self.module.attrs[attr]) {
+            None => Ok(1),
+            Some(Attr::Integer { value, .. }) if *value >= 1 => Ok(*value as u32),
+            Some(_) => invalid(format!("{name} is no count")),
+        };
+        let mut program = Program {
+            name: self.attr(root, "sym_name").map_or(Ok("main".into()), |_| self.text(root, "sym_name"))?,
+            replicas: count("mhlo.num_replicas")?,
+            partitions: count("mhlo.num_partitions")?,
+            values: self.values,
+            functions,
+            main,
+            bodies: self.bodies,
+            meshes,
+        };
+        let order = check_calls(&program)?;
+        find_captures(&mut program, &order)?;
+        Ok(program)
+    }
+
+    // --- the module --------------------------------------------------------------------------
+
+    fn attr(&self, op: OpId, name: &str) -> Option<AttrId> {
+        self.module.ops[op].attrs.iter().find(|(known, _)| known == name).map(|(_, attr)| *attr)
+    }
+
+    fn value(&self, op: OpId, name: &str) -> Result<&Attr, Error> {
+        match self.attr(op, name) {
+            Some(attr) => Ok(&self.module.attrs[attr]),
+            None => invalid(format!("{} has no {name}", self.module.ops[op].name)),
+        }
+    }
+
+    fn unfit<T>(&self, op: OpId, name: &str) -> Result<T, Error> {
+        invalid(format!("{} has an unusable {name}", self.module.ops[op].name))
+    }
+
+    fn text(&self, op: OpId, name: &str) -> Result<String, Error> {
+        match self.value(op, name)? {
+            Attr::String(text) => Ok(text.clone()),
+            _ => self.unfit(op, name),
+        }
+    }
+
+    fn integer(&self, op: OpId, name: &str) -> Result<i64, Error> {
+        match self.value(op, name)? {
+            Attr::Integer { value, .. } => Ok(*value),
+            _ => self.unfit(op, name),
+        }
+    }
+
+    /// The integers an attribute lists, however it does.
+    fn listed(&self, attr: AttrId) -> Option<Vec<i64>> {
+        match &self.module.attrs[attr] {
+            Attr::Integers(items) => Some(items.clone()),
+            Attr::Array(items) => {
+                let item = |attr: &AttrId| match &self.module.attrs[*attr] {
+                    Attr::Integer { value, .. } => Some(*value),
+                    _ => None,
+                };
+                items.iter().map(item).collect()
+            }
+            Attr::Dense(dense) => {
+                let Type::Tensor { dims, element, .. } = &self.module.types[dense.ty] else {
+                    return None;
+                };
+                let Type::Element(name) = &self.module.types[*element] else {
+                    return None;
+                };
+                let element = Element::from_name(name).filter(|element| element.class() == Class::Signed)?;
+                let read = |bytes| crate::number::Number::read(element, bytes).int();
+                let mut items: Vec<i64> = dense.bytes.chunks_exact(element.bytes()).map(read).collect();
+                if let ([Some(count)], [one], true) = (&dims[..], &items[..], dense.splat) {
+                    // One integer for each dimension, of which there cannot be many.
+                    items = vec![*one; usize::try_from(*count).ok().filter(|n| *n <= self.module.values.len() + 64)?];
+                }
+                Some(items)
+            }
+            _ => None,
+        }
+    }
+
+    /// The integers in `name`; none where there is no such attribute, which is how an empty list may be written.
+    fn integers(&self, op: OpId, name: &str) -> Result<Vec<i64>, Error> {
+        let Some(attr) = self.attr(op, name) else {
+            return Ok(Vec::new());
+        };
+        self.listed(attr).map_or_else(|| self.unfit(op, name), Ok)
+    }
+
+    /// Dimensions in `name`, each below `rank` and none twice.
+    fn dims(&self, op: OpId, name: &str, rank: usize) -> Result<Vec<usize>, Error> {
+        let mut seen = vec![false; rank];
+        let dims = self.integers(op, name)?.into_iter().map(|dim| {
+            let dim = usize::try_from(dim).ok().filter(|dim| *dim < rank)?;
+            (!std::mem::replace(&mut seen[dim], true)).then_some(dim)
+        });
+        dims.collect::<Option<_>>().map_or_else(|| self.unfit(op, name), Ok)
+    }
+
+    fn dim(&self, op: OpId, name: &str, rank: usize) -> Result<usize, Error> {
+        let dim = usize::try_from(self.integer(op, name)?).ok().filter(|dim| *dim < rank);
+        dim.map_or_else(|| self.unfit(op, name), Ok)
+    }
+
+    /// The shape of type `ty`; `None` where it is no tensor of numbers.
+    fn shape(&mut self, ty: TypeId) -> Result<Option<Shape>, Error> {
+        if let Some(shape) = self.known.get(&ty) {
+            return Ok(Some(shape.clone()));
+        }
+        let Type::Tensor { dims, element, .. } = &self.module.types[ty] else {
+            return Ok(None);
+        };
+        let Type::Element(name) = &self.module.types[*element] else {
+            return Ok(None);
+        };
+        let Some(element) = Element::from_name(name) else {
+            return Err(Error::unimplemented(format!("tensors of {name}")));
+        };
+        let Some(dims) = dims.iter().copied().collect::<Option<Vec<u64>>>() else {
+            return Err(Error::unimplemented("tensors whose extents are not known when compiling"));
+        };
+        let bytes = dims.iter().try_fold(element.bytes() as u64, |n, dim| n.checked_mul(*dim));
+        if bytes.and_then(|bytes| isize::try_from(bytes).ok()).is_none() {
+            return invalid(format!("a tensor of {dims:?} {element} is larger than memory can be"));
+        }
+        let shape = Shape { element, dims };
+        self.known.insert(ty, shape.clone());
+        Ok(Some(shape))
+    }
+
+    /// The value here of the module's value `value`, which is defined now.
+    fn define(&mut self, value: ValueId) -> Result<Value, Error> {
+        let ty = self.module.values[value];
+        let Some(shape) = self.shape(ty)? else {
+            return Err(Error::unimplemented(format!("values of type {:?}", self.module.types[ty])));
+        };
+        self.values.push(shape);
+        self.shapes[value] = Some(self.values.len() - 1);
+        Ok(self.values.len() - 1)
+    }
+
+    /// A body to be filled from the one block of region `nth` of `op`.
+    fn region(&mut self, op: OpId, nth: usize) -> Result<usize, Error> {
+        match self.module.ops[op].regions.get(nth).map(|blocks| &blocks[..]) {
+            Some([block]) => {
+                let block = *block;
+                self.bodies.push(Body::default());
+                self.open.push_back((self.bodies.len() - 1, block));
+                Ok(self.bodies.len() - 1)
+            }
+            _ => invalid(format!("{} has no region of one block for its body {nth}", self.module.ops[op].name)),
+        }
+    }
+
+    fn function(&mut self, op: OpId, name: String, meshes: &Meshes) -> Result<Function, Error> {
+        let Attr::Type(ty) = *self.value(op, "function_type")? else {
+            return self.unfit(op, "function_type");
+        };
+        let Type::Function { inputs, results } = &self.module.types[ty] else {
+            return self.unfit(op, "function_type");
+        };
+        let (n_inputs, n_results) = (inputs.len(), results.len());
+        let attrs = |name: &str, count: usize| -> Result<Vec<Vec<(String, AttrId)>>, Error> {
+            let Some(attr) = self.attr(op, name) else {
+                return Ok(vec![Vec::new(); count]);
+            };
+            let Attr::Array(items) = &self.module.attrs[attr] else {
+                return self.unfit(op, name);
+            };
+            // None at all may be written as an empty list.
+            if items.is_empty() {
+                return Ok(vec![Vec::new(); count]);
+            }
+            let one = |attr: &AttrId| match &self.module.attrs[*attr] {
+                Attr::Dict(attrs) => Some(attrs.clone()),
+                _ => None,
+            };
+            let all: Option<Vec<_>> = items.iter().map(one).collect();
+            all.filter(|all| all.len() == count).map_or_else(|| self.unfit(op, name), Ok)
+        };
+        let sharding = |attrs: &[(String, AttrId)]| -> Result<Option<Sharding>, Error> {
+            let found = attrs.iter().find(|(name, _)| name == "sdy.sharding");
+            found.map(|(_, attr)| meshes.sharding(&self.module, *attr)).transpose()
+        };
+        let mut params = Vec::with_capacity(n_inputs);
+        for attrs in attrs("arg_attrs", n_inputs)? {
+            let alias = attrs.iter().find(|(name, _)| name == "tf.aliasing_output");
+            let alias = match alias.map(|(_, attr)| &self.module.attrs[*attr]) {
+                None => None,
+                Some(Attr::Integer { value, .. }) if (0..n_results as i64).contains(value) => Some(*value as usize),
+                Some(_) => return invalid("an argument is to become a result that there is none of"),
+            };
+            params.push(Param { alias, sharding: sharding(&attrs)? });
+        }
+        let results = attrs("res_attrs", n_results)?.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
+        let mut aliased: Vec<usize> = params.iter().filter_map(|param| param.alias).collect();
+        aliased.sort_unstable();
+        if aliased.windows(2).any(|pair| pair[0] == pair[1]) {
+            return invalid("two arguments are to become one result");
+        }
+        let body = self.region(op, 0)?;
+        Ok(Function { name, body, params, results })
+    }
+
+    fn fill(&mut self, body: usize, block: BlockId) -> Result<(), Error> {
+        let args = self.module.blocks[block].args.clone();
+        self.bodies[body].args = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
+        let ops = std::mem::take(&mut self.module.blocks[block].ops);
+        let Some((last, ops)) = ops.split_last() else {
+            return invalid("a body returns nothing");
+        };
+        for op in ops {
+            let node = self.node(*op)?;
+            self.bodies[body].nodes.push(node);
+        }
+        if !matches!(self.module.ops[*last].name.as_str(), "func.return" | "stablehlo.return" | "sdy.return") {
+            return invalid(format!("a body ends in {}", self.module.ops[*last].name));
+        }
+        self.bodies[body].results = self.operands(*last)?;
+        Ok(())
+    }
+
+    fn operands(&self, op: OpId) -> Result<Vec<Value>, Error> {
+        let known = self.module.ops[op].operands.iter().map(|value| self.shapes[*value]);
+        known.collect::<Option<_>>().ok_or_else(|| Error::invalid("a value is used before it is defined"))
+    }
+
+    // --- operations ---------------------------------------------------------------------------
+
+    fn node(&mut self, op: OpId) -> Result<Node, Error> {
+        let operands = self.operands(op)?;
+        let results = self.module.ops[op].results.clone();
+        let results: Vec<Value> = results.into_iter().map(|value| self.define(value)).collect::<Result<_, _>>()?;
+        let ins: Vec<Shape> = operands.iter().map(|value| self.values[*value].clone()).collect();
+        let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
+        let name = self.module.ops[op].name.clone();
+        let found = self.op(op, &name, &ins, &outs)?;
+        Ok(Node { op: found, operands, results, captures: Vec::new() })
+    }
+
+    fn op(&mut self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
+        let misshapen = || {
+            let show = |shapes: &[Shape]| -> Vec<String> {
+                shapes.iter().map(|shape| format!("{:?} {}", shape.dims, shape.element)).collect()
+            };
+            invalid(format!("{name} cannot make {:?} of {:?}", show(outs), show(ins)))
+        };
+        let Some(short) = name.strip_prefix("stablehlo.") else {
+            return match name {
+                "func.call" => Ok(Op::Call { function: self.function_of(op, "callee")? }),
+                "builtin.unrealized_conversion_cast" | "sdy.sharding_constraint" => {
+                    if ins == outs { Ok(Op::Same) } else { misshapen() }
+                }
+                _ => Ok(Op::Unknown(name.into())),
+            };
+        };
+        if let Some((unary, of, to)) = unary(short) {
+            let [one] = ins else {
+                return misshapen();
+            };
+            let element = match to {
+                To::Same => one.element,
+                To::Pred => Element::Pred,
+                To::Part => one.element.part(),
+            };
+            let magnitude = unary == Unary::Abs && one.element.class() == Class::Complex;
+            let want = Shape { element: if magnitude { one.element.part() } else { element }, dims: one.dims.clone() };
+            if outs != [want] || !of.contains(&one.element.class()) {
+                return misshapen();
+            }
+            return Ok(if one.element.is_number() { Op::Unary(unary) } else { Op::Unknown(name.into()) });
+        }
+        if let Some((binary, of)) = binary(short) {
+            let [a, b] = ins else {
+                return misshapen();
+            };
+            let element = match (binary, a.element) {
+                (Binary::Complex, Element::F32) => Element::C64,
+                (Binary::Complex, Element::F64) => Element::C128,
+                (Binary::Complex, _) => return misshapen(),
+                (_, element) => element,
+            };
+            let want = Shape { element, dims: a.dims.clone() };
+            if a != b || outs != [want] || !of.contains(&a.element.class()) {
+                return misshapen();
+            }
+            return Ok(if a.element.is_number() { Op::Binary(binary) } else { Op::Unknown(name.into()) });
+        }
+        let number = ins.iter().chain(outs).all(|shape| shape.element.is_number());
+        let found = match (short, ins, outs) {
+            ("constant", [], [out]) => {
+                let Attr::Dense(dense) = self.value(op, "value")? else {
+                    return Ok(Op::Unknown(name.into()));
+                };
+                let (bytes, of, one) = (dense.bytes.clone(), dense.ty, out.element.bytes());
+                // Whichever way it is written, a constant is the same.
+                let splat = bytes.chunks(one).all(|element| *element == bytes[..one]) && !bytes.is_empty();
+                let bytes = if splat { bytes[..one].to_vec() } else { bytes };
+                (self.shape(of)?.as_ref() == Some(out)).then_some(Op::Constant(Literal { bytes, splat }))
+            }
+            ("iota", [], [out]) if number => {
+                Some(Op::Iota { dim: self.dim(op, "iota_dimension", out.dims.len())? })
+            }
+            ("compare", [a, b], [out]) if number => {
+                let Attr::Case(direction) = self.value(op, "comparison_direction")? else {
+                    return self.unfit(op, "comparison_direction");
+                };
+                let direction = match direction.as_str() {
+                    "EQ" => Compare::Eq,
+                    "NE" => Compare::Ne,
+                    "GE" => Compare::Ge,
+                    "GT" => Compare::Gt,
+                    "LE" => Compare::Le,
+                    "LT" => Compare::Lt,
+                    _ => return self.unfit(op, "comparison_direction"),
+                };
+                let order = self.attr(op, "compare_type").map(|attr| &self.module.attrs[attr]);
+                if matches!(order, Some(Attr::Case(order)) if order == "TOTALORDER" || order == "WEAKORDER") {
+                    return Ok(Op::Unknown(format!("{name} in the total order")));
+                }
+                (a == b && *out == Shape { element: Element::Pred, dims: a.dims.clone() })
+                    .then_some(Op::Compare(direction))
+            }
+            ("select", [pred, yes, no], [out]) => {
+                let fits = pred.element == Element::Pred && (pred.dims.is_empty() || pred.dims == yes.dims);
+                (fits && yes == no && yes == out).then_some(Op::Select)
+            }
+            ("clamp", [low, of, high], [out]) if number => {
+                let bound = |shape: &Shape| shape.element == of.element && (shape.dims.is_empty() || shape.dims == of.dims);
+                (bound(low) && bound(high) && of == out).then_some(Op::Clamp)
+            }
+            ("fma", [a, b, c], [out]) if number && out.element.class() == Class::Float => {
+                (a == b && b == c && c == out).then_some(Op::Fma)
+            }
+            ("convert", [from], [to]) if number || from == to => (from.dims == to.dims).then_some(Op::Convert),
+            ("bitcast_convert", [from], [to]) => {
+                (from.dims == to.dims && from.element.bytes() == to.element.bytes()).then_some(Op::Bitcast)
+            }
+            ("broadcast_in_dim", [from], [to]) => {
+                let dims = self.dims(op, "broadcast_dimensions", to.dims.len())?;
+                let fits = |(size, dim): (&u64, &usize)| *size == 1 || *size == to.dims[*dim];
+                let fits = dims.len() == from.dims.len() && from.dims.iter().zip(&dims).all(fits);
+                (fits && from.element == to.element).then_some(Op::Broadcast { dims })
+            }
+            ("reshape", [from], [to]) => {
+                (from.element == to.element && from.count() == to.count()).then_some(Op::Reshape)
+            }
+            ("transpose", [from], [to]) => {
+                let dims = self.dims(op, "permutation", from.dims.len())?;
+                let permuted = dims.iter().map(|dim| from.dims[*dim]);
+                let fits = dims.len() == from.dims.len() && permuted.eq(to.dims.iter().copied());
+                (fits && from.element == to.element).then_some(Op::Transpose { dims })
+            }
+            ("slice", [from], [to]) => self.slice(op, from, to)?,
+            ("concatenate", [first, ..], [to]) => {
+                let dim = self.dim(op, "dimension", first.dims.len())?;
+                // All alike but for their extent along `dim`, which adds up.
+                let without = |shape: &Shape| {
+                    let mut rest = shape.clone();
+                    (dim < rest.dims.len()).then(|| rest.dims.remove(dim)).map(|size| (size, rest))
+                };
+                let whole = without(to);
+                let parts: Option<Vec<(u64, Shape)>> = ins.iter().map(without).collect();
+                let fits = whole.zip(parts).is_some_and(|((size, rest), parts)| {
+                    let sum = parts.iter().try_fold(0u64, |sum, (size, _)| sum.checked_add(*size));
+                    sum == Some(size) && parts.iter().all(|(_, part)| *part == rest)
+                });
+                fits.then_some(Op::Concatenate { dim })
+            }
+            ("pad", [from, with], [to]) => self.pad(op, from, with, to)?,
+            ("reverse", [from], [to]) => {
+                let dims = self.dims(op, "dimensions", from.dims.len())?;
+                (from == to).then_some(Op::Reverse { dims })
+            }
+            ("dynamic_slice", [from, starts @ ..], [to]) => {
+                let inside = from.dims.len() == to.dims.len() && from.dims.iter().zip(&to.dims).all(|(a, b)| a >= b);
+                (inside && from.element == to.element && are_starts(starts, from)).then_some(Op::DynamicSlice)
+            }
+            ("dynamic_update_slice", [into, from, starts @ ..], [to]) => {
+                let inside = into.dims.len() == from.dims.len() && into.dims.iter().zip(&from.dims).all(|(a, b)| a >= b);
+                (inside && into == to && into.element == from.element && are_starts(starts, into))
+                    .then_some(Op::DynamicUpdateSlice)
+            }
+            ("dot_general", [a, b], [to]) if number => self.dot(op, a, b, to)?,
+            ("reduce", _, _) if number && ins.len() == 2 * outs.len() && !outs.is_empty() => {
+                return match self.reduce(op, ins, outs)? {
+                    Some(found) => Ok(found),
+                    None => misshapen(),
+                };
+            }
+            ("while", _, _) => {
+                let (condition, body) = (self.region(op, 0)?, self.region(op, 1)?);
+                (ins == outs).then_some(Op::While { condition, body })
+            }
+            ("if", [pred], _) => {
+                let (yes, no) = (self.region(op, 0)?, self.region(op, 1)?);
+                (*pred == Shape::scalar(Element::Pred)).then_some(Op::Case { bodies: vec![no, yes] })
+            }
+            ("case", [index], _) => {
+                let count = self.module.ops[op].regions.len();
+                let bodies: Vec<usize> = (0..count).map(|nth| self.region(op, nth)).collect::<Result<_, _>>()?;
+                (*index == Shape::scalar(Element::S32) && count > 0).then_some(Op::Case { bodies })
+            }
+            ("optimization_barrier", _, _) => (ins == outs).then_some(Op::Same),
+            // Marks where a sharding is wanted, for whoever splits the program.
+            ("custom_call", [one], [out])
+                if matches!(self.text(op, "call_target_name")?.as_str(), "Sharding" | "xla.sdy.FuncResultSharding") =>
+            {
+                (one == out).then_some(Op::Same)
+            }
+            ("custom_call", _, _) => {
+                return Ok(Op::Unknown(format!("{name} to {}", self.text(op, "call_target_name")?)));
+            }
+            ("composite", _, _) => {
+                let function = self.function_of(op, "decomposition")?;
+                let version = self.attr(op, "version").map_or(Ok(0), |_| self.integer(op, "version"))?;
+                Some(Op::Composite(Composite {
+                    name: self.text(op, "name")?,
+                    version: u32::try_from(version).or_else(|_| self.unfit(op, "version"))?,
+                    attrs: self.settings(op)?,
+                    function,
+                }))
+            }
+            _ => return Ok(Op::Unknown(name.into())),
+        };
+        found.map_or_else(misshapen, Ok)
+    }
+
+    /// The function that attribute `name` of `op` names: as a symbol, or as VHLO has it, as text.
+    fn function_of(&self, op: OpId, name: &str) -> Result<usize, Error> {
+        let called = match self.value(op, name)? {
+            Attr::Symbol(path) => path.join("::"),
+            Attr::String(called) => called.clone(),
+            _ => return self.unfit(op, name),
+        };
+        let known = self.symbols.get(&called).copied();
+        known.ok_or_else(|| Error::invalid(format!("the program calls {called}, which it does not have")))
+    }
+
+    fn settings(&self, op: OpId) -> Result<Vec<(String, Setting)>, Error> {
+        let Some(attr) = self.attr(op, "composite_attributes") else {
+            return Ok(Vec::new());
+        };
+        let Attr::Dict(items) = &self.module.attrs[attr] else {
+            return self.unfit(op, "composite_attributes");
+        };
+        let setting = |(name, attr): &(String, AttrId)| {
+            let setting = match &self.module.attrs[*attr] {
+                Attr::Bool(val) => Setting::Bool(*val),
+                Attr::Integer { value, .. } => Setting::Integer(*value),
+                Attr::Float { ty, bits } => {
+                    let Type::Element(element) = &self.module.types[*ty] else {
+                        return self.unfit(op, name);
+                    };
+                    let element = Element::from_name(element).map_or_else(|| self.unfit(op, name), Ok)?;
+                    Setting::Float(crate::number::Number::read(element, &bits.to_le_bytes()).float())
+                }
+                Attr::String(text) => Setting::Text(text.clone()),
+                _ => match self.listed(*attr) {
+                    Some(items) => Setting::Integers(items),
+                    None => return self.unfit(op, name),
+                },
+            };
+            Ok((name.clone(), setting))
+        };
+        items.iter().map(setting).collect()
+    }
+
+    fn slice(&self, op: OpId, from: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let (start, limit) = (self.integers(op, "start_indices")?, self.integers(op, "limit_indices")?);
+        let stride = self.integers(op, "strides")?;
+        let rank = from.dims.len();
+        if [start.len(), limit.len(), stride.len(), to.dims.len()] != [rank; 4] || from.element != to.element {
+            return Ok(None);
+        }
+        let mut fits = true;
+        for i in 0..rank {
+            let inside = 0 <= start[i] && start[i] <= limit[i] && limit[i] as u64 <= from.dims[i] && stride[i] > 0;
+            fits &= inside && to.dims[i] == ((limit[i] - start[i]) as u64).div_ceil(stride[i] as u64);
+        }
+        let unsigned = |items: Vec<i64>| items.into_iter().map(|item| item as u64).collect();
+        Ok(fits.then(|| Op::Slice { start: unsigned(start), stride: unsigned(stride) }))
+    }
+
+    fn pad(&self, op: OpId, from: &Shape, with: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let (low, high) = (self.integers(op, "edge_padding_low")?, self.integers(op, "edge_padding_high")?);
+        let interior = self.integers(op, "interior_padding")?;
+        let rank = from.dims.len();
+        let same = from.element == to.element && *with == Shape::scalar(from.element);
+        if [low.len(), high.len(), interior.len(), to.dims.len()] != [rank; 4] || !same {
+            return Ok(None);
+        }
+        let fits = (0..rank).all(|i| {
+            // Wide enough for any sum of these.
+            let (size, gap) = (i128::from(from.dims[i]), i128::from(interior[i]));
+            let spread = size + (size - 1).max(0) * gap;
+            gap >= 0 && spread + i128::from(low[i]) + i128::from(high[i]) == i128::from(to.dims[i])
+        });
+        let interior = interior.into_iter().map(|gap| gap as u64).collect();
+        Ok(fits.then_some(Op::Pad { low, interior }))
+    }
+
+    fn dot(&self, op: OpId, a: &Shape, b: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let of = |name: &str, shape: &Shape| self.dims(op, name, shape.dims.len());
+        let (a_batch, b_batch) = (of("lhs_batching_dimensions", a)?, of("rhs_batching_dimensions", b)?);
+        let (a_over, b_over) = (of("lhs_contracting_dimensions", a)?, of("rhs_contracting_dimensions", b)?);
+        let paired = a_batch.len() == b_batch.len() && a_over.len() == b_over.len();
+        let batch: Vec<_> = a_batch.into_iter().zip(b_batch).collect();
+        let contract: Vec<_> = a_over.into_iter().zip(b_over).collect();
+        let pairs = || batch.iter().chain(&contract);
+        let alike = pairs().all(|(i, j)| a.dims[*i] == b.dims[*j]);
+        let dot = Dot { batch: batch.clone(), contract: contract.clone() };
+        let (a_free, b_free) = dot.free(a.dims.len(), b.dims.len());
+        let distinct = a_free.len() + batch.len() + contract.len() == a.dims.len()
+            && b_free.len() + batch.len() + contract.len() == b.dims.len();
+        let dims = batch.iter().map(|(i, _)| a.dims[*i]);
+        let dims = dims.chain(a_free.iter().map(|i| a.dims[*i])).chain(b_free.iter().map(|j| b.dims[*j]));
+        let fits = paired && alike && distinct && dims.eq(to.dims.iter().copied());
+        // What it says of the types to compute in, of scales or of sparsity would change its results. VHLO has a type
+        // that is none where nothing is said.
+        let says = |name: &str| {
+            self.attr(op, name).is_some_and(|attr| match &self.module.attrs[attr] {
+                Attr::Type(ty) => !matches!(self.module.types[*ty], Type::Other(_)),
+                _ => true,
+            })
+        };
+        let more = ["algorithm", "accumulation_type", "lhs_precision_type", "rhs_precision_type", "block_scaling_config",
+            "sparsity_config"];
+        if let Some(name) = more.iter().find(|name| says(name)) {
+            return Ok(fits.then(|| Op::Unknown(format!("stablehlo.dot_general with its own {name}"))));
+        }
+        // Its operands may differ in type from each other, which only kernels made for that compute.
+        if a.element != b.element || a.element != to.element {
+            return Ok(fits.then(|| Op::Unknown("stablehlo.dot_general of two types".into())));
+        }
+        Ok(fits.then_some(Op::Dot(dot)))
+    }
+
+    fn reduce(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
+        let (inputs, starts) = ins.split_at(outs.len());
+        let dims = self.dims(op, "dimensions", inputs[0].dims.len())?;
+        let kept = |shape: &Shape| -> Vec<u64> {
+            let kept = shape.dims.iter().enumerate().filter(|(i, _)| !dims.contains(i));
+            kept.map(|(_, size)| *size).collect()
+        };
+        let fits = inputs.iter().zip(starts).zip(outs).all(|((input, start), out)| {
+            input.dims == inputs[0].dims
+                && *start == Shape::scalar(input.element)
+                && *out == Shape { element: input.element, dims: kept(input) }
+        });
+        // Its body is computed for many elements at once, so it can hold only what is done element by element.
+        const EACH: [&str; 5] = ["constant", "compare", "select", "clamp", "convert"];
+        let blocks = self.module.ops[op].regions.concat();
+        let each = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops).find(|op| {
+            let name = &self.module.ops[**op].name;
+            let short = name.strip_prefix("stablehlo.").unwrap_or(name);
+            !(EACH.contains(&short) || short == "return" || unary(short).is_some() || binary(short).is_some())
+        });
+        if let Some(other) = each {
+            return Ok(Some(Op::Unknown(format!("stablehlo.reduce by {}", self.module.ops[*other].name))));
+        }
+        let body = self.region(op, 0)?;
+        Ok(fits.then_some(Op::Reduce { dims, body }))
+    }
+}
+
+/// Whether `starts` are where a slice of `of` may start: a scalar integer for each of its dimensions.
+fn are_starts(starts: &[Shape], of: &Shape) -> bool {
+    let is_start = |start: &Shape| {
+        start.dims.is_empty() && matches!(start.element.class(), Class::Signed | Class::Unsigned)
+    };
+    starts.len() == of.dims.len() && starts.iter().all(is_start)
+}
+
+impl Dot {
+    /// The dimensions of each operand, of these ranks, that are in no pair.
+    pub fn free(&self, a: usize, b: usize) -> (Vec<usize>, Vec<usize>) {
+        let pairs = || self.batch.iter().chain(&self.contract);
+        let a = (0..a).filter(|i| pairs().all(|(paired, _)| paired != i)).collect();
+        let b = (0..b).filter(|j| pairs().all(|(_, paired)| paired != j)).collect();
+        (a, b)
+    }
+}
+
+/// What the result of an elementwise operation holds, by what its operand does.
+enum To {
+    Same,
+    Pred,
+    Part,
+}
+
+const NUMBERS: &[Class] = &[Class::Signed, Class::Unsigned, Class::Float, Class::Complex];
+const INTEGERS: &[Class] = &[Class::Signed, Class::Unsigned];
+const BITS: &[Class] = &[Class::Pred, Class::Signed, Class::Unsigned];
+const FLOATS: &[Class] = &[Class::Float];
+const ANALYTIC: &[Class] = &[Class::Float, Class::Complex];
+
+/// The elementwise operation of one operand named `name`, and the operands it takes.
+fn unary(name: &str) -> Option<(Unary, &'static [Class], To)> {
+    Some(match name {
+        "abs" => (Unary::Abs, &[Class::Signed, Class::Float, Class::Complex], To::Same),
+        "cbrt" => (Unary::Cbrt, FLOATS, To::Same),
+        "ceil" => (Unary::Ceil, FLOATS, To::Same),
+        "cosine" => (Unary::Cosine, FLOATS, To::Same),
+        "exponential" => (Unary::Exp, ANALYTIC, To::Same),
+        "exponential_minus_one" => (Unary::ExpMinusOne, FLOATS, To::Same),
+        "floor" => (Unary::Floor, FLOATS, To::Same),
+        "imag" => (Unary::Imag, ANALYTIC, To::Part),
+        "is_finite" => (Unary::IsFinite, FLOATS, To::Pred),
+        "count_leading_zeros" => (Unary::LeadingZeros, INTEGERS, To::Same),
+        "log" => (Unary::Log, FLOATS, To::Same),
+        "log_plus_one" => (Unary::LogPlusOne, FLOATS, To::Same),
+        "logistic" => (Unary::Logistic, FLOATS, To::Same),
+        "negate" => (Unary::Negate, NUMBERS, To::Same),
+        "not" => (Unary::Not, BITS, To::Same),
+        "popcnt" => (Unary::Popcnt, INTEGERS, To::Same),
+        "real" => (Unary::Real, ANALYTIC, To::Part),
+        "round_nearest_afz" => (Unary::RoundAwayFromZero, FLOATS, To::Same),
+        "round_nearest_even" => (Unary::RoundEven, FLOATS, To::Same),
+        "rsqrt" => (Unary::Rsqrt, FLOATS, To::Same),
+        "sign" => (Unary::Sign, &[Class::Signed, Class::Float], To::Same),
+        "sine" => (Unary::Sine, FLOATS, To::Same),
+        "sqrt" => (Unary::Sqrt, FLOATS, To::Same),
+        "tan" => (Unary::Tan, FLOATS, To::Same),
+        "tanh" => (Unary::Tanh, FLOATS, To::Same),
+        _ => return None,
+    })
+}
+
+/// The elementwise operation of two operands named `name`, and the operands it takes.
+fn binary(name: &str) -> Option<(Binary, &'static [Class])> {
+    const ALL: &[Class] = &[Class::Pred, Class::Signed, Class::Unsigned, Class::Float, Class::Complex];
+    const ORDERED: &[Class] = &[Class::Pred, Class::Signed, Class::Unsigned, Class::Float];
+    const REAL: &[Class] = &[Class::Signed, Class::Unsigned, Class::Float];
+    Some(match name {
+        "add" => (Binary::Add, ALL),
+        "and" => (Binary::And, BITS),
+        "atan2" => (Binary::Atan2, FLOATS),
+        "complex" => (Binary::Complex, FLOATS),
+        "divide" => (Binary::Divide, NUMBERS),
+        "maximum" => (Binary::Maximum, ORDERED),
+        "minimum" => (Binary::Minimum, ORDERED),
+        "multiply" => (Binary::Multiply, ALL),
+        "or" => (Binary::Or, BITS),
+        "power" => (Binary::Power, REAL),
+        "remainder" => (Binary::Remainder, REAL),
+        "shift_left" => (Binary::ShiftLeft, INTEGERS),
+        "shift_right_arithmetic" => (Binary::ShiftRightArithmetic, INTEGERS),
+        "shift_right_logical" => (Binary::ShiftRightLogical, INTEGERS),
+        "subtract" => (Binary::Subtract, NUMBERS),
+        "xor" => (Binary::Xor, BITS),
+        _ => return None,
+    })
+}
+
+/// Checks what only the whole program shows: that calls and bodies take and return what their operations say, and
+/// that no function calls itself, by whatever way. The bodies, each before those it is computed by.
+fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
+    let shapes = |values: &[Value]| -> Vec<&Shape> { values.iter().map(|value| &program.values[*value]).collect() };
+    let fits = |body: usize, args: &[&Shape], results: &[&Shape]| {
+        let body = &program.bodies[body];
+        if shapes(&body.args) == args && shapes(&body.results) == results {
+            Ok(())
+        } else {
+            invalid("a function or body does not take or return what its use says")
+        }
+    };
+    // The bodies each body is computed by.
+    let mut within: Vec<Vec<usize>> = vec![Vec::new(); program.bodies.len()];
+    for (at, body) in program.bodies.iter().enumerate() {
+        for node in &body.nodes {
+            let (ins, outs) = (shapes(&node.operands), shapes(&node.results));
+            let inner = match &node.op {
+                Op::Call { function } | Op::Composite(Composite { function, .. }) => {
+                    let body = program.functions[*function].body;
+                    fits(body, &ins, &outs)?;
+                    vec![body]
+                }
+                Op::While { condition, body } => {
+                    let pred = Shape::scalar(Element::Pred);
+                    fits(*condition, &ins, &[&pred])?;
+                    fits(*body, &ins, &outs)?;
+                    vec![*condition, *body]
+                }
+                Op::Case { bodies } => {
+                    for body in bodies {
+                        fits(*body, &[], &outs)?;
+                    }
+                    bodies.clone()
+                }
+                Op::Reduce { body, .. } => {
+                    let starts: Vec<Shape> = outs.iter().map(|out| Shape::scalar(out.element)).collect();
+                    let starts: Vec<&Shape> = starts.iter().collect();
+                    fits(*body, &[&starts[..], &starts[..]].concat(), &starts)?;
+                    vec![*body]
+                }
+                _ => continue,
+            };
+            within[at].extend(inner);
+        }
+    }
+    let main = program.main();
+    let body = &program.bodies[main.body];
+    if (body.args.len(), body.results.len()) != (main.params.len(), main.results.len()) {
+        return invalid("main does not take or return what its type says");
+    }
+    let shardings = main.params.iter().map(|param| &param.sharding).zip(&body.args);
+    for (sharding, value) in shardings.chain(main.results.iter().zip(&body.results)) {
+        if let Some(sharding) = sharding {
+            sharding.check(&program.values[*value])?;
+        }
+    }
+    for (param, arg) in main.params.iter().zip(&body.args) {
+        let alias = param.alias.map(|result| body.results[result]);
+        if alias.is_some_and(|result| program.values[result].bytes() != program.values[*arg].bytes()) {
+            return invalid("an argument is to become a result of another size");
+        }
+    }
+    // Taking away whatever nothing left uses takes away everything, unless some of it uses itself.
+    let mut users = vec![0usize; within.len()];
+    within.iter().flatten().for_each(|body| users[*body] += 1);
+    let mut unused: Vec<usize> = (0..within.len()).filter(|body| users[*body] == 0).collect();
+    let mut order = Vec::with_capacity(within.len());
+    while let Some(body) = unused.pop() {
+        order.push(body);
+        for inner in &within[body] {
+            users[*inner] -= 1;
+            if users[*inner] == 0 {
+                unused.push(*inner);
+            }
+        }
+    }
+    if order.len() == within.len() { Ok(order) } else { invalid("a function calls itself") }
+}
+
+/// Finds what the bodies of each operation use of the values around it. `order` has every body before those inside.
+fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
+    let mut free: Vec<BTreeSet<Value>> = vec![BTreeSet::new(); program.bodies.len()];
+    for body in order.iter().rev() {
+        let mut around = BTreeSet::new();
+        for node in &mut program.bodies[*body].nodes {
+            let captures: BTreeSet<Value> = match &node.op {
+                Op::While { condition, body } => free[*condition].union(&free[*body]).copied().collect(),
+                Op::Case { bodies } => bodies.iter().flat_map(|body| &free[*body]).copied().collect(),
+                Op::Reduce { body, .. } if !free[*body].is_empty() => {
+                    node.op = Op::Unknown("stablehlo.reduce that uses values from around it".into());
+                    BTreeSet::new()
+                }
+                _ => BTreeSet::new(),
+            };
+            around.extend(node.operands.iter().chain(&captures));
+            node.captures = captures.into_iter().collect();
+        }
+        let of = &program.bodies[*body];
+        around.extend(&of.results);
+        of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
+            around.remove(own);
+        });
+        free[*body] = around;
+    }
+    if program.functions.iter().any(|function| !free[function.body].is_empty()) {
+        return invalid("a function uses values that are not its own");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_programs_are_understood() {
+        for name in crate::fixtures::NAMES {
+            for form in ["1.27.3.mixed.mlirbc", "1.9.0.plain.mlirbc", "generic.mlir"] {
+                let program = Program::read(&crate::fixtures::read(&format!("{name}.{form}")));
+                let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
+                let unknown = program.unknown();
+                assert_eq!(unknown.is_empty(), *name != "manual", "{name}.{form}: {unknown:?}");
+                let split = matches!(*name, "manual" | "sharded");
+                assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
+            }
+        }
+    }
+
+    /// A module whose main takes and returns `ty`, computing `body` from `%a`.
+    fn with(ty: &str, body: &str) -> Result<Program, Error> {
+        let text = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({ty}) -> {ty}}}> ({{
+                 ^bb0(%a: {ty}):
+                 {body}
+                 \"func.return\"(%r) : ({ty}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        Program::read(text.as_bytes())
+    }
+
+    #[test]
+    fn operations_that_do_not_fit_their_shapes_are_refused() {
+        let ty = "tensor<4x6xf32>";
+        assert!(with(ty, "%r = \"stablehlo.add\"(%a, %a) : (tensor<4x6xf32>, tensor<4x6xf32>) -> tensor<4x6xf32>").is_ok());
+        for body in [
+            "%b = \"stablehlo.reshape\"(%a) : (tensor<4x6xf32>) -> tensor<4x5xf32>",
+            "%b = \"stablehlo.transpose\"(%a) <{permutation = array<i64: 0, 0>}> : (tensor<4x6xf32>) -> tensor<4x4xf32>",
+            "%b = \"stablehlo.transpose\"(%a) <{permutation = array<i64: 0, 7>}> : (tensor<4x6xf32>) -> tensor<4x6xf32>",
+            "%b = \"stablehlo.slice\"(%a) <{start_indices = array<i64: 0, 0>, limit_indices = array<i64: 5, 6>, \
+              strides = array<i64: 1, 1>}> : (tensor<4x6xf32>) -> tensor<5x6xf32>",
+            "%b = \"stablehlo.slice\"(%a) <{start_indices = array<i64: 0, 0>, limit_indices = array<i64: 4, 6>, \
+              strides = array<i64: 0, 1>}> : (tensor<4x6xf32>) -> tensor<4x6xf32>",
+            "%b = \"stablehlo.concatenate\"(%a, %a) <{dimension = 1 : i64}> : \
+              (tensor<4x6xf32>, tensor<4x6xf32>) -> tensor<4x11xf32>",
+            "%b = \"stablehlo.broadcast_in_dim\"(%a) <{broadcast_dimensions = array<i64: 0, 1>}> : \
+              (tensor<4x6xf32>) -> tensor<4x7xf32>",
+            "%b = \"stablehlo.dot_general\"(%a, %a) <{dot_dimension_numbers = \
+              #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : \
+              (tensor<4x6xf32>, tensor<4x6xf32>) -> tensor<4x6xf32>",
+            "%b = \"stablehlo.and\"(%a, %a) : (tensor<4x6xf32>, tensor<4x6xf32>) -> tensor<4x6xf32>",
+            "%b = \"func.call\"(%a) <{callee = @other}> : (tensor<4x6xf32>) -> tensor<4x6xf32>",
+            "%b = \"func.call\"(%a) <{callee = @main}> : (tensor<4x6xf32>) -> tensor<4x6xf32>",
+            "%b = \"stablehlo.constant\"() <{value = dense<1.0> : tensor<4xf32>}> : () -> tensor<4x6xf32>",
+        ] {
+            let found = with(ty, &format!("{body}\n %r = \"stablehlo.negate\"(%a) : ({ty}) -> {ty}"));
+            assert!(found.is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn what_has_no_meaning_is_named() {
+        let program = with("tensor<4xf32>", "%r = \"stablehlo.sort\"(%a) ({ }) : (tensor<4xf32>) -> tensor<4xf32>");
+        assert_eq!(program.expect("a module").unknown(), ["stablehlo.sort"]);
+        assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
+    }
+}

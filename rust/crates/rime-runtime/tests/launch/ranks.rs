@@ -157,6 +157,34 @@ fn communicators(driver: &mut Driver) -> Vec<String> {
     driver.journal().iter().filter_map(made).collect()
 }
 
+/// NCCL is given what it reduces once, so each argument goes there and back.
+#[test]
+fn ranks_reduce_other_arguments_each_time() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        let own = rank.number as u32;
+        let world = rank.world();
+        let mut step = Step::new();
+        let [given, sum] = [(); 2].map(|()| step.argument(BufferDType::U32, &[2]).unwrap());
+        let refused = step.collective(&world, SUM, &[(given, sum)]);
+        assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
+        let within = step.workspace(BufferDType::U32, &[2]).unwrap();
+        step.copy(given, within).unwrap();
+        step.collective(&world, SUM, &[(within, within)]).unwrap();
+        step.copy(within, sum).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        for turn in 1..4 {
+            let given = rank.words(&[turn, 10 * own]);
+            let sum = rank.words(&[0; 2]);
+            rank.stream
+                .replay_with(&mut graph, &[&given, &sum])
+                .unwrap();
+            assert_eq!(rank.read(&sum), [2 * turn, 10]);
+        }
+    });
+    assert_sound(&mut driver);
+}
+
 #[test]
 fn collectives_leave_each_rank_what_it_should_have() {
     let mut driver = Driver::take();

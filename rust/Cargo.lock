@@ -263,6 +263,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rime-pjrt"
+version = "0.1.5"
+dependencies = [
+ "rime-algebra",
+ "rime-canon",
+ "rime-graph",
+ "rime-xla",
+]
+
+[[package]]
+name = "rime-pjrt-client"
+version = "0.1.5"
+dependencies = [
+ "cc",
+ "rime-pjrt",
+ "rime-pjrt-host",
+]
+
+[[package]]
+name = "rime-pjrt-host"
+version = "0.1.5"
+dependencies = [
+ "rime-pjrt",
+]
+
+[[package]]
 name = "rime-ptx"
 version = "0.1.5"
 dependencies = [

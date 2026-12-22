@@ -48,6 +48,13 @@ A loop is a CUDA conditional node, which takes its turns without the host: `Step
 `Step::repeat_while` for as long as a word on the device is not zero. Each turn has a plan of its own and uses the same
 workspace.
 
+A tensor that is another each time is an argument: `Step::argument` gives its type and shape, and `Stream::replay_with`
+the tensors, whatever earlier replays still run on. They are checked as those of a launch are, and share no memory that
+the step writes. CUDA takes the addresses with the graph, so `Gpu::compile` does all but build it, and the first replay
+does that. Later ones change the nodes that use an argument, if any has moved: `cuda.h` promises that this leaves alone
+what already runs. Neither loops nor collectives can use one, since CUDA says nothing of changing a loop's nodes, and
+NCCL is given addresses only once.
+
 The plan never makes an operation wait for one it does not need. Which of the operations that may run at once do is up to
 CUDA.
 
@@ -78,7 +85,8 @@ What this does not cover, and the caller has to:
   launch theirs.
 - **Joining.** Ranks join communicators in the same order, and give the ranks of each in the same order.
 - **Replays.** Ranks replay graphs they compiled together in the same order, and all of them do. A replay fails with
-  `CUDA_ERROR_NOT_READY` where another stream has yet to be found finished with what it uses. That rank has started nothing,
+  `CUDA_ERROR_NOT_READY` where another stream has yet to be found finished with what it uses, or with another error where
+  its arguments do not fit. That rank has started nothing,
   and the others wait for it: synchronize the other stream, and replay the graph after all. To avoid it, synchronize the
   stream a graph was compiled on before replaying it on another.
 - **Endless work.** `agree` takes for granted that what a rank does by itself ends, and that loops do.

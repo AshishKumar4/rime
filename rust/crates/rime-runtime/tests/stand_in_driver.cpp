@@ -283,10 +283,18 @@ Graph* of(CUgraph handle) { return reinterpret_cast<Graph*>(handle); }
 // One run of a graph, or of a loop's turn.
 struct Run {
     Graph* graph;
+    // What the nodes do that can be changed, as it was when the graph was launched.
+    std::map<Node*, std::function<void()>> work;
     std::set<Node*> done;
     std::map<Node*, std::shared_ptr<Run>> turns;
     std::map<Node*, Op> met;
 };
+
+std::map<Node*, std::function<void()>> works(Graph* graph) {
+    std::map<Node*, std::function<void()>> found;
+    for (Node* node : graph->nodes) found[node] = node->run;
+    return found;
+}
 
 void start(Graph* graph) {
     for (uint32_t* condition : graph->conditions) *condition = kUnset;
@@ -304,14 +312,14 @@ bool attempt(Run& run, Node* node) {
                 if (*node->condition == kUnset) return note("unset-condition"), true;
                 if (!*node->condition) return true;
                 note("turn");
-                turn = std::make_shared<Run>(Run{of(node->turn), {}, {}, {}});
+                turn = std::make_shared<Run>(Run{of(node->turn), {}, {}, {}, {}});
             }
             if (!advance(*turn)) return false;
         }
     }
     if (node->child) {
         auto& run_of_child = run.turns[node];
-        if (!run_of_child) run_of_child = std::make_shared<Run>(Run{node->child, {}, {}, {}});
+        if (!run_of_child) run_of_child = std::make_shared<Run>(Run{node->child, {}, {}, {}, {}});
         return advance(*run_of_child);
     }
     if (node->meet) {
@@ -319,7 +327,8 @@ bool attempt(Run& run, Node* node) {
         if (first) met->second = node->meet(), ++moves;
         return met->second();
     }
-    node->run();
+    auto launched = run.work.find(node);
+    launched == run.work.end() ? node->run() : launched->second();
     return true;
 }
 
@@ -356,6 +365,52 @@ CUresult complete(Graph* graph) {
                           : node->function ? launchable(node->function, node->grid, node->cluster, node->smem)
                                            : CUDA_SUCCESS;
         if (result != CUDA_SUCCESS) return result;
+    }
+    return CUDA_SUCCESS;
+}
+
+// Makes `node` one of these: a kernel, a fill or a copy.
+CUresult become(Node* node, CUgraphNodeParams* params) {
+    switch (params->type) {
+        case CU_GRAPH_NODE_TYPE_KERNEL: {
+            if (refusing_launches) return CUDA_ERROR_LAUNCH_FAILED;
+            const auto& kernel = params->kernel;
+            node->function = kernel.func;
+            node->grid = {kernel.gridDimX, kernel.gridDimY, kernel.gridDimZ};
+            node->smem = kernel.sharedMemBytes;
+            auto work = launch(kernel.func, node->grid, {kernel.blockDimX, kernel.blockDimY, kernel.blockDimZ},
+                               node->smem, 0, kernel.kernelParams);
+            node->run = [=] { work(node->cluster); };
+            break;
+        }
+        case CU_GRAPH_NODE_TYPE_MEMSET: {
+            CUDA_MEMSET_NODE_PARAMS_v2 set = params->memset;
+            if (set.elementSize != 1 || set.height != 1 || set.ctx != current) return CUDA_ERROR_INVALID_VALUE;
+            name("memset", set.dst);
+            node->run = [=] {
+                touch("memset", set.dst);
+                std::memset(reinterpret_cast<void*>(set.dst), int(set.value), set.width);
+                note("memset ", set.dst, " ", set.value, " ", set.width, " 0");
+            };
+            break;
+        }
+        case CU_GRAPH_NODE_TYPE_MEMCPY: {
+            CUDA_MEMCPY3D copy = params->memcpy.copyParams;
+            bool device = copy.srcMemoryType == CU_MEMORYTYPE_DEVICE && copy.dstMemoryType == CU_MEMORYTYPE_DEVICE;
+            if (!device || copy.Height != 1 || copy.Depth != 1 || params->memcpy.copyCtx != current)
+                return CUDA_ERROR_INVALID_VALUE;
+            name("copy", copy.srcDevice);
+            name("copy", copy.dstDevice);
+            node->run = [=] {
+                touch("copy", copy.srcDevice);
+                touch("copy", copy.dstDevice);
+                std::memcpy(reinterpret_cast<void*>(copy.dstDevice), reinterpret_cast<void*>(copy.srcDevice),
+                            copy.WidthInBytes);
+                note("copy ", copy.srcDevice, " ", copy.dstDevice, " ", copy.WidthInBytes);
+            };
+            break;
+        }
+        default: return CUDA_ERROR_NOT_SUPPORTED;
     }
     return CUDA_SUCCESS;
 }
@@ -661,42 +716,11 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
         node->waits.push_back(first);
     }
     switch (params->type) {
-        case CU_GRAPH_NODE_TYPE_KERNEL: {
-            if (refusing_launches) return CUDA_ERROR_LAUNCH_FAILED;
-            const auto& kernel = params->kernel;
-            node->function = kernel.func;
-            node->grid = {kernel.gridDimX, kernel.gridDimY, kernel.gridDimZ};
-            node->smem = kernel.sharedMemBytes;
-            auto work = launch(kernel.func, node->grid, {kernel.blockDimX, kernel.blockDimY, kernel.blockDimZ},
-                               node->smem, 0, kernel.kernelParams);
-            node->run = [=] { work(node->cluster); };
-            break;
-        }
-        case CU_GRAPH_NODE_TYPE_MEMSET: {
-            CUDA_MEMSET_NODE_PARAMS_v2 set = params->memset;
-            if (set.elementSize != 1 || set.height != 1 || set.ctx != current) return CUDA_ERROR_INVALID_VALUE;
-            name("memset", set.dst);
-            node->run = [=] {
-                touch("memset", set.dst);
-                std::memset(reinterpret_cast<void*>(set.dst), int(set.value), set.width);
-                note("memset ", set.dst, " ", set.value, " ", set.width, " 0");
-            };
-            break;
-        }
+        case CU_GRAPH_NODE_TYPE_KERNEL:
+        case CU_GRAPH_NODE_TYPE_MEMSET:
         case CU_GRAPH_NODE_TYPE_MEMCPY: {
-            CUDA_MEMCPY3D copy = params->memcpy.copyParams;
-            bool device = copy.srcMemoryType == CU_MEMORYTYPE_DEVICE && copy.dstMemoryType == CU_MEMORYTYPE_DEVICE;
-            if (!device || copy.Height != 1 || copy.Depth != 1 || params->memcpy.copyCtx != current)
-                return CUDA_ERROR_INVALID_VALUE;
-            name("copy", copy.srcDevice);
-            name("copy", copy.dstDevice);
-            node->run = [=] {
-                touch("copy", copy.srcDevice);
-                touch("copy", copy.dstDevice);
-                std::memcpy(reinterpret_cast<void*>(copy.dstDevice), reinterpret_cast<void*>(copy.srcDevice),
-                            copy.WidthInBytes);
-                note("copy ", copy.srcDevice, " ", copy.dstDevice, " ", copy.WidthInBytes);
-            };
+            CUresult result = become(node, params);
+            if (result != CUDA_SUCCESS) return result;
             break;
         }
         case CU_GRAPH_NODE_TYPE_CONDITIONAL: {
@@ -733,6 +757,17 @@ CUresult CUDAAPI cuGraphKernelNodeSetAttribute(CUgraphNode node, CUkernelNodeAtt
     reinterpret_cast<Node*>(node)->cluster = {value->clusterDim.x, value->clusterDim.y, value->clusterDim.z};
     return CUDA_SUCCESS;
 }
+CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraphNodeParams* params) {
+    Guard guard(lock);
+    auto* node = reinterpret_cast<Node*>(handle);
+    const auto& nodes = reinterpret_cast<Graph*>(exec)->nodes;
+    // What it is, CUDA does not let change, nor which function it launches here.
+    if (std::find(nodes.begin(), nodes.end(), node) == nodes.end() || node->type != params->type)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (node->function && node->function != params->kernel.func) return CUDA_ERROR_INVALID_VALUE;
+    note("set-node ", id(exec));
+    return become(node, params);
+}
 // The executable graph is the graph itself, which outlives it here.
 CUresult CUDAAPI cuGraphInstantiate(CUgraphExec* exec, CUgraph graph, unsigned long long) {
     Guard guard(lock);
@@ -743,7 +778,7 @@ CUresult CUDAAPI cuGraphLaunch(CUgraphExec exec, CUstream stream) {
     Guard guard(lock);
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     auto* graph = reinterpret_cast<Graph*>(exec);
-    return submit(stream, [=, run = Run{graph, {}, {}, {}}, started = false]() mutable {
+    return submit(stream, [=, run = Run{graph, works(graph), {}, {}, {}}, started = false]() mutable {
         if (!started) start(graph);
         started = true;
         return advance(run);

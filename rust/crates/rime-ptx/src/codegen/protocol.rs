@@ -13,7 +13,12 @@
 //! are right (the families' execution tests do that), or anything about extents whose control flow
 //! no audited launch reaches.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
+use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, Scope};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -23,7 +28,7 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, buffer_address,
+    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, Watch, buffer_address,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -65,6 +70,7 @@ pub fn audit_protocol(
         }),
         coverage: Coverage::new(&program, abi.smem_bytes),
         launches: 0,
+        clusters: 0,
         seen: HashSet::new(),
         program: &program,
     };
@@ -441,6 +447,199 @@ const fn is_integer(dtype: BufferDType) -> bool {
     )
 }
 
+/// A launch the ABI allows.
+struct Planned {
+    launch: Launch,
+    /// The first CTA of each cluster to run.
+    origins: Vec<[u32; 3]>,
+    /// The results it has to write every byte of, each with the buffer it is in.
+    owes: Vec<(usize, usize)>,
+    /// Its operands, for diagnostics.
+    about: String,
+}
+
+/// Clusters to run, and the threads that do.
+struct Queue<'r, 'l> {
+    program: &'r Program<'l>,
+    runs: &'r [Run<'l>],
+    /// Clusters the audit had before these.
+    before: usize,
+    /// What threads that join later start from: a coverage of the same launches that saw nothing.
+    blank: Coverage,
+    /// For each cluster, whether it ran, or one that does the same.
+    done: Vec<AtomicBool>,
+    left: Mutex<Left>,
+    /// Told when there may be more to run, or nothing.
+    changed: Condvar,
+}
+
+struct Left {
+    /// For each cluster, whether a thread runs it, and how many of those that others run it follows so far.
+    led: Vec<bool>,
+    followed: Vec<usize>,
+    /// Those that follow one which others left again and again. They may too, so there is reason to run them.
+    doubted: Vec<bool>,
+    /// The first that failed so far, and why. Nothing after it matters, and what is before it may fail earlier.
+    failed: Option<(usize, String)>,
+    /// How many more threads may start, and how many have nothing to do.
+    threads: usize,
+    idle: usize,
+    /// What the threads that are done saw.
+    seen: Vec<Coverage>,
+}
+
+/// The clusters that follow the one a thread runs, a bit of `on` each.
+struct Led<'q, 'r, 'l> {
+    queue: &'q Queue<'r, 'l>,
+    runs: Vec<usize>,
+    on: Cell<u64>,
+    /// Whether some have left.
+    parted: Cell<bool>,
+}
+
+impl Led<'_, '_, '_> {
+    /// Notes in `left` that those of `gone` follow no longer.
+    fn let_go(&self, gone: u64, left: &mut Left) {
+        let gone = gone & self.on.replace(self.on.get() & !gone);
+        let runs = self.runs.iter().enumerate().filter(|(bit, _)| gone >> bit & 1 == 1);
+        runs.for_each(|(_, run)| left.followed[*run] -= 1);
+    }
+
+    /// Notes in `left` that those of `gone` did something else.
+    fn part(&self, gone: u64, left: &mut Left) {
+        self.let_go(gone, left);
+        if self.parted.replace(true) {
+            let runs = self.runs.iter().enumerate().filter(|(bit, _)| self.on.get() >> bit & 1 == 1);
+            runs.for_each(|(_, run)| left.doubted[*run] = true);
+        }
+    }
+}
+
+impl Drop for Led<'_, '_, '_> {
+    /// However the run ends, nobody waits for it any more.
+    fn drop(&mut self) {
+        self.let_go(u64::MAX, &mut self.queue.left());
+        self.queue.changed.notify_all();
+    }
+}
+
+impl<'r, 'l> Queue<'r, 'l> {
+    fn left(&self) -> MutexGuard<'_, Left> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `runs` and notes in `coverage` what they do; the first that fails, if one does. Which thread runs which
+    /// cluster changes neither: of those that do the same the first is always one that runs.
+    fn run(
+        program: &'r Program<'l>,
+        runs: &'r [Run<'l>],
+        before: usize,
+        coverage: &mut Coverage,
+    ) -> Option<(usize, String)> {
+        let left = Left {
+            led: vec![false; runs.len()],
+            followed: vec![0; runs.len()],
+            doubted: vec![false; runs.len()],
+            failed: None,
+            threads: thread::available_parallelism().map_or(1, NonZero::get) - 1,
+            idle: 0,
+            seen: Vec::new(),
+        };
+        let queue = Queue {
+            program,
+            runs,
+            before,
+            blank: coverage.apart(),
+            done: runs.iter().map(|_| AtomicBool::new(false)).collect(),
+            left: Mutex::new(left),
+            changed: Condvar::new(),
+        };
+        thread::scope(|scope| queue.work(scope, coverage));
+        let left = queue.left.into_inner().unwrap_or_else(PoisonError::into_inner);
+        left.seen.into_iter().for_each(|other| coverage.add(other));
+        left.failed
+    }
+
+    /// The clusters that nobody runs and that no other stands for yet.
+    fn open<'q>(&'q self, left: &'q Left) -> impl Iterator<Item = usize> + 'q {
+        let end = left.failed.as_ref().map_or(self.runs.len(), |(run, _)| *run);
+        (0..end).filter(|run| !left.led[*run] && !self.done[*run].load(Ordering::Relaxed))
+    }
+
+    /// Those of them worth running now, the most promising first: those that follow none, then those that may stop.
+    fn worthwhile<'q>(&'q self, left: &'q Left) -> impl Iterator<Item = usize> + 'q {
+        let follows = move |run: &usize| left.followed[*run] > 0;
+        let alone = self.open(left).filter(move |run| !follows(run));
+        alone.chain(self.open(left).filter(move |run| follows(run) && left.doubted[*run]))
+    }
+
+    /// Starts a thread for each cluster worth running, as far as there are any.
+    fn start<'scope, 'env: 'scope>(&'env self, scope: &'scope Scope<'scope, 'env>, mut left: MutexGuard<'_, Left>) {
+        let more = self.worthwhile(&left).count().saturating_sub(left.idle).min(left.threads);
+        left.threads -= more;
+        drop(left);
+        self.changed.notify_all();
+        for _ in 0..more {
+            scope.spawn(move || {
+                let mut coverage = self.blank.apart();
+                self.work(scope, &mut coverage);
+                self.left().seen.push(coverage);
+            });
+        }
+    }
+
+    /// Runs clusters until none is left, each with those that do the same.
+    fn work<'scope, 'env: 'scope>(&'env self, scope: &'scope Scope<'scope, 'env>, coverage: &mut Coverage) {
+        loop {
+            let mut left = self.left();
+            let first = loop {
+                if let Some(first) = self.worthwhile(&left).next() {
+                    break first;
+                }
+                if self.open(&left).next().is_none() {
+                    return;
+                }
+                left.idle += 1;
+                left = self.changed.wait(left).unwrap_or_else(PoisonError::into_inner);
+                left.idle -= 1;
+            };
+            left.led[first] = true;
+            let others: Vec<usize> =
+                self.open(&left).filter(|run| *run > first).take(u64::BITS as usize).collect();
+            for run in &others {
+                left.followed[*run] += 1;
+                left.doubted[*run] = false;
+            }
+            let on = others.iter().fold(0, |all, _| all << 1 | 1);
+            let led = Led { queue: self, runs: others, on: Cell::new(on), parted: Cell::new(false) };
+            self.start(scope, left);
+
+            let followers: Vec<Run<'_>> = led.runs.iter().map(|run| self.runs[*run]).collect();
+            let let_go = |gone: u64| {
+                let mut left = self.left();
+                led.part(gone, &mut left);
+                self.start(scope, left);
+            };
+            coverage.pipelines.start(self.before + first);
+            let watch = Watch { left: &let_go, needless: &self.done[first] };
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage) {
+                Ok(Some(same)) => {
+                    let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
+                    same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));
+                    self.done[first].store(true, Ordering::Relaxed);
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    let mut left = self.left();
+                    if left.failed.as_ref().is_none_or(|(run, _)| first < *run) {
+                        left.failed = Some((first, why));
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct Audit<'a> {
     kernel: &'a PtxKernel,
     abi: &'a FormalKernelAbi,
@@ -450,6 +649,8 @@ struct Audit<'a> {
     steals_tiles: bool,
     coverage: Coverage,
     launches: usize,
+    /// Clusters in them that were to be run.
+    clusters: usize,
     /// Launches tried so far: buffer extents, integer contents and scalar bits.
     seen: HashSet<(Vec<[u64; 5]>, Integers, u32)>,
 }
@@ -457,16 +658,19 @@ struct Audit<'a> {
 impl Audit<'_> {
     fn sweep(&mut self) -> Result<Vec<Defect>, String> {
         let dims = self.free.len();
-        self.run_shape(&vec![Extent::Least; dims], Values::Ordinary)?;
-        self.run_shape(&vec![Extent::Whole(1); dims], Values::Ordinary)?;
-        self.run_shape(&vec![Extent::Tiles(2); dims], Values::All)?;
+        let mut shapes = vec![
+            (vec![Extent::Least; dims], Values::Ordinary),
+            (vec![Extent::Whole(1); dims], Values::Ordinary),
+            (vec![Extent::Tiles(2); dims], Values::All),
+        ];
         let (gridded, looped): (Vec<usize>, Vec<usize>) =
             (0..dims).partition(|&i| self.free[i].in_grid);
         for i in gridded {
             let mut shape = vec![Extent::Whole(1); dims];
             shape[i] = Extent::Tiles(2);
-            self.run_shape(&shape, Values::Ordinary)?;
+            shapes.push((shape, Values::Ordinary));
         }
+        self.run_shapes(&shapes)?;
         // A grid the ABI fixes shares out any number of tiles, one CTA taking every `ctas`-th.
         let fixed = |rule: &GridDimRule| match rule {
             GridDimRule::Fixed(ctas) => u64::from(*ctas),
@@ -477,17 +681,17 @@ impl Audit<'_> {
         let mut growing = Vec::new();
         for &i in &looped {
             let phases = self.run_long(i, SHORT_RUNS[0])?;
-            let steps = self.coverage.pipelines.longest_trip;
+            let steps = self.coverage.longest_trip;
             let reached = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles.
-            if ctas > 1 && self.coverage.pipelines.longest_trip <= steps {
+            if ctas > 1 && self.coverage.longest_trip <= steps {
                 let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
                     .is_some_and(is_integer);
                 let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             if reached < REPEATED_PHASES
-                && (reached != phases || self.coverage.pipelines.longest_trip > steps)
+                && (reached != phases || self.coverage.longest_trip > steps)
             {
                 growing.push((i, reached));
             }
@@ -537,11 +741,11 @@ impl Audit<'_> {
     fn run_long(&mut self, i: usize, tiles: u64) -> Result<u32, String> {
         let mut shape = vec![Extent::Whole(1); self.free.len()];
         shape[i] = Extent::Tiles(tiles);
-        self.run_shape(&shape, Values::Ordinary)?;
+        self.run_shapes(&[(shape.clone(), Values::Ordinary)])?;
         // Some kernels copy rows of whole vectors another way than others.
         if self.missed().is_some() {
             shape[i] = Extent::Whole(tiles);
-            self.run_shape(&shape, Values::Ordinary)?;
+            self.run_shapes(&[(shape, Values::Ordinary)])?;
         }
         Ok(self.coverage.phases)
     }
@@ -560,7 +764,7 @@ impl Audit<'_> {
                     *extent = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
                 }
             }
-            self.run_shape(&shape, Values::Uniform)?;
+            self.run_shapes(&[(shape, Values::Uniform)])?;
             if self.missed().is_none() && self.coverage.pipelines.turned_over() {
                 break;
             }
@@ -573,8 +777,56 @@ impl Audit<'_> {
         self.program.protocol_ops().find(|&pc| !self.coverage.executed[pc])
     }
 
-    /// Audits the launches of one shape.
-    fn run_shape(&mut self, shape: &[Extent], values: Values) -> Result<(), String> {
+    /// Audits the launches of `shapes`, which do not depend on what any of them shows.
+    fn run_shapes(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
+        let mut planned = Vec::new();
+        let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
+        self.run(&planned)?;
+        plans
+    }
+
+    /// Runs the clusters of `planned`: those that do the same as one, and those that differ at the same time.
+    fn run(&mut self, planned: &[Planned]) -> Result<(), String> {
+        self.coverage.begin(planned.iter().map(|plan| &plan.launch));
+        // Stealing CTAs also run with tiles left to take, which none of the others has.
+        let stealing: Vec<Option<Launch>> = planned
+            .iter()
+            .map(|Planned { launch, origins, .. }| {
+                let pending_tiles = origins.iter().skip(1).copied().take(3).collect();
+                (self.steals_tiles && !origins.is_empty()).then(|| Launch { pending_tiles, ..launch.clone() })
+            })
+            .collect();
+        let mut runs: Vec<Run<'_>> = Vec::new();
+        for (index, (Planned { launch, origins, .. }, stealing)) in planned.iter().zip(&stealing).enumerate() {
+            let steals = stealing.iter().map(|launch| Run { launch, index, origin: origins[0] });
+            let mut clusters = origins.iter().map(|&origin| Run { launch, index, origin });
+            runs.extend(clusters.next().into_iter().chain(steals).chain(clusters));
+        }
+        let failed = Queue::run(self.program, &runs, self.clusters, &mut self.coverage);
+        self.clusters += runs.len();
+        // Launches are judged in their order, whichever ended first.
+        for (index, plan) in planned.iter().enumerate() {
+            let describe = |why: String| format!("{}: {why}", plan.about);
+            if let Some((_, why)) = failed.as_ref().filter(|(run, _)| runs[*run].index == index) {
+                return Err(describe(why.clone()));
+            }
+            self.coverage.end(index);
+            for (ret, buffer) in &plan.owes {
+                if let Some(byte) = self.coverage.unwritten(index, *buffer) {
+                    return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the launches of one shape to `planned`.
+    fn plan_shape(
+        &mut self,
+        shape: &[Extent],
+        values: Values,
+        planned: &mut Vec<Planned>,
+    ) -> Result<(), String> {
         let sizes: Vec<(DimRef, u64)> = self
             .free
             .iter()
@@ -633,10 +885,10 @@ impl Audit<'_> {
             Values::Ordinary | Values::All => CLUSTERS_PER_AXIS,
         };
         for &scalar in scalars {
-            self.run_launch(&args, &rets, contents[0], scalar, clusters)?;
+            planned.extend(self.plan_launch(&args, &rets, contents[0], scalar, clusters)?);
         }
         for &integers in &contents[1..] {
-            self.run_launch(&args, &rets, integers, 1.0, SWEPT_CLUSTERS_PER_AXIS)?;
+            planned.extend(self.plan_launch(&args, &rets, integers, 1.0, SWEPT_CLUSTERS_PER_AXIS)?);
         }
         Ok(())
     }
@@ -664,22 +916,23 @@ impl Audit<'_> {
             })
     }
 
-    fn run_launch(
+    /// The launch with these operands, unless the ABI rejects it or it was planned before.
+    fn plan_launch(
         &mut self,
         args: &[BufferContract],
         rets: &[BufferContract],
         integers: Integers,
         scalar: f32,
         clusters_per_axis: u32,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Planned>, String> {
         let abi = self.abi;
         let shape = args.iter().chain(rets).map(|buffer| buffer.dims).collect();
         if !self.seen.insert((shape, integers, scalar.to_bits())) {
-            return Ok(());
+            return Ok(None);
         }
         let free: Vec<KernelParamBinding> = self.free_scalars(scalar).collect();
         let Ok(certified) = abi.eval_launch(self.facts.target_sm, args, rets, &free, None) else {
-            return Ok(());
+            return Ok(None);
         };
         let steered = args.iter().any(|arg| is_integer(arg.dtype));
         // A result the ABI requires in place shares its operand's storage.
@@ -749,7 +1002,7 @@ impl Audit<'_> {
             .flat_map(|&z| ys.iter().map(move |&y| (y, z)))
             .flat_map(|(y, z)| xs.iter().map(move |&x| [x, y, z]))
             .collect();
-        let mut launch = Launch {
+        let launch = Launch {
             grid,
             block: abi.required_block,
             cluster,
@@ -762,40 +1015,17 @@ impl Audit<'_> {
             pending_tiles: Vec::new(),
         };
         self.launches += 1;
-        self.coverage.begin(&launch);
-        let describe = |why: String| {
-            let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
-                buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
-            };
-            format!(
-                "operands {:?}, results {:?}, integer operands {integers:?}, grid {grid:?}: {why}",
-                dims(args),
-                dims(rets)
-            )
+        let owed = (0..rets.len()).filter(|_| every && !steered).map(|ret| (ret, storage(ret)));
+        let owes = owed.filter(|(_, buffer)| !launch.buffers[*buffer].initialized).collect();
+        let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
+            buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
-        for (i, &origin) in origins.iter().enumerate() {
-            Machine::run(self.program, &launch, origin, &mut self.coverage).map_err(describe)?;
-            if self.steals_tiles && i == 0 {
-                launch.pending_tiles = origins[1..].iter().copied().take(3).collect();
-                Machine::run(self.program, &launch, origin, &mut self.coverage)
-                    .map_err(describe)?;
-                launch.pending_tiles.clear();
-            }
-        }
-        self.coverage.pipelines.stores.end_launch();
-        if !every || steered || self.coverage.conditional_store {
-            return Ok(());
-        }
-        for ret in 0..rets.len() {
-            let buffer = storage(ret);
-            if launch.buffers[buffer].initialized {
-                continue;
-            }
-            if let Some(byte) = self.coverage.written[buffer].iter().position(|w| !w) {
-                return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
-            }
-        }
-        Ok(())
+        let about = format!(
+            "operands {:?}, results {:?}, integer operands {integers:?}, grid {grid:?}",
+            dims(args),
+            dims(rets)
+        );
+        Ok(Some(Planned { launch, origins, owes, about }))
     }
 }
 
@@ -1173,9 +1403,14 @@ mod tests {
 
     /// One 64x8 WGMMA over a tile the block fills itself, `fill` storing the 16 bytes at `%r3`.
     fn wgmma_over(fill: &str, publish: &str) -> Result<(), String> {
+        handwritten(1, wgmma_body(fill, publish, "mov.u64 %rd5, %rd2;"))
+    }
+
+    /// The body of that block, which takes its second operand from the descriptor `second` puts in `%rd5`.
+    fn wgmma_body(fill: &str, publish: &str, second: &str) -> String {
         let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
         let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
-        let body = format!(
+        format!(
             "ld.param.u64 %rd0, [out];
              ld.param.u64 %rd1, [in];
              mov.u32 %r0, %tid.x;
@@ -1189,15 +1424,24 @@ mod tests {
              {publish}
              mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
              mov.u64 %rd2, {desc};
+             {second}
              wgmma.fence.sync.aligned;
-             wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd2, 1, 1, 1, 0, 0;
+             wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd5, 1, 1, 1, 0, 0;
              wgmma.commit_group.sync.aligned;
              wgmma.wait_group.sync.aligned 0;
-             mul.wide.u32 %rd3, %r0, 4;
+             mov.u32 %r4, %ctaid.x;
+             mul.lo.u32 %r4, %r4, 128;
+             add.u32 %r4, %r4, %r0;
+             mul.wide.u32 %rd3, %r4, 4;
              add.u64 %rd3, %rd0, %rd3;
              st.global.f32 [%rd3], %f0;
              ret;"
-        );
+        )
+    }
+
+    /// A row of `ctas` blocks of 128 threads that run `body`, which has each thread write its float of those at
+    /// `[out]`, maybe from as many at `[in]`.
+    fn handwritten(ctas: u32, body: String) -> Result<(), String> {
         let pointer = |name: &str| PtxParam {
             name: name.into(),
             kind: PtxParamKind::Scalar(PtxType::U64),
@@ -1214,7 +1458,7 @@ mod tests {
             dtype_mask: dtype_bit(BufferDType::F32),
             rank: Some(1),
             dims: [
-                DimConstraint::Fixed(128),
+                DimConstraint::Fixed(128 * ctas),
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
@@ -1232,12 +1476,424 @@ mod tests {
             zeroed_ret_indices: Vec::new(),
             required_block: [128, 1, 1],
             required_cluster: [1, 1, 1],
-            grid_rules: [GridDimRule::Fixed(1); 3],
+            grid_rules: [GridDimRule::Fixed(ctas), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
             smem_bytes: 8192,
             subbyte_fp4: false,
             ptx_blake3: [0; 32],
         };
         audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a)).map(|_| ())
+    }
+
+    /// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
+    #[test]
+    fn a_store_races_with_the_last_read_of_its_bytes() {
+        let kernel = |before_store: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 @%p0 st.shared.f32 [%r1], %f0;
+                 @%p0 st.shared.f32 [%r1+4], %f0;
+                 @%p0 ld.shared.f32 %f1, [%r1];
+                 bar.sync 0;
+                 @%p0 ld.shared.u16 %h0, [%r1];
+                 @%p0 st.shared.u16 [%r1+2], %h0;
+                 @%p0 ld.shared.f32 %f2, [%r1+4];
+                 {before_store}
+                 mov.u16 %h1, 0;
+                 @%p1 st.shared.u16 [%r1], %h1;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("bar.sync 0;"), Ok(()));
+        let race = kernel("").expect_err("the read is not ordered with the store");
+        assert!(race.contains("a read"), "{race}");
+    }
+
+    /// Clusters that differ in where they store are not taken for the same because lanes that do not store yet wait
+    /// for the one that does, at an instruction that gives them all one address.
+    #[test]
+    fn a_waiting_lane_keeps_what_tells_its_cluster_apart() {
+        let kernel = |first: u32| {
+            handwritten(2, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, %ctaid.x;
+                 mov.u32 %r2, 0;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 32;
+                 setp.ne.u32 %p2, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 bar.sync 0;
+                 mul.lo.u32 %r3, %r1, 16;
+                 add.u32 %r3, %r3, {first};
+                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r2];
+                 @%p2 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r2], 0;
+                 @!%p3 bra L_POLL;
+                 st.shared.u32 [%r3], %r2;
+                 L_JOIN: shfl.sync.idx.b32 %r3, %r2, 0, 31, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 mul.lo.u32 %r4, %r1, 128;
+                 add.u32 %r4, %r4, %r0;
+                 mul.wide.u32 %rd1, %r4, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel(8), Ok(()));
+        // Of 8192 bytes, the last 8 for the first cluster, and what follows them for the second.
+        let outside = kernel(8184).expect_err("the second cluster stores outside of shared memory");
+        assert!(outside.contains("8200..8204"), "{outside}");
+    }
+
+    /// A thread that polls once and goes on whatever it finds reads what may not be there, although a warp that ran
+    /// first would have put it there. The first warp of a group runs on from what the group does together.
+    #[test]
+    fn a_poll_that_may_fail_waits_for_nothing() {
+        let kernel = |again: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 96;
+                 setp.ne.u32 %p2, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 bar.sync 0;
+                 wgmma.fence.sync.aligned;
+                 @%p1 st.shared.u32 [%r1+8], %r1;
+                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p2 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 {again}
+                 ld.shared.u32 %r2, [%r1+8];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("@!%p3 bra L_POLL;"), Ok(()));
+        assert!(kernel("").is_err());
+    }
+
+    /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
+    /// include. Otherwise it adds the arrival it makes, so others have to arrive after that, and it says nothing of what
+    /// its thread stored by itself.
+    #[test]
+    fn copies_arrive_as_often_as_the_barrier_counts_them() {
+        const COPY: &str = "cp.async.cg.shared.global [%r2], [%rd2], 16;";
+        const NOINC: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
+        const ADDED: &str = "@!%p1 cp.async.mbarrier.arrive.shared::cta.b64 [%r1];";
+        const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        // The first 32 threads fill 16 bytes each, and the others read them.
+        let kernel = |count: u32, fill: &str, arrive: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 ld.param.u64 %rd1, [in];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 4096;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 bar.sync 0;
+                 mul.lo.u32 %r2, %r0, 16;
+                 mul.wide.u32 %rd2, %r0, 16;
+                 add.u64 %rd2, %rd1, %rd2;
+                 @!%p1 {fill}
+                 {arrive}
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 and.b32 %r3, %r2, 511;
+                 @%p1 ld.shared.f32 %f1, [%r3];
+                 mul.wide.u32 %rd3, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd3;
+                 st.global.f32 [%rd3], %f0;
+                 ret;"
+            ))
+        };
+        let both = |first: &str| format!("{first} {ARRIVE}");
+        assert_eq!(kernel(32, COPY, NOINC), Ok(()));
+        assert_eq!(kernel(160, COPY, &both(NOINC)), Ok(()));
+        assert_eq!(kernel(128, COPY, &both(ADDED)), Ok(()));
+
+        let stuck = kernel(32, COPY, ADDED).expect_err("no arrival is left over for the count");
+        assert!(stuck.contains("lacks 32 of 32 arrivals"), "{stuck}");
+        assert!(kernel(160, COPY, &both(ADDED)).is_err_and(|why| why.contains("lacks 32 of 160 arrivals")));
+        assert!(kernel(128, COPY, &both(NOINC)).is_err_and(|why| why.contains("before a wait has seen phase 1 end")));
+        // The 96 threads that copy nothing may arrive before the others have added theirs.
+        let early = kernel(96, COPY, &format!("{ADDED} @%p1 {ARRIVE}")).expect_err("the phase may end first");
+        assert!(early.contains("before a cp.async.mbarrier.arrive adds to it"), "{early}");
+        // What is stored rather than copied.
+        const STORE: &str = "st.shared.f32 [%r2], %f0;";
+        let race = kernel(32, STORE, NOINC).expect_err("nothing orders the stores before the loads");
+        assert!(race.contains("a write"), "{race}");
+        assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
+    }
+
+    /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
+    #[test]
+    fn a_commit_publishes_no_store() {
+        let kernel = |count: u32, arrive: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ne.u32 %p1, %r0, 96;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p0 st.shared.u32 [%r1+8], %r1;
+                 @%p0 {arrive}
+                 @%p1 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 ld.shared.u32 %r2, [%r1+8];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        let release = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        assert_eq!(kernel(1, release), Ok(()));
+        let commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];";
+        let race = kernel(1, commit).expect_err("nothing orders the store before the load");
+        assert!(race.contains("a write"), "{race}");
+        let many = kernel(1 << 20, release).expect_err("more arrivals than an mbarrier counts");
+        assert!(many.contains("counts at most"), "{many}");
+    }
+
+    /// Before an arrival in the next phase, a wait has to have seen this one end, by the arriving thread or by one that
+    /// it has synchronized with since.
+    #[test]
+    fn a_wait_sees_each_phase_end_before_the_next_arrival() {
+        let kernel = |count: u32, arrive: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 bar.sync 0;
+                 {arrive}
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        const WAIT: &str = "L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0;
+                            @!%p1 bra L_POLL;";
+        assert_eq!(kernel(128, &format!("{ARRIVE} {WAIT} {ARRIVE}")), Ok(()));
+        // One thread waits, and the others know of that.
+        let one_waits = format!("{ARRIVE} setp.ne.u32 %p2, %r0, 0; @%p2 bra L_ON; {WAIT} L_ON: bar.sync 0; {ARRIVE}");
+        assert_eq!(kernel(128, &one_waits), Ok(()));
+        for unseen in [
+            kernel(128, &format!("{ARRIVE} {ARRIVE}")),
+            kernel(128, &format!("{ARRIVE} bar.sync 0; {ARRIVE}")),
+            kernel(1, &format!("@%p0 {ARRIVE} @%p0 {ARRIVE}")),
+        ] {
+            let why = unseen.expect_err("nobody has seen the first phase end");
+            assert!(why.contains("before a wait has seen phase 1 end"), "{why}");
+        }
+    }
+
+    /// Bytes that come after one lane polled may come before another lane of its warp does, and then end the phase that
+    /// one is still to see.
+    #[test]
+    fn bytes_come_after_the_polls_of_their_own_thread() {
+        let kernel = |late: u32| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, {late};
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p0 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 16;
+                 @%p1 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @%p0 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r1+16], [%r1];
+                 @%p0 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p4, [%r1], 1;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel(0), Ok(()));
+        let missed = kernel(1).expect_err("thread 1 may poll after the phase ended");
+        assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+    }
+
+    /// Lanes that read in turn fence in turn, and each its own reads.
+    #[test]
+    fn a_lane_with_nothing_to_fence_holds_no_other_back() {
+        let kernel = |fence: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 16;
+                 mov.u32 %r3, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.gt.u32 %p1, %r0, 31;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 @%p0 st.shared.u32 [%r1], %r0;
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 @%p1 bra L_JOIN;
+                 @!%p0 bra L_OTHERS;
+                 ld.shared.u32 %r4, [%r1];
+                 fence.proxy.async.shared::cta;
+                 bra L_READ;
+                 L_OTHERS: ld.shared.u32 %r4, [%r1];
+                 {fence}
+                 L_READ: bar.warp.sync %r3;
+                 @!%p0 bra L_JOIN;
+                 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r1], [%r2];
+                 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r2], 16;
+                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r2], 0;
+                 @!%p2 bra L_BYTES;
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("fence.proxy.async.shared::cta;"), Ok(()));
+        let race = kernel("").expect_err("31 lanes read without a fence");
+        assert!(race.contains("fence.proxy.async"), "{race}");
+    }
+
+    /// Bytes may reach a phase before the arrival that announces them, once the phase before is known to have ended.
+    #[test]
+    fn bytes_may_come_before_they_are_announced() {
+        let kernel = |first: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 16;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 32;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 fence.proxy.async.shared::cta;
+                 bar.sync 0;
+                 {first}
+                 @!%p0 bra L_JOIN;
+                 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r2], [%r1];
+                 L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0;
+                 @!%p1 bra L_FIRST;
+                 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 16;
+                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 1;
+                 @!%p1 bra L_BYTES;
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        let arrive = "@%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        assert_eq!(kernel(&format!("{arrive} bar.sync 0;")), Ok(()));
+        let other = "setp.eq.u32 %p2, %r0, 0; @%p2 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        let early = kernel(other).expect_err("the first arrival may still be to come");
+        assert!(early.contains("before a wait has seen phase 1 end"), "{early}");
+    }
+
+    /// A lane that arrives does not speak for another lane of its warp that waits for the phase before.
+    #[test]
+    fn a_lane_that_arrives_may_leave_others_waiting() {
+        let kernel = |between: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.gt.u32 %p1, %r0, 31;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 bar.sync 0;
+                 @%p1 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 {between}
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("bar.warp.sync %r2;"), Ok(()));
+        let missed = kernel("").expect_err("the other 31 may poll after the next phase ended");
+        assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+    }
+
+    /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
+    /// of these adds to its descriptor.
+    #[test]
+    fn every_warp_of_a_group_is_compared_between_clusters() {
+        let kernel = |step: &str| {
+            let second = format!(
+                "mov.u32 %r5, %ctaid.x;
+                 {step}
+                 mul.lo.u32 %r6, %r6, %r5;
+                 cvt.u64.u32 %rd6, %r6;
+                 add.u64 %rd5, %rd2, %rd6;
+                 bar.sync 0;"
+            );
+            let fill = "st.shared.v4.f32 [%r3], {%f9, %f9, %f9, %f9};";
+            handwritten(2, wgmma_body(fill, "fence.proxy.async.shared::cta; bar.sync 0;", &second))
+        };
+        assert_eq!(kernel("mov.u32 %r6, 4;"), Ok(()));
+        assert!(kernel("shr.u32 %r6, %r0, 5;").is_err());
+    }
+
+    /// A sum into a result that nothing zeroed starts from what the cluster wrote there, all of it.
+    #[test]
+    fn a_reduction_starts_from_a_whole_float() {
+        let kernel = |before: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.f32 %f0, 0f3f800000;
+                 mov.f32 %f1, 0f00000000;
+                 mov.u16 %h0, 0;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 {before}
+                 red.global.add.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("st.global.f32 [%rd1], %f1;"), Ok(()));
+        assert_eq!(kernel("st.global.u16 [%rd1], %h0; st.global.u16 [%rd1+2], %h0;"), Ok(()));
+        for before in ["", "st.global.u16 [%rd1], %h0;", "st.global.u16 [%rd1+2], %h0;"] {
+            assert!(kernel(before).is_err_and(|why| why.contains("nothing zeroed")), "{before}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! A statement outside this vocabulary does not exist for Rime: [`parse_ptx_body`] rejects it, so an
 //! audit is a total match over [`PtxInst`] and never has to skip a line it does not understand. An
 //! opcode is accepted only where the typed instruction prints back to it exactly, so no modifier is
-//! ever dropped in passing. To emit a new instruction, add it here with its meaning in `machine.rs`.
+//! ever dropped in passing. To emit a new instruction, add it here with its meaning in `machine`.
 //!
 //! Instructions are generic over the register name `R`: emitters and printers use [`Reg`]; the
 //! executor lowers the same statements to dense register indices through [`PtxInst::map_regs`],
@@ -565,8 +565,10 @@ pub enum PtxInst<R = Reg> {
     CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
     CpAsyncWait { pending: u32 },
-    /// `cp.async.mbarrier.arrive.shared::cta.b64`: track prior `cp.async` ops onto `addr`.
-    CpAsyncMbarArrive { addr: Addr<R> },
+    /// `cp.async.mbarrier.arrive`: an arrival at `addr` once the `cp.async` copies the lane issued so far are done. The
+    /// arrivals the barrier waits for go up by one for it, unless it is `noinc`: only then does it bring the phase
+    /// closer to its end, and the barrier's count has to include it.
+    CpAsyncMbarArrive { addr: Addr<R>, noinc: bool },
     // --- Hopper -------------------------------------------------------------------------------
     WgmmaFence,
     WgmmaMma {
@@ -767,7 +769,9 @@ impl<R> PtxInst<R> {
             },
             Self::CpAsyncCommit => PtxInst::CpAsyncCommit,
             Self::CpAsyncWait { pending } => PtxInst::CpAsyncWait { pending: *pending },
-            Self::CpAsyncMbarArrive { addr } => PtxInst::CpAsyncMbarArrive { addr: addr.map(f) },
+            Self::CpAsyncMbarArrive { addr, noinc } => {
+                PtxInst::CpAsyncMbarArrive { addr: addr.map(f), noinc: *noinc }
+            }
             Self::WgmmaFence => PtxInst::WgmmaFence,
             Self::WgmmaMma { n, k, a_elem, b_elem, acc, a, b, flags } => {
                 let a = match a {
@@ -848,6 +852,71 @@ impl<R> PtxInst<R> {
             }
             Self::Bra { target } => PtxInst::Bra { target: target.clone() },
             Self::Ret => PtxInst::Ret,
+        }
+    }
+
+    /// The operands that need not be registers.
+    pub(crate) fn operands_mut(&mut self) -> Vec<&mut Operand<R>> {
+        use std::iter::once;
+        match self {
+            Self::Scalar { srcs, .. } => srcs.iter_mut().collect(),
+            Self::Load { addr, .. }
+            | Self::LdMatrix { addr, .. }
+            | Self::Tcgen05Ld { addr, .. }
+            | Self::Tcgen05St { addr, .. } => vec![&mut addr.base],
+            Self::Store { addr, src, .. } | Self::RedGlobalAddF32 { addr, src } => {
+                once(&mut addr.base).chain(src).collect()
+            }
+            Self::AtomSharedAddU32 { addr, src, .. } => vec![&mut addr.base, src],
+            Self::Shfl { lane, limit, mask, .. } => vec![lane, limit, mask],
+            Self::VoteBallot { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
+            Self::MmaSync { scales, .. } => {
+                let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
+                scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
+            }
+            Self::MbarInit { addr, arrivals } => vec![&mut addr.base, arrivals],
+            Self::CpAsyncMbarArrive { addr, .. } => vec![&mut addr.base],
+            Self::MbarArrive { addr, expect_tx, .. } => once(&mut addr.base).chain(expect_tx).collect(),
+            Self::MbarTryWait { addr, parity, .. } => vec![&mut addr.base, parity],
+            Self::MapaCluster { addr, cta, .. } => vec![addr, cta],
+            Self::TmaLoad { dst, coords, bar, .. } => {
+                once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).collect()
+            }
+            Self::CpAsync { dst, src, src_bytes } => {
+                [&mut dst.base, &mut src.base].into_iter().chain(src_bytes).collect()
+            }
+            Self::WgmmaMma { flags, .. } => flags.iter_mut().collect(),
+            Self::Tcgen05Alloc { dst, .. } | Self::Tcgen05Cp { dst, .. } => vec![&mut dst.base],
+            Self::Tcgen05Dealloc { base, .. } => vec![base],
+            Self::Tcgen05Mma { dst, scales, accumulate, .. } => {
+                let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
+                once(&mut dst.base).chain(scales.map(|scale| &mut scale.base)).chain(once(accumulate)).collect()
+            }
+            Self::Tcgen05Commit { bar, peers, .. } => once(&mut bar.base).chain(peers).collect(),
+            Self::ClcTryCancel { dst, bar, .. } => vec![&mut dst.base, &mut bar.base],
+            Self::Unpack { .. }
+            | Self::Pack { .. }
+            | Self::BarSync { .. }
+            | Self::ProxyFence
+            | Self::MbarInitFence
+            | Self::ClusterArrive
+            | Self::ClusterWait
+            | Self::CpAsyncCommit
+            | Self::CpAsyncWait { .. }
+            | Self::WgmmaFence
+            | Self::WgmmaCommit
+            | Self::WgmmaWait { .. }
+            | Self::SetMaxNReg { .. }
+            | Self::Tcgen05Relinquish { .. }
+            | Self::Tcgen05Fence { .. }
+            | Self::Tcgen05Wait { .. }
+            | Self::DependencyWait
+            | Self::LaunchDependents
+            | Self::NoUnroll
+            | Self::ClcIsCanceled { .. }
+            | Self::ClcFirstCtaid { .. }
+            | Self::Bra { .. }
+            | Self::Ret => Vec::new(),
         }
     }
 
@@ -982,7 +1051,8 @@ impl<R> PtxInst<R> {
             Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
-            Self::CpAsyncMbarArrive { .. } => "cp.async.mbarrier.arrive.shared::cta.b64".into(),
+            Self::CpAsyncMbarArrive { noinc: true, .. } => "cp.async.mbarrier.arrive.noinc.shared::cta.b64".into(),
+            Self::CpAsyncMbarArrive { noinc: false, .. } => "cp.async.mbarrier.arrive.shared::cta.b64".into(),
             Self::WgmmaFence => "wgmma.fence.sync.aligned".into(),
             Self::WgmmaMma { n, k, a_elem, b_elem, .. } => format!(
                 "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{}.{}",
@@ -1106,7 +1176,7 @@ impl<R: Display> Display for PtxInst<R> {
                 write!(f, " {dst}, {src}, 16, {bytes}")
             }
             Self::CpAsyncWait { pending } | Self::WgmmaWait { pending } => write!(f, " {pending}"),
-            Self::CpAsyncMbarArrive { addr } => write!(f, " {addr}"),
+            Self::CpAsyncMbarArrive { addr, .. } => write!(f, " {addr}"),
             Self::WgmmaMma { acc, a, b, flags, .. } => {
                 match a {
                     WgmmaA::Desc(desc) => write!(f, " {}, {desc}, {b}", Tuple(acc))?,
@@ -1611,7 +1681,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         (_, "cp.async.commit_group") => Some(PtxInst::CpAsyncCommit),
         (_, "cp.async.wait_group") => Some(PtxInst::CpAsyncWait { pending: args.count()? }),
         (_, "cp.async.mbarrier.arrive.shared::cta.b64") => {
-            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()? })
+            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()?, noinc: false })
+        }
+        (_, "cp.async.mbarrier.arrive.noinc.shared::cta.b64") => {
+            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()?, noinc: true })
         }
         (_, "cp.async.cg.shared.global") => {
             let (dst, src) = (args.addr()?, args.addr()?);

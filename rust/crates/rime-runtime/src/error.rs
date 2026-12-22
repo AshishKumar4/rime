@@ -55,6 +55,20 @@ pub enum RuntimeError {
     Violation(#[from] Violation),
     #[error("a value belongs to another step, or to a loop that has ended")]
     OutOfScope,
+    #[error(
+        "{0} cannot use an argument of its step, whose address changes: copy it to workspace first"
+    )]
+    ArgumentIn(&'static str),
+    #[error("a step takes {expected} arguments, not {got}")]
+    Arguments { expected: usize, got: usize },
+    #[error("argument {index} of a step is {expected:?}, not {got:?}")]
+    Argument {
+        index: usize,
+        expected: BufferContract,
+        got: BufferContract,
+    },
+    #[error("CUDA could not make the graph of this step when it first ran")]
+    Unbuilt,
     #[error("a step's loop was left unfinished")]
     UnfinishedLoop,
     #[error("a copy from {from:?} to {to:?}: the types or shapes differ")]

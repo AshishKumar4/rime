@@ -19,6 +19,10 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-highs` | Audited FFI boundary | Verus (66 proofs), C++17 `static_assert` | Static MIT HiGHS C-API solver wrapper; every solver output is untrusted and validated by `rime-algebra` |
 | `rime-fs` | Audited OS boundary | Verus (112 proofs), Miri, Spock | Root-anchored, handle-relative no-follow I/O, bounded reads, atomic rename publication, Windows DACL policy preservation |
 | `rime-py` | PyO3 `abi3-py312` bridge | Integration tests | Exposes compiled `_rime` to Python with zero CUDA or `jaxlib` linkage |
+| `rime-pjrt` | Safe core + audited `abi` | Miri on `abi`; damaged programs of every form; the host's results against JAX on XLA's CPU backend | Runs StableHLO programs behind the PJRT C API, so that JAX can use Rime as a device: reads MLIR bytecode and generic text, checks every operation, and has `rime-graph` order and place it |
+| `rime-pjrt-host` | One exported function | As above | The plugin whose device is the host, which computes each operation by its definition: a reference, not a fast way to run anything |
+| `rime-pjrt-cuda` | One exported function, and the promise that `rime-ptx`'s kernels do what their ABIs say; a workspace of its own | JAX programs on an emulated B200 against NumPy | The plugin whose devices are CUDA's: a program is one CUDA graph of `rime-runtime`, given its arguments and results each time it runs |
+| `rime-pjrt-client` | C, and bindings to it | Every struct of the API against a C compiler's layout | A PJRT client in C that checks a plugin the way its callers see it |
 | `rime-runtime` | Audited CUDA boundary, a workspace of its own | Tests on a stand-in driver and NCCL built from `cuda.h` and `nccl.h`, and numbers checked on an emulated B200; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops and NCCL collectives included, as one CUDA graph. Building it needs CUDA 13 headers |
 
 ## Code Generation (`rime-ptx::codegen`)
@@ -51,7 +55,9 @@ A kernel that waits for every copy right after issuing it is correct and slow, s
 
 `certify_kernel` refuses a kernel that breaks one, against the memory of the device it was planned for. Emitters written before the rules are listed in `ratchet::KNOWN_DEFECTS` by emitter, ISA family and rule. The list can only shrink: an unlisted defect fails emission, and a listed one that no kernel of the `ptxas` suite shows any more fails that suite. `prefetch` holds the loops that satisfy the rules: `emit_split_ring` for `tcgen05`, where one thread loads and another multiplies; `emit_shared_ring`, where all threads do both; and `emit_overlapped_ring`, where a step has two dependent products and the first of the next step runs beside the second of this one. A window shorter than the ring bounds the loop, and the kernel then has no stage and no refill that the loop could not reach.
 
-On one thread of a GitHub-hosted runner, an audit of the unit tests' kernels takes about 0.1 s at the median and at most 1.3 s for nine in ten. Attention takes up to 4 s, and the slowest, the recurrence backward step at 128 by 128, 5 to 7 s.
+The executor runs a warp at a time: a register is a row of 32 lanes, and who touched shared memory is kept by pages of 64 words. Clusters that take the same branches, touch the same shared memory and synchronize alike run as one, which is checked at every step; one that does anything else runs on its own, on a thread of its own where there is one. Neither which threads there are nor what they run changes a verdict or its text.
+
+On a GitHub-hosted runner with four cores, the audits of the 443 kernels of the unit tests take 15 to 18 s together. The slowest is the backward Sinkhorn row kernel with 20 iterations over 8 streams, at 0.9 to 1 s, nearly all of it one cluster; the next take 0.2 to 0.65 s.
 
 ## Verification Layers
 
@@ -59,7 +65,7 @@ CI runs clippy, the workspace tests (which assemble every kernel family with the
 
 1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract the functions listed in `rust/lean/Generated/<Crate>/charon-args` from `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla`. `Rime.Audit` lists every guarantee and checks each with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
 2. **Unbounded SMT proofs in Verus (`tools/verus.sh`).** Five harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`, `rime_remat_live`) directly include production Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins every harness source file and the 78 functions that must be verified; they discharge 361 proof obligations over 12 audited `external_body` primitives and 0 `assume_specification` entries.
-3. **UB detection (`tools/miri.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
+3. **UB detection (`tools/miri.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, `rime-fs`, and the C API of `rime-pjrt`.
 4. **Bounded model checking (`tools/kani.sh`).** Kani harnesses check bounded framing and arithmetic invariants in the compiler crates and `rime-ffi`, every input within their bounds tried.
 
 One more is run by hand, and no workflow enforces it: Spock state-machine models with syscall trace replay for multi-process atomic publish, cache locking, and crash-mid-write recovery (`rust/spock/`).
@@ -82,7 +88,35 @@ In Stage 5, `librime_xla.a` links directly into XLA:GPU through two narrow seams
 
 Stage 6 extends the same verified core into a standalone GPU compiler and runtime for engineers and AI agents without requiring XLA:
 
-1. **Graph frontend (`rime-ir` / StableHLO ingestion).** Parse StableHLO or direct Rust/Python `RegionBuilder` graphs into canonical `rime-canon` DAGs with explicit shape, dtype, layout, and sharding contracts.
+1. **Graph frontend (`rime-pjrt`).** Built: a PJRT plugin that reads StableHLO as JAX hands it over, checks it, and runs it on the host or, where Rime has kernels for all of it, on a CUDA device. See [PJRT plugin](#pjrt-plugin). Not built: `rime-canon` graphs from it, and programs for more than one device.
 2. **Verified optimization and memory planning.** Run `rime-algebra` e-graph saturation, `rime-facts` roofline pricing, and Lean-checked MILP extraction (`validate::choice`, `validate::optimal`), followed by a verified whole-graph buffer liveness and static memory planner that replaces XLA's `BufferAssignment`.
 3. **Schedule and code generation.** Lower fused regions through Stage 3 `rime-schedule` (deadlock-free async/TMA/tcgen05 rings) and Stage 4 `rime-ptx` into verified PTX/CUBIN bundles (`.rimekb`) validated on `nvgpu-lean` before hardware runs.
-4. **Standalone execution runtime (`rime-runtime`).** Built: load a verified `.rimekb` image or emitted PTX, launch it with the grid, parameters and tensor maps `FormalKernelAbi::eval_launch` derives, on streams it opens or borrows from another runtime, and run a step of launches, copies, loops and collectives as one CUDA graph that `rime-graph` ordered and packed. Ranks compare their collectives before NCCL is asked for any. It loads `libcuda.so.1` and `libnccl.so.2` when first used and links to neither, but building it needs CUDA 13 headers. Not built: a step made from a compiled graph rather than written by hand, sends between two ranks, and collectives that overlap each other. It has not run on a physical GPU, or with the real NCCL.
+4. **Standalone execution runtime (`rime-runtime`).** Built: load a verified `.rimekb` image or emitted PTX, launch it with the grid, parameters and tensor maps `FormalKernelAbi::eval_launch` derives, on streams it opens or borrows from another runtime, and run a step of launches, copies, loops and collectives as one CUDA graph that `rime-graph` ordered and packed. Ranks compare their collectives before NCCL is asked for any. It loads `libcuda.so.1` and `libnccl.so.2` when first used and links to neither, but building it needs CUDA 13 headers. Not built: sends between two ranks, and collectives that overlap each other. It has not run on a physical GPU, or with the real NCCL.
+
+### PJRT plugin
+
+JAX finds a plugin by its path, and then compiles and runs on it as on any device:
+
+```sh
+cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release
+PJRT_NAMES_AND_LIBRARY_PATHS=rime_host:<target>/release/librime_pjrt_host.so JAX_PLATFORMS=rime_host python train.py
+```
+
+A program is read from MLIR bytecode, with StableHLO as VHLO of any version from 0.9.0 to 1.27.3 or as itself, or from MLIR text in the generic form (`mlir-opt --mlir-print-op-generic`). The short forms of dialects are refused. Every operation is typed and its attributes and shapes checked before anything else, so what runs it can rely on them. What the plugin does not support is refused when a program is compiled, all of it by name. That includes programs for more than one replica or partition, extents that are not fixed, and products that name the types to compute in.
+
+`rime-graph` then finds which operations need their order and packs what only they see, and its checker accepts the plan before anything runs by it.
+
+The plugin for CUDA devices is built in its own workspace, with `CUDA_TOOLKIT_PATH` naming a CUDA 13 toolkit:
+
+```sh
+cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release
+PJRT_NAMES_AND_LIBRARY_PATHS=rime_cuda:<target>/release/librime_pjrt_cuda.so JAX_PLATFORMS=rime_cuda python run.py
+```
+
+It keeps the composites `rime-xla` plans, and products of two BF16 matrices, as kernels, and refuses a program that has anything else, naming each operation and why a composite has no kernel. So it runs steps written for Rime's kernels, not any JAX program. The driver assembles the kernels. Programs of a device run in the order they are started, without the host waiting for them. The devices have to be alike, since a program is compiled for one kind.
+
+- A result takes over its argument's memory where the program asks for that and nothing else needs the argument. JAX asks only on platforms it knows by name: append the plugin's name to `jax._src.interpreters.mlir._platforms_with_donation`.
+- Buffers never share memory with the host, so a frontend always copies.
+- On the host, floats are computed in 64 bits and rounded once. Everything is where the plan puts it, in memory that held other values, and operations run last to first as far as their waits allow, so a wrong plan gives wrong results there too.
+
+The API is version 0.120, from openxla/xla at `2c6e89b2`. A caller whose arguments, or the structs they point to, are shorter than that version's is refused, but for the options of a run, which may end early. One with longer ones is not refused.

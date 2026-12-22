@@ -16,12 +16,13 @@ use rime_ptx::codegen::gemm::{
     emit_chained_gemm_ptx_with_facts, emit_gemm_hook_epilogue_ptx,
     emit_gemm_hook_epilogue_vjp_ptx, emit_syrk_ptx_with_facts,
 };
-use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
+use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
+    AttrMap, PlanCursor, check_compile_target, check_plan_target,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
     io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, planned_emission,
     positive_u32_dim, wire_dtype_to_io_dtype,
@@ -30,7 +31,7 @@ use crate::stage4_bridge::{
 use crate::stage4_gemm::{
     epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8, output_dtype_to_u8,
 };
-use crate::wire::{CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest};
+use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for Stage 5.4 specialized GEMM plans (`"RXE4"`).
@@ -336,7 +337,7 @@ impl Stage4GemmExtPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let generated = match &self.kind {
             Stage4GemmExtKind::HookEpilogue {
@@ -445,7 +446,7 @@ impl Stage4GemmExtPlan {
             )
             .map_err(emit_reason)?,
         };
-        Ok(EmittedStage4Kernel::from_generated(generated))
+        Ok(generated)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -1053,7 +1054,7 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
 
 pub fn compile_stage4_gemm_ext_kernel(
     req: &CompileKernelRequest,
-) -> Result<CompileKernelResponse, XlaError> {
+) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4GemmExtPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
     let emitted = plan

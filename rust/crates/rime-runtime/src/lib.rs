@@ -65,5 +65,5 @@ pub use graph::{Graph, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
 pub use step::{Step, Value};
-pub use stream::Stream;
+pub use stream::{Marker, Stream};
 pub use tensor::Tensor;

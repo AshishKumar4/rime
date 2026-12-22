@@ -146,7 +146,7 @@ pub(crate) fn contract(
     let mut contract = BufferContract {
         dtype,
         rank: dims.len() as u8,
-        dims: [0; 4],
+        dims: Default::default(),
     };
     if dims.is_empty() || dims.contains(&0) {
         return Err(shape());

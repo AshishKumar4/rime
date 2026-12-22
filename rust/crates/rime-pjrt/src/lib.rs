@@ -1,0 +1,36 @@
+#![deny(unsafe_code)]
+//! Runs StableHLO programs through the PJRT C API, so that JAX and other frontends can use Rime as a device.
+//!
+//! A program goes through these steps, each a module:
+//!
+//! 1. [`read`] turns MLIR bytecode or text into a tree of operations.
+//! 2. [`program`] gives each operation its meaning and checks its shapes.
+//! 3. [`compile`] writes out calls, finds kernels for what Rime has them for, and has [`rime_graph`] order the
+//!    operations and place what they compute.
+//! 4. A [`Backend`] runs the plan: [`host`] here, by the definition of each operation ([`eval`]).
+//!
+//! [`client`] is a PJRT client in safe Rust. [`abi`] is the only unsafe part: it turns the C API's arguments into
+//! calls of the client and back, and does nothing else.
+
+// Constants keep the names C has for them.
+#[allow(unsafe_code, non_upper_case_globals)]
+mod abi;
+pub mod client;
+pub mod compile;
+mod error;
+mod eval;
+mod fingerprint;
+#[cfg(test)]
+mod fixtures;
+pub mod host;
+pub mod kernel;
+mod number;
+pub mod options;
+pub mod program;
+mod read;
+pub mod sharding;
+
+pub use abi::{Api, Plugin, Value, api, layout};
+pub use client::Backend;
+pub use error::{Code, Error};
+pub use number::Element;

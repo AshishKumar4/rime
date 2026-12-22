@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   runtime:
-    name: Build and test rime-runtime against CUDA 13.4
+    name: Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -35,7 +35,7 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock') }}
+          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
 
       # The wheels share one directory, nvidia/cu13, laid out as a toolkit.
       - name: Install CUDA 13.4 headers, ptxas, NCCL and libclang
@@ -73,3 +73,17 @@ jobs:
           . nvgpu-lean/env.sh
           cd "$GITHUB_WORKSPACE"
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --locked --test numerics
+
+      - name: Run JAX on the PJRT plugin for CUDA, on the emulated B200
+        run: |
+          set -euo pipefail
+          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --all-targets --locked -- -D warnings
+          sh tools/rust_toolchain.sh cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked
+          python3 -m venv "$RUNNER_TEMP/jax"
+          "$RUNNER_TEMP/jax/bin/pip" install --quiet jax==0.12.2 jaxlib==0.12.2
+          target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          export NVGPU_LEAN_GPU=b200
+          . "$RUNNER_TEMP/nvgpu-lean/env.sh"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
+          PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
+            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py

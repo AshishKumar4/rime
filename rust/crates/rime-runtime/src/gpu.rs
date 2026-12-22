@@ -159,7 +159,8 @@ impl Gpu {
     /// fit together. Where they do not, or where a rank has failed by itself until then, every rank gets an
     /// error and none waits for another. Once they agree, each has NCCL make its collectives ready, in which
     /// they wait for each other. A rank on which CUDA or NCCL then fails, or `exchange`, tells the others if it
-    /// can, but some may wait in NCCL for good.
+    /// can, but some may wait in NCCL for good. The graph of a step with arguments is built only at its first replay,
+    /// so what fails there is not told.
     ///
     /// `exchange` gives some bytes to every other rank and returns what each rank gave, by its number, its own
     /// included. It is called up to twice.

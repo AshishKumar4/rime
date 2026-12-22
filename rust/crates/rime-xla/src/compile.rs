@@ -10,6 +10,8 @@ use std::path::Path;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
+use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::tma::BufferContract;
 use rime_ptx::ptxas::assemble_ptx;
 
 use crate::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, compile_stage4_family_kernel};
@@ -22,8 +24,33 @@ use crate::wire::{
 };
 use crate::XlaError;
 
+/// A kernel compiled for finalized tensors.
+#[derive(Debug, Clone)]
+pub struct CompiledKernel {
+    /// Its code and how XLA launches it on those tensors.
+    pub response: CompileKernelResponse,
+    /// What a runtime of Rime's own launches.
+    pub emitted: EmittedKernel,
+}
+
+/// A kernel with the ABI its launches follow, on any tensors that ABI accepts.
+#[derive(Debug, Clone)]
+pub struct EmittedKernel {
+    pub kernel: GeneratedKernel,
+    /// The tensors it was compiled for, as the ABI sees them.
+    pub args: Vec<BufferContract>,
+    pub rets: Vec<BufferContract>,
+    /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
+    pub scalars: Vec<u32>,
+}
+
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
+    compile_kernel_with_abi(req).map(|compiled| compiled.response)
+}
+
+/// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
+pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     if req.backend_config.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         return compile_rows_kernel(req);
     }
