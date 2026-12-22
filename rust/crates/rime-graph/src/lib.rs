@@ -17,8 +17,9 @@
 //! out. It is what a caller should trust: run it on every plan before using it.
 //! `rust/lean/Rime/Graph` proves in Lean 4 that it accepts exactly the right plans, and what one guarantees.
 //!
-//! Where a step runs on several devices, [`agree()`] decides from the [`Schedule`] of collectives of each
-//! whether all of them get to its end.
+//! Where a step runs on several devices, [`agree()`] checks that the [`Schedule`]s of collectives of all fit together.
+//! Lean 4 proves there that ranks it accepts never get stuck: whatever order they go in, all are done or some rank can
+//! go on. It takes for granted that loops end, and refuses some ranks that would not get stuck.
 
 mod bound;
 mod certificate;
