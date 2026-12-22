@@ -347,6 +347,7 @@ spelled! {
         SetpLtU32 = "setp.lt.u32",
         SetpNeU32 = "setp.ne.u32",
         SetpEqU64 = "setp.eq.u64",
+        SetpLtU64 = "setp.lt.u64",
         ShfRB32 = "shf.r.clamp.b32",
         ShlB32 = "shl.b32",
         ShlB64 = "shl.b64",
@@ -431,6 +432,7 @@ impl ScalarOp {
                 | Self::SetpLtU32
                 | Self::SetpNeU32
                 | Self::SetpEqU64
+                | Self::SetpLtU64
         )
     }
 }

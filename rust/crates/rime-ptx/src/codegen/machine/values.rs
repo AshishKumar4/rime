@@ -137,6 +137,7 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::SetpLtU32 => (a32 < b32).into(),
         ScalarOp::SetpNeU32 => (a32 != b32).into(),
         ScalarOp::SetpEqU64 => (a == b).into(),
+        ScalarOp::SetpLtU64 => (a < b).into(),
         ScalarOp::ShlB32 => a32.checked_shl(b32).unwrap_or(0).into(),
         ScalarOp::ShlB64 => a.checked_shl(b32).unwrap_or(0),
         ScalarOp::ShfRB32 => {
