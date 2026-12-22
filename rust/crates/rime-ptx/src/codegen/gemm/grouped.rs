@@ -33,7 +33,6 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
@@ -731,7 +730,7 @@ fn build_gmm_hopper(
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
     let full_arrivals =
-        staging.loaded_arrivals(tx_bytes > 0) + if a_copied { SETTLE_THREADS } else { 0 };
+        staging.loaded_arrivals(tx_bytes > 0) + if a_copied { 2 * SETTLE_THREADS } else { 0 };
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
@@ -904,7 +903,7 @@ fn build_gmm_hopper(
                 // The tensor cores have read this stage; what follows writes it.
                 body.push("fence.proxy.async.shared::cta;".into());
                 body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-                emit_stage_rowmajor_tile_to_smem_aligned(
+                emit_stage_rowmajor_tile_to_smem(
                     body,
                     req.dtype,
                     tile_m,
@@ -924,8 +923,11 @@ fn build_gmm_hopper(
                     true,
                     "HGA",
                 );
-                // Arrives when this thread's copies are there, so that it need not wait for them.
+                // Arrives when this thread's copies are there, so that it need not wait for them, and once for what it
+                // wrote itself.
                 body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
+                body.push("fence.proxy.async.shared::cta;".into());
+                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
             }
             if !staging.is_empty() {
                 staging.emit_settle(body, "%r_sbase", "%r_tid");
@@ -1367,7 +1369,8 @@ fn build_gmm_mma_sync(
     body.push(format!("add.u32 %r_bars, %r_smem, {bar_off};"));
     if w_uses_tma {
         let ebar_off = bar_off + stages * 8;
-        let full_arrivals: u32 = if a_uses_tma { 1 } else { 65 };
+        // TMA's, and two of each thread that copies gathered rows: for its copies, and for what it wrote itself.
+        let full_arrivals: u32 = if a_uses_tma { 1 } else { 1 + 2 * 64 };
         body.push(format!("add.u32 %r_ebars, %r_smem, {ebar_off};"));
         body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
         body.push("@!%p_t0 bra L_MBAR_DONE;".into());
@@ -2004,7 +2007,7 @@ fn build_gmm_mma_sync(
             body.push("@!%p_wait bra L_A_SPIN_E;".into());
             body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {stage_stride}, %r_smem;"));
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_rowmajor_tile_to_smem_aligned(
+            emit_stage_rowmajor_tile_to_smem(
                 &mut body,
                 req.dtype,
                 tile_m,
@@ -2026,6 +2029,7 @@ fn build_gmm_mma_sync(
             );
             body.push("add.u32 %r_pbar, %r_bars, %r_boff;".into());
             body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];".into());
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pbar];".into());
             body.push("add.u32 %r_stage, %r_stage, 1;".into());
             body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
             body.push("@%p_wrap mov.u32 %r_stage, 0;".into());

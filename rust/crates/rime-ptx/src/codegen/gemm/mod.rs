@@ -5170,7 +5170,7 @@ mod tests {
         }
 
         // 3. Partial vector-wave witness: BF16 unpaired K=192 (`128 + 64`) all ones MUST return
-        //    exact 192.0 (never 256.0 double-counting 128..191) for both `splits=1` and `splits=2`.
+        //    exact 192.0 (never 256.0 double-counting 128..191), wherever X and W start.
         {
             let (m192, n192, k192) = (2usize, 16usize, 192usize);
             let ones_x = vec![1.0f32; m192 * k192];
@@ -5190,25 +5190,31 @@ mod tests {
                 requested_splits: 1,
             })
             .unwrap();
-            let res_192 = run_ptx_grid_3d(
-                &k_192_sp1.ptx_text,
-                [m192 as u32, 1, 1],
-                k_192_sp1.threads_per_block,
-                0,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_out", ParamVal::Buf(2)),
-                    ("p_m_src", ParamVal::U32(m192 as u32)),
-                    ("p_m_out", ParamVal::U32(m192 as u32)),
-                    ("p_n", ParamVal::U32(n192 as u32)),
-                    ("p_k", ParamVal::U32(k192 as u32)),
-                    ("p_groups", ParamVal::U32(1)),
-                ],
-                vec![bf16_bytes(&ones_x), bf16_bytes(&ones_w), vec![0u8; m192 * n192 * 4]],
-            );
-            for (idx, &v) in read_f32s(&res_192.buffers[2]).iter().enumerate() {
-                assert_eq!(v, 192.0, "BF16 unpaired K=192 sp1 mismatch at {idx}: got {v}");
+            for (x_at, w_at) in [(0, 0), (2, 0), (0, 2)] {
+                let res_192 = run_ptx_grid_3d(
+                    &k_192_sp1.ptx_text,
+                    [m192 as u32, 1, 1],
+                    k_192_sp1.threads_per_block,
+                    0,
+                    &[
+                        ("p_x", ParamVal::BufFrom(0, x_at)),
+                        ("p_w", ParamVal::BufFrom(1, w_at)),
+                        ("p_out", ParamVal::Buf(2)),
+                        ("p_m_src", ParamVal::U32(m192 as u32)),
+                        ("p_m_out", ParamVal::U32(m192 as u32)),
+                        ("p_n", ParamVal::U32(n192 as u32)),
+                        ("p_k", ParamVal::U32(k192 as u32)),
+                        ("p_groups", ParamVal::U32(1)),
+                    ],
+                    vec![
+                        [vec![0xFF; x_at], bf16_bytes(&ones_x)].concat(),
+                        [vec![0xFF; w_at], bf16_bytes(&ones_w)].concat(),
+                        vec![0u8; m192 * n192 * 4],
+                    ],
+                );
+                for (idx, &v) in read_f32s(&res_192.buffers[2]).iter().enumerate() {
+                    assert_eq!(v, 192.0, "BF16 unpaired K=192 from {x_at}, {w_at} at {idx}: got {v}");
+                }
             }
         }
 

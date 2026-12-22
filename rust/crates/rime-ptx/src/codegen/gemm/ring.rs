@@ -26,7 +26,6 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem_aligned,
     emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
     epilogue_side_elem_bytes, tcgen05_sfb_panel_chunks,
 };
@@ -1186,9 +1185,9 @@ fn build_ws_tcgen05_kernel(
 
     // Warps 6..7: a thread arrives once its own copies are there, and once for what it wrote itself. Where all they do
     // is write scales, a lane of each arrives for its warp.
-    let aux_writes = !staging.is_empty() || (a_copied && is_block_scaled_in);
-    let aux_arrivals = if a_copied || aux_writes {
-        SETTLE_THREADS * (u32::from(a_copied) + u32::from(aux_writes))
+    let aux_writes = !staging.is_empty() || a_copied;
+    let aux_arrivals = if aux_writes {
+        SETTLE_THREADS * (1 + u32::from(a_copied))
     } else if has_aux_stager {
         2
     } else {
@@ -1718,7 +1717,7 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_rowmajor_tile_to_smem_aligned(
+            emit_stage_rowmajor_tile_to_smem(
                 &mut body,
                 req.dtype,
                 local_m,
@@ -1793,19 +1792,15 @@ fn build_ws_tcgen05_kernel(
                 body.push("@%p_v bra L_WS_SF_SLOT;".into());
             }
         }
-        if a_copied || aux_writes {
-            if aux_writes {
-                body.push("fence.proxy.async.shared::cta;".into());
-            }
+        if aux_writes {
+            body.push("fence.proxy.async.shared::cta;".into());
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             if a_copied {
                 // Arrives when this thread's copies are there, so that it need not wait for them.
                 body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
             }
-            if aux_writes {
-                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-            }
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
         } else {
             body.push("fence.proxy.async.shared::cta;".into());
             body.push("bar.warp.sync 0xffffffff;".into());
