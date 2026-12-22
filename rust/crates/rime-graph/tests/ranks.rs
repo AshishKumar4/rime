@@ -651,4 +651,7 @@ fn the_last_writer_is_found_by_the_bytes_it_writes() {
     assert_eq!(last_writer(&program, 4, 0), Some(3));
     assert_eq!(last_writer(&program, 1, 1), Some(0));
     assert_eq!(last_writer(&program, 2, 2), None);
+    // Of more operations than there are, and of no tensor.
+    assert_eq!(last_writer(&program, 9, 1), Some(3));
+    assert_eq!(last_writer(&program, 4, 3), None);
 }

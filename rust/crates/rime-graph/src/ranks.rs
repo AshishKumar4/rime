@@ -82,8 +82,8 @@ pub enum Turns {
 pub enum Disagreement {
     /// `event` of `rank` makes no sense, whatever the other ranks do.
     Malformed { rank: usize, event: usize },
-    /// `rank` cannot get past `event`. It needs `other` there, and that is at its own event `at`, another one,
-    /// or past its last.
+    /// `rank` cannot go on from `event`. It needs `other` there, which does not come to the same one: it is at
+    /// its own event `at`, or past its last.
     Stuck {
         rank: usize,
         event: usize,
@@ -107,7 +107,7 @@ impl std::fmt::Display for Disagreement {
                 at,
             } => write!(
                 f,
-                "rank {rank} would wait forever at its event {event} for rank {other}, which is at its event {at}"
+                "rank {rank} cannot go on from its event {event}: rank {other} does not come to the same one, but is at its event {at}"
             ),
         }
     }
@@ -119,11 +119,13 @@ impl std::fmt::Display for Disagreement {
 /// in the same loop. A loop starts once every rank in it has come to one of as many turns, and each turn ends
 /// likewise. In a loop with a rank are its partners, the ranks its collectives there are among, and theirs.
 ///
-/// Ranks wait for nothing else. So where all events happen no rank ever waits forever, however long anything
-/// takes. Where one cannot, it is because of an order that differs, a rank that is not there, or ranks that
-/// each wait for the next.
+/// Ranks wait for nothing else that this can see. So where all events happen, no rank waits forever for
+/// another, however long anything takes, as long as what each does by itself ends, its loops too. Where one
+/// cannot happen, it is because of an order that differs, a rank that is not there, or ranks that each wait
+/// for the next.
 ///
-/// Loops are gone through once. Their ranks take the same turns, and a turn is the same each time.
+/// Loops are gone through once. Their ranks take the same turns, and a turn is the same each time. Ranks whose
+/// loops are written differently are refused, though they may come to the same in the end.
 pub fn agree(schedules: &[Schedule]) -> Result<(), Disagreement> {
     let mut loops = Vec::new();
     let mut rank = 0usize;
@@ -576,9 +578,10 @@ fn finished(schedules: &[Schedule], ranks: &Ranks, state: &State) -> Result<(), 
     Ok(())
 }
 
-/// The last operation of `program` before operation `before` that may write a byte of `tensor`.
+/// The last operation of `program` before operation `before` that may write a byte of `tensor`, if there is
+/// such a tensor and such an operation.
 pub fn last_writer(program: &Program, before: usize, tensor: usize) -> Option<usize> {
-    let mut op = before;
+    let mut op = before.min(program.ops.len());
     while op > 0 {
         op -= 1;
         if writes(program, op, tensor) {
@@ -589,15 +592,11 @@ pub fn last_writer(program: &Program, before: usize, tensor: usize) -> Option<us
 }
 
 fn writes(program: &Program, op: usize, tensor: usize) -> bool {
-    let accesses = &program.ops[op];
-    let mut i = 0usize;
-    while i < accesses.len() {
-        if accesses[i].writes() && same_bytes(&program.tensors, accesses[i].tensor, tensor) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    let tensors = &program.tensors;
+    program.ops[op].iter().any(|access| {
+        let known = tensor < tensors.len() && access.tensor < tensors.len();
+        known && access.writes() && same_bytes(tensors, access.tensor, tensor)
+    })
 }
 
 impl Schedule {
