@@ -1895,7 +1895,7 @@ impl<'a> Machine<'a> {
         self.issued
             .entry((comp, barrier.phases))
             .and_modify(|(_, known)| join(known, &arriving.sync))
-            .or_insert_with(|| (self.pc, arriving.sync));
+            .or_insert_with(|| (self.pc as usize, arriving.sync));
         self.completions += 1;
         self.coverage.phases = self.coverage.phases.max(barrier.phases);
         Ok(())

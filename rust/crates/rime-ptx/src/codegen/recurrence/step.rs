@@ -232,7 +232,7 @@ fn emit_recurrence_step_core(
         params.push(PtxParam { name: "p_active".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::Pred) | dtype_bit(BufferDType::U8),
+            dtype_mask: dtype_bit(BufferDType::U8),
             rank: Some(1),
             dims: [eq_b, d_any, d_any, d_any, DimConstraint::AnyPos],
             same_dtype_as_arg: None,

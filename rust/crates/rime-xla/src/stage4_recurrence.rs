@@ -1657,7 +1657,7 @@ mod tests {
                 tensor(Dtype::F32, &[2, 4, 64, 64]),     // state_in
                 tensor(Dtype::F32, &[2, 4]),             // g
                 tensor(Dtype::F32, &[2, 4]),             // beta
-                tensor(Dtype::Pred, &[2]),               // active [B]
+                tensor(Dtype::U8, &[2]),                 // active [B]
             ],
             results: vec![
                 tensor(Dtype::Bf16, &[2, 4, 64]),        // out
