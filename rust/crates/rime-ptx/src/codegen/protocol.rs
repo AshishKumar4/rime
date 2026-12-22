@@ -1676,6 +1676,36 @@ mod tests {
         assert!(many.contains("counts at most"), "{many}");
     }
 
+    /// Threads that arrive again without having seen the phase end may end it in the place of others.
+    #[test]
+    fn an_arrival_comes_after_those_of_the_phase_before() {
+        let kernel = |wait: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 128;
+                 bar.sync 0;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 {wait}
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 L_SECOND: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 1;
+                 @!%p2 bra L_SECOND;
+                 mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        let first = "L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0; @!%p1 bra L_FIRST;";
+        assert_eq!(kernel(first), Ok(()));
+        assert_eq!(kernel("bar.sync 0;"), Ok(()));
+        let early = kernel("").expect_err("the first warps arrive twice before the last ones arrive");
+        assert!(early.contains("arrival"), "{early}");
+    }
+
     /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
     /// of these adds to its descriptor.
     #[test]
