@@ -1427,8 +1427,8 @@ fn build_blackwell_tcgen05_attn_kernel(
             // Every product that reads this stage is issued: it is free once they finish. Only a stage that loads again
             // is released, so no arrival comes after the CTA is done.
             body.extend([
-                format!("add.u32 %r_mma_a, %r_kv, {};", spec.stages * spec.block_kv),
-                "setp.lt.u32 %p_refill, %r_mma_a, %r_kv_end;".into(),
+                format!("add.u32 %r_kv_tok, %r_kv, {};", spec.stages * spec.block_kv),
+                "setp.lt.u32 %p_refill, %r_kv_tok, %r_kv_end;".into(),
                 "@!%p_refill bra L_MMA_STAGE_KEPT;".into(),
                 "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
                 format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
@@ -1923,9 +1923,6 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%r_qk_kv",
         "%r_qk_stage",
         "%r_qk_phase",
-        "%r_mma_col",
-        "%r_mma_a",
-        "%r_mma_out",
         "%r_q_addr",
         "%r_k_addr",
         "%r_v_addr",
@@ -1951,7 +1948,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]),
         PtxRegDecl::bank(PtxType::B32, "%r_p", chunks * p_chunk_cols + 1),
-        PtxRegDecl::named(PtxType::B32, &["%r_tmem", "%r_idesc_qk", "%r_idesc_pv", "%r_ballot"]),
+        // `tcgen05.mma` takes its tensor-memory addresses in `.b32` registers.
+        PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_tmem", "%r_idesc_qk", "%r_idesc_pv", "%r_ballot", "%r_mma_col", "%r_mma_a", "%r_mma_out"],
+        ),
         PtxRegDecl::named(PtxType::U32, &u32s),
         PtxRegDecl::named(PtxType::B64, &["%rd_desc_q", "%rd_desc_k", "%rd_desc_v"]),
         PtxRegDecl::named(
