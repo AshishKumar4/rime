@@ -4,7 +4,7 @@
 //! A statement outside this vocabulary does not exist for Rime: [`parse_ptx_body`] rejects it, so an
 //! audit is a total match over [`PtxInst`] and never has to skip a line it does not understand. An
 //! opcode is accepted only where the typed instruction prints back to it exactly, so no modifier is
-//! ever dropped in passing. To emit a new instruction, add it here with its meaning in `machine.rs`.
+//! ever dropped in passing. To emit a new instruction, add it here with its meaning in `machine`.
 //!
 //! Instructions are generic over the register name `R`: emitters and printers use [`Reg`]; the
 //! executor lowers the same statements to dense register indices through [`PtxInst::map_regs`],

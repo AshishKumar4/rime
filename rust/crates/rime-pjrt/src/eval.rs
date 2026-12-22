@@ -1,0 +1,627 @@
+//! What each operation computes, by StableHLO's definition, one element at a time.
+//!
+//! This is the reference that programs can be run against anywhere, not a fast way to run them. Floats are
+//! computed in 64 bits and rounded once, so sums, products, quotients and roots of narrower types come out as the
+//! nearest value there is.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::Error;
+use crate::number::{Class, Element, Number, fused};
+use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program, Shape, Unary, Value};
+
+/// A tensor's elements in row-major order.
+pub(crate) type Bytes = Rc<Vec<u8>>;
+
+/// `count` zero bytes, if there is memory for them.
+pub(crate) fn zeroed(count: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let reserved = bytes.try_reserve_exact(count);
+    reserved.map_err(|_| Error::exhausted(format!("no memory for a tensor of {count} bytes")))?;
+    bytes.resize(count, 0);
+    Ok(bytes)
+}
+
+/// The elements that `literal` holds of `shape`.
+pub(crate) fn literal(literal: &Literal, shape: &Shape) -> Result<Vec<u8>, Error> {
+    let mut bytes = zeroed(shape.bytes())?;
+    if literal.splat {
+        bytes.chunks_exact_mut(literal.bytes.len()).for_each(|element| element.copy_from_slice(&literal.bytes));
+    } else {
+        bytes.copy_from_slice(&literal.bytes);
+    }
+    Ok(bytes)
+}
+
+/// Computes one operation of `program`, with all that is in its bodies. `ins` has its operands, then what its bodies
+/// know as its captures.
+pub(crate) fn node(program: &Program, node: &Node, mut ins: Vec<Bytes>) -> Result<Vec<Bytes>, Error> {
+    let captured = ins.split_off(node.operands.len());
+    let around: HashMap<Value, Bytes> = node.captures.iter().copied().zip(captured).collect();
+    // Each body can use the values of those around it, which are the frames below its own.
+    let mut frames = Vec::new();
+    // What the last frame to end was for.
+    let mut done = match enter(program, node, ins)? {
+        Entered::Done(results) => return Ok(results),
+        Entered::Inside(frame) => {
+            frames.push(frame);
+            None
+        }
+    };
+    while let Some(frame) = frames.last_mut() {
+        let body = &program.bodies[frame.body];
+        if let Some(results) = done.take() {
+            frame.set(&body.nodes[frame.at].results, results);
+            frame.at += 1;
+        }
+        if let Some(node) = body.nodes.get(frame.at) {
+            match enter(program, node, get(&frames, &around, &node.operands)?)? {
+                Entered::Done(results) => done = Some(results),
+                Entered::Inside(frame) => frames.push(frame),
+            }
+            continue;
+        }
+        let results = get(&frames, &around, &body.results)?;
+        let Some(ended) = frames.pop() else {
+            break;
+        };
+        let next = match ended.then {
+            Then::Return => None,
+            Then::Repeat { condition, body } => {
+                let then = Then::Test { state: results.clone(), condition, body };
+                Some(Frame::new(program, condition, results.clone(), then))
+            }
+            Then::Test { state, condition, body } => {
+                if results.first().is_some_and(|pred| pred[0] != 0) {
+                    Some(Frame::new(program, body, state, Then::Repeat { condition, body }))
+                } else {
+                    done = Some(state);
+                    if frames.is_empty() {
+                        return Ok(done.unwrap_or_default());
+                    }
+                    continue;
+                }
+            }
+        };
+        match next {
+            Some(frame) => frames.push(frame),
+            None if frames.is_empty() => return Ok(results),
+            None => done = Some(results),
+        }
+    }
+    Err(Error::internal("a program ended without its results"))
+}
+
+/// A body being computed.
+struct Frame {
+    body: usize,
+    /// The operation to compute next, or whose own bodies are being computed.
+    at: usize,
+    values: HashMap<Value, Bytes>,
+    then: Then,
+}
+
+/// What becomes of a body's results.
+enum Then {
+    /// They are the results of the operation it belongs to.
+    Return,
+    /// They say whether to go on from `state`.
+    Test { state: Vec<Bytes>, condition: usize, body: usize },
+    /// They are the state to go on from, if there is reason to.
+    Repeat { condition: usize, body: usize },
+}
+
+impl Frame {
+    fn new(program: &Program, body: usize, args: Vec<Bytes>, then: Then) -> Self {
+        let mut frame = Self { body, at: 0, values: HashMap::new(), then };
+        frame.set(&program.bodies[body].args, args);
+        frame
+    }
+
+    fn set(&mut self, values: &[Value], to: Vec<Bytes>) {
+        self.values.extend(values.iter().copied().zip(to));
+    }
+}
+
+/// `values`, as the innermost of `frames` sees them.
+fn get(frames: &[Frame], around: &HashMap<Value, Bytes>, values: &[Value]) -> Result<Vec<Bytes>, Error> {
+    let find = |value: &Value| {
+        let inside = frames.iter().rev().find_map(|frame| frame.values.get(value));
+        inside.or_else(|| around.get(value)).cloned()
+    };
+    let found = values.iter().map(find).collect::<Option<_>>();
+    found.ok_or_else(|| Error::internal("a program uses a value that was not computed"))
+}
+
+enum Entered {
+    Done(Vec<Bytes>),
+    Inside(Frame),
+}
+
+fn enter(program: &Program, node: &Node, ins: Vec<Bytes>) -> Result<Entered, Error> {
+    let (body, args, then) = match &node.op {
+        Op::Call { function } | Op::Composite(Composite { function, .. }) => {
+            (program.functions[*function].body, ins, Then::Return)
+        }
+        Op::Case { bodies } => {
+            let of = &program.values[node.operands[0]];
+            let index = Number::read(of.element, &ins[0]).int();
+            let last = bodies.len() - 1;
+            let index = usize::try_from(index).map_or(last, |index| index.min(last));
+            (bodies[index], Vec::new(), Then::Return)
+        }
+        Op::While { condition, body } => {
+            (*condition, ins.clone(), Then::Test { state: ins, condition: *condition, body: *body })
+        }
+        _ => {
+            let shapes = |values: &[Value]| values.iter().map(|value| &program.values[*value]).collect::<Vec<_>>();
+            let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
+            let results = compute(program, &node.op, &shapes(&node.operands), &ins, &shapes(&node.results))?;
+            return Ok(Entered::Done(results.into_iter().map(Rc::new).collect()));
+        }
+    };
+    Ok(Entered::Inside(Frame::new(program, body, args, then)))
+}
+
+/// Computes an operation that has no bodies of its own but, perhaps, one to combine elements by.
+fn compute(
+    program: &Program,
+    op: &Op,
+    of: &[&Shape],
+    ins: &[&[u8]],
+    to: &[&Shape],
+) -> Result<Vec<Vec<u8>>, Error> {
+    if matches!(op, Op::Same) {
+        return Ok(ins.iter().map(|bytes| bytes.to_vec()).collect());
+    }
+    if let Op::Reduce { dims, body } = op {
+        return reduce(program, (dims, *body), of, ins, to);
+    }
+    let [to] = to else {
+        return Err(Error::internal("an operation has other results than it was read with"));
+    };
+    let mut out = zeroed(to.bytes())?;
+    let size = to.element.bytes();
+    let mut each = |val: &mut dyn FnMut(usize) -> Number| {
+        for (i, element) in out.chunks_exact_mut(size).enumerate() {
+            val(i).write(to.element, element);
+        }
+    };
+    // Element `i` of operand `n`, or its only one.
+    let get = |n: usize, i: usize| {
+        let bytes = of[n].element.bytes();
+        let i = if of[n].dims.is_empty() { 0 } else { i };
+        Number::read(of[n].element, &ins[n][i * bytes..])
+    };
+    match op {
+        Op::Constant(constant) => return Ok(vec![literal(constant, to)?]),
+        Op::Iota { dim } => {
+            let step: usize = to.dims[dim + 1..].iter().product::<u64>() as usize;
+            let count = to.dims[*dim] as usize;
+            each(&mut |i| Number::Int((i / step % count) as i64).convert(Element::S64, to.element));
+        }
+        Op::Unary(op) => each(&mut |i| unary(*op, of[0].element, get(0, i))),
+        Op::Binary(op) => each(&mut |i| binary(*op, of[0].element, get(0, i), get(1, i))),
+        Op::Compare(op) => {
+            each(&mut |i| Number::Int(compare(*op, of[0].element, get(0, i), get(1, i)).into()));
+        }
+        Op::Convert => each(&mut |i| get(0, i).convert(of[0].element, to.element)),
+        Op::Clamp => each(&mut |i| {
+            let least = binary(Binary::Maximum, to.element, get(1, i), get(0, i));
+            binary(Binary::Minimum, to.element, least, get(2, i))
+        }),
+        Op::Fma => each(&mut |i| fused(to.element, [0, 1, 2].map(|n| get(n, i)))),
+        Op::Select => {
+            for (i, element) in out.chunks_exact_mut(size).enumerate() {
+                let from = if get(0, i).int() != 0 { ins[1] } else { ins[2] };
+                element.copy_from_slice(&from[i * size..][..size]);
+            }
+        }
+        Op::Bitcast | Op::Reshape => out.copy_from_slice(ins[0]),
+        Op::Dot(dot) => dots(dot, of, ins, to, &mut out),
+        Op::Concatenate { dim } => {
+            let inner = size * to.dims[dim + 1..].iter().product::<u64>() as usize;
+            let mut filled = 0;
+            let whole = inner * to.dims[*dim] as usize;
+            for (shape, bytes) in of.iter().zip(ins) {
+                let part = inner * shape.dims[*dim] as usize;
+                if part > 0 {
+                    for (row, from) in out.chunks_exact_mut(whole).zip(bytes.chunks_exact(part)) {
+                        row[filled..filled + part].copy_from_slice(from);
+                    }
+                }
+                filled += part;
+            }
+        }
+        _ => moves(op, of, ins, to, &mut out)?,
+    }
+    Ok(vec![out])
+}
+
+/// Bytes between neighbours along each dimension of `shape`.
+fn strides(shape: &Shape) -> Vec<usize> {
+    let mut stride = shape.element.bytes();
+    let mut strides = vec![0; shape.dims.len()];
+    for (dim, size) in shape.dims.iter().enumerate().rev() {
+        strides[dim] = stride;
+        stride *= *size as usize;
+    }
+    strides
+}
+
+/// Calls `visit` with every index of a tensor of extents `dims`, in row-major order.
+fn indices(dims: &[u64], mut visit: impl FnMut(&[u64])) {
+    if dims.contains(&0) {
+        return;
+    }
+    let mut index = vec![0; dims.len()];
+    loop {
+        visit(&index);
+        let Some(dim) = (0..dims.len()).rev().find(|dim| index[*dim] + 1 < dims[*dim]) else {
+            return;
+        };
+        index[dim] += 1;
+        index[dim + 1..].fill(0);
+    }
+}
+
+fn offset(index: &[u64], strides: &[usize]) -> usize {
+    index.iter().zip(strides).map(|(at, stride)| *at as usize * stride).sum()
+}
+
+/// Operations that put elements elsewhere without changing them.
+fn moves(op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> Result<(), Error> {
+    let size = to.element.bytes();
+    let (from, into) = (strides(of[0]), strides(to));
+    // Where a slice of extents `dims` starts, moved so that all of it is inside.
+    let start = |first: usize, dims: &[u64]| -> Vec<u64> {
+        let starts = of[0].dims.iter().zip(dims).enumerate().map(|(dim, (size, dims))| {
+            let at = Number::read(of[first + dim].element, ins[first + dim]).int();
+            let at = if of[first + dim].element.class() == Class::Signed { at.max(0) } else { at };
+            (at as u64).min(size - dims)
+        });
+        starts.collect()
+    };
+    let mut copy = |from: usize, into: usize| out[into..into + size].copy_from_slice(&ins[0][from..from + size]);
+    match op {
+        Op::Broadcast { dims } => indices(&to.dims, |index| {
+            let source = dims.iter().zip(&of[0].dims).zip(&from);
+            let source = source.map(|((dim, size), stride)| if *size == 1 { 0 } else { index[*dim] as usize * stride });
+            copy(source.sum(), offset(index, &into));
+        }),
+        Op::Transpose { dims } => indices(&to.dims, |index| {
+            let source = dims.iter().zip(index).map(|(dim, at)| *at as usize * from[*dim]);
+            copy(source.sum(), offset(index, &into));
+        }),
+        Op::Slice { start, stride } => indices(&to.dims, |index| {
+            let source: Vec<u64> = index.iter().zip(start).zip(stride).map(|((at, start), by)| start + at * by).collect();
+            copy(offset(&source, &from), offset(index, &into));
+        }),
+        Op::Reverse { dims } => indices(&to.dims, |index| {
+            let mut source = index.to_vec();
+            dims.iter().for_each(|dim| source[*dim] = to.dims[*dim] - 1 - index[*dim]);
+            copy(offset(&source, &from), offset(index, &into));
+        }),
+        Op::DynamicSlice => {
+            let start = start(1, &to.dims);
+            indices(&to.dims, |index| {
+                copy(offset(&start, &from) + offset(index, &from), offset(index, &into));
+            });
+        }
+        Op::DynamicUpdateSlice => {
+            let start = start(2, &of[1].dims);
+            out.copy_from_slice(ins[0]);
+            let update = strides(of[1]);
+            indices(&of[1].dims, |index| {
+                let (source, target) = (offset(index, &update), offset(&start, &into) + offset(index, &into));
+                out[target..target + size].copy_from_slice(&ins[1][source..source + size]);
+            });
+        }
+        Op::Pad { low, interior } => {
+            out.chunks_exact_mut(size).for_each(|element| element.copy_from_slice(ins[1]));
+            indices(&of[0].dims, |index| {
+                let target = index.iter().zip(low).zip(interior).zip(&to.dims).map(|(((at, low), gap), size)| {
+                    let at = i128::from(*at) * (i128::from(*gap) + 1) + i128::from(*low);
+                    u64::try_from(at).ok().filter(|at| at < size)
+                });
+                if let Some(target) = target.collect::<Option<Vec<u64>>>() {
+                    let (source, target) = (offset(index, &from), offset(&target, &into));
+                    out[target..target + size].copy_from_slice(&ins[0][source..source + size]);
+                }
+            });
+        }
+        other => return Err(Error::internal(format!("{other:?} was to be computed as one operation"))),
+    }
+    Ok(())
+}
+
+fn dots(dot: &Dot, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) {
+    let (a, b) = (strides(of[0]), strides(of[1]));
+    let (a_free, b_free) = dot.free(of[0].dims.len(), of[1].dims.len());
+    let over: Vec<u64> = dot.contract.iter().map(|(dim, _)| of[0].dims[*dim]).collect();
+    let mut at = 0;
+    indices(&to.dims, |index| {
+        let (batch, rest) = index.split_at(dot.batch.len());
+        let (rows, columns) = rest.split_at(a_free.len());
+        let paired = |side: fn(&(usize, usize)) -> usize, strides: &[usize]| -> usize {
+            dot.batch.iter().zip(batch).map(|(pair, at)| *at as usize * strides[side(pair)]).sum()
+        };
+        let free = |dims: &[usize], index: &[u64], strides: &[usize]| -> usize {
+            dims.iter().zip(index).map(|(dim, at)| *at as usize * strides[*dim]).sum()
+        };
+        let a_at = paired(|pair| pair.0, &a) + free(&a_free, rows, &a);
+        let b_at = paired(|pair| pair.1, &b) + free(&b_free, columns, &b);
+        let mut sum = Number::Int(0).convert(Element::S32, to.element);
+        indices(&over, |index| {
+            let steps = || dot.contract.iter().zip(index);
+            let a_step: usize = steps().map(|((dim, _), at)| *at as usize * a[*dim]).sum();
+            let b_step: usize = steps().map(|((_, dim), at)| *at as usize * b[*dim]).sum();
+            let (x, y) = (&ins[0][a_at + a_step..], &ins[1][b_at + b_step..]);
+            let product = binary(
+                Binary::Multiply,
+                to.element,
+                Number::read(of[0].element, x),
+                Number::read(of[1].element, y),
+            );
+            sum = binary(Binary::Add, to.element, sum, product);
+        });
+        sum.write(to.element, &mut out[at..]);
+        at += to.element.bytes();
+    });
+}
+
+/// Combines the elements along `dims` with `body`, for all results at once: its scalars stand for vectors with an
+/// element for each.
+fn reduce(
+    program: &Program,
+    (dims, body): (&[usize], usize),
+    of: &[&Shape],
+    ins: &[&[u8]],
+    to: &[&Shape],
+) -> Result<Vec<Vec<u8>>, Error> {
+    let body = &program.bodies[body];
+    let count = to[0].count();
+    let shape = |value: &Value| Shape { element: program.values[*value].element, dims: vec![count as u64] };
+    let mut held = Vec::with_capacity(to.len());
+    for (to, start) in to.iter().zip(&ins[to.len()..]) {
+        held.push(literal(&Literal { bytes: start.to_vec(), splat: true }, to)?);
+    }
+    let input = of[0];
+    let kept: Vec<usize> = (0..input.dims.len()).filter(|dim| !dims.contains(dim)).collect();
+    let extents = |dims: &[usize]| -> Vec<u64> { dims.iter().map(|dim| input.dims[*dim]).collect() };
+    let mut failed = None;
+    indices(&extents(dims), |over| {
+        if failed.is_some() || count == 0 {
+            return;
+        }
+        let mut step = || -> Result<Vec<Vec<u8>>, Error> {
+            let mut args = std::mem::take(&mut held);
+            for (of, bytes) in of.iter().zip(&ins[..to.len()]) {
+                let (strides, size) = (strides(of), of.element.bytes());
+                let first: usize = dims.iter().zip(over).map(|(dim, at)| *at as usize * strides[*dim]).sum();
+                let mut elements = Vec::with_capacity(count * size);
+                indices(&extents(&kept), |index| {
+                    let at: usize = kept.iter().zip(index).map(|(dim, at)| *at as usize * strides[*dim]).sum();
+                    elements.extend_from_slice(&bytes[first + at..][..size]);
+                });
+                args.push(elements);
+            }
+            let mut values: HashMap<Value, Vec<u8>> = body.args.iter().copied().zip(args).collect();
+            for node in &body.nodes {
+                let (of, to): (Vec<Shape>, Vec<Shape>) =
+                    (node.operands.iter().map(shape).collect(), node.results.iter().map(shape).collect());
+                let ins: Vec<&[u8]> = node.operands.iter().map(|value| &values[value][..]).collect();
+                let op = match &node.op {
+                    Op::Constant(one) => &Op::Constant(Literal { bytes: one.bytes.clone(), splat: true }),
+                    op => op,
+                };
+                let results = compute(program, op, &of.iter().collect::<Vec<_>>(), &ins, &to.iter().collect::<Vec<_>>())?;
+                values.extend(node.results.iter().copied().zip(results));
+            }
+            Ok(body.results.iter().map(|value| values[value].clone()).collect())
+        };
+        match step() {
+            Ok(next) => held = next,
+            Err(why) => failed = Some(why),
+        }
+    });
+    failed.map_or(Ok(held), Err)
+}
+
+fn unary(op: Unary, of: Element, val: Number) -> Number {
+    let float = |f: fn(f64) -> f64| Number::Float(f(val.float()));
+    match (op, val) {
+        (Unary::Abs, Number::Complex(re, im)) => Number::Float(re.hypot(im)),
+        (Unary::Exp, Number::Complex(re, im)) => Number::Complex(re.exp() * im.cos(), re.exp() * im.sin()),
+        (Unary::Negate, Number::Complex(re, im)) => Number::Complex(-re, -im),
+        (Unary::Imag, val) => Number::Float(val.complex().1),
+        (Unary::Real, val) => Number::Float(val.complex().0),
+        (Unary::Abs, Number::Int(val)) => Number::Int(val.wrapping_abs()),
+        (Unary::Negate, Number::Int(val)) => Number::Int(val.wrapping_neg()),
+        (Unary::Sign, Number::Int(val)) => Number::Int(val.signum()),
+        (Unary::Not, val) => Number::Int(if of == Element::Pred { (val.int() == 0).into() } else { !val.int() }),
+        (Unary::Popcnt | Unary::LeadingZeros, val) => {
+            // As many bits as the type has: a negative number is held with more.
+            let ones = u64::MAX >> (64 - of.width());
+            let held = val.int() as u64 & ones;
+            Number::Int(match op {
+                Unary::Popcnt => held.count_ones(),
+                _ => held.leading_zeros() - ones.leading_zeros(),
+            }.into())
+        }
+        (Unary::IsFinite, val) => Number::Int(val.float().is_finite().into()),
+        (Unary::Abs, _) => float(f64::abs),
+        (Unary::Cbrt, _) => float(f64::cbrt),
+        (Unary::Ceil, _) => float(f64::ceil),
+        (Unary::Cosine, _) => float(f64::cos),
+        (Unary::Exp, _) => float(f64::exp),
+        (Unary::ExpMinusOne, _) => float(f64::exp_m1),
+        (Unary::Floor, _) => float(f64::floor),
+        (Unary::Log, _) => float(f64::ln),
+        (Unary::LogPlusOne, _) => float(f64::ln_1p),
+        (Unary::Logistic, _) => float(|val| 1.0 / (1.0 + (-val).exp())),
+        (Unary::Negate, _) => float(|val| -val),
+        (Unary::RoundAwayFromZero, _) => float(f64::round),
+        (Unary::RoundEven, _) => float(f64::round_ties_even),
+        (Unary::Rsqrt, _) => float(|val| 1.0 / val.sqrt()),
+        (Unary::Sign, _) => float(|val| if val == 0.0 || val.is_nan() { val } else { val.signum() }),
+        (Unary::Sine, _) => float(f64::sin),
+        (Unary::Sqrt, _) => float(f64::sqrt),
+        (Unary::Tan, _) => float(f64::tan),
+        (Unary::Tanh, _) => float(f64::tanh),
+    }
+}
+
+fn binary(op: Binary, of: Element, a: Number, b: Number) -> Number {
+    match (a, b) {
+        (Number::Int(a), Number::Int(b)) => Number::Int(match of.class() {
+            Class::Pred => match op {
+                Binary::Add | Binary::Or | Binary::Maximum => a | b,
+                Binary::Multiply | Binary::And | Binary::Minimum => a & b,
+                _ => a ^ b,
+            },
+            class => integers(op, class == Class::Unsigned, of, a, b),
+        }),
+        (Number::Complex(a, b), Number::Complex(c, d)) => match op {
+            Binary::Add => Number::Complex(a + c, b + d),
+            Binary::Subtract => Number::Complex(a - c, b - d),
+            Binary::Multiply => Number::Complex(a * c - b * d, a * d + b * c),
+            _ => {
+                let square = c * c + d * d;
+                Number::Complex((a * c + b * d) / square, (b * c - a * d) / square)
+            }
+        },
+        (a, b) => {
+            let (a, b) = (a.float(), b.float());
+            // No number is neither more nor less than another, and zero is more than its negative.
+            let larger = |a: f64, b: f64| if a > b || a == b && a.is_sign_positive() { a } else { b };
+            Number::Float(match op {
+                Binary::Add => a + b,
+                Binary::Subtract => a - b,
+                Binary::Multiply => a * b,
+                Binary::Divide => a / b,
+                Binary::Remainder => a % b,
+                Binary::Power => a.powf(b),
+                Binary::Atan2 => a.atan2(b),
+                Binary::Complex => return Number::Complex(a, b),
+                Binary::Maximum | Binary::Minimum if a.is_nan() || b.is_nan() => f64::NAN,
+                Binary::Maximum => larger(a, b),
+                _ => -larger(-a, -b),
+            })
+        }
+    }
+}
+
+/// Arithmetic that wraps; what divides by zero is all ones, and leaves all there was.
+fn integers(op: Binary, unsigned: bool, of: Element, a: i64, b: i64) -> i64 {
+    let bits = u64::from(of.width());
+    let shift = (b as u64) < bits;
+    match op {
+        Binary::Add => a.wrapping_add(b),
+        Binary::Subtract => a.wrapping_sub(b),
+        Binary::Multiply => a.wrapping_mul(b),
+        Binary::Divide if b == 0 => -1,
+        Binary::Remainder if b == 0 => a,
+        Binary::Divide if unsigned => (a as u64 / b as u64) as i64,
+        Binary::Remainder if unsigned => (a as u64 % b as u64) as i64,
+        Binary::Divide => a.wrapping_div(b),
+        Binary::Remainder => a.wrapping_rem(b),
+        Binary::Maximum if unsigned => (a as u64).max(b as u64) as i64,
+        Binary::Minimum if unsigned => (a as u64).min(b as u64) as i64,
+        Binary::Maximum => a.max(b),
+        Binary::Minimum => a.min(b),
+        Binary::Power if !unsigned && b < 0 => match a {
+            1 => 1,
+            -1 => 1 - 2 * (b & 1),
+            _ => 0,
+        },
+        Binary::Power => {
+            let (mut result, mut base, mut left) = (1i64, a, b as u64);
+            while left > 0 {
+                if left & 1 == 1 {
+                    result = result.wrapping_mul(base);
+                }
+                base = base.wrapping_mul(base);
+                left >>= 1;
+            }
+            result
+        }
+        Binary::ShiftLeft => if shift { a << b } else { 0 },
+        Binary::ShiftRightLogical => {
+            // A negative number is held with more bits than its type has.
+            let held = a as u64 & (u64::MAX >> (64 - bits));
+            if shift { (held >> b) as i64 } else { 0 }
+        }
+        Binary::ShiftRightArithmetic => {
+            let unused = 64 - bits;
+            (a << unused >> unused) >> b.clamp(0, 63).max(if shift { 0 } else { 63 })
+        }
+        Binary::And => a & b,
+        Binary::Or => a | b,
+        Binary::Xor => a ^ b,
+        // Only floats have these, which was checked when the program was read.
+        Binary::Atan2 | Binary::Complex => 0,
+    }
+}
+
+fn compare(op: Compare, of: Element, a: Number, b: Number) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let order = match (a, b) {
+        (Number::Int(a), Number::Int(b)) if of.class() == Class::Unsigned => Some((a as u64).cmp(&(b as u64))),
+        (Number::Int(a), Number::Int(b)) => Some(a.cmp(&b)),
+        (Number::Complex(..), _) => (a == b).then_some(Equal),
+        (a, b) => a.float().partial_cmp(&b.float()),
+    };
+    match op {
+        Compare::Eq => order == Some(Equal),
+        Compare::Ne => order != Some(Equal),
+        Compare::Ge => matches!(order, Some(Greater | Equal)),
+        Compare::Gt => order == Some(Greater),
+        Compare::Le => matches!(order, Some(Less | Equal)),
+        Compare::Lt => order == Some(Less),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Types of fewer bits than a byte wrap, shift and count as if they were bytes with the rest cut off.
+    #[test]
+    fn small_integers_have_only_their_own_bits() {
+        for (of, bits, signed) in
+            [(Element::S2, 2, true), (Element::U2, 2, false), (Element::S4, 4, true), (Element::U4, 4, false)]
+        {
+            let mask = (1i64 << bits) - 1;
+            // The same bits as a number with a sign, and as this type has them.
+            let sign = |val: i64| (val & mask) - if val >> (bits - 1) & 1 == 1 { mask + 1 } else { 0 };
+            let own = |val: i64| if signed { sign(val) } else { val & mask };
+            let stored = |val: Number| {
+                let mut byte = [0];
+                val.write(of, &mut byte);
+                Number::read(of, &byte).int()
+            };
+            for a in 0..=mask {
+                let one = |op| stored(unary(op, of, Number::Int(own(a))));
+                assert_eq!(one(Unary::Popcnt), own(a.count_ones().into()), "{of} {a}");
+                assert_eq!(one(Unary::LeadingZeros), own(i64::from(a.leading_zeros()) - 64 + bits), "{of} {a}");
+                assert_eq!(one(Unary::Not), own(!a), "{of} {a}");
+                assert_eq!(one(Unary::Negate), own(-a), "{of} {a}");
+                for b in 0..=mask {
+                    let two = |op| stored(binary(op, of, Number::Int(own(a)), Number::Int(own(b))));
+                    // A shift by a negative number is one by all bits.
+                    let by = if own(b) < 0 { bits } else { b.min(bits) };
+                    assert_eq!(two(Binary::ShiftRightLogical), own(a >> by), "{of} {a} {b}");
+                    assert_eq!(two(Binary::ShiftRightArithmetic), own(sign(a) >> by), "{of} {a} {b}");
+                    assert_eq!(two(Binary::ShiftLeft), own(a << by), "{of} {a} {b}");
+                    assert_eq!(two(Binary::Multiply), own(a * b), "{of} {a} {b}");
+                    assert_eq!(two(Binary::Subtract), own(a - b), "{of} {a} {b}");
+                    if b != 0 {
+                        assert_eq!(two(Binary::Divide), own(own(a) / own(b)), "{of} {a} {b}");
+                    }
+                }
+            }
+        }
+    }
+}

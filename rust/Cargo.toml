@@ -11,6 +11,9 @@ members = [
     "crates/rime-ptx",
     "crates/rime-ffi",
     "crates/rime-xla",
+    "crates/rime-pjrt",
+    "crates/rime-pjrt-host",
+    "crates/rime-pjrt-client",
     "crates/rime-py",
 ]
 

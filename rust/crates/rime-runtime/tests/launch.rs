@@ -1077,6 +1077,36 @@ fn an_unfinished_launch_keeps_its_buffers_and_keeps_other_streams_off_them() {
     driver.assert_no_misuse();
 }
 
+/// Whoever waits at a mark waits for the work before it, and leaves the stream to others meanwhile.
+#[test]
+fn a_mark_is_waited_for_on_another_thread() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+    let [x, y, sum] = norm_buffers(&gpu, &mut stream);
+    stream.synchronize().unwrap();
+    driver.hold(handle);
+    let launch = || kernel.launch(&[&x], &[&y, &sum], &[EPS]).unwrap();
+    stream.run(launch()).unwrap();
+    let mark = stream.mark().unwrap();
+    // What is not finished is not let go of.
+    stream.release_finished().unwrap();
+    let not_ready = sys::cudaError_enum_CUDA_ERROR_NOT_READY;
+    assert_driver_error(sum.to_host::<f32>(&mut other), not_ready);
+
+    std::thread::spawn(move || mark.wait()).join().unwrap().unwrap();
+    stream.release_finished().unwrap();
+    sum.to_host::<f32>(&mut other).unwrap();
+    // Without an event there is nothing to wait at.
+    driver.refuse_events(true);
+    let refused = sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
+    assert_driver_error(stream.mark().map(drop), refused);
+    driver.refuse_events(false);
+    driver.assert_no_misuse();
+}
+
 /// Another runtime's array. `released` is called where it is let go.
 struct HostArray<F: Fn() + Send + Sync + 'static> {
     memory: RawDeviceBuffer,
