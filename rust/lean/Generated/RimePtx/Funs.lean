@@ -15604,7 +15604,9 @@ def codegen.gemm.plan.block_scale_sf_slots
       let slots ← tile_k / 64#u32
       if slots = 0#u32
       then ok 1#u32
-      else ok slots
+      else if slots > 128#u32
+           then ok 128#u32
+           else ok slots
     else
       let b2 ←
         match gsm with
