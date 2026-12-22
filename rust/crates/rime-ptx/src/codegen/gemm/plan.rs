@@ -1729,7 +1729,7 @@ fn plan_splitk_gemv(
         split_parts(tiles, k_steps, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(4))
     };
     // A merge has parts to bring together.
-    let runs = if splits > 1 { numbers_splits(tiles, splits) } else { !req.kind.is_gemv_merge() };
+    let runs = if splits == 1 { !req.kind.is_gemv_merge() } else { numbers_splits(tiles, splits) };
     if !runs {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -1824,16 +1824,18 @@ fn derive_plan_splits_and_ctas(
 ) -> Result<(u32, u32), GemmPlanError> {
     let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
     let may_split = gemm_splits_k(req, exec_family);
+    let pays = may_split && (req.kind.is_tgmm() || k_tiles >= 8);
     let splits = if req.requested_splits > 0 {
         req.requested_splits
-    } else if may_split && (req.kind.is_tgmm() || k_tiles >= 8) {
+    } else if pays {
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
         split_parts(outputs, steps, output_steps, 0, facts.multiprocessors / cluster_ctas)
     } else {
         1
     };
-    if splits > 1 && !(may_split && numbers_splits(outputs, splits)) {
+    let runs = splits == 1 || (may_split && numbers_splits(outputs, splits));
+    if !runs {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let split_m = tiles_m.saturating_mul(splits);
@@ -2471,7 +2473,8 @@ pub fn derive_gemm_plan_for_b(
     if req.kind.is_gemv() {
         return plan_splitk_gemv(req, facts);
     }
-    if req.requested_splits > 1 && !req.kind.is_dense() && !req.kind.is_tgmm() {
+    let splits_run = req.requested_splits <= 1 || req.kind.is_dense() || req.kind.is_tgmm();
+    if !splits_run {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.scale_mode.is_weight_only() {
