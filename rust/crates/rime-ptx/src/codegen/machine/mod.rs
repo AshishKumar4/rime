@@ -173,8 +173,6 @@ struct Arrival<'k> {
     count: u32,
     /// Bytes the phase is to wait for besides; negative for those that came.
     tx: i64,
-    /// What is over once it happens, which whoever has observed knows that it did.
-    by: Completion,
     /// What it proves to whoever waits for the phase, and what is over by then.
     shows: &'k Clock,
 }
@@ -1006,9 +1004,6 @@ struct Barrier {
     phases: u32,
     /// What waiting on this phase will prove: the joined clocks that its arrivals publish.
     arriving: Clock,
-    /// The last arrivals of each who arrived in this phase, and in the phase before.
-    arrivals: Vec<Completion>,
-    before: Vec<Completion>,
     /// What waiting on the completed phases proves.
     published: Clock,
     /// `(warp component, time)` of every wait that saw the current phase.
@@ -2218,14 +2213,16 @@ impl<'a> Machine<'a> {
 
     /// Counts `arrival` in the barrier's current phase, which may end it.
     fn arrive(&mut self, index: usize, arrival: &Arrival<'_>) -> Step<()> {
-        let &Arrival { count, tx, by, shows } = arrival;
+        let &Arrival { count, tx, shows } = arrival;
         let comp = self.barrier_comp(index);
         let barrier = &mut self.barriers[index];
-        // One that may happen before the last phase has all of its own would be counted there.
-        if barrier.before.iter().any(|(who, time)| at(&shows.over, *who) < *time) {
+        // PTX ISA 9.7.15.16.5.1: "For each primary phase of the mbarrier object, at least one test_wait or try_wait
+        // operation must be performed which returns True for waitComplete before an arrive-on operation in the
+        // subsequent primary phase." Only such a wait tells of the barrier's own time.
+        if at(&shows.over, comp) < barrier.phases {
             return Err(format!(
-                "the mbarrier at shared byte {} can count an arrival or bytes of phase {} in phase {}, which may \
-                 not have ended by then",
+                "the mbarrier at shared byte {} may count an arrival or bytes of phase {} before a wait has seen phase \
+                 {} end",
                 barrier.at,
                 barrier.phases + 1,
                 barrier.phases
@@ -2237,13 +2234,6 @@ impl<'a> Machine<'a> {
                 barrier.at, barrier.count
             )
         })?;
-        if count > 0 {
-            // Whatever comes after someone's last arrival comes after the others.
-            match barrier.arrivals.iter_mut().rev().find(|(who, _)| *who == by.0) {
-                Some((_, last)) => *last = by.1.max(*last),
-                None => barrier.arrivals.push(by),
-            }
-        }
         barrier.tx += tx;
         if barrier.tx.unsigned_abs() > MBARRIER_MOST {
             return Err(format!(
@@ -2269,7 +2259,6 @@ impl<'a> Machine<'a> {
         barrier.phases += 1;
         barrier.expected_by = None;
         barrier.left = barrier.count;
-        barrier.before = std::mem::take(&mut barrier.arrivals);
         let arriving = std::mem::take(&mut barrier.arriving);
         barrier.published.acquire(&arriving);
         raise(&mut barrier.published.sync, comp, barrier.phases);
@@ -2295,12 +2284,11 @@ impl<'a> Machine<'a> {
     /// PTX ISA 8.9.1.1 of the complete-tx operation: it "is ordered only with respect to the memory operations performed
     /// by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect
     /// to prior instructions from the issuing thread."
-    fn deliver(&mut self, c: usize, by_whom: Agent, at: u32, bytes: u32) -> Step<Access> {
-        let index = self.visible_barrier(c, by_whom, at)?;
+    fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
+        let index = self.visible_barrier(c, by, at)?;
         let access = self.phase_access(index);
-        let by = (self.barrier_comp(index), self.barriers[index].phases + 1);
-        let shows = Clock { over: self.over_by_now((by_whom.cta, by_whom.warp), 1 << by_whom.lane), ..Clock::default() };
-        self.arrive(index, &Arrival { count: 0, tx: -i64::from(bytes), by, shows: &shows })?;
+        let shows = Clock { over: self.over_by_now((by.cta, by.warp), 1 << by.lane), ..Clock::default() };
+        self.arrive(index, &Arrival { count: 0, tx: -i64::from(bytes), shows: &shows })?;
         Ok(access)
     }
 
@@ -3050,8 +3038,6 @@ impl<'a> Machine<'a> {
                         tx: 0,
                         phases: 0,
                         arriving: Clock::default(),
-                        arrivals: Vec::new(),
-                        before: Vec::new(),
                         published: Clock::default(),
                         waiters: Vec::new(),
                         cluster_visible: None,
@@ -3080,9 +3066,8 @@ impl<'a> Machine<'a> {
                     if expect_tx.is_some() {
                         self.note_expected(cta, index, pc);
                     }
-                    let by = (self.warp_comp(c, w), self.ctas[c].warps[w].now);
                     let clock = self.release(c, w, 1 << lane);
-                    self.arrive(index, &Arrival { count: 1, tx: tx as i64, by, shows: &clock })?;
+                    self.arrive(index, &Arrival { count: 1, tx: tx as i64, shows: &clock })?;
                 }
                 Ok(Next::Advance)
             }
@@ -4237,13 +4222,10 @@ impl<'a> Machine<'a> {
                 pipelines.note_break(OverlapRule::NeededWaits, products.pc, because);
             }
         }
-        // The products of earlier commits are done before those of this one.
-        let done = (comp, self.ctas[c].warps[w].commits);
-        raise(&mut shows.sync, done.0, done.1);
-        raise(&mut shows.over, done.0, done.1);
+        raise(&mut shows.sync, comp, self.ctas[c].warps[w].commits);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
-            self.arrive(index, &Arrival { count: 1, tx: 0, by: done, shows: &shows })?;
+            self.arrive(index, &Arrival { count: 1, tx: 0, shows: &shows })?;
         }
         Ok(())
     }
