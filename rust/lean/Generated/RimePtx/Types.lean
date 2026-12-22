@@ -293,8 +293,15 @@ structure codegen.abi.AliasRule where
   ret_index : Std.U8
   required : Bool
 
+/-- [rime_ptx::codegen::abi::BufferStarts]
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 274:0-277:1
+    Visibility: public -/
+structure codegen.abi.BufferStarts where
+  args : alloc.vec.Vec Std.U8
+  rets : alloc.vec.Vec Std.U8
+
 /-- [rime_ptx::codegen::abi::FormalKernelAbi]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 273:0-289:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 281:0-298:1
     Visibility: public -/
 structure codegen.abi.FormalKernelAbi where
   param_roles : alloc.vec.Vec codegen.abi.FormalParamRole
@@ -309,10 +316,11 @@ structure codegen.abi.FormalKernelAbi where
   grid_rules : Array codegen.abi.GridDimRule 3#usize
   smem_bytes : Std.U32
   subbyte_fp4 : Bool
+  starts : codegen.abi.BufferStarts
   ptx_blake3 : Array Std.U8 32#usize
 
 /-- [rime_ptx::codegen::abi::BufferRef]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1297:0-1300:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1319:0-1322:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.BufferRef where
@@ -342,7 +350,7 @@ inductive codegen.tma.TmaSpecError where
 | ArithmeticOverflow : codegen.tma.TmaSpecError
 
 /-- [rime_ptx::codegen::abi::AbiError]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1305:0-1334:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1327:0-1356:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.abi.AbiError where
@@ -407,7 +415,7 @@ inductive codegen.abi.AbiError where
   codegen.abi.AbiError
 
 /-- [rime_ptx::codegen::abi::CertifiedLaunch]
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1345:0-1348:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1367:0-1370:1
     Visibility: public -/
 structure codegen.abi.CertifiedLaunch where
   grid : Array Std.U32 3#usize
