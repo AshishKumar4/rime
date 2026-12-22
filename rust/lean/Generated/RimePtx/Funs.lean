@@ -21416,7 +21416,7 @@ def codegen.recurrence.plan.pick_chunked_vb
             | core.result.Result.Ok _ => ok r2
             | core.result.Result.Err _ =>
               let r3 ←
-﻿2026-12-22T14:57:13.2325502Z                 codegen.recurrence.plan.try_vb_divisor req facts
+                codegen.recurrence.plan.try_vb_divisor req facts
                   {
                     family := facts.family,
                     stage,

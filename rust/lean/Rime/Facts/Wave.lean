@@ -584,9 +584,9 @@ theorem split_parts_spec (outputs : Std.U64) (steps output_steps wave : Std.U32)
   · have hless : wide split < wide whole := by simpa using hb
     rw [ite_eq_left rfl]
     refine (WP.spec_ok _).mpr ?_
-    have hcast : (UScalar.cast .U32 parts.val).val = parts.val.val := by
-      have : parts.val.val ≤ U32.max := by rw [U32.max_eq]; omega
-      scalar_tac
+    have hp32 : parts.val.val < 2 ^ 32 := by omega
+    have hcast : (UScalar.cast .U32 parts.val).val = parts.val.val :=
+      UScalar.cast_val_mod_pow_of_inBounds_eq .U32 parts.val (by simpa using hp32)
     rw [hcast]
     refine ⟨by omega, by omega, fun _ => ⟨by omega, fun c hc1 hc2 => hleast c (by omega) (by omega)⟩,
       fun h => by omega⟩

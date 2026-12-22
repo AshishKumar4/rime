@@ -4155,10 +4155,9 @@ private theorem gemv_active_ctas_spec (req : codegen.gemm.plan.GemmPlanRequest) 
       simp only [lift, bind_ok]
       step as ⟨i1, hi1⟩
       step as ⟨i2, hi2⟩
-      have h128 : (128#u32 : Std.U32).val = 128 := rfl
       have hi2_hi : i2.val < 2 ^ 25 := by
         have : i1.val < 2 ^ 32 := by scalar_tac
-        rw [hi2, h128]; omega
+        rw [hi2]; omega
       have hfit : i2.val + 1 ≤ U32.max := by rw [U32.max_eq]; omega
       step as ⟨i3, hi3⟩
       have hmul : (UScalar.cast .U64 req.m).val * (UScalar.cast .U64 i3).val ≤ U64.max := by
@@ -4251,7 +4250,7 @@ private theorem plan_splitk_gemv_spec
   step as ⟨i1, hi1⟩
   have hi1_hi : i1.val < 2 ^ 28 := by
     have : i.val < 2 ^ 32 := by scalar_tac
-    rw [hi1, show (16#u32 : Std.U32).val = 16 from rfl]; omega
+    rw [hi1]; omega
   have hnt_fit : i1.val + 1 ≤ U32.max := by rw [U32.max_eq]; omega
   step as ⟨n_tiles, hnt⟩
   step as ⟨i2, hi2⟩

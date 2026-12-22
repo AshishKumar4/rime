@@ -2289,8 +2289,7 @@ private theorem pick_decode_tc_spec
         exact ⟨by omega, by omega⟩
       | some t =>
         obtain ⟨bkv, g_tile, sm, tm⟩ := t
-        simp only [WP.spec_ok]
-        exact ⟨hs1, hs, ho⟩
+        exact (WP.spec_ok _).mpr ⟨hs1, hs, ho⟩
     · simp only [h0, ↓reduceIte, WP.spec_ok]
   · exact hf3
 
@@ -3273,7 +3272,7 @@ private theorem plan_attention_qsa_spec
         refine ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
           hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac,
           hst1, by omega, by scalar_tac, by scalar_tac, htp_le,
-          hsm_hw, htm_hw, htm512, by scalar_tac, by scalar_tac,
+          hsm_hw, htm_hw, htm512, by scalar_tac,
           fun hp => by omega, hpdl_ok,
           fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
           fun h => False.elim (hnot_dd h),
@@ -3315,7 +3314,7 @@ private theorem plan_attention_qsa_spec
           refine ⟨trivial, trivial, trivial, hhd_pos, hvd_pos, by scalar_tac, by scalar_tac,
             hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac,
             by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, htp_le,
-            hr1.2, Nat.zero_le _, by scalar_tac, by scalar_tac, by scalar_tac,
+            hr1.2, Nat.zero_le _, by scalar_tac, by scalar_tac,
             fun hp => by omega, hpdl_ok,
             fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
             fun h => False.elim (hnot_dd h),
@@ -3394,7 +3393,7 @@ private theorem pick_prefill_spec
       step as ⟨s, h1, h3⟩
       exact ⟨h1, by omega⟩
   rintro ⟨facts1, stages⟩ ⟨hf, h1, h4⟩
-  dsimp only at hf h1 h4 ⊢
+  dsimp only [uncurry] at hf h1 h4 ⊢
   subst hf
   unfold codegen.attention.plan.pick_prefill_loop
   apply loop.spec_decr_nat (fun (s : Std.U32) => s.val) (fun s => 1 ≤ s.val ∧ s.val ≤ 4)
@@ -3405,8 +3404,7 @@ private theorem pick_prefill_spec
     cases r with
     | Ok t =>
       obtain ⟨bq, bkv, res⟩ := t
-      simp only [WP.spec_ok]
-      exact ⟨hs1, hs4, hr⟩
+      exact (WP.spec_ok _).mpr ⟨hs1, hs4, hr⟩
     | Err e =>
       dsimp only
       split
@@ -3416,7 +3414,7 @@ private theorem pick_prefill_spec
         · rename_i h
           have : 1 < s.val := by scalar_tac
           step as ⟨s1, hs1'⟩
-          exact ⟨⟨by omega, by omega⟩, by omega⟩
+          exact ⟨by omega, by omega, by omega⟩
   · exact ⟨h1, h4⟩
 
 private theorem plan_attention_prefill_spec
@@ -3436,7 +3434,7 @@ private theorem plan_attention_prefill_spec
     p.1 = req.kind ∧ (p.2 = true ↔ req.kind = .PrefillBackward))
   · cases req.kind <;> simp
   rintro ⟨ask, is_bwd⟩ ⟨hask, hisbwd_iff⟩
-  dsimp only at hask hisbwd_iff ⊢
+  dsimp only [uncurry] at hask hisbwd_iff ⊢
   have hreq_eq : ({ req with kind := ask } : codegen.attention.plan.AttentionPlanRequest) = req := by
     cases req; cases hask; rfl
   rw [hreq_eq]
@@ -3480,7 +3478,7 @@ private theorem plan_attention_prefill_spec
       have hbkv_pos : bkv.val > 0 := by have := htiles.1; omega
       refine ⟨trivial, trivial, trivial, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
         hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac, hst1, hst4, htp128, htp256, htp_hw,
-        hsm_max, htm_hw, htm512, by scalar_tac, by scalar_tac,
+        hsm_max, htm_hw, htm512, by scalar_tac,
         fun hp => by omega, hpdl_ok,
         fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
         fun h => False.elim (hnot_dd h),
