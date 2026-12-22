@@ -41,9 +41,9 @@ use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::gemm::plan::PARTS_MERGED_AT_ONCE;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
-    encode_tcgen05_smem_desc,
+    encode_tcgen05_smem_desc, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
@@ -129,7 +129,7 @@ pub(super) fn emit_core_matrix_k_major_addr(
 }
 
 /// Emits MN-major core-matrix SMEM byte address (`SwizzleMode::None`: `N` inner contiguous in 16B
-/// atoms, `K` outer in 8-row strips -> `LBO = k_rows * 16, SBO = 128`). Uses `%r_cm_t` as scratch.
+/// atoms, `K` outer in 8-row strips, as `swizzle_mn_major_lbo_sbo` describes). Uses `%r_cm_t` as scratch.
 pub(super) fn emit_core_matrix_mn_major_addr(
     body: &mut Vec<String>,
     dst_reg: &str,
@@ -1425,9 +1425,14 @@ fn build_tc_gqa_decode_kernel(
     if is_bw {
         let idesc_qk = encode_tcgen05_idesc(req.dtype, tile_m, block_kv);
         let idesc_pv = encode_tcgen05_idesc_major(req.dtype, tile_m, d, false, true);
-        let desc_qk_hi = encode_tcgen05_smem_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None);
-        let desc_p_hi = encode_tcgen05_smem_desc(0, 128, 8 * block_kv * 2, 0, SwizzleMode::None);
-        let desc_v_hi = encode_tcgen05_smem_desc(0, block_kv * 16, 128, 0, SwizzleMode::None);
+        let k_major = |row_bytes: u32| {
+            let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
+            encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
+        };
+        let desc_qk_hi = k_major(row_bytes);
+        let desc_p_hi = k_major(block_kv * 2);
+        let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(SwizzleMode::None, block_kv);
+        let desc_v_hi = encode_tcgen05_smem_desc(0, v_lbo, v_sbo, 0, SwizzleMode::None);
         let tc_kind = req.dtype.tcgen05_kind();
         // QK^T -> TMEM[0..block_kv)
         let scores = |body: &mut Vec<String>| {
@@ -1624,8 +1629,10 @@ fn build_tc_gqa_decode_kernel(
             body.push("mov.u32 %r_k_addr, %r_sbase;".into());
             body.push(format!("add.u32 %r_v_addr, %r_sbase, {kv_tile_bytes};"));
             let dtype_ptx = req.dtype.ptx_elem();
-            let desc_qk_hi = encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None);
-            let desc_v_hi = encode_smem_matrix_desc(0, block_kv * 16, 128, 0, SwizzleMode::None);
+            let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
+            let desc_qk_hi = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None);
+            let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(SwizzleMode::None, block_kv);
+            let desc_v_hi = encode_smem_matrix_desc(0, v_lbo, v_sbo, 0, SwizzleMode::None);
             let s_tuple = (0..s_regs).map(|i| format!("%f_s{i}")).collect::<Vec<_>>().join(", ");
             let o_tuple = (0..o_regs).map(|i| format!("%f_o{i}")).collect::<Vec<_>>().join(", ");
 

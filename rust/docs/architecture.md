@@ -23,7 +23,7 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-pjrt-host` | One exported function | As above | The plugin whose device is the host, which computes each operation by its definition: a reference, not a fast way to run anything |
 | `rime-pjrt-cuda` | One exported function, and the promise that `rime-ptx`'s kernels do what their ABIs say; a workspace of its own | JAX programs on an emulated B200 against XLA's CPU backend; several devices on `rime-runtime`'s stand-ins | The plugin whose devices are CUDA's: a program is one CUDA graph of `rime-runtime`, given its arguments and results each time it runs |
 | `rime-pjrt-client` | C, and bindings to it | Every struct of the API against a C compiler's layout | A PJRT client in C that checks a plugin the way its callers see it |
-| `rime-runtime` | Audited CUDA boundary, a workspace of its own | Tests on a stand-in driver and NCCL built from `cuda.h` and `nccl.h`, and numbers checked on an emulated B200; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops and NCCL collectives included, as one CUDA graph. Building it needs CUDA 13 headers |
+| `rime-runtime` | Audited CUDA boundary, a workspace of its own | Tests on a stand-in driver and NCCL built from `cuda.h` and `nccl.h`, and numbers checked on an emulated B200, H100 and A100; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops and NCCL collectives included, as one CUDA graph. Building it needs CUDA 13 headers |
 
 ## Code Generation (`rime-ptx::codegen`)
 

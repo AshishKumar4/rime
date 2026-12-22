@@ -45,7 +45,7 @@ use crate::codegen::attention::{
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
+    PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
 use crate::codegen::legalize::{
@@ -816,8 +816,10 @@ fn emit_qsa_tcgen05_products(
 ) {
     let tc_kind = dtype.tcgen05_kind();
     let idesc = encode_tcgen05_idesc_major(dtype, m, n, a_mn, b_mn);
-    let a_desc_hi = encode_tcgen05_smem_desc(0, 128, 8 * a_row_bytes, 0, SwizzleMode::None);
-    let b_desc_hi = encode_tcgen05_smem_desc(0, 128, 8 * b_row_bytes, 0, SwizzleMode::None);
+    let [a_desc_hi, b_desc_hi] = [(a_row_bytes, a_mn), (b_row_bytes, b_mn)].map(|(row_bytes, mn_major)| {
+        let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, mn_major);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
+    });
     let a_step = if a_mn { 16 * a_row_bytes } else { 256 };
     let b_step = if b_mn { 16 * b_row_bytes } else { 256 };
 
@@ -907,8 +909,10 @@ fn emit_qsa_tc_mma_ss(
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             let dtype_ptx = dtype.ptx_elem();
-            let a_desc_hi = encode_smem_matrix_desc(0, 128, 8 * a_row_bytes, 0, SwizzleMode::None);
-            let b_desc_hi = encode_smem_matrix_desc(0, 128, 8 * b_row_bytes, 0, SwizzleMode::None);
+            let [a_desc_hi, b_desc_hi] = [(a_row_bytes, a_mn), (b_row_bytes, b_mn)].map(|(row_bytes, mn_major)| {
+                let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, mn_major);
+                encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None)
+            });
             let a_step = if a_mn { 16 * a_row_bytes } else { 256 };
             let b_step = if b_mn { 16 * b_row_bytes } else { 256 };
             let ta = u32::from(a_mn);
@@ -1404,7 +1408,8 @@ fn build_tc_qsa_fwd_kernel(
 
             let dtype_ptx = req.dtype.ptx_elem();
             if is_hopper {
-                let v_desc_hi = encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None);
+                let (v_lbo, v_sbo) = core_matrix_lbo_sbo(row_bytes, true);
+                let v_desc_hi = encode_smem_matrix_desc(0, v_lbo, v_sbo, 0, SwizzleMode::None);
                 let o_tuple = (0..o_regs).map(|i| format!("%f_o{i}")).collect::<Vec<_>>().join(", ");
                 body.push("wgmma.fence.sync.aligned;".into());
                 for ks in 0..pv_steps {

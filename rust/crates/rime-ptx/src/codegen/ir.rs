@@ -461,15 +461,24 @@ pub const fn swizzle_lbo_sbo(swizzle: SwizzleMode) -> (u32, u32) {
 
 /// Derives canonical `(leading_dim_bytes, stride_dim_bytes)` for MN-major WGMMA / tcgen05
 /// shared-memory descriptors (e.g. row-major `V[K, N]` loaded as TMA swizzle atoms along `N`,
-/// per PTX ISA §9.7.14.5.11 Table 132).
+/// per PTX ISA §9.7.14.5.11 Table 132): the leading offset is the step to the next atom along `N` and the stride the step
+/// to the next 8 rows of `K`. Without a swizzle they trade places, as in the examples of §9.7.17.5.1.2.1.3.
 pub const fn swizzle_mn_major_lbo_sbo(swizzle: SwizzleMode, k_rows: u32) -> (u32, u32) {
     let atom_bytes = match swizzle {
-        SwizzleMode::None => 16,
+        SwizzleMode::None => return (8 * 16, k_rows.saturating_mul(16)),
         SwizzleMode::B32 => 32,
         SwizzleMode::B64 => 64,
         SwizzleMode::B128 => 128,
     };
     (k_rows.saturating_mul(atom_bytes), 8 * atom_bytes)
+}
+
+/// The leading and stride offsets of an unswizzled matrix of rows of `row_bytes`, whose core matrices, 8 rows of 16 bytes,
+/// lie 128 bytes apart along the rows and `8 * row_bytes` apart down them. The leading offset is the step along `K`, which
+/// the rows run along unless the matrix is `mn_major`.
+pub const fn core_matrix_lbo_sbo(row_bytes: u32, mn_major: bool) -> (u32, u32) {
+    let (along, down) = (8 * 16, 8 * row_bytes);
+    if mn_major { (down, along) } else { (along, down) }
 }
 
 /// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`)

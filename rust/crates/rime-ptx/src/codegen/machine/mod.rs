@@ -4868,12 +4868,15 @@ fn matrix_spans(desc: u64, mn: u32, k: u32, bits: u32, mn_major: bool) -> Vec<(u
         2 => 64,
         _ => 32,
     };
+    // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a
+    // swizzle, and along the rows with one.
+    let (along, down) = if mn_major && width == 16 { (stride, leading) } else { (leading, stride) };
     let (rows, row_bytes) = if mn_major { (k, mn * bits / 8) } else { (mn, k * bits / 8) };
     let start = if width == 16 { start } else { start / width * width };
     let mut spans = Vec::new();
     for column in 0..row_bytes.div_ceil(width) {
         for block in 0..rows.div_ceil(8) {
-            let at = start + column * leading + block * stride;
+            let at = start + column * along + block * down;
             match spans.last_mut() {
                 Some((from, bytes)) if *from + *bytes == at => *bytes += 8 * width,
                 _ => spans.push((at, 8 * width)),

@@ -1344,11 +1344,8 @@ fn read_smem_mma_tile(
     for r in 0..rows {
         for k in 0..16 {
             let addr = if use_core_matrix {
-                if mn_major {
-                    base + (r / 8) * lbo + (k / 8) * sbo + (k % 8) * 16 + (r % 8) * 2
-                } else {
-                    base + (r / 8) * sbo + (k / 8) * lbo + (r % 8) * 16 + (k % 8) * 2
-                }
+                let (line, element) = if mn_major { (k % 8, r % 8) } else { (r % 8, k % 8) };
+                base + (r / 8) * sbo + (k / 8) * lbo + line * 16 + element * 2
             } else if mn_major {
                 let atom_bytes = (sbo / 8).max(16);
                 let byte_c = r * 2;

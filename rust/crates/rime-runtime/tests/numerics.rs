@@ -2,14 +2,34 @@
 //! compute. The device may be a GPU or an emulated one; `sh test.sh` runs the tests that need neither.
 
 mod common;
+#[path = "numerics/attention.rs"]
+mod attention;
+#[path = "numerics/products.rs"]
+mod products;
+#[path = "numerics/recurrence.rs"]
+mod recurrence;
 
 use common::{CLUSTERED, SPLIT_K, epilogue, gemm, image, load, rmsnorm};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Step, Stream};
+use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Step, Stream, Tensor};
 
 /// A GEMM whose rows start an odd number of elements apart, so that threads load them and not TMA.
 const STAGED: [u64; 3] = [256, 128, 129];
+
+/// Rows of `k` integers from -3 to 3, other ones for each seed.
+fn matrix(rows: u64, k: usize, seed: usize) -> Vec<i32> {
+    (0..rows as usize * k)
+        .map(|i| ((i * 31 + i / k * 17 + seed) % 7) as i32 - 3)
+        .collect()
+}
+
+/// `a @ b.T`, of rows of `k`.
+fn product(a: &[i32], b: &[i32], k: usize) -> Vec<f32> {
+    let dot = |a: &[i32], b: &[i32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<i32>() as f32;
+    let row = |a| b.chunks(k).map(move |b| dot(a, b));
+    a.chunks(k).flat_map(row).collect()
+}
 
 fn device() -> (Gpu, Stream, TargetSm) {
     let gpu = Gpu::open(0).unwrap();
@@ -23,6 +43,37 @@ fn device() -> (Gpu, Stream, TargetSm) {
         other => panic!("no Rime target for compute capability {other:?}"),
     };
     (gpu, stream, target)
+}
+
+/// `values` on the device, in BF16.
+fn upload(gpu: &Gpu, stream: &mut Stream, dims: &[u64], values: &[f32]) -> Tensor {
+    let bf16: Vec<u16> = values.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+    gpu.from_host(stream, BufferDType::Bf16, dims, &bf16).unwrap()
+}
+
+fn sizes(dims: &[usize]) -> Vec<u64> {
+    dims.iter().map(|dim| *dim as u64).collect()
+}
+
+/// What a tensor of BF16 or F32 holds, in F32.
+fn values(stream: &mut Stream, tensor: &Tensor) -> Vec<f32> {
+    match tensor.contract().dtype {
+        BufferDType::Bf16 => {
+            let bf16 = tensor.to_host::<u16>(stream).unwrap();
+            bf16.iter().map(|x| f32::from_bits(u32::from(*x) << 16)).collect()
+        }
+        _ => tensor.to_host(stream).unwrap(),
+    }
+}
+
+/// Whether `got` is within `share` of the largest element of `want`, everywhere.
+fn assert_near(what: &str, got: &[f32], want: &[f64], share: f64) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let largest = want.iter().fold(0.0f64, |most, x| most.max(x.abs()));
+    for (at, (got, want)) in got.iter().zip(want).enumerate() {
+        let off = (f64::from(*got) - want).abs();
+        assert!(off <= share * largest, "{what}: element {at} is {got}, not {want}, of at most {largest}");
+    }
 }
 
 #[test]
@@ -75,23 +126,12 @@ fn a_row_norm_computes_each_row() {
 fn a_matrix_product_is_exact_launched_and_replayed() {
     let (gpu, mut stream, target) = device();
     for shape @ [m, n, k] in [SPLIT_K, CLUSTERED, STAGED] {
-        let k_len = k as usize;
-        // Integers from -3 to 3, a different matrix for each seed.
-        let matrix = |rows: u64, seed: usize| -> Vec<i32> {
-            (0..rows as usize * k_len)
-                .map(|i| ((i * 31 + i / k_len * 17 + seed) % 7) as i32 - 3)
-                .collect()
-        };
+        let matrix = |rows, seed| matrix(rows, k as usize, seed);
+        let product = |a: &[i32], b: &[i32]| product(a, b, k as usize);
         // Integers this small have no bits below the upper half of an F32.
         let bf16 = |values: &[i32]| -> Vec<u16> {
             let upper = |&value: &i32| ((value as f32).to_bits() >> 16) as u16;
             values.iter().map(upper).collect()
-        };
-        let product = |a: &[i32], b: &[i32]| -> Vec<f32> {
-            let dot =
-                |a: &[i32], b: &[i32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<i32>() as f32;
-            let row = |a| b.chunks(k_len).map(move |b| dot(a, b));
-            a.chunks(k_len).flat_map(row).collect()
         };
 
         let (first, second, right) = (matrix(m, 1), matrix(m, 4), matrix(n, 2));
