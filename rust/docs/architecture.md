@@ -39,13 +39,14 @@ Its limits: it covers the launches it runs, not all extents; stores whose addres
 
 ## Verification Layers
 
-CI runs clippy, the workspace tests (which assemble every kernel family with the real `ptxas`), and the first three checks below on every change:
+CI runs clippy, the workspace tests (which assemble every kernel family with the real `ptxas`), and the four checks below on every change:
 
 1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract the functions listed in `rust/lean/Generated/<Crate>/charon-args` from `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla`. `Rime.Audit` lists every guarantee and checks each with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
 2. **Unbounded SMT proofs in Verus (`tools/verus.sh`).** Five harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`, `rime_remat_live`) directly include production Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins every harness source file and the 78 functions that must be verified; they discharge 361 proof obligations over 12 audited `external_body` primitives and 0 `assume_specification` entries.
 3. **UB detection (`tools/miri.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
+4. **Bounded model checking (`tools/kani.sh`).** Kani harnesses check bounded framing and arithmetic invariants in the compiler crates and `rime-ffi`, every input within their bounds tried.
 
-Two more are run by hand, and no workflow enforces them: Kani harnesses for bounded framing and arithmetic invariants in the compiler crates and `rime-ffi` (`tools/kani.sh`), and Spock state-machine models with syscall trace replay for multi-process atomic publish, cache locking, and crash-mid-write recovery (`rust/spock/`).
+One more is run by hand, and no workflow enforces it: Spock state-machine models with syscall trace replay for multi-process atomic publish, cache locking, and crash-mid-write recovery (`rust/spock/`).
 
 ## Standalone Packaging Artifacts
 

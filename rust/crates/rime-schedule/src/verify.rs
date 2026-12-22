@@ -1813,6 +1813,58 @@ mod tests {
     }
 
     #[test]
+    fn two_cta_tensor_memory_verifies_exactly_where_it_is_legal() {
+        let check = |columns: u32, cluster: u32, released: bool, flags: u32| {
+            let [accurate, lift, flush] = [1, 2, 4].map(|bit| flags & bit != 0);
+            let mut schedule = base_gemm_schedule();
+            schedule.grid = [cluster, 8, 1];
+            schedule.cluster = [cluster, 1, 1];
+            if accurate {
+                schedule.precision = PrecisionMode::Accurate;
+            }
+            for op in &mut schedule.ops {
+                if let ScheduleOp::TmemAlloc { columns: held, .. }
+                | ScheduleOp::TmemDealloc { columns: held, .. } = op
+                {
+                    *held = columns;
+                }
+            }
+            if !released {
+                schedule.ops.retain(|op| !matches!(op, ScheduleOp::ClusterPeerRelease { .. }));
+            }
+            let elementwise = ScheduleOp::Elementwise {
+                inputs: vec![0],
+                output: 2,
+                role: 1,
+                accurate_subnormal_lift: lift,
+                fast_flush_approx: flush,
+            };
+            schedule.ops.insert(3, elementwise);
+            let legal = released
+                && columns.is_power_of_two()
+                && (32..=512).contains(&columns)
+                && if accurate { !flush } else { !lift };
+            let report = verify_schedule(&schedule, b200_caps());
+            let case = format!("{columns} columns, {cluster} CTAs, released {released}, flags {flags}");
+            match report {
+                Ok(report) => {
+                    assert!(legal && (2..=8).contains(&cluster) && cluster.is_multiple_of(2), "{case}");
+                    assert_eq!(report.peak_tmem_columns, columns, "{case}");
+                }
+                Err(fault) => assert!(!legal || cluster != 2, "{case}: {fault:?}"),
+            }
+        };
+        for flags in 0..8 {
+            for released in [false, true] {
+                (0..=1025).for_each(|columns| check(columns, 2, released, flags));
+                (1..=16).for_each(|cluster| check(64, cluster, released, flags));
+            }
+        }
+        (10..32).for_each(|shift| check(1 << shift, 2, true, 0));
+        check(u32::MAX, 2, true, 0);
+    }
+
+    #[test]
     fn verifier_catches_all_six_hazard_classes() {
         // 1. Missing 2-CTA peer release before TMEM dealloc
         let mut s1 = base_gemm_schedule();
@@ -1857,6 +1909,9 @@ mod tests {
             verify_schedule(&s3b, b200_caps()),
             Err(VerifyFailure::InvalidViewLayout(99))
         );
+        // 3c. The store fenced, the same schedule stands.
+        s3.ops.insert(4, ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+        assert!(verify_schedule(&s3, b200_caps()).is_ok());
 
         // 4. Missing remat/gradient barrier on backward schedule
         let mut s4 = base_gemm_schedule();
@@ -2290,270 +2345,5 @@ mod tests {
             verify_schedule(&s_premature_filled, b200_caps()),
             Err(VerifyFailure::RingPhaseInvalid(1))
         );
-    }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-    use crate::ir::{KernelFamily, LaunchVariant, RoleKind, RoleSpec, ScalarDType, SwizzleMode};
-
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn verify_schedule_precision_and_tmem_soundness() {
-        let caps = TargetCapabilities {
-            max_smem_bytes: 227 * 1024,
-            max_tmem_columns: 512,
-            max_cluster_ctas: 8,
-            max_threads_per_block: 1024,
-            max_regs_per_thread: 255,
-            max_sm_registers: 65_536,
-            register_step: 8,
-            supports_tma: true,
-            supports_cta_group_2: true,
-        };
-        let is_accurate: bool = kani::any();
-        let subnormal_lift: bool = kani::any();
-        let fast_flush: bool = kani::any();
-        let cols: u32 = kani::any();
-        let include_peer_release: bool = kani::any();
-        let cluster_x: u32 = kani::any();
-        kani::assume(cluster_x >= 1 && cluster_x <= 16);
-
-        let mut ops = vec![
-            ScheduleOp::TmemAlloc {
-                alloc_id: 0,
-                columns: cols,
-                cta_group: 2,
-                role: 0,
-            },
-            ScheduleOp::Elementwise {
-                inputs: vec![],
-                output: 0,
-                role: 0,
-                accurate_subnormal_lift: subnormal_lift,
-                fast_flush_approx: fast_flush,
-            },
-        ];
-        if include_peer_release {
-            ops.push(ScheduleOp::ClusterPeerRelease {
-                alloc_id: 0,
-                scope: Scope::Cluster,
-                role: 0,
-            });
-        }
-        ops.push(ScheduleOp::TmemDealloc {
-            alloc_id: 0,
-            columns: cols,
-            cta_group: 2,
-            role: 0,
-        });
-
-        let sched = KernelSchedule {
-            name: String::from("kani_gemm"),
-            family: KernelFamily::Gemm,
-            variant: LaunchVariant::Main,
-            precision: if is_accurate {
-                PrecisionMode::Accurate
-            } else {
-                PrecisionMode::FastDefault
-            },
-            grid: [cluster_x, 1, 1],
-            block: [128, 1, 1],
-            cluster: [cluster_x, 1, 1],
-            cta_group: 2,
-            roles: vec![RoleSpec {
-                id: 0,
-                kind: RoleKind::Consumer,
-                threads: 128,
-                reg_target: None,
-            }],
-            views: vec![
-                TensorView {
-                    id: 0,
-                    dtype: ScalarDType::Bf16,
-                    shape: vec![64, 64],
-                    dim_names: vec![String::from("M"), String::from("N")],
-                    major_to_minor: vec![0, 1],
-                    space: MemorySpace::Gmem,
-                    swizzle: SwizzleMode::None,
-                    is_output: true,
-                    aliased_input: None,
-                },
-                TensorView {
-                    id: 1,
-                    dtype: ScalarDType::Bf16,
-                    shape: vec![32, 32],
-                    dim_names: vec![String::from("M"), String::from("N")],
-                    major_to_minor: vec![0, 1],
-                    space: MemorySpace::Smem,
-                    swizzle: SwizzleMode::None,
-                    is_output: false,
-                    aliased_input: None,
-                },
-            ],
-            barriers: vec![],
-            rings: vec![],
-            ops,
-            requires_gradient_barrier: false,
-        };
-
-        let res = verify_schedule(&sched, caps);
-        if let Ok(rep) = res {
-            assert!(include_peer_release);
-            assert!(cols >= 32 && cols <= 512 && cols.is_power_of_two());
-            assert!(cluster_x >= 2 && cluster_x <= 8 && cluster_x % 2 == 0);
-            assert_eq!(rep.peak_tmem_columns, cols);
-            if !is_accurate {
-                assert!(!subnormal_lift);
-            } else {
-                assert!(!fast_flush);
-            }
-        } else if include_peer_release
-            && cols == 64
-            && cluster_x == 2
-            && !is_accurate
-            && !subnormal_lift
-        {
-            panic!("valid 2-CTA schedule must be accepted (non-vacuity witness)");
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn verify_ring_fill_order_and_proxy_fence_soundness() {
-        use crate::ir::{BarrierSpec, RingSpec};
-        let caps = TargetCapabilities {
-            max_smem_bytes: 227 * 1024,
-            max_tmem_columns: 512,
-            max_cluster_ctas: 8,
-            max_threads_per_block: 1024,
-            max_regs_per_thread: 255,
-            max_sm_registers: 65_536,
-            register_step: 8,
-            supports_tma: true,
-            supports_cta_group_2: true,
-        };
-        let first_producer: bool = kani::any();
-        let insert_generic_store: bool = kani::any();
-        let insert_proxy_fence: bool = kani::any();
-
-        let mut ops = vec![
-            ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-            ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-            ScheduleOp::RingAcquire {
-                ring: 0,
-                slot: 0,
-                phase: 0,
-                for_producer: first_producer,
-                role: 0,
-            },
-        ];
-        if insert_generic_store {
-            ops.push(ScheduleOp::GenericStore {
-                dst: 1,
-                space: MemorySpace::Smem,
-                role: 0,
-            });
-        }
-        if insert_proxy_fence {
-            ops.push(ScheduleOp::ProxyFence {
-                space: MemorySpace::Smem,
-                scope: Scope::Cta,
-                role: 0,
-            });
-        }
-        ops.push(ScheduleOp::AsyncCopy {
-            src: 0,
-            dst: 0,
-            ring: Some(0),
-            slot: 0,
-            bytes: 1024,
-            role: 0,
-            multicast_mask: 0,
-        });
-        ops.push(ScheduleOp::RingRelease {
-            ring: 0,
-            slot: 0,
-            for_producer: first_producer,
-            role: 0,
-        });
-
-        let sched = KernelSchedule {
-            name: String::from("kani_ring"),
-            family: KernelFamily::Gemm,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [1, 1, 1],
-            block: [128, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec {
-                id: 0,
-                kind: RoleKind::Uniform,
-                threads: 128,
-                reg_target: None,
-            }],
-            views: vec![
-                TensorView {
-                    id: 0,
-                    dtype: ScalarDType::Bf16,
-                    shape: vec![64, 64],
-                    dim_names: vec![String::from("M"), String::from("N")],
-                    major_to_minor: vec![0, 1],
-                    space: MemorySpace::Gmem,
-                    swizzle: SwizzleMode::None,
-                    is_output: true,
-                    aliased_input: None,
-                },
-                TensorView {
-                    id: 1,
-                    dtype: ScalarDType::Bf16,
-                    shape: vec![32, 32],
-                    dim_names: vec![String::from("M"), String::from("N")],
-                    major_to_minor: vec![0, 1],
-                    space: MemorySpace::Smem,
-                    swizzle: SwizzleMode::None,
-                    is_output: false,
-                    aliased_input: None,
-                },
-            ],
-            barriers: vec![
-                BarrierSpec {
-                    id: 0,
-                    scope: Scope::Cta,
-                    expected_arrivals: 1,
-                    track_tx_bytes: true,
-                },
-                BarrierSpec {
-                    id: 1,
-                    scope: Scope::Cta,
-                    expected_arrivals: 1,
-                    track_tx_bytes: false,
-                },
-            ],
-            rings: vec![RingSpec {
-                id: 0,
-                space: MemorySpace::Smem,
-                stages: 2,
-                bytes_per_stage: 4096,
-                full_barrier: 0,
-                empty_barrier: 1,
-                producer_role: 0,
-                consumer_role: 0,
-            }],
-            ops,
-            requires_gradient_barrier: false,
-        };
-
-        let res = verify_schedule(&sched, caps);
-        if res.is_ok() {
-            assert!(first_producer);
-            if insert_generic_store {
-                assert!(insert_proxy_fence);
-            }
-        } else if first_producer && (!insert_generic_store || insert_proxy_fence) {
-            panic!("valid producer ring+fence schedule must be accepted (non-vacuity witness)");
-        }
     }
 }

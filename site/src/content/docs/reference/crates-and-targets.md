@@ -45,7 +45,8 @@ cargo test --manifest-path rust/Cargo.toml --workspace --release
 sh tools/aeneas_lean.sh
 
 # Kani bounded model checking
-sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts --locked
+sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-facts
+sh tools/kani.sh --manifest-path rust/Cargo.toml -p rime-algebra --features kani-pure
 
 # Miri undefined-behavior checks
 sh tools/miri.sh

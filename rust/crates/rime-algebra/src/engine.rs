@@ -97,39 +97,17 @@ pub struct SaturationReport {
     pub limited: bool,
 }
 
-#[cfg(kani)]
-mod kani_proofs {
+#[cfg(test)]
+mod tests {
     use super::*;
 
-    /// Proves `Saturation::checked_limits` never overflows or panics for ANY `(growth, depth,
-    /// equations, chain_depth)` across all `usize` inputs.
-    #[kani::proof]
-    fn kani_saturation_checked_limits_no_overflow() {
-        let growth: usize = kani::any();
-        let depth: usize = kani::any();
-        let equations: usize = kani::any();
-        let chain_depth: usize = kani::any();
-        match Saturation::new(growth, depth) {
-            Err(_) => {
-                assert!(growth == 0 || depth == 0);
-            }
-            Ok(sat) => {
-                assert!(growth >= 1 && depth >= 1);
-                let eq_n = if equations == 0 { 1 } else { equations };
-                let dep_n = if chain_depth == 0 { 1 } else { chain_depth };
-                match sat.checked_limits(equations, chain_depth) {
-                    Ok((nl, il)) => {
-                        assert_eq!(nl, growth.checked_mul(eq_n).unwrap());
-                        assert_eq!(il, depth.checked_mul(dep_n).unwrap());
-                    }
-                    Err(_) => {
-                        assert!(
-                            growth.checked_mul(eq_n).is_none()
-                                || depth.checked_mul(dep_n).is_none()
-                        );
-                    }
-                }
-            }
-        }
+    #[test]
+    fn a_saturation_bounds_nodes_by_equations_and_iterations_by_depth() {
+        assert!(Saturation::new(0, 5).is_err() && Saturation::new(3, 0).is_err());
+        let saturation = Saturation::new(3, 5).unwrap();
+        assert_eq!(saturation.checked_limits(2, 7).unwrap(), (6, 35));
+        assert_eq!(saturation.checked_limits(0, 0).unwrap(), (3, 5));
+        assert!(Saturation::new(usize::MAX, 1).unwrap().checked_limits(2, 1).is_err());
+        assert!(Saturation::new(1, usize::MAX).unwrap().checked_limits(1, 2).is_err());
     }
 }

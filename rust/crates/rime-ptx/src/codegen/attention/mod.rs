@@ -5491,7 +5491,7 @@ mod kani_proofs {
         } else if target_sm == TargetSm::Sm100a
             && direction == AttentionDirection::Forward
             && dtype == MmaDType::Bf16
-            && spec.block_q == 128
+            && spec.block_q == 256
             && spec.block_kv == 64
             && spec.head_dim == 128
             && spec.stages == 2
