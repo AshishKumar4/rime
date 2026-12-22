@@ -24,7 +24,7 @@ pub struct Gpu {
     context: Arc<Context>,
     pool: Arc<Owned<Arc<MemPool>>>,
     retirement: Retirement,
-    network: RawDeviceBuffer,
+    network: Arc<Network>,
 }
 
 impl Gpu {
@@ -53,7 +53,7 @@ impl Gpu {
         // A pool returns its free memory to the driver at every synchronize unless told to keep it.
         pool.set_release_threshold(u64::MAX)?;
         let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
-        let network = Network::of(&context);
+        let network = Arc::default();
         Ok(Self {
             context,
             pool,
@@ -98,8 +98,11 @@ impl Gpu {
     /// Joins the communicator `id` once every one of `ranks` has. `ranks` are its ranks in its own order, by
     /// the numbers all ranks of the job know each other by, and `rank` is this process's.
     ///
-    /// This waits for the others. Each device needs a rank with a thread and a [`Gpu`] of its own. NCCL uses the
-    /// device's primary context, which is what [`open`](Self::open) gives.
+    /// This waits for the others, which must give the same `ranks` in the same order. Ranks that have several
+    /// communicators to join must do so in the same order, each with an id of its own.
+    ///
+    /// Each device needs a rank with a thread and a [`Gpu`] of its own. NCCL uses the device's primary context,
+    /// which is what [`open`](Self::open) gives.
     pub fn join(
         &self,
         id: &CommunicatorId,
@@ -139,8 +142,7 @@ impl Gpu {
         }
     }
 
-    /// What every submission with a collective leases.
-    pub(crate) fn network(&self) -> &RawDeviceBuffer {
+    pub(crate) fn network(&self) -> &Arc<Network> {
         &self.network
     }
 
@@ -155,9 +157,9 @@ impl Gpu {
     /// As [`compile`](Self::compile), for a step that ranks run together, each with a step of its own. All
     /// ranks of the job must call this, those whose step has no collective too.
     ///
-    /// Every rank first learns what collectives the others will run, and
-    /// [`rime_graph::agree`] finds whether all of them would get to the end. Where they would not, or where any
-    /// rank fails, every rank gets an error, and none is left waiting.
+    /// Every rank first learns what collectives the others will run, and [`rime_graph::agree`] finds whether they
+    /// fit together. Where they do not, or where a rank fails by itself, every rank gets an error and none waits
+    /// for another. NCCL failing on one rank may still leave others waiting in it.
     ///
     /// `exchange` gives some bytes to every other rank and returns what each rank gave, by its number, its own
     /// included. It is called up to twice.

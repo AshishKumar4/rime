@@ -31,7 +31,7 @@ struct Meeting {
     bool over = false;
 };
 struct World {
-    int joined = 0, left = 0;
+    int joined = 0, connected = 0, left = 0;
     std::map<uint64_t, Meeting> meetings;
 };
 struct Comm {
@@ -41,14 +41,16 @@ struct Comm {
     bool one_graph;      // Whether graphs need no events of it.
     uint64_t met = 0;
     int captured = 0;    // Collectives in graphs that are still there.
+    bool connected = false;
+    std::deque<Call> posted{};  // What the host was called for, for the collectives to come.
     std::atomic<ncclResult_t> error{ncclSuccess};
 };
 
-std::map<std::string, World> worlds;
+std::map<std::string, World*> worlds;  // The last of each id.
 std::map<CUcontext, int> under_way;
 bool delaying = false;      // Whether NCCL returns at once, and goes on by itself.
 bool refusing = false;      // Whether no one can join.
-bool reaching_out = false;  // Whether collectives go to another machine, which the host must help with.
+unsigned reaching_out = 0;  // The devices whose collectives go to another machine, for which the host is called.
 thread_local int depth = 0;
 thread_local ncclResult_t grouped_error = ncclSuccess;
 thread_local std::vector<std::pair<Comm*, Call>> grouped;
@@ -130,7 +132,12 @@ std::vector<std::vector<uint8_t>> exchange(const std::vector<Call>& calls) {
     return left;
 }
 
-Op come(Comm* comm, const std::vector<Call>& calls, Meeting** out) {
+Op come(Comm* comm, const std::vector<Call>& calls, bool posts, Meeting** out) {
+    // Reversed calls to the host have NCCL send what is meant for another collective.
+    if (posts) {
+        if (comm->posted.empty() || !comm->posted.front().like(calls[0])) note("wrong-post");
+        if (!comm->posted.empty()) comm->posted.pop_front();
+    }
     Meeting& meeting = comm->world->meetings[comm->met++];
     *out = &meeting;
     meeting.calls[comm->rank] = calls;
@@ -159,7 +166,27 @@ Op come(Comm* comm, const std::vector<Call>& calls, Meeting** out) {
     };
 }
 
+// Waits for other ranks.
+template <class F>
+ncclResult_t until(F done) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;; std::this_thread::sleep_for(std::chrono::microseconds(200))) {
+        Guard guard(lock);
+        if (done()) return ncclSuccess;
+        if (std::chrono::steady_clock::now() > end) return ncclTimeout;
+    }
+}
+
 ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t handle) {
+    // The first collective of a communicator connects its ranks, which each has to come for.
+    if (!std::exchange(comm->connected, true)) {
+        {
+            Guard guard(lock);
+            ++comm->world->connected;
+        }
+        ncclResult_t connected = until([=] { return comm->world->connected >= comm->ranks; });
+        if (connected != ncclSuccess) return connected;
+    }
     Guard guard(lock);
     Stream* stream = of(handle);
     if (!stream->capture) return ncclInvalidUsage;
@@ -180,10 +207,16 @@ ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t ha
     if (comm->ranks == 1 && std::all_of(calls.begin(), calls.end(), [](auto& call) { return call.from == call.to; }))
         return ncclSuccess;
     if (!comm->one_graph) add(CU_GRAPH_NODE_TYPE_WAIT_EVENT, {});
-    if (reaching_out) stream->last = {add(CU_GRAPH_NODE_TYPE_HOST, stream->last)};
+    // The call to the host waits for nothing, not even what the stream had before.
+    auto device = reinterpret_cast<int*>(comm->context) - primary_contexts;
+    bool posts = device >= 0 && device < kDevices && reaching_out >> device & 1;
+    if (posts) {
+        stream->last.push_back(add(CU_GRAPH_NODE_TYPE_HOST, {}));
+        stream->last.back()->run = [=] { comm->posted.push_back(calls[0]); };
+    }
     Node* node = add(CU_GRAPH_NODE_TYPE_KERNEL, stream->last);
     auto* meeting = new Meeting*;
-    node->meet = [=] { return come(comm, calls, meeting); };
+    node->meet = [=] { return come(comm, calls, posts, meeting); };
     // Its results are there once its last nodes have run, of which NCCL may have several.
     size_t ends = std::min<size_t>(calls.size(), 2);
     stream->last.assign(ends, nullptr);
@@ -209,17 +242,6 @@ ncclResult_t call(ncclComm_t handle, cudaStream_t stream, Call call) {
     return ncclSuccess;
 }
 
-// Waits for other ranks.
-template <class F>
-ncclResult_t until(F done) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (;; std::this_thread::sleep_for(std::chrono::microseconds(200))) {
-        Guard guard(lock);
-        if (done()) return ncclSuccess;
-        if (std::chrono::steady_clock::now() > end) return ncclTimeout;
-    }
-}
-
 // Does something on a thread of NCCL's, after a while.
 template <class F>
 void later(Comm* comm, F work) {
@@ -232,17 +254,19 @@ void later(Comm* comm, F work) {
 
 void forget(Graph* graph) {
     for (Comm* comm : graph->comms) --comm->captured;
-    for (Node* node : graph->nodes)
+    for (Node* node : graph->nodes) {
         if (node->turn) forget(of(node->turn));
+        if (node->child) forget(node->child);
+    }
 }
 
 }  // namespace
 
 extern "C" {
 
-void stand_in_reach_out(int reach) {
+void stand_in_reach_out(int devices) {
     Guard guard(lock);
-    reaching_out = reach;
+    reaching_out = devices;
 }
 void stand_in_delay(int delay) {
     Guard guard(lock);
@@ -280,7 +304,10 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* out, int ranks, ncclUniqueId uni
     World* world;
     {
         Guard guard(lock);
-        world = &worlds[std::string(unique.internal, sizeof unique.internal)];
+        World*& last = worlds[std::string(unique.internal, sizeof unique.internal)];
+        // One id may do for several, one after another.
+        if (!last || last->joined == ranks) last = new World;
+        world = last;
         ++world->joined;
     }
     auto* comm = new Comm{world, rank, ranks, current, config->graphUsageMode == 1};

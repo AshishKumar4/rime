@@ -141,6 +141,8 @@ fn assert_sound(driver: &mut Driver) {
         "communicator-destroyed-early",
         "stuck",
         "out-of-bounds",
+        "wrong-post",
+        "destroy-moved-graph",
     ];
     for fault in faults {
         assert_eq!(driver.position(fault), None, "{:#?}", driver.seen);
@@ -386,11 +388,13 @@ fn ranks_that_do_not_fit_together_all_get_an_error() {
     );
     // Two communicators of the same ranks, used the other way round on one.
     let errors = on_ranks(2, |mut rank| {
-        let mut joined: Vec<Communicator> = rank
-            .join(&[&[0, 1], &[0, 1]])
-            .into_iter()
-            .flatten()
-            .collect();
+        // Of one id, as NCCL_COMM_ID has it.
+        let join = || {
+            rank.gpu
+                .join(&CommunicatorId([7; 128]), &[0, 1], rank.number)
+                .unwrap()
+        };
+        let mut joined = [join(), join()];
         if rank.number == 1 {
             joined.reverse();
         }
@@ -430,7 +434,52 @@ fn ranks_that_do_not_fit_together_all_get_an_error() {
         "{}",
         errors[2]
     );
-    assert_eq!(driver.position("create-graph"), None);
+    // One cannot even have an empty graph.
+    let errors = on_ranks(3, |mut rank| {
+        let world = rank.world();
+        let word = rank.words(&[1]);
+        let mut step = Step::new();
+        let word = step.tensor(&word);
+        step.collective(&world, SUM, &[(word, word)]).unwrap();
+        driver.refuse(b"stand_in_refuse_graphs", rank.number == 1);
+        rank.compile(step).map(drop).unwrap_err()
+    });
+    let full = sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
+    assert!(
+        matches!(errors[0], RuntimeError::Peer { rank: 1 }),
+        "{}",
+        errors[0]
+    );
+    assert!(matches!(errors[1], RuntimeError::Driver(DriverError(code)) if code == full));
+    assert!(
+        matches!(errors[2], RuntimeError::Peer { rank: 1 }),
+        "{}",
+        errors[2]
+    );
+    // As many bytes, of other types.
+    let errors = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let (dtype, count) = [(BufferDType::U16, 2), (BufferDType::U8, 4)][rank.number];
+        let mut step = Step::new();
+        let [from, to] = [count, 2 * count].map(|count| {
+            let zeros = rank.gpu.zeros(&mut rank.stream, dtype, &[count]).unwrap();
+            step.tensor(&zeros)
+        });
+        step.collective(&world, Collective::AllGather, &[(from, to)])
+            .unwrap();
+        rank.compile(step).map(drop).unwrap_err()
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 0,
+            other: 1,
+            at: 0,
+        },
+    );
+    // NCCL was asked for nothing in any of these.
+    assert_eq!(driver.position("capture"), None);
 
     // One whose graph could not be built, after all others have theirs.
     let errors = on_ranks(3, |mut rank| {
@@ -558,29 +607,44 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
         let refused = rank.compile(step).map(drop);
         assert!(matches!(refused, Err(RuntimeError::OwnWord)), "{refused:?}");
     });
-    driver.refuse(b"stand_in_reach_out", true);
+    // Both devices have the host called, for collectives that differ, which must come in their order.
+    driver.set(b"stand_in_reach_out", 0b11);
     on_ranks(2, |mut rank| {
         let world = rank.world();
-        let word = rank.words(&[1]);
-        let mut outside = Step::new();
-        let value = outside.tensor(&word);
-        for _ in 0..3 {
-            outside.collective(&world, SUM, &[(value, value)]).unwrap();
+        let [one, two] = [&[1][..], &[1, 2]].map(|words| rank.words(words));
+        let mut step = Step::new();
+        let [one_, two_] = [&one, &two].map(|tensor| step.tensor(tensor));
+        for (kind, word) in [(SUM, one_), (SUM, two_), (MAX, one_)] {
+            step.collective(&world, kind, &[(word, word)]).unwrap();
         }
-        let mut outside = rank.compile(outside).unwrap();
-        rank.replay(&mut outside);
-        assert_eq!(rank.read(&word), [8]);
-        let mut looped = Step::new();
-        let value = looped.tensor(&word);
-        looped
-            .repeat(3, |step| step.collective(&world, SUM, &[(value, value)]))
-            .unwrap();
-        let refused = rank.compile(looped).map(drop);
-        assert!(
-            matches!(refused, Err(RuntimeError::Loop("a call to the host"))),
-            "{refused:?}"
-        );
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        assert_eq!([rank.read(&one), rank.read(&two)], [vec![2], vec![2, 4]]);
     });
+    // Only one does. It is the one that is told, and it leaves the other nowhere to wait.
+    driver.set(b"stand_in_reach_out", 0b01);
+    let errors = on_ranks(2, |mut rank| {
+        let joined = rank.join(&[&[0, 1], &[0, 1]]);
+        let word = rank.words(&[1]);
+        let mut step = Step::new();
+        let word = step.tensor(&word);
+        let mut joined = joined.iter().flatten();
+        let (looped, after) = (joined.next().unwrap(), joined.next().unwrap());
+        step.repeat(3, |step| step.collective(looped, SUM, &[(word, word)]))
+            .unwrap();
+        step.collective(after, SUM, &[(word, word)]).unwrap();
+        rank.compile(step).map(drop).unwrap_err()
+    });
+    assert!(
+        matches!(errors[0], RuntimeError::Loop("a call to the host")),
+        "{}",
+        errors[0]
+    );
+    assert!(
+        matches!(errors[1], RuntimeError::Peer { rank: 0 }),
+        "{}",
+        errors[1]
+    );
     assert_sound(&mut driver);
 }
 
@@ -677,13 +741,7 @@ fn a_borrowed_communicator_of_one_rank_keeps_the_order() {
         };
         let refused = borrow(&[0, 1]).map(drop);
         assert!(
-            matches!(
-                refused,
-                Err(RuntimeError::Ranks {
-                    expected: 1,
-                    got: 2
-                })
-            ),
+            matches!(refused, Err(RuntimeError::Ranks(_))),
             "{refused:?}"
         );
         let alone = borrow(&[0]).unwrap();
@@ -823,14 +881,17 @@ fn collectives_that_make_no_sense_are_refused() {
             refused.map(drop),
             sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT,
         );
-        let outside = rank
-            .gpu
-            .join(&CommunicatorId([0; 128]), &[5, 6], rank.number)
-            .map(drop);
-        assert!(
-            matches!(outside, Err(RuntimeError::NotInGroup { .. })),
-            "{outside:?}"
-        );
+        // Ranks without this one, and with one twice.
+        for ranks in [[5, 6], [0, 0], [1, 1]] {
+            let refused = rank
+                .gpu
+                .join(&CommunicatorId([0; 128]), &ranks, rank.number)
+                .map(drop);
+            assert!(
+                matches!(refused, Err(RuntimeError::Ranks(_))),
+                "{refused:?}"
+            );
+        }
     });
     drop(driver);
 }

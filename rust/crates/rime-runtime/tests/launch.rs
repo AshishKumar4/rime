@@ -165,9 +165,13 @@ impl Driver {
     }
 
     fn refuse(&self, function: &[u8], refuse: bool) {
-        type Refuse = unsafe extern "C" fn(c_int);
+        self.set(function, refuse.into());
+    }
+
+    fn set(&self, function: &[u8], value: c_int) {
+        type Set = unsafe extern "C" fn(c_int);
         // SAFETY: `function` is one of the stand-in's own with this signature.
-        unsafe { self.library.get::<Refuse>(function).unwrap()(refuse.into()) }
+        unsafe { self.library.get::<Set>(function).unwrap()(value) }
     }
 
     fn set_capability(&self, major: c_int, minor: c_int) {

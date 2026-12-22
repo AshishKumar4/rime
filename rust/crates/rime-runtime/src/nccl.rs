@@ -222,7 +222,11 @@ impl Nccl {
         own: usize,
     ) -> Result<Handle, RuntimeError> {
         let mut handle = Handle(null_mut());
-        let (ranks, own) = (ranks as c_int, own as c_int);
+        let number = |ranks: usize| {
+            let too_many = |_| RuntimeError::Ranks(format!("{ranks} are too many"));
+            c_int::try_from(ranks).map_err(too_many)
+        };
+        let (ranks, own) = (number(ranks)?, number(own)?);
         // SAFETY: NCCL reads the configuration during the call, and writes one handle.
         let code = unsafe { (self.comm_init)(&mut handle, ranks, *id, own, &mut Config::new()) };
         if handle.0.is_null() {

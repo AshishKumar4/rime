@@ -39,7 +39,7 @@ struct Stream {
     uint64_t submitted = 0, completed = 0;
     bool held = false;
     std::deque<Op> waiting;
-    // Where its work is captured, and the nodes the next would wait for.
+    // The graph its work is captured in, and the nodes the next would wait for.
     Graph* capture = nullptr;
     std::vector<Node*> last;
 };
@@ -73,6 +73,7 @@ struct Node {
     // A loop's: the word that steers it, and the graph of one turn.
     uint32_t* condition = nullptr;
     CUgraph turn = nullptr;
+    Graph* child = nullptr;
     // A collective's: comes to the other ranks, and returns what says whether they are done.
     std::function<Op()> meet;
 };
@@ -81,6 +82,7 @@ struct Graph {
     std::vector<Node*> nodes;
     std::vector<uint32_t*> conditions;
     std::vector<Comm*> comms;  // One for each of its collectives.
+    bool moved = false;        // Whether it is part of another.
 };
 struct Block {
     size_t bytes;
@@ -107,6 +109,7 @@ std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
+thread_local bool refusing_graphs = false;
 int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
 
@@ -306,6 +309,11 @@ bool attempt(Run& run, Node* node) {
             if (!advance(*turn)) return false;
         }
     }
+    if (node->child) {
+        auto& run_of_child = run.turns[node];
+        if (!run_of_child) run_of_child = std::make_shared<Run>(Run{node->child, {}, {}, {}});
+        return advance(*run_of_child);
+    }
     if (node->meet) {
         auto [met, first] = run.met.try_emplace(node);
         if (first) met->second = node->meet(), ++moves;
@@ -336,7 +344,8 @@ CUresult complete(Graph* graph);
 CUresult complete_turn(Graph* graph) {
     for (Node* node : graph->nodes)
         if (node->type == CU_GRAPH_NODE_TYPE_HOST || node->type == CU_GRAPH_NODE_TYPE_EVENT_RECORD ||
-            node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT)
+            node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT ||
+            (node->child && complete_turn(node->child) != CUDA_SUCCESS))
             return CUDA_ERROR_INVALID_VALUE;
     return complete(graph);
 }
@@ -383,6 +392,8 @@ void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
 }
+// On the calling thread alone.
+void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
@@ -620,6 +631,7 @@ CUresult CUDAAPI cuTensorMapEncodeTiled(CUtensorMap* out, CUtensorMapDataType ty
 
 CUresult CUDAAPI cuGraphCreate(CUgraph* graph, unsigned int) {
     Guard guard(lock);
+    if (refusing_graphs) return CUDA_ERROR_OUT_OF_MEMORY;
     *graph = reinterpret_cast<CUgraph>(new Graph);
     note("create-graph ", id(*graph));
     return CUDA_SUCCESS;
@@ -699,6 +711,16 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             loop.phGraph_out = &node->turn;
             break;
         }
+        case CU_GRAPH_NODE_TYPE_EMPTY: break;
+        case CU_GRAPH_NODE_TYPE_GRAPH: {
+            auto* child = of(params->graph.graph);
+            // Cloned, it would be two graphs to destroy. CUDA does not say that it takes an empty one.
+            if (params->graph.ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE || child->moved || child->nodes.empty())
+                return CUDA_ERROR_INVALID_VALUE;
+            child->moved = true;
+            node->child = child;
+            break;
+        }
         default: return CUDA_ERROR_NOT_SUPPORTED;
     }
     of(graph)->nodes.push_back(node);
@@ -739,28 +761,13 @@ CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
     return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuStreamBeginCaptureToGraph(CUstream stream, CUgraph graph, const CUgraphNode* waits,
-                                             const CUgraphEdgeData* edges, size_t count, CUstreamCaptureMode mode) {
+CUresult CUDAAPI cuStreamBeginCapture(CUstream stream, CUstreamCaptureMode mode) {
     Guard guard(lock);
-    const auto& nodes = of(graph)->nodes;
     // Any other mode keeps other threads from allocating meanwhile.
-    if (edges || of(stream)->capture || mode != CU_STREAM_CAPTURE_MODE_RELAXED) return CUDA_ERROR_INVALID_VALUE;
+    if (!current || of(stream)->capture || mode != CU_STREAM_CAPTURE_MODE_RELAXED) return CUDA_ERROR_INVALID_VALUE;
+    note("capture");
     of(stream)->last.clear();
-    for (size_t i = 0; i < count; ++i) {
-        auto* first = reinterpret_cast<Node*>(waits[i]);
-        if (std::find(nodes.begin(), nodes.end(), first) == nodes.end()) return CUDA_ERROR_INVALID_VALUE;
-        of(stream)->last.push_back(first);
-    }
-    of(stream)->capture = of(graph);
-    return CUDA_SUCCESS;
-}
-CUresult CUDAAPI cuStreamGetCaptureInfo(CUstream stream, CUstreamCaptureStatus* status, cuuint64_t*, CUgraph* graph,
-                                        const CUgraphNode** last, const CUgraphEdgeData**, size_t* count) {
-    Guard guard(lock);
-    *status = of(stream)->capture ? CU_STREAM_CAPTURE_STATUS_ACTIVE : CU_STREAM_CAPTURE_STATUS_NONE;
-    if (graph) *graph = reinterpret_cast<CUgraph>(of(stream)->capture);
-    if (last) *last = reinterpret_cast<const CUgraphNode*>(of(stream)->last.data());
-    if (count) *count = of(stream)->last.size();
+    of(stream)->capture = new Graph;
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuStreamEndCapture(CUstream stream, CUgraph* graph) {
@@ -778,7 +785,7 @@ CUresult CUDAAPI cuGraphExecDestroy(CUgraphExec exec) {
 }
 CUresult CUDAAPI cuGraphDestroy(CUgraph graph) {
     Guard guard(lock);
-    note("destroy-graph ", id(graph));
+    note(of(graph)->moved ? "destroy-moved-graph " : "destroy-graph ", id(graph));
     forget(of(graph));
     return CUDA_SUCCESS;
 }

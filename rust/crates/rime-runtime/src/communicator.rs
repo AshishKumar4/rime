@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use cuda_core::{Context, DeviceAllocation, ForeignOwner, RawDeviceBuffer, sys};
+use cuda_core::{Context, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
 
 use crate::nccl::{Handle, Nccl, Part};
@@ -19,7 +20,7 @@ struct Joined {
     /// NCCL takes one call at a time.
     handle: Mutex<Handle>,
     group: Group,
-    network: RawDeviceBuffer,
+    network: Arc<Network>,
     context: Arc<Context>,
     end: End,
 }
@@ -36,21 +37,21 @@ impl Communicator {
     /// As for [`Nccl::join`].
     pub(crate) unsafe fn join(
         context: &Arc<Context>,
-        network: &RawDeviceBuffer,
+        network: &Arc<Network>,
         id: &CommunicatorId,
         ranks: &[usize],
         rank: usize,
     ) -> Result<Self, RuntimeError> {
-        let own = ranks.iter().position(|&other| other == rank);
-        let own = own.ok_or(RuntimeError::NotInGroup { rank })?;
+        check_ranks(ranks)?;
+        let own = (ranks.iter().position(|&other| other == rank))
+            .ok_or_else(|| RuntimeError::Ranks(format!("{ranks:?} does not have {rank}")))?;
         let nccl = Nccl::get()?;
         let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
+        // Ids may be alike: NCCL can be set to use one for all. All members join as often as each other.
+        let times = network.join(ranks);
+        let name = name(id.0.into_iter().chain(times.to_le_bytes()), true);
         // SAFETY: the caller's promise.
         let handle = unsafe { nccl.join(id, ranks.len(), own) }?;
-        // FNV-1a of what tells this communicator from others.
-        let name = id.0.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
         let group = Group {
             name,
             ranks: ranks.to_vec(),
@@ -69,7 +70,7 @@ impl Communicator {
     /// `handle` must be live while `owner` is, and a communicator of the device `network` is of.
     pub(crate) unsafe fn borrow(
         context: &Arc<Context>,
-        network: &RawDeviceBuffer,
+        network: &Arc<Network>,
         handle: *mut c_void,
         name: u64,
         ranks: &[usize],
@@ -78,14 +79,13 @@ impl Communicator {
         let (nccl, handle) = (Nccl::get()?, Handle(handle));
         // SAFETY: the caller's promise.
         let (count, _) = unsafe { nccl.place(handle) }?;
+        check_ranks(ranks)?;
         if count != ranks.len() {
-            return Err(RuntimeError::Ranks {
-                expected: count,
-                got: ranks.len(),
-            });
+            let what = format!("the communicator is among {count}, not {ranks:?}");
+            return Err(RuntimeError::Ranks(what));
         }
         let group = Group {
-            name,
+            name: self::name(name.to_le_bytes(), false),
             ranks: ranks.to_vec(),
         };
         Ok(Self::new(
@@ -103,7 +103,7 @@ impl Communicator {
         handle: Handle,
         group: Group,
         context: &Arc<Context>,
-        network: &RawDeviceBuffer,
+        network: &Arc<Network>,
         end: End,
     ) -> Self {
         let (handle, network, context) = (Mutex::new(handle), network.clone(), context.clone());
@@ -128,12 +128,16 @@ impl Communicator {
         self.with(|handle| unsafe { self.0.nccl.status(handle) })
     }
 
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        &self.0.context
+    }
+
     pub(crate) fn group(&self) -> &Group {
         &self.0.group
     }
 
     /// The network of the device it is of: see [`Network`].
-    pub(crate) fn network(&self) -> &RawDeviceBuffer {
+    pub(crate) fn network(&self) -> &Arc<Network> {
         &self.0.network
     }
 
@@ -170,26 +174,62 @@ impl Drop for Joined {
     }
 }
 
-/// What all collectives of a device use, whichever ranks they are among. NCCL can hang where two of them are
-/// under way in a different order on another device, so a submission with a collective leases this to write.
-/// That keeps two streams from having one at once.
-pub(crate) struct Network(pub(crate) Arc<Context>);
+/// What a `Gpu` and its clones know of their collectives.
+///
+/// NCCL can hang where two collectives are under way on a device in a different order than on another,
+/// whichever ranks they are among. So the submissions that have any must all be on one stream at a time.
+#[derive(Debug, Default)]
+pub(crate) struct Network {
+    /// The stream that has some, by its handle, and how many submissions.
+    busy: Mutex<(usize, usize)>,
+    /// How often each list of ranks was joined.
+    joins: Mutex<HashMap<Vec<usize>, u64>>,
+}
+
+/// Held by a submission with collectives until it is finished.
+pub(crate) struct Turn(Arc<Network>);
 
 impl Network {
-    pub(crate) fn of(context: &Arc<Context>) -> RawDeviceBuffer {
-        RawDeviceBuffer::foreign(Arc::new(Self(context.clone())), 1)
+    pub(crate) fn take(self: &Arc<Self>, stream: sys::CUstream) -> Result<Turn, DriverError> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let (on, submissions) = *busy;
+        if submissions > 0 && on != stream as usize {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY));
+        }
+        *busy = (stream as usize, submissions + 1);
+        Ok(Turn(self.clone()))
+    }
+
+    /// One more than how often `ranks` were joined before.
+    fn join(&self, ranks: &[usize]) -> u64 {
+        let mut joins = self.joins.lock().unwrap_or_else(PoisonError::into_inner);
+        let times = joins.entry(ranks.to_vec()).or_default();
+        *times += 1;
+        *times
     }
 }
 
-// SAFETY: no one reads or writes the byte this says it has. It is only leased.
-unsafe impl DeviceAllocation for Network {
-    fn device_ptr(&self) -> sys::CUdeviceptr {
-        1
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.busy.lock().unwrap_or_else(PoisonError::into_inner).1 -= 1;
     }
-    fn len_bytes(&self) -> usize {
-        1
-    }
-    fn context(&self) -> Arc<Context> {
-        self.0.clone()
+}
+
+/// FNV-1a of `bytes`, with its highest bit as `owned`: no communicator joined here has the name of another
+/// runtime's.
+fn name(bytes: impl IntoIterator<Item = u8>, owned: bool) -> u64 {
+    let hash = (bytes.into_iter()).fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    hash >> 1 | u64::from(owned) << 63
+}
+
+/// Refuses a list of ranks that has one twice.
+fn check_ranks(ranks: &[usize]) -> Result<(), RuntimeError> {
+    let once = (1..ranks.len()).all(|i| !ranks[..i].contains(&ranks[i]));
+    if once {
+        Ok(())
+    } else {
+        Err(RuntimeError::Ranks(format!("{ranks:?} has one twice")))
     }
 }

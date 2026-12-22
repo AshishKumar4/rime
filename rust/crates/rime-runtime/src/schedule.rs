@@ -41,17 +41,19 @@ impl Writer<'_> {
                 Action::Collective { among, kind, pairs } => {
                     firsts[op] = Some(self.schedule.events.len());
                     let group = self.group(among.group().clone());
-                    self.schedule
-                        .events
-                        .extend(pairs.iter().enumerate().map(|(i, pair)| {
-                            Event::Collective(Collective {
-                                group,
-                                kind: *kind,
-                                element: pair.element as u32,
-                                count: pair.count,
-                                joined: i > 0,
-                            })
+                    for (i, pair) in pairs.iter().enumerate() {
+                        // As the step has them. What NCCL is asked for may be alike where these are not.
+                        let from = self.slots[pair.from]
+                            .contract
+                            .expect("an operand has a shape");
+                        self.schedule.events.push(Event::Collective(Collective {
+                            group,
+                            kind: *kind,
+                            element: from.dtype as u32,
+                            count: from.checked_numel().expect("its bytes were counted"),
+                            joined: i > 0,
                         }));
+                    }
                 }
                 Action::Loop { until, body, .. } => {
                     let (_, turn) = loops.next().expect("every loop has a plan");

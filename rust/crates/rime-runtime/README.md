@@ -60,18 +60,28 @@ Ranks that run collectives in different orders wait for each other forever. So `
 
 1. Every rank makes its plan and all else that could fail on it alone.
 2. The ranks exchange the collectives they are about to run, through a function the caller gives.
-3. `rime_graph::agree` finds whether all ranks would get to the end. If not, its error names a rank that would wait forever
-   and the one it would wait for.
-4. Only then is NCCL asked for anything. If a graph cannot be built after all, every rank hears of it.
+3. `rime_graph::agree` finds whether all ranks come to the end of them together. If not, its error names a rank that cannot
+   go on and the one it needs. Ranks whose loops are written differently are refused too, even where they would come to the
+   same.
+4. Only then is NCCL asked for anything. Each collective becomes a graph of its own, in the same order on every rank, and
+   part of the step's graph.
+5. The ranks tell each other whether their graphs were built. If one was not, every rank gets an error.
 
 A device runs one collective at a time, in the order the step has them, whichever ranks they are among: NCCL can hang
 otherwise. Two streams of a `Gpu` cannot have collectives under way at once.
 
-What is left to the caller:
+What this does not cover, and the caller has to:
 
-- One thread and one `Gpu` for each device. CUDA may hold up a thread that launches a graph until other ranks launch theirs.
-- Ranks replay graphs they compiled together in the same order.
-- If a rank is lost while a graph runs, the others wait. `Communicator::status` tells of it. Nothing here ends the wait.
+- **Threads.** One thread and one `Gpu` for each device. CUDA may hold up a thread that launches a graph until other ranks
+  launch theirs.
+- **Joining.** Ranks join communicators in the same order, and give the ranks of each in the same order.
+- **Replays.** Ranks replay graphs they compiled together in the same order, and all of them do. A replay fails with
+  `CUDA_ERROR_NOT_READY` where another stream has yet to be found finished with what it uses. That rank has started nothing,
+  and the others wait for it: synchronize the other stream, and replay the graph after all. To avoid it, synchronize the
+  stream a graph was compiled on before replaying it on another.
+- **Endless work.** `agree` takes for granted that what a rank does by itself ends, and that loops do.
+- **Failures of NCCL.** If it fails on one rank while the others are in it, or a rank is lost, the others may wait in it.
+  `Communicator::status` tells of an error it has met. Nothing here ends the wait but ending the process.
 
 In a loop, NCCL can run collectives only where it needs no help from the host. CUDA allows no calls to the host in a loop,
 and NCCL makes some to reach another machine. Such a loop is refused, with an error that says so. Outside loops there is no

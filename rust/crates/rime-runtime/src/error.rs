@@ -19,10 +19,8 @@ pub enum RuntimeError {
         code: i32,
         message: String,
     },
-    #[error("rank {rank} is not one of the communicator's")]
-    NotInGroup { rank: usize },
-    #[error("the communicator is among {expected} ranks, not {got}")]
-    Ranks { expected: usize, got: usize },
+    #[error("the ranks of a communicator: {0}")]
+    Ranks(String),
     #[error("a collective: {0}")]
     Collective(String),
     #[error(
