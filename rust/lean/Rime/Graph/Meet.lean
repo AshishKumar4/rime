@@ -13,7 +13,7 @@ namespace Rime.Graph.Ranks
 open Aeneas Aeneas.Std Result rime_graph
 open Rime.Canon Rime.Algebra
 
-instance : Inhabited rime_graph.ranks.Schedule := ⟨⟨alloc.vec.Vec.new _, alloc.vec.Vec.new _⟩⟩
+instance : Inhabited rime_graph.ranks.Schedule := ⟨⟨alloc.vec.Vec.new _, alloc.vec.Vec.new _, alloc.vec.Vec.new _⟩⟩
 
 /-- How many events rank `r` has. -/
 abbrev events (S : List rime_graph.ranks.Schedule) (r : ℕ) : ℕ := S[r]!.events.val.length
@@ -381,10 +381,45 @@ def sigOf (S : List rime_graph.ranks.Schedule) (N met : ℕ → ℕ → ℕ) (r 
 
 theorem kind_eq_spec (a b : rime_graph.ranks.Kind) :
     rime_graph.ranks.Kind.Insts.CoreCmpPartialEqKind.eq a b ⦃ r => r = true → a = b ⦄ := by
-  rcases a with r | _ | r | _ <;> rcases b with q | _ | q | _ <;> (try cases r) <;> (try cases q) <;>
+  rcases a with r | _ | r | _ | p <;> rcases b with q | _ | q | _ | p' <;> (try cases r) <;> (try cases q) <;>
     simp [rime_graph.ranks.Kind.Insts.CoreCmpPartialEqKind.eq,
       rime_graph.ranks.Reduction.Insts.CoreCmpPartialEqReduction.eq,
-      rime_graph.ranks.Kind.read_discriminant, rime_graph.ranks.Reduction.read_discriminant, WP.spec_ok]
+      rime_graph.ranks.Kind.read_discriminant, rime_graph.ranks.Reduction.read_discriminant, lift, WP.spec_ok]
+
+/-- Kinds that `same_kind` calls the same are, by whom each gets from where they are permutations. -/
+theorem same_kind_spec (sa sb : rime_graph.ranks.Schedule) (a b : rime_graph.ranks.Kind)
+    (ha : KindKnown sa a) (hb : KindKnown sb b) :
+    rime_graph.ranks.same_kind sa a sb b ⦃ r => r = true → kindOf sa a = kindOf sb b ⦄ := by
+  unfold rime_graph.ranks.same_kind
+  cases a with
+  | Permute p =>
+    cases b with
+    | Permute p' =>
+      have hp := ha p rfl
+      have hp' := hb p' rfl
+      simp only
+      refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hp) fun v hv => ?_
+      refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hp') fun w hw => ?_
+      apply WP.spec_mono (same_list_spec _ _)
+      intro x hx hxt
+      have h := hx hxt
+      simp only [dims, deref_val] at h
+      show (rime_graph.ranks.Kind.Permute 0#usize,
+          (sa.permutations.val[p.val]?.map fun v => v.val.map (·.val)).getD []) =
+        (rime_graph.ranks.Kind.Permute 0#usize,
+          (sb.permutations.val[p'.val]?.map fun v => v.val.map (·.val)).getD [])
+      rw [List.getElem?_eq_getElem hp, List.getElem?_eq_getElem hp', ← hv, ← hw]
+      show (_, v.val.map (·.val)) = (_, w.val.map (·.val))
+      rw [h]
+    | _ =>
+      apply WP.spec_mono (kind_eq_spec _ _)
+      intro x hx hxt
+      cases hx hxt
+  | _ =>
+    apply WP.spec_mono (kind_eq_spec _ _)
+    intro x hx hxt
+    rw [← hx hxt]
+    rfl
 
 /-! ## The state -/
 
@@ -560,10 +595,10 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     have hgla : a.val < rk.groups.val.length := by rw [hR.numbers]; exact ha
     have hglb : b.val < rk.groups.val.length := by rw [hR.numbers]; exact hb
     refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hgla) fun ga hga' => ?_
-    have hga1 : ca.group.val < ga.val.length := by rw [row_len hgla hga', hR.counts _ ha]; exact hsa'
+    have hga1 : ca.group.val < ga.val.length := by rw [row_len hgla hga', hR.counts _ ha]; exact hsa'.1
     refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hga1) fun na hna => ?_
     refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hglb) fun gb hgb' => ?_
-    have hgb1 : cb.group.val < gb.val.length := by rw [row_len hglb hgb', hR.counts _ hb]; exact hsb'
+    have hgb1 : cb.group.val < gb.val.length := by rw [row_len hglb hgb', hR.counts _ hb]; exact hsb'.1
     refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hgb1) fun nb hnb => ?_
     have hnav := cell_read hgla hga' hga1 hna
     have hnbv := cell_read hglb hgb' hgb1 hnb
@@ -572,8 +607,9 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     · rw [if_neg' (fun h => h1 (usize_eq_iff.mp h)), WP.spec_ok]
       simp
     rw [if_pos' (usize_eq_iff.mpr h1)]
-    have hgroup := hR.same _ ha _ hb _ hsa' _ hsb' (by rw [← hnav, ← hnbv]; exact h1)
-    refine WP.spec_bind (kind_eq_spec ca.kind cb.kind) fun k hk => ?_
+    have hgroup := hR.same _ ha _ hb _ hsa'.1 _ hsb'.1 (by rw [← hnav, ← hnbv]; exact h1)
+    refine WP.spec_bind (same_kind_spec sa sb ca.kind cb.kind (by rw [← hsav]; exact hsa'.2)
+      (by rw [← hsbv]; exact hsb'.2)) fun k hk => ?_
     cases k with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -593,7 +629,9 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     intro h4
     refine ⟨hbt', ?_⟩
     have h5 : ca.joined = cb.joined := by simpa using h4
-    simp only [whatOf, hk rfl, h2, h3, h5, hgroup, hlevel]
+    have h6 := hk rfl
+    rw [← hsav, ← hsbv] at h6
+    simp only [whatOf, h6, h2, h3, h5, hgroup, hlevel]
   | Begin ta =>
     cases vb with
     | Collective _ => simp [WP.spec_ok]
