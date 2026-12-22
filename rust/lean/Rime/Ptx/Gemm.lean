@@ -2658,7 +2658,8 @@ private theorem derive_gemm_tile_k_spec
               apply hwrap4
               cases family with
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
-                trivial
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+                exact (WP.spec_ok _).mpr trivial
               | HopperWgmmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair
@@ -2691,7 +2692,8 @@ private theorem derive_gemm_tile_k_spec
         · simp only [↓reduceIte]
           cases family with
           | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
-            trivial
+            simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+            exact (WP.spec_ok _).mpr trivial
           | BlackwellTcgen05Tmem =>
             simp only [bind_ok, ↓reduceIte]
             apply hwrap4
@@ -5421,13 +5423,13 @@ private theorem plan_gemm_post_swizzle_spec
                     apply WP.spec_bind hi2_spec
                     intro i2 ⟨hi2_le, hi2_ge32⟩
                     have h1v : (1#u32).val = 1 := rfl
-                    exact ⟨Or.inl h1v, by omega, by omega, hi2_ge32⟩
+                    exact (WP.spec_ok _).mpr ⟨Or.inl h1v, by omega, by omega, hi2_ge32⟩
                   · simp only [↓reduceIte, WP.spec_ok]
                     exact ⟨hrt12, hrc_hw, hrc512, hrc_ge32⟩
                 apply WP.spec_bind hpair_pick
                 rintro ⟨i, i1⟩ ⟨h1, h2, h3, h4⟩
                 dsimp only at h1 h2 h3 h4 ⊢
-                exact ⟨rfl, h1, h2, h3, h4⟩
+                exact (WP.spec_ok _).mpr ⟨rfl, h1, h2, h3, h4⟩
               · simp only [↓reduceIte, WP.spec_ok]
                 exact ⟨by simp, hrt12, hrc_hw, hrc512, hrc_ge32⟩
             · simp only [↓reduceIte, WP.spec_ok]
