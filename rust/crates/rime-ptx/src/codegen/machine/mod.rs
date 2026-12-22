@@ -1912,19 +1912,6 @@ impl<'a> Machine<'a> {
                 });
         }
         let warp = &self.ctas[by.cta].warps[by.warp];
-        if event.comp == self.warp_comp(by.cta, by.warp) {
-            if event.lane != by.lane && warp.epoch <= event.epoch {
-                return false;
-            }
-            let mask = if by.lane == MANY_LANES { ALL_LANES } else { 1 << by.lane };
-            return view != View::Proxy || warp.known_fenced(mask, event.lane) >= event.time;
-        }
-        if event.comp == self.tmem_comp(by.cta, by.warp) {
-            return true;
-        }
-        if by.queue == Some(Queue::Products(event.comp)) {
-            return true;
-        }
         let sees = |clock: &Clock| {
             let of_lane = |word: &Word| {
                 let fenced = word.fenced.get(usize::from(event.lane));
@@ -1933,11 +1920,27 @@ impl<'a> Machine<'a> {
             at(clock.view(view), event.comp) >= event.time
                 || view == View::Proxy && clock.lanes.iter().any(of_lane)
         };
-        sees(&warp.clock)
-            || warp
-                .partial
-                .iter()
-                .any(|(mask, clock)| by.lane != MANY_LANES && mask >> by.lane & 1 == 1 && sees(clock))
+        // What it was told by whoever it waited for.
+        let told = || {
+            let mut own = warp.partial.iter().filter(|(mask, _)| by.lane != MANY_LANES && mask >> by.lane & 1 == 1);
+            sees(&warp.clock) || own.any(|(_, clock)| sees(clock))
+        };
+        if event.comp == self.warp_comp(by.cta, by.warp) {
+            let mask = if by.lane == MANY_LANES { ALL_LANES } else { 1 << by.lane };
+            let met = event.lane == by.lane || warp.epoch > event.epoch;
+            // Of its own warp's accesses, a clock's `sync` does not say whose they are.
+            return match view {
+                View::Proxy => met && warp.known_fenced(mask, event.lane) >= event.time || told(),
+                View::Sync | View::Tmem => met,
+            };
+        }
+        if event.comp == self.tmem_comp(by.cta, by.warp) {
+            return true;
+        }
+        if by.queue == Some(Queue::Products(event.comp)) {
+            return true;
+        }
+        told()
     }
 
     /// Whether `by` may touch shared memory after `earlier`: crossing between proxies also takes a
