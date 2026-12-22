@@ -15,7 +15,8 @@
 //! `proxy` (what `fence.proxy.async` made visible to TMA and tensor cores) and `tmem` (what
 //! `tcgen05.fence::after_thread_sync` made visible to tensor-memory instructions).
 //!
-//! Granularity: a release covers everything its warp did before it, not only the releasing lane.
+//! Granularity: a release covers everything its warp did before it, not only the releasing lane, but for waits on an
+//! mbarrier: another lane may be late for the phase it waits for.
 //!
 //! What makes it fast changes none of this: registers are kept once where lanes agree (`values`), memory
 //! once where words agree (`shadow`), and clusters that do the same run once (`followers`).
@@ -82,6 +83,14 @@ struct Clock {
     /// What had happened before, observed or not: an operation that proves nothing of what came before it still came
     /// after that. It says when an arrival can happen, and orders no access.
     over: Vec<u32>,
+}
+
+/// The lane that issues an operation on tensor memory. One that several issue is several operations.
+fn one_issuer(mask: u32) -> Step<usize> {
+    match mask.count_ones() {
+        1 => Ok(mask.trailing_zeros() as usize),
+        lanes => Err(format!("{lanes} lanes each issue the operation; one lane must")),
+    }
 }
 
 fn at(view: &[u32], comp: u32) -> u32 {
@@ -772,8 +781,10 @@ struct Warp {
     now: u32,
     /// Advances at every synchronization of all lanes of the warp.
     epoch: u32,
-    /// Per lane, the time of its last `fence.proxy.async`.
+    /// Per lane, a time up to which a `fence.proxy.async` of its own followed whatever it did in shared memory, and the
+    /// lanes that did something there since.
     fenced: [u32; LANES],
+    unfenced: u32,
     steps: u64,
     /// Per register, and how many there are.
     busy: Vec<Option<Busy>>,
@@ -795,6 +806,10 @@ struct Warp {
     tmem_writes: Option<u32>,
     tmem_time: u32,
     cluster_arrivals: usize,
+    /// The barriers that some of its lanes have waited for since all last executed something together.
+    waited: Vec<usize>,
+    /// Per lane, the time of its last release, or of the last thing that all lanes executed together after waiting.
+    settled: [u32; LANES],
     /// Per lane, its last failed barrier poll and [`Machine::completions`] at that time.
     polled: [(usize, u64); LANES],
     /// What the warp knew at the end of each of its past times, from time 1.
@@ -869,6 +884,7 @@ impl Warp {
             now: 1,
             epoch: 1,
             fenced: [0; LANES],
+            unfenced: 0,
             steps: 0,
             busy: vec![None; program.n_regs],
             n_busy: 0,
@@ -885,6 +901,8 @@ impl Warp {
             tmem_writes: None,
             tmem_time: 0,
             cluster_arrivals: 0,
+            waited: Vec::new(),
+            settled: [0; LANES],
             polled: [(usize::MAX, 0); LANES],
             past: Vec::new(),
             laps: vec![0; program.loops.len()],
@@ -925,10 +943,16 @@ impl Warp {
 
     /// The time up to which `lane` (or every lane) fenced its generic accesses.
     fn fenced_since(&self, lane: u8) -> u32 {
-        match self.fenced.get(usize::from(lane)) {
-            Some(time) => *time,
-            None => self.fenced.iter().copied().min().unwrap_or(0),
+        let of = if lane == MANY_LANES { ALL_LANES } else { 1 << lane };
+        lanes(self.unfenced & of).map(|lane| self.fenced[lane]).min().unwrap_or(self.now)
+    }
+
+    /// The lanes of `mask` touch shared memory now.
+    fn touch(&mut self, mask: u32) {
+        for lane in lanes(mask & !self.unfenced) {
+            self.fenced[lane] = self.now - 1;
         }
+        self.unfenced |= mask;
     }
 
     /// Lanes standing at `pc`.
@@ -985,6 +1009,22 @@ impl Warp {
         self.partial.push((mask, clock));
     }
 
+    /// All lanes execute something together, so each is past what any of them waited for before.
+    fn meet(&mut self) {
+        if !self.waited.is_empty() {
+            self.waited.clear();
+            self.settled = [self.now; LANES];
+            self.close_time();
+        }
+    }
+
+    /// Notes that some lanes waited for the barrier `index`.
+    fn wait_on(&mut self, index: usize) {
+        if !self.waited.contains(&index) {
+            self.waited.push(index);
+        }
+    }
+
     /// Ends the warp's current time, keeping what it knew.
     fn close_time(&mut self) {
         self.past.push(self.known(ALL_LANES));
@@ -993,6 +1033,7 @@ impl Warp {
 
     /// All lanes of the warp synchronized: each now knows what any of them did.
     fn converge(&mut self) {
+        self.meet();
         for (_, clock) in std::mem::take(&mut self.partial) {
             self.clock.acquire(&clock);
             join(&mut self.clock.tmem, &clock.tmem);
@@ -1030,6 +1071,8 @@ struct Barrier {
     /// Transaction bytes announced but not yet delivered.
     tx: i64,
     phases: u32,
+    /// The last phase that counted delivered bytes.
+    carried: u32,
     /// What waiting on this phase will prove: the joined clocks that its arrivals publish.
     arriving: Clock,
     /// What waiting on the completed phases proves.
@@ -1584,7 +1627,7 @@ impl<'a> Machine<'a> {
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
                 self.decide(op, warp, mask)?;
                 let bytes = ty.bytes() * src.len() as u32;
-                let access = self.access(c, w);
+                let access = self.access(c, w, mask);
                 for lane in lanes(mask) {
                     let range = self.shared_range((c, w, lane), addr)?;
                     self.scatter((c, w, lane), pc, range, bytes, access.by_lane(lane))?;
@@ -1625,7 +1668,7 @@ impl<'a> Machine<'a> {
         let (at, last) = self.shared_range((c, w, lane), addr)?;
         self.check_aligned(at, 4)?;
         let by = self.agent(c, w, lane, Proxy::Generic);
-        let access = self.access(c, w).by_many();
+        let access = self.access(c, w, 1 << lane).by_many();
         for at in (at..=last).step_by(4) {
             let word = self.shared_span(at, 4)?.start;
             let page = &self.ctas[c].smem.pages[word / PAGE];
@@ -1797,11 +1840,12 @@ impl<'a> Machine<'a> {
         Agent { cta: c, warp: w, lane: lane as u8, proxy, queue: None }
     }
 
-    /// The access that lane 0 of the warp makes by the statement being executed, completed as it executes;
-    /// [`Access::by_lane`] is another lane's.
-    fn access(&mut self, c: usize, w: usize) -> Access {
+    /// The access that lane 0 of the warp makes by the statement being executed, completed as it executes, when the
+    /// lanes `mask` execute it; [`Access::by_lane`] is another lane's.
+    fn access(&mut self, c: usize, w: usize, mask: u32) -> Access {
         let comp = self.warp_comp(c, w);
         let warp = &mut self.ctas[c].warps[w];
+        warp.touch(mask);
         let now = (self.pc, warp.now, warp.epoch);
         let recent = &mut warp.recent[self.pc as usize % RECENT];
         if let (pc, time, epoch, Some(access)) = *recent
@@ -1833,8 +1877,33 @@ impl<'a> Machine<'a> {
         self.events.add(event)
     }
 
+    /// The lanes `mask` of a warp are about to release, which says that all it did so far is over. Of what another lane
+    /// waited for that is not so, unless it has released since or all lanes have executed something together: it may do
+    /// that later.
+    fn let_lag(&mut self, (c, w): (usize, usize), mask: u32) {
+        let comp = self.warp_comp(c, w);
+        let warp = &mut self.ctas[c].warps[w];
+        let lags = |lane: &usize, time: u32| mask >> lane & 1 == 0 && warp.settled[*lane] < time;
+        let lagging = |did: &Did| lanes(did.lanes).filter(|lane| lags(lane, did.time)).fold(0, |m, l| m | 1 << l);
+        for &index in &warp.waited {
+            let barrier = &mut self.barriers[index];
+            let mut late = Vec::new();
+            for did in barrier.polls.iter_mut().filter(|did| did.comp == comp) {
+                let lanes = lagging(did);
+                did.lanes &= !lanes;
+                late.push(Did { lanes, time: warp.now + 1, ..*did });
+            }
+            barrier.polls.extend(late);
+            barrier.polls.retain(|did| did.lanes != 0);
+        }
+        for lane in lanes(mask) {
+            warp.settled[lane] = warp.now;
+        }
+    }
+
     /// The clock lanes `mask` publish when they release, after which the warp's time moves on.
     fn release(&mut self, c: usize, w: usize, mask: u32) -> Clock {
+        self.let_lag((c, w), mask);
         let (comp, over) = (self.warp_comp(c, w), self.over_by_now((c, w), mask));
         let warp = &mut self.ctas[c].warps[w];
         let mut clock = Clock { sync: warp.known(mask), proxy: warp.clock.proxy.clone(), tmem: Vec::new(), over };
@@ -1990,7 +2059,7 @@ impl<'a> Machine<'a> {
         addr: &Addr<u32>,
         bytes: u32,
     ) -> Step<Option<Footprint>> {
-        let access = self.access(c, w);
+        let access = self.access(c, w, mask);
         let places = self.shared_places((c, w), addr, mask);
         // What lanes read side by side is a few pages, which are quicker to look at as a whole.
         let apart = |places: &&Places| {
@@ -2133,7 +2202,7 @@ impl<'a> Machine<'a> {
         (addr, src): (&Addr<u32>, &[Operand<u32>]),
     ) -> Step<()> {
         let total = bytes * src.len() as u32;
-        let access = self.access(c, w);
+        let access = self.access(c, w, mask);
         let places = self.shared_places((c, w), addr, mask);
         let footprint = places.as_ref().and_then(|places| self.footprint(mask, places, total));
         // Lanes that store parts of one word have to follow each other, to merge there.
@@ -2247,8 +2316,12 @@ impl<'a> Machine<'a> {
         let barrier = &mut self.barriers[index];
         // PTX ISA 9.7.15.16.5.1: "For each primary phase of the mbarrier object, at least one test_wait or try_wait
         // operation must be performed which returns True for waitComplete before an arrive-on operation in the
-        // subsequent primary phase." Only such a wait tells of the barrier's own time.
-        if at(&shows.over, comp) < barrier.phases {
+        // subsequent primary phase." Only such a wait tells of the barrier's own time. Bytes alone may also come after
+        // all that ended the phase before, unless that was bytes, whose arrival only a wait shows.
+        let waited = at(&shows.over, comp);
+        let ended = |view: &Vec<u32>| (0..).zip(view).all(|(of, time)| of == comp || at(&shows.over, of) >= *time);
+        let follows = waited >= barrier.carried && ended(&barrier.published.sync) && ended(&barrier.published.over);
+        if waited < barrier.phases && (count > 0 || !follows) {
             return Err(format!(
                 "the mbarrier at shared byte {} may count an arrival or bytes of phase {} before a wait has seen phase \
                  {} end",
@@ -2264,6 +2337,9 @@ impl<'a> Machine<'a> {
             )
         })?;
         barrier.tx += tx;
+        if count == 0 {
+            barrier.carried = barrier.phases + 1;
+        }
         if barrier.tx.unsigned_abs() > MBARRIER_MOST {
             return Err(format!(
                 "the mbarrier at shared byte {} is to count {} bytes, and counts at most {MBARRIER_MOST}",
@@ -3073,7 +3149,7 @@ impl<'a> Machine<'a> {
                         return Err(format!("an mbarrier counts at most {MBARRIER_MOST} arrivals, not {count}"));
                     }
                     let by = self.agent(c, w, lane, Proxy::Generic);
-                    let access = self.access(c, w).by_lane(lane);
+                    let access = self.access(c, w, 1 << lane).by_lane(lane);
                     self.shared_write(c, by, (at, 8), access, None, Val::unknown(pc))?;
                     let index = self.barriers.len();
                     self.barriers.push(Barrier {
@@ -3082,6 +3158,7 @@ impl<'a> Machine<'a> {
                         left: count as u32,
                         tx: 0,
                         phases: 0,
+                        carried: 0,
                         arriving: Clock::default(),
                         published: Clock::default(),
                         polls: Vec::new(),
@@ -3153,6 +3230,7 @@ impl<'a> Machine<'a> {
                     warp.regs.fill(*pred, mask, Val::known(1));
                     let poll = self.doing((c, w), mask);
                     self.barriers[index].polls.push(poll);
+                    self.ctas[c].warps[w].wait_on(index);
                     passed |= mask;
                 }
                 let warp = &mut self.ctas[c].warps[w];
@@ -3166,9 +3244,7 @@ impl<'a> Machine<'a> {
                 // warps did before a barrier.
                 let warps = (self.ctas.len() * self.n_warps()) as u32;
                 let warp = &mut self.ctas[c].warps[w];
-                for lane in lanes(mask) {
-                    warp.fenced[lane] = warp.now;
-                }
+                warp.unfenced &= !mask;
                 warp.close_time();
                 warp.observe(mask, |clock| {
                     for comp in warps..clock.sync.len() as u32 {
@@ -3181,7 +3257,7 @@ impl<'a> Machine<'a> {
             PtxInst::MbarInitFence => {
                 let lane = mask.trailing_zeros() as usize;
                 let by = self.agent(c, w, lane, Proxy::Generic);
-                let access = self.access(c, w).by_lane(lane);
+                let access = self.access(c, w, 1 << lane).by_lane(lane);
                 let event = self.events.get(access);
                 for index in self.ctas[c].barriers.values().copied().collect::<Vec<_>>() {
                     let at = self.barriers[index].at as usize / 4;
@@ -3229,7 +3305,7 @@ impl<'a> Machine<'a> {
                 Ok(Next::Advance)
             }
             PtxInst::CpAsyncWait { pending } => {
-                let access = self.access(c, w);
+                let access = self.access(c, w, mask);
                 // The lanes that see each group finish here.
                 let mut finished: Vec<(u32, u32)> = Vec::new();
                 for lane in lanes(mask) {
@@ -3267,18 +3343,11 @@ impl<'a> Machine<'a> {
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Mma { .. } => {
-                if mask.count_ones() != 1 {
-                    return Err(format!(
-                        "{} lanes each issue the product; one lane must",
-                        mask.count_ones()
-                    ));
-                }
-                self.tensor_product((c, w, mask.trailing_zeros() as usize), inst)?;
+                self.tensor_product((c, w, one_issuer(mask)?), inst)?;
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Cp { dst, src, .. } => {
-                let lane = mask.trailing_zeros() as usize;
-                self.copy_scales((c, w, lane), dst, *src)?;
+                self.copy_scales((c, w, one_issuer(mask)?), dst, *src)?;
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Commit { bar, peers, .. } => {
@@ -3376,6 +3445,7 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let inst = &program.ops[pc].inst;
         let leader = self.agent(c, w, 0, Proxy::Generic);
+        self.ctas[c].warps[w].meet();
         match inst {
             PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } => {
                 self.full_mask(c, w, mask)?;
@@ -3455,7 +3525,7 @@ impl<'a> Machine<'a> {
                 self.check_aligned(at, 4)?;
                 // Any base the hardware may hand out but 0, so that code assuming 0 fails.
                 let base = TMEM_COLUMNS - columns;
-                let access = self.access(c, w);
+                let access = self.access(c, w, ALL_LANES);
                 self.shared_write(c, leader, (at, 4), access, None, Val::known(base.into()))?;
                 let cta = &mut self.ctas[c];
                 cta.tmem = Some(Tmem { base, columns: *columns, freed: false });
@@ -4001,7 +4071,7 @@ impl<'a> Machine<'a> {
             }
             return Ok(());
         }
-        let access = self.access(c, w);
+        let access = self.access(c, w, mask);
         let anywhere = |val: Val| !val.is_known() && val.bounds().1 == u64::from(u32::MAX);
         let base = self.ctas[c].warps[w].regs.same(reg_of(&addr.base), mask);
         if base.is_some_and(anywhere) {
