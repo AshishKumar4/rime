@@ -223,10 +223,11 @@ impl Step {
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
     /// takes them in the order of these calls.
     ///
-    /// Neither a loop nor a collective can use one, nor can one be added in a loop. Copy it to workspace for them.
+    /// Loops can use one, but none can be added in a loop. Neither a collective nor the flag of
+    /// [`repeat_while`](Self::repeat_while) can be one: copy it to workspace for them.
     pub fn argument(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
         if self.frames.len() > 1 {
-            return Err(RuntimeError::ArgumentIn("a loop"));
+            return Err(RuntimeError::ArgumentOfLoop);
         }
         let (contract, bytes) = contract(dtype, dims)?;
         self.slots.push(Slot {
@@ -430,7 +431,7 @@ impl Step {
             let (from, to) = (slots[0], slots[1]);
             if self.is_argument(from) || self.is_argument(to) {
                 // NCCL is given their addresses when the graph is made.
-                return Err(RuntimeError::ArgumentIn("a collective"));
+                return Err(RuntimeError::ArgumentIn("a tensor of a collective"));
             }
             let (element, count) = elements(kind, ranks, contracts[0], contracts[1])?;
             let in_place = from == to && matches!(kind, Kind::AllReduce(_));
@@ -529,7 +530,7 @@ impl Step {
         }
         let flag = slots[0];
         if self.is_argument(flag) {
-            return Err(RuntimeError::ArgumentIn("a loop"));
+            return Err(RuntimeError::ArgumentIn("the flag of a loop"));
         }
         let condition = self.place(0);
         let test = |step: &mut Self| {
@@ -651,10 +652,6 @@ impl Step {
             let open = |slot: &&Slot| self.frames.iter().any(|frame| frame.id == slot.frame);
             if slot.filter(open).is_none() {
                 return Err(RuntimeError::OutOfScope);
-            }
-            // CUDA changes the nodes of the graph that was made executable, and says nothing of those in a loop.
-            if self.frames.len() > 1 && self.is_argument(value.slot) {
-                return Err(RuntimeError::ArgumentIn("a loop"));
             }
             Ok((value.contract, value.slot))
         };
