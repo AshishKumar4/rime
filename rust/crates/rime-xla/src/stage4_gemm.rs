@@ -2732,37 +2732,26 @@ mod tests {
         );
         assert_eq!(splitk_comp.zeroed_output_indices, vec![0]);
 
-        // Unaligned KN (`N=17`, `K=1024` on B300): `uses_clc=true` MUST be declined (never silently
-        // downgraded), while `uses_clc=false` falls back to `mma.sync` overwrite with zeroed=[].
-        let bad_kn_clc = RegionPlanRequest {
-            composite_name: COMPOSITE_STAGE4_GEMM.into(),
-            composite_version: 1,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[128, 1024], false),
-                tensor(Dtype::Bf16, &[1024, 17], false),
-            ],
-            results: vec![tensor(Dtype::F32, &[128, 17], false)],
-            attrs: vec![
-                ("b_layout".into(), AttrValue::Str("kn".into())),
-                ("uses_clc".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-        };
-        assert!(matches!(plan_region(&bad_kn_clc).unwrap(), PlanOutcome::Declined(_)));
-        let (_, kn17_comp) = plan_and_compile(
-            COMPOSITE_STAGE4_GEMM,
-            b300,
-            vec![
-                tensor(Dtype::Bf16, &[128, 1024], false),
-                tensor(Dtype::Bf16, &[1024, 17], false),
-            ],
-            vec![tensor(Dtype::F32, &[128, 17], false)],
-            vec![("b_layout".into(), AttrValue::Str("kn".into()))],
-            false,
-        );
-        assert!(kn17_comp.tma_descriptors.is_empty());
-        assert!(kn17_comp.zeroed_output_indices.is_empty());
+        // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles and
+        // without, where the product is split along K.
+        for (uses_clc, zeroed) in [(true, vec![]), (false, vec![0])] {
+            let (_, kn17) = plan_and_compile(
+                COMPOSITE_STAGE4_GEMM,
+                b300,
+                vec![
+                    tensor(Dtype::Bf16, &[128, 1024], false),
+                    tensor(Dtype::Bf16, &[1024, 17], false),
+                ],
+                vec![tensor(Dtype::F32, &[128, 17], false)],
+                vec![
+                    ("b_layout".into(), AttrValue::Str("kn".into())),
+                    ("uses_clc".into(), AttrValue::Bool(uses_clc)),
+                ],
+                false,
+            );
+            assert_eq!(kn17.tma_descriptors.len(), 1);
+            assert_eq!(kn17.zeroed_output_indices, zeroed);
+        }
 
         // Packed FP4 KN (`input_dtype="nvfp4", scale_mode="none", b_layout="kn"`) is declined.
         let bad_fp4_kn = RegionPlanRequest {
