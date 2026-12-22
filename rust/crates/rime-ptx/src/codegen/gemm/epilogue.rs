@@ -9,7 +9,7 @@ use rime_facts::TargetSm;
 
 use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
 };
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{

@@ -2048,7 +2048,6 @@ mod tests {
             requested_tile_k: 0,
             requested_stages: 0,
             requested_splits: 0,
-            requested_splits: 0,
         }
     }
 
