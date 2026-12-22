@@ -564,6 +564,37 @@ pub const fn encode_tcgen05_idesc_major(
     d_f32 | a_bits | b_bits | a_maj | b_maj | n_bits | m_bits
 }
 
+/// Encodes the 32-bit Blackwell `tcgen05.mma` block-scaled instruction descriptor (`idesc`)
+/// for `.kind::mxf8f6f4`, `.kind::mxf4`, and `.kind::mxf4nvf4` (PTX ISA Tables 52–53,
+/// verified bit-exact against `nvgpu-lean` `IDesc.decodeScaled`):
+/// - bits `[5:4]` = `idB = 0` (NOT `d_f32`!), bits `[30:29]` = `idA = 0`
+/// - bits `[9:7]` / `[11:10]` = element type (`0 = E4M3`, `1 = E5M2 / E2M1`)
+/// - bit `[23]` = scale format (`0 = UE4M3` for NVFP4, `1 = UE8M0` for MXFP8/MXFP4)
+/// - bits `[28:27]` = `tile_m / 128`, bits `[22:17]` = `tile_n / 8`.
+pub const fn encode_tcgen05_idesc_scaled(
+    dtype: MmaDType,
+    tile_m: u32,
+    tile_n: u32,
+    a_mn_major: bool,
+    b_mn_major: bool,
+) -> u32 {
+    let a_maj: u32 = if a_mn_major { 1u32 << 15 } else { 0 };
+    let b_maj: u32 = if b_mn_major { 1u32 << 16 } else { 0 };
+    let n_bits: u32 = ((tile_n >> 3) & 0x3F) << 17;
+    let ab_fmt: u32 = match dtype {
+        MmaDType::F8E4M3 => 0,
+        MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => 1,
+        _ => 0,
+    };
+    let ab_bits: u32 = ((ab_fmt & 0x7) << 7) | ((ab_fmt & 0x7) << 10);
+    let scale_fmt: u32 = match dtype {
+        MmaDType::NvFp4 => 0u32 << 23,
+        _ => 1u32 << 23,
+    };
+    let m_bits: u32 = ((tile_m >> 7) & 0x3) << 27;
+    ab_bits | a_maj | b_maj | n_bits | scale_fmt | m_bits
+}
+
 /// Encodes the 32-bit Blackwell `tcgen05.mma` instruction descriptor (`idesc`) for K-major A & B.
 pub const fn encode_tcgen05_idesc(dtype: MmaDType, tile_m: u32, tile_n: u32) -> u32 {
     encode_tcgen05_idesc_major(dtype, tile_m, tile_n, false, false)
@@ -909,9 +940,17 @@ mod tests {
         assert_eq!(checked_align_up(u32::MAX, 16), None);
         assert_eq!(checked_align_up(17, 16), Some(32));
         assert_eq!(checked_align_up(17, 3), None);
-        // Bit-exact match against nvgpu-lean `tc5mx.ptx` (M=128, N=64, idA=idB=0):
+        // Bit-exact match against nvgpu-lean `tc5mx.ptx` & `IDesc.decodeScaled` (M=128, N=64, idA=idB=0):
         assert_eq!(encode_tcgen05_idesc(MmaDType::NvFp4, 128, 64), 0x0810_0480);
         assert_eq!(encode_tcgen05_idesc(MmaDType::MxFp4, 128, 64), 0x0890_0480);
+        assert_eq!(
+            encode_tcgen05_idesc_scaled(MmaDType::F8E4M3, 128, 64, false, false),
+            0x0890_0000
+        );
+        assert_eq!(
+            encode_tcgen05_idesc_scaled(MmaDType::NvFp4, 128, 64, false, false),
+            0x0810_0480
+        );
         assert!(MmaDType::NvFp4
             .mma_sync_instruction("{d}", "{a}", "{b}", "{c}", "%sa", "%sb")
             .contains("kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3"));

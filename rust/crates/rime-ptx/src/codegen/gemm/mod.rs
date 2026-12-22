@@ -30,11 +30,12 @@ pub use specialized::{
 };
 pub use epilogue::{
     GemmEpilogueScales, derive_gemm_plan_for_layout, derive_gemm_plan_for_layout_and_split,
-    validate_gemm_round_pre_act,
+    derive_gemm_plan_for_layout_with_splits, validate_gemm_round_pre_act,
 };
 pub use grouped::{
     GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
-    emit_grouped_tgmm_ptx_with_facts,
+    emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts,
+    emit_grouped_tgmm_ptx_with_facts_and_splits,
 };
 pub use hooks::{
     DerivedEpilogueVjp, GemmGateActivation, GemmHookKernelSpec, GemmHookOp, GemmPrologueOp,
@@ -48,7 +49,7 @@ pub use linear_ce::{
 };
 pub use persistent::{
     Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
-    emit_stage4_gemm_ptx_with_facts,
+    emit_stage4_gemm_ptx_with_facts, emit_stage4_gemm_ptx_with_facts_and_splits,
 };
 pub use plan::{
     GEMM_MAX_BAND, GEMM_MAX_SPLITS, GEMM_MAX_STAGES, GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode,
@@ -2169,7 +2170,12 @@ mod tests {
                 buf2(Bt::Bf16, u64::from(m_tok), 128),
                 buf1(Bt::S32, 3),
             ];
-            let valid_t_rets = vec![buf3(Bt::F32, u64::from(expected_splits * 2), 128, 128)];
+            let valid_t_rets = vec![buf3(Bt::F32, 2, 128, 128)];
+            if expected_splits > 1 {
+                assert_eq!(tgmm.formal_abi.zeroed_ret_indices, vec![0]);
+            } else {
+                assert!(tgmm.formal_abi.zeroed_ret_indices.is_empty());
+            }
             let grid_t = [plan_t.active_ctas, 1, 1];
             validate_stage4_launch_against_abi(
                 &tgmm.formal_abi,
@@ -2245,7 +2251,8 @@ mod tests {
             }
         }
 
-        // Split-K TGMM (`splits >= 2`) must enforce `dW.dim[0] == splits * (offsets.len() - 1)`.
+        // Split-K TGMM (`splits >= 2`) reduces in-kernel directly into `dW[G, N, K]` with
+        // `zeroed_ret_indices == [0]` when `!accumulate` and rejects legacy `[splits * G, N, K]`.
         let split_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
             gather_mode: GemmGatherMode::GatheredSteps,
@@ -2263,6 +2270,7 @@ mod tests {
         req: split_req,
         b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
+        assert_eq!(tgmm_sp.formal_abi.zeroed_ret_indices, vec![0]);
         let sp_binds = vec![
             Kpb::DeviceArg(0),
             Kpb::DeviceArg(1),
@@ -2287,7 +2295,7 @@ mod tests {
                 &sp_binds,
                 TargetSm::Sm80,
                 &sp_args,
-                &[buf3(Bt::F32, 4, 128, 128)],
+                &[buf3(Bt::F32, u64::from(plan_sp.splits * 4), 128, 128)],
                 [plan_sp.active_ctas, 1, 1],
                 [128, 1, 1],
                 [1, 1, 1],
@@ -2301,7 +2309,7 @@ mod tests {
             &sp_binds,
             TargetSm::Sm80,
             &sp_args,
-            &[buf3(Bt::F32, u64::from(plan_sp.splits * 4), 128, 128)],
+            &[buf3(Bt::F32, 4, 128, 128)],
             [plan_sp.active_ctas, 1, 1],
             [128, 1, 1],
             [1, 1, 1],
@@ -2741,6 +2749,9 @@ mod tests {
         let splits = plan.splits as usize;
         assert!(splits >= 2, "expected split-K tgmm, got splits={splits}");
         let kern = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        assert!(kern.formal_abi.zeroed_ret_indices.is_empty());
+        assert_eq!(kern.formal_abi.allowed_aliases.len(), 1);
+        assert!(kern.formal_abi.allowed_aliases[0].required);
 
         let (m_tok, n_dim, k_dim, groups) = (16usize, 32usize, 32usize, 2usize);
         let offsets = [0i32, 3, 16]; // group 0 has 3 < splits tokens; group 1 has 13 tokens
@@ -2755,6 +2766,9 @@ mod tests {
             .collect();
 
         for (tag, dy_vals) in [("zero_dy", vec![0.0f32; m_tok * n_dim]), ("nonzero_dy", dy_nonzero)] {
+            // Split-K `accumulate=true` aliases `p_dw` in-place onto `p_acc_in` (`Buf(3)`),
+            // reducing all splits directly into `[G, N, K]` via `red.global.add.f32` so `acc_in`
+            // is added exactly ONCE (never doubled!).
             let res = run_ptx_grid(
                 &kern.ptx_text,
                 [plan.active_ctas, 1],
@@ -2765,7 +2779,7 @@ mod tests {
                     ("p_x", ParamVal::Buf(1)),
                     ("p_offsets", ParamVal::Buf(2)),
                     ("p_acc_in", ParamVal::Buf(3)),
-                    ("p_dw", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(3)),
                     ("p_groups", ParamVal::U32(groups as u32)),
                     ("p_n", ParamVal::U32(n_dim as u32)),
                     ("p_k", ParamVal::U32(k_dim as u32)),
@@ -2777,29 +2791,357 @@ mod tests {
                     bf16_bytes(&x_vals),
                     s32_bytes(&offsets),
                     f32_bytes(&acc_in),
-                    vec![0u8; splits * groups * n_dim * k_dim * 4],
                 ],
             );
-            let dw_partials = read_f32s(&res.buffers[4]);
+            let dw_out = read_f32s(&res.buffers[3]);
             let stride_g = n_dim * k_dim;
             for g in 0..groups {
                 let t0 = offsets[g] as usize;
                 let t1 = offsets[g + 1] as usize;
                 for r in 0..n_dim {
                     for c in 0..k_dim {
-                        let mut sum_sp = 0.0f64;
-                        for sp in 0..splits {
-                            sum_sp += dw_partials[(sp * groups + g) * stride_g + r * k_dim + c] as f64;
-                        }
+                        let got = dw_out[g * stride_g + r * k_dim + c] as f64;
                         let mut expected = acc_in[g * stride_g + r * k_dim + c] as f64;
                         for t in t0..t1 {
                             expected += (dy_vals[t * n_dim + r] as f64) * (x_vals[t * k_dim + c] as f64);
                         }
-                        let err = (sum_sp - expected).abs();
+                        let err = (got - expected).abs();
                         assert!(
                             err < 1e-4,
-                            "split-K tgmm ({tag}) g={g} ({r},{c}): sum={sum_sp} expected={expected}"
+                            "split-K tgmm ({tag}) g={g} ({r},{c}): got={got} expected={expected}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_tgmm_block_scaled_ragged_boundary_poison_ptx_eval() {
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, f32_bytes, read_f32s, run_ptx_grid, s32_bytes,
+        };
+
+        let mut b200_2sm = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        b200_2sm.multiprocessors = 2;
+        let base = base_stage4_req();
+
+        let decode_e4m3 = |b: u8| -> f64 {
+            let sign = (b & 0x80) != 0;
+            let exp = (b >> 3) & 0xF;
+            let man = b & 0x7;
+            if exp == 0xF && man == 0x7 {
+                return f64::NAN;
+            }
+            let mag = if exp == 0 {
+                (man as f64) * 2.0f64.powi(-9)
+            } else {
+                (1.0 + (man as f64) / 8.0) * 2.0f64.powi((exp as i32) - 7)
+            };
+            if sign { -mag } else { mag }
+        };
+        let decode_e2m1 = |nib: u8| -> f64 {
+            const MAG: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            let v = MAG[(nib & 0x7) as usize];
+            if (nib & 0x8) != 0 { -v } else { v }
+        };
+        let decode_ue8m0 = |b: u8| -> f64 {
+            if b == 0xFF {
+                f64::NAN
+            } else if b == 0x00 {
+                2.0f64.powi(-127)
+            } else {
+                2.0f64.powi((b as i32) - 127)
+            }
+        };
+
+        // 1. MXFP8 `grouped_tgmm` with `offsets = [0, 3, 3, 37, 64, 128]` (5 groups; group 4
+        //    `[64, 128)` poisoned with E4M3 NaN `0x7F` tokens and UE8M0 `0xFF` scales; group 1
+        //    `[3, 3)` empty) at `splits = 1` AND `splits = 2` (both `!accumulate` and `accumulate`).
+        //    Also tests `offsets = [0, 3, 3, 37, 64]` with NaN tokens in `[0, 3)` and `[37, 64)`
+        //    confirming clean group 2 `[3, 37)` matches exact f64 truth with zero NaN leakage.
+        {
+            let (m_tok, n_dim, k_dim) = (128usize, 128usize, 64usize);
+            let kblks = m_tok / 32;
+            let codes = [0x38u8, 0x3C, 0x40, 0xB8, 0xBC, 0x30]; // 1.0, 1.5, 2.0, -1.0, -1.5, 0.5
+            let mut dy = vec![0u8; n_dim * m_tok];
+            let mut x = vec![0u8; k_dim * m_tok];
+            let mut sfa = vec![0x7Fu8; n_dim * kblks];
+            let mut sfb = vec![0x7Fu8; k_dim * kblks];
+            for r in 0..n_dim {
+                for t in 0..m_tok {
+                    dy[r * m_tok + t] = if t >= 64 {
+                        0x7F // E4M3FN NaN in neighbor group 4
+                    } else {
+                        codes[(r * 3 + t * 5) % codes.len()]
+                    };
+                }
+                for kb in 0..kblks {
+                    sfa[r * kblks + kb] = if kb >= 2 { 0xFF } else { 0x7E + ((r + kb) % 3) as u8 };
+                }
+            }
+            for c in 0..k_dim {
+                for t in 0..m_tok {
+                    x[c * m_tok + t] = if t >= 64 {
+                        0xFF // -NaN in neighbor group 4
+                    } else {
+                        codes[(c * 7 + t * 3 + 1) % codes.len()]
+                    };
+                }
+                for kb in 0..kblks {
+                    sfb[c * kblks + kb] = if kb >= 2 { 0xFF } else { 0x7E + ((c + kb + 1) % 3) as u8 };
+                }
+            }
+            let offsets = [0i32, 3, 3, 37, 64, 128];
+            let groups = 5usize;
+            for (req_splits, accumulate) in [(1u32, false), (2u32, false), (2u32, true)] {
+                let req = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm,
+                    dtype: MmaDType::F8E4M3,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    m: m_tok as u32,
+                    n: n_dim as u32,
+                    k: k_dim as u32,
+                    groups: groups as u32,
+                    accumulate,
+                    persistent: true,
+                    uses_pdl: false,
+                    ..base
+                };
+                let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+                    GroupedGemmSpec {
+                        target_sm: TargetSm::Sm100a,
+                        req,
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    b200_2sm,
+                    true,
+                    req_splits,
+                )
+                .unwrap();
+                let tma_a = kern.formal_abi.tma_expectations[0];
+                let tma_b = kern.formal_abi.tma_expectations[1];
+                let init_dw: Vec<f32> = if accumulate {
+                    (0..groups * n_dim * k_dim)
+                        .map(|i| ((i % 7) as f32 - 3.0) * 0.5)
+                        .collect()
+                } else {
+                    vec![0.0f32; groups * n_dim * k_dim]
+                };
+                let mut params = vec![
+                    (
+                        "tmap_a",
+                        ParamVal::Tma2d {
+                            buf: 0,
+                            rows: n_dim as u32,
+                            cols: m_tok as u32,
+                            box_rows: tma_a.box_dim[1],
+                            box_cols: tma_a.box_dim[0],
+                            elem_bytes: 1,
+                        },
+                    ),
+                    (
+                        "tmap_b",
+                        ParamVal::Tma2d {
+                            buf: 1,
+                            rows: k_dim as u32,
+                            cols: m_tok as u32,
+                            box_rows: tma_b.box_dim[1],
+                            box_cols: tma_b.box_dim[0],
+                            elem_bytes: 1,
+                        },
+                    ),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_sfa", ParamVal::Buf(3)),
+                    ("p_sfb", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n_dim as u32)),
+                    ("p_k", ParamVal::U32(k_dim as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                ];
+                if accumulate {
+                    params.push(("p_acc_in", ParamVal::Buf(5)));
+                }
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [2, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &params,
+                    vec![
+                        dy.clone(),
+                        x.clone(),
+                        s32_bytes(&offsets),
+                        sfa.clone(),
+                        sfb.clone(),
+                        f32_bytes(&init_dw),
+                    ],
+                );
+                let out = read_f32s(&res.buffers[5]);
+                // Check clean groups 0 (`[0, 3)`), 1 (`[3, 3)` empty), 2 (`[3, 37)`), 3 (`[37, 64)`).
+                for g in 0..4usize {
+                    let t0 = offsets[g] as usize;
+                    let t1 = offsets[g + 1] as usize;
+                    for r in [0usize, 17, 63, 127] {
+                        for c in [0usize, 13, 31, 63] {
+                            let idx = (g * n_dim + r) * k_dim + c;
+                            let got = out[idx] as f64;
+                            let mut want = init_dw[idx] as f64;
+                            for t in t0..t1 {
+                                let av = decode_e4m3(dy[r * m_tok + t])
+                                    * decode_ue8m0(sfa[r * kblks + t / 32]);
+                                let bv = decode_e4m3(x[c * m_tok + t])
+                                    * decode_ue8m0(sfb[c * kblks + t / 32]);
+                                want += av * bv;
+                            }
+                            assert!(
+                                got.is_finite() && (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                                "MXFP8 tgmm ragged sp={req_splits} acc={accumulate} g={g} ({r},{c}): got={got} want={want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. NVFP4 `grouped_tgmm` with `offsets = [0, 3, 3, 37, 64]` (odd nibble boundaries at 3
+        //    and 37! Block 3 `[48, 64)` belongs purely to group 3 and is poisoned with `0xFF`
+        //    UE4M3 NaN scales; group 2 `[3, 37)` must match clean f64 truth with zero NaNs and
+        //    group 1 `[3, 3)` must stay exact 0.0) at both `splits = 1` and `splits = 2`.
+        {
+            let (m_tok, n_dim, k_dim) = (64usize, 128usize, 64usize);
+            let m_bytes = m_tok / 2;
+            let kblks = m_tok / 16; // 4 blocks of 16 tokens
+            let nibs = [0x2u8, 0x3, 0x4, 0xA, 0xB, 0x1]; // 1.0, 1.5, 2.0, -1.0, -1.5, 0.5
+            let mut dy = vec![0u8; n_dim * m_bytes];
+            let mut x = vec![0u8; k_dim * m_bytes];
+            let mut sfa = vec![0x38u8; n_dim * kblks]; // 0x38 = +1.0 in UE4M3
+            let mut sfb = vec![0x38u8; k_dim * kblks];
+            for r in 0..n_dim {
+                for b in 0..m_bytes {
+                    let lo = nibs[(r * 3 + (2 * b) * 5) % nibs.len()];
+                    let hi = nibs[(r * 3 + (2 * b + 1) * 5) % nibs.len()];
+                    dy[r * m_bytes + b] = (lo & 0xF) | ((hi & 0xF) << 4);
+                }
+                sfa[r * kblks + 3] = 0x7F; // NaN scale in group 3's private block [48, 64)
+            }
+            for c in 0..k_dim {
+                for b in 0..m_bytes {
+                    let lo = nibs[(c * 5 + (2 * b) * 3 + 1) % nibs.len()];
+                    let hi = nibs[(c * 5 + (2 * b + 1) * 3 + 1) % nibs.len()];
+                    x[c * m_bytes + b] = (lo & 0xF) | ((hi & 0xF) << 4);
+                }
+                sfb[c * kblks + 3] = 0xFF; // NaN scale in group 3's private block [48, 64)
+            }
+            let offsets = [0i32, 3, 3, 37, 64];
+            let groups = 4usize;
+            for req_splits in [1u32, 2u32] {
+                let req = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm,
+                    dtype: MmaDType::NvFp4,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                    m: m_tok as u32,
+                    n: n_dim as u32,
+                    k: k_dim as u32,
+                    groups: groups as u32,
+                    accumulate: false,
+                    persistent: true,
+                    uses_pdl: false,
+                    ..base
+                };
+                let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+                    GroupedGemmSpec {
+                        target_sm: TargetSm::Sm100a,
+                        req,
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    b200_2sm,
+                    true,
+                    req_splits,
+                )
+                .unwrap();
+                let tma_a = kern.formal_abi.tma_expectations[0];
+                let tma_b = kern.formal_abi.tma_expectations[1];
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [2, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &[
+                        (
+                            "tmap_a",
+                            ParamVal::Tma2d {
+                                buf: 0,
+                                rows: n_dim as u32,
+                                cols: m_bytes as u32,
+                                box_rows: tma_a.box_dim[1],
+                                box_cols: tma_a.box_dim[0],
+                                elem_bytes: 1,
+                            },
+                        ),
+                        (
+                            "tmap_b",
+                            ParamVal::Tma2d {
+                                buf: 1,
+                                rows: k_dim as u32,
+                                cols: m_bytes as u32,
+                                box_rows: tma_b.box_dim[1],
+                                box_cols: tma_b.box_dim[0],
+                                elem_bytes: 1,
+                            },
+                        ),
+                        ("p_offsets", ParamVal::Buf(2)),
+                        ("p_sfa", ParamVal::Buf(3)),
+                        ("p_sfb", ParamVal::Buf(4)),
+                        ("p_dw", ParamVal::Buf(5)),
+                        ("p_groups", ParamVal::U32(groups as u32)),
+                        ("p_n", ParamVal::U32(n_dim as u32)),
+                        ("p_k", ParamVal::U32(k_dim as u32)),
+                        ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                        ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ],
+                    vec![
+                        dy.clone(),
+                        x.clone(),
+                        s32_bytes(&offsets),
+                        sfa.clone(),
+                        sfb.clone(),
+                        vec![0u8; groups * n_dim * k_dim * 4],
+                    ],
+                );
+                let out = read_f32s(&res.buffers[5]);
+                // Groups 0 (`[0, 3)`), 1 (`[3, 3)` empty), and 2 (`[3, 37)`) never touch block 3
+                // `[48, 64)` and must match exact f64 truth despite odd nibble boundaries at 3/37.
+                for g in 0..3usize {
+                    let t0 = offsets[g] as usize;
+                    let t1 = offsets[g + 1] as usize;
+                    for r in [0usize, 15, 64, 127] {
+                        for c in [0usize, 11, 32, 63] {
+                            let idx = (g * n_dim + r) * k_dim + c;
+                            let got = out[idx] as f64;
+                            let mut want = 0.0f64;
+                            for t in t0..t1 {
+                                let an = (dy[r * m_bytes + (t >> 1)] >> ((t & 1) * 4)) & 0xF;
+                                let bn = (x[c * m_bytes + (t >> 1)] >> ((t & 1) * 4)) & 0xF;
+                                want += decode_e2m1(an) * decode_e2m1(bn);
+                            }
+                            assert!(
+                                got.is_finite() && (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                                "NVFP4 tgmm ragged sp={req_splits} g={g} ({r},{c}): got={got} want={want}"
+                            );
+                        }
                     }
                 }
             }

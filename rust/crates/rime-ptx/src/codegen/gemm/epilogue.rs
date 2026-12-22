@@ -288,6 +288,7 @@ pub(crate) fn emit_load_block_scale_word(
     row_ok_pred: &str,
     kblk_reg: &str,
     kblks_reg: &str,
+    kblk_bounds: Option<(&str, &str)>,
     n_bytes: u32,
     fast_u32_aligned: bool,
     input_tiled_scales: bool,
@@ -299,8 +300,9 @@ pub(crate) fn emit_load_block_scale_word(
     debug_assert_ne!(kblk_reg, "%r_tmp");
     let ub = unit_byte as u32;
     let unit_word = ub | (ub << 8) | (ub << 16) | (ub << 24);
+    let allow_fast_u32 = fast_u32_aligned && n_bytes == 4 && kblk_bounds.is_none();
     if input_tiled_scales {
-        if fast_u32_aligned && n_bytes == 4 {
+        if allow_fast_u32 {
             body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
             body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
             body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
@@ -331,6 +333,12 @@ pub(crate) fn emit_load_block_scale_word(
             if j < n_bytes {
                 body.push(format!("add.u32 %r_sb_k, {kblk_reg}, {j};"));
                 body.push(format!("setp.lt.u32 %p_kb_ok, %r_sb_k, {kblks_reg};"));
+                if let Some((kb_lo, kb_hi)) = kblk_bounds {
+                    body.push(format!("setp.ge.u32 %p_k_in, %r_sb_k, {kb_lo};"));
+                    body.push("and.pred %p_kb_ok, %p_kb_ok, %p_k_in;".into());
+                    body.push(format!("setp.lt.u32 %p_k_in, %r_sb_k, {kb_hi};"));
+                    body.push("and.pred %p_kb_ok, %p_kb_ok, %p_k_in;".into());
+                }
                 body.push(format!("mov.u32 %r_sb_u, {ub};"));
                 body.push(format!("@!%p_kb_ok bra L_BS_{tag}_{j};"));
                 body.push(format!("add.u32 %r_tmp, {kblks_reg}, 3;"));
@@ -365,7 +373,7 @@ pub(crate) fn emit_load_block_scale_word(
         body.push(format!("L_BS_{tag}_END:"));
         return;
     }
-    if fast_u32_aligned && n_bytes == 4 {
+    if allow_fast_u32 {
         body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
         body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
         body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
@@ -386,6 +394,12 @@ pub(crate) fn emit_load_block_scale_word(
         if j < n_bytes {
             body.push(format!("add.u32 %r_sb_k, {kblk_reg}, {j};"));
             body.push(format!("setp.lt.u32 %p_kb_ok, %r_sb_k, {kblks_reg};"));
+            if let Some((kb_lo, kb_hi)) = kblk_bounds {
+                body.push(format!("setp.ge.u32 %p_k_in, %r_sb_k, {kb_lo};"));
+                body.push("and.pred %p_kb_ok, %p_kb_ok, %p_k_in;".into());
+                body.push(format!("setp.lt.u32 %p_k_in, %r_sb_k, {kb_hi};"));
+                body.push("and.pred %p_kb_ok, %p_kb_ok, %p_k_in;".into());
+            }
             body.push(format!("mov.u32 %r_sb_u, {ub};"));
             body.push(format!("@!%p_kb_ok bra L_BS_{tag}_{j};"));
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_k;".into());
@@ -427,6 +441,7 @@ pub(crate) fn emit_tcgen05_block_scale_panels(
     b_lim_reg: &str,
     kblk_reg: &str,
     kblks_reg: &str,
+    kblk_bounds: Option<(&str, &str)>,
     n_bytes: u32,
     fast_u32_scales: bool,
     sfa_col: u32,
@@ -479,6 +494,7 @@ pub(crate) fn emit_tcgen05_block_scale_panels(
         eff_a_pred,
         kblk_reg,
         kblks_reg,
+        kblk_bounds,
         n_bytes,
         fast_u32_scales,
         input_tiled_scales,
@@ -522,6 +538,7 @@ pub(crate) fn emit_tcgen05_block_scale_panels(
                 "%p_sfb_ok",
                 kblk_reg,
                 kblks_reg,
+                kblk_bounds,
                 n_bytes,
                 fast_u32_scales,
                 input_tiled_scales,
@@ -662,35 +679,227 @@ pub fn derive_gemm_plan_for_layout(
     Ok((fallback_plan, None))
 }
 
-/// Derives a layout-aware GEMM plan honoring caller split-K capability: when `allow_dense_split_k`
-/// is `false` (raw FFI / overwrite-only backends that cannot pre-zero reduction outputs), dense
-/// `Split-K` is collapsed to `splits = 1` with matching `active_ctas` before emission so the
-/// kernel directly overwrites its output buffer (`zeroed_ret_indices = []`).
+/// Derives a layout-aware GEMM plan honoring caller split-K capability and optional explicit
+/// `requested_splits` (`0` = hardware-derived, `1` = deterministic single-split overwrite,
+/// `2..=8` = explicit split-K when supported by the kind/output/backend).
+pub fn derive_gemm_plan_for_layout_with_splits(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    b_kn: bool,
+    allow_split_k: bool,
+    requested_splits: u32,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    if requested_splits > 8 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let (mut plan, b_kn_swz) = derive_gemm_plan_for_layout(req, facts, b_kn)?;
+    let is_dense = matches!(req.kind, super::plan::GemmKernelKind::Dense);
+    let is_tgmm = matches!(req.kind, super::plan::GemmKernelKind::GroupedTgmm);
+    let can_split = if is_dense {
+        allow_split_k
+            && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && matches!(req.output_dtype, GemmOutputDType::F32)
+            && matches!(req.epilogue, GemmEpilogue::Plain)
+            && !req.accumulate
+            && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+            && !req.uses_clc
+            && (b_kn_swz.is_some() || !b_kn)
+            && plan.uses_tma
+    } else if is_tgmm {
+        allow_split_k
+            && matches!(req.output_dtype, GemmOutputDType::F32)
+            && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+    } else {
+        false
+    };
+    if requested_splits > 1 {
+        if !can_split {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        plan.splits = requested_splits;
+        if is_dense {
+            let cluster = plan.cluster_ctas.max(1);
+            let tiles_m = req.m.div_ceil(plan.tile_m);
+            let tiles_n = req.n.div_ceil(plan.tile_n);
+            let base_sms = facts.multiprocessors.max(1);
+            plan.active_ctas = if plan.persistent {
+                let aligned = (base_sms / cluster) * cluster;
+                if aligned == 0 { cluster } else { aligned }
+            } else {
+                let total = (tiles_m as u64)
+                    .saturating_mul(requested_splits as u64)
+                    .saturating_mul(tiles_n as u64)
+                    .saturating_mul(cluster as u64);
+                u32::try_from(total).unwrap_or(u32::MAX)
+            };
+        }
+    } else if (requested_splits == 1 || !allow_split_k) && (is_dense || is_tgmm) && plan.splits > 1
+    {
+        plan.splits = 1;
+        if is_dense {
+            let cluster = plan.cluster_ctas.max(1);
+            let tiles_m = req.m.div_ceil(plan.tile_m);
+            let tiles_n = req.n.div_ceil(plan.tile_n);
+            let base_sms = facts.multiprocessors.max(1);
+            plan.active_ctas = if plan.persistent {
+                let aligned = (base_sms / cluster) * cluster;
+                if aligned == 0 { cluster } else { aligned }
+            } else {
+                let total = (tiles_m as u64)
+                    .saturating_mul(tiles_n as u64)
+                    .saturating_mul(cluster as u64);
+                u32::try_from(total).unwrap_or(u32::MAX)
+            };
+        }
+    }
+    Ok((plan, b_kn_swz))
+}
+
+/// Derives a layout-aware GEMM plan honoring caller split-K capability (`requested_splits = 0`).
 pub fn derive_gemm_plan_for_layout_and_split(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     b_kn: bool,
-    allow_dense_split_k: bool,
+    allow_split_k: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    let (mut plan, b_kn_swz) = derive_gemm_plan_for_layout(req, facts, b_kn)?;
-    if !allow_dense_split_k
-        && matches!(req.kind, super::plan::GemmKernelKind::Dense)
-        && plan.splits > 1
-    {
-        plan.splits = 1;
-        let cluster = plan.cluster_ctas.max(1);
-        let tiles_m = req.m.div_ceil(plan.tile_m);
-        let tiles_n = req.n.div_ceil(plan.tile_n);
-        let base_sms = facts.multiprocessors.max(1);
-        plan.active_ctas = if plan.persistent {
-            let aligned = (base_sms / cluster) * cluster;
-            if aligned == 0 { cluster } else { aligned }
+    derive_gemm_plan_for_layout_with_splits(req, facts, b_kn, allow_split_k, 0)
+}
+
+/// Masks out-of-group token elements (`t < gstart || t >= gend`) to zero in SMEM for BOTH A and B
+/// operands of a straddling block-scaled `tgmm` tile, using exact CuTe `Swizzle<B,4,3>` addressing
+/// on TMA tiles or core-matrix `(LBO=128, SBO=8*row_bytes)` addressing on non-TMA tiles.
+///
+/// Fast-path skips interior tiles (`t >= gstart && t + tile_k <= gend`) in 5 instructions with
+/// zero SMEM traffic. On straddling tiles, ends with `fence.proxy.async.shared::cta` + CTA/cluster
+/// barrier so `tcgen05.mma` observes the masked zeros before multiplying (preventing neighbor
+/// Inf/NaN × 0 -> NaN).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_tgmm_smem_mask_k_bounds(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    uses_tma: bool,
+    swizzle: SwizzleMode,
+    tile_k: u32,
+    local_m: u32,
+    local_n: u32,
+    a_bytes: u32,
+    threads: u32,
+    cta_group: u32,
+    sbase: &str,
+    t_reg: &str,
+    gstart_reg: &str,
+    gend_reg: &str,
+    tag: &str,
+) {
+    let is_fp4 = dtype.is_block_scaled_fp4();
+    let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
+    let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
+    let swz_mask: u32 = match swizzle {
+        SwizzleMode::None => 0,
+        SwizzleMode::B32 => 1,
+        SwizzleMode::B64 => 3,
+        SwizzleMode::B128 => 7,
+    };
+
+    body.push(format!("setp.lt.u32 %p_k_in, {t_reg}, {gstart_reg};"));
+    body.push(format!("add.u32 %r_tmp, {t_reg}, {tile_k};"));
+    body.push(format!("setp.gt.u32 %p_r_in, %r_tmp, {gend_reg};"));
+    body.push("or.pred %p_k_in, %p_k_in, %p_r_in;".into());
+    body.push(format!("@!%p_k_in bra L_KMASK_DONE_{tag};"));
+
+    for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
+        let total_bytes = rows * row_bytes;
+        body.push("mov.u32 %r_el, %r_tid;".into());
+        body.push(format!("L_KM_{tag}_{pfx}:"));
+        body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
+        body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
+        body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
+        body.push(format!("rem.u32 %r_lc, %r_el, {row_bytes};"));
+        if is_fp4 {
+            body.push("shl.b32 %r_gt, %r_lc, 1;".into());
+            body.push(format!("add.u32 %r_gt, {t_reg}, %r_gt;"));
+            // `even_ok` in `%p_r_in`, `odd_ok` in `%p_k_in`.
+            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_gt, {gend_reg};"));
+            body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
+            body.push("add.u32 %r_tmp, %r_gt, 1;".into());
+            body.push(format!("setp.ge.u32 %p_k_in, %r_tmp, {gstart_reg};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_tmp, {gend_reg};"));
+            body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
+            body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+            body.push(format!("@%p_v bra L_KMN_{tag}_{pfx};"));
         } else {
-            let total = (tiles_m as u64) * (tiles_n as u64) * (cluster as u64);
-            u32::try_from(total).unwrap_or(u32::MAX)
-        };
+            body.push(format!("add.u32 %r_gt, {t_reg}, %r_lc;"));
+            body.push(format!("setp.ge.u32 %p_r_in, %r_gt, {gstart_reg};"));
+            body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {gend_reg};"));
+            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
+        }
+
+        if uses_tma {
+            if atom_bytes < row_bytes {
+                body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
+                body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
+                body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
+                body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
+                body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            } else {
+                body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
+            }
+            if base_off > 0 {
+                body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
+            }
+            body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+            if swz_mask != 0 {
+                body.push("shr.u32 %r_tmp, %r_dst, 7;".into());
+                body.push(format!("and.b32 %r_tmp, %r_tmp, {swz_mask};"));
+                body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+                body.push("xor.b32 %r_dst, %r_dst, %r_tmp;".into());
+            }
+        } else {
+            body.push("shr.u32 %r_dst, %r_lr, 3;".into());
+            body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
+            body.push("shr.u32 %r_tmp, %r_lc, 4;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, 7;".into());
+            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            body.push("and.b32 %r_tmp, %r_lr, 7;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            body.push("and.b32 %r_tmp, %r_lc, 15;".into());
+            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+            if base_off > 0 {
+                body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
+            }
+            body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+        }
+
+        if is_fp4 {
+            body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
+            body.push("mov.u32 %r_val, 0;".into());
+            body.push(format!("@!%p_v bra L_KMS_{tag}_{pfx};"));
+            body.push("ld.shared.u8 %r_val, [%r_dst];".into());
+            body.push("selp.u32 %r_tmp, 0x0F, 0xF0, %p_r_in;".into());
+            body.push("and.b32 %r_val, %r_val, %r_tmp;".into());
+            body.push(format!("L_KMS_{tag}_{pfx}:"));
+            body.push("st.shared.u8 [%r_dst], %r_val;".into());
+        } else {
+            body.push("mov.u32 %r_val, 0;".into());
+            body.push("st.shared.u8 [%r_dst], %r_val;".into());
+        }
+        body.push(format!("L_KMN_{tag}_{pfx}:"));
+        body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        body.push(format!("bra L_KM_{tag}_{pfx};"));
+        body.push(format!("L_KME_{tag}_{pfx}:"));
     }
-    Ok((plan, b_kn_swz))
+
+    body.push("fence.proxy.async.shared::cta;".into());
+    if cta_group == 2 {
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else {
+        body.push("bar.sync 0;".into());
+    }
+    body.push(format!("L_KMASK_DONE_{tag}:"));
 }
 
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /

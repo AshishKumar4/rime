@@ -11,9 +11,9 @@ use rime_ptx::codegen::gemm::{
     GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
-    emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
+    emit_grouped_tgmm_ptx_with_facts_and_splits, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
+    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts_and_splits, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -350,12 +350,12 @@ impl Stage4GemmPlan {
                             .into(),
                     );
                 }
-                if self.requested_splits != 0
+                if self.requested_splits > 8
                     || self.round_logits
                     || self.emit_best
                     || self.keep_oob_logsumexp
                 {
-                    return Err("GEMM plan carries GEMV/LinearCe-only fields".into());
+                    return Err("GEMM plan carries unsupported or GEMV/LinearCe-only fields".into());
                 }
             }
             GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
@@ -400,12 +400,15 @@ impl Stage4GemmPlan {
                             .into(),
                     );
                 }
-                if self.requested_splits != 0
+                if (matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                    && self.requested_splits != 0)
+                    || (matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
+                        && self.requested_splits > 8)
                     || self.round_logits
                     || self.emit_best
                     || self.keep_oob_logsumexp
                 {
-                    return Err("grouped GEMM plan carries GEMV/LinearCe-only fields".into());
+                    return Err("grouped GEMM plan carries unsupported or GEMV/LinearCe-only fields".into());
                 }
             }
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
@@ -547,7 +550,7 @@ impl Stage4GemmPlan {
     fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let res = match self.req.kind {
-            GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts(
+            GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts_and_splits(
                 Stage4GemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -557,6 +560,8 @@ impl Stage4GemmPlan {
                     round_pre_act: self.round_pre_act,
                 },
                 facts,
+                true,
+                self.requested_splits,
             ),
             GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_with_facts(
                 GroupedGemmSpec {
@@ -569,7 +574,7 @@ impl Stage4GemmPlan {
                 },
                 facts,
             ),
-            GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts(
+            GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts_and_splits(
                 GroupedGemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -579,6 +584,8 @@ impl Stage4GemmPlan {
                     round_pre_act: false,
                 },
                 facts,
+                true,
+                self.requested_splits,
             ),
             GemmKernelKind::SplitKGemv => emit_splitk_gemv_ptx_with_facts(
                 SplitKGemvSpec {
@@ -675,14 +682,23 @@ impl Stage4GemmPlan {
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
         ) && self.round_pre_act;
-        let has_v016_ext = self.input_tiled_scales || gemm_rpa;
+        let gemm_splits = matches!(
+            self.req.kind,
+            GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
+        ) && self.requested_splits != 0;
+        let has_v016_ext = self.input_tiled_scales || gemm_rpa || gemm_splits;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
             out.push(self.epilogue_scales.to_mask());
             out.push(u8::from(self.keep_oob_logsumexp));
             if has_v016_ext {
-                let flags = u8::from(self.input_tiled_scales) | (u8::from(gemm_rpa) << 1);
+                let flags = u8::from(self.input_tiled_scales)
+                    | (u8::from(gemm_rpa) << 1)
+                    | (u8::from(gemm_splits) << 2);
                 out.push(flags);
+                if gemm_splits {
+                    out.extend_from_slice(&self.requested_splits.to_le_bytes());
+                }
             }
         }
         Ok(out)
@@ -720,7 +736,7 @@ impl Stage4GemmPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let (io_dtype, mut round_pre_act, requested_splits, round_logits, emit_best) = match kind {
+        let (io_dtype, mut round_pre_act, mut requested_splits, round_logits, emit_best) = match kind {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
                 io_dtype_from_u8(cur.read_u8()?)?,
                 cur.read_bool()?,
@@ -750,7 +766,7 @@ impl Stage4GemmPlan {
             let keep_oob_logsumexp = cur.read_bool()?;
             let input_tiled_scales = if cur.remaining() > 0 {
                 let flags = cur.read_u8()?;
-                if flags == 0 || (flags & !0x03) != 0 {
+                if flags == 0 || (flags & !0x07) != 0 {
                     return Err(XlaError::Wire(format!(
                         "invalid Stage4GemmPlan v0.1.6 extension flags {flags:#x}"
                     )));
@@ -769,6 +785,22 @@ impl Stage4GemmPlan {
                         ));
                     }
                     round_pre_act = true;
+                }
+                if (flags & 0x04) != 0 {
+                    if !matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm) {
+                        return Err(XlaError::Wire(
+                            "Stage4GemmPlan v0.1.6 gemm requested_splits flag invalid for this kind"
+                                .into(),
+                        ));
+                    }
+                    let rs = cur.read_u32()?;
+                    if rs == 0 {
+                        return Err(XlaError::Wire(
+                            "non-canonical zero gemm requested_splits in v0.1.6 extension trailer"
+                                .into(),
+                        ));
+                    }
+                    requested_splits = rs;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1183,6 +1215,14 @@ fn build_gemm_plan(
                 false
             };
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
+            let requested_splits = if matches!(
+                kind,
+                GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
+            ) {
+                attrs.take_u32("requested_splits", 0)?
+            } else {
+                0
+            };
             let out_tensor_scale_bits = if matches!(kind, GemmKernelKind::Dense)
                 && matches!(output_dtype, GemmOutputDType::NvFp4)
                 && !has_out_tensor_scale_buf
@@ -1220,7 +1260,7 @@ fn build_gemm_plan(
                 sm_count: req.target.sm_count,
                 io_dtype: ReductionIoDType::F32,
                 round_pre_act,
-                requested_splits: 0,
+                requested_splits,
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
@@ -1703,7 +1743,17 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let output_aliases = if req.has_inplace_accumulator {
+    let mut output_aliases: Vec<OutputAlias> = emitted
+        .formal_abi
+        .allowed_aliases
+        .iter()
+        .filter(|a| a.required)
+        .map(|a| OutputAlias {
+            result_index: u32::from(a.ret_index),
+            operand_index: u32::from(a.arg_index),
+        })
+        .collect();
+    if req.has_inplace_accumulator && !output_aliases.iter().any(|a| a.result_index == 0) {
         let Some(rule) = emitted
             .formal_abi
             .allowed_aliases
@@ -1715,13 +1765,11 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
                 plan.composite_name()
             )));
         };
-        vec![OutputAlias {
+        output_aliases.push(OutputAlias {
             result_index: 0,
             operand_index: u32::from(rule.arg_index),
-        }]
-    } else {
-        Vec::new()
-    };
+        });
+    }
     let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
@@ -2038,56 +2086,115 @@ mod tests {
         assert!(gmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(384)));
 
         // 2. `rime.grouped_tgmm` on B300 with `M_tok=16384, N=128, K=128, G=4` (`GatheredSteps`):
-        //    output tiles = 4 * ceil(128/64) * ceil(128/64) = 16 (< 148 SMs), reduction tiles =
-        //    ceil(16384/32) = 512 (max_by_k = 256 >= 8, 16 * 8 = 128 <= 2 * 148), so the
-        //    independent expected split factor is strictly 8 -> `dW` shape `[32, 128, 128]`.
+        //    v0.1.6 reduces Split-K partials in-kernel via `red.global.add.f32` directly into
+        //    `dW[G, N, K]` (`[4, 128, 128]`):
+        //    - F32 `!accumulate` -> `sp8` with `zeroed_ret_indices = [0]` and no aliases;
+        //    - F32 `accumulate=true` (even with `has_inplace_accumulator=false`) -> `sp8` with
+        //      required in-place alias `ret 0 -> operand 4` and `zeroed_ret_indices = []`;
+        //    - F32 `requested_splits=1` -> `sp1` deterministic overwrite (`zeroed_ret_indices = []`);
+        //    - BF16 -> `sp1` overwrite directly into `[4, 128, 128]`.
         let tgmm_ops = vec![
             tensor(Dtype::Bf16, &[16_384, 128], false), // dY [M_tok, N]
             tensor(Dtype::Bf16, &[8_192, 128], false),  // X [M_src, K]
             tensor(Dtype::S32, &[5], false),            // offsets [G + 1] -> G = 4 via SubArgDim
             tensor(Dtype::S32, &[16_384], false),       // gather_indices [M_tok]
         ];
-        let (_, tgmm) = plan_and_compile(
+        let (tgmm_f32_plan, tgmm_f32) = plan_and_compile(
             COMPOSITE_GROUPED_TGMM,
             b300,
             tgmm_ops.clone(),
-            vec![tensor(Dtype::Bf16, &[32, 128, 128], false)],
+            vec![tensor(Dtype::F32, &[4, 128, 128], false)],
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm.entry_symbol.contains("rime_tgmm_bf16_bf16_sp8_gath"));
-        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
-        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(16_384)));
-        assert!(tgmm.arg_bindings.contains(&KernelArgBinding::ScalarU32(8_192)));
+        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp8_gath"));
+        assert!(tgmm_f32_plan.output_aliases.is_empty());
+        assert_eq!(tgmm_f32.zeroed_output_indices, vec![0]);
+        assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
+        assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(16_384)));
+        assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(8_192)));
 
-        // Reject undersized unsplit return shape `[4, 128, 128]` and reject in-place aliasing on
-        // multi-split `tgmm` (output `[32, 128, 128]` cannot alias `[4, 128, 128]` accumulator).
-        let undersized = RegionPlanRequest {
-            composite_name: COMPOSITE_GROUPED_TGMM.into(),
-            composite_version: 1,
-            target: b300,
-            operands: tgmm_ops.clone(),
-            results: vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
-            attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
-            has_inplace_accumulator: false,
-        };
-        assert!(matches!(plan_region(&undersized).unwrap(), PlanOutcome::Declined(_)));
-
-        let mut alias_ops = tgmm_ops;
-        alias_ops.push(tensor(Dtype::Bf16, &[4, 128, 128], false));
-        let bad_alias = RegionPlanRequest {
-            composite_name: COMPOSITE_GROUPED_TGMM.into(),
-            composite_version: 1,
-            target: b300,
-            operands: alias_ops,
-            results: vec![tensor(Dtype::Bf16, &[32, 128, 128], false)],
-            attrs: vec![
+        let mut alias_ops = tgmm_ops.clone();
+        alias_ops.push(tensor(Dtype::F32, &[4, 128, 128], false));
+        let (tgmm_acc_plan, tgmm_acc) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            alias_ops,
+            vec![tensor(Dtype::F32, &[4, 128, 128], false)],
+            vec![
                 ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
                 ("accumulate".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: true,
+            false,
+        );
+        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp8_gath"));
+        assert_eq!(
+            tgmm_acc_plan.output_aliases,
+            vec![OutputAlias { result_index: 0, operand_index: 4 }]
+        );
+        assert!(tgmm_acc.zeroed_output_indices.is_empty());
+
+        let (tgmm_det_plan, tgmm_det) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::F32, &[4, 128, 128], false)],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::Int(1)),
+            ],
+            false,
+        );
+        assert!(tgmm_det.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gath"));
+        assert!(tgmm_det.zeroed_output_indices.is_empty());
+        assert_eq!(
+            Stage4GemmPlan::decode(&tgmm_det_plan.backend_config)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            tgmm_det_plan.backend_config
+        );
+
+        let (_, tgmm_bf16) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
+            vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            false,
+        );
+        assert!(tgmm_bf16.entry_symbol.contains("rime_tgmm_bf16_bf16_sp1_gath"));
+        assert!(tgmm_bf16.zeroed_output_indices.is_empty());
+
+        // Previously declined small-tile shapes (`2048x256x12 g=1`, `384x512x768 g=3`) are now
+        // natively admitted with `[G, N, K]` F32 outputs via in-kernel Split-K reduction.
+        for (m_tok, n_dim, k_dim, groups) in [(2048u64, 256u64, 12u64, 1u64), (384, 512, 768, 3)] {
+            let (_, small_tgmm) = plan_and_compile(
+                COMPOSITE_GROUPED_TGMM,
+                b300,
+                vec![
+                    tensor(Dtype::Bf16, &[m_tok, n_dim], false),
+                    tensor(Dtype::Bf16, &[m_tok, k_dim], false),
+                    tensor(Dtype::S32, &[groups + 1], false),
+                ],
+                vec![tensor(Dtype::F32, &[groups, n_dim, k_dim], false)],
+                Vec::new(),
+                false,
+            );
+            assert!(small_tgmm.entry_symbol.contains("rime_tgmm_bf16_f32_sp"));
+        }
+
+        // Reject legacy `[splits * G, N, K]` return shape `[32, 128, 128]`.
+        let oversized = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: tgmm_ops,
+            results: vec![tensor(Dtype::F32, &[32, 128, 128], false)],
+            attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            has_inplace_accumulator: false,
         };
-        assert!(matches!(plan_region(&bad_alias).unwrap(), PlanOutcome::Declined(_)));
+        assert!(matches!(plan_region(&oversized).unwrap(), PlanOutcome::Declined(_)));
 
         // Raw U8 two-result pair disambiguates MXFP8 (`[M, N]`) vs packed NVFP4 (`[M, N/2]`),
         // declining cleanly on unrecognized widths rather than misclassifying MXFP8 as NVFP4.

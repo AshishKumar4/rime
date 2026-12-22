@@ -27,13 +27,16 @@ use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
     GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    derive_gemm_plan_for_layout_and_split, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
-    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
-    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
-    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
+    derive_gemm_plan_for_layout_with_splits, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
+    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx,
+    emit_grouped_tgmm_ptx_with_facts_and_splits, emit_linear_ce_fwd_ptx,
+    emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
+    emit_stage4_gemm_ptx_with_facts_and_splits, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use rime_ptx::codegen::legalize::{
+    IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
@@ -1514,6 +1517,9 @@ fn build_gemm_plan_request(
     requested_stages=0,
     b_layout="nk",
     allow_split_k=false,
+    requested_splits=0,
+    input_tiled_scales=false,
+    round_pre_act=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -1541,6 +1547,9 @@ fn codegen_plan_gemm_launch<'py>(
     requested_stages: u32,
     b_layout: &str,
     allow_split_k: bool,
+    requested_splits: u32,
+    input_tiled_scales: bool,
+    round_pre_act: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1578,9 +1587,40 @@ fn codegen_plan_gemm_launch<'py>(
     if b_kn && !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
         return Err(val_err("b_layout='kn' is only supported for dense and grouped_gmm"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout_and_split(req, facts, b_kn, allow_split_k)
-        .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
+    let is_block_scaled_in = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if input_tiled_scales && !is_block_scaled_in {
+        return Err(val_err("input_tiled_scales requires scale_mode='mxfp8' or 'nvfp4'"));
+    }
+    if matches!(
+        req.kind,
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) && !validate_gemm_round_pre_act(req.epilogue, req.output_dtype, round_pre_act)
+    {
+        return Err(val_err(
+            "round_pre_act requires swiglu_packed/geglu_packed epilogue with f32/bf16/f16 output",
+        ));
+    }
+    if matches!(req.kind, GemmKernelKind::GroupedTgmm)
+        && (round_pre_act
+            || (is_block_scaled_in
+                && (!matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    || !matches!(req.gather_mode, GemmGatherMode::None))))
+    {
+        return Err(val_err("grouped_tgmm spec unsupported on target"));
+    }
+    let (plan, _) = derive_gemm_plan_for_layout_with_splits(
+        req,
+        facts,
+        b_kn,
+        allow_split_k,
+        requested_splits,
+    )
+    .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
+    d.set_item("admitted", true)?;
     d.set_item("family", format!("{:?}", plan.family))?;
     d.set_item("tile_m", plan.tile_m)?;
     d.set_item("tile_n", plan.tile_n)?;
@@ -1639,6 +1679,7 @@ fn codegen_plan_gemm_launch<'py>(
     has_b_column_scales=false,
     has_out_tensor_scale_buf=false,
     allow_split_k=false,
+    requested_splits=0,
     input_tiled_scales=false,
     round_pre_act=false,
 ))]
@@ -1669,6 +1710,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     has_b_column_scales: bool,
     has_out_tensor_scale_buf: bool,
     allow_split_k: bool,
+    requested_splits: u32,
     input_tiled_scales: bool,
     round_pre_act: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1699,8 +1741,10 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         requested_tile_k,
         requested_stages,
     )?;
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let spec = Stage4GemmSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         req,
         b_kn,
         epilogue_scales: GemmEpilogueScales {
@@ -1712,12 +1756,9 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         input_tiled_scales,
         round_pre_act,
     };
-    let generated = (if allow_split_k {
-        emit_stage4_gemm_ptx(spec)
-    } else {
-        emit_stage4_gemm_ptx_overwrite(spec)
-    })
-    .map_err(|err| emit_err("stage4 gemm", err))?;
+    let generated =
+        emit_stage4_gemm_ptx_with_facts_and_splits(spec, facts, allow_split_k, requested_splits)
+            .map_err(|err| emit_err("stage4 gemm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1832,6 +1873,8 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     has_b_tensor_scale=false,
     has_b_column_scales=false,
     input_tiled_scales=false,
+    allow_split_k=false,
+    requested_splits=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_grouped_tgmm_ptx<'py>(
@@ -1852,7 +1895,11 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     has_b_tensor_scale: bool,
     has_b_column_scales: bool,
     input_tiled_scales: bool,
+    allow_split_k: bool,
+    requested_splits: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let req = build_gemm_plan_request(
         "tgmm",
         dtype,
@@ -1875,19 +1922,24 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         0,
         0,
     )?;
-    let generated = emit_grouped_tgmm_ptx(GroupedGemmSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        req,
-        b_kn: false,
-        epilogue_scales: GemmEpilogueScales {
-            has_a_tensor_scale,
-            has_b_tensor_scale,
-            has_b_column_scales,
-            has_out_tensor_scale_buf: false,
+    let generated = emit_grouped_tgmm_ptx_with_facts_and_splits(
+        GroupedGemmSpec {
+            target_sm: sm,
+            req,
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales {
+                has_a_tensor_scale,
+                has_b_tensor_scale,
+                has_b_column_scales,
+                has_out_tensor_scale_buf: false,
+            },
+            input_tiled_scales,
+            round_pre_act: false,
         },
-        input_tiled_scales,
-        round_pre_act: false,
-    })
+        facts,
+        allow_split_k,
+        requested_splits,
+    )
     .map_err(|err| emit_err("grouped tgmm", err))?;
     kernel_to_py(py, &generated)
 }

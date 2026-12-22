@@ -2463,6 +2463,9 @@ def codegen_plan_gemm_launch(
     requested_stages: int = 0,
     b_layout: str = "nk",
     allow_split_k: bool = False,
+    requested_splits: int = 0,
+    input_tiled_scales: bool = False,
+    round_pre_act: bool = False,
 ) -> dict[str, object]: ...
 def codegen_emit_stage4_gemm_ptx(
     target_sm: str,
@@ -2490,6 +2493,7 @@ def codegen_emit_stage4_gemm_ptx(
     has_b_column_scales: bool = False,
     has_out_tensor_scale_buf: bool = False,
     allow_split_k: bool = False,
+    requested_splits: int = 0,
     input_tiled_scales: bool = False,
     round_pre_act: bool = False,
 ) -> GeneratedKernelDict: ...
@@ -2533,6 +2537,8 @@ def codegen_emit_grouped_tgmm_ptx(
     has_b_tensor_scale: bool = False,
     has_b_column_scales: bool = False,
     input_tiled_scales: bool = False,
+    allow_split_k: bool = False,
+    requested_splits: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_splitk_gemv_ptx(
     target_sm: str,

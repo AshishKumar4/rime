@@ -1763,7 +1763,10 @@ fn derive_plan_splits_and_ctas(
         tiles_m,
         tiles_n,
     );
-    if matches!(req.kind, GemmKernelKind::GroupedTgmm) && !has_step_scales {
+    if matches!(req.kind, GemmKernelKind::GroupedTgmm)
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && !has_step_scales
+    {
         let splits = derive_tgmm_splits(
             req.groups,
             tiles_m,

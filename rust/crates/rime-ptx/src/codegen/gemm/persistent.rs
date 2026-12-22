@@ -14,7 +14,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_and_split,
+    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_with_splits,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
@@ -32,7 +32,8 @@ use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map,
     encode_smem_matrix_desc, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_idesc_scaled, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{
@@ -534,23 +535,6 @@ fn build_stage4_gemm_abi_and_params(
     Ok((params, abi))
 }
 
-/// Encodes the 32-bit Blackwell `tcgen05.mma` block-scaled instruction descriptor (`idesc`) for
-/// `kind::mxf8f6f4.block_scale.scale_vec::1X` (`ue8m0` scale format, `M / 128` at bits `[28:27]`,
-/// `idA` at bits `[30:29]`, `idB` at bits `[5:4]`, per PTX ISA 9.0 Tables 52–53).
-const fn encode_tcgen05_mxfp8_idesc(dtype: MmaDType, tile_m: u32, tile_n: u32) -> u32 {
-    let ab_fmt: u32 = match dtype {
-        MmaDType::F8E4M3 => 0,
-        MmaDType::F8E5M2 => 1,
-        _ => 0,
-    };
-    let a_bits: u32 = (ab_fmt & 0x7) << 7;
-    let b_bits: u32 = (ab_fmt & 0x7) << 10;
-    let n_bits: u32 = ((tile_n >> 3) & 0x3F) << 17;
-    let scale_fmt: u32 = 1u32 << 23; // ue8m0
-    let m_bits: u32 = ((tile_m >> 7) & 0x3) << 27;
-    a_bits | b_bits | n_bits | scale_fmt | m_bits
-}
-
 /// Emits Blackwell Datacenter (`sm_100a`/`sm_103a`) Stage 4 persistent / CLC / double-buffered
 /// TMEM `tcgen05.mma` GEMM with fused epilogues, block-scaled inputs, and arbitrary `(M, N, K)`.
 fn build_stage4_blackwell_tcgen05(
@@ -587,8 +571,8 @@ fn build_stage4_blackwell_tcgen05(
     );
     let is_block_scaled_tc = req.dtype.is_block_scaled_fp4() || is_mxfp8;
     let is_swiglu = req.epilogue.is_gated_packed();
-    let idesc = if is_mxfp8 {
-        encode_tcgen05_mxfp8_idesc(req.dtype, plan.tile_m, plan.tile_n)
+    let idesc = if is_block_scaled_tc {
+        encode_tcgen05_idesc_scaled(req.dtype, plan.tile_m, plan.tile_n, false, false)
     } else if b_kn_swz.is_some() {
         encode_tcgen05_idesc_major(req.dtype, plan.tile_m, plan.tile_n, false, true)
     } else {
@@ -951,6 +935,7 @@ fn build_stage4_blackwell_tcgen05(
                 "%r_N",
                 "%r_kblk",
                 "%r_kblks",
+                None,
                 n_bytes,
                 fast_u32_scales,
                 sfa_col,
@@ -3054,6 +3039,7 @@ fn build_stage4_mma_sync(
                         "%p_r0_ok",
                         "%r_kblk",
                         "%r_kblks",
+                        None,
                         scale_vec,
                         fast_u32_scales,
                         spec.input_tiled_scales,
@@ -3101,6 +3087,7 @@ fn build_stage4_mma_sync(
                             "%p_col_ok",
                             "%r_kblk",
                             "%r_kblks",
+                            None,
                             scale_vec,
                             fast_u32_scales,
                             spec.input_tiled_scales,
@@ -3419,7 +3406,7 @@ pub fn emit_stage4_gemm_ptx_overwrite(
     spec: Stage4GemmSpec,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
-    emit_stage4_gemm_ptx_inner(spec, facts, false)
+    emit_stage4_gemm_ptx_inner(spec, facts, false, 0)
 }
 
 /// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
@@ -3428,13 +3415,26 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    emit_stage4_gemm_ptx_inner(spec, facts, true)
+    emit_stage4_gemm_ptx_inner(spec, facts, true, 0)
+}
+
+/// Emits a Stage 4 dense/persistent GEMM kernel under explicit [`NvidiaTargetFacts`], split-K
+/// capability, and optional `requested_splits` (`0` = derived, `1` = deterministic overwrite,
+/// `2..=8` = explicit split-K).
+pub fn emit_stage4_gemm_ptx_with_facts_and_splits(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    allow_split_k: bool,
+    requested_splits: u32,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    emit_stage4_gemm_ptx_inner(spec, facts, allow_split_k, requested_splits)
 }
 
 fn emit_stage4_gemm_ptx_inner(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
     allow_dense_split_k: bool,
+    requested_splits: u32,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
@@ -3455,8 +3455,13 @@ fn emit_stage4_gemm_ptx_inner(
     if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act) {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) =
-        derive_gemm_plan_for_layout_and_split(spec.req, facts, spec.b_kn, allow_dense_split_k)?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout_with_splits(
+        spec.req,
+        facts,
+        spec.b_kn,
+        allow_dense_split_k,
+        requested_splits,
+    )?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let uses_tma = if spec.b_kn {
         b_kn_swz.is_some()
