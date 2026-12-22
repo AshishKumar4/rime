@@ -248,6 +248,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rime-graph"
+version = "0.1.5"
+
+[[package]]
 name = "rime-highs"
 version = "0.1.5"
 dependencies = [

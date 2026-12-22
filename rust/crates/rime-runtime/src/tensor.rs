@@ -61,10 +61,6 @@ impl Tensor {
         &self.storage
     }
 
-    pub(crate) fn address(&self) -> usize {
-        self.storage.cu_deviceptr() as usize
-    }
-
     /// Puts a write of `data`, exactly the tensor's size, on `stream` without waiting for it.
     pub fn write<T: NoUninit>(&self, stream: &mut Stream, data: &[T]) -> Result<(), RuntimeError> {
         check_host_type::<T>(self.contract.dtype)?;
@@ -73,18 +69,28 @@ impl Tensor {
         // reads a copy the submission keeps.
         let source: Arc<[u8]> = Arc::from(cast_slice::<T, u8>(data));
         let address = self.storage.cu_deviceptr();
-        stream.submit(&[(self.storage.clone(), true)], source.clone(), |raw| {
-            // SAFETY: the storage is as long as `source`, and the submission holds both.
-            Ok(unsafe { memcpy_htod_async(address, source.as_ptr(), source.len(), raw) }?)
-        })
+        stream.submit(
+            self.storage.context(),
+            &[(self.storage.clone(), true)],
+            source.clone(),
+            |raw| {
+                // SAFETY: the storage is as long as `source`, and the submission holds both.
+                unsafe { memcpy_htod_async(address, source.as_ptr(), source.len(), raw) }
+            },
+        )
     }
 
     pub(crate) fn zero(&self, stream: &mut Stream) -> Result<(), RuntimeError> {
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
-        stream.submit(&[(self.storage.clone(), true)], (), |raw| {
-            // SAFETY: the storage is `bytes` long, and the submission holds it.
-            Ok(unsafe { memset_d8_async(address, 0, bytes, raw) }?)
-        })
+        stream.submit(
+            self.storage.context(),
+            &[(self.storage.clone(), true)],
+            (),
+            |raw| {
+                // SAFETY: the storage is `bytes` long, and the submission holds it.
+                unsafe { memset_d8_async(address, 0, bytes, raw) }
+            },
+        )
     }
 
     /// A copy of the elements, once `stream` has finished everything put on it so far.

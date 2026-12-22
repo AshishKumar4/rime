@@ -36,3 +36,7 @@ srcDir = "Generated"
 [[lean_lib]]
 name = "RimeXla"
 srcDir = "Generated"
+
+[[lean_lib]]
+name = "RimeGraph"
+srcDir = "Generated"

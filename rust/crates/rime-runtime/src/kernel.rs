@@ -1,26 +1,25 @@
 use std::sync::Arc;
 
-use cuda_async::device_operation::{DeviceOp, ExecutionContext};
-use cuda_async::error::DeviceError;
-use cuda_async::launch::{AsyncKernelLaunch, AsyncKernelLaunchBuilder};
-use cuda_core::{Context, Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async};
+use cuda_core::{Context, Module, RawDeviceBuffer};
 use rime_facts::TargetSm;
 use rime_ffi::bundle::ImageEntry;
 use rime_ffi::tma_encode::encode_tma_tiled;
 use rime_ptx::codegen::abi::{
-    FormalKernelAbi, decode_formal_abi, validate_runtime_buffer_aliases,
+    CertifiedLaunch, FormalKernelAbi, decode_formal_abi, validate_runtime_buffer_aliases,
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding, TmaTiledSpec};
 
 use crate::error::INVALID_CONTEXT;
+use crate::owned::Owned;
+use crate::work::{EntryPoint, Param, Work};
 use crate::{Gpu, RuntimeError, Tensor};
 
 /// A Rime kernel loaded on one device, with the ABI its launches are checked against.
 #[derive(Clone, Debug)]
 pub struct Kernel {
-    function: Arc<Function>,
+    function: Arc<EntryPoint>,
     abi: Arc<FormalKernelAbi>,
     target: TargetSm,
 }
@@ -53,7 +52,9 @@ impl Kernel {
     /// accepts, whatever its buffers hold, its code must:
     /// - take the parameters the ABI lists;
     /// - read and write nothing outside the buffers they describe;
-    /// - write no argument, but for one the ABI lets a result share;
+    /// - write nothing but its results, and so an argument only where it is the same buffer as one;
+    /// - write all of each result, and use nothing the result held before, unless the ABI has it start at
+    ///   zeros or it is the same buffer as an argument;
     /// - be free of data races.
     ///
     /// The digests show the image is the one its author made, not that these are true of it.
@@ -64,6 +65,7 @@ impl Kernel {
         require_target(gpu, record.target_sm, Code::Machine)?;
         // SAFETY: the caller promises a whole cubin, and `verify` matched these bytes to its digest.
         let module = unsafe { gpu.context().load_module_from_bytes(&image.cubin) }?;
+        let module = Owned::new(gpu.context().clone(), module);
         Self::from_module(&module, &record.entry_symbol, abi, record.target_sm)
     }
 
@@ -78,6 +80,7 @@ impl Kernel {
         let target = kernel.module.target_sm;
         require_target(gpu, target, Code::Ptx)?;
         let module = gpu.context().load_module_from_ptx_src(&kernel.ptx_text)?;
+        let module = Owned::new(gpu.context().clone(), module);
         Self::from_module(&module, &kernel.symbol, abi.clone(), target)
     }
 
@@ -88,6 +91,7 @@ impl Kernel {
         target: TargetSm,
     ) -> Result<Self, RuntimeError> {
         let function = module.load_function(symbol)?;
+        let function = EntryPoint::new(function.context().clone(), function);
         // Above the portable limit, the driver refuses shared memory a function has not opted into.
         function.set_max_dynamic_shared_memory_bytes(abi.smem_bytes)?;
         Ok(Self {
@@ -101,137 +105,150 @@ impl Kernel {
         &self.abi
     }
 
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        self.function.context()
+    }
+
     /// One launch reading `args` and writing `rets`, both in the ABI's order. `scalars` are the
     /// parameters the ABI leaves open, in order; it derives the others from the shapes.
     ///
-    /// Nothing runs yet: [`Stream::run`](crate::Stream::run) runs the launch, and
-    /// [`Gpu::record`] records it into a graph.
+    /// Nothing runs yet: [`Stream::run`](crate::Stream::run) runs the launch. To put launches in a
+    /// graph, see [`Step`](crate::Step).
     pub fn launch(
         &self,
         args: &[&Tensor],
         rets: &[&Tensor],
         scalars: &[Scalar],
     ) -> Result<Launch, RuntimeError> {
-        let context = self.function.context();
+        let context = self.context();
         if (args.iter().chain(rets)).any(|tensor| tensor.storage().context() != context) {
             return Err(INVALID_CONTEXT.into());
         }
+        let buffers = |tensors: &[&Tensor]| -> Vec<Buffer> {
+            let buffer = |tensor: &&Tensor| Buffer {
+                contract: tensor.contract(),
+                address: tensor.storage().cu_deviceptr(),
+            };
+            tensors.iter().map(buffer).collect()
+        };
         let contracts = |tensors: &[&Tensor]| -> Vec<BufferContract> {
             tensors.iter().map(|tensor| tensor.contract()).collect()
         };
-        let addresses = |tensors: &[&Tensor]| -> Vec<usize> {
-            tensors.iter().map(|tensor| tensor.address()).collect()
-        };
-        let (arg_contracts, ret_contracts) = (contracts(args), contracts(rets));
-        let free: Vec<KernelParamBinding> = scalars.iter().copied().map(Into::into).collect();
-        // The aliases are in the addresses, which the next check reads.
-        let certified =
-            self.abi
-                .eval_launch(self.target, &arg_contracts, &ret_contracts, &free, None)?;
-        validate_runtime_buffer_aliases(
-            &self.abi,
-            &addresses(args),
-            &arg_contracts,
-            &addresses(rets),
-            &ret_contracts,
-        )
-        .map_err(RuntimeError::Aliasing)?;
-
-        let mut builder = AsyncKernelLaunchBuilder::new(self.function.clone());
-        for binding in certified.bindings() {
-            match *binding {
-                KernelParamBinding::DeviceArg(index) => {
-                    builder.push_scalar_arg(args[index as usize].storage().cu_deviceptr());
-                }
-                KernelParamBinding::DeviceRet(index) => {
-                    builder.push_scalar_arg(rets[index as usize].storage().cu_deviceptr());
-                }
-                KernelParamBinding::TmaInput { arg_index, spec } => {
-                    self.push_tensor_map(&mut builder, &spec, args[arg_index as usize])?;
-                }
-                KernelParamBinding::TmaOutput { ret_index, spec } => {
-                    self.push_tensor_map(&mut builder, &spec, rets[ret_index as usize])?;
-                }
-                KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => {
-                    builder.push_scalar_arg(bits);
-                }
-                KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => {
-                    builder.push_scalar_arg(bits);
-                }
-            }
-        }
-        if self.abi.required_cluster != [1, 1, 1] {
-            builder.set_cluster_dim(self.abi.required_cluster.into());
-        }
-        let config = LaunchConfig {
-            grid_dim: certified.grid().into(),
-            block_dim: self.abi.required_block.into(),
-            shared_mem_bytes: self.abi.smem_bytes,
-        };
-        // SAFETY: whoever loaded the kernel promised its code honours `abi`. `eval_launch` derived
-        // the grid and every parameter from that ABI and these buffers; block, cluster and shared
-        // memory are the ABI's own; none of the buffers overlap in a way the ABI forbids; and only
-        // `Stream` and `Graph` can run this, which hold them all until it is done.
-        let kernel = unsafe { builder.finalize_unchecked(config) };
+        let certified = self.certify(&contracts(args), &contracts(rets), scalars)?;
+        let work = self.bind(&certified, &buffers(args), &buffers(rets))?;
         let held = |tensors: &[&Tensor], written: bool| -> Vec<(RawDeviceBuffer, bool)> {
             let storage = |tensor: &&Tensor| (tensor.storage().clone(), written);
             tensors.iter().map(storage).collect()
         };
-        let zeroed = self.abi.zeroed_ret_indices.iter();
+        let zeroed = self.zeroed().map(|index| rets[index].storage().clone());
         Ok(Launch {
             context: context.clone(),
             buffers: [held(args, false), held(rets, true)].concat(),
-            zeroed: zeroed
-                .map(|&index| rets[index as usize].storage().clone())
-                .collect(),
-            kernel,
+            zeroed: zeroed.collect(),
+            work,
         })
     }
 
-    fn push_tensor_map(
-        &self,
-        builder: &mut AsyncKernelLaunchBuilder<'static>,
-        spec: &TmaTiledSpec,
-        tensor: &Tensor,
-    ) -> Result<(), RuntimeError> {
-        let address = std::ptr::without_provenance_mut(tensor.address());
-        // SAFETY: `spec` was derived from this tensor's contract, which its storage satisfies, and
-        // the launch holds that storage for as long as the descriptor is used.
-        let descriptor = unsafe { encode_tma_tiled(spec, self.target, address) }?;
-        builder.push_scalar_arg(descriptor);
-        Ok(())
+    /// The results the kernel adds into, which must hold zeros when it starts.
+    pub(crate) fn zeroed(&self) -> impl Iterator<Item = usize> {
+        self.abi
+            .zeroed_ret_indices
+            .iter()
+            .map(|&index| index as usize)
     }
+
+    /// What a launch on buffers of these shapes is, wherever they are.
+    pub(crate) fn certify(
+        &self,
+        args: &[BufferContract],
+        rets: &[BufferContract],
+        scalars: &[Scalar],
+    ) -> Result<CertifiedLaunch, RuntimeError> {
+        let free: Vec<KernelParamBinding> = scalars.iter().copied().map(Into::into).collect();
+        // Which buffers are the same is in their addresses, which `bind` checks.
+        Ok(self.abi.eval_launch(self.target, args, rets, &free, None)?)
+    }
+
+    /// The launch `certified` describes, on the buffers it was certified for.
+    pub(crate) fn bind(
+        &self,
+        certified: &CertifiedLaunch,
+        args: &[Buffer],
+        rets: &[Buffer],
+    ) -> Result<Work, RuntimeError> {
+        let split = |buffers: &[Buffer]| -> (Vec<usize>, Vec<BufferContract>) {
+            (buffers.iter())
+                .map(|buffer| (buffer.address as usize, buffer.contract))
+                .unzip()
+        };
+        let ((arg_addresses, arg_contracts), (ret_addresses, ret_contracts)) =
+            (split(args), split(rets));
+        validate_runtime_buffer_aliases(
+            &self.abi,
+            &arg_addresses,
+            &arg_contracts,
+            &ret_addresses,
+            &ret_contracts,
+        )
+        .map_err(RuntimeError::Aliasing)?;
+        let params = certified.bindings().iter().map(|binding| {
+            Ok(match *binding {
+                KernelParamBinding::DeviceArg(index) => Param::U64(args[index as usize].address),
+                KernelParamBinding::DeviceRet(index) => Param::U64(rets[index as usize].address),
+                KernelParamBinding::TmaInput { arg_index, spec } => {
+                    self.tensor_map(&spec, args[arg_index as usize])?
+                }
+                KernelParamBinding::TmaOutput { ret_index, spec } => {
+                    self.tensor_map(&spec, rets[ret_index as usize])?
+                }
+                KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => {
+                    Param::U32(bits)
+                }
+                KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => {
+                    Param::U64(bits)
+                }
+            })
+        });
+        // Whoever loaded the kernel promised its code honours `abi`. `eval_launch` derived the grid and
+        // every parameter from that ABI and these buffers' shapes, the rest are the ABI's own, and none
+        // of the buffers overlap in a way it forbids.
+        Ok(Work {
+            function: self.function.clone(),
+            grid: certified.grid(),
+            block: self.abi.required_block,
+            cluster: self.abi.required_cluster,
+            smem_bytes: self.abi.smem_bytes,
+            params: params.collect::<Result<_, RuntimeError>>()?,
+        })
+    }
+
+    fn tensor_map(&self, spec: &TmaTiledSpec, buffer: Buffer) -> Result<Param, RuntimeError> {
+        let address = std::ptr::without_provenance_mut(buffer.address as usize);
+        // SAFETY: `spec` was derived from this buffer's contract, and whoever runs the launch holds the
+        // buffer for as long as the descriptor is used.
+        let map = unsafe { encode_tma_tiled(spec, self.target, address) }?;
+        Ok(Param::TensorMap(Box::new(map)))
+    }
+}
+
+/// Device memory of a known type and shape.
+#[derive(Clone, Copy)]
+pub(crate) struct Buffer {
+    pub(crate) contract: BufferContract,
+    pub(crate) address: u64,
 }
 
 /// One checked launch of a [`Kernel`], holding every buffer it uses.
-#[must_use = "a launch does nothing until it is run or recorded"]
+#[must_use = "a launch does nothing until it is run"]
 #[derive(Debug)]
 pub struct Launch {
     /// The kernel's, and every buffer's.
-    context: Arc<Context>,
+    pub(crate) context: Arc<Context>,
     /// Every buffer, and whether the kernel writes it.
     pub(crate) buffers: Vec<(RawDeviceBuffer, bool)>,
     /// Results the kernel adds into, so they must start at zero.
-    zeroed: Vec<RawDeviceBuffer>,
-    kernel: AsyncKernelLaunch<'static>,
-}
-
-impl Launch {
-    /// Puts the launch on the stream of `context`, or records it if that stream is recording. The
-    /// caller has taken `buffers` and holds them until that stream, or the graph, is done.
-    pub(crate) fn enqueue(self, context: &ExecutionContext) -> Result<(), DeviceError> {
-        if &self.context != context.get_cuda_stream().context() {
-            return Err(INVALID_CONTEXT.into());
-        }
-        for storage in self.zeroed {
-            let (address, bytes) = (storage.cu_deviceptr(), storage.len_bytes());
-            // SAFETY: the storage is `bytes` long, and is one of the buffers the caller holds.
-            unsafe { memset_d8_async(address, 0, bytes, context.get_cuda_stream()) }?;
-        }
-        // SAFETY: the stream is in the kernel's context, and the caller holds every buffer the
-        // parameters point into.
-        unsafe { self.kernel.execute(context) }
-    }
+    pub(crate) zeroed: Vec<RawDeviceBuffer>,
+    pub(crate) work: Work,
 }
 
 #[derive(Clone, Copy)]

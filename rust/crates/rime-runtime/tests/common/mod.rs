@@ -12,8 +12,8 @@ use rime_ptx::codegen::gemm::{
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    GateActivation, GateForm, ResidualMode, RowNormEpilogue, RowNormKind, RowNormSpec,
-    emit_row_norm_fwd_ptx,
+    GateActivation, GateForm, ResidualMode, RowChainOp, RowChainReduce, RowChainSpec,
+    RowNormEpilogue, RowNormKind, RowNormSpec, emit_row_chain_ptx, emit_row_norm_fwd_ptx,
 };
 use rime_ptx::ptxas::assemble_ptx;
 use rime_runtime::{Gpu, Kernel};
@@ -80,6 +80,29 @@ pub fn gemm(target_sm: TargetSm, [m, n, k]: [u64; 3]) -> GeneratedKernel {
         epilogue_scales: GemmEpilogueScales::default(),
     })
     .unwrap()
+}
+
+/// `y = x / 2 + 1` over rows of F32.
+#[allow(dead_code, reason = "only the numeric tests use it")]
+pub fn epilogue(target_sm: TargetSm, cols: u32) -> GeneratedKernel {
+    let spec = RowChainSpec {
+        target_sm,
+        io_dtype: ReductionIoDType::F32,
+        out_dtype: ReductionIoDType::F32,
+        reduce: RowChainReduce::None,
+        num_sides: 0,
+        num_aux_outs: 0,
+        eps_bits: 0,
+        accurate: false,
+        uses_pdl: false,
+        threads_per_block: 0,
+        row_width_hint: cols,
+    };
+    let ops = [
+        RowChainOp::ScaleConst(0.5f32.to_bits()),
+        RowChainOp::BiasConst(1f32.to_bits()),
+    ];
+    emit_row_chain_ptx(spec, &ops, &[]).unwrap()
 }
 
 pub fn load(gpu: &Gpu, kernel: &GeneratedKernel) -> Kernel {

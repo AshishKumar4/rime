@@ -110,6 +110,14 @@ theorem scalar_eq_of_val {ty : UScalarTy} {x y : UScalar ty} (h : x.val = y.val)
   rw [UScalar.eq_equiv_bv_eq]
   exact BitVec.eq_of_toNat_eq h
 
+open Result in
+/-- Mapping a list with a function that returns what it is given returns the list. -/
+theorem mapM_with_length_ok {α : Type} (f : α → Result α) (hf : ∀ x, f x = ok x) :
+    ∀ l : List α, List.mapM_with_length f l = ok ⟨l, rfl⟩
+  | [] => rfl
+  | a :: tl => by
+    simp only [List.mapM_with_length, mapM_with_length_ok f hf tl, hf, bind_tc_ok, pure_tc_eq]
+
 theorem if_pos' {c : Prop} [Decidable c] {α : Type} {a b : α} (h : c) :
     (if c then a else b) = a := by simp [h]
 

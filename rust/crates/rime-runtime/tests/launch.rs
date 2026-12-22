@@ -4,6 +4,7 @@
 mod common;
 
 use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,11 +13,12 @@ use cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
 use libloading::Library;
 use rime_facts::TargetSm;
 use rime_ffi::FfiError;
+use rime_graph::PlanError;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{decode_buffer_contracts, encode_buffer_contracts};
 use rime_runtime::{
-    BufferDType, DeviceError, Gpu, Graph, Kernel, Launch, RuntimeError, Scalar, Stream, Tensor,
+    BufferDType, Gpu, Graph, Kernel, Launch, RuntimeError, Scalar, Step, Stream, Tensor, Value,
 };
 
 const TARGET: TargetSm = TargetSm::Sm103a;
@@ -53,6 +55,7 @@ impl Driver {
         };
         driver.set_capability(10, 3);
         driver.refuse_launches(false);
+        driver.refuse_events(false);
         driver.journal();
         driver.seen.clear();
         driver
@@ -126,25 +129,36 @@ impl Driver {
         }
     }
 
+    /// The handle in the journal's last line that starts with `made`, such as "create-graph ".
+    fn last(&mut self, made: &str) -> String {
+        let handle = |line: &String| line.strip_prefix(made).map(str::to_owned);
+        self.journal().iter().rev().find_map(handle).unwrap()
+    }
+
     fn assert_no_misuse(&mut self) {
         for fault in [
             "use-after-free",
             "double-free",
             "misaligned",
             "wrong-context",
+            "unset-condition",
         ] {
             assert_eq!(self.position(fault), None, "{:#?}", self.seen);
         }
     }
 
     fn refuse_launches(&self, refuse: bool) {
+        self.refuse(b"stand_in_refuse_launches", refuse);
+    }
+
+    fn refuse_events(&self, refuse: bool) {
+        self.refuse(b"stand_in_refuse_events", refuse);
+    }
+
+    fn refuse(&self, function: &[u8], refuse: bool) {
         type Refuse = unsafe extern "C" fn(c_int);
-        // SAFETY: the stand-in defines this function with this signature.
-        unsafe {
-            self.library
-                .get::<Refuse>(b"stand_in_refuse_launches")
-                .unwrap()(refuse.into())
-        }
+        // SAFETY: `function` is one of the stand-in's own with this signature.
+        unsafe { self.library.get::<Refuse>(function).unwrap()(refuse.into()) }
     }
 
     fn set_capability(&self, major: c_int, minor: c_int) {
@@ -217,7 +231,7 @@ fn address(tensor: &Tensor) -> u64 {
 
 fn assert_driver_error<T: std::fmt::Debug>(result: Result<T, RuntimeError>, code: sys::CUresult) {
     match result {
-        Err(RuntimeError::Device(DeviceError::Driver(error))) if error == DriverError(code) => {}
+        Err(RuntimeError::Driver(error)) if error == DriverError(code) => {}
         other => panic!("{other:?}"),
     }
 }
@@ -318,9 +332,19 @@ fn a_refused_launch_has_not_zeroed_its_results() {
     let invalid_context = sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT;
     let mut host_stream = host.stream().unwrap();
     assert_driver_error(host_stream.run(launch()), invalid_context);
-    assert_driver_error(host.record(vec![launch()]).map(drop), invalid_context);
+    // A step of this device's tensors alone, on the other.
+    let mut copy = Step::new();
+    let [from, to] = [&a, &b].map(|tensor| copy.tensor(tensor));
+    copy.copy(from, to).unwrap();
+    let elsewhere = host.compile(&mut host_stream, copy);
+    assert_driver_error(elsewhere.map(drop), invalid_context);
+    let mut empty = gpu.compile(&mut stream, Step::new()).unwrap();
+    assert_driver_error(host_stream.replay(&mut empty), invalid_context);
     let host_kernel = load(&host, &gemm(TARGET, SPLIT_K));
     assert_driver_error(host_kernel.launch(&[&a, &b], &[&y], &[]), invalid_context);
+    // The other device's kernel, on this one's tensors.
+    let theirs = gpu.compile(&mut stream, product(&host_kernel, &a, &b, &y));
+    assert_driver_error(theirs.map(drop), invalid_context);
 
     assert_eq!(driver.launches().len(), 0);
     assert_eq!(y.to_host::<f32>(&mut stream).unwrap(), ones);
@@ -337,11 +361,16 @@ fn a_synchronized_stream_has_let_go_of_its_buffers() {
     let mut other = gpu.stream().unwrap();
     let kernel = load(&gpu, &norm());
     let [x, y, sum] = norm_buffers(&gpu, &mut stream);
-    let launch = || kernel.launch(&[&x], &[&y, &sum], &[EPS]).unwrap();
-    let mut graph = gpu.record(vec![launch()]).unwrap();
+    let mut step = Step::new();
+    let values = [&x, &y, &sum].map(|tensor| step.tensor(tensor));
+    step.launch(&kernel, &values[..1], &values[1..], &[EPS])
+        .unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
     driver.hold(handle);
     for _ in 0..20 {
-        stream.run(launch()).unwrap();
+        stream
+            .run(kernel.launch(&[&x], &[&y, &sum], &[EPS]).unwrap())
+            .unwrap();
         stream.synchronize().unwrap();
         sum.to_host::<f32>(&mut other).unwrap();
         stream.replay(&mut graph).unwrap();
@@ -353,57 +382,665 @@ fn a_synchronized_stream_has_let_go_of_its_buffers() {
     }
 }
 
+/// `y = a @ b.T` as a step of its own.
+fn product(kernel: &Kernel, a: &Tensor, b: &Tensor, y: &Tensor) -> Step {
+    let mut step = Step::new();
+    let [a, b, y] = [a, b, y].map(|tensor| step.tensor(tensor));
+    step.launch(kernel, &[a, b], &[y], &[]).unwrap();
+    step
+}
+
+/// The addresses a journalled launch was given: its pointers, and those in its tensor maps.
+fn pointers(launched: &Launched) -> Vec<u64> {
+    let first = |param: &Vec<u8>| u64::from_le_bytes(param[..8].try_into().unwrap());
+    launched
+        .params
+        .iter()
+        .filter(|param| param.len() >= 8)
+        .map(first)
+        .collect()
+}
+
+/// Two branches that meet: `h1 = norm(x)`, `h2 = norm(x)`, `y = h1 @ h2.T`. The stand-in runs what may
+/// run at once in the opposite order, so a missing wait would show.
 #[test]
-fn a_graph_replays_its_launches_and_keeps_their_buffers() {
+fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, 1024));
+    let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
+    let x = gpu
+        .zeros(&mut stream, BufferDType::Bf16, &[128, 1024])
+        .unwrap();
+    let y = gpu
+        .zeros(&mut stream, BufferDType::F32, &[128, 128])
+        .unwrap();
+    let mut step = Step::new();
+    let [from, to] = [&x, &y].map(|tensor| step.tensor(tensor));
+    let mut normed = || {
+        let rows = step.workspace(BufferDType::Bf16, &[128, 1024]).unwrap();
+        let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
+        step.launch(&normalize, &[from], &[rows, scale], &[EPS])
+            .unwrap();
+        rows
+    };
+    let (left, right) = (normed(), normed());
+    step.launch(&gemm, &[left, right], &[to], &[]).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let handle = driver.last("create-graph ");
+    let size = format!(" {}", graph.plan().plan.bytes);
+    let allocated = |line: &&String| line.starts_with("allocate ") && line.ends_with(&size);
+    let workspace = driver.journal().iter().rev().find(allocated).unwrap();
+    let workspace = workspace.split(' ').nth(1).unwrap().to_owned();
+    let input = address(&x);
+    driver.seen.clear();
+
+    // The norms wait for nothing, nor does zeroing `y`. The product waits for all three.
+    let plan = &graph.plan().plan;
+    assert_eq!(plan.waits, [vec![], vec![], vec![], vec![0, 1, 2]]);
+    // Both results are held for the product. So is each norm's scale, while the other norm may run.
+    let rows = 128 * 1024 * 2;
+    assert_eq!(
+        (plan.bytes, plan.bound.bytes),
+        (2 * rows + 2 * 512, 2 * rows + 2 * 512)
+    );
+
+    drop((normalize, gemm, x));
+    for _ in 0..2 {
+        stream.replay(&mut graph).unwrap();
+    }
+    let launches = driver.launches();
+    let [second, first, last] =
+        <[&Launched; 3]>::try_from(launches[..3].iter().collect::<Vec<_>>())
+            .ok()
+            .unwrap();
+    // Each norm writes where the product reads, and they write apart.
+    let (left, right) = (pointers(first)[1], pointers(second)[1]);
+    assert_eq!(pointers(last)[..2], [left, right]);
+    assert!(left.abs_diff(right) >= rows);
+    assert_eq!(launches.len(), 6);
+    let zeroed = driver.position(&format!("memset {} 0 ", address(&y)));
+    assert!(zeroed.is_some() && zeroed < driver.position(&format!("launch {}", last.symbol)));
+
+    // It holds `x` and its workspace, both let go of by all others some time ago.
+    std::thread::sleep(Duration::from_millis(50));
+    for held in [&input.to_string(), &workspace] {
+        assert_eq!(driver.position(&format!("free {held}")), None);
+    }
+    drop((stream, graph));
+    driver.wait_for(&format!("destroy-graph {handle}"));
+    driver.wait_for(&format!("free {workspace}"));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn a_replayed_graph_holds_its_buffers_until_it_is_done() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, handle) = driver.stream(&gpu);
-    let product = load(&gpu, &gemm(TARGET, SPLIT_K));
-    let normalize = load(&gpu, &norm());
+    let kernel = load(&gpu, &gemm(TARGET, SPLIT_K));
     let [a, b] = gemm_inputs(&gpu, &mut stream, SPLIT_K);
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &[128, 128])
         .unwrap();
-    let [x, rows, sum] = norm_buffers(&gpu, &mut stream);
-    let (a_freed, zeroed) = (
-        format!("free {}", address(&a)),
-        format!("memset {} 0 ", address(&y)),
-    );
-    driver.journal();
-    driver.seen.clear();
-    let launches = vec![
-        product.launch(&[&a, &b], &[&y], &[]).unwrap(),
-        normalize.launch(&[&x], &[&rows, &sum], &[EPS]).unwrap(),
-    ];
-    let mut graph = gpu.record(launches).unwrap();
-    drop((product, normalize, a, b, y, x, rows, sum));
-    assert_eq!(driver.launches().len(), 0);
-
-    for _ in 0..2 {
-        stream.replay(&mut graph).unwrap();
-    }
-    let order: Vec<&str> = driver
-        .journal()
-        .iter()
-        .filter_map(|line| match line {
-            line if line.starts_with(&zeroed) => Some("zero"),
-            line if line.starts_with("launch ") => Some("launch"),
-            _ => None,
-        })
-        .collect();
-    let once = ["zero", "launch", "launch"];
-    assert_eq!(order, [once, once].concat());
-
-    // An unfinished replay keeps what the graph held.
+    let mut graph = gpu
+        .compile(&mut stream, product(&kernel, &a, &b, &y))
+        .unwrap();
+    let freed = format!("free {}", address(&a));
+    let destroyed = format!("destroy-graph {}", driver.last("create-graph "));
+    drop(kernel);
     driver.hold(handle);
     stream.replay(&mut graph).unwrap();
-    drop(graph);
+    let mut other = gpu.stream().unwrap();
+    assert_driver_error(
+        y.to_host::<f32>(&mut other),
+        sys::cudaError_enum_CUDA_ERROR_NOT_READY,
+    );
+    a.to_host::<u16>(&mut other).unwrap();
+    drop((graph, a, b, y));
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(driver.position(&a_freed), None);
+    assert_eq!(
+        (driver.position(&freed), driver.position(&destroyed)),
+        (None, None)
+    );
     driver.finish(handle);
     stream.synchronize().unwrap();
-    driver.wait_for(&a_freed);
+    driver.wait_for(&freed);
     driver.assert_no_misuse();
+}
+
+/// The operations of a step's plan, by what each waits for, and those of its one loop.
+fn waits(graph: &Graph) -> (&[Vec<usize>], &[Vec<usize>]) {
+    let plan = graph.plan();
+    let [(_, turn)] = &plan.loops[..] else {
+        panic!("one loop")
+    };
+    (&plan.plan.waits, &turn.plan.waits)
+}
+
+#[test]
+fn a_loop_takes_its_turns_without_the_host_and_each_reuses_the_same_workspace() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+    let [x, after, _] = norm_buffers(&gpu, &mut stream);
+    let mut step = Step::new();
+    let (x, after) = (step.tensor(&x), step.tensor(&after));
+    // x = norm(x), five times over, then a copy of it.
+    let mut inner = None;
+    step.repeat(5, |step| {
+        let y = step.workspace(BufferDType::Bf16, &[3, 2560])?;
+        let scale = step.workspace(BufferDType::F32, &[3])?;
+        inner = Some(y);
+        step.launch(&kernel, &[x], &[y, scale], &[EPS])?;
+        step.copy(y, x)
+    })
+    .unwrap();
+    step.copy(x, after).unwrap();
+    let ended = step.copy(inner.unwrap(), x);
+    assert!(matches!(ended, Err(RuntimeError::OutOfScope)));
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    // The counter is set, then the condition, then the loop runs, then its result is copied. In a turn,
+    // counting waits for nothing.
+    let (around, turn) = waits(&graph);
+    assert_eq!(around, [vec![], vec![0], vec![1], vec![2]]);
+    assert_eq!(turn, [vec![], vec![0], vec![]]);
+    driver.journal();
+    driver.seen.clear();
+
+    for replay in 1..=2 {
+        stream.replay(&mut graph).unwrap();
+        let turns = driver
+            .journal()
+            .iter()
+            .filter(|line| *line == "turn")
+            .count();
+        assert_eq!(turns, 5 * replay);
+    }
+    let norms: Vec<Vec<u64>> = (driver.launches().iter())
+        .filter(|launched| launched.symbol != "rime_count")
+        .map(pointers)
+        .collect();
+    assert_eq!(norms.len(), 10);
+    assert!(norms.iter().all(|used| *used == norms[0]));
+    driver.assert_no_misuse();
+}
+
+/// CUDA sets no condition again for a loop's second turn, so a loop in it has to.
+#[test]
+fn a_loop_in_a_loop_takes_all_its_turns_every_time() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let [from, to] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap());
+    let mut step = Step::new();
+    let [from, to] = [&from, &to].map(|tensor| step.tensor(tensor));
+    step.repeat(3, |step| step.repeat(2, |step| step.copy(from, to)))
+        .unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    for replay in 1..=2 {
+        stream.replay(&mut graph).unwrap();
+        let copies = driver
+            .journal()
+            .iter()
+            .filter(|line| line.starts_with("copy "))
+            .count();
+        assert_eq!(copies, 6 * replay);
+    }
+    driver.assert_no_misuse();
+}
+
+/// `while flags[0] != 0 { flags[0] = flags[1]; flags[1] = flags[2]; flags[2] = 0 }`, so one turn for
+/// each flag set before the first that is not.
+#[test]
+fn a_loop_on_a_flag_looks_before_every_turn() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let mut word = || gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let flags = [word(), word(), word(), word()];
+    let mut step = Step::new();
+    let shift: [Value; 4] = [0, 1, 2, 3].map(|i| step.tensor(&flags[i]));
+    step.repeat_while(shift[0], |step| {
+        step.copy(shift[1], shift[0])?;
+        step.copy(shift[2], shift[1])?;
+        step.copy(shift[3], shift[2])
+    })
+    .unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    // In a turn the copies follow one another, and looking at the flag waits only for the first.
+    assert_eq!(
+        waits(&graph),
+        (
+            &[vec![], vec![0]][..],
+            &[vec![], vec![0], vec![1], vec![0]][..]
+        )
+    );
+    for (set, turns) in [
+        ([0, 1, 1], 0),
+        ([1, 0, 1], 1),
+        ([1, 1, 0], 2),
+        ([1, 1, 1], 3),
+    ] {
+        for (flag, value) in flags.iter().zip(set) {
+            flag.write(&mut stream, &[value as u32]).unwrap();
+        }
+        driver.journal();
+        driver.seen.clear();
+        stream.replay(&mut graph).unwrap();
+        assert_eq!(
+            driver
+                .journal()
+                .iter()
+                .filter(|line| *line == "turn")
+                .count(),
+            turns,
+            "{set:?}"
+        );
+    }
+    driver.assert_no_misuse();
+}
+
+/// What a panic in a loop's body does to the step is what an error does: the loop is not there, and all
+/// that is added before and after it is.
+#[test]
+fn a_panic_in_a_loop_takes_only_that_loop_with_it() {
+    let _driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let [from, to] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap());
+    let mut step = Step::new();
+    let [from, to] = [&from, &to].map(|tensor| step.tensor(tensor));
+    step.repeat(3, |step| {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            step.repeat(2, |step| {
+                step.copy(to, from).unwrap();
+                panic!("as a body may")
+            })
+        }));
+        assert!(caught.is_err());
+        step.copy(from, to)
+    })
+    .unwrap();
+    let graph = gpu.compile(&mut stream, step).unwrap();
+    // The copy and the count, and no loop.
+    let [(_, turn)] = &graph.plan().loops[..] else {
+        panic!("one loop")
+    };
+    assert_eq!((turn.program.ops.len(), turn.loops.len()), (2, 0));
+}
+
+/// A tensor a loop writes before reading is its own affair, though the loop may take no turns. Reading it
+/// after the loop is not, unless something surely writes it in between.
+#[test]
+fn a_loop_that_may_not_run_can_still_use_workspace_around_it() {
+    let _driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let mut word = || gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let [flag, zero, x, y] = [word(), word(), word(), word()];
+    let mut build = |written_after: bool| {
+        let mut step = Step::new();
+        let [flag, zero, x, y] = [&flag, &zero, &x, &y].map(|tensor| step.tensor(tensor));
+        let between = step.workspace(BufferDType::U32, &[1])?;
+        step.repeat_while(flag, |step| {
+            step.copy(x, between)?;
+            step.copy(between, y)?;
+            step.copy(zero, flag)
+        })?;
+        if written_after {
+            step.copy(zero, between)?;
+        }
+        step.copy(between, x)?;
+        gpu.compile(&mut stream, step)
+    };
+    build(true).unwrap();
+    let refused = build(false).map(drop);
+    let unwritten = matches!(
+        refused,
+        Err(RuntimeError::Plan(PlanError::ReadBeforeWrite { op: 2, .. }))
+    );
+    assert!(unwritten, "{refused:?}");
+
+    // A turn that may write it and then surely does has written it.
+    let mut step = Step::new();
+    let [flag, zero, x, y] = [&flag, &zero, &x, &y].map(|tensor| step.tensor(tensor));
+    let between = step.workspace(BufferDType::U32, &[1]).unwrap();
+    step.repeat(2, |step| {
+        step.repeat_while(flag, |step| {
+            step.copy(x, between)?;
+            step.copy(zero, flag)
+        })?;
+        step.copy(zero, between)
+    })
+    .unwrap();
+    step.copy(between, y).unwrap();
+    gpu.compile(&mut stream, step).unwrap();
+}
+
+/// Letting a graph go destroys it whatever error its context has yet to report, and leaves that error to
+/// be reported, though the last use of a kernel's module goes with it.
+#[test]
+fn a_dropped_graph_is_destroyed_and_hides_no_error() {
+    let mut driver = Driver::take();
+    let context = driver.handle(b"stand_in_host_context");
+    // SAFETY: the stand-in never destroys its host context.
+    let gpu = unsafe { Gpu::borrow(context, 0, 0, Arc::new(())) }.unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+    let unloaded = format!("unload {}", driver.last("load "));
+    let tensors = norm_buffers(&gpu, &mut stream);
+    let mut step = Step::new();
+    let values = tensors.each_ref().map(|tensor| step.tensor(tensor));
+    step.launch(&kernel, &values[..1], &values[1..], &[EPS])
+        .unwrap();
+    let graph = gpu.compile(&mut stream, step).unwrap();
+    let handle = driver.last("create-graph ");
+    drop(kernel);
+    assert_eq!(driver.position(&unloaded), None);
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop(graph);
+    for destroyed in ["destroy-exec", "destroy-graph"] {
+        assert!(driver.position(&format!("{destroyed} {handle}")).is_some());
+    }
+    assert!(driver.position(&unloaded).is_some());
+    assert_driver_error(stream.synchronize(), LOST);
+
+    // So too for the device's pool, whose streams may outlive it.
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop(gpu);
+    assert_driver_error(stream.synchronize(), LOST);
+}
+
+/// Work that nothing could show to be done is not started, and its buffers are not held for it.
+#[test]
+fn work_is_not_started_without_an_event() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
+    driver.refuse_events(true);
+    let refused = tensor.write(&mut stream, &[1.0f32; 4]);
+    driver.refuse_events(false);
+    assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+    assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [0.0; 4]);
+    let freed = format!("free {}", address(&tensor));
+    drop(tensor);
+    driver.wait_for(&freed);
+}
+
+/// Set once this is dropped, which may then panic.
+struct Owner {
+    gone: Arc<AtomicBool>,
+    panics: bool,
+}
+
+impl Owner {
+    fn new(panics: bool) -> (Self, Arc<AtomicBool>) {
+        let gone = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                gone: gone.clone(),
+                panics,
+            },
+            gone,
+        )
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+        assert!(!self.panics, "as an owner may");
+    }
+}
+
+/// Waits for what a test expects of another thread. `what` is how it failed.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+const LOST: sys::CUresult = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
+
+/// The error `gpu` was left to report is still there for `stream` to report. A drop on another thread may
+/// have it put aside for a moment.
+fn assert_reported(stream: &mut Stream) {
+    let mut reported = Ok(());
+    wait_until("the error is lost", || {
+        reported = stream.synchronize();
+        reported.is_err()
+    });
+    assert_driver_error(reported, LOST);
+}
+
+/// A stream let go of while its context has an error to report still holds what its work uses until that is
+/// done. Then all of it goes, the stream last, and the error is still there.
+#[test]
+fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut other = gpu.stream().unwrap();
+    let handle = driver.handle(b"stand_in_host_stream");
+    let (owner, stream_gone) = Owner::new(false);
+    // SAFETY: the stand-in never destroys the stream, and it belongs to any context.
+    let mut stream = unsafe { gpu.borrow_stream(handle, Arc::new(owner)) };
+    let ours = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
+    let memory = gpu.zeros(&mut other, BufferDType::F32, &[4]).unwrap();
+    let (owner, theirs_gone) = Owner::new(false);
+    let theirs = from_host_array(&memory, move || {
+        let _ = &owner;
+    });
+    stream.synchronize().unwrap();
+    other.synchronize().unwrap();
+    let freed = format!("free {}", address(&ours));
+
+    driver.hold(handle);
+    ours.write(&mut stream, &[1.0f32; 4]).unwrap();
+    theirs.write(&mut stream, &[1.0f32; 4]).unwrap();
+    drop((ours, theirs));
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop(stream);
+    // Whatever waits for the work has had time to look, more than once.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!theirs_gone.load(Ordering::SeqCst));
+    assert!(!stream_gone.load(Ordering::SeqCst));
+    assert_eq!(driver.position(&freed), None);
+
+    driver.finish(handle);
+    wait_until("another's buffer is leaked", || {
+        theirs_gone.load(Ordering::SeqCst)
+    });
+    driver.wait_for(&freed);
+    wait_until("the stream is leaked", || {
+        stream_gone.load(Ordering::SeqCst)
+    });
+    assert_reported(&mut other);
+    driver.assert_no_misuse();
+}
+
+/// A borrowed stream may be busy with its owner's work when it is let go of.
+#[test]
+fn a_dropped_stream_its_owner_still_uses_hides_no_error() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut other = gpu.stream().unwrap();
+    let (mut owners, handle) = driver.stream(&gpu);
+    let tensor = gpu.zeros(&mut owners, BufferDType::F32, &[4]).unwrap();
+    let (owner, gone) = Owner::new(false);
+    // SAFETY: the stand-in never destroys the stream, and it belongs to any context.
+    let stream = unsafe { gpu.borrow_stream(handle, Arc::new(owner)) };
+    driver.hold(handle);
+    tensor.write(&mut owners, &[1.0f32; 4]).unwrap();
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(50));
+    driver.finish(handle);
+    wait_until("the stream is leaked", || gone.load(Ordering::SeqCst));
+    assert_reported(&mut other);
+}
+
+/// An owner that panics when it is let go of takes neither the error nor anyone else's buffers with it.
+#[test]
+fn an_owner_that_panics_ends_only_itself() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut other = gpu.stream().unwrap();
+    let drop_stream = |panics| {
+        let handle = driver.handle(b"stand_in_host_stream");
+        let (owner, gone) = Owner::new(panics);
+        // SAFETY: the stand-in never destroys the stream, and it belongs to any context.
+        drop(unsafe { gpu.borrow_stream(handle, Arc::new(owner)) });
+        wait_until("the stream is leaked", || gone.load(Ordering::SeqCst));
+    };
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop_stream(true);
+    drop_stream(false);
+    assert_reported(&mut other);
+}
+
+#[test]
+fn a_step_refuses_what_could_not_run() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+    let [x, y, sum] = norm_buffers(&gpu, &mut stream);
+
+    // Workspace nothing has written, and a loop that may leave it so.
+    let mut unwritten = Step::new();
+    let to = unwritten.tensor(&x);
+    let from = unwritten.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    unwritten.copy(from, to).unwrap();
+    let refused = gpu.compile(&mut stream, unwritten).map(drop);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::Plan(PlanError::ReadBeforeWrite {
+            op: 0,
+            tensor: 0
+        }))
+    ));
+    // Zeroing it is writing it, whatever the turn before left there.
+    let ones = gpu.from_host(
+        &mut stream,
+        BufferDType::Bf16,
+        &[3, 2560],
+        &[1u16; 3 * 2560],
+    );
+    let ones = ones.unwrap();
+    let mut zeroed = Step::new();
+    let [to, ones] = [&x, &ones].map(|tensor| zeroed.tensor(tensor));
+    let from = zeroed.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    zeroed.zero(from).unwrap();
+    zeroed.copy(from, to).unwrap();
+    zeroed.copy(ones, from).unwrap();
+    let mut zeroed = gpu.compile(&mut stream, zeroed).unwrap();
+    for _ in 0..2 {
+        x.write(&mut stream, &[2u16; 3 * 2560]).unwrap();
+        stream.replay(&mut zeroed).unwrap();
+        assert_eq!(x.to_host::<u16>(&mut stream).unwrap(), [0; 3 * 2560]);
+    }
+    let mut perhaps = Step::new();
+    let word = gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let word_pair = gpu.zeros(&mut stream, BufferDType::U32, &[2]).unwrap();
+    let (flag, to) = (perhaps.tensor(&word), perhaps.tensor(&x));
+    let from = perhaps.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    perhaps
+        .repeat_while(flag, |step| step.copy(to, from))
+        .unwrap();
+    perhaps.copy(from, to).unwrap();
+    let refused = gpu.compile(&mut stream, perhaps).map(drop);
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::Plan(PlanError::ReadBeforeWrite { op: 2, .. }))
+    ));
+
+    // A loop that fails leaves nothing of itself behind, not even another device's tensor.
+    // SAFETY: the stand-in never destroys its host context.
+    let host = unsafe { Gpu::borrow(driver.handle(b"stand_in_host_context"), 0, 0, Arc::new(())) };
+    let host = host.unwrap();
+    let theirs = host
+        .zeros(&mut host.stream().unwrap(), BufferDType::F32, &[1])
+        .unwrap();
+    let mut failed = Step::new();
+    let refused = failed.repeat(2, |step| {
+        let theirs = step.tensor(&theirs);
+        let ours = step.workspace(BufferDType::F32, &[1])?;
+        step.copy(theirs, ours)?;
+        step.workspace(BufferDType::F32, &[0]).map(drop)
+    });
+    assert!(matches!(refused, Err(RuntimeError::Shape { .. })));
+    let failed = gpu.compile(&mut stream, failed).unwrap();
+    assert!(failed.plan().program.ops.is_empty());
+
+    // A copy onto part of itself.
+    let halves = [0, 2].map(|offset| {
+        let half = word_pair.storage().slice_bytes(offset, 4).unwrap();
+        // SAFETY: nothing else uses the memory.
+        unsafe { Tensor::from_storage(BufferDType::U16, &[2], half) }.unwrap()
+    });
+    let mut overlapping = Step::new();
+    let [low, high] = halves.each_ref().map(|half| overlapping.tensor(half));
+    overlapping.copy(low, high).unwrap();
+    let refused = gpu.compile(&mut stream, overlapping).map(drop);
+    assert!(matches!(refused, Err(RuntimeError::Aliasing(_))));
+
+    // A loop that puts another step in its own step's place, whose tensors are not the same.
+    let mut swapped = Step::new();
+    let refused = swapped.repeat(2, |step| {
+        *step = Step::new();
+        step.tensor(&word);
+        step.tensor(&word);
+        Ok(())
+    });
+    assert!(matches!(refused, Err(RuntimeError::OutOfScope)));
+
+    // One that takes its own step away from inside a loop, and puts it back a loop further out.
+    let mut swapped = Step::new();
+    let [from, to] = [(); 2].map(|()| swapped.tensor(&word));
+    let refused = swapped.repeat(1, |step| {
+        let between = step.workspace(BufferDType::U32, &[1])?;
+        step.copy(from, between)?;
+        let mut taken = Step::new();
+        let inner = step.repeat(1, |step| {
+            step.copy(between, to)?;
+            std::mem::swap(step, &mut taken);
+            Ok(())
+        });
+        assert!(matches!(inner, Err(RuntimeError::OutOfScope)));
+        std::mem::swap(step, &mut taken);
+        Ok(())
+    });
+    assert!(matches!(refused, Err(RuntimeError::OutOfScope)));
+    swapped.zero(to).unwrap();
+    let swapped = gpu.compile(&mut stream, swapped).unwrap();
+    assert_eq!(swapped.plan().program.ops.len(), 1);
+
+    // Another step's value, shapes that differ, and results that overlap.
+    let mut step = Step::new();
+    let [x, y, sum] = [&x, &y, &sum].map(|tensor| step.tensor(tensor));
+    let mut other = Step::new();
+    let theirs = [(); 3].map(|()| other.tensor(&word));
+    assert!(matches!(
+        step.copy(theirs[0], theirs[1]),
+        Err(RuntimeError::OutOfScope)
+    ));
+    assert!(matches!(step.copy(x, sum), Err(RuntimeError::Copy { .. })));
+    assert!(matches!(
+        step.repeat_while(x, |_| Ok(())),
+        Err(RuntimeError::Copy { .. })
+    ));
+    let refused = step.launch(&kernel, &[x], &[sum, y], &[EPS]);
+    assert!(matches!(refused, Err(RuntimeError::Launch(_))));
+    step.launch(&kernel, &[x], &[x, sum], &[EPS]).unwrap();
+    let refused = gpu.compile(&mut stream, step).map(drop);
+    assert!(matches!(refused, Err(RuntimeError::Aliasing(_))));
+    drop(driver);
 }
 
 #[test]
@@ -496,6 +1133,8 @@ fn a_dropped_stream_keeps_unfinished_buffers_whatever_their_owners_do() {
     driver.step(handle);
     drop(first);
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stream)));
+    // Whatever waits for the work has had time to see that the first is done.
+    std::thread::sleep(Duration::from_millis(50));
     assert_driver_error(
         second.to_host::<f32>(&mut other),
         sys::cudaError_enum_CUDA_ERROR_NOT_READY,
@@ -506,7 +1145,7 @@ fn a_dropped_stream_keeps_unfinished_buffers_whatever_their_owners_do() {
 }
 
 #[test]
-fn a_launch_the_driver_refuses_is_an_error_run_or_recorded() {
+fn a_launch_the_driver_refuses_is_an_error_run_or_compiled() {
     let driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
@@ -516,7 +1155,11 @@ fn a_launch_the_driver_refuses_is_an_error_run_or_recorded() {
     driver.refuse_launches(true);
     let failed = sys::cudaError_enum_CUDA_ERROR_LAUNCH_FAILED;
     assert_driver_error(stream.run(launch()), failed);
-    assert_driver_error(gpu.record(vec![launch()]).map(drop), failed);
+    let mut step = Step::new();
+    let values = [&x, &y, &sum].map(|tensor| step.tensor(tensor));
+    step.launch(&kernel, &values[..1], &values[1..], &[EPS])
+        .unwrap();
+    assert_driver_error(gpu.compile(&mut stream, step).map(drop), failed);
     driver.refuse_launches(false);
     stream.run(launch()).unwrap();
 }
@@ -588,9 +1231,20 @@ fn a_clustered_kernel_launches_in_its_clusters() {
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &CLUSTERED[..2])
         .unwrap();
-    let launch = load(&gpu, &emitted).launch(&[&a, &b], &[&y], &[]).unwrap();
-    stream.run(launch).unwrap();
-    assert_eq!(driver.launches()[0].cluster, [2, 1, 1]);
+    let kernel = load(&gpu, &emitted);
+    stream
+        .run(kernel.launch(&[&a, &b], &[&y], &[]).unwrap())
+        .unwrap();
+    let mut graph = gpu
+        .compile(&mut stream, product(&kernel, &a, &b, &y))
+        .unwrap();
+    stream.replay(&mut graph).unwrap();
+    let clusters: Vec<[u32; 3]> = driver
+        .launches()
+        .iter()
+        .map(|launched| launched.cluster)
+        .collect();
+    assert_eq!(clusters, [[2, 1, 1]; 2]);
     driver.assert_no_misuse();
 }
 

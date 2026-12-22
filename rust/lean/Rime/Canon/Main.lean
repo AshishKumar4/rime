@@ -826,12 +826,6 @@ theorem order_sum_le {g : cert.GraphView} {ns : Slice Std.U32} {mk : Slice Bool}
   have hc := p.cyc _ (p.order_ok k hk).1 hnum
   simp [hc]
 
-theorem mapM_with_length_ok {α : Type} (f : α → Result α) (hf : ∀ x, f x = ok x) :
-    ∀ l : List α, List.mapM_with_length f l = ok ⟨l, rfl⟩
-  | [] => rfl
-  | a :: tl => by
-    simp only [List.mapM_with_length, mapM_with_length_ok f hf tl, hf, bind_tc_ok, pure_tc_eq]
-
 /-- A digest's clone is itself. -/
 theorem clone_digest (a : Std.Array Std.U8 32#usize) :
     (core.clone.CloneArray 32#usize core.clone.CloneU8).clone a = ok a := by
