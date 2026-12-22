@@ -1578,7 +1578,7 @@ mod tests {
         let staged_req = RegionPlanRequest {
             composite_name: COMPOSITE_RECURRENCE_STEP_STAGED.into(),
             composite_version: 1,
-            target: b300(),
+            target: b300,
             operands: vec![
                 tensor(Dtype::Bf16, &[2, 4, staged_c]), // token [B, S, C]
                 tensor(Dtype::Bf16, &[2, 3, staged_c]), // held_in [B, K-1, C]
