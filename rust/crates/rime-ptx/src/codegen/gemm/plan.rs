@@ -59,6 +59,14 @@ pub enum GemmOutputDType {
 }
 
 impl GemmKernelKind {
+    pub const fn is_dense(self) -> bool {
+        matches!(self, Self::Dense)
+    }
+
+    pub const fn is_gemv(self) -> bool {
+        matches!(self, Self::SplitKGemv | Self::SplitKGemvMerge)
+    }
+
     pub const fn is_tgmm(self) -> bool {
         matches!(self, Self::GroupedTgmm)
     }
@@ -70,6 +78,10 @@ impl GemmKernelKind {
 
     pub const fn is_linear_ce(self) -> bool {
         matches!(self, Self::LinearCe)
+    }
+
+    pub const fn is_linear_ce_merge(self) -> bool {
+        matches!(self, Self::LinearCeMerge)
     }
 }
 
@@ -161,6 +173,15 @@ impl GemmScaleMode {
     /// Whether each 128 steps of K have a scale of their own.
     pub const fn is_per_step(self) -> bool {
         matches!(self, Self::StepScales1x128)
+    }
+
+    /// Whether blocks of both operands have scales.
+    pub const fn is_block_scaled(self) -> bool {
+        matches!(self, Self::BlockScaledMxFp8 | Self::BlockScaledNvFp4)
+    }
+
+    pub const fn is_weight_only(self) -> bool {
+        matches!(self, Self::WeightOnlyMxFp8)
     }
 
     pub const fn tag(self) -> &'static str {
@@ -2168,13 +2189,7 @@ fn gemm_tmem(
     if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         return Ok((1, 0));
     }
-    let scale_columns = if req.dtype.is_block_scaled_fp4()
-        || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8)
-    {
-        block_scale_tmem_cols(req, tile_n, tile_k)
-    } else {
-        0
-    };
+    let scale_columns = block_scale_tmem_cols(req, tile_n, tile_k);
     let (turns, columns) =
         derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
     // A block that runs one tile, all steps of it scaled alike, has nothing to take turns with.
@@ -2297,7 +2312,7 @@ fn plan_gemm_rows(
     } else {
         long_tile_k
     };
-    if matches!(req.kind, GemmKernelKind::Dense) {
+    if req.kind.is_dense() {
         check_gemm_block_quant_tile(
             exec_family,
             req.epilogue,
@@ -2495,13 +2510,13 @@ pub fn derive_gemm_plan_for_b(
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     validate_gemm_epilogue_and_scales(req, facts)?;
 
-    if matches!(req.kind, GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge) {
+    if req.kind.is_gemv() {
         return plan_splitk_gemv(req, facts);
     }
-    if matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8) {
+    if req.scale_mode.is_weight_only() {
         return plan_weight_only_mxfp8_gmm(req, facts);
     }
-    if matches!(req.kind, GemmKernelKind::LinearCeMerge) {
+    if req.kind.is_linear_ce_merge() {
         return plan_linear_ce_merge(req, facts);
     }
 
