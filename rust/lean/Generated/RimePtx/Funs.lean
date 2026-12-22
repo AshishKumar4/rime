@@ -8756,7 +8756,10 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
             else
               if val <= 256#u32
               then
-                let doubled ← val * 2#u32
+                let doubled ←
+                  if v <= 16#u32
+                  then ok 32#u32
+                  else val * 2#u32
                 if doubled <= max_tmem_cols
                 then
                   if doubled <= 512#u32
@@ -15984,9 +15987,12 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                 if b7
                                 then ok val2
                                 else
-                                  do
-                                  let i2 ← raw_cols / raw_turns
-                                  ok (1#u32, i2)
+                                  if raw_cols = 32#u32
+                                  then ok (1#u32, 32#u32)
+                                  else
+                                    do
+                                    let i2 ← raw_cols / raw_turns
+                                    ok (1#u32, i2)
                               ok (gkk, i, i1)
                         let extra_stage_bytes ←
                           codegen.gemm.plan.block_scale_smem_bytes_per_stage
@@ -16401,9 +16407,12 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               if b6
                               then ok val2
                               else
-                                do
-                                let i2 ← raw_cols / raw_turns
-                                ok (1#u32, i2)
+                                if raw_cols = 32#u32
+                                then ok (1#u32, 32#u32)
+                                else
+                                  do
+                                  let i2 ← raw_cols / raw_turns
+                                  ok (1#u32, i2)
                             ok (gkk, i, i1)
                       let extra_stage_bytes ←
                         codegen.gemm.plan.block_scale_smem_bytes_per_stage
@@ -16856,9 +16865,12 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               if b7
                               then ok val2
                               else
-                                do
-                                let i2 ← raw_cols / raw_turns
-                                ok (1#u32, i2)
+                                if raw_cols = 32#u32
+                                then ok (1#u32, 32#u32)
+                                else
+                                  do
+                                  let i2 ← raw_cols / raw_turns
+                                  ok (1#u32, i2)
                             ok (gkk, i, i1)
                       let extra_stage_bytes ←
                         codegen.gemm.plan.block_scale_smem_bytes_per_stage
@@ -17259,9 +17271,12 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             if b6
                             then ok val2
                             else
-                              do
-                              let i2 ← raw_cols / raw_turns
-                              ok (1#u32, i2)
+                              if raw_cols = 32#u32
+                              then ok (1#u32, 32#u32)
+                              else
+                                do
+                                let i2 ← raw_cols / raw_turns
+                                ok (1#u32, i2)
                           ok (gkk, i, i1)
                     let extra_stage_bytes ←
                       codegen.gemm.plan.block_scale_smem_bytes_per_stage

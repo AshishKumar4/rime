@@ -300,7 +300,7 @@ pub fn derive_blackwell_tmem_turns_with_scales(
         return Err(GemmPlanError::TmemBudgetExceeded);
     }
     if single <= 256 {
-        let doubled = single * 2;
+        let doubled = if raw <= 16 { 32 } else { single * 2 };
         if doubled <= max_tmem_cols && doubled <= 512 {
             return Ok((2, doubled));
         }
@@ -2182,7 +2182,8 @@ fn gemm_tmem(
     if persistent || req.scale_mode.is_per_step() || req.kind.is_grouped() {
         Ok((turns, columns))
     } else {
-        Ok((1, columns / turns))
+        // 32 columns are the least there is to allocate.
+        Ok((1, if columns > 32 { columns / turns } else { columns }))
     }
 }
 

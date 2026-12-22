@@ -10,6 +10,10 @@ description = "In-process XLA:GPU library (librime_xla.so / librime_xla.a) for s
 name = "rime_xla"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = ["c-api"]
+c-api = []
+
 [dependencies]
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
