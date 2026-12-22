@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::{Memory, Plan, Program, Writes};
+use crate::{Memory, Plan, Program};
 
 /// `program` and `plan` as JSON: all that [`check`](crate::check()) reads, for a checker elsewhere.
 ///
@@ -31,11 +31,11 @@ pub fn certificate(program: &Program, plan: &Plan) -> String {
         .zip(&plan.waits)
         .map(|(accesses, waits)| {
             let accesses = accesses.iter().map(|access| {
-                let reads = if access.reads { "r" } else { "" };
-                let writes = match access.writes {
-                    Writes::Nothing => "",
-                    Writes::Some => "p",
-                    Writes::All => "w",
+                let reads = if access.reads() { "r" } else { "" };
+                let writes = match (access.writes(), access.writes_all()) {
+                    (false, _) => "",
+                    (true, false) => "p",
+                    (true, true) => "w",
                 };
                 format!("[{}, \"{reads}{writes}\"]", access.tensor)
             });

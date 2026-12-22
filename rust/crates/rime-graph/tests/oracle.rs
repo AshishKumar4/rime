@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use rime_graph::{ALIGN, Access, Memory, Plan, PlanError, Program, Violation, Writes, check, plan};
+use rime_graph::{
+    ALIGN, Access, AccessKind, Memory, Plan, PlanError, Program, Violation, check, plan,
+};
 
 /// SplitMix64.
 struct Random(u64);
@@ -48,21 +50,18 @@ fn program(random: &mut Random) -> Program {
                 .map(|tensor| {
                     let readable =
                         written[tensor] || !matches!(tensors[tensor], Memory::Workspace { .. });
-                    let writes = match random.below(4) {
-                        0 | 1 if readable => Writes::Nothing,
-                        2 => Writes::Some,
-                        _ => Writes::All,
+                    let kind = match random.below(4) {
+                        0 | 1 if readable => AccessKind::Read,
+                        choice => AccessKind::Write {
+                            reads: readable && random.below(2) == 0,
+                            all: choice != 2,
+                        },
                     };
-                    let reads = readable && (writes == Writes::Nothing || random.below(2) == 0);
-                    Access {
-                        tensor,
-                        reads,
-                        writes,
-                    }
+                    Access { tensor, kind }
                 })
                 .collect();
             for access in &accesses {
-                written[access.tensor] |= access.writes == Writes::All;
+                written[access.tensor] |= access.writes_all();
             }
             accesses
         })
@@ -106,7 +105,7 @@ fn needed(program: &Program) -> Vec<Vec<bool>> {
     };
     let meet = |a: &Access, b: &Access| {
         // A tensor of no bytes still conflicts with itself: it can stand for something else.
-        (a.writes != Writes::Nothing || b.writes != Writes::Nothing)
+        (a.writes() || b.writes())
             && (a.tensor == b.tensor || !named(a.tensor).is_disjoint(&named(b.tensor)))
     };
     let mut before = vec![vec![false; ops]; ops];
@@ -127,6 +126,23 @@ fn needed(program: &Program) -> Vec<Vec<bool>> {
     before
 }
 
+fn read(tensor: usize) -> Access {
+    Access {
+        tensor,
+        kind: AccessKind::Read,
+    }
+}
+
+fn write(tensor: usize) -> Access {
+    Access {
+        tensor,
+        kind: AccessKind::Write {
+            reads: false,
+            all: true,
+        },
+    }
+}
+
 /// Runs `program` in `order` and returns what each read saw: which operation last wrote each byte.
 fn seen(
     program: &Program,
@@ -136,7 +152,7 @@ fn seen(
     let mut memory = std::collections::BTreeMap::new();
     let mut reads = Vec::new();
     for &op in order {
-        for access in program.ops[op].iter().filter(|access| access.reads) {
+        for access in program.ops[op].iter().filter(|access| access.reads()) {
             let pieces = pieces_of(program, plan, access.tensor);
             let found = pieces
                 .iter()
@@ -149,17 +165,9 @@ fn seen(
                 .into_iter()
                 .enumerate()
             {
-                let writes = match access.writes {
-                    Writes::Nothing => false,
-                    // Now all, now every other piece, now none.
-                    Writes::Some => match (op + access.tensor) % 3 {
-                        0 => true,
-                        1 => i % 2 == 0,
-                        _ => false,
-                    },
-                    Writes::All => true,
-                };
-                if writes {
+                // An operation that may leave some of it now writes it all, now every other piece, now none.
+                let partly = [true, i % 2 == 0, false][(op + access.tensor) % 3];
+                if access.writes() && (access.writes_all() || partly) {
                     memory.insert(piece, op);
                 }
             }
@@ -404,11 +412,6 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
         bytes,
         least: bytes,
     };
-    let access = |tensor, reads, writes: bool| Access {
-        tensor,
-        reads,
-        writes: if writes { Writes::All } else { Writes::Nothing },
-    };
     // x -> a -> {b, c} -> y, with an operation apart from them all.
     let program = Program {
         tensors: vec![
@@ -426,15 +429,17 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
             Memory::Elsewhere,
         ],
         ops: vec![
-            vec![access(0, true, false), access(1, false, true)],
-            vec![access(1, true, false), access(2, false, true)],
-            vec![access(1, true, false), access(3, false, true)],
-            vec![
-                access(2, true, false),
-                access(3, true, false),
-                access(4, false, true),
-            ],
-            vec![access(5, true, true)],
+            vec![read(0), write(1)],
+            vec![read(1), write(2)],
+            vec![read(1), write(3)],
+            vec![read(2), read(3), write(4)],
+            vec![Access {
+                tensor: 5,
+                kind: AccessKind::Write {
+                    reads: true,
+                    all: true,
+                },
+            }],
         ],
     };
     let good = plan(&program).unwrap();
@@ -489,9 +494,9 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
     let chain = Program {
         tensors: vec![workspace(256), workspace(256), workspace(256)],
         ops: vec![
-            vec![access(0, false, true)],
-            vec![access(0, true, false), access(1, false, true)],
-            vec![access(1, true, false), access(2, false, true)],
+            vec![write(0)],
+            vec![read(0), write(1)],
+            vec![read(1), write(2)],
         ],
     };
     let mut plan_of_chain = plan(&chain).unwrap();
@@ -504,7 +509,10 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
     assert_eq!(wrong(&|plan| plan.waits.truncate(4)), Shape);
 
     let mut unwritten = program.clone();
-    unwritten.ops[0][1].reads = true;
+    unwritten.ops[0][1].kind = AccessKind::Write {
+        reads: true,
+        all: true,
+    };
     assert_eq!(
         check(&unwritten, &good),
         Err(ReadBeforeWrite { op: 0, tensor: 1 })
@@ -515,7 +523,10 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
     );
     // Some of it is not enough to read it all.
     let mut partly = program.clone();
-    partly.ops[0][1].writes = Writes::Some;
+    partly.ops[0][1].kind = AccessKind::Write {
+        reads: false,
+        all: false,
+    };
     assert_eq!(
         check(&partly, &good),
         Err(ReadBeforeWrite { op: 1, tensor: 1 })
@@ -528,7 +539,7 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
     // Four bytes take a whole block, and cannot shrink to more.
     let mut small = Program {
         tensors: vec![workspace(4)],
-        ops: vec![vec![access(0, false, true)]],
+        ops: vec![vec![write(0)]],
     };
     let mut plan_of_small = plan(&small).unwrap();
     assert_eq!(
@@ -542,7 +553,9 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
     assert_eq!(check(&small, &plan_of_small), Err(Least { tensor: 0 }));
     assert_eq!(plan(&small), Err(PlanError::Least { tensor: 0 }));
     small.tensors[0] = workspace(4);
-    plan_of_small.bytes = 4;
+    plan_of_small.bytes = 257;
+    assert_eq!(check(&small, &plan_of_small), Err(Size));
+    plan_of_small.bytes = 0;
     plan_of_small.bound = rime_graph::Bound {
         tensors: Vec::new(),
         bytes: 0,
@@ -575,16 +588,6 @@ fn a_large_step_is_planned_and_checked() {
                 bytes,
                 least: bytes,
             });
-            let read = |tensor| Access {
-                tensor,
-                reads: true,
-                writes: Writes::Nothing,
-            };
-            let write = |tensor| Access {
-                tensor,
-                reads: false,
-                writes: Writes::All,
-            };
             program
                 .ops
                 .push(vec![read(last), read(weight), write(weight + 1)]);
@@ -595,11 +598,7 @@ fn a_large_step_is_planned_and_checked() {
             bytes: 8192,
             least: 8192,
         });
-        joined.push(Access {
-            tensor: last,
-            reads: false,
-            writes: Writes::All,
-        });
+        joined.push(write(last));
         program.ops.push(joined);
     }
     let plan = plan(&program).unwrap();

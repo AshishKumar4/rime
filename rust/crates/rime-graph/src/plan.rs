@@ -1,6 +1,6 @@
 use crate::bound::heaviest_together;
 use crate::order::Order;
-use crate::{Bound, Memory, Plan, Program, Writes, aligned};
+use crate::{Bound, Memory, Plan, Program, aligned};
 
 /// Why a program has no plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,16 +90,15 @@ fn users(program: &Program) -> Result<Vec<Vec<usize>>, PlanError> {
             let Some(memory) = program.tensors.get(tensor) else {
                 return Err(PlanError::NoTensor { op, tensor });
             };
-            if access.reads && !written[tensor] && matches!(memory, Memory::Workspace { .. }) {
+            if access.reads() && !written[tensor] && matches!(memory, Memory::Workspace { .. }) {
                 return Err(PlanError::ReadBeforeWrite { op, tensor });
             }
-            let touches = access.reads || access.writes != Writes::Nothing;
-            if touches && users[tensor].last() != Some(&op) {
+            if users[tensor].last() != Some(&op) {
                 users[tensor].push(op);
             }
         }
         for access in accesses {
-            written[access.tensor] |= access.writes == Writes::All;
+            written[access.tensor] |= access.writes_all();
         }
     }
     Ok(users)
@@ -144,7 +143,7 @@ fn waits(program: &Program) -> (Vec<Vec<usize>>, Order) {
         for access in accesses {
             for &tensor in &overlapping[access.tensor] {
                 needed.extend(writer[tensor]);
-                if access.writes != Writes::Nothing {
+                if access.writes() {
                     needed.extend_from_slice(&readers[tensor]);
                 }
             }
@@ -161,13 +160,13 @@ fn waits(program: &Program) -> (Vec<Vec<usize>>, Order) {
         waits.reverse();
         all_waits.push(waits);
         for access in accesses {
-            if access.writes != Writes::Nothing {
+            if access.writes() {
                 writer[access.tensor] = Some(op);
                 readers[access.tensor].clear();
             }
         }
         for access in accesses {
-            if access.writes == Writes::Nothing && writer[access.tensor] != Some(op) {
+            if !access.writes() && writer[access.tensor] != Some(op) {
                 readers[access.tensor].push(op);
             }
         }

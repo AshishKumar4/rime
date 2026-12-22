@@ -53,19 +53,41 @@ pub enum Memory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access {
     pub tensor: usize,
-    /// Whether it uses what the tensor held before.
-    pub reads: bool,
-    pub writes: Writes,
+    pub kind: AccessKind,
 }
 
-/// How much of a tensor an operation writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Writes {
-    Nothing,
-    /// Any part of it, or none: what it held before may still be there afterwards.
-    Some,
-    /// All of it.
-    All,
+pub enum AccessKind {
+    Read,
+    Write {
+        /// Whether it uses what the tensor held before.
+        reads: bool,
+        /// Whether it surely writes the whole tensor. Where not, any of what it held may still be there.
+        all: bool,
+    },
+}
+
+impl Access {
+    pub fn reads(&self) -> bool {
+        match self.kind {
+            AccessKind::Read => true,
+            AccessKind::Write { reads, .. } => reads,
+        }
+    }
+
+    pub fn writes(&self) -> bool {
+        match self.kind {
+            AccessKind::Read => false,
+            AccessKind::Write { .. } => true,
+        }
+    }
+
+    pub fn writes_all(&self) -> bool {
+        match self.kind {
+            AccessKind::Read => false,
+            AccessKind::Write { all, .. } => all,
+        }
+    }
 }
 
 /// An order for a [`Program`]'s operations and a place for its workspace.

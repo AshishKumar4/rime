@@ -1,5 +1,5 @@
 use crate::order::Order;
-use crate::{Access, Memory, Plan, Program, Writes, aligned};
+use crate::{Access, Memory, Plan, Program, aligned};
 
 /// What is wrong with a plan. Operations and tensors are named by their place in the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub enum Violation {
     ExtraWait { first: usize, next: usize },
     /// `next` waits for `first`, which another of its waits implies.
     RedundantWait { first: usize, next: usize },
+    /// The workspace is not a whole number of blocks.
+    Size,
     /// A workspace tensor could shrink to more than its size.
     Least { tensor: usize },
     /// `op` reads a workspace tensor that not all of has surely been written.
@@ -113,17 +115,13 @@ fn same_bytes(tensors: &[Memory], a: usize, b: usize) -> bool {
     }
 }
 
-fn changes(access: Access) -> bool {
-    !matches!(access.writes, Writes::Nothing)
-}
-
 /// Whether two operations must keep their order: they touch the same bytes and one of them writes.
 fn conflict(tensors: &[Memory], first: &[Access], next: &[Access]) -> bool {
     let mut i = 0usize;
     while i < first.len() {
         let mut j = 0usize;
         while j < next.len() {
-            let writes = changes(first[i]) || changes(next[j]);
+            let writes = first[i].writes() || next[j].writes();
             if writes && same_bytes(tensors, first[i].tensor, next[j].tensor) {
                 return true;
             }
@@ -186,10 +184,7 @@ fn users(program: &Program) -> Vec<Vec<usize>> {
     while op < program.ops.len() {
         let mut i = 0usize;
         while i < program.ops[op].len() {
-            let access = program.ops[op][i];
-            if access.reads || changes(access) {
-                found[access.tensor].push(op);
-            }
+            found[program.ops[op][i].tensor].push(op);
             i += 1;
         }
         op += 1;
@@ -206,7 +201,7 @@ fn check_first_uses(program: &Program) -> Result<(), Violation> {
         while i < program.ops[op].len() {
             let access = program.ops[op][i];
             let workspace = matches!(program.tensors[access.tensor], Memory::Workspace { .. });
-            if workspace && access.reads && !written[access.tensor] {
+            if workspace && access.reads() && !written[access.tensor] {
                 return Err(Violation::ReadBeforeWrite {
                     op,
                     tensor: access.tensor,
@@ -217,7 +212,7 @@ fn check_first_uses(program: &Program) -> Result<(), Violation> {
         let mut i = 0usize;
         while i < program.ops[op].len() {
             let access = program.ops[op][i];
-            if matches!(access.writes, Writes::All) {
+            if access.writes_all() {
                 written[access.tensor] = true;
             }
             i += 1;
@@ -227,8 +222,11 @@ fn check_first_uses(program: &Program) -> Result<(), Violation> {
     Ok(())
 }
 
-/// Every workspace tensor in use is aligned and, rounded up to whole blocks, inside the workspace.
+/// The workspace is whole blocks, and each workspace tensor in use starts at one and ends inside it.
 fn check_places(program: &Program, plan: &Plan, users: &[Vec<usize>]) -> Result<(), Violation> {
+    if aligned(plan.bytes) != Some(plan.bytes) {
+        return Err(Violation::Size);
+    }
     let mut tensor = 0usize;
     while tensor < program.tensors.len() {
         if let Memory::Workspace { bytes, least } = program.tensors[tensor] {
@@ -236,11 +234,7 @@ fn check_places(program: &Program, plan: &Plan, users: &[Vec<usize>]) -> Result<
                 return Err(Violation::Least { tensor });
             }
             let offset = plan.offsets[tensor];
-            let end = match aligned(bytes) {
-                Some(bytes) => offset.checked_add(bytes),
-                None => None,
-            };
-            let inside = match end {
+            let inside = match offset.checked_add(bytes) {
                 Some(end) => end <= plan.bytes,
                 None => false,
             };
