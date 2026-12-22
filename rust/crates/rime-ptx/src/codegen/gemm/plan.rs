@@ -63,6 +63,10 @@ impl GemmKernelKind {
         matches!(self, Self::SplitKGemv | Self::SplitKGemvMerge)
     }
 
+    pub const fn is_gemv_merge(self) -> bool {
+        matches!(self, Self::SplitKGemvMerge)
+    }
+
     pub const fn is_tgmm(self) -> bool {
         matches!(self, Self::GroupedTgmm)
     }
@@ -1657,18 +1661,35 @@ fn derive_gemm_active_ctas(
     }
 }
 
-/// Derives a complete, hardware-certified `GemmLaunchPlan` from `req` and `facts`.
-///
-/// Preserves every measured hardware policy:
-/// - Blackwell `sm_100a`/`sm_103a`: `cta_group::2` (`256×128`) when `M >= 256` and rows are not
-///   gathered (`!GatheredRows`), falling back to `cta_group::1` (`128×128` / `64×64`); double-buffered
-///   TMEM (`turns = 2`) when `2 * single_cols <= 512`.
-/// - Hopper `sm_90a`: warp-specialized `setmaxnreg` with 2 consumer warpgroups (`128×128`, ping-pong
-///   when persistent and unsplit) when `M >= 128`, else 1 consumer warpgroup (`64×64`).
-/// - Blackwell Consumer `sm_120a` & Ampere/Ada `sm_80`/`86`/`89`: `2×2` warp-grid `mma.sync`
-///   (`128×128` or `64×64`) respecting 99 KiB / target SMEM.
-/// - Planar-snake L2 band (`grid_block_n`) forced to `1` on `GatheredSteps`.
-/// - Split-K (`splits`) derived for `GroupedTgmm` when output tiles underfill the SM wave.
+/// Whether a vector's block may take `block_k` steps: at most 256, in whole runs of 16, or of the 32 that share an
+/// MX FP8 scale.
+fn gemv_takes_steps(scale_mode: GemmScaleMode, block_k: u32) -> bool {
+    let run = if matches!(scale_mode, GemmScaleMode::BlockScaledMxFp8) {
+        32
+    } else {
+        16
+    };
+    if block_k > 256 {
+        return false;
+    }
+    block_k >= 16 && block_k.is_multiple_of(run)
+}
+
+/// Blocks a vector product starts: one for each split of each tile, and one for each 128 columns of a row to merge them.
+fn gemv_active_ctas(req: GemmPlanRequest, out_n: u32, tiles: u64, splits: u32) -> u32 {
+    let blocks = if req.kind.is_gemv_merge() {
+        (req.m as u64) * (((out_n - 1) / 128 + 1) as u64)
+    } else {
+        tiles.saturating_mul(splits as u64)
+    };
+    if blocks > (u32::MAX as u64) {
+        u32::MAX
+    } else {
+        blocks as u32
+    }
+}
+
+/// A few rows times a matrix: blocks without shared memory, split along K where that is faster.
 fn plan_splitk_gemv(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -1682,51 +1703,26 @@ fn plan_splitk_gemv(
     } else {
         128
     };
-    let block_n = if req.requested_tile_n > 0 {
-        req.requested_tile_n
-    } else {
-        16
-    };
-    if block_k < 16 {
+    if !gemv_takes_steps(req.scale_mode, block_k) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    if block_k > 256 {
+    if req.requested_tile_n > 0 && req.requested_tile_n != 16 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    if !block_k.is_multiple_of(16) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8) && !block_k.is_multiple_of(32) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if block_n != 16 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    let threads_per_block: u32 = if matches!(req.kind, GemmKernelKind::SplitKGemvMerge) {
-        128
-    } else {
-        64
-    };
+    let threads_per_block: u32 = if req.kind.is_gemv_merge() { 128 } else { 64 };
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let n_tiles = (out_n - 1) / block_n + 1;
+    let n_tiles = (out_n - 1) / 16 + 1;
     let k_steps = (req.k - 1) / block_k + 1;
-    let blocks = (req.m as u64) * (n_tiles as u64);
+    let tiles = (req.m as u64) * (n_tiles as u64);
     // Four such blocks run on a multiprocessor at once. What one writes for the merge is less than a step loads.
-    let splits = split_parts(blocks, k_steps, 1, facts.multiprocessors.saturating_mul(4));
-    let active_ctas = if matches!(req.kind, GemmKernelKind::SplitKGemvMerge) {
-        let m_ctas = (out_n - 1) / 128 + 1;
-        let tot = (req.m as u64) * (m_ctas as u64);
-        if tot > (u32::MAX as u64) { u32::MAX } else { tot as u32 }
-    } else {
-        let tot = blocks.saturating_mul(splits as u64);
-        if tot > (u32::MAX as u64) { u32::MAX } else { tot as u32 }
-    };
+    let splits = split_parts(tiles, k_steps, 1, facts.multiprocessors.saturating_mul(4));
+    let active_ctas = gemv_active_ctas(req, out_n, tiles, splits);
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m: 1,
-        tile_n: block_n,
+        tile_n: 16,
         tile_k: block_k,
         stages: 1,
         cluster_ctas: 1,
@@ -2396,6 +2392,18 @@ fn plan_weight_only_mxfp8_gmm(
     })
 }
 
+/// Derives a complete, hardware-certified `GemmLaunchPlan` from `req` and `facts`.
+///
+/// Preserves every measured hardware policy:
+/// - Blackwell `sm_100a`/`sm_103a`: `cta_group::2` (`256×128`) when `M >= 256` and rows are not
+///   gathered (`!GatheredRows`), falling back to `cta_group::1` (`128×128` / `64×64`); double-buffered
+///   TMEM (`turns = 2`) when `2 * single_cols <= 512`.
+/// - Hopper `sm_90a`: warp-specialized `setmaxnreg` with 2 consumer warpgroups (`128×128`, ping-pong
+///   when persistent and unsplit) when `M >= 128`, else 1 consumer warpgroup (`64×64`).
+/// - Blackwell Consumer `sm_120a` & Ampere/Ada `sm_80`/`86`/`89`: `2×2` warp-grid `mma.sync`
+///   (`128×128` or `64×64`) respecting 99 KiB / target SMEM.
+/// - Planar-snake L2 band (`grid_block_n`) forced to `1` on `GatheredSteps`.
+/// - Split-K (`splits`) for `GroupedTgmm` and for plain dense products on Blackwell, where it is faster.
 pub fn derive_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
