@@ -3012,9 +3012,10 @@ mod tests {
                 persistent: true,
                 uses_pdl: false,
                 requested_tile_k: 96,
+                requested_splits: 2,
                 ..base
             };
-            let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+            let kern = emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm100a,
                     req,
@@ -3024,8 +3025,6 @@ mod tests {
                     round_pre_act: false,
                 },
                 b200_2sm,
-                true,
-                2,
             )
             .unwrap();
             let tma_a = kern.formal_abi.tma_expectations[0];
@@ -4012,13 +4011,14 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 64,
             requested_stages: 0,
+            requested_splits: 1,
         };
         let sm100_no_tma = NvidiaTargetFacts {
             supports_tma: false,
             ..NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap()
         };
         assert!(matches!(
-            grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
+            grouped::emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm100a,
                     req: mxfp8_tgmm_req,
@@ -4028,8 +4028,6 @@ mod tests {
                     round_pre_act: false,
                 },
                 sm100_no_tma,
-                true,
-                1,
             ),
             Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))
         ));
