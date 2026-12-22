@@ -66,6 +66,9 @@ impl Stream {
     /// `CUDA_ERROR_NOT_READY` and puts nothing on the stream. Of a graph that ranks compiled together, the
     /// others then still wait for this one: [`synchronize`](Self::synchronize) the other stream, and replay
     /// the graph after all.
+    ///
+    /// It also fails where a communicator of the graph is known to have failed: see
+    /// [`Communicator::status`](crate::Communicator::status).
     pub fn replay(&mut self, graph: &mut Graph) -> Result<(), RuntimeError> {
         self.replay_with(graph, &[])
     }
@@ -74,12 +77,14 @@ impl Stream {
     /// them. Each may be another tensor every time, whatever earlier replays still run on.
     ///
     /// Two of them may be the same memory only if the step writes neither. The first replay finishes building the
-    /// graph.
+    /// graph. Where that fails, or `arguments` do not fit, ranks that compiled the step with this one are not told, and
+    /// may wait for it in NCCL.
     pub fn replay_with(
         &mut self,
         graph: &mut Graph,
         arguments: &[&Tensor],
     ) -> Result<(), RuntimeError> {
+        graph.check_communicators()?;
         let executable = graph.give(arguments)?;
         let buffers = graph.buffers(arguments);
         let network = graph.network.as_ref();
@@ -184,6 +189,8 @@ pub struct Marker(Owned<Event>);
 
 impl Marker {
     /// Waits until the work before the mark is done. An error is the device's: that work may not have run.
+    ///
+    /// The mark's CUDA context is the calling thread's current one after this.
     pub fn wait(&self) -> Result<(), RuntimeError> {
         // Not through cuda-core, which would take an error the context has yet to report for this call's own.
         // SAFETY: the context is live. Only this thread's current context changes.

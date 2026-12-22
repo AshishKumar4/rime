@@ -37,6 +37,7 @@
 //! Every launch after that is safe. [`Kernel::launch`] checks each thing the ABI demands, and a
 //! [`Stream`] takes one submission at a time from whoever holds it mutably.
 
+mod capture;
 mod communicator;
 mod error;
 mod gpu;

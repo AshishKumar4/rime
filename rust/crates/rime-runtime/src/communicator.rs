@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cuda_core::{Context, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
 
-use crate::nccl::{Handle, Nccl, Part};
+use crate::nccl::{self, Handle, Nccl, Part};
 use crate::retire::{Retired, Retirement};
 use crate::{CommunicatorId, RuntimeError};
 
@@ -19,6 +19,8 @@ struct Joined {
     nccl: &'static Nccl,
     /// NCCL takes one call at a time.
     handle: Mutex<Handle>,
+    /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
+    failed: OnceLock<(&'static str, i32)>,
     group: Group,
     network: Arc<Network>,
     context: Arc<Context>,
@@ -33,9 +35,7 @@ enum End {
 }
 
 impl Communicator {
-    /// # Safety
-    /// As for [`Nccl::join`].
-    pub(crate) unsafe fn join(
+    pub(crate) fn join(
         context: &Arc<Context>,
         network: &Arc<Network>,
         id: &CommunicatorId,
@@ -50,8 +50,11 @@ impl Communicator {
         // Ids may be alike: NCCL can be set to use one for all. All members join as often as each other.
         let times = network.join(ranks);
         let name = name(id.0.into_iter().chain(times.to_le_bytes()), true);
-        // SAFETY: the caller's promise.
-        let handle = unsafe { nccl.join(id, ranks.len(), own) }?;
+        let handle = nccl::apart(|| {
+            context.bind_to_thread()?;
+            // SAFETY: the context was made current above.
+            unsafe { nccl.join(id, ranks.len(), own) }
+        })??;
         let group = Group {
             name,
             ranks: ranks.to_vec(),
@@ -106,10 +109,11 @@ impl Communicator {
         network: &Arc<Network>,
         end: End,
     ) -> Self {
-        let (handle, network, context) = (Mutex::new(handle), network.clone(), context.clone());
+        let (network, context) = (network.clone(), context.clone());
         Self(Arc::new(Joined {
             nccl,
-            handle,
+            handle: Mutex::new(handle),
+            failed: OnceLock::new(),
             group,
             network,
             context,
@@ -122,14 +126,11 @@ impl Communicator {
         &self.0.group.ranks
     }
 
-    /// The error one of its collectives has met, such as a rank that is gone. The others may then never end.
+    /// The error it has met, such as a rank that is gone. Its collectives may then never end, and it is of no
+    /// more use: graphs with its collectives are no longer replayed. The owner of a borrowed one is to abort it.
     pub fn status(&self) -> Result<(), RuntimeError> {
         // SAFETY: the handle is live until `self` is dropped.
         self.with(|handle| unsafe { self.0.nccl.status(handle) })
-    }
-
-    pub(crate) fn context(&self) -> &Arc<Context> {
-        &self.0.context
     }
 
     pub(crate) fn group(&self) -> &Group {
@@ -153,8 +154,27 @@ impl Communicator {
         self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, parts, stream) })
     }
 
-    fn with<T>(&self, call: impl FnOnce(Handle) -> T) -> T {
-        call(*self.0.handle.lock().unwrap_or_else(PoisonError::into_inner))
+    /// The error it is known to have met. Unlike [`status`](Self::status) this never waits for a thread that is
+    /// in NCCL with it.
+    pub(crate) fn check(&self) -> Result<(), RuntimeError> {
+        match self.0.failed.get() {
+            Some(&(call, code)) => self.0.nccl.check(call, code),
+            None => Ok(()),
+        }
+    }
+
+    fn with(
+        &self,
+        call: impl FnOnce(Handle) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let handle = self.0.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        self.check()?;
+        let outcome = call(*handle);
+        if let Err(RuntimeError::Nccl { call, code, .. }) = outcome {
+            // It is unset, as was just checked, and set only here, by one thread at a time.
+            let _ = self.0.failed.set((call, code));
+        }
+        outcome
     }
 }
 
@@ -165,11 +185,9 @@ impl Drop for Joined {
                 .handle
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner);
-            retirement.take(Retired::Communicator(
-                self.nccl,
-                handle,
-                self.context.clone(),
-            ));
+            let failed = self.failed.get().is_some();
+            let context = self.context.clone();
+            retirement.take(Retired::Communicator(self.nccl, handle, failed, context));
         }
     }
 }

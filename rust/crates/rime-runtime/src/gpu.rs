@@ -109,9 +109,7 @@ impl Gpu {
         ranks: &[usize],
         rank: usize,
     ) -> Result<Communicator, RuntimeError> {
-        self.context.bind_to_thread()?;
-        // SAFETY: the context was made current above.
-        unsafe { Communicator::join(&self.context, &self.network, id, ranks, rank) }
+        Communicator::join(&self.context, &self.network, id, ranks, rank)
     }
 
     /// Another runtime's NCCL communicator, used in place. `name` tells it from others of the same `ranks`, to
@@ -158,8 +156,11 @@ impl Gpu {
     /// ranks of the job must call this, those whose step has no collective too.
     ///
     /// Every rank first learns what collectives the others will run, and [`rime_graph::agree`] finds whether they
-    /// fit together. Where they do not, or where a rank fails by itself, every rank gets an error and none waits
-    /// for another. NCCL failing on one rank may still leave others waiting in it.
+    /// fit together. Where they do not, or where a rank has failed by itself until then, every rank gets an
+    /// error and none waits for another. Once they agree, each has NCCL make its collectives ready, in which
+    /// they wait for each other. A rank on which CUDA or NCCL then fails, or `exchange`, tells the others if it
+    /// can, but some may wait in NCCL for good. The graph of a step with arguments is built only at its first replay,
+    /// so what fails there is not told.
     ///
     /// `exchange` gives some bytes to every other rank and returns what each rank gave, by its number, its own
     /// included. It is called up to twice.
