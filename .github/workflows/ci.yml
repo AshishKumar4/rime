@@ -70,8 +70,9 @@ jobs:
               "glibc": "2.28",
               "macosx_target": "",
           }
-          full = [
-              linux_x64,
+          # Its tests and its packages share nothing that is compiled, and one after the other they take 45 minutes.
+          linux_x64 = [{**linux_x64, "part": "tests"}, {**linux_x64, "part": "packages"}]
+          others = [
               {
                   "name": "linux-aarch64",
                   "os": "ubuntu-24.04-arm",
@@ -97,14 +98,15 @@ jobs:
                   "macosx_target": "",
               },
           ]
-          chosen = full if os.environ.get("FULL_MATRIX") == "true" else [linux_x64]
+          others = [{**leg, "part": "all"} for leg in others]
+          chosen = linux_x64 + (others if os.environ.get("FULL_MATRIX") == "true" else [])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"include={json.dumps(chosen)}\n")
-          print(f"Selected {len(chosen)} platform leg(s):", [c["name"] for c in chosen])
+          print(f"Selected {len(chosen)} platform leg(s):", [(c["name"], c["part"]) for c in chosen])
           PY
 
   rust-and-packaging:
-    name: Build, test & package (${{ matrix.name }})
+    name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
     needs: matrix
     runs-on: ${{ matrix.os }}
@@ -235,6 +237,7 @@ jobs:
           fi
 
       - name: Clippy and Rust workspace tests
+        if: matrix.part != 'packages'
         shell: bash
         env:
           MATRIX_NAME: ${{ matrix.name }}
@@ -254,7 +257,7 @@ jobs:
           fi
 
       - name: Run JAX on the PJRT plugin for the host
-        if: matrix.name == 'linux-x86_64'
+        if: matrix.name == 'linux-x86_64' && matrix.part != 'packages'
         shell: bash
         run: |
           set -euo pipefail
@@ -267,12 +270,14 @@ jobs:
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
 
       - name: Packaging and standalone export tests
+        if: matrix.part != 'tests'
         shell: bash
         run: |
           set -euo pipefail
           pytest -v tests/test_rime_packaging.py tests/test_highs_archive.py
 
       - name: Build and smoke-test release artifacts
+        if: matrix.part != 'tests'
         shell: bash
         env:
           IS_LINUX: ${{ matrix.is_linux }}
@@ -354,7 +359,7 @@ jobs:
           "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_calibrator.py tests/test_algebra_boundary.py
 
       - name: Upload release artifacts
-        if: ${{ inputs.upload_artifacts }}
+        if: ${{ inputs.upload_artifacts && matrix.part != 'tests' }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
