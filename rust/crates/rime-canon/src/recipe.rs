@@ -24,9 +24,9 @@ const DOMAIN_AHEAD_ARTIFACT_V1: &[u8] = b"rime.canon.ahead_artifact.v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecipeFault<'a> {
     /// Two entries of `field` are named `name`.
-    Repeated { field: &'static str, name: &'a str },
+    Repeated { field: &'static str, name: &'a String },
     /// The mesh axis of this name has no size.
-    ZeroAxis(&'a str),
+    ZeroAxis(&'a String),
 }
 
 /// A target artifact's fields, each identity a digest or a code of its own.
@@ -79,23 +79,32 @@ fn bytes_cmp(a: &[u8], b: &[u8]) -> i8 {
     }
 }
 
-// Each loop below over borrowed texts makes its step in a call: Aeneas joins no loop state that
-// holds a borrow read out of another.
-
-/// The sort key of `texts[place]`.
-fn text_key(texts: &[&str], place: usize) -> TextKey {
-    TextKey {
-        text: texts[place].as_bytes().to_vec(),
-        place,
+/// The texts, ascending.
+fn sorted_texts(texts: &[String]) -> Vec<TextKey> {
+    let mut keys = Vec::with_capacity(texts.len());
+    let mut i = 0usize;
+    while i < texts.len() {
+        keys.push(TextKey {
+            text: texts[i].as_bytes().to_vec(),
+            place: i,
+        });
+        i += 1;
     }
+    sorted(keys)
 }
 
-/// The sort key of the name of `entries[place]`.
-fn name_key<V>(entries: &[(&str, V)], place: usize) -> TextKey {
-    TextKey {
-        text: entries[place].0.as_bytes().to_vec(),
-        place,
+/// The entries' names, ascending.
+fn sorted_names<V>(entries: &[(String, V)]) -> Vec<TextKey> {
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut i = 0usize;
+    while i < entries.len() {
+        keys.push(TextKey {
+            text: entries[i].0.as_bytes().to_vec(),
+            place: i,
+        });
+        i += 1;
     }
+    sorted(keys)
 }
 
 /// `keys` ascending.
@@ -103,28 +112,6 @@ fn sorted(mut keys: Vec<TextKey>) -> Vec<TextKey> {
     let mut comparisons = 0usize;
     heapsort(&mut keys, &mut comparisons);
     keys
-}
-
-/// The texts, ascending.
-fn sorted_texts(texts: &[&str]) -> Vec<TextKey> {
-    let mut keys = Vec::with_capacity(texts.len());
-    let mut i = 0usize;
-    while i < texts.len() {
-        keys.push(text_key(texts, i));
-        i += 1;
-    }
-    sorted(keys)
-}
-
-/// The entries' names, ascending.
-fn sorted_names<V>(entries: &[(&str, V)]) -> Vec<TextKey> {
-    let mut keys = Vec::with_capacity(entries.len());
-    let mut i = 0usize;
-    while i < entries.len() {
-        keys.push(name_key(entries, i));
-        i += 1;
-    }
-    sorted(keys)
 }
 
 /// Whether `sorted[i]` is the text before it again.
@@ -157,22 +144,18 @@ fn distinct(sorted: &[TextKey]) -> u64 {
     count
 }
 
-fn write_text(w: &mut DigestWriter, texts: &[&str], i: usize) {
-    w.write_str(texts[i]);
-}
-
 /// Writes how many texts there are, then each in order.
-fn write_texts(w: &mut DigestWriter, texts: &[&str]) {
+fn write_texts(w: &mut DigestWriter, texts: &[String]) {
     w.write_u64(texts.len() as u64);
     let mut i = 0usize;
     while i < texts.len() {
-        write_text(w, texts, i);
+        w.write_bytes(texts[i].as_bytes());
         i += 1;
     }
 }
 
 /// Writes the set `texts` holds: how many different texts, then each, ascending.
-fn write_text_set(w: &mut DigestWriter, texts: &[&str]) {
+fn write_text_set(w: &mut DigestWriter, texts: &[String]) {
     let sorted = sorted_texts(texts);
     w.write_u64(distinct(&sorted));
     let mut i = 0usize;
@@ -184,36 +167,28 @@ fn write_text_set(w: &mut DigestWriter, texts: &[&str]) {
     }
 }
 
-fn write_value(w: &mut DigestWriter, entries: &[(&str, &str)], place: usize) {
-    w.write_str(entries[place].1);
-}
-
 /// Writes how many entries there are, then each one's name and value, by name ascending. Where two
 /// have one name, writes nothing and returns it.
-fn write_entries<'a>(w: &mut DigestWriter, entries: &[(&'a str, &str)]) -> Option<&'a str> {
+fn write_entries<'a>(w: &mut DigestWriter, entries: &'a [(String, String)]) -> Option<&'a String> {
     let names = sorted_names(entries);
     if let Some(place) = repeated(&names) {
-        return Some(entries[place].0);
+        return Some(&entries[place].0);
     }
     w.write_u64(names.len() as u64);
     let mut i = 0usize;
     while i < names.len() {
         w.write_bytes(&names[i].text);
-        write_value(w, entries, names[i].place);
+        w.write_bytes(entries[names[i].place].1.as_bytes());
         i += 1;
     }
     None
 }
 
-fn axis_size(mesh: &[(&str, u64)], i: usize) -> u64 {
-    mesh[i].1
-}
-
 /// The place of the first mesh axis of size zero.
-fn zero_axis(mesh: &[(&str, u64)]) -> Option<usize> {
+fn zero_axis(mesh: &[(String, u64)]) -> Option<usize> {
     let mut i = 0usize;
     while i < mesh.len() {
-        if axis_size(mesh, i) == 0 {
+        if mesh[i].1 == 0 {
             return Some(i);
         }
         i += 1;
@@ -221,30 +196,26 @@ fn zero_axis(mesh: &[(&str, u64)]) -> Option<usize> {
     None
 }
 
-fn write_axis(w: &mut DigestWriter, mesh: &[(&str, u64)], i: usize) {
-    w.write_str(mesh[i].0);
-    w.write_u64(mesh[i].1);
-}
-
 /// Writes how many axes the mesh has, then each one's name and size in order (the order lays devices
 /// out over the mesh); nothing where two share a name or one has no size.
 fn write_mesh<'a>(
     w: &mut DigestWriter,
-    mesh: &[(&'a str, u64)],
+    mesh: &'a [(String, u64)],
 ) -> Result<(), RecipeFault<'a>> {
     if let Some(place) = repeated(&sorted_names(mesh)) {
         return Err(RecipeFault::Repeated {
             field: "mesh_shape",
-            name: mesh[place].0,
+            name: &mesh[place].0,
         });
     }
     if let Some(place) = zero_axis(mesh) {
-        return Err(RecipeFault::ZeroAxis(mesh[place].0));
+        return Err(RecipeFault::ZeroAxis(&mesh[place].0));
     }
     w.write_u64(mesh.len() as u64);
     let mut i = 0usize;
     while i < mesh.len() {
-        write_axis(w, mesh, i);
+        w.write_bytes(mesh[i].0.as_bytes());
+        w.write_u64(mesh[i].1);
         i += 1;
     }
     Ok(())
@@ -397,6 +368,7 @@ pub(crate) fn ahead_artifact<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::tests::{axes, entries, texts};
     use crate::keys::{AheadArtifactKey, ProgramBindingKey, RungProgramKey, RungRecordKey};
 
     /// The v1 stream of `domain`, its fields written out by hand.
@@ -406,7 +378,7 @@ mod tests {
         w.finalize().0
     }
 
-    fn texts(w: &mut DigestWriter, texts: &[&str]) {
+    fn listed(w: &mut DigestWriter, texts: &[&str]) {
         w.write_u64(texts.len() as u64);
         for text in texts {
             w.write_str(text);
@@ -421,10 +393,10 @@ mod tests {
             program_text_digest: "text",
             in_tree_digest: "in",
             out_tree_digest: "",
-            arg_types: &["f32[2]", "f32[2]", "bf16[]"],
-            untold_attrs: &[("ab", "1"), ("a", "2"), ("é", "3"), ("b", "")],
+            arg_types: &texts(["f32[2]", "f32[2]", "bf16[]"]),
+            untold_attrs: &entries([("ab", "1"), ("a", "2"), ("é", "3"), ("b", "")]),
             compiler_options: &[],
-            hoisted_constant_digests: &["c1", "c0"],
+            hoisted_constant_digests: &texts(["c1", "c0"]),
         })
         .unwrap();
         assert_eq!(
@@ -433,13 +405,13 @@ mod tests {
                 w.write_str("text");
                 w.write_str("in");
                 w.write_str("");
-                texts(w, &["f32[2]", "f32[2]", "bf16[]"]);
+                listed(w, &["f32[2]", "f32[2]", "bf16[]"]);
                 w.write_u64(4);
                 for text in ["a", "2", "ab", "1", "b", "", "é", "3"] {
                     w.write_str(text);
                 }
                 w.write_u64(0);
-                texts(w, &["c1", "c0"]);
+                listed(w, &["c1", "c0"]);
             })
         );
         assert_eq!(
@@ -455,12 +427,12 @@ mod tests {
         let rung = RungProgramKey::derive(&RungProgramRecipe {
             record_version: 5,
             traced_digest: "traced",
-            code_digests: &["m1", "m0"],
+            code_digests: &texts(["m1", "m0"]),
             splits: &[4, -1],
-            mesh_shape: &[("tp", 2), ("fsdp", 4)],
+            mesh_shape: &axes([("tp", 2), ("fsdp", 4)]),
             target_key: "sm103a",
-            runtime_versions: &[("jaxlib", "2"), ("jax", "1")],
-            allocator_env: &[("Z", "z")],
+            runtime_versions: &entries([("jaxlib", "2"), ("jax", "1")]),
+            allocator_env: &entries([("Z", "z")]),
             remat_policy: "auto",
         })
         .unwrap();
@@ -469,7 +441,7 @@ mod tests {
             stream(b"rime.canon.rung_program.v1", |w| {
                 w.write_u32(5);
                 w.write_str("traced");
-                texts(w, &["m1", "m0"]);
+                listed(w, &["m1", "m0"]);
                 w.write_u64(2);
                 w.write_i64(4);
                 w.write_i64(-1);
@@ -492,26 +464,26 @@ mod tests {
         assert_eq!(
             RungRecordKey::derive(&RungRecordRecipe {
                 program: rung,
-                device_limits: &["b", "a", "b", "", "a"],
-                xla_flags: &["--y", "--x", "--y"],
+                device_limits: &texts(["b", "a", "b", "", "a"]),
+                xla_flags: &texts(["--y", "--x", "--y"]),
             })
             .0,
             stream(b"rime.canon.rung_record.v1", |w| {
                 w.write_hash32(&rung.0);
-                texts(w, &["", "a", "b"]);
-                texts(w, &["--y", "--x", "--y"]);
+                listed(w, &["", "a", "b"]);
+                listed(w, &["--y", "--x", "--y"]);
             })
         );
 
         let ahead = AheadArtifactRecipe {
             generation: "sm103a",
             device_count: 8,
-            mesh_shape: &[("tp", 8)],
+            mesh_shape: &axes([("tp", 8)]),
             build_target_digest: "built",
             program,
             kernel_bundle_digest: Some([7; 32]),
             topology_digest: None,
-            xla_flags: &["--x"],
+            xla_flags: &texts(["--x"]),
         };
         assert_eq!(
             AheadArtifactKey::derive(&ahead).unwrap().0,
@@ -526,7 +498,7 @@ mod tests {
                 w.write_bool(true);
                 w.write_hash32(&[7; 32]);
                 w.write_bool(false);
-                texts(w, &["--x"]);
+                listed(w, &["--x"]);
             })
         );
     }
@@ -536,14 +508,13 @@ mod tests {
     fn texts_sort_as_str_does() {
         let mut state = 1u64;
         for len in 0..40usize {
-            let owned: Vec<String> = (0..len)
+            let texts: Vec<String> = (0..len)
                 .map(|_| {
                     state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                     "abÿ\0".chars().cycle().skip((state >> 40) as usize % 4).take((state >> 50) as usize % 4).collect()
                 })
                 .collect();
-            let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let mut want: Vec<(&str, usize)> = texts.iter().copied().zip(0..).collect();
+            let mut want: Vec<(&str, usize)> = texts.iter().map(String::as_str).zip(0..).collect();
             want.sort_unstable();
             let sorted = sorted_texts(&texts);
             let found: Vec<(&[u8], usize)> =

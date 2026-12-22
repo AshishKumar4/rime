@@ -313,7 +313,7 @@ jobs:
           assert ".entry rime_gemm_bf16_leaf" in rime.emit_gemm_bf16_leaf("sm_103a")
           print("SMOKE_OK", rime.__version__, target.generation)
           PY
-          "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py
+          "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py
 
       - name: Upload release artifacts
         if: ${{ inputs.upload_artifacts }}

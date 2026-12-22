@@ -31,6 +31,20 @@ set_option linter.concreteInstances false
 @[rust_fun "core::mem::size_of"]
 axiom core.mem.size_of (T : Type _) : Result Std.Usize
 
+/-- [core::str::{str}::as_bytes]:
+    Source: '/rustc/library/core/src/str/mod.rs', lines 515:4-515:41
+    Name pattern: [core::str::{str}::as_bytes]
+    Visibility: public -/
+@[rust_fun "core::str::{str}::as_bytes"]
+axiom core.str.Str.as_bytes : Str → Result (Slice Std.U8)
+
+/-- [alloc::string::{alloc::string::String}::as_bytes]:
+    Source: '/rustc/library/alloc/src/string.rs', lines 1489:4-1489:41
+    Name pattern: [alloc::string::{alloc::string::String}::as_bytes]
+    Visibility: public -/
+@[rust_fun "alloc::string::{alloc::string::String}::as_bytes"]
+axiom alloc.string.String.as_bytes : String → Result (Slice Std.U8)
+
 /-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
     Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42
     Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::truncate]

@@ -942,7 +942,7 @@ def cert.sorted_unordered_children_loop0.body
   (shallow_cache : Slice (Array Std.U8 32#usize)) (disc_computed : Slice Bool)
   (disc_cache : Slice (Array Std.U8 32#usize)) (work_edges : Std.Usize)
   (encoded_bytes : Std.U64) (sort_comparisons : Std.Usize)
-  (keys : alloc.vec.Vec cert.EdgeSortKey) (ci : Std.Usize) :
+  (keys1 : alloc.vec.Vec cert.EdgeSortKey) (ci : Std.Usize) :
   Result (ControlFlow ((Slice Bool) × (Slice (Array Std.U8 32#usize)) ×
     (Slice Bool) × (Slice (Array Std.U8 32#usize)) × Std.Usize × Std.U64 ×
     Std.Usize × (alloc.vec.Vec cert.EdgeSortKey) × Std.Usize) ((Slice Bool)
@@ -1227,13 +1227,13 @@ def cert.sorted_unordered_children_loop0.body
           cert.EdgeSortKey.from_digests i3 primary zero i4 zero1 i5 child
         ok (shallow_computed2, shallow_cache2, disc_computed2, disc_cache2,
           work_edges2, encoded_bytes2, sort_comparisons2, key1)
-    let keys1 ← alloc.vec.Vec.push keys key
+    let keys2 ← alloc.vec.Vec.push keys1 key
     let ci1 ← ci + 1#usize
     ok (cont (shallow_computed1, shallow_cache1, disc_computed1, disc_cache1,
-      work_edges1, encoded_bytes1, sort_comparisons1, keys1, ci1))
+      work_edges1, encoded_bytes1, sort_comparisons1, keys2, ci1))
   else
     ok (done (shallow_computed, shallow_cache, disc_computed, disc_cache,
-      work_edges, encoded_bytes, sort_comparisons, keys))
+      work_edges, encoded_bytes, sort_comparisons, keys1))
 
 /-- [rime_canon::cert::sorted_unordered_children]: loop 0:
     Source: 'crates/rime-canon/src/cert.rs', lines 552:4-654:5 -/
@@ -1247,7 +1247,7 @@ def cert.sorted_unordered_children_loop0
   (shallow_cache : Slice (Array Std.U8 32#usize)) (disc_computed : Slice Bool)
   (disc_cache : Slice (Array Std.U8 32#usize)) (work_edges : Std.Usize)
   (encoded_bytes : Std.U64) (sort_comparisons : Std.Usize) (es : Std.Usize)
-  (ee : Std.Usize) (kind : Std.U8) (keys : alloc.vec.Vec cert.EdgeSortKey)
+  (ee : Std.Usize) (kind : Std.U8) (keys1 : alloc.vec.Vec cert.EdgeSortKey)
   (ci : Std.Usize) :
   Result ((Slice Bool) × (Slice (Array Std.U8 32#usize)) × (Slice Bool) ×
     (Slice (Array Std.U8 32#usize)) × Std.Usize × Std.U64 × Std.Usize ×
@@ -1255,24 +1255,24 @@ def cert.sorted_unordered_children_loop0
   := do
   loop
     (fun (shallow_computed1, shallow_cache1, disc_computed1, disc_cache1,
-      work_edges1, encoded_bytes1, sort_comparisons1, keys1, ci1) =>
+      work_edges1, encoded_bytes1, sort_comparisons1, keys2, ci1) =>
       cert.sorted_unordered_children_loop0.body s s1 s2 s3 s4 s5 s6 node_scc
       scc_reaches_cycle dag_hashes es ee kind shallow_computed1 shallow_cache1
       disc_computed1 disc_cache1 work_edges1 encoded_bytes1 sort_comparisons1
-      keys1 ci1)
+      keys2 ci1)
     (shallow_computed, shallow_cache, disc_computed, disc_cache, work_edges,
-      encoded_bytes, sort_comparisons, keys, ci)
+      encoded_bytes, sort_comparisons, keys1, ci)
 
 /-- [rime_canon::cert::sorted_unordered_children]: loop body 1:
     Source: 'crates/rime-canon/src/cert.rs', lines 658:4-668:5 -/
 @[rust_loop_body]
 def cert.sorted_unordered_children_loop1.body
-  (keys : alloc.vec.Vec cert.EdgeSortKey) (unordered_cyclic_tie : Bool)
+  (keys1 : alloc.vec.Vec cert.EdgeSortKey) (unordered_cyclic_tie : Bool)
   (out : alloc.vec.Vec Std.U32) (i : Std.Usize) :
   Result (ControlFlow (Bool × (alloc.vec.Vec Std.U32) × Std.Usize) (Bool ×
     (alloc.vec.Vec Std.U32)))
   := do
-  let i1 := alloc.vec.Vec.len keys
+  let i1 := alloc.vec.Vec.len keys1
   if i < i1
   then
     let unordered_cyclic_tie1 ←
@@ -1281,18 +1281,18 @@ def cert.sorted_unordered_children_loop1.body
         do
         let esk ←
           alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-            cert.EdgeSortKey) keys i
+            cert.EdgeSortKey) keys1 i
         if esk.sort_rank != 0#u32
         then
           let i2 ← i - 1#usize
           let esk1 ←
             alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-              cert.EdgeSortKey) keys i2
+              cert.EdgeSortKey) keys1 i2
           if esk.child != esk1.child
           then
             let esk2 ←
               alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-                cert.EdgeSortKey) keys i2
+                cert.EdgeSortKey) keys1 i2
             let b ← cert.edge_key_same_structure esk2 esk
             if b
             then ok true
@@ -1302,7 +1302,7 @@ def cert.sorted_unordered_children_loop1.body
       else ok unordered_cyclic_tie
     let esk ←
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        cert.EdgeSortKey) keys i
+        cert.EdgeSortKey) keys1 i
     let out1 ← alloc.vec.Vec.push out esk.child
     let i2 ← i + 1#usize
     ok (cont (unordered_cyclic_tie1, out1, i2))
@@ -1312,14 +1312,14 @@ def cert.sorted_unordered_children_loop1.body
     Source: 'crates/rime-canon/src/cert.rs', lines 658:4-668:5 -/
 @[rust_loop]
 def cert.sorted_unordered_children_loop1
-  (unordered_cyclic_tie : Bool) (keys : alloc.vec.Vec cert.EdgeSortKey)
+  (unordered_cyclic_tie : Bool) (keys1 : alloc.vec.Vec cert.EdgeSortKey)
   (out : alloc.vec.Vec Std.U32) (i : Std.Usize) :
   Result (Bool × (alloc.vec.Vec Std.U32))
   := do
   loop
     (fun (unordered_cyclic_tie1, out1, i1) =>
-      cert.sorted_unordered_children_loop1.body keys unordered_cyclic_tie1 out1
-      i1)
+      cert.sorted_unordered_children_loop1.body keys1 unordered_cyclic_tie1
+      out1 i1)
     (unordered_cyclic_tie, out, i)
 
 /-- [rime_canon::cert::sorted_unordered_children]:
@@ -1340,23 +1340,23 @@ def cert.sorted_unordered_children
   let ee ← Slice.index_usize g.edge_ends u
   let kind ← Slice.index_usize g.kinds u
   let i ← ee - es
-  let keys := alloc.vec.Vec.with_capacity cert.EdgeSortKey i
+  let keys1 := alloc.vec.Vec.with_capacity cert.EdgeSortKey i
   let (shallow_computed1, shallow_cache1, disc_computed1, disc_cache1,
-    work_edges1, encoded_bytes1, sort_comparisons1, keys1) ←
+    work_edges1, encoded_bytes1, sort_comparisons1, keys2) ←
     cert.sorted_unordered_children_loop0 g.kinds g.payload_starts
       g.payload_ends g.payloads g.edge_starts g.edge_ends g.edges node_scc
       scc_reaches_cycle dag_hashes shallow_computed shallow_cache disc_computed
-      disc_cache work_edges encoded_bytes sort_comparisons es ee kind keys
+      disc_cache work_edges encoded_bytes sort_comparisons es ee kind keys1
       0#usize
-  let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut keys1)
+  let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut keys2)
   let (s1, sort_comparisons2) ←
     cert.heapsort cert.EdgeSortKey.Insts.Rime_canonCertSortKey s
       sort_comparisons1
-  let keys2 := deref_mut_back s1
-  let i1 := alloc.vec.Vec.len keys2
+  let keys3 := deref_mut_back s1
+  let i1 := alloc.vec.Vec.len keys3
   let out := alloc.vec.Vec.with_capacity Std.U32 i1
   let (unordered_cyclic_tie1, out1) ←
-    cert.sorted_unordered_children_loop1 unordered_cyclic_tie keys2 out 0#usize
+    cert.sorted_unordered_children_loop1 unordered_cyclic_tie keys3 out 0#usize
   ok (out1, shallow_computed1, shallow_cache1, disc_computed1, disc_cache1,
     work_edges1, encoded_bytes1, sort_comparisons2, unordered_cyclic_tie1)
 
@@ -3421,6 +3421,44 @@ def cert.canonicalize_graph
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       graph.CanonDigest (core.convert.FromSame graph.CanonError) residual
 
+/-- [rime_canon::framing::{rime_canon::framing::DigestWriter}::write_u16]:
+    Source: 'crates/rime-canon/src/framing.rs', lines 31:4-34:5
+    Visibility: public -/
+def framing.DigestWriter.write_u16
+  (self : framing.DigestWriter) (value : Std.U16) :
+  Result framing.DigestWriter
+  := do
+  let a ← lift (core.num.U16.to_le_bytes value)
+  let s ← lift (Array.to_slice a)
+  let (h, update_back) ← blake3.Hasher.update self.hasher s
+  let i ← self.bytes_written + 2#u64
+  let h1 := update_back h
+  ok { hasher := h1, bytes_written := i }
+
+/-- [rime_canon::framing::{rime_canon::framing::DigestWriter}::write_i64]:
+    Source: 'crates/rime-canon/src/framing.rs', lines 49:4-52:5
+    Visibility: public -/
+def framing.DigestWriter.write_i64
+  (self : framing.DigestWriter) (value : Std.I64) :
+  Result framing.DigestWriter
+  := do
+  let a ← lift (core.num.I64.to_le_bytes value)
+  let s ← lift (Array.to_slice a)
+  let (h, update_back) ← blake3.Hasher.update self.hasher s
+  let i ← self.bytes_written + 8#u64
+  let h1 := update_back h
+  ok { hasher := h1, bytes_written := i }
+
+/-- [rime_canon::framing::{rime_canon::framing::DigestWriter}::write_str]:
+    Source: 'crates/rime-canon/src/framing.rs', lines 74:4-76:5
+    Visibility: public -/
+def framing.DigestWriter.write_str
+  (self : framing.DigestWriter) (text : Str) :
+  Result framing.DigestWriter
+  := do
+  let s ← core.str.Str.as_bytes text
+  framing.DigestWriter.write_bytes self s
+
 /-- [rime_canon::framing::hex_digit]:
     Source: 'crates/rime-canon/src/framing.rs', lines 120:0-126:1 -/
 def framing.hex_digit (nibble : Std.U8) : Result Std.U8 := do
@@ -3599,5 +3637,828 @@ def framing.from_hex_digits
     if valid
     then ok (some out1)
     else ok none
+
+/-- [rime_canon::recipe::DOMAIN_TARGET_ARTIFACT_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 15:0-15:65 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_TARGET_ARTIFACT_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 20#usize [
+      100#u8, 101#u8, 119#u8, 46#u8, 107#u8, 101#u8, 121#u8, 115#u8, 46#u8,
+      97#u8, 114#u8, 116#u8, 105#u8, 102#u8, 97#u8, 99#u8, 116#u8, 46#u8,
+      118#u8, 49#u8
+      ])
+
+/-- [rime_canon::recipe::DOMAIN_CONFIG_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 16:0-16:56 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_CONFIG_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 20#usize [
+      114#u8, 105#u8, 109#u8, 101#u8, 46#u8, 99#u8, 97#u8, 110#u8, 111#u8,
+      110#u8, 46#u8, 99#u8, 111#u8, 110#u8, 102#u8, 105#u8, 103#u8, 46#u8,
+      118#u8, 49#u8
+      ])
+
+/-- [rime_canon::recipe::DOMAIN_PROGRAM_BINDING_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 17:0-17:74 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_PROGRAM_BINDING_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 29#usize [
+      114#u8, 105#u8, 109#u8, 101#u8, 46#u8, 99#u8, 97#u8, 110#u8, 111#u8,
+      110#u8, 46#u8, 112#u8, 114#u8, 111#u8, 103#u8, 114#u8, 97#u8, 109#u8,
+      95#u8, 98#u8, 105#u8, 110#u8, 100#u8, 105#u8, 110#u8, 103#u8, 46#u8,
+      118#u8, 49#u8
+      ])
+
+/-- [rime_canon::recipe::DOMAIN_PROGRAM_PLACED_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 18:0-18:72 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_PROGRAM_PLACED_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 28#usize [
+      114#u8, 105#u8, 109#u8, 101#u8, 46#u8, 99#u8, 97#u8, 110#u8, 111#u8,
+      110#u8, 46#u8, 112#u8, 114#u8, 111#u8, 103#u8, 114#u8, 97#u8, 109#u8,
+      95#u8, 112#u8, 108#u8, 97#u8, 99#u8, 101#u8, 100#u8, 46#u8, 118#u8, 49#u8
+      ])
+
+/-- [rime_canon::recipe::DOMAIN_RUNG_PROGRAM_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 19:0-19:68 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_RUNG_PROGRAM_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 26#usize [
+      114#u8, 105#u8, 109#u8, 101#u8, 46#u8, 99#u8, 97#u8, 110#u8, 111#u8,
+      110#u8, 46#u8, 114#u8, 117#u8, 110#u8, 103#u8, 95#u8, 112#u8, 114#u8,
+      111#u8, 103#u8, 114#u8, 97#u8, 109#u8, 46#u8, 118#u8, 49#u8
+      ])
+
+/-- [rime_canon::recipe::DOMAIN_RUNG_RECORD_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 20:0-20:66 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_RUNG_RECORD_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 25#usize [
+      114#u8, 105#u8, 109#u8, 101#u8, 46#u8, 99#u8, 97#u8, 110#u8, 111#u8,
+      110#u8, 46#u8, 114#u8, 117#u8, 110#u8, 103#u8, 95#u8, 114#u8, 101#u8,
+      99#u8, 111#u8, 114#u8, 100#u8, 46#u8, 118#u8, 49#u8
+      ])
+
+/-- [rime_canon::recipe::DOMAIN_AHEAD_ARTIFACT_V1]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 21:0-21:72 -/
+@[global_simps, irreducible]
+def recipe.DOMAIN_AHEAD_ARTIFACT_V1 : Slice Std.U8 :=
+  Array.to_slice
+    (Array.make 28#usize [
+      114#u8, 105#u8, 109#u8, 101#u8, 46#u8, 99#u8, 97#u8, 110#u8, 111#u8,
+      110#u8, 46#u8, 97#u8, 104#u8, 101#u8, 97#u8, 100#u8, 95#u8, 97#u8,
+      114#u8, 116#u8, 105#u8, 102#u8, 97#u8, 99#u8, 116#u8, 46#u8, 118#u8,
+      49#u8
+      ])
+
+/-- [rime_canon::recipe::bytes_cmp]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 67:4-80:1 -/
+@[rust_loop_body]
+def recipe.bytes_cmp_loop.body
+  (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.I8)
+  := do
+  let i1 := Slice.len a
+  if i < i1
+  then
+    let i2 := Slice.len b
+    if i < i2
+    then
+      let i3 ← Slice.index_usize a i
+      let i4 ← Slice.index_usize b i
+      if i3 != i4
+      then if i3 < i4
+           then ok (done (-1)#i8)
+           else ok (done 1#i8)
+      else let i5 ← i + 1#usize
+           ok (cont i5)
+    else
+      let i3 := Slice.len b
+      if i < i3
+      then ok (done (-1)#i8)
+      else
+        let i4 := Slice.len a
+        if i < i4
+        then ok (done 1#i8)
+        else ok (done 0#i8)
+  else
+    let i2 := Slice.len b
+    if i < i2
+    then ok (done (-1)#i8)
+    else
+      let i3 := Slice.len a
+      if i < i3
+      then ok (done 1#i8)
+      else ok (done 0#i8)
+
+/-- [rime_canon::recipe::bytes_cmp]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 67:4-80:1 -/
+@[rust_loop]
+def recipe.bytes_cmp_loop
+  (a : Slice Std.U8) (b : Slice Std.U8) (i : Std.Usize) : Result Std.I8 := do
+  loop
+    (fun i1 => recipe.bytes_cmp_loop.body a b i1)
+    i
+
+/-- [rime_canon::recipe::bytes_cmp]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 65:0-80:1 -/
+@[reducible]
+def recipe.bytes_cmp
+  (a : Slice Std.U8) (b : Slice Std.U8) : Result Std.I8 := do
+  recipe.bytes_cmp_loop a b 0#usize
+
+/-- [rime_canon::recipe::{impl rime_canon::cert::SortKey for rime_canon::recipe::TextKey}::less]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 53:4-61:5 -/
+def recipe.TextKey.Insts.Rime_canonCertSortKey.less
+  (self : recipe.TextKey) (other : recipe.TextKey)
+  (sort_comparisons : Std.Usize) :
+  Result (Bool × Std.Usize)
+  := do
+  let sort_comparisons1 ← sort_comparisons + 1#usize
+  let s := alloc.vec.Vec.deref self.text
+  let s1 := alloc.vec.Vec.deref other.text
+  let order ← recipe.bytes_cmp s s1
+  if order = 0#i8
+  then ok (self.place < other.place, sort_comparisons1)
+  else ok (order < 0#i8, sort_comparisons1)
+
+/-- Trait implementation: [rime_canon::recipe::{impl rime_canon::cert::SortKey for rime_canon::recipe::TextKey}]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 52:0-62:1 -/
+@[reducible]
+def recipe.TextKey.Insts.Rime_canonCertSortKey : cert.SortKey recipe.TextKey
+  := {
+  less := recipe.TextKey.Insts.Rime_canonCertSortKey.less
+}
+
+/-- [rime_canon::recipe::sorted]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 111:0-115:1 -/
+def recipe.sorted
+  (keys1 : alloc.vec.Vec recipe.TextKey) :
+  Result (alloc.vec.Vec recipe.TextKey)
+  := do
+  let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut keys1)
+  let (s1, _) ←
+    cert.heapsort recipe.TextKey.Insts.Rime_canonCertSortKey s 0#usize
+  ok (deref_mut_back s1)
+
+/-- [rime_canon::recipe::sorted_texts]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 86:4-92:5 -/
+@[rust_loop_body]
+def recipe.sorted_texts_loop.body
+  (texts : Slice String) (keys1 : alloc.vec.Vec recipe.TextKey) (i : Std.Usize)
+  :
+  Result (ControlFlow ((alloc.vec.Vec recipe.TextKey) × Std.Usize)
+    (alloc.vec.Vec recipe.TextKey))
+  := do
+  let i1 := Slice.len texts
+  if i < i1
+  then
+    let s ← Slice.index_usize texts i
+    let s1 ← alloc.string.String.as_bytes s
+    let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 s1
+    let keys2 ←
+      alloc.vec.Vec.push keys1 ({ text := v, place := i } : recipe.TextKey)
+    let i2 ← i + 1#usize
+    ok (cont (keys2, i2))
+  else ok (done keys1)
+
+/-- [rime_canon::recipe::sorted_texts]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 86:4-92:5 -/
+@[rust_loop]
+def recipe.sorted_texts_loop
+  (texts : Slice String) (keys1 : alloc.vec.Vec recipe.TextKey) (i : Std.Usize)
+  :
+  Result (alloc.vec.Vec recipe.TextKey)
+  := do
+  loop
+    (fun (keys2, i1) => recipe.sorted_texts_loop.body texts keys2 i1)
+    (keys1, i)
+
+/-- [rime_canon::recipe::sorted_texts]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 83:0-94:1 -/
+def recipe.sorted_texts
+  (texts : Slice String) : Result (alloc.vec.Vec recipe.TextKey) := do
+  let i := Slice.len texts
+  let keys1 := alloc.vec.Vec.with_capacity recipe.TextKey i
+  let keys2 ← recipe.sorted_texts_loop texts keys1 0#usize
+  recipe.sorted keys2
+
+/-- [rime_canon::recipe::sorted_names]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 100:4-106:5 -/
+@[rust_loop_body]
+def recipe.sorted_names_loop.body
+  {V : Type _} (entries : Slice (String × V))
+  (keys1 : alloc.vec.Vec recipe.TextKey) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec recipe.TextKey) × Std.Usize)
+    (alloc.vec.Vec recipe.TextKey))
+  := do
+  let i1 := Slice.len entries
+  if i < i1
+  then
+    let (s, _) ← Slice.index_usize entries i
+    let s1 ← alloc.string.String.as_bytes s
+    let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 s1
+    let keys2 ←
+      alloc.vec.Vec.push keys1 ({ text := v, place := i } : recipe.TextKey)
+    let i2 ← i + 1#usize
+    ok (cont (keys2, i2))
+  else ok (done keys1)
+
+/-- [rime_canon::recipe::sorted_names]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 100:4-106:5 -/
+@[rust_loop]
+def recipe.sorted_names_loop
+  {V : Type _} (entries : Slice (String × V))
+  (keys1 : alloc.vec.Vec recipe.TextKey) (i : Std.Usize) :
+  Result (alloc.vec.Vec recipe.TextKey)
+  := do
+  loop
+    (fun (keys2, i1) => recipe.sorted_names_loop.body entries keys2 i1)
+    (keys1, i)
+
+/-- [rime_canon::recipe::sorted_names]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 97:0-108:1 -/
+def recipe.sorted_names
+  {V : Type _} (entries : Slice (String × V)) :
+  Result (alloc.vec.Vec recipe.TextKey)
+  := do
+  let i := Slice.len entries
+  let keys1 := alloc.vec.Vec.with_capacity recipe.TextKey i
+  let keys2 ← recipe.sorted_names_loop entries keys1 0#usize
+  recipe.sorted keys2
+
+/-- [rime_canon::recipe::repeats]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 118:0-120:1 -/
+def recipe.repeats
+  (sorted : Slice recipe.TextKey) (i : Std.Usize) : Result Bool := do
+  if i > 0#usize
+  then
+    let i1 ← i - 1#usize
+    let tk ← Slice.index_usize sorted i1
+    let s := alloc.vec.Vec.deref tk.text
+    let tk1 ← Slice.index_usize sorted i
+    let s1 := alloc.vec.Vec.deref tk1.text
+    let i2 ← recipe.bytes_cmp s s1
+    ok (i2 = 0#i8)
+  else ok false
+
+/-- [rime_canon::recipe::repeated]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 125:4-132:1 -/
+@[rust_loop_body]
+def recipe.repeated_loop.body
+  (sorted : Slice recipe.TextKey) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (Option Std.Usize))
+  := do
+  let i1 := Slice.len sorted
+  if i < i1
+  then
+    let b ← recipe.repeats sorted i
+    if b
+    then let tk ← Slice.index_usize sorted i
+         ok (done (some tk.place))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done none)
+
+/-- [rime_canon::recipe::repeated]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 125:4-132:1 -/
+@[rust_loop]
+def recipe.repeated_loop
+  (sorted : Slice recipe.TextKey) (i : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun i1 => recipe.repeated_loop.body sorted i1)
+    i
+
+/-- [rime_canon::recipe::repeated]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 123:0-132:1 -/
+@[reducible]
+def recipe.repeated
+  (sorted : Slice recipe.TextKey) : Result (Option Std.Usize) := do
+  recipe.repeated_loop sorted 0#usize
+
+/-- [rime_canon::recipe::distinct]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 138:4-143:5 -/
+@[rust_loop_body]
+def recipe.distinct_loop.body
+  (sorted : Slice recipe.TextKey) (count : Std.U64) (i : Std.Usize) :
+  Result (ControlFlow (Std.U64 × Std.Usize) Std.U64)
+  := do
+  let i1 := Slice.len sorted
+  if i < i1
+  then
+    let b ← recipe.repeats sorted i
+    let count1 ← if b
+                   then ok count
+                   else count + 1#u64
+    let i2 ← i + 1#usize
+    ok (cont (count1, i2))
+  else ok (done count)
+
+/-- [rime_canon::recipe::distinct]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 138:4-143:5 -/
+@[rust_loop]
+def recipe.distinct_loop
+  (sorted : Slice recipe.TextKey) (count : Std.U64) (i : Std.Usize) :
+  Result Std.U64
+  := do
+  loop
+    (fun (count1, i1) => recipe.distinct_loop.body sorted count1 i1)
+    (count, i)
+
+/-- [rime_canon::recipe::distinct]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 135:0-145:1 -/
+@[reducible]
+def recipe.distinct (sorted : Slice recipe.TextKey) : Result Std.U64 := do
+  recipe.distinct_loop sorted 0#u64 0#usize
+
+/-- [rime_canon::recipe::write_texts]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 151:4-154:5 -/
+@[rust_loop_body]
+def recipe.write_texts_loop.body
+  (texts : Slice String) (w : framing.DigestWriter) (i : Std.Usize) :
+  Result (ControlFlow (framing.DigestWriter × Std.Usize) framing.DigestWriter)
+  := do
+  let i1 := Slice.len texts
+  if i < i1
+  then
+    let s ← Slice.index_usize texts i
+    let s1 ← alloc.string.String.as_bytes s
+    let w1 ← framing.DigestWriter.write_bytes w s1
+    let i2 ← i + 1#usize
+    ok (cont (w1, i2))
+  else ok (done w)
+
+/-- [rime_canon::recipe::write_texts]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 151:4-154:5 -/
+@[rust_loop]
+def recipe.write_texts_loop
+  (w : framing.DigestWriter) (texts : Slice String) (i : Std.Usize) :
+  Result framing.DigestWriter
+  := do
+  loop
+    (fun (w1, i1) => recipe.write_texts_loop.body texts w1 i1)
+    (w, i)
+
+/-- [rime_canon::recipe::write_texts]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 148:0-155:1 -/
+def recipe.write_texts
+  (w : framing.DigestWriter) (texts : Slice String) :
+  Result framing.DigestWriter
+  := do
+  let i := Slice.len texts
+  let i1 ← lift (UScalar.cast .U64 i)
+  let w1 ← framing.DigestWriter.write_u64 w i1
+  recipe.write_texts_loop w1 texts 0#usize
+
+/-- [rime_canon::recipe::write_text_set]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 162:4-167:5 -/
+@[rust_loop_body]
+def recipe.write_text_set_loop.body
+  (sorted : alloc.vec.Vec recipe.TextKey) (w : framing.DigestWriter)
+  (i : Std.Usize) :
+  Result (ControlFlow (framing.DigestWriter × Std.Usize) framing.DigestWriter)
+  := do
+  let i1 := alloc.vec.Vec.len sorted
+  if i < i1
+  then
+    let s := alloc.vec.Vec.deref sorted
+    let b ← recipe.repeats s i
+    let w1 ←
+      if b
+      then ok w
+      else
+        do
+        let tk ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            recipe.TextKey) sorted i
+        let s1 := alloc.vec.Vec.deref tk.text
+        framing.DigestWriter.write_bytes w s1
+    let i2 ← i + 1#usize
+    ok (cont (w1, i2))
+  else ok (done w)
+
+/-- [rime_canon::recipe::write_text_set]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 162:4-167:5 -/
+@[rust_loop]
+def recipe.write_text_set_loop
+  (w : framing.DigestWriter) (sorted : alloc.vec.Vec recipe.TextKey)
+  (i : Std.Usize) :
+  Result framing.DigestWriter
+  := do
+  loop
+    (fun (w1, i1) => recipe.write_text_set_loop.body sorted w1 i1)
+    (w, i)
+
+/-- [rime_canon::recipe::write_text_set]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 158:0-168:1 -/
+def recipe.write_text_set
+  (w : framing.DigestWriter) (texts : Slice String) :
+  Result framing.DigestWriter
+  := do
+  let sorted ← recipe.sorted_texts texts
+  let s := alloc.vec.Vec.deref sorted
+  let i ← recipe.distinct s
+  let w1 ← framing.DigestWriter.write_u64 w i
+  recipe.write_text_set_loop w1 sorted 0#usize
+
+/-- [rime_canon::recipe::write_entries]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 179:4-183:5 -/
+@[rust_loop_body]
+def recipe.write_entries_loop.body
+  (entries : Slice (String × String)) (names : alloc.vec.Vec recipe.TextKey)
+  (w : framing.DigestWriter) (i : Std.Usize) :
+  Result (ControlFlow (framing.DigestWriter × Std.Usize) framing.DigestWriter)
+  := do
+  let i1 := alloc.vec.Vec.len names
+  if i < i1
+  then
+    let tk ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        recipe.TextKey) names i
+    let s := alloc.vec.Vec.deref tk.text
+    let w1 ← framing.DigestWriter.write_bytes w s
+    let (_, s1) ← Slice.index_usize entries tk.place
+    let s2 ← alloc.string.String.as_bytes s1
+    let w2 ← framing.DigestWriter.write_bytes w1 s2
+    let i2 ← i + 1#usize
+    ok (cont (w2, i2))
+  else ok (done w)
+
+/-- [rime_canon::recipe::write_entries]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 179:4-183:5 -/
+@[rust_loop]
+def recipe.write_entries_loop
+  (w : framing.DigestWriter) (entries : Slice (String × String))
+  (names : alloc.vec.Vec recipe.TextKey) (i : Std.Usize) :
+  Result framing.DigestWriter
+  := do
+  loop
+    (fun (w1, i1) => recipe.write_entries_loop.body entries names w1 i1)
+    (w, i)
+
+/-- [rime_canon::recipe::write_entries]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 172:0-185:1 -/
+def recipe.write_entries
+  (w : framing.DigestWriter) (entries : Slice (String × String)) :
+  Result ((Option String) × framing.DigestWriter)
+  := do
+  let names ← recipe.sorted_names entries
+  let s := alloc.vec.Vec.deref names
+  let o ← recipe.repeated s
+  match o with
+  | none =>
+    let i := alloc.vec.Vec.len names
+    let i1 ← lift (UScalar.cast .U64 i)
+    let w1 ← framing.DigestWriter.write_u64 w i1
+    let w2 ← recipe.write_entries_loop w1 entries names 0#usize
+    ok (none, w2)
+  | some place =>
+    let (s1, _) ← Slice.index_usize entries place
+    ok (some s1, w)
+
+/-- [rime_canon::recipe::zero_axis]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 190:4-197:1 -/
+@[rust_loop_body]
+def recipe.zero_axis_loop.body
+  (mesh : Slice (String × Std.U64)) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (Option Std.Usize))
+  := do
+  let i1 := Slice.len mesh
+  if i < i1
+  then
+    let (_, i2) ← Slice.index_usize mesh i
+    if i2 = 0#u64
+    then ok (done (some i))
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done none)
+
+/-- [rime_canon::recipe::zero_axis]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 190:4-197:1 -/
+@[rust_loop]
+def recipe.zero_axis_loop
+  (mesh : Slice (String × Std.U64)) (i : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun i1 => recipe.zero_axis_loop.body mesh i1)
+    i
+
+/-- [rime_canon::recipe::zero_axis]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 188:0-197:1 -/
+@[reducible]
+def recipe.zero_axis
+  (mesh : Slice (String × Std.U64)) : Result (Option Std.Usize) := do
+  recipe.zero_axis_loop mesh 0#usize
+
+/-- [rime_canon::recipe::write_mesh]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 216:4-220:5 -/
+@[rust_loop_body]
+def recipe.write_mesh_loop.body
+  (mesh : Slice (String × Std.U64)) (w : framing.DigestWriter) (i : Std.Usize)
+  :
+  Result (ControlFlow (framing.DigestWriter × Std.Usize) framing.DigestWriter)
+  := do
+  let i1 := Slice.len mesh
+  if i < i1
+  then
+    let (s, i2) ← Slice.index_usize mesh i
+    let s1 ← alloc.string.String.as_bytes s
+    let w1 ← framing.DigestWriter.write_bytes w s1
+    let w2 ← framing.DigestWriter.write_u64 w1 i2
+    let i3 ← i + 1#usize
+    ok (cont (w2, i3))
+  else ok (done w)
+
+/-- [rime_canon::recipe::write_mesh]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 216:4-220:5 -/
+@[rust_loop]
+def recipe.write_mesh_loop
+  (w : framing.DigestWriter) (mesh : Slice (String × Std.U64)) (i : Std.Usize)
+  :
+  Result framing.DigestWriter
+  := do
+  loop
+    (fun (w1, i1) => recipe.write_mesh_loop.body mesh w1 i1)
+    (w, i)
+
+/-- [rime_canon::recipe::write_mesh]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 201:0-222:1 -/
+def recipe.write_mesh
+  (w : framing.DigestWriter) (mesh : Slice (String × Std.U64)) :
+  Result ((core.result.Result Unit recipe.RecipeFault) × framing.DigestWriter)
+  := do
+  let v ← recipe.sorted_names mesh
+  let s := alloc.vec.Vec.deref v
+  let o ← recipe.repeated s
+  match o with
+  | none =>
+    let o1 ← recipe.zero_axis mesh
+    match o1 with
+    | none =>
+      let i := Slice.len mesh
+      let i1 ← lift (UScalar.cast .U64 i)
+      let w1 ← framing.DigestWriter.write_u64 w i1
+      let w2 ← recipe.write_mesh_loop w1 mesh 0#usize
+      ok (core.result.Result.Ok (), w2)
+    | some place =>
+      let (s1, _) ← Slice.index_usize mesh place
+      ok (core.result.Result.Err (recipe.RecipeFault.ZeroAxis s1), w)
+  | some place =>
+    let (s1, _) ← Slice.index_usize mesh place
+    ok (core.result.Result.Err (recipe.RecipeFault.Repeated (toStr
+      "mesh_shape") s1), w)
+
+/-- [rime_canon::recipe::write_optional_hash]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 225:0-233:1 -/
+def recipe.write_optional_hash
+  (w : framing.DigestWriter) (digest : Option (Array Std.U8 32#usize)) :
+  Result framing.DigestWriter
+  := do
+  match digest with
+  | none => framing.DigestWriter.write_u8 w 0#u8
+  | some digest1 =>
+    let w1 ← framing.DigestWriter.write_u8 w 1#u8
+    framing.DigestWriter.write_hash32 w1 digest1
+
+/-- [rime_canon::recipe::write_optional_text]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 236:0-244:1 -/
+def recipe.write_optional_text
+  (w : framing.DigestWriter) (text : Option Str) :
+  Result framing.DigestWriter
+  := do
+  match text with
+  | none => framing.DigestWriter.write_u8 w 0#u8
+  | some text1 =>
+    let w1 ← framing.DigestWriter.write_u8 w 1#u8
+    framing.DigestWriter.write_str w1 text1
+
+/-- [rime_canon::recipe::write_devices]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 250:4-253:5 -/
+@[rust_loop_body]
+def recipe.write_devices_loop.body
+  (devices : Slice Std.U32) (w : framing.DigestWriter) (i : Std.Usize) :
+  Result (ControlFlow (framing.DigestWriter × Std.Usize) framing.DigestWriter)
+  := do
+  let i1 := Slice.len devices
+  if i < i1
+  then
+    let i2 ← Slice.index_usize devices i
+    let w1 ← framing.DigestWriter.write_u32 w i2
+    let i3 ← i + 1#usize
+    ok (cont (w1, i3))
+  else ok (done w)
+
+/-- [rime_canon::recipe::write_devices]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 250:4-253:5 -/
+@[rust_loop]
+def recipe.write_devices_loop
+  (w : framing.DigestWriter) (devices : Slice Std.U32) (i : Std.Usize) :
+  Result framing.DigestWriter
+  := do
+  loop
+    (fun (w1, i1) => recipe.write_devices_loop.body devices w1 i1)
+    (w, i)
+
+/-- [rime_canon::recipe::write_devices]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 247:0-254:1 -/
+def recipe.write_devices
+  (w : framing.DigestWriter) (devices : Slice Std.U32) :
+  Result framing.DigestWriter
+  := do
+  let i := Slice.len devices
+  let i1 ← lift (UScalar.cast .U64 i)
+  let w1 ← framing.DigestWriter.write_u64 w i1
+  recipe.write_devices_loop w1 devices 0#usize
+
+/-- [rime_canon::recipe::write_splits]: loop body 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 260:4-263:5 -/
+@[rust_loop_body]
+def recipe.write_splits_loop.body
+  (splits : Slice Std.I64) (w : framing.DigestWriter) (i : Std.Usize) :
+  Result (ControlFlow (framing.DigestWriter × Std.Usize) framing.DigestWriter)
+  := do
+  let i1 := Slice.len splits
+  if i < i1
+  then
+    let i2 ← Slice.index_usize splits i
+    let w1 ← framing.DigestWriter.write_i64 w i2
+    let i3 ← i + 1#usize
+    ok (cont (w1, i3))
+  else ok (done w)
+
+/-- [rime_canon::recipe::write_splits]: loop 0:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 260:4-263:5 -/
+@[rust_loop]
+def recipe.write_splits_loop
+  (w : framing.DigestWriter) (splits : Slice Std.I64) (i : Std.Usize) :
+  Result framing.DigestWriter
+  := do
+  loop
+    (fun (w1, i1) => recipe.write_splits_loop.body splits w1 i1)
+    (w, i)
+
+/-- [rime_canon::recipe::write_splits]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 257:0-264:1 -/
+def recipe.write_splits
+  (w : framing.DigestWriter) (splits : Slice Std.I64) :
+  Result framing.DigestWriter
+  := do
+  let i := Slice.len splits
+  let i1 ← lift (UScalar.cast .U64 i)
+  let w1 ← framing.DigestWriter.write_u64 w i1
+  recipe.write_splits_loop w1 splits 0#usize
+
+/-- [rime_canon::recipe::target_artifact]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 266:0-278:1 -/
+def recipe.target_artifact
+  (fields : recipe.ArtifactFields) : Result (Array Std.U8 32#usize) := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_TARGET_ARTIFACT_V1
+  let w1 ← framing.DigestWriter.write_hash32 w fields.semantic_key
+  let w2 ← framing.DigestWriter.write_u16 w1 fields.target_sm
+  let w3 ← framing.DigestWriter.write_hash32 w2 fields.target_facts
+  let w4 ← framing.DigestWriter.write_hash32 w3 fields.schedule_layout
+  let w5 ← framing.DigestWriter.write_hash32 w4 fields.compiler_options
+  let w6 ← framing.DigestWriter.write_u32 w5 fields.abi_version
+  let w7 ← framing.DigestWriter.write_u32 w6 fields.schema_version
+  let w8 ← framing.DigestWriter.write_u32 w7 fields.rules_revision
+  let w9 ← framing.DigestWriter.write_hash32 w8 fields.assembler
+  let (a, _) ← framing.DigestWriter.finalize w9
+  ok a
+
+/-- [rime_canon::recipe::config]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 280:0-286:1 -/
+def recipe.config
+  (domain : Str) (canon_version : Std.U32)
+  (canon_digest : Array Std.U8 32#usize) :
+  Result (Array Std.U8 32#usize)
+  := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_CONFIG_V1
+  let w1 ← framing.DigestWriter.write_str w domain
+  let w2 ← framing.DigestWriter.write_u32 w1 canon_version
+  let w3 ← framing.DigestWriter.write_hash32 w2 canon_digest
+  let (a, _) ← framing.DigestWriter.finalize w3
+  ok a
+
+/-- [rime_canon::recipe::program_binding]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 288:0-310:1 -/
+def recipe.program_binding
+  (recipe1 : keys.ProgramBindingRecipe) :
+  Result (core.result.Result (Array Std.U8 32#usize) recipe.RecipeFault)
+  := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_PROGRAM_BINDING_V1
+  let w1 ← framing.DigestWriter.write_str w recipe1.program_text_digest
+  let w2 ← framing.DigestWriter.write_str w1 recipe1.in_tree_digest
+  let w3 ← framing.DigestWriter.write_str w2 recipe1.out_tree_digest
+  let w4 ← recipe.write_texts w3 recipe1.arg_types
+  let (o, w5) ← recipe.write_entries w4 recipe1.untold_attrs
+  match o with
+  | none =>
+    let (o1, w6) ← recipe.write_entries w5 recipe1.compiler_options
+    match o1 with
+    | none =>
+      let w7 ← recipe.write_texts w6 recipe1.hoisted_constant_digests
+      let (a, _) ← framing.DigestWriter.finalize w7
+      ok (core.result.Result.Ok a)
+    | some «name» =>
+      ok (core.result.Result.Err (recipe.RecipeFault.Repeated (toStr
+        "compiler_options") «name»))
+  | some «name» =>
+    ok (core.result.Result.Err (recipe.RecipeFault.Repeated (toStr
+      "untold_attrs") «name»))
+
+/-- [rime_canon::recipe::placed_program]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 312:0-317:1 -/
+def recipe.placed_program
+  (program : Array Std.U8 32#usize) (devices : Slice Std.U32) :
+  Result (Array Std.U8 32#usize)
+  := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_PROGRAM_PLACED_V1
+  let w1 ← framing.DigestWriter.write_hash32 w program
+  let w2 ← recipe.write_devices w1 devices
+  let (a, _) ← framing.DigestWriter.finalize w2
+  ok a
+
+/-- [rime_canon::recipe::rung_program]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 319:0-343:1 -/
+def recipe.rung_program
+  (recipe1 : keys.RungProgramRecipe) :
+  Result (core.result.Result (Array Std.U8 32#usize) recipe.RecipeFault)
+  := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_RUNG_PROGRAM_V1
+  let w1 ← framing.DigestWriter.write_u32 w recipe1.record_version
+  let w2 ← framing.DigestWriter.write_str w1 recipe1.traced_digest
+  let w3 ← recipe.write_texts w2 recipe1.code_digests
+  let w4 ← recipe.write_splits w3 recipe1.splits
+  let (r, w5) ← recipe.write_mesh w4 recipe1.mesh_shape
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let w6 ← framing.DigestWriter.write_str w5 recipe1.target_key
+    let (o, w7) ← recipe.write_entries w6 recipe1.runtime_versions
+    match o with
+    | none =>
+      let (o1, w8) ← recipe.write_entries w7 recipe1.allocator_env
+      match o1 with
+      | none =>
+        let w9 ← framing.DigestWriter.write_str w8 recipe1.remat_policy
+        let (a, _) ← framing.DigestWriter.finalize w9
+        ok (core.result.Result.Ok a)
+      | some «name» =>
+        ok (core.result.Result.Err (recipe.RecipeFault.Repeated (toStr
+          "allocator_env") «name»))
+    | some «name» =>
+      ok (core.result.Result.Err (recipe.RecipeFault.Repeated (toStr
+        "runtime_versions") «name»))
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Array Std.U8 32#usize) (core.convert.FromSame recipe.RecipeFault)
+      residual
+
+/-- [rime_canon::recipe::rung_record]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 345:0-351:1 -/
+def recipe.rung_record
+  (recipe1 : keys.RungRecordRecipe) : Result (Array Std.U8 32#usize) := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_RUNG_RECORD_V1
+  let a := recipe1.program
+  let w1 ← framing.DigestWriter.write_hash32 w a
+  let w2 ← recipe.write_text_set w1 recipe1.device_limits
+  let w3 ← recipe.write_texts w2 recipe1.xla_flags
+  let (a1, _) ← framing.DigestWriter.finalize w3
+  ok a1
+
+/-- [rime_canon::recipe::ahead_artifact]:
+    Source: 'crates/rime-canon/src/recipe.rs', lines 353:0-366:1 -/
+def recipe.ahead_artifact
+  (recipe1 : keys.AheadArtifactRecipe) :
+  Result (core.result.Result (Array Std.U8 32#usize) recipe.RecipeFault)
+  := do
+  let w ← framing.DigestWriter.new recipe.DOMAIN_AHEAD_ARTIFACT_V1
+  let w1 ← framing.DigestWriter.write_str w recipe1.generation
+  let w2 ← framing.DigestWriter.write_u32 w1 recipe1.device_count
+  let (r, w3) ← recipe.write_mesh w2 recipe1.mesh_shape
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let w4 ← framing.DigestWriter.write_str w3 recipe1.build_target_digest
+    let a := recipe1.program
+    let w5 ← framing.DigestWriter.write_hash32 w4 a
+    let w6 ← recipe.write_optional_hash w5 recipe1.kernel_bundle_digest
+    let w7 ← recipe.write_optional_text w6 recipe1.topology_digest
+    let w8 ← recipe.write_texts w7 recipe1.xla_flags
+    let (a1, _) ← framing.DigestWriter.finalize w8
+    ok (core.result.Result.Ok a1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Array Std.U8 32#usize) (core.convert.FromSame recipe.RecipeFault)
+      residual
 
 end rime_canon

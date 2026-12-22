@@ -121,4 +121,89 @@ structure graph.CanonDigest where
   digest : Array Std.U8 32#usize
   stats : graph.CanonStats
 
+/-- [rime_canon::keys::ProgramBindingKey]
+    Source: 'crates/rime-canon/src/keys.rs', lines 53:8-53:39; this code is generated from a macro invocation at: 'crates/rime-canon/src/keys.rs', lines 82:0-85:1
+    Visibility: public -/
+@[reducible]
+def keys.ProgramBindingKey := Array Std.U8 32#usize
+
+/-- [rime_canon::keys::RungProgramKey]
+    Source: 'crates/rime-canon/src/keys.rs', lines 53:8-53:39; this code is generated from a macro invocation at: 'crates/rime-canon/src/keys.rs', lines 92:0-95:1
+    Visibility: public -/
+@[reducible]
+def keys.RungProgramKey := Array Std.U8 32#usize
+
+/-- [rime_canon::keys::ProgramBindingRecipe]
+    Source: 'crates/rime-canon/src/keys.rs', lines 210:0-218:1
+    Visibility: public -/
+structure keys.ProgramBindingRecipe where
+  program_text_digest : Str
+  in_tree_digest : Str
+  out_tree_digest : Str
+  arg_types : Slice String
+  untold_attrs : Slice (String × String)
+  compiler_options : Slice (String × String)
+  hoisted_constant_digests : Slice String
+
+/-- [rime_canon::keys::RungProgramRecipe]
+    Source: 'crates/rime-canon/src/keys.rs', lines 233:0-244:1
+    Visibility: public -/
+structure keys.RungProgramRecipe where
+  record_version : Std.U32
+  traced_digest : Str
+  code_digests : Slice String
+  splits : Slice Std.I64
+  mesh_shape : Slice (String × Std.U64)
+  target_key : Str
+  runtime_versions : Slice (String × String)
+  allocator_env : Slice (String × String)
+  remat_policy : Str
+
+/-- [rime_canon::keys::RungRecordRecipe]
+    Source: 'crates/rime-canon/src/keys.rs', lines 254:0-260:1
+    Visibility: public -/
+structure keys.RungRecordRecipe where
+  program : keys.RungProgramKey
+  device_limits : Slice String
+  xla_flags : Slice String
+
+/-- [rime_canon::keys::AheadArtifactRecipe]
+    Source: 'crates/rime-canon/src/keys.rs', lines 272:0-283:1
+    Visibility: public -/
+structure keys.AheadArtifactRecipe where
+  generation : Str
+  device_count : Std.U32
+  mesh_shape : Slice (String × Std.U64)
+  build_target_digest : Str
+  program : keys.ProgramBindingKey
+  kernel_bundle_digest : Option (Array Std.U8 32#usize)
+  topology_digest : Option Str
+  xla_flags : Slice String
+
+/-- [rime_canon::recipe::RecipeFault]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 25:0-30:1 -/
+@[rime_discriminant isize]
+inductive recipe.RecipeFault where
+| Repeated : Str → String → recipe.RecipeFault
+| ZeroAxis : String → recipe.RecipeFault
+
+/-- [rime_canon::recipe::ArtifactFields]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 33:0-43:1 -/
+structure recipe.ArtifactFields where
+  semantic_key : Array Std.U8 32#usize
+  target_sm : Std.U16
+  target_facts : Array Std.U8 32#usize
+  schedule_layout : Array Std.U8 32#usize
+  compiler_options : Array Std.U8 32#usize
+  abi_version : Std.U32
+  schema_version : Std.U32
+  rules_revision : Std.U32
+  assembler : Array Std.U8 32#usize
+
+/-- [rime_canon::recipe::TextKey]
+    Source: 'crates/rime-canon/src/recipe.rs', lines 46:0-49:1 -/
+structure recipe.TextKey where
+  text : alloc.vec.Vec Std.U8
+  place : Std.Usize
+
 end rime_canon

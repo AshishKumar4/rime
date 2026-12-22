@@ -15,6 +15,7 @@ import Rime.Canon.Hex
 import Rime.Canon.Schema
 import Rime.Canon.Reach
 import Rime.Canon.Reaches
+import Rime.Canon.Same
 import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
@@ -170,10 +171,21 @@ def blake3Model : List Name :=
 def canonLayouts : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.vec.Vec.truncate]
 
 def guarantees : List Guarantee := [
-  -- Canonicalization (`rime-canon`): no panic on any input; Tarjan's components; hex round trips.
+  -- Canonicalization (`rime-canon`): no panic on any input; equal digests, equal structures; Tarjan's
+  -- components; hex round trips.
   { entry := `rime_canon.cert.canonicalize_graph_many,
     proof := `Rime.Canon.canonicalize_graph_many_spec
-    domain := "every graph view and roots: no panic; Ok with one digest a root"
+    domain := "every graph view and roots: no panic; Ok with one digest a root: the bottom-up hash of \
+      a root that reaches no cycle, the cyclic-root schema's of one that does over its place in the \
+      document of every reached node that does"
+    trusts := blake3Model ++ canonLayouts },
+  { entry := `rime_canon.cert.canonicalize_graph_many,
+    proof := `Rime.Canon.canonicalize_graph_many_same
+    domain := "every two graph views and non-empty roots, both Ok: where no two different streams the \
+      two runs hashed (Transcript.Stream) have one digest, roots of equal digests have one structure \
+      (kind, payload and children matched, an unordered container's in some order, nodes that reach a \
+      cycle one to one); roots of one structure that reach no cycle have equal digests, whatever the \
+      hash"
     trusts := blake3Model ++ canonLayouts },
   { entry := `rime_canon.cert.canonicalize_graph, proof := `Rime.Canon.canonicalize_graph_spec
     domain := "every graph view and root: no panic"
@@ -213,7 +225,8 @@ def guarantees : List Guarantee := [
       secondary, extra degree, own digest, then original position; one comparison counted" },
   { entry := `rime_canon.cert.hash_acyclic, proof := `Rime.Canon.hash_acyclic_spec
     domain := "every valid graph, reached node and memo with room: the digest of its node-body \
-      schema over its children's hashes (an unordered container's in its sort's order)"
+      schema over its children's hashes (an unordered container's in some order: that of their hashes \
+      where neither they nor their map entries' keys and values reach a cycle)"
     trusts := blake3Model },
   { entry := `rime_canon.cert.document_digest, proof := `Rime.Canon.document_digest_spec
     domain := "every valid graph and document order its nodes satisfy: the digest of the cyclic \

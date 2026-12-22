@@ -162,10 +162,10 @@ impl From<RecipeFault<'_>> for CanonKeyError {
         match fault {
             RecipeFault::Repeated { field, name } => Self::DuplicateKey {
                 field,
-                key: name.to_owned(),
+                key: name.clone(),
             },
             RecipeFault::ZeroAxis(name) => Self::ZeroMeshAxis {
-                axis: name.to_owned(),
+                axis: name.clone(),
             },
         }
     }
@@ -211,10 +211,10 @@ pub struct ProgramBindingRecipe<'a> {
     pub program_text_digest: &'a str,
     pub in_tree_digest: &'a str,
     pub out_tree_digest: &'a str,
-    pub arg_types: &'a [&'a str],
-    pub untold_attrs: &'a [(&'a str, &'a str)],
-    pub compiler_options: &'a [(&'a str, &'a str)],
-    pub hoisted_constant_digests: &'a [&'a str],
+    pub arg_types: &'a [String],
+    pub untold_attrs: &'a [(String, String)],
+    pub compiler_options: &'a [(String, String)],
+    pub hoisted_constant_digests: &'a [String],
 }
 
 impl ProgramBindingKey {
@@ -233,13 +233,13 @@ impl ProgramBindingKey {
 pub struct RungProgramRecipe<'a> {
     pub record_version: u32,
     pub traced_digest: &'a str,
-    pub code_digests: &'a [&'a str],
+    pub code_digests: &'a [String],
     pub splits: &'a [i64],
     /// Ordered mesh axes (`(axis_name, axis_size)`), preserving physical device-grid axis order.
-    pub mesh_shape: &'a [(&'a str, u64)],
+    pub mesh_shape: &'a [(String, u64)],
     pub target_key: &'a str,
-    pub runtime_versions: &'a [(&'a str, &'a str)],
-    pub allocator_env: &'a [(&'a str, &'a str)],
+    pub runtime_versions: &'a [(String, String)],
+    pub allocator_env: &'a [(String, String)],
     pub remat_policy: &'a str,
 }
 
@@ -254,9 +254,9 @@ impl RungProgramKey {
 pub struct RungRecordRecipe<'a> {
     pub program: RungProgramKey,
     /// Unordered set of device-memory limit descriptors (sorted and deduplicated canonically).
-    pub device_limits: &'a [&'a str],
+    pub device_limits: &'a [String],
     /// Exact order-preserving compiler flags (preserves repeated-flag last-wins semantics).
-    pub xla_flags: &'a [&'a str],
+    pub xla_flags: &'a [String],
 }
 
 impl RungRecordKey {
@@ -273,13 +273,13 @@ pub struct AheadArtifactRecipe<'a> {
     pub generation: &'a str,
     pub device_count: u32,
     /// Ordered mesh axes (`(axis_name, axis_size)`), preserving physical device-grid axis order.
-    pub mesh_shape: &'a [(&'a str, u64)],
+    pub mesh_shape: &'a [(String, u64)],
     /// Canonical compatibility digest for the target build/runtime stack (e.g. jaxlib + CUDA plugin).
     pub build_target_digest: &'a str,
     pub program: ProgramBindingKey,
     pub kernel_bundle_digest: Option<[u8; 32]>,
     pub topology_digest: Option<&'a str>,
-    pub xla_flags: &'a [&'a str],
+    pub xla_flags: &'a [String],
 }
 
 impl AheadArtifactKey {
@@ -298,9 +298,21 @@ impl AheadArtifactKey {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::graph::NodeKind;
+
+    pub(crate) fn texts<const N: usize>(texts: [&str; N]) -> [String; N] {
+        texts.map(String::from)
+    }
+
+    pub(crate) fn entries<const N: usize>(entries: [(&str, &str); N]) -> [(String, String); N] {
+        entries.map(|(name, value)| (name.into(), value.into()))
+    }
+
+    pub(crate) fn axes<const N: usize>(axes: [(&str, u64); N]) -> [(String, u64); N] {
+        axes.map(|(name, size)| (name.into(), size))
+    }
 
     #[test]
     fn distinct_tile_layouts_never_collide_on_artifact_key() {
@@ -425,14 +437,14 @@ mod tests {
             program_text_digest: "txt_a",
             in_tree_digest: "canon:v4:in",
             out_tree_digest: "canon:v4:out",
-            arg_types: &["bf16[32,64]", "bf16[64,32]"],
-            untold_attrs: &[("b", "2"), ("a", "1")],
-            compiler_options: &[("xla_opt_b", "true"), ("xla_opt_a", "1")],
-            hoisted_constant_digests: &["c0", "c1"],
+            arg_types: &texts(["bf16[32,64]", "bf16[64,32]"]),
+            untold_attrs: &entries([("b", "2"), ("a", "1")]),
+            compiler_options: &entries([("xla_opt_b", "true"), ("xla_opt_a", "1")]),
+            hoisted_constant_digests: &texts(["c0", "c1"]),
         };
         let reordered = ProgramBindingRecipe {
-            untold_attrs: &[("a", "1"), ("b", "2")],
-            compiler_options: &[("xla_opt_a", "1"), ("xla_opt_b", "true")],
+            untold_attrs: &entries([("a", "1"), ("b", "2")]),
+            compiler_options: &entries([("xla_opt_a", "1"), ("xla_opt_b", "true")]),
             ..base
         };
         let k_base = ProgramBindingKey::derive(&base).unwrap();
@@ -456,7 +468,7 @@ mod tests {
 
         // Argument/constant order and device placement order are preserved.
         let swapped_args = ProgramBindingRecipe {
-            arg_types: &["bf16[64,32]", "bf16[32,64]"],
+            arg_types: &texts(["bf16[64,32]", "bf16[32,64]"]),
             ..base
         };
         assert_ne!(k_base, ProgramBindingKey::derive(&swapped_args).unwrap());
@@ -465,7 +477,7 @@ mod tests {
 
         // Duplicate compiler options are refused.
         let dup_opts = ProgramBindingRecipe {
-            compiler_options: &[("k", "1"), ("k", "2")],
+            compiler_options: &entries([("k", "1"), ("k", "2")]),
             ..base
         };
         assert_eq!(
@@ -482,24 +494,24 @@ mod tests {
         let base_rung = RungProgramRecipe {
             record_version: 5,
             traced_digest: "canon:v4:traced",
-            code_digests: &["mod_a", "mod_b"],
+            code_digests: &texts(["mod_a", "mod_b"]),
             splits: &[1, 2, 4],
-            mesh_shape: &[("fsdp", 4), ("tp", 2)],
+            mesh_shape: &axes([("fsdp", 4), ("tp", 2)]),
             target_key: "sm103a",
-            runtime_versions: &[("jaxlib", "0.12.2"), ("jax", "0.12.2")],
-            allocator_env: &[
+            runtime_versions: &entries([("jaxlib", "0.12.2"), ("jax", "0.12.2")]),
+            allocator_env: &entries([
                 ("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9"),
                 ("TF_GPU_ALLOCATOR", "cuda_malloc_async"),
-            ],
+            ]),
             remat_policy: "auto",
         };
         // Unordered metadata maps (runtime_versions, allocator_env) are permutation-invariant.
         let reordered_maps = RungProgramRecipe {
-            runtime_versions: &[("jax", "0.12.2"), ("jaxlib", "0.12.2")],
-            allocator_env: &[
+            runtime_versions: &entries([("jax", "0.12.2"), ("jaxlib", "0.12.2")]),
+            allocator_env: &entries([
                 ("TF_GPU_ALLOCATOR", "cuda_malloc_async"),
                 ("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9"),
-            ],
+            ]),
             ..base_rung
         };
         let prog_a = RungProgramKey::derive(&base_rung).unwrap();
@@ -508,7 +520,7 @@ mod tests {
         // Mesh axis order changes device placement topology (TP peers (0,1) vs (0,4)) and MUST
         // produce distinct rung keys.
         let swapped_mesh = RungProgramRecipe {
-            mesh_shape: &[("tp", 2), ("fsdp", 4)],
+            mesh_shape: &axes([("tp", 2), ("fsdp", 4)]),
             ..base_rung
         };
         assert_ne!(prog_a, RungProgramKey::derive(&swapped_mesh).unwrap());
@@ -516,7 +528,7 @@ mod tests {
         // Duplicate or zero mesh axes are refused.
         assert_eq!(
             RungProgramKey::derive(&RungProgramRecipe {
-                mesh_shape: &[("fsdp", 4), ("fsdp", 2)],
+                mesh_shape: &axes([("fsdp", 4), ("fsdp", 2)]),
                 ..base_rung
             }),
             Err(CanonKeyError::DuplicateKey {
@@ -526,7 +538,7 @@ mod tests {
         );
         assert_eq!(
             RungProgramKey::derive(&RungProgramRecipe {
-                mesh_shape: &[("fsdp", 0)],
+                mesh_shape: &axes([("fsdp", 0)]),
                 ..base_rung
             }),
             Err(CanonKeyError::ZeroMeshAxis {
@@ -537,24 +549,24 @@ mod tests {
         // Device limits act as an unordered set; XLA flags preserve exact order and token boundaries.
         let rec_1 = RungRecordKey::derive(&RungRecordRecipe {
             program: prog_a,
-            device_limits: &["B300, limit 288", "B300, limit 288", "A100, limit 80"],
-            xla_flags: &["--xla_a=1", "--xla_b=2"],
+            device_limits: &texts(["B300, limit 288", "B300, limit 288", "A100, limit 80"]),
+            xla_flags: &texts(["--xla_a=1", "--xla_b=2"]),
         });
         let rec_2 = RungRecordKey::derive(&RungRecordRecipe {
             program: prog_a,
-            device_limits: &["A100, limit 80", "B300, limit 288"],
-            xla_flags: &["--xla_a=1", "--xla_b=2"],
+            device_limits: &texts(["A100, limit 80", "B300, limit 288"]),
+            xla_flags: &texts(["--xla_a=1", "--xla_b=2"]),
         });
         assert_eq!(rec_1, rec_2);
         let rec_reordered_flags = RungRecordKey::derive(&RungRecordRecipe {
             program: prog_a,
-            device_limits: &["A100, limit 80", "B300, limit 288"],
-            xla_flags: &["--xla_b=2", "--xla_a=1"],
+            device_limits: &texts(["A100, limit 80", "B300, limit 288"]),
+            xla_flags: &texts(["--xla_b=2", "--xla_a=1"]),
         });
         let rec_joined_flags = RungRecordKey::derive(&RungRecordRecipe {
             program: prog_a,
-            device_limits: &["A100, limit 80", "B300, limit 288"],
-            xla_flags: &["--xla_a=1 --xla_b=2"],
+            device_limits: &texts(["A100, limit 80", "B300, limit 288"]),
+            xla_flags: &texts(["--xla_a=1 --xla_b=2"]),
         });
         assert_ne!(rec_1, rec_reordered_flags);
         assert_ne!(rec_1, rec_joined_flags);
@@ -574,18 +586,18 @@ mod tests {
         let aot_base = AheadArtifactRecipe {
             generation: "sm103a",
             device_count: 8,
-            mesh_shape: &[("fsdp", 4), ("tp", 2)],
+            mesh_shape: &axes([("fsdp", 4), ("tp", 2)]),
             build_target_digest: "jaxlib-0.12.2+cuda13.0",
             program: pb,
             kernel_bundle_digest: None,
             topology_digest: None,
-            xla_flags: &["--flag=1"],
+            xla_flags: &texts(["--flag=1"]),
         };
         let k_aot = AheadArtifactKey::derive(&aot_base).unwrap();
         assert_ne!(
             k_aot,
             AheadArtifactKey::derive(&AheadArtifactRecipe {
-                mesh_shape: &[("tp", 2), ("fsdp", 4)],
+                mesh_shape: &axes([("tp", 2), ("fsdp", 4)]),
                 ..aot_base
             })
             .unwrap()

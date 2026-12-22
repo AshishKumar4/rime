@@ -6,3 +6,10 @@
 --start-from=rime_canon::framing::hex_digits
 --start-from=rime_canon::framing::from_hex_digits
 --start-from=rime_canon::framing::DigestWriter
+--start-from=rime_canon::recipe::target_artifact
+--start-from=rime_canon::recipe::config
+--start-from=rime_canon::recipe::program_binding
+--start-from=rime_canon::recipe::placed_program
+--start-from=rime_canon::recipe::rung_program
+--start-from=rime_canon::recipe::rung_record
+--start-from=rime_canon::recipe::ahead_artifact

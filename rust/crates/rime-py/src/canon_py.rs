@@ -3,6 +3,8 @@
 //! `ProgramBindingKey`, `PlacedProgramKey`, `RungProgramKey`, `RungRecordKey`,
 //! `AheadArtifactKey`, and `LocalExecKey`).
 
+use std::collections::HashMap;
+
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
 use rime_canon::keys::{
@@ -12,25 +14,14 @@ use rime_canon::keys::{
 };
 use rime_facts::{AssemblerFingerprint, TargetSm};
 
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::pybacked::PyBackedStr;
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
+};
 
 use crate::{parse_hash32, val_err};
-
-fn str_refs(items: &[String]) -> Vec<&str> {
-    items.iter().map(String::as_str).collect()
-}
-
-fn str_pairs(items: &[(String, String)]) -> Vec<(&str, &str)> {
-    items
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect()
-}
-
-fn mesh_pairs(items: &[(String, u64)]) -> Vec<(&str, u64)> {
-    items.iter().map(|(k, v)| (k.as_str(), *v)).collect()
-}
 
 /// Native frozen namespace exposing every `rime_canon::graph::NodeKind` numeric tag directly
 /// from the single Rust `for_each_canon_node_kind!` declaration (zero Python tag duplication).
@@ -166,6 +157,105 @@ impl CanonSession {
     }
 }
 
+/// A plain Python value's canonical graph: one node a distinct object, so what is shared or cyclic
+/// in the value is in the graph.
+struct PlainGraph<'py> {
+    arena: CanonArena,
+    /// The node of each object met, by address (each is held by the container it was met in).
+    nodes: HashMap<usize, NodeId>,
+    /// The containers whose children are still to be read.
+    pending: Vec<(NodeId, Bound<'py, PyAny>)>,
+}
+
+impl<'py> PlainGraph<'py> {
+    fn node(&mut self, value: Bound<'py, PyAny>) -> PyResult<NodeId> {
+        if let Some(&node) = self.nodes.get(&(value.as_ptr() as usize)) {
+            return Ok(node);
+        }
+        let mut alloc = |kind, payload: &[u8]| self.arena.alloc_node(kind, payload).map_err(val_err);
+        let (node, container) = if value.is_none() {
+            (alloc(NodeKind::Null, b"")?, false)
+        } else if let Ok(v) = value.downcast_exact::<PyBool>() {
+            (alloc(NodeKind::Bool, &[u8::from(v.is_true())])?, false)
+        } else if value.is_exact_instance_of::<PyInt>() {
+            // Hexadecimal: Python bounds how long a decimal one it writes.
+            let digits = value.call_method1("__format__", ("x",))?;
+            (alloc(NodeKind::Int, digits.extract::<PyBackedStr>()?.as_bytes())?, false)
+        } else if let Ok(v) = value.downcast_exact::<PyFloat>() {
+            let v = v.value();
+            // Python tells no NaN from another.
+            let bits = if v.is_nan() { f64::NAN } else { v }.to_bits();
+            (alloc(NodeKind::FloatBits, &bits.to_le_bytes())?, false)
+        } else if let Ok(v) = value.downcast_exact::<PyString>() {
+            (alloc(NodeKind::Str, v.to_str()?.as_bytes())?, false)
+        } else if let Ok(v) = value.downcast_exact::<PyBytes>() {
+            (alloc(NodeKind::Bytes, v.as_bytes())?, false)
+        } else if value.is_exact_instance_of::<PyList>() {
+            (alloc(NodeKind::Sequence, b"list")?, true)
+        } else if value.is_exact_instance_of::<PyTuple>() {
+            (alloc(NodeKind::Sequence, b"tuple")?, true)
+        } else if value.is_exact_instance_of::<PySet>() {
+            (alloc(NodeKind::UnorderedSet, b"set")?, true)
+        } else if value.is_exact_instance_of::<PyFrozenSet>() {
+            (alloc(NodeKind::UnorderedSet, b"frozenset")?, true)
+        } else if value.is_exact_instance_of::<PyDict>() {
+            (alloc(NodeKind::UnorderedMap, b"dict")?, true)
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "canonical_key takes None, bool, int, float, str, bytes, list, tuple, set, frozenset \
+                 and dict, each exactly, not {}",
+                value.get_type().fully_qualified_name()?
+            )));
+        };
+        self.nodes.insert(value.as_ptr() as usize, node);
+        if container {
+            self.pending.push((node, value));
+        }
+        Ok(node)
+    }
+
+    /// The graph of `value` and its node.
+    fn of(value: Bound<'py, PyAny>) -> PyResult<(CanonArena, NodeId)> {
+        let mut graph = Self {
+            arena: CanonArena::new(),
+            nodes: HashMap::new(),
+            pending: Vec::new(),
+        };
+        let root = graph.node(value)?;
+        while let Some((node, container)) = graph.pending.pop() {
+            let mut children = Vec::with_capacity(container.len()?);
+            if let Ok(dict) = container.downcast_exact::<PyDict>() {
+                for (key, value) in dict {
+                    let pair = [graph.node(key)?, graph.node(value)?];
+                    let entry = graph
+                        .arena
+                        .alloc_node(NodeKind::MapEntry, b"")
+                        .map_err(val_err)?;
+                    graph.arena.set_children(entry, &pair).map_err(val_err)?;
+                    children.push(entry);
+                }
+            } else {
+                for item in container.try_iter()? {
+                    children.push(graph.node(item?)?);
+                }
+            }
+            graph.arena.set_children(node, &children).map_err(val_err)?;
+        }
+        Ok((graph.arena, root))
+    }
+}
+
+/// The canonical key of a plain Python value under `domain`: equal for values of one structure in
+/// any process, whatever order their dicts and sets hold, and different where a type, a value, an
+/// order, or what is one object in a cycle differs.
+#[pyfunction]
+fn canonical_key(domain: &str, value: Bound<'_, PyAny>) -> PyResult<String> {
+    let (arena, root) = PlainGraph::of(value)?;
+    Ok(ConfigKey::derive(domain, &arena, root)
+        .map_err(val_err)?
+        .to_hex())
+}
+
 /// Computes a length-delimited BLAKE3 digest over an array header (`dtype`, `shape`) + raw C-order bytes.
 #[pyfunction]
 fn blake3_array_fingerprint(dtype_name: &str, shape: Vec<i64>, raw_bytes: &[u8]) -> String {
@@ -273,18 +363,14 @@ fn derive_program_binding_key(
     compiler_options: Vec<(String, String)>,
     hoisted_constant_digests: Vec<String>,
 ) -> PyResult<String> {
-    let arg_refs = str_refs(&arg_types);
-    let untold_refs = str_pairs(&untold_attrs);
-    let opt_refs = str_pairs(&compiler_options);
-    let const_refs = str_refs(&hoisted_constant_digests);
     let recipe = ProgramBindingRecipe {
         program_text_digest,
         in_tree_digest,
         out_tree_digest,
-        arg_types: &arg_refs,
-        untold_attrs: &untold_refs,
-        compiler_options: &opt_refs,
-        hoisted_constant_digests: &const_refs,
+        arg_types: &arg_types,
+        untold_attrs: &untold_attrs,
+        compiler_options: &compiler_options,
+        hoisted_constant_digests: &hoisted_constant_digests,
     };
     Ok(ProgramBindingKey::derive(&recipe)
         .map_err(val_err)?
@@ -321,19 +407,15 @@ fn derive_rung_program_key(
     allocator_env: Vec<(String, String)>,
     remat_policy: &str,
 ) -> PyResult<String> {
-    let code_refs = str_refs(&code_digests);
-    let mesh_refs = mesh_pairs(&mesh_shape);
-    let rt_refs = str_pairs(&runtime_versions);
-    let alloc_refs = str_pairs(&allocator_env);
     let recipe = RungProgramRecipe {
         record_version,
         traced_digest,
-        code_digests: &code_refs,
+        code_digests: &code_digests,
         splits: &splits,
-        mesh_shape: &mesh_refs,
+        mesh_shape: &mesh_shape,
         target_key,
-        runtime_versions: &rt_refs,
-        allocator_env: &alloc_refs,
+        runtime_versions: &runtime_versions,
+        allocator_env: &allocator_env,
         remat_policy,
     };
     Ok(RungProgramKey::derive(&recipe).map_err(val_err)?.to_hex())
@@ -347,12 +429,10 @@ fn derive_rung_record_key(
     xla_flags: Vec<String>,
 ) -> PyResult<String> {
     let program = RungProgramKey(parse_hash32(rung_program_hex)?);
-    let lim_refs = str_refs(&device_limits);
-    let flag_refs = str_refs(&xla_flags);
     let recipe = RungRecordRecipe {
         program,
-        device_limits: &lim_refs,
-        xla_flags: &flag_refs,
+        device_limits: &device_limits,
+        xla_flags: &xla_flags,
     };
     Ok(RungRecordKey::derive(&recipe).to_hex())
 }
@@ -379,22 +459,20 @@ fn derive_ahead_artifact_key(
     topology_digest: Option<&str>,
     xla_flags: Vec<String>,
 ) -> PyResult<String> {
-    let mesh_refs = mesh_pairs(&mesh_shape);
     let program = ProgramBindingKey(parse_hash32(program_binding_hex)?);
     let kernel_bundle_digest = match kernel_bundle_digest_hex {
         Some(hex) => Some(parse_hash32(hex)?),
         None => None,
     };
-    let flag_refs = str_refs(&xla_flags);
     let recipe = AheadArtifactRecipe {
         generation,
         device_count,
-        mesh_shape: &mesh_refs,
+        mesh_shape: &mesh_shape,
         build_target_digest,
         program,
         kernel_bundle_digest,
         topology_digest,
-        xla_flags: &flag_refs,
+        xla_flags: &xla_flags,
     };
     Ok(AheadArtifactKey::derive(&recipe)
         .map_err(val_err)?
@@ -417,6 +495,7 @@ pub fn register_canon(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NODE_KINDS", Py::new(m.py(), PyCanonNodeKinds)?)?;
     m.add_class::<CanonSession>()?;
 
+    m.add_function(wrap_pyfunction!(canonical_key, m)?)?;
     m.add_function(wrap_pyfunction!(blake3_array_fingerprint, m)?)?;
     m.add_function(wrap_pyfunction!(blake3_domain_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(blake3_file, m)?)?;

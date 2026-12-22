@@ -32,3 +32,7 @@ def alloc.vec.Vec.reserve {T : Type} (_A : Type) (v : alloc.vec.Vec T) (_additio
 /-- `Vec::clear`: no elements. -/
 def alloc.vec.Vec.clear {T : Type} (_A : Type) (_v : alloc.vec.Vec T) : Result (alloc.vec.Vec T) :=
   ok (alloc.vec.Vec.new T)
+
+/-- `str::as_bytes`: `Str` in Aeneas is already its UTF-8 `Slice Std.U8`. -/
+def core.str.Str.as_bytes (s : Str) : Result (Slice Std.U8) :=
+  ok s
