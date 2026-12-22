@@ -1963,6 +1963,13 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.wrapping_shl(y) as u64);
         }
+        "shf.r.clamp.b32" => {
+            let low = st.get(&a[1], t, cx, cy, nx) as u32;
+            let high = st.get(&a[2], t, cx, cy, nx) as u32;
+            let by = (st.get(&a[3], t, cx, cy, nx) as u32).min(32);
+            let pair = u64::from(high) << 32 | u64::from(low);
+            st.set(&a[0], u64::from((pair >> by) as u32));
+        }
         "shr.u32" => {
             let x = st.get(&a[1], t, cx, cy, nx) as u32;
             let y = st.get(&a[2], t, cx, cy, nx) as u32;

@@ -19,6 +19,7 @@ pub mod persistent;
 pub mod plan;
 pub mod ring;
 pub mod specialized;
+pub(crate) mod staging;
 
 pub use gemv::{
     SplitKGemvSpec, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_merge_ptx_with_facts,
@@ -728,7 +729,8 @@ fn build_blackwell_tcgen05_kernel(
             }
         }
     };
-    emit_split_ring(&mut body, ring, bars, &load, &product);
+    let staging = staging::Staging::new(spec.dtype, spec.tile_k, "%r_kt", None, 0);
+    emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
     body.push("L_K_DONE:".into());
     body.push("tcgen05.fence::after_thread_sync;".into());

@@ -4,6 +4,7 @@
 //! - [`emit_split_ring`]: one thread loads, a thread of another warp multiplies, and the block waits for the
 //!   last product. The loader waits only for the product that frees its stage, the multiplier only for its
 //!   operands, so loads and `tcgen05` products both overlap.
+//! - [`emit_producer`]: the loading half of the same on Hopper, where a warpgroup of its own loads.
 //! - [`emit_shared_ring`]: all threads load and multiply (`mma.sync`, or `cp.async` operands). The first
 //!   stages are loaded before the loop, and each step refills the stage it used.
 //! - [`emit_overlapped_ring`]: all threads copy, and each step has two dependent `tcgen05` products. The first
@@ -14,6 +15,7 @@
 
 use crate::codegen::gemm::epilogue::{emit_slot_release, emit_tmem_barrier};
 use crate::codegen::gemm::plan::GemmLaunchPlan;
+use crate::codegen::gemm::staging::{FETCH_LANES, Staging};
 use crate::codegen::ir::{PtxRegDecl, PtxType};
 
 /// A ring of operand stages at the start of shared memory.
@@ -157,13 +159,47 @@ impl StepRing<'_> {
     }
 }
 
+/// Emits the loop of the threads that put a step's rows in their place, once they have come, from
+/// `%r_sg_tid` 0 on. A stage's barrier is the one at `loaded`, and the loop leaves through `exit`.
+fn emit_settler(body: &mut Vec<String>, ring: StepRing<'_>, staging: &Staging<'_>, loaded: &str, exit: &str) {
+    body.push("mov.u32 %r_stage, 0;".into());
+    body.push("mov.u32 %r_sg_par, 0;".into());
+    body.push("mov.u32 %r_kidx, 0;".into());
+    body.push("L_SETTLER_STEP:".into());
+    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
+    body.push(format!("@%p_kdone bra {exit};"));
+    ring.emit_stage_address(body);
+    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+    body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
+    emit_spin(body, "L_SPIN_FETCHED", "%r_sg_bar", "%r_sg_par");
+    // The tensor cores have read this stage; what follows writes it.
+    body.push("fence.proxy.async.shared::cta;".into());
+    staging.emit_settle(body, "%r_sbase", "%r_sg_tid");
+    body.push(format!("add.u32 %r_sg_bar, {loaded}, %r_boff;"));
+    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_sg_bar];".into());
+    body.push("add.u32 %r_stage, %r_stage, 1;".into());
+    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));
+    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+    body.push("@%p_wrap xor.b32 %r_sg_par, %r_sg_par, 1;".into());
+    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+    body.push("bra L_SETTLER_STEP;".into());
+}
+
+/// Starts fetching step `step`'s rows to the current stage, in the lanes of warp 0.
+fn emit_fetch(body: &mut Vec<String>, staging: &Staging<'_>, step: &str) {
+    body.push("add.u32 %r_sg_bar, %r_raw_bars, %r_boff;".into());
+    staging.emit_fetch(body, step, ("0", "0"), "%r_sbase", "%r_tid", "%r_sg_bar");
+}
+
 /// Emits a `tcgen05` step loop with the loads on thread 0 and the products on thread 32. `product` issues
 /// the products of step `%r_kidx` from stage `%r_sbase`; the loop commits them. Past it, the whole block
-/// has seen the last product finish.
+/// has seen the last product finish. Where TMA cannot load the operands, `staging` has them all: warp 0 fetches
+/// their rows in place of `load`, and warps 2 and 3 put them in their place.
 pub(crate) fn emit_split_ring(
     body: &mut Vec<String>,
     ring: StepRing<'_>,
     bars: SplitBarriers<'_>,
+    staging: &Staging<'_>,
     load: EmitLoad<'_>,
     product: &dyn Fn(&mut Vec<String>),
 ) {
@@ -179,9 +215,19 @@ pub(crate) fn emit_split_ring(
         body.push("mov.u32 %r_kidx, 0;".into());
     };
     body.push("setp.eq.u32 %p_ring_mma, %r_tid, 32;".into());
-    body.push("@%p_t0 bra L_LOADER;".into());
-    body.push("@%p_ring_mma bra L_MULTIPLIER;".into());
-    body.push("bra L_RING_JOIN;".into());
+    if staging.is_empty() {
+        body.push("@%p_t0 bra L_LOADER;".into());
+        body.push("@%p_ring_mma bra L_MULTIPLIER;".into());
+        body.push("bra L_RING_JOIN;".into());
+    } else {
+        body.push(format!("setp.lt.u32 %p_ring_skip, %r_tid, {FETCH_LANES};"));
+        body.push("@%p_ring_skip bra L_LOADER;".into());
+        body.push("@%p_ring_mma bra L_MULTIPLIER;".into());
+        body.push("setp.lt.u32 %p_ring_skip, %r_tid, 64;".into());
+        body.push("@%p_ring_skip bra L_RING_JOIN;".into());
+        body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
+        emit_settler(body, ring, staging, bars.loaded, "L_RING_JOIN");
+    }
 
     body.push("L_LOADER:".into());
     // The first lap waits for no product, and the second for the products of phase 0.
@@ -194,7 +240,11 @@ pub(crate) fn emit_split_ring(
     body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
     emit_spin(body, "L_SPIN_FREE", "%r_mma_bar", "%r_par");
     body.push("L_STAGE_FREE:".into());
-    load(body, "%r_kidx", "");
+    if staging.is_empty() {
+        load(body, "%r_kidx", "");
+    } else {
+        emit_fetch(body, staging, "%r_kidx");
+    }
     ring.emit_next_step(body);
     body.push("bra L_LOAD_LOOP;".into());
 
@@ -235,6 +285,56 @@ pub(crate) fn emit_split_ring(
     body.push("L_RING_JOIN:".into());
     body.push("bar.warp.sync 0xffffffff;".into());
     emit_spin(body, "L_SPIN_DONE", bars.done, "0");
+}
+
+/// Emits what the producer warpgroup of a Hopper kernel that runs one tile does: thread 0 issues the TMA loads of
+/// each step with `load`, to stage `%r_sbase` and barrier `%r_fbar`, as the consumers free the stages. Where TMA
+/// cannot load the operands, `staging` has them all: warp 0 fetches their rows, and warps 2 and 3 put them in
+/// their place. Threads that are done leave through `L_PROD_EXIT`.
+pub(crate) fn emit_producer(
+    body: &mut Vec<String>,
+    ring: StepRing<'_>,
+    staging: &Staging<'_>,
+    load: EmitLoad<'_>,
+) {
+    if staging.is_empty() {
+        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+    } else {
+        body.push(format!("setp.lt.u32 %p_wrap, %r_tid, {FETCH_LANES};"));
+        body.push("@%p_wrap bra L_PROD;".into());
+        body.push("setp.lt.u32 %p_wrap, %r_tid, 64;".into());
+        body.push("@%p_wrap bra L_PROD_EXIT;".into());
+        body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
+        emit_settler(body, ring, staging, "%r_full_bars", "L_PROD_EXIT");
+        body.push("L_PROD:".into());
+    }
+    body.push("mov.u32 %r_stage, 0;".into());
+    body.push("mov.u32 %r_epar, 0;".into());
+    body.push("mov.u32 %r_kidx, 0;".into());
+    body.push("L_PROD_K:".into());
+    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
+    body.push("@%p_kdone bra L_PROD_EXIT;".into());
+    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+    body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
+    body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
+    body.push(format!("setp.lt.u32 %p_pre, %r_kidx, {};", ring.stages));
+    body.push("@%p_pre bra L_STAGE_FREE;".into());
+    emit_spin(body, "L_SPIN_EMPTY", "%r_ebar", "%r_epar");
+    body.push("L_STAGE_FREE:".into());
+    ring.emit_stage_address(body);
+    if staging.is_empty() {
+        load(body, "%r_kidx", "");
+    } else {
+        emit_fetch(body, staging, "%r_kidx");
+    }
+    body.push("add.u32 %r_stage, %r_stage, 1;".into());
+    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));
+    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+    body.push(format!("setp.ge.u32 %p_not_pre, %r_kidx, {};", ring.stages));
+    body.push("and.pred %p_flip, %p_wrap, %p_not_pre;".into());
+    body.push("@%p_flip xor.b32 %r_epar, %r_epar, 1;".into());
+    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+    body.push("bra L_PROD_K;".into());
 }
 
 /// Emits a step loop all threads run. `step` multiplies step `%r_kidx` from stage `%r_sbase` and must have
