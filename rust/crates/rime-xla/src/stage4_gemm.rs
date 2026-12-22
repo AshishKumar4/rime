@@ -2178,6 +2178,32 @@ mod tests {
         assert!(tgmm_bf16.entry_symbol.contains("rime_tgmm_bf16_bf16_sp1_gath"));
         assert!(tgmm_bf16.zeroed_output_indices.is_empty());
 
+        // Skinny BLOCK_M=16 weight-only MXFP8 grouped_gmm (`scale_mode="mxfp8_w"`).
+        let (wmx_plan, wmx) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[32, 256], false),
+                tensor(Dtype::F8E4M3Fn, &[8, 256, 256], false),
+                tensor(Dtype::S32, &[9], false),
+                tensor(Dtype::U8, &[8, 256, 8], false),
+                tensor(Dtype::S32, &[32], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[32, 128], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("mxfp8_w".into())),
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                ("round_pre_act".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert!(wmx.entry_symbol.contains("rime_gmm_bf16_bf16_swiglu_gath_mxfp8_w_rpa_16x64x64"));
+        assert_eq!(
+            Stage4GemmPlan::decode(&wmx_plan.backend_config).unwrap().encode().unwrap(),
+            wmx_plan.backend_config
+        );
+
         // Previously declined small-tile shapes (`2048x256x12 g=1`, `384x512x768 g=3`) are now
         // natively admitted with `[G, N, K]` F32 outputs via in-kernel Split-K reduction.
         for (m_tok, n_dim, k_dim, groups) in [(2048u64, 256u64, 12u64, 1u64), (384, 512, 768, 3)] {

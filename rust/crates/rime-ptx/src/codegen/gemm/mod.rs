@@ -7647,7 +7647,7 @@ mod tests {
                 kind: GemmKernelKind::GroupedGmm,
                 dtype: MmaDType::Bf16,
                 output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::BiasAdd,
+                epilogue: GemmEpilogue::Bias,
                 scale_mode: GemmScaleMode::WeightOnlyMxFp8,
                 gather_mode: GemmGatherMode::GatheredRows,
                 m: m_out as u32,

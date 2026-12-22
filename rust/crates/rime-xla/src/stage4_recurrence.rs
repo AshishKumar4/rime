@@ -8,6 +8,9 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::recurrence::step::{
+    ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx_with_facts,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx_with_facts,
@@ -32,6 +35,7 @@ pub const MAGIC_STAGE4_RECURRENCE_PLAN: &[u8; 4] = b"RXR4";
 
 pub const COMPOSITE_RECURRENCE_STEP: &str = "rime.recurrence_step";
 pub const COMPOSITE_RECURRENCE_STEP_POOL: &str = "rime.recurrence_step_pool";
+pub const COMPOSITE_RECURRENCE_STEP_STAGED: &str = "rime.recurrence_step_staged";
 pub const COMPOSITE_RECURRENCE_BWD: &str = "rime.recurrence_bwd";
 pub const COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH: &str = "rime.recurrence_chunk_bwd_dq_dh";
 pub const COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY: &str = "rime.recurrence_chunk_bwd_wy_key";
@@ -44,6 +48,7 @@ pub fn is_stage4_recurrence_composite(composite_name: &str) -> bool {
         composite_name,
         COMPOSITE_RECURRENCE_STEP
             | COMPOSITE_RECURRENCE_STEP_POOL
+            | COMPOSITE_RECURRENCE_STEP_STAGED
             | COMPOSITE_RECURRENCE_BWD
             | COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH
             | COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY
@@ -62,6 +67,7 @@ pub enum Stage4RecurrenceKind {
     RecurrentStepPool,
     ChunkBwdDqDh,
     ChunkBwdWyKey,
+    RecurrentStepStaged,
 }
 
 impl Stage4RecurrenceKind {
@@ -74,6 +80,7 @@ impl Stage4RecurrenceKind {
             Self::RecurrentStepPool => RecurrenceKernelKind::RecurrentStepPool,
             Self::ChunkBwdDqDh => RecurrenceKernelKind::ChunkBwdDqDh,
             Self::ChunkBwdWyKey => RecurrenceKernelKind::ChunkBwdWyKey,
+            Self::RecurrentStepStaged => RecurrenceKernelKind::RecurrentStepStaged,
         }
     }
 
@@ -86,6 +93,7 @@ impl Stage4RecurrenceKind {
             Self::RecurrentStepPool => COMPOSITE_RECURRENCE_STEP_POOL,
             Self::ChunkBwdDqDh => COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
             Self::ChunkBwdWyKey => COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+            Self::RecurrentStepStaged => COMPOSITE_RECURRENCE_STEP_STAGED,
         }
     }
 
@@ -98,6 +106,7 @@ impl Stage4RecurrenceKind {
             Self::RecurrentStepPool => 4,
             Self::ChunkBwdDqDh => 5,
             Self::ChunkBwdWyKey => 6,
+            Self::RecurrentStepStaged => 7,
         }
     }
 
@@ -110,10 +119,45 @@ impl Stage4RecurrenceKind {
             4 => Ok(Self::RecurrentStepPool),
             5 => Ok(Self::ChunkBwdDqDh),
             6 => Ok(Self::ChunkBwdWyKey),
+            7 => Ok(Self::RecurrentStepStaged),
             other => Err(XlaError::Wire(format!(
                 "unknown Stage4RecurrenceKind tag {other}"
             ))),
         }
+    }
+}
+
+/// Extra fields carried exclusively by `Stage4RecurrenceKind::RecurrentStepStaged`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedStepExtra {
+    pub state_dtype: ReductionIoDType,
+    pub hist_dtype: ReductionIoDType,
+    pub key_heads: u32,
+    pub conv_order: ConvChannelOrder,
+    pub has_active: bool,
+    pub qk_l2norm: bool,
+    pub q_scale_bits: u32,
+    pub has_gated_rmsnorm: bool,
+    pub gate_first: bool,
+    pub norm_eps_bits: u32,
+    pub norm_round_in: bool,
+    pub stochastic_bf16_state: bool,
+}
+
+fn conv_order_to_u8(order: ConvChannelOrder) -> u8 {
+    match order {
+        ConvChannelOrder::Qkv => 0,
+        ConvChannelOrder::Vqk => 1,
+        ConvChannelOrder::Kqv => 2,
+    }
+}
+
+fn conv_order_from_u8(tag: u8) -> Result<ConvChannelOrder, XlaError> {
+    match tag {
+        0 => Ok(ConvChannelOrder::Qkv),
+        1 => Ok(ConvChannelOrder::Vqk),
+        2 => Ok(ConvChannelOrder::Kqv),
+        other => Err(XlaError::Wire(format!("unknown ConvChannelOrder tag {other}"))),
     }
 }
 
@@ -143,6 +187,7 @@ pub struct Stage4RecurrencePlan {
     pub requested_value_block: u32,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
+    pub staged: Option<StagedStepExtra>,
 }
 
 impl Stage4RecurrencePlan {
@@ -221,6 +266,22 @@ impl Stage4RecurrencePlan {
                     return Err("invalid ChunkBwdWyKey plan invariants".into());
                 }
             }
+            Stage4RecurrenceKind::RecurrentStepStaged => {
+                let Some(st) = self.staged else {
+                    return Err("RecurrentStepStaged plan missing staged metadata".into());
+                };
+                if self.num_heads == 0
+                    || self.key_dim == 0
+                    || st.key_heads == 0
+                    || !self.num_heads.is_multiple_of(st.key_heads)
+                    || !self.has_state_in
+                    || !self.has_state_out
+                    || self.conv_width == 1
+                    || (self.conv_width == 0 && (self.has_silu || self.has_bias))
+                {
+                    return Err("invalid RecurrentStepStaged plan invariants".into());
+                }
+            }
             Stage4RecurrenceKind::DepthwiseConv1dFwd
             | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
                 if self.num_heads != 1
@@ -287,6 +348,31 @@ impl Stage4RecurrencePlan {
                 },
                 facts,
             ),
+            Stage4RecurrenceKind::RecurrentStepStaged => {
+                let st = self.staged.ok_or_else(|| {
+                    EmitError::Internal("RecurrentStepStaged plan missing staged metadata".into())
+                })?;
+                emit_recurrence_step_staged_ptx_with_facts(
+                    RecurrenceStagedStepSpec {
+                        target_sm: self.target_sm,
+                        io_dtype: self.io_dtype,
+                        state_dtype: st.state_dtype,
+                        hist_dtype: st.hist_dtype,
+                        req,
+                        key_heads: st.key_heads,
+                        conv_order: st.conv_order,
+                        has_active: st.has_active,
+                        qk_l2norm: st.qk_l2norm,
+                        q_scale_bits: st.q_scale_bits,
+                        has_gated_rmsnorm: st.has_gated_rmsnorm,
+                        gate_first: st.gate_first,
+                        norm_eps_bits: st.norm_eps_bits,
+                        norm_round_in: st.norm_round_in,
+                        stochastic_bf16_state: st.stochastic_bf16_state,
+                    },
+                    facts,
+                )
+            }
             Stage4RecurrenceKind::RecurrentBackward => emit_recurrence_bwd_ptx_with_facts(
                 RecurrenceStepSpec {
                     target_sm: self.target_sm,
@@ -362,6 +448,23 @@ impl Stage4RecurrencePlan {
         ) {
             out.extend_from_slice(&self.requested_chunk_size.to_le_bytes());
             out.extend_from_slice(&self.requested_value_block.to_le_bytes());
+        } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
+            let st = self.staged.ok_or_else(|| {
+                XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
+            })?;
+            out.push(io_dtype_to_u8(st.state_dtype));
+            out.push(io_dtype_to_u8(st.hist_dtype));
+            out.extend_from_slice(&st.key_heads.to_le_bytes());
+            out.push(conv_order_to_u8(st.conv_order));
+            let flags = u8::from(st.has_active)
+                | (u8::from(st.qk_l2norm) << 1)
+                | (u8::from(st.has_gated_rmsnorm) << 2)
+                | (u8::from(st.gate_first) << 3)
+                | (u8::from(st.norm_round_in) << 4)
+                | (u8::from(st.stochastic_bf16_state) << 5);
+            out.push(flags);
+            out.extend_from_slice(&st.q_scale_bits.to_le_bytes());
+            out.extend_from_slice(&st.norm_eps_bits.to_le_bytes());
         }
         Ok(out)
     }
@@ -390,13 +493,44 @@ impl Stage4RecurrencePlan {
         let uses_pdl = cur.read_bool()?;
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let (requested_chunk_size, requested_value_block) = if matches!(
+        let (requested_chunk_size, requested_value_block, staged) = if matches!(
             kind,
             Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
         ) {
-            (cur.read_u32()?, cur.read_u32()?)
+            (cur.read_u32()?, cur.read_u32()?, None)
+        } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
+            let state_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+            let hist_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+            let key_heads = cur.read_u32()?;
+            let conv_order = conv_order_from_u8(cur.read_u8()?)?;
+            let flags = cur.read_u8()?;
+            if (flags & !0x3F) != 0 {
+                return Err(XlaError::Wire(format!(
+                    "unknown RecurrentStepStaged flag bits {flags:#x}"
+                )));
+            }
+            let q_scale_bits = cur.read_u32()?;
+            let norm_eps_bits = cur.read_u32()?;
+            (
+                0,
+                0,
+                Some(StagedStepExtra {
+                    state_dtype,
+                    hist_dtype,
+                    key_heads,
+                    conv_order,
+                    has_active: (flags & 1) != 0,
+                    qk_l2norm: (flags & 2) != 0,
+                    q_scale_bits,
+                    has_gated_rmsnorm: (flags & 4) != 0,
+                    gate_first: (flags & 8) != 0,
+                    norm_eps_bits,
+                    norm_round_in: (flags & 16) != 0,
+                    stochastic_bf16_state: (flags & 32) != 0,
+                }),
+            )
         } else {
-            (0, 0)
+            (0, 0, None)
         };
         cur.finish()?;
         let plan = Self {
@@ -422,6 +556,7 @@ impl Stage4RecurrencePlan {
             requested_value_block,
             max_smem_bytes,
             sm_count,
+            staged,
         };
         plan.validate_self().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -436,6 +571,7 @@ fn build_recurrence_plan(
     let kind = match req.composite_name.as_str() {
         COMPOSITE_RECURRENCE_STEP => Stage4RecurrenceKind::RecurrentStep,
         COMPOSITE_RECURRENCE_STEP_POOL => Stage4RecurrenceKind::RecurrentStepPool,
+        COMPOSITE_RECURRENCE_STEP_STAGED => Stage4RecurrenceKind::RecurrentStepStaged,
         COMPOSITE_RECURRENCE_BWD => Stage4RecurrenceKind::RecurrentBackward,
         COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH => Stage4RecurrenceKind::ChunkBwdDqDh,
         COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY => Stage4RecurrenceKind::ChunkBwdWyKey,
@@ -528,6 +664,133 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                staged: None,
+            }
+        }
+        Stage4RecurrenceKind::RecurrentStepStaged => {
+            let decay = match parse_recurrence_decay_attr(attrs.take_req_str("decay")?) {
+                Ok(d) => d,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let delta_rule = attrs.take_req_bool("delta_rule")?;
+            let conv_width = attrs.take_u32("conv_width", 0)?;
+            let has_conv = conv_width >= 2;
+            if conv_width == 1 {
+                return Ok(Err("rime.recurrence_step_staged conv_width cannot be 1".into()));
+            }
+            let has_bias = attrs.take_bool("has_bias", false)?;
+            let has_silu = attrs.take_bool("has_silu", false)?;
+            let has_skip = attrs.take_bool("has_skip", false)?;
+            let has_active = attrs.take_bool("has_active", false)?;
+            let qk_l2norm = attrs.take_bool("qk_l2norm", false)?;
+            let q_scale = attrs.take_f32("q_scale", 1.0)?;
+            let q_scale_bits = if q_scale == 1.0 { 0u32 } else { q_scale.to_bits() };
+            let has_gated_rmsnorm = attrs.take_bool("has_gated_rmsnorm", false)?;
+            let gate_first = attrs.take_bool("gate_first", false)?;
+            let norm_eps_bits = attrs.take_f32("norm_eps", 1e-6)?.to_bits();
+            let norm_round_in = attrs.take_bool("norm_round_in", false)?;
+            let stochastic_bf16_state = attrs.take_bool("stochastic_bf16_state", false)?;
+            let conv_order = match attrs.take_str("conv_order")? {
+                Some(s) => match ConvChannelOrder::from_str_name(s) {
+                    Ok(o) => o,
+                    Err(reason) => return Ok(Err(reason)),
+                },
+                None => ConvChannelOrder::Vqk,
+            };
+            let key_heads_attr = attrs.take_u32("key_heads", 0)?;
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
+            let state_idx = if has_conv {
+                3usize + usize::from(has_bias)
+            } else {
+                3usize
+            };
+            let Some(st_op) = req.operands.get(state_idx) else {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: format!(
+                        "rime.recurrence_step_staged missing state_in operand at index {state_idx}"
+                    ),
+                });
+            };
+            if st_op.dims.len() != 4 || req.operands[0].dims.len() < 3 {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "rime.recurrence_step_staged requires rank-4 state_in [B,Hv,Dk,Dv]".into(),
+                });
+            }
+            let Some(state_dtype) = wire_dtype_to_io_dtype(st_op.dtype) else {
+                return Ok(Err("unsupported state_in dtype for rime.recurrence_step_staged".into()));
+            };
+            let hist_dtype = if has_conv {
+                let Some(hd) = req.operands.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype))
+                else {
+                    return Ok(Err("unsupported held_in dtype for rime.recurrence_step_staged".into()));
+                };
+                hd
+            } else {
+                io_dtype
+            };
+            let (Ok(batch), Ok(seq_len), Ok(num_heads), Ok(key_dim), Ok(value_dim)) = (
+                positive_u32_dim(req.operands[0].dims[0], "batch"),
+                positive_u32_dim(req.operands[0].dims[1], "seq_len"),
+                positive_u32_dim(st_op.dims[1], "num_heads"),
+                positive_u32_dim(st_op.dims[2], "key_dim"),
+                positive_u32_dim(st_op.dims[3], "value_dim"),
+            ) else {
+                return Ok(Err("rime.recurrence_step_staged dimensions exceed u32 or are zero".into()));
+            };
+            let key_heads = if has_conv {
+                if key_heads_attr == 0 { num_heads } else { key_heads_attr }
+            } else if req.operands[0].dims.len() == 4 {
+                let Ok(hk) = positive_u32_dim(req.operands[0].dims[2], "key_heads") else {
+                    return Ok(Err("invalid key_heads dim".into()));
+                };
+                hk
+            } else {
+                return Err(XlaError::InvalidContract {
+                    composite: req.composite_name.clone(),
+                    detail: "rime.recurrence_step_staged without conv requires rank-4 Q [B,S,Hk,Dk]".into(),
+                });
+            };
+            Stage4RecurrencePlan {
+                target_sm,
+                kind,
+                io_dtype,
+                decay,
+                delta_rule,
+                batch,
+                seq_len,
+                num_heads,
+                key_dim,
+                value_dim,
+                conv_width,
+                has_skip,
+                has_state_in: true,
+                has_state_out: true,
+                has_silu,
+                has_bias,
+                accurate,
+                uses_pdl,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+                max_smem_bytes: req.target.smem_per_block_optin,
+                sm_count: req.target.sm_count,
+                staged: Some(StagedStepExtra {
+                    state_dtype,
+                    hist_dtype,
+                    key_heads,
+                    conv_order,
+                    has_active,
+                    qk_l2norm,
+                    q_scale_bits,
+                    has_gated_rmsnorm,
+                    gate_first,
+                    norm_eps_bits,
+                    norm_round_in,
+                    stochastic_bf16_state,
+                }),
             }
         }
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
@@ -595,6 +858,7 @@ fn build_recurrence_plan(
                 requested_value_block,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                staged: None,
             }
         }
         Stage4RecurrenceKind::RecurrentBackward => {
@@ -689,6 +953,7 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                staged: None,
             }
         }
         Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
@@ -752,6 +1017,7 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
+                staged: None,
             }
         }
     };
@@ -1306,5 +1572,52 @@ mod tests {
         let mut raw_pool = pool_plan.backend_config.clone();
         raw_pool[39] = 0;
         assert!(Stage4RecurrencePlan::decode(&raw_pool).is_err());
+
+        // 4. Single-launch multi-token speculative GDN verify (`rime.recurrence_step_staged`).
+        let staged_c = 2 * 2 * 128 + 4 * 128;
+        let staged_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_STEP_STAGED.into(),
+            composite_version: 1,
+            target: b300(),
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, staged_c]), // token [B, S, C]
+                tensor(Dtype::Bf16, &[2, 3, staged_c]), // held_in [B, K-1, C]
+                tensor(Dtype::Bf16, &[staged_c, 4]),    // taps [C, K]
+                tensor(Dtype::Bf16, &[staged_c]),       // conv_bias [C]
+                tensor(Dtype::Bf16, &[2, 4, 128, 128]), // state_in [B, Hv, Dk, Dv]
+                tensor(Dtype::F32, &[2, 4, 4]),         // log_g [B, S, Hv]
+                tensor(Dtype::F32, &[2, 4, 4]),         // beta [B, S, Hv]
+                tensor(Dtype::S32, &[2, 4]),            // active [B, S]
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),   // z [B, S, Hv, Dv]
+                tensor(Dtype::Bf16, &[128]),            // out_weight [Dv]
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4, 4, 128]),      // out [B, S, Hv, Dv]
+                tensor(Dtype::Bf16, &[4, 2, 4, 128, 128]), // state_out [S, B, Hv, Dk, Dv]
+                tensor(Dtype::Bf16, &[4, 2, 3, staged_c]), // held_out [S, B, K-1, C]
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+                ("conv_width".into(), AttrValue::I64(4)),
+                ("conv_order".into(), AttrValue::Str("vqk".into())),
+                ("key_heads".into(), AttrValue::I64(2)),
+                ("has_bias".into(), AttrValue::Bool(true)),
+                ("has_silu".into(), AttrValue::Bool(true)),
+                ("has_active".into(), AttrValue::Bool(true)),
+                ("qk_l2norm".into(), AttrValue::Bool(true)),
+                ("has_gated_rmsnorm".into(), AttrValue::Bool(true)),
+                ("stochastic_bf16_state".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(staged_plan) = plan_region(&staged_req).unwrap() else {
+            panic!("rime.recurrence_step_staged must be accepted");
+        };
+        let decoded_staged = Stage4RecurrencePlan::decode(&staged_plan.backend_config).unwrap();
+        assert_eq!(decoded_staged.encode().unwrap(), staged_plan.backend_config);
+        let staged_compiled = compile_planned(&staged_req, &staged_plan);
+        assert!(staged_compiled.entry_symbol.contains("rime_rec_staged_bf16_stbf16"));
+        assert_eq!(staged_compiled.grid_dims, [8, 1, 1]);
     }
 }

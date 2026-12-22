@@ -746,7 +746,7 @@ fn check_gemm_scale_mode(
     if matches!(req.kind, GemmKernelKind::SplitKGemv) {
         return match req.scale_mode {
             GemmScaleMode::None => Ok(()),
-            GemmScaleMode::BlockScaledMxFp8 => {
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8 => {
                 if !req.k.is_multiple_of(32) {
                     return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
                 }
@@ -758,9 +758,7 @@ fn check_gemm_scale_mode(
                 }
                 Ok(())
             }
-            GemmScaleMode::StepScales1x128 | GemmScaleMode::WeightOnlyMxFp8 => {
-                Err(GemmPlanError::StepScalesRequiresFp8K128)
-            }
+            GemmScaleMode::StepScales1x128 => Err(GemmPlanError::StepScalesRequiresFp8K128),
         };
     }
     match req.scale_mode {

@@ -37,6 +37,9 @@ use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
+use rime_ptx::codegen::recurrence::step::{
+    ConvChannelOrder, RecurrenceStagedStepSpec, emit_recurrence_step_staged_ptx,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
@@ -2772,6 +2775,116 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+/// Emits single-launch multi-token SMEM-resident speculative GDN verify PTX (`S >= 1`, optional
+/// causal conv, active mask, Q/K L2 norm, and Gated RMSNorm epilogue).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    key_heads=0,
+    io_dtype="bf16",
+    state_dtype="bf16",
+    hist_dtype="bf16",
+    decay="per_head",
+    delta_rule=true,
+    conv_width=0,
+    conv_order="vqk",
+    has_silu=false,
+    has_bias=false,
+    has_skip=false,
+    has_active=false,
+    qk_l2norm=false,
+    q_scale=1.0,
+    has_gated_rmsnorm=false,
+    gate_first=false,
+    norm_eps=1e-6,
+    norm_round_in=false,
+    stochastic_bf16_state=false,
+    accurate=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_recurrence_step_staged_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    key_heads: u32,
+    io_dtype: &str,
+    state_dtype: &str,
+    hist_dtype: &str,
+    decay: &str,
+    delta_rule: bool,
+    conv_width: u32,
+    conv_order: &str,
+    has_silu: bool,
+    has_bias: bool,
+    has_skip: bool,
+    has_active: bool,
+    qk_l2norm: bool,
+    q_scale: f32,
+    has_gated_rmsnorm: bool,
+    gate_first: bool,
+    norm_eps: f32,
+    norm_round_in: bool,
+    stochastic_bf16_state: bool,
+    accurate: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let st = parse_io_dtype(state_dtype)?;
+    let hd = parse_io_dtype(hist_dtype)?;
+    let order = ConvChannelOrder::from_str_name(conv_order).map_err(val_err)?;
+    let spec = RecurrenceStagedStepSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        state_dtype: st,
+        hist_dtype: hd,
+        req: RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStepStaged,
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width,
+            has_skip,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu,
+            has_bias,
+            accurate,
+            uses_pdl,
+            requested_chunk_size: 1,
+            requested_value_block: value_dim,
+        },
+        key_heads,
+        conv_order: order,
+        has_active,
+        qk_l2norm,
+        q_scale_bits: if q_scale == 1.0 { 0 } else { q_scale.to_bits() },
+        has_gated_rmsnorm,
+        gate_first,
+        norm_eps_bits: norm_eps.to_bits(),
+        norm_round_in,
+        stochastic_bf16_state,
+    };
+    let generated = emit_recurrence_step_staged_ptx(spec)
+        .map_err(|err| emit_err("recurrence step staged", err))?;
+    kernel_to_py(py, &generated)
+}
+
 /// Emits causal depthwise conv1d forward (`backward=False`) or backward (`backward=True`) PTX
 /// with optional SiLU activation, bias, and streaming state carry.
 #[pyfunction]
@@ -3294,6 +3407,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_recurrence_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_staged_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_pool_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_bwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;

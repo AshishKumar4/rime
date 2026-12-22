@@ -330,7 +330,8 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         uses_clc: false,
         uses_pdl: req.uses_pdl,
     };
-    let is_mxfp8_w = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
+    let is_mxfp8_w =
+        matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8);
     let is_nvfp4_w = matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4);
     let is_quant_w = is_mxfp8_w || is_nvfp4_w;
     let use_hw_e4m3_cvt = is_mxfp8_w

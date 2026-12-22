@@ -1794,7 +1794,6 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     let warps = threads / 32; // 4
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-    let rsqrt_op = if req.accurate { "rsqrt.approx.f32" } else { "rsqrt.approx.ftz.f32" };
     let q_scale_f32 = if spec.q_scale_bits == 0 {
         1.0f32
     } else {
@@ -2136,6 +2135,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("ld.param.u32 %r_S, [p_steps];".into());
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("shr.u32 %r_warp, %r_tid, 5;".into());
+    body.push("and.b32 %r_lane, %r_tid, 31;".into());
     body.push("mov.u32 %r_bh, %ctaid.x;".into());
     body.push(format!("mul.lo.u32 %r_BH, %r_B, {hv};"));
     body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
@@ -2262,8 +2263,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     if spec.has_active {
         body.push("mul.wide.u32 %rd_off, %r_rt, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_act, %rd_off;".into());
-        body.push("ld.global.s32 %s_act, [%rd_ptr];".into());
-        body.push("setp.ne.s32 %p_act, %s_act, 0;".into());
+        body.push("ld.global.u32 %r_act, [%rd_ptr];".into());
+        body.push("setp.ne.u32 %p_act, %r_act, 0;".into());
         body.push("@!%p_act bra L_IDLE;".into());
     }
 
@@ -2410,7 +2411,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("L_L2SE_{tag}:"));
             emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, &format!("l2_{tag}"));
             body.push(format!("add.f32 %f_inv, %f_inv, 0f{l2_eps:08x};"));
-            body.push(format!("{rsqrt_op} %f_inv, %f_inv;"));
+            if req.accurate {
+                body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
+                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
+            } else {
+                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
+            }
             if apply_scale && spec.q_scale_bits != 0 && q_scale_f32 != 1.0 {
                 body.push(format!("mul.f32 %f_inv, %f_inv, 0f{:08x};", spec.q_scale_bits));
             }
@@ -2611,7 +2617,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         let inv_dv_bits = (1.0f32 / (dv as f32)).to_bits();
         body.push(format!("mul.f32 %f_inv, %f_inv, 0f{inv_dv_bits:08x};"));
         body.push(format!("add.f32 %f_inv, %f_inv, 0f{norm_eps_bits:08x};"));
-        body.push(format!("{rsqrt_op} %f_inv, %f_inv;"));
+        if req.accurate {
+            body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
+            body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
+        } else {
+            body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
+        }
 
         body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("L_GN2:".into());
@@ -2731,12 +2742,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_wqk", "%p_done", "%p_sdone", "%p_kdone", "%p_act", "%p_fin",
-                "%p_sig_zero", "%p_l0", "%p_w0", "%p_wl",
+                "%p_sig_zero", "%p_lane0", "%p_w0", "%p_inw",
             ],
         ),
-        PtxRegDecl::named(PtxType::S32, &["%s_act"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
@@ -2745,7 +2756,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 "%r_st_base", "%r_hv_base", "%r_hq_base", "%r_hk_base", "%r_vc_off", "%r_qc_off",
                 "%r_kc_off", "%r_t", "%r_rt", "%r_rth", "%r_rtk", "%r_i", "%r_c", "%r_hc",
                 "%r_tc", "%r_col", "%r_k", "%r_k4", "%r_se", "%r_soff", "%r_saddr", "%r_cvt",
-                "%r_sb0", "%r_sb1", "%r_sb2", "%r_warp", "%r_lane", "%r_waddr",
+                "%r_sb0", "%r_sb1", "%r_sb2", "%r_warp", "%r_lane", "%r_act",
             ],
         ),
         PtxRegDecl::named(
