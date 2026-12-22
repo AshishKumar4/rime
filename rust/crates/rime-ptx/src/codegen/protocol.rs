@@ -703,10 +703,10 @@ impl Audit<'_> {
             // An extent that gives a tile no more steps gives the launch more tiles. Copies show steps, and so do barriers
             // where no CTA has had a second tile: a guessed one may be a single element.
             let waits_more = more.phases > few.phases || more.meetings > few.meetings;
-            let stated = self.free[i].stated_tile().is_some();
-            let elements = if stated { 1 } else { UNKNOWN_TILE };
-            if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < SHORT_RUNS[1] * elements) {
-                let scale = if stated || self.steers(self.free[i].at) { 1 } else { 64 };
+            let free = self.free[i];
+            let tiles = free.size(Extent::Tiles(SHORT_RUNS[1])).div_ceil(free.stated_tile().unwrap_or(1));
+            if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < tiles) {
+                let scale = if free.stated_tile().is_some() || self.steers(free.at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             if more.phases < REPEATED_PHASES && (more.phases != few.phases || more.trip > few.trip) {
