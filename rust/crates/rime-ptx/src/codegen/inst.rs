@@ -524,7 +524,7 @@ pub enum PtxInst<R = Reg> {
     Load { space: Space, ty: PtxType, dst: Vec<R>, addr: Addr<R> },
     Store { space: Space, ty: PtxType, addr: Addr<R>, src: Vec<Operand<R>> },
     AtomSharedAddU32 { dst: R, addr: Addr<R>, src: Operand<R> },
-    RedGlobalAddF32 { addr: Addr<R>, src: Operand<R> },
+    RedGlobalAddF32 { addr: Addr<R>, src: Vec<Operand<R>> },
     // --- collectives --------------------------------------------------------------------------
     Shfl { mode: ShflMode, dst: R, src: R, lane: Operand<R>, limit: Operand<R>, mask: Operand<R> },
     VoteBallot { dst: R, pred: R, mask: Operand<R> },
@@ -693,7 +693,7 @@ impl<R> PtxInst<R> {
                 PtxInst::AtomSharedAddU32 { dst: f(Def, dst), addr, src }
             }
             Self::RedGlobalAddF32 { addr, src } => {
-                PtxInst::RedGlobalAddF32 { addr: addr.map(f), src: src.map(f) }
+                PtxInst::RedGlobalAddF32 { addr: addr.map(f), src: map_operands(src, f) }
             }
             Self::Shfl { mode, dst, src, lane, limit, mask } => {
                 let src = f(Use, src);
@@ -930,7 +930,9 @@ impl<R> PtxInst<R> {
                 format!("st.{}.{}{}", space.text(), vector_modifier(src.len()), &ty.as_ptx()[1..])
             }
             Self::AtomSharedAddU32 { .. } => "atom.shared.add.u32".into(),
-            Self::RedGlobalAddF32 { .. } => "red.global.add.f32".into(),
+            Self::RedGlobalAddF32 { src, .. } => {
+                format!("red.global.add.{}f32", vector_modifier(src.len()))
+            }
             Self::Shfl { mode, .. } => format!("shfl.sync.{}.b32", mode.text()),
             Self::VoteBallot { .. } => "vote.sync.ballot.b32".into(),
             Self::BarWarpSync { .. } => "bar.warp.sync".into(),
@@ -1064,7 +1066,7 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Load { dst, addr, .. } => write!(f, " {}, {addr}", Lanes(dst)),
             Self::Store { addr, src, .. } => write!(f, " {addr}, {}", Lanes(src)),
             Self::AtomSharedAddU32 { dst, addr, src } => write!(f, " {dst}, {addr}, {src}"),
-            Self::RedGlobalAddF32 { addr, src } => write!(f, " {addr}, {src}"),
+            Self::RedGlobalAddF32 { addr, src } => write!(f, " {addr}, {}", Lanes(src)),
             Self::Shfl { dst, src, lane, limit, mask, .. } => {
                 write!(f, " {dst}, {src}, {lane}, {limit}, {mask}")
             }
@@ -1573,7 +1575,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             src: args.operand()?,
         }),
         (_, "red.global.add.f32") => {
-            Some(PtxInst::RedGlobalAddF32 { addr: args.addr()?, src: args.operand()? })
+            Some(PtxInst::RedGlobalAddF32 { addr: args.addr()?, src: args.lanes(1)? })
+        }
+        (_, "red.global.add.v4.f32") => {
+            Some(PtxInst::RedGlobalAddF32 { addr: args.addr()?, src: args.lanes(4)? })
         }
         (_, "vote.sync.ballot.b32") => Some(PtxInst::VoteBallot {
             dst: args.reg()?,

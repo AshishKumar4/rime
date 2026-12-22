@@ -6,6 +6,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::rows::plan::{
@@ -355,6 +356,7 @@ pub fn emit_swiglu_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::Swiglu,
         spec.target_sm,
         spec.io_dtype,
         0,
@@ -841,6 +843,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::MhcCollapsedNorm,
         spec.target_sm,
         spec.io_dtype,
         final_smem,
@@ -1092,6 +1095,7 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::MhcStreamMix,
         spec.target_sm,
         spec.io_dtype,
         smem_bytes,
@@ -1484,6 +1488,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::Sinkhorn,
         spec.target_sm,
         spec.io_dtype,
         smem_bytes,
@@ -1790,6 +1795,7 @@ pub fn emit_mixed_sources_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::MixedSources,
         spec.target_sm,
         spec.io_dtype,
         plan.total_smem_bytes,

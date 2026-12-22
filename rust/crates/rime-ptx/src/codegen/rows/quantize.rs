@@ -6,6 +6,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
@@ -517,6 +518,7 @@ pub fn emit_block_quantize_ptx_with_facts(
 
     let min_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
     finalize_row_kernel(
+        Emitter::BlockQuantize,
         spec.target_sm,
         spec.io_dtype,
         0,
@@ -851,6 +853,7 @@ fn emit_block_quantize_dual_ptx(
         && threads <= 512
         && threads * 2 <= facts.resident_threads;
     finalize_row_kernel(
+        Emitter::BlockQuantize,
         spec.target_sm,
         spec.io_dtype,
         BLOCK_QUANT_DUAL_SMEM_BYTES,
@@ -1121,6 +1124,7 @@ pub fn emit_router_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::Router,
         spec.target_sm,
         ReductionIoDType::F32,
         plan.total_smem_bytes,
@@ -1367,6 +1371,7 @@ pub fn emit_gather_row_ptx_with_facts(
     ];
 
     finalize_row_kernel(
+        Emitter::GatherRow,
         spec.target_sm,
         spec.io_dtype,
         smem_bytes,

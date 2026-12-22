@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 use rime_facts::TargetSm;
 
 use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Space};
+use crate::codegen::pipeline::Defect;
+use crate::codegen::ratchet::Emitter;
 
 /// PTX scalar storage type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -662,6 +664,7 @@ pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u
 pub struct GeneratedKernel {
     /// `.visible .entry` symbol of the module's one kernel.
     pub symbol: String,
+    pub emitter: Emitter,
     pub plan: crate::codegen::legalize::LegalizedIsaPlan,
     pub smem_bytes: u32,
     pub tmem_columns: u32,
@@ -670,6 +673,8 @@ pub struct GeneratedKernel {
     pub formal_abi: crate::codegen::abi::FormalKernelAbi,
     pub module: PtxModule,
     pub ptx_text: String,
+    /// Overlap rules this kernel breaks, all of them known (`ratchet`).
+    pub known_defects: Vec<Defect>,
 }
 
 /// Validates a PTX entry symbol identifier per NVIDIA PTX ISA §4.4 ("Identifiers"):

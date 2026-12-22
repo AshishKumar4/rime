@@ -35,6 +35,22 @@ The audit executes the kernel (`machine`) on whole clusters, over launches deriv
 
 Its limits: it covers the launches it runs, not all extents; stores whose addresses tensor data decides are not judged against each other; and a release counts for its whole warp. The executor is tested against seeded defects, not proved. The Lean proofs of `rime-schedule::protocol` are about the design of one ring, not about emitted kernels or chained rings. `rime-ptx::leaf`, the hand-written Stage 1 kernel, uses only `bar.sync`, has no `FormalKernelAbi`, and is not audited this way.
 
+### Overlap rules
+
+A kernel that waits for every copy right after issuing it is correct and slow, so the same execution also judges overlap (`pipeline`). The verdict follows from what each issuer had observed when it issued an operation, not from the interleaving that ran, and needs nothing declared by the emitter:
+
+| Rule | A kernel breaks it when |
+| --- | --- |
+| `needed-waits` | a load or a tensor product waited for something other than what frees the memory it writes, makes what it reads or gives its address |
+| `loads-in-flight` | a loop issues its loads one at a time, although shared memory has room for a second stage |
+| `live-buffers` | a stage, or half of the tensor memory, never holds values at the same time as the rest |
+| `release-before-store` | a warp stores results between its last load of a tile from tensor memory and the release of that memory |
+| `coalesced-stores` | a lane fills 16 aligned bytes with scalar stores in a row, or with scalar reductions where the target has vector ones |
+
+`certify_kernel` refuses a kernel that breaks one, against the memory of the device it was planned for. Emitters written before the rules are listed in `ratchet::KNOWN_DEFECTS` by emitter, ISA family and rule. The list can only shrink: an unlisted defect fails emission, and a listed one that no kernel of the `ptxas` suite shows any more fails that suite. `prefetch` holds the loops that satisfy the rules: `emit_split_ring` for `tcgen05`, where one thread loads and another multiplies, and `emit_shared_ring`, where all threads do both. A window shorter than the ring bounds the loop, and the kernel then has no stage and no refill that the loop could not reach.
+
+On one thread of a GitHub-hosted runner, an audit of the unit tests' kernels takes about 0.1 s at the median and at most 1.3 s for nine in ten. Attention takes up to 4 s, and the slowest, the recurrence backward step at 128 by 128, 5 to 7 s.
+
 ## Verification Layers
 
 CI runs clippy, the workspace tests (which assemble every kernel family with the real `ptxas`), and the four checks below on every change:

@@ -1,7 +1,7 @@
 //! Audits a kernel's synchronization by running it on launches its own ABI allows
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! The only inputs are the kernel, its [`FormalKernelAbi`] and its target, so every emitter gets
+//! The only inputs are the kernel, its [`FormalKernelAbi`] and the facts of its device, so every emitter gets
 //! the same audit and none has to describe its own protocol. Launches are derived from the ABI's
 //! dimension rules: extents below, at and past one tile, and along each looped dimension enough
 //! tiles for every barrier parity to repeat. [`FormalKernelAbi::eval_launch`] accepts or rejects
@@ -15,49 +15,55 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use rime_facts::TargetSm;
-
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, logical_pack_factor,
 };
 use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
+use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     Buffer, Coverage, Launch, Machine, ParamValue, Program, buffer_address,
 };
-use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
+use crate::codegen::pipeline::Defect;
+use crate::codegen::tma::{
+    BufferContract, BufferDType, KernelParamBinding, target_reduces_vectors,
+};
 
 /// Tiles assumed along a looped dimension whose tile the ABI does not state.
 const UNKNOWN_TILE: u64 = 4;
 /// A parity bit repeats after 2 phases, so the third phase starts the second lap.
 const REPEATED_PHASES: u32 = 3;
-/// Tiles along one looped dimension, growing until the phases above are reached and every
-/// synchronizing loop repeats. A persistent kernel needs more tiles than the device has blocks.
-const LONG_RUNS: [u64; 5] = [4, 16, 64, 256, 1024];
+/// Tiles along one looped dimension in every audit: a few, and more than any ring has stages.
+const SHORT_RUNS: [u64; 2] = [4, 16];
+/// Tiles one CTA takes in turn, so that a buffer kept for the next tile is used twice.
+const TILES_PER_CTA: u64 = 3;
+/// Longer runs, until the phases above are reached and every synchronizing loop repeats.
+const LONG_RUNS: [u64; 3] = [64, 256, 1024];
 /// Clusters run along one grid axis: the first few, whose neighbours differ, and the last, whose tile
 /// is partial. The ones between repeat them.
 const CLUSTERS_PER_AXIS: u32 = 4;
 /// The same while sweeping the contents of integer operands: the first cluster and the last.
 const SWEPT_CLUSTERS_PER_AXIS: u32 = 2;
 
-/// Runs `kernel` on launches of `abi` and reports the first undefined or unsynchronized step.
+/// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step; a kernel
+/// without one comes with the overlap rules it breaks.
 pub fn audit_protocol(
     kernel: &PtxKernel,
     abi: &FormalKernelAbi,
-    target: TargetSm,
-) -> Result<(), String> {
+    facts: NvidiaTargetFacts,
+) -> Result<Vec<Defect>, String> {
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
     let mut audit = Audit {
         kernel,
         abi,
-        target,
+        facts,
         free: free_dims(abi),
         steals_tiles: stmts.iter().any(|stmt| {
             matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
         }),
-        coverage: Coverage::new(&program),
+        coverage: Coverage::new(&program, abi.smem_bytes),
         launches: 0,
         seen: HashSet::new(),
         program: &program,
@@ -109,8 +115,13 @@ enum Extent {
 }
 
 impl FreeDim {
+    /// The tile, or the granularity the ABI requires if that is more than a guess would be.
+    fn stated_tile(&self) -> Option<u64> {
+        self.tile.or((self.step > UNKNOWN_TILE).then_some(self.step))
+    }
+
     fn size(&self, extent: Extent) -> u64 {
-        let tile = self.tile.unwrap_or(UNKNOWN_TILE.max(self.step));
+        let tile = self.stated_tile().unwrap_or(UNKNOWN_TILE);
         let clusters = |n: u64| n * self.cluster_tiles;
         let elems = match extent {
             Extent::Least => (clusters(1) - 1) * tile + 1,
@@ -411,6 +422,8 @@ impl Integers {
 enum Values {
     /// One set that gives the kernel work to do.
     Ordinary,
+    /// The same integer everywhere, for few CTAs: one group of everything, or lengths past every end.
+    Uniform,
     /// Every set, hostile ones included.
     All,
 }
@@ -425,7 +438,7 @@ const fn is_integer(dtype: BufferDType) -> bool {
 struct Audit<'a> {
     kernel: &'a PtxKernel,
     abi: &'a FormalKernelAbi,
-    target: TargetSm,
+    facts: NvidiaTargetFacts,
     program: &'a Program<'a>,
     free: Vec<FreeDim>,
     steals_tiles: bool,
@@ -436,52 +449,112 @@ struct Audit<'a> {
 }
 
 impl Audit<'_> {
-    fn sweep(&mut self) -> Result<(), String> {
+    fn sweep(&mut self) -> Result<Vec<Defect>, String> {
         let dims = self.free.len();
         self.run_shape(&vec![Extent::Least; dims], Values::Ordinary)?;
         self.run_shape(&vec![Extent::Whole(1); dims], Values::Ordinary)?;
         self.run_shape(&vec![Extent::Tiles(2); dims], Values::All)?;
-        let long = |i: usize, extent: Extent| {
-            let mut shape = vec![Extent::Whole(1); dims];
-            shape[i] = extent;
-            shape
-        };
         let (gridded, looped): (Vec<usize>, Vec<usize>) =
             (0..dims).partition(|&i| self.free[i].in_grid);
         for i in gridded {
-            self.run_shape(&long(i, Extent::Tiles(2)), Values::Ordinary)?;
+            let mut shape = vec![Extent::Whole(1); dims];
+            shape[i] = Extent::Tiles(2);
+            self.run_shape(&shape, Values::Ordinary)?;
         }
+        // A grid the ABI fixes shares out any number of tiles, one CTA taking every `ctas`-th.
+        let fixed = |rule: &GridDimRule| match rule {
+            GridDimRule::Fixed(ctas) => u64::from(*ctas),
+            _ => 1,
+        };
+        let ctas: u64 = self.abi.grid_rules.iter().map(fixed).product();
         // Phases completed at the previous length, until that stops growing or parities repeated.
-        let mut growing: Vec<(usize, u32)> = looped.iter().map(|&i| (i, 0)).collect();
+        let mut growing = Vec::new();
+        for &i in &looped {
+            let phases = self.run_long(i, SHORT_RUNS[0])?;
+            let steps = self.coverage.pipelines.longest_trip;
+            let reached = self.run_long(i, SHORT_RUNS[1])?;
+            // An extent that gives a tile no more steps gives the launch more tiles.
+            if ctas > 1 && self.coverage.pipelines.longest_trip <= steps {
+                self.run_long(i, TILES_PER_CTA * ctas)?;
+            }
+            if reached < REPEATED_PHASES && reached != phases {
+                growing.push((i, reached));
+            }
+        }
+        // A mask or the integer operands may leave a loop one step where the launches above ran it.
+        'turn: for tiles in [SHORT_RUNS[1], LONG_RUNS[0], LONG_RUNS[1]] {
+            for &i in &looped {
+                if self.coverage.pipelines.turned_over() {
+                    break 'turn;
+                }
+                // The longest run is for loops whose tile is a guess, as it may be many times that.
+                if tiles == LONG_RUNS[1] && self.free[i].stated_tile().is_some() {
+                    continue;
+                }
+                self.run_windowed(i, tiles)?;
+            }
+        }
         for tiles in LONG_RUNS {
+            if self.missed().is_some() {
+                growing = looped.iter().map(|&i| (i, 0)).collect();
+            }
             let mut still = Vec::new();
             for (i, phases) in growing {
-                self.run_shape(&long(i, Extent::Tiles(tiles)), Values::Ordinary)?;
-                // Some kernels copy rows of whole vectors another way than others.
-                if self.missed().is_some() {
-                    self.run_shape(&long(i, Extent::Whole(tiles)), Values::Ordinary)?;
-                }
-                let reached = self.coverage.phases;
+                let reached = self.run_long(i, tiles)?;
                 if reached < REPEATED_PHASES && reached != phases {
                     still.push((i, reached));
                 }
-            }
-            if self.missed().is_some() {
-                still = looped.iter().map(|&i| (i, 0)).collect();
             }
             growing = still;
         }
         if self.launches == 0 {
             return Err("no launch satisfies the kernel's own ABI".into());
         }
-        match self.missed() {
-            Some(pc) => Err(format!(
+        if let Some(pc) = self.missed() {
+            return Err(format!(
                 "`{}` ran in none of {} audited launches",
                 self.program.text(pc),
                 self.launches
-            )),
-            None => Ok(()),
+            ));
         }
+        let text = |pc| self.program.text(pc);
+        Ok(self.coverage.pipelines.defects(self.abi.smem_bytes, self.facts.max_smem_bytes, text))
+    }
+
+    /// Launches with `tiles` tiles along the free dimension `i` and one along the others; the phases
+    /// some barrier completed.
+    fn run_long(&mut self, i: usize, tiles: u64) -> Result<u32, String> {
+        let mut shape = vec![Extent::Whole(1); self.free.len()];
+        shape[i] = Extent::Tiles(tiles);
+        self.run_shape(&shape, Values::Ordinary)?;
+        // Some kernels copy rows of whole vectors another way than others.
+        if self.missed().is_some() {
+            shape[i] = Extent::Whole(tiles);
+            self.run_shape(&shape, Values::Ordinary)?;
+        }
+        Ok(self.coverage.phases)
+    }
+
+    /// Launches with `tiles` tiles along the looped dimension `i` and as many elements along the grid, so that
+    /// the last CTAs reach far into a window that grows with their place. A short window is only whole there if
+    /// the last tile is.
+    fn run_windowed(&mut self, i: usize, tiles: u64) -> Result<(), String> {
+        for extent in [Extent::Tiles(tiles), Extent::Whole(tiles)] {
+            let mut shape = vec![Extent::Whole(1); self.free.len()];
+            shape[i] = extent;
+            let reach = self.free[i].size(extent);
+            for (dim, extent) in self.free.iter().zip(&mut shape) {
+                // A grid axis of single elements counts batches or heads, not positions.
+                if let Some(tile) = dim.tile.filter(|tile| dim.in_grid && *tile > 1) {
+                    *extent = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
+                }
+            }
+            self.run_shape(&shape, Values::Uniform)?;
+            if self.missed().is_none() && self.coverage.pipelines.turned_over() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// A synchronizing instruction no launch has run yet.
@@ -526,6 +599,7 @@ impl Audit<'_> {
         let contents = match (steered, values) {
             (false, _) => vec![Integers::Zero],
             (true, Values::Ordinary) => vec![split(most)],
+            (true, Values::Uniform) => vec![Integers::Zero, Integers::Largest],
             (true, Values::All) => [
                 split(most),
                 Integers::Zero,
@@ -543,8 +617,12 @@ impl Audit<'_> {
             Values::All if self.free_scalars(0.0).next().is_some() => &[1.0, 0.0],
             _ => &[1.0],
         };
+        let clusters = match values {
+            Values::Uniform => SWEPT_CLUSTERS_PER_AXIS,
+            Values::Ordinary | Values::All => CLUSTERS_PER_AXIS,
+        };
         for &scalar in scalars {
-            self.run_launch(&args, &rets, contents[0], scalar, CLUSTERS_PER_AXIS)?;
+            self.run_launch(&args, &rets, contents[0], scalar, clusters)?;
         }
         for &integers in &contents[1..] {
             self.run_launch(&args, &rets, integers, 1.0, SWEPT_CLUSTERS_PER_AXIS)?;
@@ -589,7 +667,7 @@ impl Audit<'_> {
             return Ok(());
         }
         let free: Vec<KernelParamBinding> = self.free_scalars(scalar).collect();
-        let Ok(certified) = abi.eval_launch(self.target, args, rets, &free, None) else {
+        let Ok(certified) = abi.eval_launch(self.facts.target_sm, args, rets, &free, None) else {
             return Ok(());
         };
         let steered = args.iter().any(|arg| is_integer(arg.dtype));
@@ -668,6 +746,7 @@ impl Audit<'_> {
             params,
             shared_symbol: self.kernel.extern_shared_sym.clone(),
             buffers,
+            vector_reductions: target_reduces_vectors(self.facts.target_sm),
             in_bounds: !steered || integers == Integers::Zero,
             pending_tiles: Vec::new(),
         };
@@ -692,6 +771,7 @@ impl Audit<'_> {
                 launch.pending_tiles.clear();
             }
         }
+        self.coverage.pipelines.stores.end_launch();
         if !every || steered || self.coverage.conditional_store {
             return Ok(());
         }
@@ -711,13 +791,19 @@ impl Audit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::pipeline::OverlapRule;
+    use rime_facts::TargetSm;
     use crate::codegen::abi::dtype_bit;
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
-    use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp};
+    use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp, parse_ptx_body};
     use crate::codegen::ir::{
         GeneratedKernel, KernelDirectives, MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode,
         encode_smem_matrix_desc, swizzle_lbo_sbo,
     };
+
+    fn facts(target: TargetSm) -> NvidiaTargetFacts {
+        NvidiaTargetFacts::for_sm(target).expect("a catalogued target")
+    }
 
     fn gemm(target_sm: TargetSm, cluster_ctas: u32) -> GeneratedKernel {
         let paired = cluster_ctas == 2;
@@ -771,7 +857,8 @@ mod tests {
         stmts.remove(at[at.len() - 1]);
     }
 
-    /// Removes the guarded branch that keeps other lanes away from the first `want`.
+    /// Lets every lane reach the first `want`: drops the guarded branch around it, or the guard of the branch
+    /// into its block where only a branch leads there.
     fn let_every_lane_in(stmts: &mut Vec<PtxStmt>, want: fn(&PtxInst) -> bool) {
         let end = all(stmts, want)[0];
         let skips = |i: usize| match &stmts[i] {
@@ -781,21 +868,35 @@ mod tests {
             }
             _ => false,
         };
-        let branch = (0..end).rev().find(|&i| skips(i)).expect("an election branch");
-        stmts.remove(branch);
+        if let Some(branch) = (0..end).rev().find(|&i| skips(i)) {
+            stmts.remove(branch);
+            return;
+        }
+        let leaves =
+            |i: usize| matches!(&stmts[i], PtxStmt::Op { guard: None, inst: PtxInst::Bra { .. } });
+        let block = (1..end).rev().find_map(|i| match &stmts[i] {
+            PtxStmt::Label(label) if leaves(i - 1) => Some(label.clone()),
+            _ => None,
+        });
+        let block = block.expect("a branch around it or a block of its own");
+        let enters = stmts[..end].iter_mut().find_map(|stmt| match stmt {
+            PtxStmt::Op { guard, inst: PtxInst::Bra { target } } if *target == block => Some(guard),
+            _ => None,
+        });
+        *enters.expect("a branch into the block") = None;
     }
 
-    fn audit(generated: &GeneratedKernel, target: TargetSm, edit: Edit) -> Result<(), String> {
+    fn audit(generated: &GeneratedKernel, target: TargetSm, edit: Edit) -> Result<Vec<Defect>, String> {
         let mut kernel = generated.module.kernels[0].clone();
         let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
         edit(&mut stmts);
         kernel.body = stmts.into();
-        audit_protocol(&kernel, &generated.formal_abi, target)
+        audit_protocol(&kernel, &generated.formal_abi, facts(target))
     }
 
     fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
         let generated = gemm(target, cluster_ctas);
-        assert_eq!(audit(&generated, target, |_| {}), Ok(()));
+        assert_eq!(audit(&generated, target, |_| {}).map(|_| ()), Ok(()));
         for (name, edit) in mutants {
             assert!(
                 audit(&generated, target, *edit).is_err(),
@@ -989,9 +1090,13 @@ mod tests {
                 }),
                 ("the commit names a CTA outside the cluster", |s| commit_to(s, 0b111)),
                 ("the commit leaves out the peer", |s| commit_to(s, 0b01)),
-                ("products read the peer's slot unsynchronized", |s| {
-                    let waits = all(s, IS_CLUSTER_WAIT);
-                    s.remove(waits[1]);
+                ("the peer's loads are not passed on", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
+                }),
+                ("products do not wait for the peer's loads", |s| {
+                    let counts = parse_ptx_body(&["@%p_leader mov.u32 %r26, 2;"]).expect("a count");
+                    let at = s.iter().position(|stmt| *stmt == counts[0]).expect("the leader's count");
+                    s.remove(at);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],
@@ -1115,7 +1220,7 @@ mod tests {
             subbyte_fp4: false,
             ptx_blake3: [0; 32],
         };
-        audit_protocol(&kernel, &abi, TargetSm::Sm90a)
+        audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a)).map(|_| ())
     }
 
     #[test]
@@ -1139,6 +1244,104 @@ mod tests {
         assert!(wgmma_over(store, &elected).is_err());
     }
 
+    /// The overlap rules `edit` makes the kernel break that it kept before.
+    fn newly_broken(
+        generated: &GeneratedKernel,
+        target: TargetSm,
+        change: impl Fn(&mut Vec<PtxStmt>, &mut FormalKernelAbi),
+    ) -> Vec<OverlapRule> {
+        let rules = |edited: bool| -> Vec<OverlapRule> {
+            let mut kernel = generated.module.kernels[0].clone();
+            let mut abi = generated.formal_abi.clone();
+            let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
+            if edited {
+                change(&mut stmts, &mut abi);
+            }
+            kernel.body = stmts.into();
+            let defects = audit_protocol(&kernel, &abi, facts(target)).expect("a synchronized kernel");
+            defects.into_iter().map(|defect| defect.rule).collect()
+        };
+        let before = rules(false);
+        rules(true).into_iter().filter(|rule| !before.contains(rule)).collect()
+    }
+
+    fn insert(stmts: &mut Vec<PtxStmt>, at: usize, text: &str) {
+        let parsed = parse_ptx_body(&[text]).expect("a legal insertion");
+        stmts.splice(at..at, parsed);
+    }
+
+    fn label(stmts: &[PtxStmt], name: &str) -> usize {
+        let wanted = PtxStmt::Label(name.into());
+        stmts.iter().position(|stmt| *stmt == wanted).expect("the label")
+    }
+
+    #[test]
+    fn a_ring_that_waits_for_each_load_is_serial() {
+        for target in [TargetSm::Sm80, TargetSm::Sm89] {
+            let broken = newly_broken(&gemm(target, 1), target, |stmts, _| {
+                for stmt in stmts.iter_mut() {
+                    if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
+                        *pending = 0;
+                    }
+                }
+            });
+            assert!(broken.contains(&OverlapRule::LoadsInFlight), "{target:?}: {broken:?}");
+        }
+    }
+
+    #[test]
+    fn a_product_may_not_wait_for_products_it_does_not_need() {
+        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+            // Wait for each product right after issuing it.
+            let commit = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
+            insert(
+                stmts,
+                commit + 1,
+                "@%p_ring_last bra L_MUTANT_NEXT;
+                 L_MUTANT_WAIT:
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_mma_bar], %r_par;
+                 @!%p_wait bra L_MUTANT_WAIT;
+                 L_MUTANT_NEXT:",
+            );
+        });
+        assert_eq!(broken, [OverlapRule::NeededWaits]);
+    }
+
+    #[test]
+    fn buffers_nothing_uses_are_reported() {
+        let hopper = gemm(TargetSm::Sm90a, 1);
+        let stage = 128 * 64 * 2 + 64 * 64 * 2;
+        let broken = newly_broken(&hopper, TargetSm::Sm90a, |_, abi| abi.smem_bytes += stage);
+        assert_eq!(broken, [OverlapRule::LiveBuffers]);
+        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+            for stmt in stmts.iter_mut() {
+                if let Some(
+                    PtxInst::Tcgen05Alloc { columns, .. } | PtxInst::Tcgen05Dealloc { columns, .. },
+                ) = inst_mut(stmt)
+                {
+                    *columns *= 2;
+                }
+            }
+        });
+        assert_eq!(broken, [OverlapRule::LiveBuffers]);
+    }
+
+    #[test]
+    fn stores_that_hold_tensor_memory_are_reported() {
+        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+            // Free tensor memory at the very end instead of after the last load from it.
+            let freed = label(stmts, "L_TMEM_FREED");
+            let fence = |i: &usize| {
+                matches!(inst(&stmts[*i]), Some(PtxInst::Tcgen05Fence { after_sync: false }))
+            };
+            let start = (0..freed).rev().find(fence).expect("the fence before the release");
+            let free: Vec<PtxStmt> = stmts.drain(start..=freed).collect();
+            let end = stmts.len() - 1;
+            stmts.splice(end..end, free);
+        });
+        assert_eq!(broken, [OverlapRule::ReleaseBeforeStore]);
+    }
+
     #[test]
     fn unknown_statements_never_reach_a_kernel() {
         for stmt in [
@@ -1149,7 +1352,7 @@ mod tests {
             "ld.shared.v4.f32 {%f0, %f1}, [%r0];",
             "bar.sync 0",
         ] {
-            assert!(crate::codegen::inst::parse_ptx_body(&[stmt]).is_err(), "{stmt}");
+            assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
     }
 }

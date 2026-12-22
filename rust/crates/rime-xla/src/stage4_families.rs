@@ -9,7 +9,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest,
     AttentionScheduleKind, PrefillTileConfig, derive_attention_plan, derive_prefill_resources,
-    emit_attention_ptx, validate_prefill_tiles,
+    emit_attention_ptx_with_facts, validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
@@ -18,7 +18,7 @@ use rime_ptx::codegen::legalize::NvidiaIsaFamily;
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
-    derive_chunked_v_swizzle, derive_recurrence_plan, emit_recurrence_ptx, tma_row_swizzle_ok,
+    derive_chunked_v_swizzle, derive_recurrence_plan, emit_recurrence_ptx_with_facts, tma_row_swizzle_ok,
 };
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
@@ -35,7 +35,7 @@ use crate::stage4_bridge::{
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, CompileKernelResponse, OutputAlias, RegionPlanRequest,
+    CompileKernelRequest, CompileKernelResponse, DeviceTarget, OutputAlias, RegionPlanRequest,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -202,7 +202,13 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
-    fn emit_kernel(&self, encoded_plan: &[u8]) -> Result<EmittedStage4Kernel, EmitError<String>> {
+    fn emit_kernel(
+        &self,
+        encoded_plan: &[u8],
+        device: &DeviceTarget,
+    ) -> Result<EmittedStage4Kernel, EmitError<String>> {
+        let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
+            .map_err(EmitError::Plan)?;
         match *self {
             Self::Reduction {
                 target_sm,
@@ -271,7 +277,7 @@ impl Stage4FamilyPlan {
                     gqa_ratio,
                     swizzle,
                 };
-                emit_attention_ptx(&spec)
+                emit_attention_ptx_with_facts(&spec, facts)
                     .map(EmittedStage4Kernel::from_generated)
                     .map_err(emit_reason)
             }
@@ -302,7 +308,7 @@ impl Stage4FamilyPlan {
                     uses_pdl,
                     swizzle,
                 };
-                emit_recurrence_ptx(&spec)
+                emit_recurrence_ptx_with_facts(&spec, facts)
                     .map(EmittedStage4Kernel::from_generated)
                     .map_err(emit_reason)
             }
@@ -1135,7 +1141,7 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
     let backend_config = plan.encode();
-    let emitted = match planned_emission(plan.emit_kernel(&backend_config), plan.composite_name())? {
+    let emitted = match planned_emission(plan.emit_kernel(&backend_config, &req.target), plan.composite_name())? {
         Ok(kernel) => kernel,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
@@ -1161,7 +1167,7 @@ pub fn compile_stage4_family_kernel(
     let plan = Stage4FamilyPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
     let emitted = plan
-        .emit_kernel(&req.backend_config)
+        .emit_kernel(&req.backend_config, &req.target)
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
     let scalar_f32_bits = plan.scalar_f32_bits();
     finalize_stage4_compile(

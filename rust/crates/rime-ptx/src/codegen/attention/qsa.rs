@@ -30,6 +30,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::attention::decode::{
     emit_core_matrix_k_major_addr, emit_unpack_ldg128_to_f32,
 };
@@ -39,6 +40,7 @@ use crate::codegen::attention::plan::{
 };
 use crate::codegen::attention::{
     AttentionMask, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
+    lanes_of_four,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -53,7 +55,7 @@ use crate::codegen::rows::primitives::{
     ReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     io_to_buffer_dtype,
 };
-use crate::codegen::tma::BufferDType;
+use crate::codegen::tma::{BufferDType, target_reduces_vectors};
 
 /// Complete specification for Stage 4 QSA / sink / packed-doc attention kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +280,7 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::QsaForward, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits QSA / sink-augmented / packed-doc / asymmetric-dim Backward Attention PTX (`dQ`, `dK`,
@@ -515,7 +517,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::QsaBackward, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits `ld.param.u64` + `cvta.to.global.u64` for a pointer parameter.
@@ -2195,9 +2197,9 @@ fn emit_qsa_bwd_kv_atomic_scatter(
             body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
             body.push("tcgen05.wait::ld.sync.aligned;".into());
             body.push(format!("@!%p_kact bra L_SC_{tag}_{c8};"));
-            for j in 0..8u32 {
+            for j in [0u32, 4] {
                 body.push(format!("add.u64 %rd_ptr, %rd_kvrow, {};", (off + j) * 4));
-                body.push(format!("red.global.add.f32 [%rd_ptr], %f_s{j};"));
+                body.push(format!("red.global.add.v4.f32 [%rd_ptr], {};", lanes_of_four("%f_s", j)));
             }
             body.push(format!("L_SC_{tag}_{c8}:"));
         }
@@ -2927,8 +2929,17 @@ fn build_vec_qsa_bwd_kernel(
             body.push(format!("ld.shared.f32 %f_dqv, [%r_saddr2 + {uoff}];"));
             body.push(format!("fma.rn.f32 %f_dqv, %f_ds, %f_u{u}, %f_dqv;"));
             body.push(format!("st.shared.f32 [%r_saddr2 + {uoff}], %f_dqv;"));
-            body.push("mul.f32 %f_tmp, %f_ds, %f_qv;".into());
-            body.push(format!("red.global.add.f32 [%rd_ptr + {uoff}], %f_tmp;"));
+            body.push(format!("mul.f32 %f_u{u}, %f_ds, %f_qv;"));
+        }
+        if target_reduces_vectors(spec.target_sm) {
+            for u in (0..vec_elems).step_by(4) {
+                let add = lanes_of_four("%f_u", u);
+                body.push(format!("red.global.add.v4.f32 [%rd_ptr + {}], {add};", u * 4));
+            }
+        } else {
+            for u in 0..vec_elems {
+                body.push(format!("red.global.add.f32 [%rd_ptr + {}], %f_u{u};", u * 4));
+            }
         }
     } else {
         body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dqk};"));

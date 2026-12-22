@@ -20,6 +20,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     emit_epilogue_elem_f32, emit_epilogue_store_f32, resolve_gemm_ptx_version,
 };
@@ -1118,7 +1119,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::SplitKGemv, facts, isa_plan, 0, kernel, formal_abi)
 }
 
 /// Emits the companion Split-K GEMV reduction + fused gated activation + direct narrow-dtype
@@ -1469,5 +1470,5 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::SplitKGemvMerge, facts, isa_plan, 0, kernel, formal_abi)
 }

@@ -69,14 +69,14 @@ def prefillPvK (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
 
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill (covering aligned Q, KV stages
 with exact aligned PV K extent for V, optional Blackwell P with exact aligned PV K extent, and
-trailer for forward; and control header + 2×KV + 2×Q + 2×P for backward). -/
+trailer for forward; and control header + 2×KV + `stages` × 2×Q + 2×P for backward). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q local_kv local_d block_kv stages : Nat) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
   if is_bwd = true then
     1024 +
     2 * alignedTileBytesNat dtype (block_kv * local_d) +
-    2 * alignedTileBytesNat dtype (local_q * local_d) +
+    stages * (2 * alignedTileBytesNat dtype (local_q * local_d)) +
     2 * alignedTileBytesNat dtype (local_q * block_kv)
   else
     stages * alignUp1024 (tileBytesNat dtype (local_kv * local_d) +
@@ -1551,35 +1551,41 @@ private theorem compute_prefill_smem_for_cfg_spec
                   | none => simp only [WP.spec_ok]
                   | some v4 =>
                     have hv4 := attn_u32_checked_mul_some hm4
-                    rw [h2] at hv4
+                    rw [h2, hr] at hv4
                     dsimp only
-                    cases hm5 : U32.checked_mul val2 2#u32 with
+                    cases hm4s : U32.checked_mul v4 cfg.stages with
                     | none => simp only [WP.spec_ok]
-                    | some v5 =>
-                      have hv5 := attn_u32_checked_mul_some hm5
-                      rw [h2] at hv5
+                    | some v4s =>
+                      have hv4s := attn_u32_checked_mul_some hm4s
+                      rw [hv4, Nat.mul_comm _ cfg.stages.val, Nat.mul_comm _ 2] at hv4s
                       dsimp only
-                      cases ha6 : U32.checked_add 1024#u32 v3 with
+                      cases hm5 : U32.checked_mul val2 2#u32 with
                       | none => simp only [WP.spec_ok]
-                      | some v6 =>
-                        have hv6 := attn_u32_checked_add_some ha6
-                        have h1024 : (1024#u32 : U32).val = 1024 := by decide
-                        rw [h1024] at hv6
+                      | some v5 =>
+                        have hv5 := attn_u32_checked_mul_some hm5
+                        rw [h2] at hv5
                         dsimp only
-                        cases ha7 : U32.checked_add v6 v4 with
+                        cases ha6 : U32.checked_add 1024#u32 v3 with
                         | none => simp only [WP.spec_ok]
-                        | some v7 =>
-                          have hv7 := attn_u32_checked_add_some ha7
+                        | some v6 =>
+                          have hv6 := attn_u32_checked_add_some ha6
+                          have h1024 : (1024#u32 : U32).val = 1024 := by decide
+                          rw [h1024] at hv6
                           dsimp only
-                          cases ha8 : U32.checked_add v7 v5 with
+                          cases ha7 : U32.checked_add v6 v4s with
                           | none => simp only [WP.spec_ok]
-                          | some v8 =>
-                            have hv8 := attn_u32_checked_add_some ha8
-                            simp only [WP.spec_ok]
-                            unfold prefillSmemBytesMin
+                          | some v7 =>
+                            have hv7 := attn_u32_checked_add_some ha7
                             dsimp only
-                            simp only [↓reduceIte]
-                            omega
+                            cases ha8 : U32.checked_add v7 v5 with
+                            | none => simp only [WP.spec_ok]
+                            | some v8 =>
+                              have hv8 := attn_u32_checked_add_some ha8
+                              simp only [WP.spec_ok]
+                              unfold prefillSmemBytesMin
+                              dsimp only
+                              simp only [↓reduceIte]
+                              omega
 
 @[step]
 private theorem derive_prefill_resources_spec

@@ -8,8 +8,9 @@ use rime_facts::TargetSm;
 
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
-use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{GateActivation, RowSpecError};
 use crate::codegen::tma::BufferDType;
@@ -651,6 +652,7 @@ pub fn emit_warp_argmax_key_idx(
 /// and certifies the assembled kernel (`certify_kernel`).
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_row_kernel(
+    emitter: Emitter,
     target_sm: TargetSm,
     io_dtype: ReductionIoDType,
     smem_bytes: u32,
@@ -696,5 +698,6 @@ pub fn finalize_row_kernel(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(target_sm, plan, 0, kernel, formal_abi)
+    let facts = NvidiaTargetFacts::for_sm(target_sm).map_err(RowSpecError::Legalize)?;
+    certify_kernel(emitter, facts, plan, 0, kernel, formal_abi)
 }

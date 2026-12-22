@@ -1146,7 +1146,12 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let q2 = match q_bytes.checked_mul(2) {
+        // Each stage holds a query tile and its output gradient.
+        let q_stage = match q_bytes.checked_mul(2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let q_total = match q_stage.checked_mul(cfg.stages) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1158,7 +1163,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let s2 = match s1.checked_add(q2) {
+        let s2 = match s1.checked_add(q_total) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };

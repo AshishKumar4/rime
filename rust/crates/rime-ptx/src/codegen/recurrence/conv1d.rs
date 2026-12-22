@@ -17,6 +17,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
@@ -484,7 +485,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::Conv1d, facts, isa_plan, 0, kernel, formal_abi)
 }
 
 /// Emits zero-atomic, deterministic causal depthwise conv1d backward kernel (`dx[B, T, C]`,
@@ -1086,5 +1087,5 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::Conv1dBackward, facts, isa_plan, 0, kernel, formal_abi)
 }

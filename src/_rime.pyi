@@ -2217,6 +2217,7 @@ class GeneratedKernelDict(TypedDict):
     zeroed_ret_indices: list[int]
     required_block: tuple[int, int, int]
     required_cluster: tuple[int, int, int]
+    known_defects: list[tuple[str, str]]
     ptx_text: str
     ptx_blake3: str
 

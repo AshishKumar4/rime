@@ -29,6 +29,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
     AttentionScheduleKind, derive_attention_plan,
@@ -481,7 +482,7 @@ fn emit_flash_decode_core(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(AttentionPlanError::Legalize)?;
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::Decode, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits shared decode prologue: loads parameters, derives `(b, hkv, sp, qi)`, clamps `kv_len`,
@@ -2360,5 +2361,5 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::DecodeMerge, facts, isa_plan, 0, kernel, formal_abi)
 }

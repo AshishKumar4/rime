@@ -25,6 +25,7 @@ use crate::codegen::abi::{
     ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
@@ -2226,7 +2227,7 @@ pub fn emit_grouped_gmm_ptx_with_facts(
             build_gmm_mma_sync(spec, plan, uses_tma, kernel_name, params)
         }
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::GroupedGmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 /// Emits cooperative on-the-fly transpose staging of `dY^T[tile_m, tile_k]` and `X^T[tile_n, tile_k]`
@@ -3476,5 +3477,5 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
             build_tgmm_mma_sync(spec, plan, kernel_name, params)
         }
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }

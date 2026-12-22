@@ -13,6 +13,7 @@ use crate::codegen::abi::{
     ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_and_split,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
@@ -3628,5 +3629,5 @@ fn emit_stage4_gemm_ptx_inner(
             }
         }
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::PersistentGemm, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }

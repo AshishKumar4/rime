@@ -14,12 +14,13 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::plan::GemmPlanError;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
 };
-use crate::codegen::legalize::{IsaRequest, legalize_nvidia_request};
+use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
@@ -802,6 +803,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
         uses_pdl: spec.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
 
     let f32_mask = dtype_bit(BufferDType::F32);
     let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype));
@@ -996,7 +998,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
         body: body.into(),
     };
     let generated =
-        certify_kernel::<GemmPlanError>(spec.target_sm, isa_plan, 0, kernel, formal_abi)?;
+        certify_kernel::<GemmPlanError>(Emitter::HookEpilogue, facts, isa_plan, 0, kernel, formal_abi)?;
     Ok((generated, vjp))
 }
 
@@ -1029,6 +1031,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         uses_pdl: spec.uses_pdl,
     };
     let isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
 
     let f32_mask = dtype_bit(BufferDType::F32);
     let cot_mask = dtype_bit(io_to_buffer_dtype(spec.cotangent_dtype));
@@ -1281,6 +1284,6 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         body: body.into(),
     };
     let generated =
-        certify_kernel::<GemmPlanError>(spec.target_sm, isa_plan, 0, kernel, formal_abi)?;
+        certify_kernel::<GemmPlanError>(Emitter::HookEpilogueVjp, facts, isa_plan, 0, kernel, formal_abi)?;
     Ok((generated, vjp))
 }

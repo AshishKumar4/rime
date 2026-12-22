@@ -18,6 +18,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
@@ -1390,7 +1391,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::ChunkBackwardDqDh, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
 
 // ===========================================================================
@@ -2438,5 +2439,5 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, plan.tmem_columns, kernel, formal_abi)
+    certify_kernel(Emitter::ChunkBackwardWyKey, facts, isa_plan, plan.tmem_columns, kernel, formal_abi)
 }
