@@ -5190,7 +5190,7 @@ private theorem gemm_grid_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Ok both =>
   obtain ⟨splits, active_ctas⟩ := both
   simp only [try_branch_ok, bind_ok]
-  dsimp only at hrs ⊢
+  dsimp only [uncurry] at hrs ⊢
   obtain ⟨hs1, hact, hasked, hnumbered⟩ := hrs
   have hone : (1#u32 : Std.U32).val = 1 := rfl
   by_cases ht : is_tgmm = true
@@ -5363,7 +5363,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Ok grid =>
   obtain ⟨splits, active_ctas, band⟩ := grid
   simp only [try_branch_ok, bind_ok]
-  dsimp only at hg ⊢
+  dsimp only [uncurry] at hg ⊢
   obtain ⟨hs1, hact, hb1, hsteps, hcol, hasked, hnumbered⟩ := hg
   simp only [WP.spec_ok, GemmPlanOk]
   refine ⟨⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, hst1, hst6,

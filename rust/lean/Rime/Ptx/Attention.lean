@@ -3150,7 +3150,7 @@ private theorem plan_attention_decode_spec
         | Ok val =>
           obtain ⟨sp, sm⟩ := val
           simp only [attn_try_branch_ok, bind_ok]
-          dsimp only at hr2
+          dsimp only [uncurry] at hr2 ⊢
           obtain ⟨hsp1, hsp_hi, hsm_hw, hsp_dir, hsp_asked, hsm_mrg, hsm_tile⟩ := hr2
           have hsm_eq : (req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect) → sm = tb := fun h =>
             hsm_tile (by rcases h with h | h <;> simp [h])
