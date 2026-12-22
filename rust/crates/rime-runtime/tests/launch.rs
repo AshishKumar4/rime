@@ -1114,6 +1114,15 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     ));
     let from = step.view(from, BufferDType::U32, &[2]).unwrap();
     step.copy(from, to).unwrap();
+    // Bytes may be where words cannot.
+    let odd = bytes.storage().slice_bytes(1, 4).unwrap();
+    // SAFETY: only this test uses the memory, and it is initialized.
+    let odd = unsafe { Tensor::from_storage(BufferDType::U8, &[4], odd) }.unwrap();
+    let odd = step.tensor(&odd);
+    assert!(matches!(
+        step.view(odd, BufferDType::U32, &[1]),
+        Err(RuntimeError::Misaligned { .. })
+    ));
     // The planner knows both for one tensor.
     let same = step.view(to, BufferDType::U8, &[8]).unwrap();
     let back = step.tensor(&bytes);
