@@ -823,6 +823,8 @@ struct Warp {
     /// lanes that did something there since.
     fenced: [u32; LANES],
     unfenced: u32,
+    /// [`Self::fenced_by`] of each lane when all lanes last met.
+    met: [u32; LANES],
     steps: u64,
     /// Per register, and how many there are.
     busy: Vec<Option<Busy>>,
@@ -922,6 +924,7 @@ impl Warp {
             epoch: 1,
             fenced: [0; LANES],
             unfenced: 0,
+            met: [u32::MAX; LANES],
             steps: 0,
             busy: vec![None; program.n_regs],
             n_busy: 0,
@@ -978,10 +981,19 @@ impl Warp {
         }
     }
 
-    /// The time up to which `lane` (or every lane) fenced its generic accesses.
-    fn fenced_since(&self, lane: u8) -> u32 {
-        let of = if lane == MANY_LANES { ALL_LANES } else { 1 << lane };
-        lanes(self.unfenced & of).map(|lane| self.fenced[lane]).min().unwrap_or(self.now)
+    /// The time up to which `lane` fenced its generic accesses.
+    const fn fenced_by(&self, lane: usize) -> u32 {
+        if self.unfenced >> lane & 1 == 1 { self.fenced[lane] } else { u32::MAX }
+    }
+
+    /// The time up to which the lanes `mask` know `lane` (or every lane) to have fenced its generic accesses. Of a fence
+    /// after all lanes last met, only the lane that made it knows.
+    fn known_fenced(&self, mask: u32, lane: u8) -> u32 {
+        let until = |lane: usize| if mask >> lane & 1 == 1 { self.fenced_by(lane) } else { self.met[lane] };
+        match lane {
+            MANY_LANES => (0..LANES).map(until).fold(u32::MAX, u32::min),
+            lane => until(lane.into()),
+        }
     }
 
     /// The lanes of `mask` touch shared memory now.
@@ -1070,6 +1082,7 @@ impl Warp {
             self.clock.acquire(&clock);
             join(&mut self.clock.tmem, &clock.tmem);
         }
+        self.met = std::array::from_fn(|lane| self.fenced_by(lane));
         self.epoch += 1;
     }
 
@@ -1813,7 +1826,8 @@ impl<'a> Machine<'a> {
             if event.lane != by.lane && warp.epoch <= event.epoch {
                 return false;
             }
-            return view != View::Proxy || warp.fenced_since(event.lane) >= event.time;
+            let mask = if by.lane == MANY_LANES { ALL_LANES } else { 1 << by.lane };
+            return view != View::Proxy || warp.known_fenced(mask, event.lane) >= event.time;
         }
         if event.comp == self.tmem_comp(by.cta, by.warp) {
             return true;
@@ -1917,7 +1931,7 @@ impl<'a> Machine<'a> {
             comp: self.warp_comp(c, w),
             waited: std::array::from_fn(|lane| warp.waits.until(lane, mask, warp.now)),
             fenced: std::array::from_fn(|lane| {
-                warp.touches.until(lane, mask, warp.now).min(warp.fenced_since(lane as u8))
+                warp.touches.until(lane, mask, warp.now).min(warp.known_fenced(mask, lane as u8))
             }),
         }
     }
@@ -2406,10 +2420,14 @@ impl<'a> Machine<'a> {
     fn over_by_now(&self, (c, w): (usize, usize), mask: u32) -> Knowledge {
         let warp = &self.ctas[c].warps[w];
         let partial = warp.partial.iter().filter(|(lanes, _)| lanes & mask != 0);
+        // Of whole warps, `sync` tells what they did in memory, whichever lane arrived.
+        let warps = self.ctas.len() * self.n_warps();
         let mut over = Knowledge::new();
         for clock in partial.map(|(_, clock)| clock).chain([&warp.clock]) {
             join(&mut over, &clock.over);
-            join(&mut over, &clock.sync);
+            for (comp, time) in clock.sync.iter().enumerate().skip(warps) {
+                raise(&mut over, comp as u32, *time);
+            }
         }
         over
     }
@@ -2427,6 +2445,8 @@ impl<'a> Machine<'a> {
         let shows = Clock { over: self.over_by_now((by.cta, by.warp), 1 << by.lane), ..Clock::default() };
         let word = self.word_of_operation((by.cta, by.warp), 1 << by.lane);
         self.arrive(index, &Arrival { count: 0, tx: -i64::from(bytes), shows: &shows, word: &word })?;
+        // What the warp does next comes after this was started, and not before it.
+        self.ctas[by.cta].warps[by.warp].close_time();
         Ok(access)
     }
 
