@@ -89,17 +89,17 @@ int main(int argc, char** argv) {
   assert(noload == handle);
 
   rime::xla_wire::RegionPlanRequest req;
-  req.composite_name = "rime.gemm_bf16_leaf";
+  req.composite_name = "rime.gemm";
   req.composite_version = 1;
   req.target.sm_major = 9;
   req.target.sm_minor = 0;
   req.target.arch_suffix = rime::xla_wire::ArchSuffix::kAccelerated;
   req.operands = {
-      {rime::xla_wire::Dtype::kBf16, {32, 64}, {1, 0}},
-      {rime::xla_wire::Dtype::kBf16, {64, 32}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
   };
-  req.results = {{rime::xla_wire::Dtype::kBf16, {32, 32}, {1, 0}}};
-  req.attrs = {{"transpose_a", false}, {"transpose_b", false}};
+  req.results = {{rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}}};
+  req.attrs = {};
 
   rime::xla_wire::RegionPlanResponse plan;
   std::string err;
@@ -148,17 +148,17 @@ _SMOKE_CPP = r"""
 int main() {
   assert(rime_xla_abi_version() == RIME_XLA_ABI_VERSION);
   rime::xla_wire::RegionPlanRequest req;
-  req.composite_name = "rime.gemm_bf16_leaf";
+  req.composite_name = "rime.gemm";
   req.composite_version = 1;
   req.target.sm_major = 9;
   req.target.sm_minor = 0;
   req.target.arch_suffix = rime::xla_wire::ArchSuffix::kAccelerated;
   req.operands = {
-      {rime::xla_wire::Dtype::kBf16, {32, 64}, {1, 0}},
-      {rime::xla_wire::Dtype::kBf16, {64, 32}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
   };
-  req.results = {{rime::xla_wire::Dtype::kBf16, {32, 32}, {1, 0}}};
-  req.attrs = {{"transpose_a", false}, {"transpose_b", false}};
+  req.results = {{rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}}};
+  req.attrs = {};
 
   rime::xla_wire::RegionPlanResponse plan;
   std::string err;

@@ -17,7 +17,11 @@ use crate::codegen::tma::{
     TmaOobFill, TmaSpecError, TmaSwizzle, TmaTiledSpec, select_inner_box_swizzle_with_override,
     validate_tma_tiled_spec,
 };
-use crate::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
+/// Architectural CUDA grid dimension limits shared across `sm_80..sm_121a` (matching
+/// `XLA_FFI_Dim3`'s signed 32-bit fields).
+pub const CUDA_MAX_GRID_X: u32 = i32::MAX as u32;
+pub const CUDA_MAX_GRID_Y: u32 = 65_535;
+pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
 const ABI_VERSION: u8 = 3;

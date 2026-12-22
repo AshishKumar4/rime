@@ -294,7 +294,7 @@ def _assert_wheel_isolated_and_coexistence_pickle(
         "except TypeError:\n"
         "    bad_nonmap = True\n"
         "assert bad_nonmap; "
-        "assert '.entry rime_gemm_bf16_leaf' in rime.emit_gemm_bf16_leaf('sm_103a'); "
+        "assert 'rime_gemm_s4_' in rime.codegen_emit_stage4_gemm_ptx('sm_103a', 128, 128, 128)['name']; "
         "sids = rime.algebra_schema_ids(); "
         "assert set(sids['ctor_sorts']) == set(sids['ctors']) and sids['ctor_sorts']['TermLeaf'] == 'Term'; "
         "assert sids['node_tags'] == {'Int': 0, 'Float': 1, 'Str': 2, 'IntVec': 3, 'TermVec': 4, 'Ctor': 5}; "
@@ -738,7 +738,7 @@ def test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without
         init_pyi = zf.read("rime/__init__.pyi").decode("utf-8")
         ast.parse(init_pyi)
         assert "from ._rime import (" in init_pyi and "import _rime" not in init_pyi
-        for sym in ("TargetHandle", "facts_catalog_targets", "emit_gemm_bf16_leaf", "LAUNCH_ABI_VERSION"):
+        for sym in ("TargetHandle", "facts_catalog_targets", "codegen_emit_stage4_gemm_ptx", "LAUNCH_ABI_VERSION"):
             assert f"{sym} as {sym}" in init_pyi
         for type_only in ("PtxasProbe", "MeasuredLike", "ClockedDict", "EquivalenceStatus"):
             assert type_only not in init_pyi

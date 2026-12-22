@@ -19,7 +19,6 @@ use rime_xla::c_api::{
     RimeXlaBuf, RimeXlaStatus, rime_xla_abi_version, rime_xla_compile_kernel, rime_xla_free_buf,
     rime_xla_plan_region,
 };
-use rime_xla::plan::COMPOSITE_GEMM_BF16_LEAF;
 use rime_xla::stage4_attention::{
     COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_ATTENTION_DECODE_MERGE,
     COMPOSITE_ATTENTION_DECODE_SPLIT_KV, COMPOSITE_QSA_ATTENTION_BWD, COMPOSITE_QSA_ATTENTION_FWD,
@@ -426,31 +425,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     let attn_scale_log2e = ((0.125_f64 * std::f64::consts::LOG2_E) as f32).to_bits();
 
     let cases = vec![
-        // 1. Legacy Stage 5.1 BF16 GEMM leaf (in-place accumulator aliased via Result(0)).
-        CertCase {
-            label: "gemm_bf16_leaf_b300",
-            composite: COMPOSITE_GEMM_BF16_LEAF,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[32, 64]),
-                tensor(Dtype::Bf16, &[64, 32]),
-                tensor(Dtype::Bf16, &[32, 32]),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[32, 32])],
-            attrs: vec![
-                ("transpose_a".into(), AttrValue::Bool(false)),
-                ("transpose_b".into(), AttrValue::Bool(false)),
-            ],
-            has_inplace_accumulator: true,
-            expect_tma: 0,
-            expect_pdl: false,
-            expect_aliases: vec![OutputAlias {
-                result_index: 0,
-                operand_index: 2,
-            }],
-            expect_bindings: vec![Operand(0), Operand(1), Res(0)],
-        },
-        // 2. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
+        // 1. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
         CertCase {
             label: "gemm_s4_bf16_b300_tma",
             composite: COMPOSITE_STAGE4_GEMM,

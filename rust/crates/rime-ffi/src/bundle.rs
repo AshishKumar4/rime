@@ -1090,9 +1090,8 @@ impl LaunchDescriptor {
         &self,
     ) -> Result<crate::ffi_abi::PackedLaunchDims, FfiError> {
         use crate::ffi_abi::{LaunchDimError, validate_and_pack_launch_dims};
-        use rime_ptx::leaf::{
-            CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, GEMM_BF16_LEAF_SYMBOL,
-        };
+        use crate::handler::GEMM_BF16_LEAF_SYMBOL;
+        use rime_ptx::codegen::abi::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
         let require_grid_z_one = self.entry_symbol == GEMM_BF16_LEAF_SYMBOL;
         let max_cluster_ctas = target_sm_max_cluster_ctas(self.target_sm);
         let [gx, gy, gz] = self.grid;
@@ -1522,7 +1521,7 @@ pub(crate) mod tests {
             flags: 0,
             expected_args: 2,
             expected_rets: 1,
-            entry_symbol: rime_ptx::leaf::GEMM_BF16_LEAF_SYMBOL.into(),
+            entry_symbol: crate::handler::GEMM_BF16_LEAF_SYMBOL.into(),
         };
         let raw = desc.encode_bytes();
         assert!(raw.len() < 164, "launch descriptor bloated: {} B", raw.len());

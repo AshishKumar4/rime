@@ -107,7 +107,7 @@ Or build the wheel directly from this repository:
 python3 rust/packaging/release.py wheel --out-dir dist
 ```
 
-From Python you can build typed regions with `RegionBuilder`, compute content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), query hardware facts (`facts_catalog_targets`), emit and assemble PTX (`emit_gemm_bf16_leaf`, `assemble_and_inspect`), manage verified `.rimekb` kernel bundles, and pass XLA FFI capsules (`ffi_handler_capsule`) straight into JAX custom calls.
+From Python you can build typed regions with `RegionBuilder`, compute content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), query hardware facts (`facts_catalog_targets`), emit and assemble PTX (`codegen_emit_stage4_gemm_ptx`, `assemble_and_inspect`), manage verified `.rimekb` kernel bundles, and pass XLA FFI capsules (`ffi_handler_capsule`) straight into JAX custom calls.
 
 ## Built for AI agents too
 

@@ -146,7 +146,7 @@ mod tests {
     use std::slice;
 
     use super::*;
-    use crate::plan::COMPOSITE_GEMM_BF16_LEAF;
+    use crate::stage4_gemm::COMPOSITE_STAGE4_GEMM;
     use crate::wire::{
         ArchSuffix, AttrValue, CompileKernelResponse, CompiledKernelPayload, KernelArgBinding,
         DeviceTarget, Dtype, OutputAlias, RegionPlanResponse, TensorDesc,
@@ -183,34 +183,37 @@ mod tests {
     fn c_api_end_to_end_plan_layout_folding_and_compile_roundtrip() {
         assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
 
-        // 1. In-place BF16 GEMM (`C = C_in + A^T @ B`) over C ABI.
+        // 1. In-place Stage 4 BF16 GEMM (`C = C_in + A @ B`) over C ABI.
         let plan_req = RegionPlanRequest {
-            composite_name: COMPOSITE_GEMM_BF16_LEAF.into(),
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,
             target: b300_target(),
             operands: vec![
                 TensorDesc {
                     dtype: Dtype::Bf16,
-                    dims: vec![19, 17], // K=19, M=17 with transpose_a=true
+                    dims: vec![128, 128],
                     minor_to_major: Vec::new(),
                 },
                 TensorDesc {
                     dtype: Dtype::Bf16,
-                    dims: vec![19, 33], // K=19, N=33
-                    minor_to_major: vec![0, 1], // col-major hint preserved!
+                    dims: vec![128, 128],
+                    minor_to_major: Vec::new(),
                 },
                 TensorDesc {
                     dtype: Dtype::Bf16,
-                    dims: vec![17, 33], // C_in
+                    dims: vec![128, 128],
                     minor_to_major: Vec::new(),
                 },
             ],
             results: vec![TensorDesc {
                 dtype: Dtype::Bf16,
-                dims: vec![17, 33],
+                dims: vec![128, 128],
                 minor_to_major: Vec::new(),
             }],
-            attrs: vec![("transpose_a".into(), AttrValue::Bool(true))],
+            attrs: vec![
+                ("accumulate".into(), AttrValue::Bool(true)),
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+            ],
             has_inplace_accumulator: true,
         };
         let req_bytes = plan_req.encode().unwrap();
@@ -231,7 +234,7 @@ mod tests {
         assert_eq!(plan_resp.custom_call_target, RIME_XLA_CUSTOM_CALL_TARGET);
         assert_eq!(
             plan_resp.operand_layouts,
-            vec![vec![1, 0], vec![0, 1], vec![1, 0]]
+            vec![vec![1, 0], vec![1, 0], vec![1, 0]]
         );
         assert_eq!(plan_resp.result_layouts, vec![vec![1, 0]]);
         assert_eq!(
@@ -242,32 +245,30 @@ mod tests {
             }]
         );
 
-        // 2. Compile with XLA finalized col-major layout on A and B:
-        //    A had logical transpose_a=true + physical col-major [0,1] -> phys_trans_a=false!
-        //    B had logical transpose_b=false + physical col-major [0,1] -> phys_trans_b=true!
+        // 2. Compile finalized row-major tensors into native Stage 4 Blackwell tcgen05 PTX.
         let compile_req = CompileKernelRequest {
             backend_config: plan_resp.backend_config.clone(),
             target: b300_target(),
             operands: vec![
                 TensorDesc {
                     dtype: Dtype::Bf16,
-                    dims: vec![19, 17],
-                    minor_to_major: vec![0, 1],
+                    dims: vec![128, 128],
+                    minor_to_major: vec![1, 0],
                 },
                 TensorDesc {
                     dtype: Dtype::Bf16,
-                    dims: vec![19, 33],
-                    minor_to_major: vec![0, 1],
+                    dims: vec![128, 128],
+                    minor_to_major: vec![1, 0],
                 },
                 TensorDesc {
                     dtype: Dtype::Bf16,
-                    dims: vec![17, 33],
+                    dims: vec![128, 128],
                     minor_to_major: vec![1, 0],
                 },
             ],
             results: vec![TensorDesc {
                 dtype: Dtype::Bf16,
-                dims: vec![17, 33],
+                dims: vec![128, 128],
                 minor_to_major: vec![1, 0],
             }],
             output_aliases: vec![OutputAlias {
@@ -292,28 +293,25 @@ mod tests {
         assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(cerr).is_empty());
         let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
-        assert!(kresp.entry_symbol.starts_with("rime_gemm_bf16_xla_"));
-        assert_eq!(kresp.grid_dims, [3, 2, 1]);
-        assert_eq!(kresp.block_dims, [16, 16, 1]);
-        assert_eq!(kresp.cluster_dims, [0, 0, 0]);
-        assert_eq!(kresp.shared_memory_bytes, 1024);
+        assert!(kresp.entry_symbol.starts_with("rime_gemm_s4_"));
+        assert_eq!(kresp.block_dims, [256, 1, 1]);
         assert_eq!(kresp.metrics, None);
         assert_eq!(
             kresp.arg_bindings,
             vec![
                 KernelArgBinding::Operand(0),
                 KernelArgBinding::Operand(1),
+                KernelArgBinding::Operand(2),
                 KernelArgBinding::Result(0),
+                KernelArgBinding::ScalarU32(128),
+                KernelArgBinding::ScalarU32(128),
+                KernelArgBinding::ScalarU32(128),
             ]
         );
         let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {
             panic!("expected PTX payload when ptxas_path is None");
         };
-        // flags = FLAG_ACCUMULATE_BF16_ROUNDED (8) | FLAG_TRANSPOSE_B (4) = 12; lda = K = 19, ldb = K = 19
-        assert!(ptx.contains("mov.u64 %rd6, 19;"));
-        assert!(ptx.contains("mov.u64 %rd7, 19;"));
-        assert!(ptx.contains("mov.u32 %r0,  12;"));
-        assert!(!ptx.contains("param_meta"));
+        assert!(ptx.contains("tcgen05.mma"));
 
         // 3. Recompiling an algebraically identical call yields identical entry_symbol & digest
         //    (proving GpuExecutableProto::thunk_payloads deduplicates identical sites to 1 copy).
@@ -362,13 +360,13 @@ mod tests {
         assert!(take_buf_bytes(out_plan).is_empty());
         assert!(!take_buf_bytes(out_err).is_empty());
 
-        // Declined: sm_75 (pre-Ampere, no bf16 GEMM leaf).
+        // Declined: sm_75 (pre-Ampere, no Stage 4 BF16 GEMM).
         let mut turing = b300_target();
         turing.sm_major = 7;
         turing.sm_minor = 5;
         turing.arch_suffix = ArchSuffix::Base;
         let turing_req = RegionPlanRequest {
-            composite_name: COMPOSITE_GEMM_BF16_LEAF.into(),
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,
             target: turing,
             operands: vec![

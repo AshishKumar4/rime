@@ -16,11 +16,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rime_ptx::leaf::{
-    FLAG_ACCUMULATE_BF16_ROUNDED, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B,
-    GEMM_BF16_LEAF_SYMBOL, GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
-};
-
 use crate::bundle::{ImageEntry, LAUNCH_CHECKSUM_BYTES, LAUNCH_HEADER_BYTES, LaunchDescriptor};
 use crate::ffi_abi::{
     self, GemmAbiError, GemmBufferCheckInput, GemmBufferSlicePlan, RecordActionKind,
@@ -29,21 +24,42 @@ use crate::registry;
 use crate::tma_encode::EncodedKernelArgs;
 use crate::xla_c_api::*;
 use rime_ptx::codegen::abi::{
-    FormalKernelAbi, decode_formal_abi, validate_runtime_buffer_aliases,
-    validate_stage4_launch_against_abi,
+    CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, FormalKernelAbi, decode_formal_abi,
+    validate_runtime_buffer_aliases, validate_stage4_launch_against_abi,
 };
+
+pub(crate) const GEMM_BF16_LEAF_SYMBOL: &str = "rime_gemm_bf16_leaf_v2";
+const GEMM_LEAF_TILE: u32 = 16;
+const GEMM_LEAF_SMEM_BYTES: u32 = 2 * GEMM_LEAF_TILE * GEMM_LEAF_TILE * 2;
+const FLAG_ACCUMULATE_INPLACE: u32 = 1 << 0;
+const FLAG_TRANSPOSE_A: u32 = 1 << 1;
+const FLAG_TRANSPOSE_B: u32 = 1 << 2;
+const FLAG_ACCUMULATE_BF16_ROUNDED: u32 = 1 << 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(16))]
+struct GemmLeafMeta {
+    m: u64,
+    n: u64,
+    k: u64,
+    lda: u64,
+    ldb: u64,
+    ldc: u64,
+    flags: u32,
+    _pad: [u32; 3],
+}
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, decode_buffer_contracts,
     decode_param_bindings,
 };
 use crate::xla_struct_size;
 
-// Compile-time constant parity assertions pinning `ffi_abi` to `rime_ptx::leaf`, `xla_c_api`,
+// Compile-time constant parity assertions pinning `ffi_abi` to `rime_ptx::codegen::abi`, `xla_c_api`,
 // and `bundle`.
 const _: () = {
-    assert!(ffi_abi::cuda_max_grid_x() == rime_ptx::leaf::CUDA_MAX_GRID_X);
-    assert!(ffi_abi::cuda_max_grid_y() == rime_ptx::leaf::CUDA_MAX_GRID_Y);
-    assert!(ffi_abi::cuda_max_grid_z() == rime_ptx::leaf::CUDA_MAX_GRID_Z);
+    assert!(ffi_abi::cuda_max_grid_x() == CUDA_MAX_GRID_X);
+    assert!(ffi_abi::cuda_max_grid_y() == CUDA_MAX_GRID_Y);
+    assert!(ffi_abi::cuda_max_grid_z() == CUDA_MAX_GRID_Z);
     assert!(ffi_abi::flag_accumulate_inplace() == FLAG_ACCUMULATE_INPLACE);
     assert!(ffi_abi::flag_transpose_a() == FLAG_TRANSPOSE_A);
     assert!(ffi_abi::flag_transpose_b() == FLAG_TRANSPOSE_B);
@@ -1608,7 +1624,6 @@ mod tests {
     use super::*;
     use crate::bundle::tests::minimal_elf_cubin_for_symbol;
     use rime_facts::TargetSm;
-    use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
         let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
@@ -1776,7 +1791,7 @@ mod tests {
     #[test]
     fn launch_dims_validate_cuda_grid_limits_and_allow_grid_stride_skinny_matrices() {
         // Skinny M = 1_048_561, N = 1, K = 1 maps to legal grid [1, 65_535, 1] and passes FFI check.
-        let skinny_grid = rime_ptx::leaf::gemm_leaf_grid_dims(1_048_561, 1);
+        let skinny_grid = [1, CUDA_MAX_GRID_Y, 1];
         assert_eq!(skinny_grid, [1, CUDA_MAX_GRID_Y, 1]);
         let skinny_state = sample_site_state(skinny_grid, 0);
         let dims = validate_launch_dims(&skinny_state.desc).expect("legal skinny grid");

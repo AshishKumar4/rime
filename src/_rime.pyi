@@ -12,15 +12,9 @@ RIME_SOURCE_DIGEST: str
 RIME_ALGEBRA_SOURCE_DIGEST: str
 CUDA_TARGET_NAME: str
 CPU_ABI_TARGET_NAME: str
-GEMM_BF16_LEAF_SYMBOL: str
-GEMM_LEAF_TILE: int
-GEMM_LEAF_SMEM_BYTES: int
 CUDA_MAX_GRID_X: int
 CUDA_MAX_GRID_Y: int
 CUDA_MAX_GRID_Z: int
-FLAG_ACCUMULATE_INPLACE: int
-FLAG_TRANSPOSE_A: int
-FLAG_TRANSPOSE_B: int
 CANON_NODE_KINDS: dict[str, int]
 
 class CanonNodeKinds:
@@ -947,8 +941,6 @@ def derive_ahead_artifact_key(
     xla_flags: Sequence[str] = ...,
 ) -> str: ...
 def fresh_local_exec_key() -> int: ...
-def emit_gemm_bf16_leaf(target_sm: str) -> str: ...
-def gemm_leaf_grid(m: int, n: int) -> tuple[int, int, int]: ...
 def probe_ptxas_binary(ptxas_path: str, flags: Sequence[str]) -> PtxasProbe: ...
 def assemble_and_inspect(
     ptx: str,
