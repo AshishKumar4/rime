@@ -70,6 +70,14 @@ pub fn emit_scalar_store_from_f32(
     }
 }
 
+/// Jumps to `unaligned` unless the address `ptr_u64` is a multiple of 16. Overwrites `%r_low` and `%p_low`.
+pub(crate) fn emit_branch_unless_vector_aligned(body: &mut Vec<String>, ptr_u64: &str, unaligned: &str) {
+    body.push(format!("cvt.u32.u64 %r_low, {ptr_u64};"));
+    body.push("and.b32 %r_low, %r_low, 15;".into());
+    body.push("setp.ne.u32 %p_low, %r_low, 0;".into());
+    body.push(format!("@%p_low bra {unaligned};"));
+}
+
 /// Scalar load from shared memory (`saddr_u32`) into `dst_f32`.
 pub fn emit_smem_scalar_load_to_f32(
     body: &mut Vec<String>,
@@ -208,6 +216,31 @@ pub fn emit_v4_global_store_from_f32(
                 "st.global.v4.b32 [{ptr_u64}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"
             ));
         }
+    }
+}
+
+/// Registers of the results a store loop writes together.
+pub(crate) const RESULTS: [&str; 8] =
+    ["%f_w0", "%f_w1", "%f_w2", "%f_w3", "%f_w4", "%f_w5", "%f_w6", "%f_w7"];
+
+/// How many of a row's `count` results to store at once: 16 bytes of them if rows hold whole vectors, which then
+/// all start at a multiple of 16 bytes, else one.
+pub(crate) fn results_per_store(count: u32, io_dtype: ReductionIoDType) -> u32 {
+    let vector = 16 / io_dtype.element_bytes();
+    if count.is_multiple_of(vector) { vector } else { 1 }
+}
+
+/// Stores the first `results` of [`RESULTS`], as [`results_per_store`] chose, at `ptr_u64`.
+pub(crate) fn emit_results_store(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    results: u32,
+    io_dtype: ReductionIoDType,
+) {
+    if results == 1 {
+        emit_scalar_store_from_f32(body, ptr_u64, RESULTS[0], io_dtype);
+    } else {
+        emit_v4_global_store_from_f32(body, ptr_u64, &RESULTS[..results as usize], io_dtype);
     }
 }
 

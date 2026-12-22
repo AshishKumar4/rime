@@ -37,7 +37,8 @@ use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_re
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::{
-    emit_gate_act_f32, emit_scalar_load_to_f32, io_to_buffer_dtype,
+    emit_branch_unless_vector_aligned, emit_gate_act_f32, emit_scalar_load_to_f32,
+    emit_v4_global_store_from_f32, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -906,6 +907,8 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     let res_ptr = (fused_epilogue && req.epilogue.has_residual()).then_some("%rd_res");
     let acc_in_ptr = (fused_epilogue && req.accumulate).then_some("%rd_acc_in");
 
+    // The results of `splits` parts lie side by side as FP32: `[M_out, splits, out_n]`.
+    let in_fours = !paired && (splits > 1 || matches!(req.output_dtype, GemmOutputDType::F32));
     for c in 0..cols_per_thread {
         body.push(format!("@!%p_c{c} bra L_ST_{c};"));
         body.push(format!("add.u32 %r_col, %r_cbase, {c};"));
@@ -966,15 +969,17 @@ pub fn emit_splitk_gemv_ptx_with_facts(
                     "%r_col",
                     "%r_ldo",
                 );
-                emit_epilogue_store_f32(
-                    &mut body,
-                    &reg,
-                    req.output_dtype,
-                    "%rd_out",
-                    "%r_m",
-                    "%r_col",
-                    "%r_ldo",
-                );
+                if !in_fours {
+                    emit_epilogue_store_f32(
+                        &mut body,
+                        &reg,
+                        req.output_dtype,
+                        "%rd_out",
+                        "%r_m",
+                        "%r_col",
+                        "%r_ldo",
+                    );
+                }
             }
         } else if paired {
             // Layout: `[M_out, splits, 2, out_n]` FP32.
@@ -989,17 +994,27 @@ pub fn emit_splitk_gemv_ptx_with_facts(
             body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
             body.push(format!("st.global.f32 [%rd_ptr], %f_u{c};"));
-        } else {
-            // Layout: `[M_out, splits, out_n]` FP32.
-            body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
-            body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
-            body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
-            body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-            body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-            body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
-            body.push(format!("st.global.f32 [%rd_ptr], %f_g{c};"));
         }
         body.push(format!("L_ST_{c}:"));
+    }
+
+    if in_fours {
+        body.push("@!%p_c0 bra L_EXIT;".into());
+        body.push(format!("mad.lo.u32 %r_tmp, %r_m, {splits}, %r_sp;"));
+        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_ptr, %r_cbase;".into());
+        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+        body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+        body.push("@!%p_c3 bra L_ONE_BY_ONE;".into());
+        emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", "L_ONE_BY_ONE");
+        let four = ["%f_g0", "%f_g1", "%f_g2", "%f_g3"];
+        emit_v4_global_store_from_f32(&mut body, "%rd_ptr", &four, ReductionIoDType::F32);
+        body.push("bra L_EXIT;".into());
+        body.push("L_ONE_BY_ONE:".into());
+        for c in 0..cols_per_thread {
+            body.push(format!("@%p_c{c} st.global.f32 [%rd_ptr + {}], %f_g{c};", 4 * c));
+        }
     }
 
     body.push("L_EXIT:".into());
@@ -1019,6 +1034,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         "%p_sub_done".into(),
         "%p_n0".into(),
         "%p_n1".into(),
+        "%p_low".into(),
     ];
     let mut u64_names: Vec<String> = vec![
         "%rd_x".into(),
@@ -1095,7 +1111,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
             PtxType::U32,
             &[
                 "%r_M_src", "%r_M_out", "%r_N", "%r_K", "%r_G", "%r_ldo", "%r_tid", "%r_m",
-                "%r_nt", "%r_sp", "%r_kl", "%r_nl", "%r_cbase", "%r_col", "%r_exp", "%r_exp_safe",
+                "%r_nt", "%r_sp", "%r_kl", "%r_nl", "%r_low", "%r_cbase", "%r_col", "%r_exp", "%r_exp_safe",
                 "%r_slots", "%r_src_row", "%r_ksteps", "%r_ks", "%r_ke", "%r_k_vec_end",
                 "%r_kbytes", "%r_wkbytes", "%r_wsfbytes", "%r_k", "%r_kb", "%r_kb_end", "%r_sub",
                 "%r_w4", "%r_sb", "%r_nmag", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",

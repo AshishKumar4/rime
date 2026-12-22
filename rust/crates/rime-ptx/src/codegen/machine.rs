@@ -2052,9 +2052,10 @@ impl<'a> Machine<'a> {
         found
     }
 
-    fn shared_causes(&self, c: usize, at: u32, bytes: u32, overwrites: bool) -> Step<Vec<Event>> {
+    fn shared_causes(&self, c: usize, spans: &[(u32, u32)], overwrites: bool) -> Step<Vec<Event>> {
         let words = &self.ctas[c].smem;
-        let tracks = self.shared_span(at, bytes)?.map(|i| &words[i].track);
+        let spans: Step<Vec<_>> = spans.iter().map(|(at, bytes)| self.shared_span(*at, *bytes)).collect();
+        let tracks = spans?.into_iter().flatten().map(|i| &words[i].track);
         Ok(Self::causes(tracks, overwrites, None))
     }
 
@@ -2089,10 +2090,10 @@ impl<'a> Machine<'a> {
         stages.live.iter().copied().filter(|i| !self.used_up(by, stages.last[*i]).0).collect()
     }
 
-    /// What the loads of `place`'s warp may wait for, once one of them overwrites `bytes` at `at`.
-    fn load_needs(&mut self, (c, w): (usize, usize), at: u32, bytes: u32) -> Step<Knowledge> {
+    /// What the loads of a warp may wait for, once they overwrite `spans`, each an address and a size.
+    fn load_needs(&mut self, (c, w): (usize, usize), spans: &[(u32, u32)]) -> Step<Knowledge> {
         let mut needed = std::mem::take(&mut self.ctas[c].warps[w].load_needs);
-        for cause in self.shared_causes(c, at, bytes, true)? {
+        for cause in self.shared_causes(c, spans, true)? {
             self.learn((c, w), &mut needed, cause);
         }
         self.ctas[c].warps[w].load_needs = needed.clone();
@@ -2109,7 +2110,7 @@ impl<'a> Machine<'a> {
         (at, bytes): (u32, u32),
     ) -> Step<()> {
         let (c, w, _) = place;
-        let needed = self.load_needs((c, w), at, bytes)?;
+        let needed = self.load_needs((c, w), &[(at, bytes)])?;
         let barrier = &self.barriers[index];
         let done = (self.barrier_comp(index), barrier.phases + 1);
         let last = ((at + bytes) as usize / 4 - 1, done);
@@ -2157,19 +2158,17 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// A `cp.async` by lane 0 about to write 16 bytes at `at`.
-    fn note_copy(&mut self, (c, w): (usize, usize), pc: usize, at: u32, ticket: u32) -> Step<()> {
-        let needed = self.load_needs((c, w), at, 16)?;
+    /// A `cp.async` by lane 0 about to write 16 bytes at `at`, when its warp may wait for `needed`.
+    fn note_copy(&mut self, (c, w): (usize, usize), pc: usize, (at, ticket): (u32, u32), needed: Knowledge) {
         let last = (at as usize / 4, (TICKET, ticket));
         if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
             batch.stage = batch.stage.min(at);
             batch.end = batch.end.max(at + 16);
             batch.bytes += 16;
-            join(&mut batch.needed, &needed);
             if let Some(end) = self.ctas[c].warps[w].copies_of_lane_0.last.last_mut() {
                 *end = last;
             }
-            return Ok(());
+            return;
         }
         let known = self.knowledge((c, w, 0));
         let done = (self.copy_comp(c, w), self.ctas[c].warps[w].groups + 1);
@@ -2190,7 +2189,6 @@ impl<'a> Machine<'a> {
             laps,
         });
         warp.copies_of_lane_0.last.push(last);
-        Ok(())
     }
 
     /// `cp.async.commit_group` at `pc` by lanes `mask`.
@@ -2747,6 +2745,7 @@ impl<'a> Machine<'a> {
                 Ok(Next::Advance)
             }
             PtxInst::CpAsync { dst, src, src_bytes } => {
+                let mut spans = Vec::with_capacity(32);
                 for lane in lanes(mask) {
                     let place = (c, w, lane);
                     let from = self.global_addr(place, src)?;
@@ -2760,6 +2759,14 @@ impl<'a> Machine<'a> {
                     }
                     let at = self.shared_addr(place, dst)?;
                     self.check_aligned(at, 16)?;
+                    spans.push((at, 16));
+                }
+                // The lanes wait together, so each may wait for what any of them needs.
+                let needed = self.load_needs((c, w), &spans)?;
+                if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
+                    join(&mut batch.needed, &needed);
+                }
+                for (lane, (at, _)) in lanes(mask).zip(spans) {
                     let ticket = match self.ctas[c].warps[w].copies_open[lane] {
                         Some(ticket) => ticket,
                         None => self.open_ticket(None),
@@ -2767,7 +2774,7 @@ impl<'a> Machine<'a> {
                     self.ctas[c].warps[w].copies_open[lane] = Some(ticket);
                     self.ctas[c].warps[w].copy_bytes += 16;
                     if lane == 0 {
-                        self.note_copy((c, w), pc, at, ticket)?;
+                        self.note_copy((c, w), pc, (at, ticket), needed.clone());
                     }
                     let by = self.agent(c, w, lane, Proxy::Generic);
                     let event = self.ticket_event(ticket, Proxy::Generic);
@@ -3426,7 +3433,7 @@ impl<'a> Machine<'a> {
                 if steers {
                     // A known value may become an address or a predicate.
                     let mut informed = std::mem::take(&mut self.ctas[c].warps[w].informed);
-                    for cause in self.shared_causes(c, at, total, false)? {
+                    for cause in self.shared_causes(c, &[(at, total)], false)? {
                         self.learn((c, w), &mut informed, cause);
                     }
                     self.ctas[c].warps[w].informed = informed;
@@ -3509,7 +3516,7 @@ impl<'a> Machine<'a> {
         let mut causes = Vec::new();
         for cta in ctas {
             for &(at, bytes) in &spans {
-                causes.extend(self.shared_causes(cta, at, bytes, false)?);
+                causes.extend(self.shared_causes(cta, &[(at, bytes)], false)?);
                 self.shared_read(cta, by, at, bytes, event)?;
             }
             for scale in scales.iter().flat_map(|s| s.iter()) {
@@ -3539,7 +3546,7 @@ impl<'a> Machine<'a> {
         let (event, queue) = self.product_event(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let from = ((desc & 0x3fff) << 4) as u32;
-        let mut causes = self.shared_causes(c, from, 512, false)?;
+        let mut causes = self.shared_causes(c, &[(from, 512)], false)?;
         self.shared_read(c, by, from, 512, event)?;
         let cells = self.cells(c, self.shared_addr(place, dst)?, 4, None)?;
         causes.extend(self.tmem_causes(c, &cells, true, queue));

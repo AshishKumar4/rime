@@ -17,8 +17,8 @@ use crate::codegen::rows::plan::{
     validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
-    emit_f32_order_key_u32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_warp_argmax_key_idx, finalize_row_kernel, io_to_buffer_dtype,
+    emit_branch_unless_vector_aligned, emit_f32_order_key_u32, emit_scalar_load_to_f32,
+    emit_scalar_store_from_f32, emit_warp_argmax_key_idx, finalize_row_kernel, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -1164,42 +1164,48 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         ("%f_prea", "%f_preb"),
     );
 
-    // 6. Emit final 4 elements (inclusive or exclusive) and store to global output.
+    // 6. Emit final 4 elements (inclusive or exclusive) and store to global output, together where all are in
+    //    the row and start at a multiple of 16 bytes.
     for j in 0..4u32 {
-        body.push(format!("@!%p_in{j} bra L_ST_{j};"));
-        if spec.exclusive {
-            if j == 0 {
-                if is_affine {
-                    body.push("mov.f32 %f_oa, %f_prea;".into());
-                }
-                body.push("mov.f32 %f_ob, %f_preb;".into());
-            } else {
-                let p = j - 1;
-                emit_scan_combine(
-                    &mut body,
-                    spec.op,
-                    ("%f_prea", "%f_preb"),
-                    (&format!("%f_pa{p}"), &format!("%f_pb{p}")),
-                    ("%f_oa", "%f_ob"),
-                );
-            }
-        } else {
+        let (oa, ob) = (format!("%f_oa{j}"), format!("%f_ob{j}"));
+        // The exclusive prefix ends before the element.
+        let last = if spec.exclusive { j.checked_sub(1) } else { Some(j) };
+        if let Some(p) = last {
             emit_scan_combine(
                 &mut body,
                 spec.op,
                 ("%f_prea", "%f_preb"),
-                (&format!("%f_pa{j}"), &format!("%f_pb{j}")),
-                ("%f_oa", "%f_ob"),
+                (&format!("%f_pa{p}"), &format!("%f_pb{p}")),
+                (&oa, &ob),
             );
+        } else {
+            if is_affine {
+                body.push(format!("mov.f32 {oa}, %f_prea;"));
+            }
+            body.push(format!("mov.f32 {ob}, %f_preb;"));
         }
-        body.push(format!("mul.wide.u32 %rd_off, %r_pidx{j}, 4;"));
-        if is_affine {
-            body.push("add.u64 %rd_ptr, %rd_oa_row, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_oa;".into());
+    }
+    let results: &[(&str, &str)] =
+        if is_affine { &[("%rd_oa_row", "%f_oa"), ("%rd_ob_row", "%f_ob")] } else { &[("%rd_ob_row", "%f_ob")] };
+    // A reversed row stores its last element first.
+    let order = if spec.reverse { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
+    for (row, bank) in results {
+        let elements = format!("L_ST{}", &bank[3..]);
+        body.push(format!("@!%p_in3 bra {elements}_0;"));
+        body.push(format!("mul.wide.u32 %rd_off, %r_pidx{}, 4;", order[0]));
+        body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
+        emit_branch_unless_vector_aligned(&mut body, "%rd_ptr", &format!("{elements}_0"));
+        let lanes = order.map(|j| format!("{bank}{j}")).join(", ");
+        body.push(format!("st.global.v4.f32 [%rd_ptr], {{{lanes}}};"));
+        body.push(format!("bra {elements}_4;"));
+        for j in 0..4u32 {
+            body.push(format!("{elements}_{j}:"));
+            body.push(format!("@!%p_in{j} bra {elements}_4;"));
+            body.push(format!("mul.wide.u32 %rd_off, %r_pidx{j}, 4;"));
+            body.push(format!("add.u64 %rd_ptr, {row}, %rd_off;"));
+            body.push(format!("st.global.f32 [%rd_ptr], {bank}{j};"));
         }
-        body.push("add.u64 %rd_ptr, %rd_ob_row, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], %f_ob;".into());
-        body.push(format!("L_ST_{j}:"));
+        body.push(format!("{elements}_4:"));
     }
     // Order Step 5 SMEM reads before the next tile's Step 4 SMEM writes.
     body.push("bar.sync 0;".into());
@@ -1216,7 +1222,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
-            &["%p_oob", "%p_in0", "%p_in1", "%p_in2", "%p_in3", "%p_up", "%p_l31", "%p_t0", "%p_ninf"],
+            &["%p_oob", "%p_in0", "%p_in1", "%p_in2", "%p_in3", "%p_up", "%p_l31", "%p_t0", "%p_ninf", "%p_low"],
         ),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(
@@ -1225,7 +1231,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
                 "%r_rows", "%r_len", "%r_tile", "%r_gy", "%r_row", "%r_tbase", "%r_rem", "%r_loc",
                 "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_wa_base", "%r_wb_base",
                 "%r_t4", "%r_idx0", "%r_idx1", "%r_idx2", "%r_idx3", "%r_pidx0", "%r_pidx1",
-                "%r_pidx2", "%r_pidx3", "%r_soff", "%r_saddr", "%r_ntiles",
+                "%r_pidx2", "%r_pidx3", "%r_soff", "%r_saddr", "%r_ntiles", "%r_low",
             ],
         ),
         PtxRegDecl::named(
@@ -1242,7 +1248,8 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
                 "%f_a0", "%f_a1", "%f_a2", "%f_a3", "%f_b0", "%f_b1", "%f_b2", "%f_b3",
                 "%f_pa0", "%f_pa1", "%f_pa2", "%f_pa3", "%f_pb0", "%f_pb1", "%f_pb2", "%f_pb3",
                 "%f_wa", "%f_wb", "%f_sa", "%f_sb", "%f_ta", "%f_tb", "%f_la", "%f_lb",
-                "%f_ra", "%f_rb", "%f_prea", "%f_preb", "%f_oa", "%f_ob",
+                "%f_ra", "%f_rb", "%f_prea", "%f_preb", "%f_oa0", "%f_oa1", "%f_oa2",
+                "%f_oa3", "%f_ob0", "%f_ob1", "%f_ob2", "%f_ob3",
                 "%f_mx", "%f_mn", "%f_df", "%f_nb",
             ],
         ),

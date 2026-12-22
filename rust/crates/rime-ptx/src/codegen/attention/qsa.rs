@@ -32,7 +32,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::attention::decode::{
-    emit_core_matrix_k_major_addr, emit_unpack_ldg128_to_f32,
+    emit_core_matrix_k_major_addr, emit_unpack_ldg128_to_f32, tiles_in_window, within_window,
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest,
@@ -42,6 +42,7 @@ use crate::codegen::attention::{
     AttentionMask, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
     lanes_of_four,
 };
+use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
@@ -49,6 +50,10 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
+};
+use crate::codegen::prefetch::{
+    Copies, StepRing, Turn, TurnBarriers, emit_overlapped_ring, emit_shared_ring, insert_tmem_free,
+    with_ring_registers,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
@@ -89,6 +94,7 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
+    let plan = without_idle_stages(req, plan);
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dqk = req.head_dim;
@@ -267,7 +273,7 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         tile_m: if plan.uses_tensor_core { plan.block_q } else { 16 },
         tile_n: if plan.uses_tensor_core { plan.block_kv } else { 8 },
         tile_k: 16,
-        stages: 1,
+        stages: plan.stages,
         smem_bytes: plan.smem_bytes,
         tmem_columns: plan.tmem_columns,
         threads_per_block: threads,
@@ -308,6 +314,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     }
     let plan = derive_attention_plan(spec.req, facts)?;
     let req = spec.req;
+    let plan = without_idle_stages(req, plan);
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dqk = req.head_dim;
@@ -504,7 +511,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         tile_m: if plan.uses_tensor_core { plan.block_q } else { 16 },
         tile_n: if plan.uses_tensor_core { plan.block_kv } else { 8 },
         tile_k: 16,
-        stages: 1,
+        stages: plan.stages,
         smem_bytes,
         tmem_columns: plan.tmem_columns,
         threads_per_block: threads,
@@ -638,6 +645,151 @@ fn emit_qsa_stage_tile_4d(
     body.push(format!("L_CP_{tag}_DONE:"));
 }
 
+/// Shared memory of the document numbers of `tokens` queries and keys.
+fn doc_ids_bytes(req: AttentionPlanRequest, tokens: u32) -> u32 {
+    if req.has_doc_ids { align_up(tokens * 4, 1024) } else { 0 }
+}
+
+/// `plan` without the stages that no key tile can reach through a short window.
+fn without_idle_stages(req: AttentionPlanRequest, plan: AttentionLaunchPlan) -> AttentionLaunchPlan {
+    if !plan.uses_tensor_core {
+        return plan;
+    }
+    let (bq, bkv) = (plan.block_q, plan.block_kv);
+    let ring_bytes =
+        |stages| doc_ids_bytes(req, bq + stages * bkv) + stages * 2 * bkv * req.head_dim * 2;
+    within_window(plan, req.mask, bq, bkv.into(), ring_bytes)
+}
+
+/// The rings of keys and values of the QSA kernels, over tokens `%r_klo..%r_khi`.
+#[derive(Clone, Copy)]
+struct KeyRing {
+    req: AttentionPlanRequest,
+    stages: u32,
+    block_q: u32,
+    block_kv: u32,
+    core_matrix: bool,
+    threads: u32,
+}
+
+impl KeyRing {
+    fn steps(self, body: &mut Vec<String>) -> StepRing<'static> {
+        let bkv = self.block_kv;
+        body.push("max.u32 %r_tiles, %r_khi, %r_klo;".into());
+        body.push("sub.u32 %r_tiles, %r_tiles, %r_klo;".into());
+        body.push(format!("add.u32 %r_tiles, %r_tiles, {};", bkv - 1));
+        body.push(format!("div.u32 %r_tiles, %r_tiles, {bkv};"));
+        if self.req.has_doc_ids {
+            body.push("mov.u32 %r_live, 0;".into());
+        }
+        StepRing {
+            stages: self.stages,
+            stage_stride: 2 * bkv * self.req.head_dim * 2,
+            steps: "%r_tiles",
+            smem: "%r_ring",
+            refills: tiles_in_window(self.req.mask, self.block_q, bkv.into()) > self.stages,
+        }
+    }
+
+    /// Copies tile number `tile` into the stage at `%r_sbase`, unless the documents of its keys and those of
+    /// the queries (`%s_qmin..=%s_qmax`) are disjoint: bit `%r_stage` of `%r_live` says whether it did.
+    fn load(self, body: &mut Vec<String>, tile: &str, suffix: &str) {
+        let (d, bkv, h_kv) = (self.req.head_dim, self.block_kv, self.req.num_kv_heads);
+        body.push(format!("mad.lo.u32 %r_load_kbase, {tile}, {bkv}, %r_klo;"));
+        if self.req.has_doc_ids {
+            body.push(format!("mad.lo.u32 %r_load_kdoc, %r_stage, {}, %r_kdocs;", bkv * 4));
+            emit_qsa_doc_load_and_bounds(
+                body, bkv, "%r_load_kbase", "%r_Skv", "%rd_kdoc", "%r_load_kdoc", 40, "%s_kmin",
+                "%s_kmax", &format!("K_{suffix}"),
+            );
+            body.push("setp.lt.s32 %p_disj, %s_qmax, %s_kmin;".into());
+            body.push("setp.lt.s32 %p_tmp, %s_kmax, %s_qmin;".into());
+            body.push("or.pred %p_disj, %p_disj, %p_tmp;".into());
+            body.push("mov.u32 %r_tmp, 1;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, %r_stage;".into());
+            body.push("or.b32 %r_live, %r_live, %r_tmp;".into());
+            body.push(format!("@!%p_disj bra L_QSA_COPY_{suffix};"));
+            body.push(format!("L_QSA_DOC_SKIP_{suffix}:"));
+            body.push("xor.b32 %r_live, %r_live, %r_tmp;".into());
+            body.push(format!("bra L_QSA_COPIED_{suffix};"));
+            body.push(format!("L_QSA_COPY_{suffix}:"));
+        }
+        body.push(format!("add.u32 %r_load_v, %r_sbase, {};", bkv * d * 2));
+        for (ptr, slot, what) in [("%rd_k", "%r_sbase", "K"), ("%rd_v", "%r_load_v", "V")] {
+            emit_qsa_stage_tile_4d(
+                body, ptr, slot, "%r_load_kbase", "%r_Skv", "%r_hkv", h_kv, bkv, d,
+                self.core_matrix, self.threads, &format!("{what}_{suffix}"),
+            );
+        }
+        if self.req.has_doc_ids {
+            body.push(format!("L_QSA_COPIED_{suffix}:"));
+        }
+    }
+
+    /// Points the registers of a step at its tile and stage.
+    fn enter(self, body: &mut Vec<String>) {
+        let bkv = self.block_kv;
+        body.push(format!("mad.lo.u32 %r_kbase, %r_kidx, {bkv}, %r_klo;"));
+        body.push("mov.u32 %r_k_addr, %r_sbase;".into());
+        body.push(format!("add.u32 %r_v_addr, %r_sbase, {};", bkv * self.req.head_dim * 2));
+        if self.req.has_doc_ids {
+            body.push(format!("mad.lo.u32 %r_kdoc_addr, %r_stage, {}, %r_kdocs;", bkv * 4));
+        }
+    }
+
+    /// Runs `turn` for each tile that was copied, on `mma.sync` or `wgmma`, or on `tcgen05` products it waits
+    /// for itself. `finish` is what else to do for the tile without its keys and values, whose stage already
+    /// loads the next.
+    fn run(
+        self,
+        body: &mut Vec<String>,
+        ring: StepRing<'_>,
+        exit: &str,
+        turn: &dyn Fn(&mut Vec<String>),
+        finish: &dyn Fn(&mut Vec<String>),
+    ) {
+        let unless_idle = |body: &mut Vec<String>, done: &str, work: &dyn Fn(&mut Vec<String>)| {
+            if self.req.has_doc_ids {
+                body.push(format!("@%p_idle bra {done};"));
+                work(body);
+                body.push(format!("{done}:"));
+            } else {
+                work(body);
+            }
+        };
+        let step = |body: &mut Vec<String>| {
+            if self.req.has_doc_ids {
+                body.push("shr.u32 %r_tmp, %r_live, %r_stage;".into());
+                body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                body.push("setp.eq.u32 %p_idle, %r_tmp, 0;".into());
+            }
+            unless_idle(body, "L_TILE_USED", &|body| {
+                self.enter(body);
+                turn(body);
+            });
+        };
+        let finish = |body: &mut Vec<String>| unless_idle(body, "L_TILE_DONE", finish);
+        let load = |body: &mut Vec<String>, tile: &str, suffix: &str| self.load(body, tile, suffix);
+        let copies = Copies::CpAsync { tensor_cores: self.core_matrix };
+        emit_shared_ring(body, ring, copies, exit, &load, &step, &finish);
+    }
+}
+
+/// Registers of a [`KeyRing`].
+fn with_key_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
+    registers.extend([
+        PtxRegDecl::named(PtxType::Pred, &["%p_wrap", "%p_idle"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_ring", "%r_tiles", "%r_live", "%r_kdocs", "%r_load_kbase", "%r_load_kdoc",
+                "%r_load_v", "%r_kidx", "%r_stage", "%r_sbase",
+            ],
+        ),
+    ]);
+    with_ring_registers(registers)
+}
+
 /// Computes exact per-pair QSA validity predicate `%p_mask`:
 /// `q_tok < Sq && k_tok < Skv && mask(q_tok, k_tok) && (!has_doc_ids || q_doc == k_doc)`.
 #[allow(clippy::too_many_arguments)]
@@ -675,6 +827,55 @@ fn emit_qsa_pair_mask(
     }
 }
 
+/// Emits the `tcgen05` products of `C[m, n] = (+=) A_view[m, k_dim] × B_view[n, k_dim]^T`, without a commit.
+#[allow(clippy::too_many_arguments)]
+fn emit_qsa_tcgen05_products(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    m: u32,
+    n: u32,
+    k_dim: u32,
+    a_base_reg: &str,
+    a_row_bytes: u32,
+    a_mn: bool,
+    b_base_reg: &str,
+    b_row_bytes: u32,
+    b_mn: bool,
+    tmem_dst_reg: &str,
+    accumulate: bool,
+) {
+    let tc_kind = dtype.tcgen05_kind();
+    let idesc = encode_tcgen05_idesc_major(dtype, m, n, a_mn, b_mn);
+    let a_desc_hi = encode_tcgen05_smem_desc(0, 128, 8 * a_row_bytes, 0, SwizzleMode::None);
+    let b_desc_hi = encode_tcgen05_smem_desc(0, 128, 8 * b_row_bytes, 0, SwizzleMode::None);
+    let a_step = if a_mn { 16 * a_row_bytes } else { 256 };
+    let b_step = if b_mn { 16 * b_row_bytes } else { 256 };
+
+    body.push(format!("mov.b32 %r_idesc, {idesc};"));
+    for ks in 0..k_dim / 16 {
+        let a_off = ks * a_step;
+        let b_off = ks * b_step;
+        body.push(format!("add.u32 %r_da, {a_base_reg}, {a_off};"));
+        body.push("shr.u32 %r_da, %r_da, 4;".into());
+        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+        body.push(format!("or.b64 %rd_da, %rd_da, {a_desc_hi};"));
+        body.push(format!("add.u32 %r_db, {b_base_reg}, {b_off};"));
+        body.push("shr.u32 %r_db, %r_db, 4;".into());
+        body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
+        body.push("cvt.u64.u32 %rd_db, %r_db;".into());
+        body.push(format!("or.b64 %rd_db, %rd_db, {b_desc_hi};"));
+        if accumulate || ks > 0 {
+            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+        } else {
+            body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
+        }
+        body.push(format!(
+            "tcgen05.mma.cta_group::1.{tc_kind} [{tmem_dst_reg}], %rd_da, %rd_db, %r_idesc, %p_acc;"
+        ));
+    }
+}
+
 /// Unified SS-mode tensor-core contraction `C[m, n] = (+=) A_view[m, k_dim] × B_view[n, k_dim]^T`
 /// across Blackwell DC (`tcgen05`), Hopper (`wgmma` SS-mode), and SM120/Ampere/Ada (`ldmatrix` +
 /// `mma.sync.m16n8k16`).
@@ -700,38 +901,23 @@ fn emit_qsa_tc_mma_ss(
     let k_steps = k_dim / 16;
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let tc_kind = dtype.tcgen05_kind();
-            let idesc = encode_tcgen05_idesc_major(dtype, m, n, a_mn, b_mn);
-            let a_desc_hi = encode_tcgen05_smem_desc(0, 128, 8 * a_row_bytes, 0, SwizzleMode::None);
-            let b_desc_hi = encode_tcgen05_smem_desc(0, 128, 8 * b_row_bytes, 0, SwizzleMode::None);
-            let a_step = if a_mn { 16 * a_row_bytes } else { 256 };
-            let b_step = if b_mn { 16 * b_row_bytes } else { 256 };
-
             body.push(format!("@!%p_t0 bra L_BW_W_{tag};"));
             body.push("tcgen05.fence::after_thread_sync;".into());
-            body.push(format!("mov.b32 %r_idesc, {idesc};"));
-            for ks in 0..k_steps {
-                let a_off = ks * a_step;
-                let b_off = ks * b_step;
-                body.push(format!("add.u32 %r_da, {a_base_reg}, {a_off};"));
-                body.push("shr.u32 %r_da, %r_da, 4;".into());
-                body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-                body.push(format!("or.b64 %rd_da, %rd_da, {a_desc_hi};"));
-                body.push(format!("add.u32 %r_db, {b_base_reg}, {b_off};"));
-                body.push("shr.u32 %r_db, %r_db, 4;".into());
-                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-                body.push(format!("or.b64 %rd_db, %rd_db, {b_desc_hi};"));
-                if accumulate || ks > 0 {
-                    body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-                } else {
-                    body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
-                }
-                body.push(format!(
-                    "tcgen05.mma.cta_group::1.{tc_kind} [{tmem_dst_reg}], %rd_da, %rd_db, %r_idesc, %p_acc;"
-                ));
-            }
+            emit_qsa_tcgen05_products(
+                body,
+                dtype,
+                m,
+                n,
+                k_dim,
+                a_base_reg,
+                a_row_bytes,
+                a_mn,
+                b_base_reg,
+                b_row_bytes,
+                b_mn,
+                tmem_dst_reg,
+                accumulate,
+            );
             body.push(
                 "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar_mma];"
                     .into(),
@@ -739,13 +925,13 @@ fn emit_qsa_tc_mma_ss(
             body.push(format!("L_BW_W_{tag}:"));
             body.push(format!("L_BW_SPIN_{tag}:"));
             body.push(
-                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar_mma], %r_par;"
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar_mma], %r_turn;"
                     .into(),
             );
             body.push(format!("@!%p_wait bra L_BW_SPIN_{tag};"));
             // Later stages rewrite the operands these products read through the other proxy.
             body.push("fence.proxy.async.shared::cta;".into());
-            body.push("xor.b32 %r_par, %r_par, 1;".into());
+            body.push("xor.b32 %r_turn, %r_turn, 1;".into());
             body.push("bar.sync 0;".into());
             body.push("tcgen05.fence::after_thread_sync;".into());
         }
@@ -889,7 +1075,6 @@ fn build_tc_qsa_fwd_kernel(
     let row_bytes = d * 2;
     let threads = plan.threads_per_block;
     let h_q = req.num_q_heads;
-    let h_kv = req.num_kv_heads;
     let gqa = plan.gqa_ratio;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let pack_op = match req.dtype {
@@ -898,14 +1083,12 @@ fn build_tc_qsa_fwd_kernel(
     };
 
     let doc_off: u32 = 1024;
-    let doc_bytes = if req.has_doc_ids { align_up((bq + bkv) * 4, 1024) } else { 0 };
+    let doc_bytes = doc_ids_bytes(req, bq + plan.stages * bkv);
     let q_off = doc_off + doc_bytes;
     let q_bytes = align_up(bq * row_bytes, 1024);
     let kv_tile_bytes = bkv * row_bytes;
     let k_off = q_off + q_bytes;
-    let v_off = k_off + kv_tile_bytes;
-    let kv_aligned = align_up(kv_tile_bytes * 2, 1024);
-    let p_off = k_off + kv_aligned;
+    let p_off = k_off + align_up(plan.stages * 2 * kv_tile_bytes, 1024);
 
     let s_groups = bkv / 8;
     let o_groups = d / 8;
@@ -961,14 +1144,14 @@ fn build_tc_qsa_fwd_kernel(
     body.push("mov.u64 %rd_smem, smem_qsa;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
     body.push(format!("add.u32 %r_qdoc_addr, %r_smem_base, {doc_off};"));
-    body.push(format!("add.u32 %r_kdoc_addr, %r_qdoc_addr, {};", bq * 4));
+    body.push(format!("add.u32 %r_kdocs, %r_qdoc_addr, {};", bq * 4));
     body.push(format!("add.u32 %r_q_addr, %r_smem_base, {q_off};"));
-    body.push(format!("add.u32 %r_k_addr, %r_smem_base, {k_off};"));
-    body.push(format!("add.u32 %r_v_addr, %r_smem_base, {v_off};"));
+    body.push(format!("add.u32 %r_ring, %r_smem_base, {k_off};"));
     body.push(format!("add.u32 %r_p_addr, %r_smem_base, {p_off};"));
 
     if is_bw {
         body.push("add.u32 %r_bar_mma, %r_smem_base, 0;".into());
+        body.push("add.u32 %r_bar_pv, %r_smem_base, 8;".into());
         body.push("add.u32 %r_taddr, %r_smem_base, 64;".into());
         body.push("@!%p_w0 bra L_BW_ALLOC_DONE;".into());
         body.push(format!(
@@ -979,6 +1162,7 @@ fn build_tc_qsa_fwd_kernel(
         body.push("L_BW_ALLOC_DONE:".into());
         body.push("@!%p_t0 bra L_BW_MB_DONE;".into());
         body.push("mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into());
+        body.push("mbarrier.init.shared::cta.b64 [%r_bar_pv], 1;".into());
         body.push("L_BW_MB_DONE:".into());
         body.push("fence.proxy.async.shared::cta;".into());
         body.push("bar.sync 0;".into());
@@ -992,7 +1176,7 @@ fn build_tc_qsa_fwd_kernel(
             &mut body, bq, "%r_tid", "%r_warp", "%r_lrow", "%p_lrow_ok", "%r_tmp",
         );
         body.push("selp.u32 %r_lrow, %r_lrow, 0, %p_lrow_ok;".into());
-        body.push("mov.u32 %r_par, 0;".into());
+        body.push("mov.u32 %r_turn, 0;".into());
     } else {
         emit_non_bw_lane_setup(&mut body);
     }
@@ -1021,11 +1205,6 @@ fn build_tc_qsa_fwd_kernel(
         threads, "Q",
     );
     body.push("cp.async.commit_group;".into());
-    body.push("cp.async.wait_group 0;".into());
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
 
     body.push("mov.f32 %f_m0, 0fFF800000;".into());
     body.push("mov.f32 %f_l0, 0f00000000;".into());
@@ -1079,196 +1258,175 @@ fn build_tc_qsa_fwd_kernel(
         }
     }
 
-    body.push("mov.u32 %r_kbase, %r_klo;".into());
-    body.push("L_TC_KV_LOOP:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_kbase, %r_khi;".into());
-    body.push("@%p_kdone bra L_TC_KV_DONE;".into());
-
-    if req.has_doc_ids {
-        emit_qsa_doc_load_and_bounds(
-            &mut body, bkv, "%r_kbase", "%r_Skv", "%rd_kdoc", "%r_kdoc_addr", 40, "%s_kmin",
-            "%s_kmax", "K",
-        );
-        body.push("setp.lt.s32 %p_disj, %s_qmax, %s_kmin;".into());
-        body.push("setp.lt.s32 %p_tmp, %s_kmax, %s_qmin;".into());
-        body.push("or.pred %p_disj, %p_disj, %p_tmp;".into());
-        body.push("@!%p_disj bra L_QSA_DOC_ACTIVE;".into());
-        body.push("L_QSA_DOC_SKIP:".into());
-        body.push("bra L_TC_KV_NEXT;".into());
-        body.push("L_QSA_DOC_ACTIVE:".into());
-    }
-
-    emit_qsa_stage_tile_4d(
-        &mut body, "%rd_k", "%r_k_addr", "%r_kbase", "%r_Skv", "%r_hkv", h_kv, bkv, d, core_matrix,
-        threads, "K",
-    );
-    emit_qsa_stage_tile_4d(
-        &mut body, "%rd_v", "%r_v_addr", "%r_kbase", "%r_Skv", "%r_hkv", h_kv, bkv, d, core_matrix,
-        threads, "V",
-    );
-    body.push("cp.async.commit_group;".into());
-    body.push("cp.async.wait_group 0;".into());
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
-
-    emit_qsa_tc_mma_ss(
-        &mut body, family, req.dtype, bq, bkv, d, "%r_q_addr", row_bytes, false, "%r_k_addr",
-        row_bytes, false, "%r_tmem", "%f_s", false, "FWD_QK",
-    );
-
+    let keys = KeyRing { req, stages: plan.stages, block_q: bq, block_kv: bkv, core_matrix, threads };
+    let ring = keys.steps(&mut body);
     if is_bw {
-        body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
-        body.push("mov.f32 %f_rmax, 0fFF800000;".into());
-        for c8 in 0..(bkv / 8) {
-            let off = c8 * 8;
-            body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
-            body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
-            for j in 0..8u32 {
-                let col = off + j;
-                body.push(format!("mov.u32 %r_kloc, {col};"));
-                body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
-                emit_qsa_pair_mask(&mut body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
-                if req.softcap {
-                    emit_softcap_tanh_f32(&mut body, &format!("%f_s{j}"), None, req.accurate);
-                } else {
-                    body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
-                }
-                body.push(format!("selp.f32 %f_s{j}, %f_s{j}, 0fFF800000, %p_mask;"));
-                body.push(format!("max.f32 %f_rmax, %f_rmax, %f_s{j};"));
-            }
-        }
-        body.push("max.f32 %f_mnew, %f_m0, %f_rmax;".into());
-        body.push("setp.eq.f32 %p_allm, %f_mnew, 0fFF800000;".into());
-        body.push("sub.f32 %f_al0, %f_m0, %f_mnew;".into());
-        body.push("selp.f32 %f_al0, 0f00000000, %f_al0, %p_allm;".into());
-        body.push(format!("{ex2} %f_al0, %f_al0;"));
-        body.push("mul.f32 %f_l0, %f_l0, %f_al0;".into());
-        body.push("mov.f32 %f_m0, %f_mnew;".into());
-
-        for c8 in 0..(d / 8) {
-            body.push(format!("add.u32 %r_tcol, %r_tmem_o_row, {};", c8 * 8));
-            body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7}, [%r_tcol];".into());
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
-            for j in 0..8 {
-                body.push(format!("mul.f32 %f_o{j}, %f_o{j}, %f_al0;"));
-            }
-            body.push("tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tcol], {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7};".into());
-            // The next chunk loads into the source registers.
-            body.push("tcgen05.wait::st.sync.aligned;".into());
-        }
-
-        for c8 in 0..(bkv / 8) {
-            let off = c8 * 8;
-            body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
-            body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
-            for j in 0..8u32 {
-                let col = off + j;
-                body.push(format!("mov.u32 %r_kloc, {col};"));
-                body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
-                emit_qsa_pair_mask(&mut body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
-                if req.softcap {
-                    emit_softcap_tanh_f32(&mut body, &format!("%f_s{j}"), None, req.accurate);
-                } else {
-                    body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
-                }
-                body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_m0;"));
-                body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-                body.push(format!("selp.f32 %f_s{j}, %f_tmp, 0f00000000, %p_mask;"));
-                body.push(format!("add.f32 %f_l0, %f_l0, %f_s{j};"));
-            }
-            for pair in 0..4u32 {
-                body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
-            }
-            body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
-            emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_p_addr", "%r_lrow", "%r_pcolb", bkv * 2);
-            body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-        }
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
-
-        emit_qsa_tc_mma_ss(
-            &mut body, family, req.dtype, bq, d, bkv, "%r_p_addr", bkv * 2, false, "%r_v_addr",
-            row_bytes, true, "%r_tmem_o", "%f_o", true, "FWD_PV",
-        );
-        body.push("bar.sync 0;".into());
-    } else {
-        body.push("add.u32 %r_qtok0, %r_qbase, %r_row0;".into());
-        body.push("add.u32 %r_qtok1, %r_qbase, %r_row1;".into());
-        body.push("mov.f32 %f_rmax0, 0fFF800000;".into());
-        body.push("mov.f32 %f_rmax1, 0fFF800000;".into());
-        for g in 0..s_groups {
-            let r0 = g * 4;
-            for (cd, top, bot) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
-                body.push(format!("add.u32 %r_kloc, %r_c2, {};", g * 8 + cd));
-                body.push("add.u32 %r_ktok, %r_kbase, %r_kloc;".into());
-                for (si, qtok, qdoc, mr) in [
-                    (top, "%r_qtok0", "%s_qd0", "%f_rmax0"),
-                    (bot, "%r_qtok1", "%s_qd1", "%f_rmax1"),
-                ] {
-                    emit_qsa_pair_mask(&mut body, req, qtok, "%r_ktok", qdoc, "%r_kloc");
+        let scores = |body: &mut Vec<String>| {
+            emit_qsa_tcgen05_products(
+                body, req.dtype, bq, bkv, d, "%r_q_addr", row_bytes, false, "%r_sbase", row_bytes,
+                false, "%r_tmem", false,
+            );
+        };
+        let weigh = |body: &mut Vec<String>| {
+            keys.enter(body);
+            body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
+            body.push("mov.f32 %f_rmax, 0fFF800000;".into());
+            for c8 in 0..(bkv / 8) {
+                let off = c8 * 8;
+                body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
+                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                for j in 0..8u32 {
+                    let col = off + j;
+                    body.push(format!("mov.u32 %r_kloc, {col};"));
+                    body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
+                    emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
                     if req.softcap {
-                        emit_softcap_tanh_f32(&mut body, &format!("%f_s{si}"), None, req.accurate);
+                        emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
                     } else {
-                        body.push(format!("mul.f32 %f_s{si}, %f_s{si}, %f_scale;"));
+                        body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
                     }
-                    body.push(format!("selp.f32 %f_s{si}, %f_s{si}, 0fFF800000, %p_mask;"));
-                    body.push(format!("max.f32 {mr}, {mr}, %f_s{si};"));
+                    body.push(format!("selp.f32 %f_s{j}, %f_s{j}, 0fFF800000, %p_mask;"));
+                    body.push(format!("max.f32 %f_rmax, %f_rmax, %f_s{j};"));
                 }
             }
-        }
-        super::decode::emit_tc_two_row_post_mask_softmax_and_pack_p(
-            &mut body, s_groups, o_groups, pv_steps, pack_op, ex2,
-        );
+            body.push("max.f32 %f_mnew, %f_m0, %f_rmax;".into());
+            body.push("setp.eq.f32 %p_allm, %f_mnew, 0fFF800000;".into());
+            body.push("sub.f32 %f_al0, %f_m0, %f_mnew;".into());
+            body.push("selp.f32 %f_al0, 0f00000000, %f_al0, %p_allm;".into());
+            body.push(format!("{ex2} %f_al0, %f_al0;"));
+            body.push("mul.f32 %f_l0, %f_l0, %f_al0;".into());
+            body.push("mov.f32 %f_m0, %f_mnew;".into());
 
-        let dtype_ptx = req.dtype.ptx_elem();
-        if is_hopper {
-            let v_desc_hi = encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None);
-            let o_tuple = (0..o_regs).map(|i| format!("%f_o{i}")).collect::<Vec<_>>().join(", ");
-            body.push("wgmma.fence.sync.aligned;".into());
-            for ks in 0..pv_steps {
-                let p0 = ks * 4;
-                let p_str = format!("{{%r_p{p0}, %r_p{}, %r_p{}, %r_p{}}}", p0 + 1, p0 + 2, p0 + 3);
-                body.push(format!("add.u32 %r_db, %r_v_addr, {};", ks * 16 * row_bytes));
-                body.push("shr.u32 %r_db, %r_db, 4;".into());
-                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-                body.push(format!("or.b64 %rd_db, %rd_db, {v_desc_hi};"));
-                body.push(format!(
-                    "wgmma.mma_async.sync.aligned.m64n{d}k16.f32.{dtype_ptx}.{dtype_ptx} {{{o_tuple}}}, {p_str}, %rd_db, 1, 1, 1, 1;"
-                ));
+            for c8 in 0..(d / 8) {
+                body.push(format!("add.u32 %r_tcol, %r_tmem_o_row, {};", c8 * 8));
+                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7}, [%r_tcol];".into());
+                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                for j in 0..8 {
+                    body.push(format!("mul.f32 %f_o{j}, %f_o{j}, %f_al0;"));
+                }
+                body.push("tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tcol], {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7};".into());
+                // The next chunk loads into the source registers.
+                body.push("tcgen05.wait::st.sync.aligned;".into());
             }
-            body.push("wgmma.commit_group.sync.aligned;".into());
-            body.push("wgmma.wait_group.sync.aligned 0;".into());
-        } else {
-            for ks in 0..pv_steps {
-                let p0 = ks * 4;
-                body.push(format!("add.u32 %r_br, %r_lm_arow, {};", ks * 16));
-                for g in 0..o_groups {
-                    let o0 = g * 4;
-                    body.push(format!("mad.lo.u32 %r_ld, %r_br, {row_bytes}, {};", g * 16));
-                    body.push("add.u32 %r_ld, %r_v_addr, %r_ld;".into());
-                    body.push("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld];".into());
+
+            for c8 in 0..(bkv / 8) {
+                let off = c8 * 8;
+                body.push(format!("add.u32 %r_tcol, %r_tmem_row, {off};"));
+                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                for j in 0..8u32 {
+                    let col = off + j;
+                    body.push(format!("mov.u32 %r_kloc, {col};"));
+                    body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
+                    emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
+                    if req.softcap {
+                        emit_softcap_tanh_f32(body, &format!("%f_s{j}"), None, req.accurate);
+                    } else {
+                        body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                    }
+                    body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_m0;"));
+                    body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+                    body.push(format!("selp.f32 %f_s{j}, %f_tmp, 0f00000000, %p_mask;"));
+                    body.push(format!("add.f32 %f_l0, %f_l0, %f_s{j};"));
+                }
+                for pair in 0..4u32 {
+                    body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
+                }
+                body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
+                emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_p_addr", "%r_lrow", "%r_pcolb", bkv * 2);
+                body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            }
+        };
+        let values = |body: &mut Vec<String>| {
+            emit_qsa_tcgen05_products(
+                body, req.dtype, bq, d, bkv, "%r_p_addr", bkv * 2, false, "%r_v_addr", row_bytes,
+                true, "%r_tmem_o", true,
+            );
+        };
+        let load = |body: &mut Vec<String>, tile: &str, suffix: &str| keys.load(body, tile, suffix);
+        let bars = TurnBarriers { scored: "%r_bar_mma", valued: "%r_bar_pv" };
+        let live = req.has_doc_ids.then_some("%r_live");
+        let turn = Turn { scores: &scores, weigh: &weigh, values: &values };
+        emit_overlapped_ring(&mut body, ring, bars, live, "L_TC_KV_DONE", &load, turn);
+    } else {
+        let turn = |body: &mut Vec<String>| {
+            emit_qsa_tc_mma_ss(
+                body, family, req.dtype, bq, bkv, d, "%r_q_addr", row_bytes, false, "%r_k_addr",
+                row_bytes, false, "%r_tmem", "%f_s", false, "FWD_QK",
+            );
+            body.push("add.u32 %r_qtok0, %r_qbase, %r_row0;".into());
+            body.push("add.u32 %r_qtok1, %r_qbase, %r_row1;".into());
+            body.push("mov.f32 %f_rmax0, 0fFF800000;".into());
+            body.push("mov.f32 %f_rmax1, 0fFF800000;".into());
+            for g in 0..s_groups {
+                let r0 = g * 4;
+                for (cd, top, bot) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
+                    body.push(format!("add.u32 %r_kloc, %r_c2, {};", g * 8 + cd));
+                    body.push("add.u32 %r_ktok, %r_kbase, %r_kloc;".into());
+                    for (si, qtok, qdoc, mr) in [
+                        (top, "%r_qtok0", "%s_qd0", "%f_rmax0"),
+                        (bot, "%r_qtok1", "%s_qd1", "%f_rmax1"),
+                    ] {
+                        emit_qsa_pair_mask(body, req, qtok, "%r_ktok", qdoc, "%r_kloc");
+                        if req.softcap {
+                            emit_softcap_tanh_f32(body, &format!("%f_s{si}"), None, req.accurate);
+                        } else {
+                            body.push(format!("mul.f32 %f_s{si}, %f_s{si}, %f_scale;"));
+                        }
+                        body.push(format!("selp.f32 %f_s{si}, %f_s{si}, 0fFF800000, %p_mask;"));
+                        body.push(format!("max.f32 {mr}, {mr}, %f_s{si};"));
+                    }
+                }
+            }
+            super::decode::emit_tc_two_row_post_mask_softmax_and_pack_p(
+                body, s_groups, o_groups, pv_steps, pack_op, ex2,
+            );
+
+            let dtype_ptx = req.dtype.ptx_elem();
+            if is_hopper {
+                let v_desc_hi = encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None);
+                let o_tuple = (0..o_regs).map(|i| format!("%f_o{i}")).collect::<Vec<_>>().join(", ");
+                body.push("wgmma.fence.sync.aligned;".into());
+                for ks in 0..pv_steps {
+                    let p0 = ks * 4;
+                    let p_str = format!("{{%r_p{p0}, %r_p{}, %r_p{}, %r_p{}}}", p0 + 1, p0 + 2, p0 + 3);
+                    body.push(format!("add.u32 %r_db, %r_v_addr, {};", ks * 16 * row_bytes));
+                    body.push("shr.u32 %r_db, %r_db, 4;".into());
+                    body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
+                    body.push("cvt.u64.u32 %rd_db, %r_db;".into());
+                    body.push(format!("or.b64 %rd_db, %rd_db, {v_desc_hi};"));
                     body.push(format!(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.{dtype_ptx}.{dtype_ptx}.f32 {{%f_o{o0}, %f_o{}, %f_o{}, %f_o{}}}, {{%r_p{p0}, %r_p{}, %r_p{}, %r_p{}}}, {{%r_b0, %r_b1}}, {{%f_o{o0}, %f_o{}, %f_o{}, %f_o{}}};",
-                        o0 + 1, o0 + 2, o0 + 3, p0 + 1, p0 + 2, p0 + 3, o0 + 1, o0 + 2, o0 + 3
+                        "wgmma.mma_async.sync.aligned.m64n{d}k16.f32.{dtype_ptx}.{dtype_ptx} {{{o_tuple}}}, {p_str}, %rd_db, 1, 1, 1, 1;"
                     ));
                 }
+                body.push("wgmma.commit_group.sync.aligned;".into());
+                body.push("wgmma.wait_group.sync.aligned 0;".into());
+            } else {
+                for ks in 0..pv_steps {
+                    let p0 = ks * 4;
+                    body.push(format!("add.u32 %r_br, %r_lm_arow, {};", ks * 16));
+                    for g in 0..o_groups {
+                        let o0 = g * 4;
+                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {row_bytes}, {};", g * 16));
+                        body.push("add.u32 %r_ld, %r_v_addr, %r_ld;".into());
+                        body.push("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld];".into());
+                        body.push(format!(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.{dtype_ptx}.{dtype_ptx}.f32 {{%f_o{o0}, %f_o{}, %f_o{}, %f_o{}}}, {{%r_p{p0}, %r_p{}, %r_p{}, %r_p{}}}, {{%r_b0, %r_b1}}, {{%f_o{o0}, %f_o{}, %f_o{}, %f_o{}}};",
+                            o0 + 1, o0 + 2, o0 + 3, p0 + 1, p0 + 2, p0 + 3, o0 + 1, o0 + 2, o0 + 3
+                        ));
+                    }
+                }
             }
-        }
-        body.push("bar.sync 0;".into());
+        };
+        keys.run(&mut body, ring, "L_TC_KV_DONE", &turn, &|_| {});
     }
 
-    body.push("L_TC_KV_NEXT:".into());
-    body.push(format!("add.u32 %r_kbase, %r_kbase, {bkv};"));
-    body.push("bra L_TC_KV_LOOP;".into());
-
     body.push("L_TC_KV_DONE:".into());
+    // Without a tile nothing waited for the queries.
+    body.push("cp.async.wait_group 0;".into());
     if is_bw {
+        let mut drained = 0;
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
         body.push("setp.lt.u32 %p_tmp, %r_qtok, %r_Sq;".into());
@@ -1301,6 +1459,7 @@ fn build_tc_qsa_fwd_kernel(
             body.push(format!("add.u32 %r_tcol, %r_tmem_o_row, {off};"));
             body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_o0,%f_o1,%f_o2,%f_o3,%f_o4,%f_o5,%f_o6,%f_o7}, [%r_tcol];".into());
             body.push("tcgen05.wait::ld.sync.aligned;".into());
+            drained = body.len();
             body.push(format!("@!%p_row_act bra L_BW_ST_{c8};"));
             for j in 0..8 {
                 body.push(format!("mul.f32 %f_o{j}, %f_o{j}, %f_invl;"));
@@ -1312,14 +1471,7 @@ fn build_tc_qsa_fwd_kernel(
             body.push("st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
             body.push(format!("L_BW_ST_{c8}:"));
         }
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-        body.push("@!%p_w0 bra L_EXIT;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-        body.push(format!(
-            "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_tmem, {};",
-            plan.tmem_columns
-        ));
+        insert_tmem_free(&mut body, drained, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     } else {
         body.push("setp.eq.u32 %p_c0, %r_clane, 0;".into());
         for (ri, row_r, m_r, l_r, inv_r) in [
@@ -1373,7 +1525,7 @@ fn build_tc_qsa_fwd_kernel(
     }
     body.push("ret;".into());
 
-    let mut reg_decls = vec![
+    let mut reg_decls = with_key_ring(vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -1398,7 +1550,7 @@ fn build_tc_qsa_fwd_kernel(
             &[
                 "%r_B", "%r_Sq", "%r_Skv", "%r_tid", "%r_lane", "%r_warp", "%r_qbase", "%r_b",
                 "%r_hq", "%r_bh", "%r_hkv", "%r_smem_base", "%r_qdoc_addr", "%r_kdoc_addr",
-                "%r_q_addr", "%r_k_addr", "%r_v_addr", "%r_p_addr", "%r_bar_mma", "%r_taddr",
+                "%r_q_addr", "%r_k_addr", "%r_v_addr", "%r_p_addr", "%r_bar_mma", "%r_bar_pv", "%r_taddr",
                 "%r_tmem_row", "%r_tmem_o_row", "%r_tcol", "%r_lrow",
                 "%r_par", "%r_grp", "%r_clane", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol",
                 "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_weff", "%r_ar",
@@ -1429,7 +1581,7 @@ fn build_tc_qsa_fwd_kernel(
                 "%f_t",
             ],
         ),
-    ];
+    ]);
     if p_regs > 0 {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs));
     }
@@ -1505,15 +1657,13 @@ fn build_tc_qsa_bwd_kernel(
     };
 
     let doc_off: u32 = 1024;
-    let doc_bytes = if req.has_doc_ids { align_up((bq + bkv) * 4, 1024) } else { 0 };
+    let doc_bytes = doc_ids_bytes(req, bq + plan.stages * bkv);
     let q_off = doc_off + doc_bytes;
     let q_bytes = align_up(bq * row_bytes, 1024);
     let do_off = q_off + q_bytes;
     let k_off = do_off + q_bytes;
     let kv_tile_bytes = bkv * row_bytes;
-    let v_off = k_off + kv_tile_bytes;
-    let kv_aligned = align_up(kv_tile_bytes * 2, 1024);
-    let p_off = k_off + kv_aligned;
+    let p_off = k_off + align_up(plan.stages * 2 * kv_tile_bytes, 1024);
     let p_tile_bytes = bq * p_row_bytes;
     let ds_off = p_off + p_tile_bytes;
     let p_ds_aligned = align_up(p_tile_bytes * 2, 1024);
@@ -1578,11 +1728,10 @@ fn build_tc_qsa_bwd_kernel(
     body.push("mov.u64 %rd_smem, smem_qsab;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
     body.push(format!("add.u32 %r_qdoc_addr, %r_smem_base, {doc_off};"));
-    body.push(format!("add.u32 %r_kdoc_addr, %r_qdoc_addr, {};", bq * 4));
+    body.push(format!("add.u32 %r_kdocs, %r_qdoc_addr, {};", bq * 4));
     body.push(format!("add.u32 %r_q_addr, %r_smem_base, {q_off};"));
     body.push(format!("add.u32 %r_do_addr, %r_smem_base, {do_off};"));
-    body.push(format!("add.u32 %r_k_addr, %r_smem_base, {k_off};"));
-    body.push(format!("add.u32 %r_v_addr, %r_smem_base, {v_off};"));
+    body.push(format!("add.u32 %r_ring, %r_smem_base, {k_off};"));
     body.push(format!("add.u32 %r_p_addr, %r_smem_base, {p_off};"));
     body.push(format!("add.u32 %r_ds_addr, %r_smem_base, {ds_off};"));
     body.push(format!("add.u32 %r_lse_addr, %r_smem_base, {meta_off};"));
@@ -1613,7 +1762,7 @@ fn build_tc_qsa_bwd_kernel(
             &mut body, bq, "%r_tid", "%r_warp", "%r_lrow", "%p_lrow_ok", "%r_tmp",
         );
         body.push("selp.u32 %r_lrow, %r_lrow, 0, %p_lrow_ok;".into());
-        body.push("mov.u32 %r_par, 0;".into());
+        body.push("mov.u32 %r_turn, 0;".into());
     } else {
         emit_non_bw_lane_setup(&mut body);
     }
@@ -1730,11 +1879,10 @@ fn build_tc_qsa_bwd_kernel(
         threads, "DO",
     );
     body.push("cp.async.commit_group;".into());
-    body.push("cp.async.wait_group 0;".into());
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
+    if !req.has_doc_ids {
+        // Loading documents synchronizes the block; other threads stored each row's normalizer.
+        body.push("bar.sync 0;".into());
     }
-    body.push("bar.sync 0;".into());
 
     if is_bw {
         body.push("shl.b32 %r_soff, %r_lrow, 2;".into());
@@ -1786,255 +1934,223 @@ fn build_tc_qsa_bwd_kernel(
         }
     }
 
-    body.push("mov.u32 %r_kbase, %r_klo;".into());
-    body.push("L_BWD_KV_LOOP:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_kbase, %r_khi;".into());
-    body.push("@%p_kdone bra L_BWD_KV_DONE;".into());
-
-    if req.has_doc_ids {
-        emit_qsa_doc_load_and_bounds(
-            &mut body, bkv, "%r_kbase", "%r_Skv", "%rd_kdoc", "%r_kdoc_addr", 40, "%s_kmin",
-            "%s_kmax", "K",
+    let keys = KeyRing { req, stages: plan.stages, block_q: bq, block_kv: bkv, core_matrix, threads };
+    let ring = keys.steps(&mut body);
+    let turn = |body: &mut Vec<String>| {
+        // Step 3a: S[64, bkv] = Q × K^T
+        emit_qsa_tc_mma_ss(
+            body, family, req.dtype, bq, bkv, d, "%r_q_addr", row_bytes, false, "%r_k_addr",
+            row_bytes, false, "%r_tmem_scr", "%f_s", false, "BWD_QK",
         );
-        body.push("setp.lt.s32 %p_disj, %s_qmax, %s_kmin;".into());
-        body.push("setp.lt.s32 %p_tmp, %s_kmax, %s_qmin;".into());
-        body.push("or.pred %p_disj, %p_disj, %p_tmp;".into());
-        body.push("@!%p_disj bra L_QSA_BWD_DOC_ACTIVE;".into());
-        body.push("L_QSA_DOC_SKIP:".into());
-        body.push("bra L_BWD_KV_NEXT;".into());
-        body.push("L_QSA_BWD_DOC_ACTIVE:".into());
-    }
 
-    emit_qsa_stage_tile_4d(
-        &mut body, "%rd_k", "%r_k_addr", "%r_kbase", "%r_Skv", "%r_hkv", h_kv, bkv, d, core_matrix,
-        threads, "K",
-    );
-    emit_qsa_stage_tile_4d(
-        &mut body, "%rd_v", "%r_v_addr", "%r_kbase", "%r_Skv", "%r_hkv", h_kv, bkv, d, core_matrix,
-        threads, "V",
-    );
-    body.push("cp.async.commit_group;".into());
-    body.push("cp.async.wait_group 0;".into());
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
-
-    // Step 3a: S[64, bkv] = Q × K^T
-    emit_qsa_tc_mma_ss(
-        &mut body, family, req.dtype, bq, bkv, d, "%r_q_addr", row_bytes, false, "%r_k_addr",
-        row_bytes, false, "%r_tmem_scr", "%f_s", false, "BWD_QK",
-    );
-
-    // Step 3b: Compute masked P -> `smem_p` (and `P * dcap` -> `smem_ds` if softcap).
-    if is_bw {
-        body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
-        body.push("setp.gt.f32 %p_lse_ok, %f_lse0, 0fFF800000;".into());
-        for c8 in 0..(bkv / 8) {
-            let off = c8 * 8;
-            body.push(format!("add.u32 %r_tcol, %r_tmem_scr_row, {off};"));
-            body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
-            for j in 0..8u32 {
-                let col = off + j;
-                body.push(format!("mov.u32 %r_kloc, {col};"));
-                body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
-                emit_qsa_pair_mask(&mut body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
-                body.push("and.pred %p_mask, %p_mask, %p_lse_ok;".into());
-                if req.softcap {
-                    emit_softcap_tanh_f32(&mut body, &format!("%f_s{j}"), Some(&format!("%f_w{j}")), req.accurate);
-                } else {
-                    body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+        // Step 3b: Compute masked P -> `smem_p` (and `P * dcap` -> `smem_ds` if softcap).
+        if is_bw {
+            body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
+            body.push("setp.gt.f32 %p_lse_ok, %f_lse0, 0fFF800000;".into());
+            for c8 in 0..(bkv / 8) {
+                let off = c8 * 8;
+                body.push(format!("add.u32 %r_tcol, %r_tmem_scr_row, {off};"));
+                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                for j in 0..8u32 {
+                    let col = off + j;
+                    body.push(format!("mov.u32 %r_kloc, {col};"));
+                    body.push(format!("add.u32 %r_ktok, %r_kbase, {col};"));
+                    emit_qsa_pair_mask(body, req, "%r_qtok", "%r_ktok", "%s_qd0", "%r_kloc");
+                    body.push("and.pred %p_mask, %p_mask, %p_lse_ok;".into());
+                    if req.softcap {
+                        emit_softcap_tanh_f32(body, &format!("%f_s{j}"), Some(&format!("%f_w{j}")), req.accurate);
+                    } else {
+                        body.push(format!("mul.f32 %f_s{j}, %f_s{j}, %f_scale;"));
+                    }
+                    body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_lse0;"));
+                    body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+                    body.push(format!("selp.f32 %f_s{j}, %f_tmp, 0f00000000, %p_mask;"));
+                    if req.softcap {
+                        body.push(format!("mul.f32 %f_w{j}, %f_s{j}, %f_w{j};"));
+                    }
                 }
-                body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_lse0;"));
-                body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-                body.push(format!("selp.f32 %f_s{j}, %f_tmp, 0f00000000, %p_mask;"));
-                if req.softcap {
-                    body.push(format!("mul.f32 %f_w{j}, %f_s{j}, %f_w{j};"));
-                }
-            }
-            for pair in 0..4u32 {
-                body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
-            }
-            body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
-            emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_p_addr", "%r_lrow", "%r_pcolb", p_row_bytes);
-            body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-            if req.softcap {
                 for pair in 0..4u32 {
-                    body.push(format!("{pack_op} %r_pk{pair}, %f_w{}, %f_w{};", pair * 2 + 1, pair * 2));
+                    body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
                 }
-                emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_ds_addr", "%r_lrow", "%r_pcolb", p_row_bytes);
+                body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
+                emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_p_addr", "%r_lrow", "%r_pcolb", p_row_bytes);
                 body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+                if req.softcap {
+                    for pair in 0..4u32 {
+                        body.push(format!("{pack_op} %r_pk{pair}, %f_w{}, %f_w{};", pair * 2 + 1, pair * 2));
+                    }
+                    emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_ds_addr", "%r_lrow", "%r_pcolb", p_row_bytes);
+                    body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+                }
+            }
+            body.push("tcgen05.fence::before_thread_sync;".into());
+        } else {
+            body.push("add.u32 %r_qtok0, %r_qbase, %r_row0;".into());
+            body.push("add.u32 %r_qtok1, %r_qbase, %r_row1;".into());
+            body.push("setp.gt.f32 %p_lse0_ok, %f_lse0, 0fFF800000;".into());
+            body.push("setp.gt.f32 %p_lse1_ok, %f_lse1, 0fFF800000;".into());
+            for g in 0..s_groups {
+                let r0 = g * 4;
+                for (row_r, qtok, qdoc, lse_r, lse_p, s_lo, s_hi) in [
+                    ("%r_row0", "%r_qtok0", "%s_qd0", "%f_lse0", "%p_lse0_ok", r0, r0 + 1),
+                    ("%r_row1", "%r_qtok1", "%s_qd1", "%f_lse1", "%p_lse1_ok", r0 + 2, r0 + 3),
+                ] {
+                    for (cd, si, wi) in [(0u32, s_lo, 0usize), (1u32, s_hi, 1usize)] {
+                        body.push(format!("add.u32 %r_kloc, %r_c2, {};", g * 8 + cd));
+                        body.push("add.u32 %r_ktok, %r_kbase, %r_kloc;".into());
+                        emit_qsa_pair_mask(body, req, qtok, "%r_ktok", qdoc, "%r_kloc");
+                        body.push(format!("and.pred %p_mask, %p_mask, {lse_p};"));
+                        if req.softcap {
+                            emit_softcap_tanh_f32(body, &format!("%f_s{si}"), Some(&format!("%f_w{wi}")), req.accurate);
+                        } else {
+                            body.push(format!("mul.f32 %f_s{si}, %f_s{si}, %f_scale;"));
+                        }
+                        body.push(format!("sub.f32 %f_tmp, %f_s{si}, {lse_r};"));
+                        body.push(format!("{ex2} %f_tmp, %f_tmp;"));
+                        body.push(format!("selp.f32 %f_s{si}, %f_tmp, 0f00000000, %p_mask;"));
+                        if req.softcap {
+                            body.push(format!("mul.f32 %f_w{wi}, %f_s{si}, %f_w{wi};"));
+                        }
+                    }
+                    body.push(format!("{pack_op} %r_pk0, %f_s{s_hi}, %f_s{s_lo};"));
+                    body.push(format!("add.u32 %r_pcolb, %r_c2, {};", g * 8));
+                    body.push("shl.b32 %r_pcolb, %r_pcolb, 1;".into());
+                    if core_matrix {
+                        emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_p_addr", row_r, "%r_pcolb", p_row_bytes);
+                    } else {
+                        body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
+                        body.push("add.u32 %r_dst_p, %r_p_addr, %r_dst_p;".into());
+                    }
+                    body.push("st.shared.b32 [%r_dst_p], %r_pk0;".into());
+                    if req.softcap {
+                        body.push(format!("{pack_op} %r_pk1, %f_w1, %f_w0;"));
+                        if core_matrix {
+                            emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_ds_addr", row_r, "%r_pcolb", p_row_bytes);
+                        } else {
+                            body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
+                            body.push("add.u32 %r_dst_p, %r_ds_addr, %r_dst_p;".into());
+                        }
+                        body.push("st.shared.b32 [%r_dst_p], %r_pk1;".into());
+                    }
+                }
             }
         }
-        body.push("tcgen05.fence::before_thread_sync;".into());
-    } else {
-        body.push("add.u32 %r_qtok0, %r_qbase, %r_row0;".into());
-        body.push("add.u32 %r_qtok1, %r_qbase, %r_row1;".into());
-        body.push("setp.gt.f32 %p_lse0_ok, %f_lse0, 0fFF800000;".into());
-        body.push("setp.gt.f32 %p_lse1_ok, %f_lse1, 0fFF800000;".into());
-        for g in 0..s_groups {
-            let r0 = g * 4;
-            for (row_r, qtok, qdoc, lse_r, lse_p, s_lo, s_hi) in [
-                ("%r_row0", "%r_qtok0", "%s_qd0", "%f_lse0", "%p_lse0_ok", r0, r0 + 1),
-                ("%r_row1", "%r_qtok1", "%s_qd1", "%f_lse1", "%p_lse1_ok", r0 + 2, r0 + 3),
-            ] {
-                for (cd, si, wi) in [(0u32, s_lo, 0usize), (1u32, s_hi, 1usize)] {
-                    body.push(format!("add.u32 %r_kloc, %r_c2, {};", g * 8 + cd));
-                    body.push("add.u32 %r_ktok, %r_kbase, %r_kloc;".into());
-                    emit_qsa_pair_mask(&mut body, req, qtok, "%r_ktok", qdoc, "%r_kloc");
-                    body.push(format!("and.pred %p_mask, %p_mask, {lse_p};"));
-                    if req.softcap {
-                        emit_softcap_tanh_f32(&mut body, &format!("%f_s{si}"), Some(&format!("%f_w{wi}")), req.accurate);
-                    } else {
-                        body.push(format!("mul.f32 %f_s{si}, %f_s{si}, %f_scale;"));
-                    }
-                    body.push(format!("sub.f32 %f_tmp, %f_s{si}, {lse_r};"));
-                    body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-                    body.push(format!("selp.f32 %f_s{si}, %f_tmp, 0f00000000, %p_mask;"));
-                    if req.softcap {
-                        body.push(format!("mul.f32 %f_w{wi}, %f_s{si}, %f_w{wi};"));
-                    }
+        body.push("bar.sync 0;".into());
+
+        // Step 3c: dP[64, bkv] = dO × V^T
+        emit_qsa_tc_mma_ss(
+            body, family, req.dtype, bq, bkv, d, "%r_do_addr", row_bytes, false, "%r_v_addr",
+            row_bytes, false, "%r_tmem_scr", "%f_s", false, "BWD_DP",
+        );
+
+        // Step 3d: `dS = (P * dcap) * (dP - D_row) * scale_nat` -> pack into `smem_ds`.
+        let p_eff_addr = if req.softcap { "%r_ds_addr" } else { "%r_p_addr" };
+        if is_bw {
+            for c8 in 0..(bkv / 8) {
+                let off = c8 * 8;
+                body.push(format!("add.u32 %r_tcol, %r_tmem_scr_row, {off};"));
+                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
+                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                body.push("mov.b32 %r_v0, 0;".into());
+                body.push("mov.b32 %r_v1, 0;".into());
+                body.push("mov.b32 %r_v2, 0;".into());
+                body.push("mov.b32 %r_v3, 0;".into());
+                body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
+                emit_core_matrix_k_major_addr(body, "%r_dst_p", p_eff_addr, "%r_lrow", "%r_pcolb", p_row_bytes);
+                body.push("@%p_lrow_ok ld.shared.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%r_dst_p];".into());
+                emit_unpack_ldg128_to_f32(body, spec.io_dtype);
+                for j in 0..8 {
+                    body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_drow0;"));
+                    body.push(format!("mul.f32 %f_tmp, %f_tmp, %f_u{j};"));
+                    body.push(format!("mul.f32 %f_s{j}, %f_tmp, %f_scale_nat;"));
                 }
-                body.push(format!("{pack_op} %r_pk0, %f_s{s_hi}, %f_s{s_lo};"));
-                body.push(format!("add.u32 %r_pcolb, %r_c2, {};", g * 8));
-                body.push("shl.b32 %r_pcolb, %r_pcolb, 1;".into());
-                if core_matrix {
-                    emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_p_addr", row_r, "%r_pcolb", p_row_bytes);
-                } else {
-                    body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
-                    body.push("add.u32 %r_dst_p, %r_p_addr, %r_dst_p;".into());
+                for pair in 0..4u32 {
+                    body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
                 }
-                body.push("st.shared.b32 [%r_dst_p], %r_pk0;".into());
-                if req.softcap {
-                    body.push(format!("{pack_op} %r_pk1, %f_w1, %f_w0;"));
+                emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_ds_addr", "%r_lrow", "%r_pcolb", p_row_bytes);
+                body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            }
+            body.push("tcgen05.fence::before_thread_sync;".into());
+        } else {
+            for g in 0..s_groups {
+                let r0 = g * 4;
+                for (row_r, drow_r, s_lo, s_hi) in [
+                    ("%r_row0", "%f_drow0", r0, r0 + 1),
+                    ("%r_row1", "%f_drow1", r0 + 2, r0 + 3),
+                ] {
+                    body.push(format!("add.u32 %r_pcolb, %r_c2, {};", g * 8));
+                    body.push("shl.b32 %r_pcolb, %r_pcolb, 1;".into());
                     if core_matrix {
-                        emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_ds_addr", row_r, "%r_pcolb", p_row_bytes);
+                        emit_core_matrix_k_major_addr(body, "%r_dst_p", p_eff_addr, row_r, "%r_pcolb", p_row_bytes);
+                    } else {
+                        body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
+                        body.push(format!("add.u32 %r_dst_p, {p_eff_addr}, %r_dst_p;"));
+                    }
+                    body.push("ld.shared.b32 %r_v0, [%r_dst_p];".into());
+                    emit_unpack_pair_b32_to_f32(body, "%r_v0", "%f_u0", "%f_u1", req.dtype);
+                    body.push(format!("sub.f32 %f_tmp, %f_s{s_lo}, {drow_r};"));
+                    body.push("mul.f32 %f_tmp, %f_tmp, %f_u0;".into());
+                    body.push(format!("mul.f32 %f_s{s_lo}, %f_tmp, %f_scale_nat;"));
+                    body.push(format!("sub.f32 %f_tmp, %f_s{s_hi}, {drow_r};"));
+                    body.push("mul.f32 %f_tmp, %f_tmp, %f_u1;".into());
+                    body.push(format!("mul.f32 %f_s{s_hi}, %f_tmp, %f_scale_nat;"));
+                    body.push(format!("{pack_op} %r_pk0, %f_s{s_hi}, %f_s{s_lo};"));
+                    if core_matrix {
+                        emit_core_matrix_k_major_addr(body, "%r_dst_p", "%r_ds_addr", row_r, "%r_pcolb", p_row_bytes);
                     } else {
                         body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
                         body.push("add.u32 %r_dst_p, %r_ds_addr, %r_dst_p;".into());
                     }
-                    body.push("st.shared.b32 [%r_dst_p], %r_pk1;".into());
+                    body.push("st.shared.b32 [%r_dst_p], %r_pk0;".into());
                 }
             }
         }
-    }
-    body.push("bar.sync 0;".into());
-
-    // Step 3c: dP[64, bkv] = dO × V^T
-    emit_qsa_tc_mma_ss(
-        &mut body, family, req.dtype, bq, bkv, d, "%r_do_addr", row_bytes, false, "%r_v_addr",
-        row_bytes, false, "%r_tmem_scr", "%f_s", false, "BWD_DP",
-    );
-
-    // Step 3d: `dS = (P * dcap) * (dP - D_row) * scale_nat` -> pack into `smem_ds`.
-    let p_eff_addr = if req.softcap { "%r_ds_addr" } else { "%r_p_addr" };
-    if is_bw {
-        for c8 in 0..(bkv / 8) {
-            let off = c8 * 8;
-            body.push(format!("add.u32 %r_tcol, %r_tmem_scr_row, {off};"));
-            body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
-            body.push("mov.b32 %r_v0, 0;".into());
-            body.push("mov.b32 %r_v1, 0;".into());
-            body.push("mov.b32 %r_v2, 0;".into());
-            body.push("mov.b32 %r_v3, 0;".into());
-            body.push(format!("mov.u32 %r_pcolb, {};", off * 2));
-            emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", p_eff_addr, "%r_lrow", "%r_pcolb", p_row_bytes);
-            body.push("@%p_lrow_ok ld.shared.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%r_dst_p];".into());
-            emit_unpack_ldg128_to_f32(&mut body, spec.io_dtype);
-            for j in 0..8 {
-                body.push(format!("sub.f32 %f_tmp, %f_s{j}, %f_drow0;"));
-                body.push(format!("mul.f32 %f_tmp, %f_tmp, %f_u{j};"));
-                body.push(format!("mul.f32 %f_s{j}, %f_tmp, %f_scale_nat;"));
-            }
-            for pair in 0..4u32 {
-                body.push(format!("{pack_op} %r_pk{pair}, %f_s{}, %f_s{};", pair * 2 + 1, pair * 2));
-            }
-            emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_ds_addr", "%r_lrow", "%r_pcolb", p_row_bytes);
-            body.push("@%p_lrow_ok st.shared.v4.b32 [%r_dst_p], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+        if core_matrix {
+            body.push("fence.proxy.async.shared::cta;".into());
         }
-        body.push("tcgen05.fence::before_thread_sync;".into());
-    } else {
-        for g in 0..s_groups {
-            let r0 = g * 4;
-            for (row_r, drow_r, s_lo, s_hi) in [
-                ("%r_row0", "%f_drow0", r0, r0 + 1),
-                ("%r_row1", "%f_drow1", r0 + 2, r0 + 3),
-            ] {
-                body.push(format!("add.u32 %r_pcolb, %r_c2, {};", g * 8));
-                body.push("shl.b32 %r_pcolb, %r_pcolb, 1;".into());
-                if core_matrix {
-                    emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", p_eff_addr, row_r, "%r_pcolb", p_row_bytes);
-                } else {
-                    body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
-                    body.push(format!("add.u32 %r_dst_p, {p_eff_addr}, %r_dst_p;"));
-                }
-                body.push("ld.shared.b32 %r_v0, [%r_dst_p];".into());
-                emit_unpack_pair_b32_to_f32(&mut body, "%r_v0", "%f_u0", "%f_u1", req.dtype);
-                body.push(format!("sub.f32 %f_tmp, %f_s{s_lo}, {drow_r};"));
-                body.push("mul.f32 %f_tmp, %f_tmp, %f_u0;".into());
-                body.push(format!("mul.f32 %f_s{s_lo}, %f_tmp, %f_scale_nat;"));
-                body.push(format!("sub.f32 %f_tmp, %f_s{s_hi}, {drow_r};"));
-                body.push("mul.f32 %f_tmp, %f_tmp, %f_u1;".into());
-                body.push(format!("mul.f32 %f_s{s_hi}, %f_tmp, %f_scale_nat;"));
-                body.push(format!("{pack_op} %r_pk0, %f_s{s_hi}, %f_s{s_lo};"));
-                if core_matrix {
-                    emit_core_matrix_k_major_addr(&mut body, "%r_dst_p", "%r_ds_addr", row_r, "%r_pcolb", p_row_bytes);
-                } else {
-                    body.push(format!("mad.lo.u32 %r_dst_p, {row_r}, {p_row_bytes}, %r_pcolb;"));
-                    body.push("add.u32 %r_dst_p, %r_ds_addr, %r_dst_p;".into());
-                }
-                body.push("st.shared.b32 [%r_dst_p], %r_pk0;".into());
-            }
+        body.push("bar.sync 0;".into());
+
+        // Step 3e: dQ[64, D] += dS[64, bkv] × K[bkv, D]. On `tcgen05` it runs beside dV, which completes after it.
+        if is_bw {
+            body.push("@!%p_t0 bra L_BW_DQ_RUNS;".into());
+            body.push("tcgen05.fence::after_thread_sync;".into());
+            emit_qsa_tcgen05_products(
+                body, req.dtype, bq, d, bkv, "%r_ds_addr", p_row_bytes, false, "%r_k_addr",
+                row_bytes, true, "%r_tmem_dq", true,
+            );
+            body.push("L_BW_DQ_RUNS:".into());
+        } else {
+            emit_qsa_tc_mma_ss(
+                body, family, req.dtype, bq, d, bkv, "%r_ds_addr", p_row_bytes, false,
+                "%r_k_addr", row_bytes, true, "%r_tmem_dq", "%f_dq", true, "BWD_DQ",
+            );
         }
-    }
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
 
-    // Step 3e: dQ[64, D] += dS[64, bkv] × K[bkv, D]
-    emit_qsa_tc_mma_ss(
-        &mut body, family, req.dtype, bq, d, bkv, "%r_ds_addr", p_row_bytes, false, "%r_k_addr",
-        row_bytes, true, "%r_tmem_dq", "%f_dq", true, "BWD_DQ",
-    );
-
-    // Step 3f: dV[bkv, D] = P^T[bkv, 64] × dO[64, D] -> atomic add into global F32 `dV`.
-    emit_qsa_tc_mma_ss(
-        &mut body, family, req.dtype, bkv, d, bq, "%r_p_addr", p_row_bytes, true, "%r_do_addr",
-        row_bytes, true, "%r_tmem_scr", "%f_s", false, "BWD_DV",
-    );
-    emit_qsa_bwd_kv_atomic_scatter(&mut body, is_bw, bkv, d, h_kv, "%rd_dv", "DV");
-    if is_bw {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-    } else {
-        body.push("bar.sync 0;".into());
-    }
-
-    // Step 3g: dK[bkv, D] = dS^T[bkv, 64] × Q[64, D] -> atomic add into global F32 `dK`.
-    emit_qsa_tc_mma_ss(
-        &mut body, family, req.dtype, bkv, d, bq, "%r_ds_addr", p_row_bytes, true, "%r_q_addr",
-        row_bytes, true, "%r_tmem_scr", "%f_s", false, "BWD_DK",
-    );
-    emit_qsa_bwd_kv_atomic_scatter(&mut body, is_bw, bkv, d, h_kv, "%rd_dk", "DK");
-    if is_bw {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-    } else {
-        body.push("bar.sync 0;".into());
-    }
-
-    body.push("L_BWD_KV_NEXT:".into());
-    body.push(format!("add.u32 %r_kbase, %r_kbase, {bkv};"));
-    body.push("bra L_BWD_KV_LOOP;".into());
+        // Step 3f: dV[bkv, D] = P^T[bkv, 64] × dO[64, D] -> atomic add into global F32 `dV`.
+        emit_qsa_tc_mma_ss(
+            body, family, req.dtype, bkv, d, bq, "%r_p_addr", p_row_bytes, true, "%r_do_addr",
+            row_bytes, true, "%r_tmem_scr", "%f_s", false, "BWD_DV",
+        );
+        emit_qsa_bwd_kv_atomic_scatter(body, is_bw, bkv, d, h_kv, "%rd_dv", "DV");
+    };
+    let finish = |body: &mut Vec<String>| {
+        // Step 3g: dK[bkv, D] = dS^T[bkv, 64] × Q[64, D] -> atomic add into global F32 `dK`. It needs no key or
+        // value, so their stage loads the next tile meanwhile.
+        emit_qsa_tc_mma_ss(
+            body, family, req.dtype, bkv, d, bq, "%r_ds_addr", p_row_bytes, true, "%r_q_addr",
+            row_bytes, true, "%r_tmem_scr", "%f_s", false, "BWD_DK",
+        );
+        emit_qsa_bwd_kv_atomic_scatter(body, is_bw, bkv, d, h_kv, "%rd_dk", "DK");
+    };
+    keys.run(&mut body, ring, "L_BWD_KV_DONE", &turn, &finish);
 
     // Step 4: Store pinned `dQ[64, D]` directly to global `io_dtype` `dQ` (zero atomics).
     body.push("L_BWD_KV_DONE:".into());
+    // Without a tile nothing waited for the queries.
+    body.push("cp.async.wait_group 0;".into());
     if is_bw {
+        let mut drained = 0;
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("add.u32 %r_qtok, %r_qbase, %r_lrow;".into());
         body.push("setp.lt.u32 %p_tmp, %r_qtok, %r_Sq;".into());
@@ -2048,6 +2164,7 @@ fn build_tc_qsa_bwd_kernel(
             body.push(format!("add.u32 %r_tcol, %r_tmem_dq_row, {off};"));
             body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_dq0,%f_dq1,%f_dq2,%f_dq3,%f_dq4,%f_dq5,%f_dq6,%f_dq7}, [%r_tcol];".into());
             body.push("tcgen05.wait::ld.sync.aligned;".into());
+            drained = body.len();
             body.push(format!("@!%p_row_act bra L_BW_DQ_{c8};"));
             for pair in 0..4u32 {
                 body.push(format!("{pack_op} %r_pk{pair}, %f_dq{}, %f_dq{};", pair * 2 + 1, pair * 2));
@@ -2056,14 +2173,7 @@ fn build_tc_qsa_bwd_kernel(
             body.push("st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
             body.push(format!("L_BW_DQ_{c8}:"));
         }
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-        body.push("@!%p_w0 bra L_EXIT;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-        body.push(format!(
-            "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_tmem_dq, {};",
-            plan.tmem_columns
-        ));
+        insert_tmem_free(&mut body, drained, ("%r_tmem_dq", plan.tmem_columns), 1, "%p_w0");
     } else {
         for (ri, row_r) in [(0usize, "%r_row0"), (1usize, "%r_row1")] {
             body.push(format!("add.u32 %r_qtok, %r_qbase, {row_r};"));
@@ -2093,7 +2203,7 @@ fn build_tc_qsa_bwd_kernel(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let reg_decls = with_key_ring(vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -2155,7 +2265,7 @@ fn build_tc_qsa_bwd_kernel(
                 "%f_t",
             ],
         ),
-    ];
+    ]);
 
     PtxKernel {
         name: kernel_name,
@@ -2196,6 +2306,10 @@ fn emit_qsa_bwd_kv_atomic_scatter(
             body.push(format!("add.u32 %r_tcol, %r_tmem_scr_row, {off};"));
             body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0,%f_s1,%f_s2,%f_s3,%f_s4,%f_s5,%f_s6,%f_s7}, [%r_tcol];".into());
             body.push("tcgen05.wait::ld.sync.aligned;".into());
+            if c8 + 1 == d / 8 {
+                // The next product may overwrite these columns while the last of them are added.
+                emit_tmem_barrier(body, 1);
+            }
             body.push(format!("@!%p_kact bra L_SC_{tag}_{c8};"));
             for j in [0u32, 4] {
                 body.push(format!("add.u64 %rd_ptr, %rd_kvrow, {};", (off + j) * 4));

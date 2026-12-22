@@ -792,8 +792,13 @@ impl Audit<'_> {
 mod tests {
     use super::*;
     use crate::codegen::pipeline::OverlapRule;
+    use crate::codegen::reduction::ReductionIoDType;
     use rime_facts::TargetSm;
     use crate::codegen::abi::dtype_bit;
+    use crate::codegen::attention::{
+        AttentionMask, AttentionPlanRequest, AttentionScheduleKind, QsaAttentionSpec,
+        emit_qsa_attention_fwd_ptx,
+    };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
     use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp, parse_ptx_body};
     use crate::codegen::ir::{
@@ -1302,6 +1307,61 @@ mod tests {
                  mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_mma_bar], %r_par;
                  @!%p_wait bra L_MUTANT_WAIT;
                  L_MUTANT_NEXT:",
+            );
+        });
+        assert_eq!(broken, [OverlapRule::NeededWaits]);
+    }
+
+    /// Copies, scores and values of three key tiles at once, in tensor memory.
+    fn qsa(target_sm: TargetSm) -> GeneratedKernel {
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::QsaForward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1024,
+            seq_kv: 1024,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            head_dim: 64,
+            value_dim: 64,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
+        emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")
+    }
+
+    #[test]
+    fn dependent_products_of_different_tiles_overlap() {
+        let target = TargetSm::Sm100a;
+        let clean = qsa(target);
+        assert!(clean.known_defects.is_empty());
+        let broken = newly_broken(&clean, target, |stmts, _| {
+            for stmt in stmts.iter_mut() {
+                if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
+                    *pending = 0;
+                }
+            }
+        });
+        assert!(broken.contains(&OverlapRule::LoadsInFlight), "{broken:?}");
+        let broken = newly_broken(&clean, target, |stmts, _| {
+            // Wait for the values of a tile before the scores of the next are multiplied.
+            let values = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[1];
+            insert(
+                stmts,
+                values + 1,
+                "L_MUTANT_WAIT:
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar_pv], %r_turn;
+                 @!%p_wait bra L_MUTANT_WAIT;",
             );
         });
         assert_eq!(broken, [OverlapRule::NeededWaits]);
