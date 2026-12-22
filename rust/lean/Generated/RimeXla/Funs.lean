@@ -399,7 +399,7 @@ def compile.derive_gemm_leaf_meta
   ok { m, n, k, lda := i, ldb := i1, ldc := n, flags := i3, _pad := a }
 
 /-- [rime_xla::RIME_XLA_ABI_VERSION]
-    Source: 'crates/rime-xla/src/lib.rs', lines 24:0-24:40
+    Source: 'crates/rime-xla/src/lib.rs', lines 25:0-25:40
     Visibility: public -/
 @[global_simps, irreducible] def RIME_XLA_ABI_VERSION : Std.U32 := 3#u32
 
