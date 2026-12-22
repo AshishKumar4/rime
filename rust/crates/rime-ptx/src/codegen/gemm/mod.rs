@@ -4889,7 +4889,8 @@ mod tests {
                 let gr = f64::from(round_bf16(gv as f32));
                 let ur = f64::from(round_bf16(uv as f32));
                 let gelu = 0.5 * gr * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (gr + 0.044715 * gr * gr * gr)).tanh());
-                let exp = (gelu * ur) as f32;
+                let gelu_r = f64::from(round_bf16(gelu as f32));
+                let exp = (gelu_r * ur) as f32;
                 assert!(
                     (got_rt[mo * out_n + c] - exp).abs() < 2e-3,
                     "Routed odd-K GeGLU mismatch at ({mo},{c}): got {} exp {exp}",
@@ -6729,6 +6730,88 @@ mod tests {
             assert_eq!(got[6], f32::from_bits(0x0040_0000), "{sm:?} UE8M0 0x00");
             assert_eq!(got[7], f32::from_bits(0x7F00_0000), "{sm:?} UE8M0 0xFE");
         }
+
+        // 5. BF16 SwiGLU `round_pre_act=true` rounds BOTH `(gate, up)` AND `silu(gate)` to BF16
+        //    before multiplying by `up` (gate=0.5, up=1.5 -> 0.46484375 vs unrounded 0.466796875)
+        //    on both `splits=1` (`splitk_gemv`) and `splits=2` (`splitk_gemv_merge`).
+        let mut x_sw = vec![0.0f32; 32];
+        x_sw[0] = 1.0;
+        let mut w_sw = vec![0.0f32; 32 * 32];
+        w_sw[0] = 0.5; // col 0 gate = 0.5
+        w_sw[16 * 32] = 1.5; // col 0 up = 1.5
+        let sw_req = GemmPlanRequest {
+            kind: GemmKernelKind::SplitKGemv,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::SwigluPacked,
+            scale_mode: GemmScaleMode::None,
+            m: 1,
+            n: 32,
+            k: 32,
+            persistent: false,
+            uses_pdl: false,
+            accurate: true,
+            ..base
+        };
+        let k_sw1 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: sw_req,
+            round_pre_act: true,
+            requested_splits: 1,
+        })
+        .unwrap();
+        let res_sw1 = run_ptx_grid_3d(
+            &k_sw1.ptx_text,
+            [1, 1, 1],
+            k_sw1.threads_per_block,
+            0,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m_src", ParamVal::U32(1)),
+                ("p_m_out", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(32)),
+                ("p_k", ParamVal::U32(32)),
+                ("p_groups", ParamVal::U32(1)),
+            ],
+            vec![bf16_bytes(&x_sw), bf16_bytes(&w_sw), vec![0u8; 16 * 2]],
+        );
+        let got_sw1 = crate::codegen::rows::ptx_eval::read_bf16s(&res_sw1.buffers[2]);
+        assert_eq!(got_sw1[0], 0.46484375f32, "splitk_gemv splits=1 post-act BF16 round");
+
+        let k_sw_mg = crate::codegen::gemm::gemv::emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, ..sw_req },
+            round_pre_act: true,
+            requested_splits: 2,
+        })
+        .unwrap();
+        let mut parts = vec![0.0f32; 2 * 2 * 16]; // [M=1, splits=2, 2, out_n=16]
+        parts[0] = 0.25; // split 0 gate
+        parts[16] = 0.75; // split 0 up
+        parts[32] = 0.25; // split 1 gate
+        parts[48] = 0.75; // split 1 up
+        let res_mg = crate::codegen::rows::ptx_eval::run_ptx_grid(
+            &k_sw_mg.ptx_text,
+            [1, 1],
+            k_sw_mg.threads_per_block,
+            0,
+            &[
+                ("p_partials", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_m", ParamVal::U32(1)),
+                ("p_out_n", ParamVal::U32(16)),
+            ],
+            vec![
+                crate::codegen::rows::ptx_eval::f32_bytes(&parts),
+                vec![0u8; 16 * 2],
+            ],
+        );
+        let got_mg = crate::codegen::rows::ptx_eval::read_bf16s(&res_mg.buffers[1]);
+        assert_eq!(got_mg[0], 0.46484375f32, "splitk_gemv_merge post-act BF16 round");
     }
 }
 

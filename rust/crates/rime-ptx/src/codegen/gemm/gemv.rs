@@ -928,6 +928,9 @@ pub fn emit_splitk_gemv_ptx_with_facts(
                         );
                     }
                 }
+                if spec.round_pre_act {
+                    emit_round_to_io_f32(&mut body, "%f_ep_tmp", spec.io_dtype);
+                }
                 body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f_u{c};"));
                 emit_epilogue_store_f32(
                     &mut body,
@@ -1409,6 +1412,9 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
             _ => {
                 emit_gate_act_f32(&mut body, "%f_g", "%f_ep_tmp", None, GateActivation::Silu, req.accurate);
             }
+        }
+        if spec.round_pre_act {
+            emit_round_to_io_f32(&mut body, "%f_ep_tmp", spec.io_dtype);
         }
         body.push("mul.f32 %f_g, %f_ep_tmp, %f_u;".into());
     } else {
