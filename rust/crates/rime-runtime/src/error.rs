@@ -1,5 +1,5 @@
 use cuda_async::error::DeviceError;
-use cuda_core::DriverError;
+use cuda_core::{DriverError, sys};
 use rime_facts::TargetSm;
 use rime_ffi::FfiError;
 use rime_ptx::codegen::abi::AbiError;
@@ -39,6 +39,12 @@ pub enum RuntimeError {
         expected: usize,
         got: usize,
     },
+}
+
+impl RuntimeError {
+    pub(crate) fn invalid_context() -> Self {
+        DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into()
+    }
 }
 
 impl From<DriverError> for RuntimeError {

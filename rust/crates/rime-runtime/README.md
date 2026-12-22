@@ -10,8 +10,8 @@ pools, access tracking and graph replay; this crate adds the kernels and the che
 | `unsafe` in the public API | The caller promises |
 | --- | --- |
 | `Kernel::load`, `Kernel::load_ptx` | The image is whole, and in every launch its ABI accepts, its code stays within the buffers the launch describes, writes only results, and has no data races. |
-| `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live while `owner` is. A borrowed stream is one stream on every thread, is not recording a graph, and is left alone while a call here uses it. |
-| `Tensor::from_storage` | Other users of the memory are ordered with the streams that use the tensor, and accept any bytes written to it. |
+| `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live while `owner` is. A borrowed stream is one stream on every thread, is left alone while a call here uses it, and records no graph until `owner` is released. |
+| `Tensor::from_storage` | Other users of the memory are ordered with the streams that use the tensor, and accept any bytes written to it. Every byte is initialized when it is read. |
 
 Launching is safe. cuda-async asks for four things of a raw launch, and each has one owner here:
 
@@ -19,7 +19,7 @@ Launching is safe. cuda-async asks for four things of a raw launch, and each has
 | --- | --- |
 | Parameters that match the kernel's signature | `FormalKernelAbi::eval_launch`, from the buffers' types and shapes |
 | A legal grid, block, cluster and shared memory size | The same evaluation, and the ABI's own constants |
-| Buffers that outlive the work | The submission takes every buffer before its first write, and keeps them until the work is done |
+| Buffers that outlive the work | `Stream::submit` leases every buffer before any work, and holds the leases until an event shows the work is done |
 | No forbidden overlap or race | `validate_runtime_buffer_aliases` on the real addresses; cuda-core's leases between streams; `&mut Stream` within one |
 
 Two choices keep cuda-async's own sharp edges out of reach:

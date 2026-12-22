@@ -3,9 +3,7 @@ use std::sync::Arc;
 use cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cuda_async::error::DeviceError;
 use cuda_async::launch::{AsyncKernelLaunch, AsyncKernelLaunchBuilder};
-use cuda_core::{
-    Context, DriverError, Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async, sys,
-};
+use cuda_core::{Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async};
 use rime_facts::TargetSm;
 use rime_ffi::bundle::ImageEntry;
 use rime_ffi::tma_encode::encode_tma_tiled;
@@ -113,6 +111,10 @@ impl Kernel {
         rets: &[&Tensor],
         scalars: &[Scalar],
     ) -> Result<Launch, RuntimeError> {
+        let context = self.function.context();
+        if (args.iter().chain(rets)).any(|tensor| tensor.storage().context() != context) {
+            return Err(RuntimeError::invalid_context());
+        }
         let contracts = |tensors: &[&Tensor]| -> Vec<BufferContract> {
             tensors.iter().map(|tensor| tensor.contract()).collect()
         };
@@ -167,8 +169,8 @@ impl Kernel {
         };
         // SAFETY: whoever loaded the kernel promised its code honours `abi`. `eval_launch` derived
         // the grid and every parameter from that ABI and these buffers; block, cluster and shared
-        // memory are the ABI's own; none of the buffers overlap in a way the ABI forbids; and
-        // `enqueue`, the only way to run this, first has the submission keep them all.
+        // memory are the ABI's own; none of the buffers overlap in a way the ABI forbids; and only
+        // `Stream` and `Graph` can run this, which hold them all until it is done.
         let kernel = unsafe { builder.finalize_unchecked(config) };
         let held = |tensors: &[&Tensor], written: bool| -> Vec<(RawDeviceBuffer, bool)> {
             let storage = |tensor: &&Tensor| (tensor.storage().clone(), written);
@@ -176,7 +178,6 @@ impl Kernel {
         };
         let zeroed = self.abi.zeroed_ret_indices.iter();
         Ok(Launch {
-            context: self.function.context().clone(),
             buffers: [held(args, false), held(rets, true)].concat(),
             zeroed: zeroed
                 .map(|&index| rets[index as usize].storage().clone())
@@ -204,30 +205,23 @@ impl Kernel {
 #[must_use = "a launch does nothing until it is run or recorded"]
 #[derive(Debug)]
 pub struct Launch {
-    context: Arc<Context>,
     /// Every buffer, and whether the kernel writes it.
-    buffers: Vec<(RawDeviceBuffer, bool)>,
+    pub(crate) buffers: Vec<(RawDeviceBuffer, bool)>,
     /// Results the kernel adds into, so they must start at zero.
     zeroed: Vec<RawDeviceBuffer>,
     kernel: AsyncKernelLaunch<'static>,
 }
 
 impl Launch {
-    /// Puts the launch on the stream of `context`, or records it if that stream is recording.
+    /// Puts the launch on the stream of `context`, or records it if that stream is recording. The
+    /// caller has taken `buffers` and holds them until that stream, or the graph, is done.
     pub(crate) fn enqueue(self, context: &ExecutionContext) -> Result<(), DeviceError> {
-        let stream = context.get_cuda_stream();
-        // Whatever can refuse the launch comes before its first write.
-        if &self.context != stream.context() {
-            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
-        }
-        for (storage, written) in self.buffers {
-            context.retain_buffer(storage, written)?;
-        }
         for storage in self.zeroed {
-            // SAFETY: this is the storage's size, and `context` keeps it until `stream` is done.
-            unsafe { memset_d8_async(storage.cu_deviceptr(), 0, storage.len_bytes(), stream) }?;
+            let (address, bytes) = (storage.cu_deviceptr(), storage.len_bytes());
+            // SAFETY: the storage is `bytes` long, and is one of the buffers the caller holds.
+            unsafe { memset_d8_async(address, 0, bytes, context.get_cuda_stream()) }?;
         }
-        // SAFETY: `context` keeps every buffer the parameters point into until `stream` is done.
+        // SAFETY: the caller holds every buffer the parameters point into.
         unsafe { self.kernel.execute(context) }
     }
 }

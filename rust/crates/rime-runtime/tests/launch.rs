@@ -15,7 +15,9 @@ use rime_ffi::FfiError;
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{decode_buffer_contracts, encode_buffer_contracts};
-use rime_runtime::{BufferDType, DeviceError, Gpu, Kernel, RuntimeError, Scalar, Stream, Tensor};
+use rime_runtime::{
+    BufferDType, DeviceError, Gpu, Graph, Kernel, Launch, RuntimeError, Scalar, Stream, Tensor,
+};
 
 const TARGET: TargetSm = TargetSm::Sm103a;
 const EPS: Scalar = Scalar::F32(1e-6);
@@ -173,6 +175,12 @@ fn gemm_inputs(gpu: &Gpu, stream: &mut Stream, [m, n, k]: [u64; 3]) -> [Tensor; 
     [[m, k], [n, k]].map(|dims| gpu.zeros(stream, BufferDType::Bf16, &dims).unwrap())
 }
 
+/// Everything here can move to the thread that uses it.
+const _: fn() = || {
+    fn sendable<T: Send>() {}
+    sendable::<(Gpu, Kernel, Launch, Tensor, Stream, Graph)>();
+};
+
 /// `x`, `y` and `sum` for [`norm`] over 3 rows of 2560.
 fn norm_buffers(gpu: &Gpu, stream: &mut Stream) -> [Tensor; 3] {
     [
@@ -284,14 +292,43 @@ fn a_refused_launch_has_not_zeroed_its_results() {
 
     // SAFETY: the stand-in never destroys its host context.
     let host = unsafe { Gpu::borrow(driver.handle(b"stand_in_host_context"), 0, 0, Arc::new(())) };
-    let elsewhere = load(&host.unwrap(), &gemm(TARGET, SPLIT_K));
-    let launch = || elsewhere.launch(&[&a, &b], &[&y], &[]).unwrap();
+    let host = host.unwrap();
+    let launch = || kernel.launch(&[&a, &b], &[&y], &[]).unwrap();
     let invalid_context = sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT;
-    assert_driver_error(stream.run(launch()), invalid_context);
-    assert_driver_error(gpu.record(vec![launch()]).map(drop), invalid_context);
+    let mut host_stream = host.stream().unwrap();
+    assert_driver_error(host_stream.run(launch()), invalid_context);
+    assert_driver_error(host.record(vec![launch()]).map(drop), invalid_context);
+    let host_kernel = load(&host, &gemm(TARGET, SPLIT_K));
+    assert_driver_error(host_kernel.launch(&[&a, &b], &[&y], &[]), invalid_context);
 
     assert_eq!(driver.launches().len(), 0);
     assert_eq!(y.to_host::<f32>(&mut stream).unwrap(), ones);
+}
+
+/// Once a stream is synchronized, others can use what it wrote at once, not when some worker has
+/// caught up.
+#[test]
+fn a_synchronized_stream_has_let_go_of_its_buffers() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+    let [x, y, sum] = norm_buffers(&gpu, &mut stream);
+    let launch = || kernel.launch(&[&x], &[&y, &sum], &[EPS]).unwrap();
+    let mut graph = gpu.record(vec![launch()]).unwrap();
+    driver.hold(handle);
+    for _ in 0..20 {
+        stream.run(launch()).unwrap();
+        stream.synchronize().unwrap();
+        sum.to_host::<f32>(&mut other).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        sum.to_host::<f32>(&mut other).unwrap();
+        x.write(&mut stream, &[0u16; 3 * 2560]).unwrap();
+        y.to_host::<u16>(&mut stream).unwrap();
+        x.to_host::<u16>(&mut other).unwrap();
+    }
 }
 
 #[test]
@@ -342,6 +379,7 @@ fn a_graph_replays_its_launches_and_keeps_their_buffers() {
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(driver.position(&a_freed), None);
     driver.finish(handle);
+    stream.synchronize().unwrap();
     driver.wait_for(&a_freed);
     driver.assert_no_misuse();
 }
@@ -372,7 +410,7 @@ fn an_unfinished_launch_keeps_its_buffers_and_keeps_other_streams_off_them() {
     assert_driver_error(fresh.to_host::<f32>(&mut other), not_ready);
 
     let freed = format!("free {}", address(&y));
-    drop((x, y, sum));
+    drop((x, y, sum, stream));
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(driver.position(&freed), None);
     driver.finish(handle);

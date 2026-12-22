@@ -3,9 +3,7 @@ use std::sync::Arc;
 
 use cuda_async::device_context::with_device;
 use cuda_core::bytemuck::NoUninit;
-use cuda_core::{
-    Context, DriverError, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async, sys,
-};
+use cuda_core::{Context, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async};
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::tensor::contract;
@@ -64,9 +62,11 @@ impl Gpu {
     /// runtime's own. `owner` is kept until nothing here needs it.
     ///
     /// # Safety
-    /// `stream` must be a stream of this device's context, live while `owner` is, and the same
-    /// stream on every thread, so not `CU_STREAM_PER_THREAD`. While a call here uses it, nothing
-    /// else may put work on it, and it must not be recording a graph.
+    /// - `stream` must be a stream of this device's context, live while `owner` is, and the same
+    ///   stream on every thread, so not `CU_STREAM_PER_THREAD`.
+    /// - While a call here uses it, nothing else may put work on it.
+    /// - It must not record a graph until `owner` is released. Memory allocated on the stream is
+    ///   freed on it, from another thread, some time after its last use.
     pub unsafe fn borrow_stream(
         &self,
         stream: *mut c_void,
@@ -83,8 +83,7 @@ impl Gpu {
         Graph::record(&self.context, launches)
     }
 
-    /// A tensor of zeros, ready for work on `stream`. Another stream can use it once `stream` has
-    /// reached this point.
+    /// A tensor of zeros, ready for work on `stream`.
     pub fn zeros(
         &self,
         stream: &mut Stream,
@@ -109,8 +108,8 @@ impl Gpu {
         Ok(tensor)
     }
 
-    /// Memory `stream` has yet to allocate. The caller writes it on `stream` before it is seen, and
-    /// that write's lease keeps other streams off it until then.
+    /// Memory `stream` has yet to allocate. The caller writes it on `stream` before anyone sees it,
+    /// and that submission keeps other streams off it until then.
     fn allocate(
         &self,
         stream: &mut Stream,
@@ -120,7 +119,7 @@ impl Gpu {
         let (contract, bytes) = contract(dtype, dims)?;
         let stream = stream.raw();
         if stream.context() != &self.context {
-            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
+            return Err(RuntimeError::invalid_context());
         }
         // SAFETY: `stream` and the pool are live and belong to the same context.
         let address = unsafe { malloc_from_pool_async(bytes, &self.pool, stream) }?;
