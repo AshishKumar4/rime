@@ -86,7 +86,7 @@ std::recursive_mutex lock;
 std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
-bool refusing_launches = false;
+bool refusing_launches = false, refusing_events = false;
 int primary_context, host_context;
 thread_local CUcontext current = nullptr;
 
@@ -285,6 +285,10 @@ void stand_in_refuse_launches(int refuse) {
     Guard guard(lock);
     refusing_launches = refuse;
 }
+void stand_in_refuse_events(int refuse) {
+    Guard guard(lock);
+    refusing_events = refuse;
+}
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
@@ -371,6 +375,7 @@ CUresult CUDAAPI cuStreamWaitEvent(CUstream, CUevent, unsigned int) { return CUD
 
 CUresult CUDAAPI cuEventCreate(CUevent* event, unsigned int) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    if (refusing_events) return CUDA_ERROR_OUT_OF_MEMORY;
     *event = reinterpret_cast<CUevent>(new Event);
     return CUDA_SUCCESS;
 }

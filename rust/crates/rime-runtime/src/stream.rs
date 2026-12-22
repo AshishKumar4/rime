@@ -110,6 +110,8 @@ impl Stream {
             }
             self.running.pop_front();
         }
+        // Without an event the work could never be let go of, so there is one before there is work.
+        let finished = context.new_event_with_flags(None)?;
         let mut leases = Vec::with_capacity(buffers.len());
         for (storage, written) in buffers {
             leases.push(storage.acquire(&self.raw, *written, false)?);
@@ -118,8 +120,10 @@ impl Stream {
         let held = ManuallyDrop::new((leases, kept));
         // This may have put work on the stream even where it failed, so it is held either way.
         let enqueued = enqueue(&self.raw);
-        match self.raw.record_event(None) {
-            Ok(finished) => self.running.push_back(Submission {
+        // SAFETY: the event and the stream are live, and their context is current: making the event made it so.
+        let recorded = unsafe { sys::cuEventRecord(finished.cu_event(), self.raw.cu_stream()) };
+        match recorded.result() {
+            Ok(()) => self.running.push_back(Submission {
                 finished,
                 _held: Box::new(ManuallyDrop::into_inner(held)),
             }),

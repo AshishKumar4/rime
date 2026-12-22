@@ -55,6 +55,7 @@ impl Driver {
         };
         driver.set_capability(10, 3);
         driver.refuse_launches(false);
+        driver.refuse_events(false);
         driver.journal();
         driver.seen.clear();
         driver
@@ -147,13 +148,17 @@ impl Driver {
     }
 
     fn refuse_launches(&self, refuse: bool) {
+        self.refuse(b"stand_in_refuse_launches", refuse);
+    }
+
+    fn refuse_events(&self, refuse: bool) {
+        self.refuse(b"stand_in_refuse_events", refuse);
+    }
+
+    fn refuse(&self, function: &[u8], refuse: bool) {
         type Refuse = unsafe extern "C" fn(c_int);
-        // SAFETY: the stand-in defines this function with this signature.
-        unsafe {
-            self.library
-                .get::<Refuse>(b"stand_in_refuse_launches")
-                .unwrap()(refuse.into())
-        }
+        // SAFETY: `function` is one of the stand-in's own with this signature.
+        unsafe { self.library.get::<Refuse>(function).unwrap()(refuse.into()) }
     }
 
     fn set_capability(&self, major: c_int, minor: c_int) {
@@ -747,6 +752,23 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
     gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
     drop(gpu);
     assert_driver_error(stream.synchronize(), LOST);
+}
+
+/// Work that nothing could show to be done is not started, and its buffers are not held for it.
+#[test]
+fn work_is_not_started_without_an_event() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
+    driver.refuse_events(true);
+    let refused = tensor.write(&mut stream, &[1.0f32; 4]);
+    driver.refuse_events(false);
+    assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+    assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [0.0; 4]);
+    let freed = format!("free {}", address(&tensor));
+    drop(tensor);
+    driver.wait_for(&freed);
 }
 
 /// Set once this is dropped, which may then panic.
