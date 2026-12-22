@@ -781,9 +781,13 @@ pub fn emit_splitk_gemv_ptx_with_facts(
         body.push(format!("add.u32 %r_kb, %r_kb, {k_lanes};"));
         body.push("bra L_QBLK_LOOP;".into());
     } else {
-        // Runtime alignment dispatch: `LDG.E.128` (`v4.b32`) when row stride is 16B-aligned (`k_bytes & 15 == 0`),
-        // cleanly partitioning `[k_start, k_vec_end)` (vector) and `[k_vec_end, k_end)` (scalar tail) with zero overlap.
-        body.push("and.b32 %r_tmp, %r_kbytes, 15;".into());
+        // 16 bytes at a time (`LDG.E.128`) where X, W and all their rows start at a multiple of 16 bytes: `[k_start,
+        // k_vec_end)` so, and the rest one by one.
+        body.push("cvt.u32.u64 %r_tmp, %rd_x;".into());
+        body.push("cvt.u32.u64 %r_k, %rd_w;".into());
+        body.push("or.b32 %r_tmp, %r_tmp, %r_k;".into());
+        body.push("or.b32 %r_tmp, %r_tmp, %r_kbytes;".into());
+        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
         body.push("setp.ne.u32 %p_unaligned, %r_tmp, 0;".into());
         body.push("@%p_unaligned bra L_SCAL_LOOP_INIT;".into());
         body.push("sub.u32 %r_tmp, %r_ke, %r_ks;".into());

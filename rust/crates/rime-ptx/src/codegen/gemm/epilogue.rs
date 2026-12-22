@@ -1076,18 +1076,13 @@ pub(crate) fn emit_resolve_tile_row(
     }
 }
 
-/// Emits one bounds-safe row-major tile copy `[tile_rows, tile_k]` from global memory into SMEM
-/// `[sbase + smem_off .. +total_bytes]` with exact zero-fill on OOB rows or K columns.
+/// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
+/// memory, zeros where a row or its columns end.
 ///
-/// Selects dynamically at runtime between:
-/// - Fast 16-byte `cp.async.cg.shared.global` when `(k_bytes & 15) == 0` (guaranteeing 16-byte
-///   alignment on every row `lr * k_bytes + lc`), and
-/// - Naturally aligned scalar element loads (`ld.global.{u32,u16,u8}` + `st.shared`) when
-///   `k_bytes % 16 != 0` (e.g., odd-K BF16 rows such as `K = 65` -> `130`-byte stride), preventing
-///   misaligned 16-byte async copies.
-///
-/// Note: caller issues `cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;` after staging
-/// both A and B (harmless no-op on the scalar path).
+/// The threads copy pieces of 16 bytes with `cp.async.cg` where every piece starts at a multiple of 16 bytes: the operand
+/// at `gptr` does, and its rows of `k_bytes` lie a multiple of 16 bytes apart. Otherwise they load and store one element
+/// at a time. Neither is known before the launch, so the caller waits for both: for the copies, and for what the threads
+/// wrote themselves.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stage_rowmajor_tile_to_smem(
     body: &mut Vec<String>,
@@ -1104,78 +1099,6 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     core_matrix_layout: bool,
     tag: &str,
 ) {
-    emit_stage_rowmajor_tile_to_smem_inner(
-        body,
-        dtype,
-        tile_rows,
-        tile_k,
-        threads,
-        sbase,
-        smem_off,
-        gptr,
-        k_bytes,
-        k_off,
-        row_src,
-        core_matrix_layout,
-        false,
-        tag,
-    );
-}
-
-/// Same as [`emit_stage_rowmajor_tile_to_smem`] when the kernel's `FormalKernelAbi` already
-/// enforces `k_bytes % 16 == 0` at every legal launch (omits the dead runtime alignment branch
-/// and scalar fallback loop).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_stage_rowmajor_tile_to_smem_aligned(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    tile_rows: u32,
-    tile_k: u32,
-    threads: u32,
-    sbase: &str,
-    smem_off: u32,
-    gptr: &str,
-    k_bytes: &str,
-    k_off: &str,
-    row_src: TileRowSource<'_>,
-    core_matrix_layout: bool,
-    tag: &str,
-) {
-    emit_stage_rowmajor_tile_to_smem_inner(
-        body,
-        dtype,
-        tile_rows,
-        tile_k,
-        threads,
-        sbase,
-        smem_off,
-        gptr,
-        k_bytes,
-        k_off,
-        row_src,
-        core_matrix_layout,
-        true,
-        tag,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_stage_rowmajor_tile_to_smem_inner(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    tile_rows: u32,
-    tile_k: u32,
-    threads: u32,
-    sbase: &str,
-    smem_off: u32,
-    gptr: &str,
-    k_bytes: &str,
-    k_off: &str,
-    row_src: TileRowSource<'_>,
-    core_matrix_layout: bool,
-    k_always_16b_aligned: bool,
-    tag: &str,
-) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
         MmaDType::Bf16 | MmaDType::F16 => 2u32,
@@ -1186,12 +1109,11 @@ fn emit_stage_rowmajor_tile_to_smem_inner(
     let vec_stride = threads * 16;
     let n_vecs = total_bytes.div_ceil(vec_stride).max(1);
 
-    if !k_always_16b_aligned {
-        // Runtime alignment dispatch: `k_bytes & 15 == 0` -> 16B `cp.async.cg`, else scalar loop.
-        body.push(format!("and.b32 %r_remk, {k_bytes}, 15;"));
-        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-        body.push(format!("@%p_v bra L_SCAL_{tag};"));
-    }
+    body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
+    body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
+    body.push("and.b32 %r_remk, %r_remk, 15;".into());
+    body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+    body.push(format!("@%p_v bra L_SCAL_{tag};"));
 
     for v in 0..n_vecs {
         let off_bytes = v * vec_stride;
@@ -1242,12 +1164,8 @@ fn emit_stage_rowmajor_tile_to_smem_inner(
         body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
         body.push(format!("L_CP_{tag}_{v}:"));
     }
-    if k_always_16b_aligned {
-        return;
-    }
     body.push(format!("bra L_STG_DONE_{tag};"));
 
-    // Naturally aligned elementwise copy for unaligned row byte strides (`k_bytes % 16 != 0`).
     body.push(format!("L_SCAL_{tag}:"));
     body.push(format!("mul.lo.u32 %r_off, %r_tid, {elem_bytes};"));
     body.push(format!("L_SCL_{tag}:"));

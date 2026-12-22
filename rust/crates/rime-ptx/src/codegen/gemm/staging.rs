@@ -900,16 +900,29 @@ mod tests {
         }
     }
 
-    /// Dense and grouped products of rows TMA cannot load, on the tensor cores of Hopper and Blackwell, are those in f64.
+    /// Dense and grouped products are those in f64, also of rows TMA cannot load, and of operands that start at any
+    /// address where threads load them.
     #[test]
-    fn tensor_cores_multiply_rows_tma_cannot_load() {
+    fn products_do_not_depend_on_where_rows_start() {
         let value = |i: usize, of: usize| bf16_to_f32(f32_to_bf16(((i * 7 + 3) % of) as f32 * 0.125 - 0.75));
-        let (families, n_out) = ([NvidiaIsaFamily::HopperWgmmaTma, NvidiaIsaFamily::BlackwellTcgen05Tmem], 26usize);
-        for (target_sm, family) in [TargetSm::Sm90a, TargetSm::Sm100a].into_iter().zip(families) {
+        let n_out = 26usize;
+        for (target_sm, family) in [
+            (TargetSm::Sm80, NvidiaIsaFamily::AmpereAdaMmaSync),
+            (TargetSm::Sm90a, NvidiaIsaFamily::HopperWgmmaTma),
+            (TargetSm::Sm100a, NvidiaIsaFamily::BlackwellTcgen05Tmem),
+            (TargetSm::Sm120a, NvidiaIsaFamily::BlackwellConsumerMmaTma),
+        ] {
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-            for (b_kn, gated, k) in
-                [(false, false, 65usize), (true, false, 64), (true, false, 65), (false, true, 65), (true, true, 65)]
-            {
+            let tensor_cores = matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a);
+            let cases = [
+                (false, false, 64usize),
+                (false, false, 65),
+                (true, false, 64),
+                (true, false, 65),
+                (false, true, 65),
+                (true, true, 65),
+            ];
+            for (b_kn, gated, k) in cases.into_iter().take(if tensor_cores { cases.len() } else { 1 }) {
                 for (kind, persistent, m) in [
                     (GemmKernelKind::Dense, false, 50usize),
                     (GemmKernelKind::Dense, true, 70),
@@ -918,7 +931,7 @@ mod tests {
                     let what = format!("{target_sm} {kind:?} m {m} k {k} b_kn {b_kn} gated {gated}");
                     let grouped = kind == GemmKernelKind::GroupedGmm;
                     let groups = if grouped { 2 } else { 1 };
-                    let gathered = grouped && k == 65;
+                    let gathered = grouped && !(b_kn && k == 64);
                     let n = if gated { 2 * n_out } else { n_out };
                     let req = GemmPlanRequest {
                         kind,
@@ -945,7 +958,10 @@ mod tests {
                     };
                     let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn).unwrap();
                     assert_eq!(plan.exec_family(), family, "{what}");
-                    assert!(!plan.b_uses_tma && plan.uses_tma == (k == 64), "{what}");
+                    if tensor_cores {
+                        let by_tma = (plan.uses_tma, plan.b_uses_tma);
+                        assert_eq!(by_tma, (k == 64, k == 64 && !b_kn), "{what}");
+                    }
                     let epilogue_scales = GemmEpilogueScales::default();
                     let kernel = if grouped {
                         emit_grouped_gmm_ptx(GroupedGemmSpec {
@@ -972,26 +988,43 @@ mod tests {
                     let offsets = [0, 29, m];
                     let a: Vec<f32> = (0..a_rows * k).map(|i| value(i, 13)).collect();
                     let b: Vec<f32> = (0..groups as usize * n * k).map(|i| value(i, 11)).collect();
-                    let before = if plan.uses_tma { &[][..] } else { &[0xFF; 2] };
+                    // An operand that threads load starts two bytes into its buffer, after a NaN.
+                    let mut starts = [0usize; 2];
+                    let mut maps = kernel.formal_abi.tma_expectations.iter();
                     let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
                         .params
                         .iter()
                         .map(|param| {
                             let arg = match param.name.as_str() {
-                                "tmap_a" => {
-                                    let map = &kernel.formal_abi.tma_expectations[0];
+                                "tmap_a" | "tmap_b" => {
+                                    let map = maps.next().unwrap();
+                                    let buf = usize::from(param.name == "tmap_b");
                                     ParamVal::Tma2d {
-                                        buf: 0,
-                                        rows: a_rows as u32,
+                                        buf,
+                                        rows: [a_rows, n][buf] as u32,
                                         cols: k as u32,
                                         box_rows: map.box_dim[1],
                                         box_cols: map.box_dim[0],
                                         elem_bytes: 2,
                                     }
                                 }
-                                // A NaN lies before it.
-                                "p_a" => ParamVal::BufFrom(0, 2),
-                                "p_b" | "p_w" => ParamVal::Buf(1),
+                                "tmap_w" => {
+                                    let map = maps.next().unwrap();
+                                    ParamVal::Tma3d {
+                                        buf: 1,
+                                        batches: groups,
+                                        rows: n as u32,
+                                        cols: k as u32,
+                                        box_rows: map.box_dim[1],
+                                        box_cols: map.box_dim[0],
+                                        elem_bytes: 2,
+                                    }
+                                }
+                                "p_a" | "p_b" | "p_w" => {
+                                    let buf = usize::from(param.name != "p_a");
+                                    starts[buf] = 2;
+                                    ParamVal::BufFrom(buf, 2)
+                                }
                                 "p_out" => ParamVal::Buf(2),
                                 "p_offsets" => ParamVal::Buf(3),
                                 "p_gather" => ParamVal::Buf(4),
@@ -1012,8 +1045,8 @@ mod tests {
                         kernel.smem_bytes,
                         &params,
                         vec![
-                            [before, &bf16_bytes(&a)].concat(),
-                            bf16_bytes(&b),
+                            [&[0xFF; 2][..starts[0]], &bf16_bytes(&a)].concat(),
+                            [&[0xFF; 2][..starts[1]], &bf16_bytes(&b)].concat(),
                             vec![0; m * n_out * 4],
                             s32_bytes(&offsets.map(|row| row as i32)),
                             s32_bytes(&gather),
