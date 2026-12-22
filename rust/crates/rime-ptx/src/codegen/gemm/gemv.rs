@@ -51,7 +51,7 @@ pub struct SplitKGemvSpec {
     /// When true, rounds FP32 dot sums to `io_dtype` (BF16/F16) before gated activation
     /// (`SwigluPacked`/`GegluPacked`), preserving exact reference compute-dtype rounding points.
     pub round_pre_act: bool,
-    /// Optional explicit split-K override (`0` = hardware-derived via `derive_gemv_splits`).
+    /// Optional explicit split-K override (`0` = derived from the device and the shape).
     pub requested_splits: u32,
 }
 
@@ -296,14 +296,7 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let paired = req.epilogue.is_gated_packed();
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
-    let splits = if spec.requested_splits > 0 {
-        if spec.requested_splits > 16 {
-            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-        }
-        spec.requested_splits
-    } else {
-        plan.splits.max(1)
-    };
+    let splits = if spec.requested_splits > 0 { spec.requested_splits } else { plan.splits };
     let fused_epilogue = splits == 1;
     let block_k = plan.tile_k;
     let block_n = plan.tile_n; // 16
@@ -1139,7 +1132,7 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
     let paired = req.epilogue.is_gated_packed();
     let has_routes = matches!(req.gather_mode, GemmGatherMode::GatheredRows) || req.groups > 1;
     let splits = if spec.requested_splits > 0 {
-        if spec.requested_splits < 2 || spec.requested_splits > 16 {
+        if spec.requested_splits < 2 {
             return Err(GemmPlanError::TileUnsupportedOnFamily.into());
         }
         spec.requested_splits

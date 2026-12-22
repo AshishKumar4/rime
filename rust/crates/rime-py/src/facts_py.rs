@@ -3700,9 +3700,15 @@ fn facts_spread_int(programs: i64, over: NonZeroU64) -> i64 {
 }
 
 #[pyfunction]
-#[pyo3(signature = (blocks, programs, wave_size, fewest=1))]
-fn facts_waved_spans(blocks: u64, programs: u64, wave_size: NonZeroU64, fewest: u64) -> NonZeroU64 {
-    work::waved_spans(blocks, programs, wave_size, fewest)
+#[pyo3(signature = (blocks, programs, wave_size, fewest=1, each=0))]
+fn facts_waved_spans(
+    blocks: u64,
+    programs: u64,
+    wave_size: NonZeroU64,
+    fewest: u64,
+    each: u64,
+) -> NonZeroU64 {
+    work::waved_spans(blocks, each, programs, wave_size, fewest)
 }
 
 #[pyfunction]

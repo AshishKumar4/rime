@@ -295,6 +295,7 @@ dependencies = [
  "blake3",
  "rime-facts",
  "rime-fs",
+ "rime-schedule",
  "thiserror",
 ]
 

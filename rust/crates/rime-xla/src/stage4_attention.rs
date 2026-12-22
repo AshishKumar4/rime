@@ -7,7 +7,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    ATTENTION_MAX_KV_SPLITS, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
+    AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
     FlashDecodeSpec, QsaAttentionSpec, emit_flash_decode_direct_ptx_with_facts,
     emit_flash_decode_merge_ptx_with_facts, emit_flash_decode_split_kv_ptx_with_facts,
     emit_qsa_attention_bwd_ptx_with_facts, emit_qsa_attention_fwd_ptx_with_facts,
@@ -246,7 +246,6 @@ impl Stage4AttentionPlan {
                     || self.has_doc_ids
                     || self.requested_block_kv != 0
                     || self.requested_splits == 0
-                    || self.requested_splits > ATTENTION_MAX_KV_SPLITS
                     || self.scale_log2e_bits != 0
                     || self.softcap_val_bits.is_some()
                 {
@@ -258,7 +257,6 @@ impl Stage4AttentionPlan {
             }
             Stage4AttentionKind::DecodeSplitKv => {
                 if self.has_doc_ids
-                    || self.requested_splits > ATTENTION_MAX_KV_SPLITS
                     || (self.kv_head_major_pages && self.page_size == 0)
                 {
                     return Err(XlaError::Wire(
@@ -1246,7 +1244,7 @@ mod tests {
             assert_eq!(qsa_compiled.grid_dims, expect_grid);
         }
 
-        // 4. DecodeMerge canonical placeholder checks + ATTENTION_MAX_KV_SPLITS cap on split/merge.
+        // 4. DecodeMerge canonical placeholder checks.
         let PlanOutcome::Accepted(merge_plan) = plan_region(&RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
             composite_version: 1,
@@ -1266,7 +1264,7 @@ mod tests {
             panic!("expected DecodeMerge plan accepted");
         };
         let decoded_merge = Stage4AttentionPlan::decode(&merge_plan.backend_config).unwrap();
-        for mut bad_merge in [
+        for bad_merge in [
             {
                 let mut p = decoded_merge.clone();
                 p.seq_kv = 1024;
@@ -1282,22 +1280,8 @@ mod tests {
                 p.head_dim = 64;
                 p
             },
-            {
-                let mut p = decoded_merge.clone();
-                p.requested_splits = ATTENTION_MAX_KV_SPLITS + 1;
-                p
-            },
         ] {
             assert!(bad_merge.encode().is_err());
-            // Also verify raw-byte decode rejection on over-cap splits (`offset 58`).
-            if bad_merge.requested_splits > ATTENTION_MAX_KV_SPLITS {
-                let mut raw_m = merge_plan.backend_config.clone();
-                raw_m[58..62].copy_from_slice(&(ATTENTION_MAX_KV_SPLITS + 1).to_le_bytes());
-                assert!(Stage4AttentionPlan::decode(&raw_m).is_err());
-                bad_merge.kind = Stage4AttentionKind::DecodeSplitKv;
-                bad_merge.scale_log2e_bits = (0.125_f32 * std::f32::consts::LOG2_E).to_bits();
-                assert!(bad_merge.encode().is_err());
-            }
         }
 
         // 5. Head-major paged decode `[Hkv, num_pages, page_size, D]` round-trip & contiguous rejection.

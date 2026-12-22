@@ -54,12 +54,12 @@ pub use persistent::{
     emit_stage4_gemm_ptx_with_facts, emit_stage4_gemm_ptx_with_facts_and_splits,
 };
 pub use plan::{
-    GEMM_MAX_BAND, GEMM_MAX_SPLITS, GEMM_MAX_STAGES, GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode,
+    GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
     GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
     derive_gemm_stage_budget, derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
-    derive_gemm_tma_box_mn, derive_gemv_splits, derive_planar_snake_band,
-    derive_tcgen05_halves_swizzle, derive_tgmm_splits, next_tmem_pow2,
+    derive_gemm_tma_box_mn, derive_planar_snake_band,
+    derive_tcgen05_halves_swizzle, next_tmem_pow2,
     validate_gemm_epilogue_and_scales,
 };
 

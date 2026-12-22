@@ -26,7 +26,7 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    ATTENTION_MAX_KV_SPLITS, ATTENTION_MAX_STAGES, AttentionLaunchPlan,
+    ATTENTION_MAX_STAGES, AttentionLaunchPlan,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, derive_attention_gqa_ratio,
     derive_attention_plan, derive_decode_gqa_group_tile, derive_decode_kv_splits,

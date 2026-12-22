@@ -8,7 +8,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
+    GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_ptx_with_facts_and_splits, emit_linear_ce_fwd_ptx_with_facts,
@@ -353,8 +353,7 @@ impl Stage4GemmPlan {
                             .into(),
                     );
                 }
-                if self.requested_splits > 8
-                    || self.round_logits
+                if self.round_logits
                     || self.emit_best
                     || self.keep_oob_logsumexp
                 {
@@ -408,8 +407,6 @@ impl Stage4GemmPlan {
                 }
                 if (matches!(self.req.kind, GemmKernelKind::GroupedGmm)
                     && self.requested_splits != 0)
-                    || (matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
-                        && self.requested_splits > 8)
                     || self.round_logits
                     || self.emit_best
                     || self.keep_oob_logsumexp
@@ -459,10 +456,8 @@ impl Stage4GemmPlan {
                     );
                 }
                 if matches!(self.req.kind, GemmKernelKind::SplitKGemv) {
-                    if !(1..=GEMV_MAX_SPLITS).contains(&self.requested_splits) {
-                        return Err(format!(
-                            "SplitKGemv requested_splits must be in 1..={GEMV_MAX_SPLITS}"
-                        ));
+                    if self.requested_splits == 0 {
+                        return Err("SplitKGemv requested_splits must be at least 1".into());
                     }
                     if self.requested_splits > 1 {
                         if self.req.accumulate {
@@ -496,10 +491,8 @@ impl Stage4GemmPlan {
                         }
                     }
                 } else {
-                    if !(2..=GEMV_MAX_SPLITS).contains(&self.requested_splits) {
-                        return Err(format!(
-                            "SplitKGemvMerge requested_splits must be in 2..={GEMV_MAX_SPLITS}"
-                        ));
+                    if self.requested_splits < 2 {
+                        return Err("SplitKGemvMerge requested_splits must be at least 2".into());
                     }
                     if self.req.requested_tile_k != 0 {
                         return Err("SplitKGemvMerge does not accept requested_tile_k".into());

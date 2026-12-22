@@ -12,9 +12,8 @@ use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
+use crate::codegen::splits::derive_splits;
 
-/// Maximum FlashDecoding split-KV partitions auto-derived to fill an SM wave.
-pub const ATTENTION_MAX_KV_SPLITS: u32 = 64;
 /// Maximum attention pipeline ring stages.
 pub const ATTENTION_MAX_STAGES: u32 = 4;
 /// CUDA maximum `grid.y` / `grid.z` launch extent (`65,535`).
@@ -172,8 +171,8 @@ pub fn validate_paged_kv_alignment(page_size: u32, block_kv: u32) -> Result<(), 
     }
 }
 
-/// Derives FlashDecoding split-KV count (`splits ∈ [1, 64]`) saturating the SM wave while
-/// keeping at least one `block_kv` tile per split.
+/// Splits of the keys and values a decode kernel gives its queries, unless some are asked for. Two of its blocks run on
+/// a multiprocessor at once.
 pub fn derive_decode_kv_splits(
     batch: u32,
     num_kv_heads: u32,
@@ -187,34 +186,10 @@ pub fn derive_decode_kv_splits(
     }
     let kv_tiles = (seq_kv - 1) / block_kv + 1;
     if requested_splits > 0 {
-        if requested_splits > ATTENTION_MAX_KV_SPLITS {
-            return Err(AttentionPlanError::InvalidSplitCount);
-        }
         return Ok(requested_splits);
     }
-    let base_work = (batch as u64) * (num_kv_heads as u64);
-    let target_wave = if multiprocessors == 0 {
-        1u64
-    } else {
-        (multiprocessors as u64) * 2
-    };
-    if base_work >= target_wave || kv_tiles <= 1 {
-        return Ok(1);
-    }
-    let raw_need = (target_wave - 1) / base_work + 1;
-    let capped_by_tiles = if raw_need > (kv_tiles as u64) {
-        kv_tiles as u64
-    } else {
-        raw_need
-    };
-    let capped_final = if capped_by_tiles > (ATTENTION_MAX_KV_SPLITS as u64) {
-        ATTENTION_MAX_KV_SPLITS
-    } else if capped_by_tiles == 0 {
-        1
-    } else {
-        capped_by_tiles as u32
-    };
-    Ok(capped_final)
+    // What a split writes for the merge is less than a step loads.
+    Ok(derive_splits(batch as u64 * num_kv_heads as u64, kv_tiles, 1, multiprocessors.saturating_mul(2)))
 }
 
 fn check_attention_request(
@@ -519,8 +494,8 @@ fn pick_decode_tc_candidate(
     try_decode_tc_aligned(req, facts, gqa_ratio, 128, stages)
 }
 
-/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`: with one stage
-/// only where no tile leaves room for the ring.
+/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`, with as many stages
+/// as overlap its loads, or the most that some tile leaves room for.
 fn pick_decode_tc(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -528,16 +503,14 @@ fn pick_decode_tc(
     default_block_kv: u32,
     prefer_64: bool,
 ) -> Option<(u32, u32, u32, u32, u32)> {
-    let full = overlapped_stages(facts.family, false);
-    if let Some((bkv, g_tile, smem, tmem)) =
-        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, full)
-    {
-        return Some((full, bkv, g_tile, smem, tmem));
-    }
-    if let Some((bkv, g_tile, smem, tmem)) =
-        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, 1)
-    {
-        return Some((1, bkv, g_tile, smem, tmem));
+    let mut stages = overlapped_stages(facts.family, false);
+    while stages > 0 {
+        if let Some((bkv, g_tile, smem, tmem)) =
+            pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, stages)
+        {
+            return Some((stages, bkv, g_tile, smem, tmem));
+        }
+        stages -= 1;
     }
     None
 }
