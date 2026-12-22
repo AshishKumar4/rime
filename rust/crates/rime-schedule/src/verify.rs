@@ -1848,7 +1848,7 @@ mod tests {
             let case = format!("{columns} columns, {cluster} CTAs, released {released}, flags {flags}");
             match report {
                 Ok(report) => {
-                    assert!(legal && (2..=8).contains(&cluster) && cluster % 2 == 0, "{case}");
+                    assert!(legal && (2..=8).contains(&cluster) && cluster.is_multiple_of(2), "{case}");
                     assert_eq!(report.peak_tmem_columns, columns, "{case}");
                 }
                 Err(fault) => assert!(!legal || cluster != 2, "{case}: {fault:?}"),
