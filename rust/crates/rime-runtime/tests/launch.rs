@@ -735,65 +735,151 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
     let handle = driver.last("create-graph ");
     drop(kernel);
     assert_eq!(driver.position(&unloaded), None);
-    let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
-    gpu.context().record_err(Err::<(), _>(DriverError(lost)));
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
     drop(graph);
     for destroyed in ["destroy-exec", "destroy-graph"] {
         assert!(driver.position(&format!("{destroyed} {handle}")).is_some());
     }
     assert!(driver.position(&unloaded).is_some());
-    assert_driver_error(stream.synchronize(), lost);
+    assert_driver_error(stream.synchronize(), LOST);
 
     // So too for the device's pool, whose streams may outlive it.
-    gpu.context().record_err(Err::<(), _>(DriverError(lost)));
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
     drop(gpu);
-    assert_driver_error(stream.synchronize(), lost);
+    assert_driver_error(stream.synchronize(), LOST);
+}
+
+/// Set once this is dropped, which may then panic.
+struct Owner {
+    gone: Arc<AtomicBool>,
+    panics: bool,
+}
+
+impl Owner {
+    fn new(panics: bool) -> (Self, Arc<AtomicBool>) {
+        let gone = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                gone: gone.clone(),
+                panics,
+            },
+            gone,
+        )
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+        assert!(!self.panics, "as an owner may");
+    }
+}
+
+/// Waits for what a test expects of another thread. `what` is how it failed.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+const LOST: sys::CUresult = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
+
+/// The error `gpu` was left to report is still there for `stream` to report. A drop on another thread may
+/// have it put aside for a moment.
+fn assert_reported(stream: &mut Stream) {
+    let mut reported = Ok(());
+    wait_until("the error is lost", || {
+        reported = stream.synchronize();
+        reported.is_err()
+    });
+    assert_driver_error(reported, LOST);
 }
 
 /// A stream let go of while its context has an error to report still holds what its work uses until that is
-/// done, then lets go of it, and leaves the error to be reported.
+/// done. Then all of it goes, the stream last, and the error is still there.
 #[test]
 fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
-    let (mut stream, handle) = driver.stream(&gpu);
     let mut other = gpu.stream().unwrap();
+    let handle = driver.handle(b"stand_in_host_stream");
+    let (owner, stream_gone) = Owner::new(false);
+    // SAFETY: the stand-in never destroys the stream, and it belongs to any context.
+    let mut stream = unsafe { gpu.borrow_stream(handle, Arc::new(owner)) };
+    let ours = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
     let memory = gpu.zeros(&mut other, BufferDType::F32, &[4]).unwrap();
+    let (owner, theirs_gone) = Owner::new(false);
+    let theirs = from_host_array(&memory, move || {
+        let _ = &owner;
+    });
+    stream.synchronize().unwrap();
     other.synchronize().unwrap();
-    let released = Arc::new(AtomicBool::new(false));
-    let release = released.clone();
-    let tensor = from_host_array(&memory, move || release.store(true, Ordering::SeqCst));
-    driver.hold(handle);
-    tensor.write(&mut stream, &[1.0f32; 4]).unwrap();
-    drop(tensor);
+    let freed = format!("free {}", address(&ours));
 
-    let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
-    gpu.context().record_err(Err::<(), _>(DriverError(lost)));
+    driver.hold(handle);
+    ours.write(&mut stream, &[1.0f32; 4]).unwrap();
+    theirs.write(&mut stream, &[1.0f32; 4]).unwrap();
+    drop((ours, theirs));
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
     drop(stream);
     // Whatever waits for the work has had time to look, more than once.
     std::thread::sleep(Duration::from_millis(50));
-    assert!(!released.load(Ordering::SeqCst));
+    assert!(!theirs_gone.load(Ordering::SeqCst));
+    assert!(!stream_gone.load(Ordering::SeqCst));
+    assert_eq!(driver.position(&freed), None);
+
     driver.finish(handle);
-    let start = Instant::now();
-    while !released.load(Ordering::SeqCst) {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the buffer is leaked"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // The stream itself may be on its way out, with the error put aside for a moment.
-    let reported = loop {
-        match other.synchronize() {
-            Ok(()) => assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "the error is lost"
-            ),
-            error => break error,
-        }
-    };
-    assert_driver_error(reported, lost);
+    wait_until("another's buffer is leaked", || {
+        theirs_gone.load(Ordering::SeqCst)
+    });
+    driver.wait_for(&freed);
+    wait_until("the stream is leaked", || {
+        stream_gone.load(Ordering::SeqCst)
+    });
+    assert_reported(&mut other);
     driver.assert_no_misuse();
+}
+
+/// A borrowed stream may be busy with its owner's work when it is let go of.
+#[test]
+fn a_dropped_stream_its_owner_still_uses_hides_no_error() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut other = gpu.stream().unwrap();
+    let (mut owners, handle) = driver.stream(&gpu);
+    let tensor = gpu.zeros(&mut owners, BufferDType::F32, &[4]).unwrap();
+    let (owner, gone) = Owner::new(false);
+    // SAFETY: the stand-in never destroys the stream, and it belongs to any context.
+    let stream = unsafe { gpu.borrow_stream(handle, Arc::new(owner)) };
+    driver.hold(handle);
+    tensor.write(&mut owners, &[1.0f32; 4]).unwrap();
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(50));
+    driver.finish(handle);
+    wait_until("the stream is leaked", || gone.load(Ordering::SeqCst));
+    assert_reported(&mut other);
+}
+
+/// An owner that panics when it is let go of takes neither the error nor anyone else's buffers with it.
+#[test]
+fn an_owner_that_panics_ends_only_itself() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut other = gpu.stream().unwrap();
+    let drop_stream = |panics| {
+        let handle = driver.handle(b"stand_in_host_stream");
+        let (owner, gone) = Owner::new(panics);
+        // SAFETY: the stand-in never destroys the stream, and it belongs to any context.
+        drop(unsafe { gpu.borrow_stream(handle, Arc::new(owner)) });
+        wait_until("the stream is leaked", || gone.load(Ordering::SeqCst));
+    };
+    gpu.context().record_err(Err::<(), _>(DriverError(LOST)));
+    drop_stream(true);
+    drop_stream(false);
+    assert_reported(&mut other);
 }
 
 #[test]

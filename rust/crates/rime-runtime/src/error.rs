@@ -9,6 +9,8 @@ use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 pub enum RuntimeError {
     #[error("CUDA driver: {0}")]
     Driver(#[from] DriverError),
+    #[error("no thread to let go of dropped streams: {0}")]
+    Thread(std::io::Error),
     #[error(transparent)]
     Image(#[from] FfiError),
     #[error("kernel ABI: {0}")]

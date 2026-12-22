@@ -41,6 +41,7 @@ mod gpu;
 mod graph;
 mod kernel;
 mod owned;
+mod retire;
 mod step;
 mod stream;
 mod tensor;

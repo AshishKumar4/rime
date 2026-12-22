@@ -2,19 +2,24 @@ use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
 use cuda_core::bytemuck::NoUninit;
-use cuda_core::{Context, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async};
+use cuda_core::{
+    Context, DeviceAllocation, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async, sys,
+};
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::error::INVALID_CONTEXT;
 use crate::owned::Owned;
+use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
 use crate::{Graph, RuntimeError, Step, Stream, Tensor};
 
-/// A CUDA device: its context, and the memory pool [`Tensor`]s are allocated from.
+/// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
+/// what was dropped before the device was done with it.
 #[derive(Clone, Debug)]
 pub struct Gpu {
     context: Arc<Context>,
     pool: Arc<Owned<Arc<MemPool>>>,
+    retirement: Retirement,
 }
 
 impl Gpu {
@@ -42,7 +47,12 @@ impl Gpu {
         let pool = Arc::new(Owned::new(context.clone(), context.new_mem_pool()?));
         // A pool returns its free memory to the driver at every synchronize unless told to keep it.
         pool.set_release_threshold(u64::MAX)?;
-        Ok(Self { context, pool })
+        let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
+        Ok(Self {
+            context,
+            pool,
+            retirement,
+        })
     }
 
     pub fn context(&self) -> &Arc<Context> {
@@ -56,11 +66,11 @@ impl Gpu {
     }
 
     pub fn stream(&self) -> Result<Stream, RuntimeError> {
-        Ok(Stream::new(self.context.new_stream()?))
+        Ok(Stream::new(self.context.new_stream()?, &self.retirement))
     }
 
     /// Another runtime's stream, used in place: work put on it here runs in order with that
-    /// runtime's own. `owner` is kept until nothing here needs it.
+    /// runtime's own. `owner` is kept until nothing here needs it and the stream has been idle.
     ///
     /// # Safety
     /// - `stream` must be a stream of this device's context, live while `owner` is, and the same
@@ -75,7 +85,7 @@ impl Gpu {
     ) -> Stream {
         // SAFETY: the caller's promise covers this function's.
         let raw = unsafe { cuda_core::Stream::borrow_with_owner(stream, &self.context, owner) };
-        Stream::new(raw)
+        Stream::new(raw, &self.retirement)
     }
 
     /// Plans `step` and builds the graph that runs it. Its workspace is allocated on `stream`, and
@@ -124,9 +134,39 @@ impl Gpu {
         }
         // SAFETY: `stream` and the pool are live and belong to the same context.
         let address = unsafe { malloc_from_pool_async(bytes, &self.pool, stream) }?;
-        // SAFETY: `address` is that allocation, owned by nothing else, made in order on `stream`.
-        let storage =
-            unsafe { RawDeviceBuffer::from_raw_parts_async(address, bytes, stream.clone()) };
-        Tensor::new(contract, storage)
+        let memory = Arc::new(PoolMemory {
+            address,
+            bytes,
+            stream: stream.clone(),
+        });
+        Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
+    }
+}
+
+/// Memory allocated on `stream`, and freed on it.
+struct PoolMemory {
+    address: sys::CUdeviceptr,
+    bytes: usize,
+    stream: Arc<RawStream>,
+}
+
+// SAFETY: it owns `bytes` bytes at `address`, of the stream's context, until it is dropped.
+unsafe impl DeviceAllocation for PoolMemory {
+    fn device_ptr(&self) -> sys::CUdeviceptr {
+        self.address
+    }
+    fn len_bytes(&self) -> usize {
+        self.bytes
+    }
+    fn context(&self) -> Arc<Context> {
+        self.stream.context().clone()
+    }
+}
+
+impl Drop for PoolMemory {
+    fn drop(&mut self) {
+        self.stream
+            .retirement()
+            .take(Retired::Memory(self.address, self.stream.clone()));
     }
 }

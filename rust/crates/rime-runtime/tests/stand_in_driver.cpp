@@ -414,6 +414,8 @@ CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemor
 }
 CUresult CUDAAPI cuMemFreeAsync(CUdeviceptr address, CUstream stream) {
     Guard guard(lock);
+    // CUDA asks for the context only on the default stream, which a borrowed one may be.
+    name("free", address);
     note("free ", address);
     return submit(stream, [=] { release(address); });
 }
