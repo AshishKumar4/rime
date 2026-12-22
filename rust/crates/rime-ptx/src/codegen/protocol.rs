@@ -175,7 +175,10 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         | DimConstraint::MultipleOfArgDim { arg, dim } => Some((arg_dim(arg, dim), 1)),
         DimConstraint::DivArgDim { arg, dim, div }
         | DimConstraint::LogicalDivArgDim { arg, dim, div }
-        | DimConstraint::CeilDivArgDim { arg, dim, div } => Some((arg_dim(arg, dim), div.into())),
+        | DimConstraint::CeilDivArgDim { arg, dim, div }
+        | DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
+            Some((arg_dim(arg, dim), div.into()))
+        }
         DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
             Some((arg_dim(arg, dim), u64::from(div).div_ceil(mul.into())))
         }
@@ -196,7 +199,7 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
 fn root_of(abi: &FormalKernelAbi, mut at: DimRef) -> Option<(DimRef, u64)> {
     let mut factor = 1u64;
     // Each step names another dimension, so a longer walk is a cycle and has no root.
-    for _ in 0..=4 * (abi.arg_specs.len() + abi.ret_specs.len()) {
+    for _ in 0..=5 * (abi.arg_specs.len() + abi.ret_specs.len()) {
         let spec = spec_of(abi, at);
         let rule = *spec.dims.get(at.dim).filter(|_| at.dim < rank_of(spec))?;
         if is_free(rule) {
@@ -321,9 +324,9 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
 }
 
 /// Every extent, given the free ones; `None` where the rules have no solution.
-fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 4]>; 2]> {
-    let mut args = vec![[0u64; 4]; abi.arg_specs.len()];
-    let mut rets = vec![[0u64; 4]; abi.ret_specs.len()];
+fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>; 2]> {
+    let mut args = vec![[0u64; 5]; abi.arg_specs.len()];
+    let mut rets = vec![[0u64; 5]; abi.ret_specs.len()];
     let mut open: Vec<(DimRef, DimConstraint)> = all_dims(abi).collect();
     while !open.is_empty() {
         let before = open.len();
@@ -354,6 +357,9 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 4]>
                 }
                 (DimConstraint::LogicalDivArgDim { arg, dim, div }, Some(Some(v))) => {
                     v * pack_of(abi, arg_dim(arg, dim)) / u64::from(div)
+                }
+                (DimConstraint::LogicalCeilDivArgDim { arg, dim, div }, Some(Some(v))) => {
+                    (v * pack_of(abi, arg_dim(arg, dim))).div_ceil(u64::from(div))
                 }
                 (DimConstraint::AddArgDim { add, .. }, Some(Some(v))) => v + u64::from(add),
                 (DimConstraint::SubMulArgDim { sub, mul, .. }, Some(Some(v))) => {
@@ -432,7 +438,7 @@ struct Audit<'a> {
     coverage: Coverage,
     launches: usize,
     /// Launches tried so far: buffer extents, integer contents and scalar bits.
-    seen: HashSet<(Vec<[u64; 4]>, Integers, u32)>,
+    seen: HashSet<(Vec<[u64; 5]>, Integers, u32)>,
 }
 
 impl Audit<'_> {
@@ -500,7 +506,7 @@ impl Audit<'_> {
         let Some([args, rets]) = solve(self.abi, &sizes) else {
             return Ok(());
         };
-        let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 4]>| {
+        let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| {
             specs
                 .iter()
                 .zip(dims)
@@ -1094,6 +1100,7 @@ mod tests {
             rank: Some(1),
             dims: [
                 DimConstraint::Fixed(128),
+                DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,

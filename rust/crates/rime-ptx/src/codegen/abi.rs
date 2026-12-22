@@ -20,7 +20,7 @@ use crate::codegen::tma::{
 use crate::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
-const ABI_VERSION: u8 = 2;
+const ABI_VERSION: u8 = 3;
 
 /// Canonical length-delimited BLAKE3 fingerprint of emitted PTX source text, matching
 /// `rime_canon::framing::blake3_domain(b"dew.ptx.source.v1", ptx_text.as_bytes())`.
@@ -216,15 +216,18 @@ pub enum DimConstraint {
     /// Exact `val > 0 && arg[arg].dim[dim] > 0 && val % arg[arg].dim[dim] == 0`
     /// (e.g., routed decode `routes[M_out]` requiring integral positive `slots = M_out / M_src`).
     MultipleOfArgDim { arg: u8, dim: u8 },
+    /// Exact `val == ceil(logical(arg[arg].dim[dim]) / div)` (e.g., tiled block-scale K tiles
+    /// `ceil((K / blk) / 4)` working uniformly for packed `U8` FP4 and `F8E4M3Fn` inputs).
+    LogicalCeilDivArgDim { arg: u8, dim: u8, div: u16 },
 }
 
 /// Formal contract on one operand or result buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormalBufferSpec {
     pub dtype_mask: u16,
-    /// Required exact rank (`None` allows any rank 1..=4 with non-zero extents, e.g. unused `g`).
+    /// Required exact rank (`None` allows any rank 1..=5 with non-zero extents, e.g. unused `g`).
     pub rank: Option<u8>,
-    pub dims: [DimConstraint; 4],
+    pub dims: [DimConstraint; 5],
     /// When `Some(arg_i)`, this buffer's `BufferDType` must exactly equal `arg_contracts[arg_i].dtype`.
     pub same_dtype_as_arg: Option<u8>,
 }
@@ -349,18 +352,18 @@ impl FormalKernelAbi {
                     match self.scalar_rules[idx] {
                         ScalarParamRule::Any | ScalarParamRule::Fixed(_) => {}
                         ScalarParamRule::EqArgDim { arg, dim } => {
-                            if arg >= n_args || dim >= 4 {
+                            if arg >= n_args || dim >= 5 {
                                 return Err(format!("scalar rule #{idx} out-of-range arg/dim"));
                             }
                         }
                         ScalarParamRule::EqArgDiv { arg, dim, div }
                         | ScalarParamRule::EqArgLogicalDiv { arg, dim, div } => {
-                            if arg >= n_args || dim >= 4 || div == 0 {
+                            if arg >= n_args || dim >= 5 || div == 0 {
                                 return Err(format!("scalar rule #{idx} invalid divisor"));
                             }
                         }
                         ScalarParamRule::SubArgDim { arg, dim, sub } => {
-                            if arg >= n_args || dim >= 4 || sub == 0 {
+                            if arg >= n_args || dim >= 5 || sub == 0 {
                                 return Err(format!("scalar rule #{idx} invalid SubArgDim"));
                             }
                         }
@@ -423,7 +426,7 @@ impl FormalKernelAbi {
                 return Err(format!("buffer spec #{i} has empty dtype_mask"));
             }
             if let Some(r) = spec.rank
-                && (r == 0 || r > 4)
+                && (r == 0 || r > 5)
             {
                 return Err(format!("buffer spec #{i} has invalid rank {r}"));
             }
@@ -435,22 +438,22 @@ impl FormalKernelAbi {
             for dc in spec.dims {
                 match dc {
                     DimConstraint::EqArgDim { arg, dim } => {
-                        if arg >= n_args || dim >= 4 {
+                        if arg >= n_args || dim >= 5 {
                             return Err("DimConstraint::EqArgDim out of range".into());
                         }
                     }
                     DimConstraint::DivArgDim { arg, dim, div } => {
-                        if arg >= n_args || dim >= 4 || div == 0 {
+                        if arg >= n_args || dim >= 5 || div == 0 {
                             return Err("DimConstraint::DivArgDim out of range".into());
                         }
                     }
                     DimConstraint::MulDivArgDim { arg, dim, mul, div } => {
-                        if arg >= n_args || dim >= 4 || mul == 0 || div == 0 {
+                        if arg >= n_args || dim >= 5 || mul == 0 || div == 0 {
                             return Err("DimConstraint::MulDivArgDim out of range".into());
                         }
                     }
                     DimConstraint::EqRetDim { ret, dim } => {
-                        if ret >= n_rets || dim >= 4 {
+                        if ret >= n_rets || dim >= 5 {
                             return Err("DimConstraint::EqRetDim out of range".into());
                         }
                     }
@@ -470,28 +473,33 @@ impl FormalKernelAbi {
                         }
                     }
                     DimConstraint::AddArgDim { arg, dim, add } => {
-                        if arg >= n_args || dim >= 4 || add == 0 {
+                        if arg >= n_args || dim >= 5 || add == 0 {
                             return Err("DimConstraint::AddArgDim out of range".into());
                         }
                     }
                     DimConstraint::LogicalDivArgDim { arg, dim, div } => {
-                        if arg >= n_args || dim >= 4 || div == 0 {
+                        if arg >= n_args || dim >= 5 || div == 0 {
                             return Err("DimConstraint::LogicalDivArgDim out of range".into());
                         }
                     }
                     DimConstraint::SubMulArgDim { arg, dim, sub, mul } => {
-                        if arg >= n_args || dim >= 4 || sub == 0 || mul == 0 {
+                        if arg >= n_args || dim >= 5 || sub == 0 || mul == 0 {
                             return Err("DimConstraint::SubMulArgDim out of range".into());
                         }
                     }
                     DimConstraint::CeilDivArgDim { arg, dim, div } => {
-                        if arg >= n_args || dim >= 4 || div == 0 {
+                        if arg >= n_args || dim >= 5 || div == 0 {
                             return Err("DimConstraint::CeilDivArgDim out of range".into());
                         }
                     }
                     DimConstraint::MultipleOfArgDim { arg, dim } => {
-                        if arg >= n_args || dim >= 4 {
+                        if arg >= n_args || dim >= 5 {
                             return Err("DimConstraint::MultipleOfArgDim out of range".into());
+                        }
+                    }
+                    DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
+                        if arg >= n_args || dim >= 5 || div == 0 {
+                            return Err("DimConstraint::LogicalCeilDivArgDim out of range".into());
                         }
                     }
                     DimConstraint::AnyPos => {}
@@ -517,22 +525,22 @@ impl FormalKernelAbi {
                     }
                 }
                 GridDimRule::EqArgDim { arg, dim } => {
-                    if arg >= n_args || dim >= 4 {
+                    if arg >= n_args || dim >= 5 {
                         return Err("GridDimRule::EqArgDim out of range".into());
                     }
                 }
                 GridDimRule::CeilDivArgDim { arg, dim, div, mul } => {
-                    if arg >= n_args || dim >= 4 || div == 0 || mul == 0 {
+                    if arg >= n_args || dim >= 5 || div == 0 || mul == 0 {
                         return Err("GridDimRule::CeilDivArgDim out of range".into());
                     }
                 }
                 GridDimRule::EqRetDim { ret, dim } => {
-                    if ret >= n_rets || dim >= 4 {
+                    if ret >= n_rets || dim >= 5 {
                         return Err("GridDimRule::EqRetDim out of range".into());
                     }
                 }
                 GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
-                    if arg >= n_args || dim >= 4 || div == 0 || mul == 0 || max == 0 {
+                    if arg >= n_args || dim >= 5 || div == 0 || mul == 0 || max == 0 {
                         return Err("GridDimRule::CeilDivArgDimClamped out of range".into());
                     }
                 }
@@ -617,6 +625,12 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
             out.push(14);
             out.push(arg);
             out.push(dim);
+        }
+        DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => {
+            out.push(15);
+            out.push(arg);
+            out.push(dim);
+            out.extend_from_slice(&div.to_le_bytes());
         }
     }
 }
@@ -866,6 +880,11 @@ impl<'a> AbiCursor<'a> {
                 arg: self.read_u8()?,
                 dim: self.read_u8()?,
             }),
+            15 => Ok(DimConstraint::LogicalCeilDivArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                div: self.read_u16()?,
+            }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
     }
@@ -887,6 +906,7 @@ impl<'a> AbiCursor<'a> {
             other => return Err(format!("invalid same_dtype_as_arg flag {other}")),
         };
         let dims = [
+            self.read_dim_constraint()?,
             self.read_dim_constraint()?,
             self.read_dim_constraint()?,
             self.read_dim_constraint()?,
@@ -1339,7 +1359,7 @@ fn extent_of(buffers: &[BufferContract], index: u8, dim: u8) -> Option<u64> {
         return None;
     }
     let buffer = buffers[index as usize];
-    if dim >= buffer.rank || dim >= 4 {
+    if dim >= buffer.rank || dim >= 5 {
         None
     } else {
         Some(buffer.dims[dim as usize])
@@ -1450,6 +1470,10 @@ fn dim_rule_holds(
             Some(base) => positive_multiple(Some(extent), base),
             None => false,
         },
+        DimConstraint::LogicalCeilDivArgDim { arg, dim, div } => equals(
+            ceil_quotient(logical_extent_of(args, arg, dim, subbyte_fp4), div as u64),
+            extent,
+        ),
     }
 }
 
@@ -1477,7 +1501,7 @@ fn buffer_violation(
         Some(expected) => rank == expected,
         None => true,
     };
-    if !rank_ok || rank == 0 || rank > 4 {
+    if !rank_ok || rank == 0 || rank > 5 {
         return Some(AbiError::RankRejected { buffer: at, rank });
     }
     let pack = logical_pack_factor(dtype, subbyte_fp4);
@@ -2129,7 +2153,7 @@ mod tests {
 
         // 3. Passing nonzero p_max_pages on non-paged decode fails launch ABI validation.
         let buf = |dtype: BufferDType, shape: &[u64]| -> BufferContract {
-            let mut dims = [1u64; 4];
+            let mut dims = [1u64; 5];
             for (i, &d) in shape.iter().enumerate() {
                 dims[i] = d;
             }

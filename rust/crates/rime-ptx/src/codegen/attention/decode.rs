@@ -257,6 +257,7 @@ fn emit_flash_decode_core(
                 if plan.uses_tensor_core { DimConstraint::Fixed(1) } else { d_any },
                 DimConstraint::Fixed(req.num_q_heads),
                 DimConstraint::Fixed(req.head_dim),
+                d_any,
             ],
             same_dtype_as_arg: None,
         },
@@ -269,6 +270,7 @@ fn emit_flash_decode_core(
                     d_any,
                     DimConstraint::Fixed(plan.page_size),
                     eq_dqk,
+                    d_any,
                 ]
             } else {
                 [
@@ -276,6 +278,7 @@ fn emit_flash_decode_core(
                     if is_paged { DimConstraint::Fixed(plan.page_size) } else { d_any },
                     DimConstraint::Fixed(req.num_kv_heads),
                     eq_dqk,
+                    d_any,
                 ]
             },
             same_dtype_as_arg: Some(0),
@@ -289,6 +292,7 @@ fn emit_flash_decode_core(
                     DimConstraint::EqArgDim { arg: 1, dim: 1 },
                     DimConstraint::Fixed(plan.page_size),
                     DimConstraint::Fixed(req.value_dim),
+                    d_any,
                 ]
             } else {
                 [
@@ -296,6 +300,7 @@ fn emit_flash_decode_core(
                     DimConstraint::EqArgDim { arg: 1, dim: 1 },
                     DimConstraint::Fixed(req.num_kv_heads),
                     DimConstraint::Fixed(req.value_dim),
+                    d_any,
                 ]
             },
             same_dtype_as_arg: Some(0),
@@ -303,7 +308,7 @@ fn emit_flash_decode_core(
         FormalBufferSpec {
             dtype_mask: s32_mask,
             rank: Some(1),
-            dims: [eq_b, d_any, d_any, d_any],
+            dims: [eq_b, d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
     ];
@@ -321,12 +326,7 @@ fn emit_flash_decode_core(
             kind: PtxParamKind::Scalar(PtxType::U64),
         });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [eq_b, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if req.has_sinks {
@@ -335,12 +335,7 @@ fn emit_flash_decode_core(
             kind: PtxParamKind::Scalar(PtxType::U64),
         });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_hq, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -355,13 +350,13 @@ fn emit_flash_decode_core(
             FormalBufferSpec {
                 dtype_mask: io_mask,
                 rank: Some(4),
-                dims: [eq_b, eq_sq, eq_hq, eq_dv],
+                dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any],
                 same_dtype_as_arg: Some(0),
             },
             FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(3),
-                dims: [eq_b, eq_hq, eq_sq, d_any],
+                dims: [eq_b, eq_hq, eq_sq, d_any, d_any],
                 same_dtype_as_arg: None,
             },
         ]
@@ -370,13 +365,13 @@ fn emit_flash_decode_core(
             FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(4),
-                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits), eq_dv],
+                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits), eq_dv, d_any],
                 same_dtype_as_arg: None,
             },
             FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(3),
-                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits), d_any],
+                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits), d_any, d_any],
                 same_dtype_as_arg: None,
             },
         ]
@@ -2055,60 +2050,65 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         PtxParam { name: "p_bh".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         PtxParam { name: "p_seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
     ];
-    let formal_abi = FormalKernelAbi { param_roles: vec![
-        FormalParamRole::DeviceArg(0),
-        FormalParamRole::DeviceArg(1),
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::DeviceRet(1),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ],
-    scalar_rules: vec![
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-    ],
-    arg_specs: vec![
-        FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(4),
-            dims: [d_any, d_any, DimConstraint::Fixed(splits), DimConstraint::Fixed(dv)],
-            same_dtype_as_arg: None,
-        },
-        FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(3),
-            dims: [eq_bh, eq_sq, DimConstraint::Fixed(splits), d_any],
-            same_dtype_as_arg: None,
-        },
-    ],
-    ret_specs: vec![
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(3),
-            dims: [eq_bh, eq_sq, eq_dv, d_any],
-            same_dtype_as_arg: None,
-        },
-        FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [eq_bh, eq_sq, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
-    ], allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::EqArgDim { arg: 0, dim: 1 },
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles: vec![
+            FormalParamRole::DeviceArg(0),
+            FormalParamRole::DeviceArg(1),
+            FormalParamRole::DeviceRet(0),
+            FormalParamRole::DeviceRet(1),
+            FormalParamRole::ScalarU32,
+            FormalParamRole::ScalarU32,
+        ],
+        scalar_rules: vec![
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+            ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+        ],
+        arg_specs: vec![
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(4),
+                dims: [d_any, d_any, DimConstraint::Fixed(splits), DimConstraint::Fixed(dv), d_any],
+                same_dtype_as_arg: None,
+            },
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(3),
+                dims: [eq_bh, eq_sq, DimConstraint::Fixed(splits), d_any, d_any],
+                same_dtype_as_arg: None,
+            },
+        ],
+        ret_specs: vec![
+            FormalBufferSpec {
+                dtype_mask: io_mask,
+                rank: Some(3),
+                dims: [eq_bh, eq_sq, eq_dv, d_any, d_any],
+                same_dtype_as_arg: None,
+            },
+            FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(2),
+                dims: [eq_bh, eq_sq, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            },
+        ],
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::EqArgDim { arg: 0, dim: 1 },
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: plan.smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        ptx_blake3: [0u8; 32],
+    };
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 deterministic LDG.E.128 FlashDecoding Split-KV LSE merge".into());

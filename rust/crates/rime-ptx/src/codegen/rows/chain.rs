@@ -321,7 +321,7 @@ pub fn emit_row_chain_ptx_with_facts(
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: in_mask,
         rank: Some(2),
-        dims: [d_any, d_any, d_any, d_any],
+        dims: [d_any, d_any, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
@@ -330,41 +330,26 @@ pub fn emit_row_chain_ptx_with_facts(
     for i in 0..spec.num_sides {
         params.push(PtxParam { name: format!("p_side{i}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: in_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if has_weight {
         params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: in_mask,
-            rank: Some(1),
-            dims: [eq_c, d_any, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if has_bias {
         params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: in_mask,
-            rank: Some(1),
-            dims: [eq_c, d_any, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
     let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
         rank: Some(2),
-        dims: [eq_r, eq_c, d_any, d_any],
+        dims: [eq_r, eq_c, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -374,12 +359,7 @@ pub fn emit_row_chain_ptx_with_facts(
     for i in 0..spec.num_aux_outs {
         params.push(PtxParam { name: format!("p_aux{i}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: in_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
 

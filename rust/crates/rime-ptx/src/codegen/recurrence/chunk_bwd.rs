@@ -568,9 +568,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         PtxParam { name: "p_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(c), DimConstraint::Fixed(dk), d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(c), DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -583,7 +583,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         let idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
     match req.decay {
@@ -592,14 +592,14 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             let idx = arg_specs.len() as u8;
             params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
         DecayKind::PerKeyDim => {
             let idx = arg_specs.len() as u8;
             params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
     }
@@ -609,14 +609,14 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         dhf_arg_idx = Some(idx);
         params.push(PtxParam { name: "p_dh_final".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_dk, eq_dv, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_dk, eq_dv, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
     let ret_specs = vec![
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_dk, eq_dv, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
     params.extend([
         PtxParam { name: "p_dh_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -1472,12 +1472,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxParam { name: "p_dh_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(c), DimConstraint::Fixed(dk), d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(c), DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -1493,7 +1493,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         let idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_dv_new".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any], same_dtype_as_arg: Some(0) });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
     match req.decay {
@@ -1502,21 +1502,21 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             let idx = arg_specs.len() as u8;
             params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
         DecayKind::PerKeyDim => {
             let idx = arg_specs.len() as u8;
             params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
     }
 
     let mut ret_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
     params.extend([
         PtxParam { name: "p_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -1529,7 +1529,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         let ridx = ret_specs.len() as u8;
         params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ridx));
-        ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: Some(0) });
+        ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
         scalar_rules.push(ScalarParamRule::Any);
     }
     match req.decay {
@@ -1538,14 +1538,14 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             let ridx = ret_specs.len() as u8;
             params.push(PtxParam { name: "p_dg".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceRet(ridx));
-            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any], same_dtype_as_arg: None });
+            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
         DecayKind::PerKeyDim => {
             let ridx = ret_specs.len() as u8;
             params.push(PtxParam { name: "p_dg".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceRet(ridx));
-            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any], same_dtype_as_arg: None });
+            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
     }

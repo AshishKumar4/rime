@@ -16,15 +16,14 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_and_split,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
-    emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_load_epilogue_scales,
-    emit_planar_snake_coords, emit_quadlane_block_quantize_store, emit_slot_release,
-    emit_stage_kn_b_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem, emit_tcgen05_unit_scale_panels,
+    emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
+    emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
+    emit_quadlane_block_quantize_store, emit_slot_release, emit_stage_kn_b_tile_to_smem,
+    emit_stage_rowmajor_tile_to_smem, emit_tcgen05_block_scale_panels,
     emit_thread_block_quantize_store, emit_tma_kn_b_atoms, emit_tmem_barrier,
-    format_hopper_wgmma_ss_inst_major,
-    legalize_gemm_isa_request, tcgen05_sfb_panel_chunks,
+    format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, tcgen05_sfb_panel_chunks,
+    validate_gemm_round_pre_act,
 };
-use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
@@ -36,8 +35,6 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use crate::codegen::rows::plan::GateActivation;
-use crate::codegen::rows::primitives::emit_gate_act_f32;
 use crate::codegen::tma::{
     BufferDType, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
 };
@@ -56,19 +53,6 @@ const fn uses_dense_split_k(
         && !req.accumulate
 }
 
-fn emit_gated_act_f32(
-    body: &mut Vec<String>,
-    epilogue: GemmEpilogue,
-    src: &str,
-    dst: &str,
-    accurate: bool,
-) {
-    match epilogue {
-        GemmEpilogue::GegluPacked => emit_gelu_f32(body, src, dst, None, accurate),
-        _ => emit_gate_act_f32(body, src, dst, None, GateActivation::Silu, accurate),
-    }
-}
-
 /// Complete Stage 4 dense/persistent GEMM lowering request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stage4GemmSpec {
@@ -78,6 +62,12 @@ pub struct Stage4GemmSpec {
     pub b_kn: bool,
     /// Optional traced device-buffer tensor/column epilogue scale operands.
     pub epilogue_scales: GemmEpilogueScales,
+    /// When `true`, block-scaled input scale tensors use Blackwell 128×4 tiled layout
+    /// `[ceil(rows / 128), ceil((K / blk) / 4), 32, 16]` instead of linear `[rows, K / blk]`.
+    pub input_tiled_scales: bool,
+    /// When `true` on packed gated epilogues (`SwigluPacked`/`GegluPacked`), rounds gate and up
+    /// accumulators to `output_dtype` before applying SiLU/GeLU.
+    pub round_pre_act: bool,
 }
 
 fn output_buffer_dtype_mask(out: GemmOutputDType) -> u16 {
@@ -101,7 +91,7 @@ fn output_buffer_dtype_mask(out: GemmOutputDType) -> u16 {
 /// - `4`: SM120 `2×2` warp-grid `SwigluPacked` (`q = rows_b / 4` rows per warp half:
 ///   `warp0 gate`, `warp0 up`, `warp1 gate`, `warp1 up` inside every swizzle atom).
 #[allow(clippy::too_many_arguments)]
-fn emit_tma_2d_atoms_stage4(
+pub(crate) fn emit_tma_2d_atoms_stage4(
     body: &mut Vec<String>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
@@ -289,15 +279,15 @@ fn build_stage4_gemm_abi_and_params(
         } else {
             d_any
         };
-        [DimConstraint::EqArgDim { arg: 0, dim: 1 }, n_rule, d_any, d_any]
+        [DimConstraint::EqArgDim { arg: 0, dim: 1 }, n_rule, d_any, d_any, d_any]
     } else {
-        [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any]
+        [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, d_any]
     };
     let mut arg_specs = vec![
         FormalBufferSpec {
             dtype_mask: in_mask,
             rank: Some(2),
-            dims: [d_any, k_dim_rule, d_any, d_any],
+            dims: [d_any, k_dim_rule, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
@@ -316,41 +306,63 @@ fn build_stage4_gemm_abi_and_params(
             params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(2),
-                dims: [k_blocks, eq_m, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(2),
-                dims: [k_blocks, eq_n, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
         }
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 => {
             // Derive scale extent from logical K for both packed `U8 [M, K/2]` and native `F4E2M1Fn [M, K]`.
             let logical_div = if matches!(req.dtype, MmaDType::NvFp4) { 16u16 } else { 32u16 };
-            let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
             params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
-                rank: Some(2),
-                dims: [eq_m, k_blocks, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
-                rank: Some(2),
-                dims: [eq_n, k_blocks, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
+            if spec.input_tiled_scales {
+                let tile_k_div = logical_div * 4;
+                let k_scale_tiles =
+                    DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: tile_k_div };
+                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+                arg_specs.push(FormalBufferSpec {
+                    dtype_mask: u8_mask,
+                    rank: Some(4),
+                    dims: [
+                        DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
+                        k_scale_tiles,
+                        DimConstraint::Fixed(32),
+                        DimConstraint::Fixed(16),
+                        d_any,
+                    ],
+                    same_dtype_as_arg: None,
+                });
+                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+                arg_specs.push(FormalBufferSpec {
+                    dtype_mask: u8_mask,
+                    rank: Some(4),
+                    dims: [
+                        DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 },
+                        k_scale_tiles,
+                        DimConstraint::Fixed(32),
+                        DimConstraint::Fixed(16),
+                        d_any,
+                    ],
+                    same_dtype_as_arg: None,
+                });
+            } else {
+                let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
+                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+                arg_specs.push(FormalBufferSpec {
+                    dtype_mask: u8_mask,
+                    rank: Some(2),
+                    dims: [eq_m, k_blocks, d_any, d_any, d_any],
+                    same_dtype_as_arg: None,
+                });
+                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+                arg_specs.push(FormalBufferSpec {
+                    dtype_mask: u8_mask,
+                    rank: Some(2),
+                    dims: [eq_n, k_blocks, d_any, d_any, d_any],
+                    same_dtype_as_arg: None,
+                });
+            }
             scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
         }
     }
@@ -361,45 +373,25 @@ fn build_stage4_gemm_abi_and_params(
     if scales.has_a_tensor_scale {
         params.push(PtxParam { name: "p_a_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if scales.has_b_tensor_scale {
         params.push(PtxParam { name: "p_b_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if scales.has_b_column_scales {
         params.push(PtxParam { name: "p_b_col_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_n, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if scales.has_out_tensor_scale_buf {
         params.push(PtxParam { name: "p_out_tscale_buf".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -413,23 +405,13 @@ fn build_stage4_gemm_abi_and_params(
     if req.epilogue.has_bias() {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_n, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if req.epilogue.has_residual() {
         params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: if req.output_dtype.is_block_quant() { f32_mask } else { out_mask },
-            rank: Some(2),
-            dims: [eq_m, out_n_dim, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: if req.output_dtype.is_block_quant() { f32_mask } else { out_mask }, rank: Some(2), dims: [eq_m, out_n_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -444,12 +426,7 @@ fn build_stage4_gemm_abi_and_params(
         let acc_arg_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(acc_arg_idx));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(2),
-            dims: [eq_m, out_code_cols, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, out_code_cols, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
         allowed_aliases.push(AliasRule {
             arg_index: acc_arg_idx,
@@ -460,7 +437,7 @@ fn build_stage4_gemm_abi_and_params(
     let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
         rank: Some(2),
-        dims: [eq_m, out_code_cols, d_any, d_any],
+        dims: [eq_m, out_code_cols, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -471,24 +448,9 @@ fn build_stage4_gemm_abi_and_params(
         let blk = if matches!(req.output_dtype, GemmOutputDType::NvFp4) { 16u16 } else { 32u16 };
         let mul = if is_swiglu { 2u16 } else { 1u16 };
         let scale_spec = if req.tiled_scales {
-            FormalBufferSpec {
-                dtype_mask: u8_mask,
-                rank: Some(4),
-                dims: [
-                    DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 },
-                    DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul },
-                    DimConstraint::Fixed(32),
-                    DimConstraint::Fixed(16),
-                ],
-                same_dtype_as_arg: None,
-            }
+            FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
         } else {
-            FormalBufferSpec {
-                dtype_mask: u8_mask,
-                rank: Some(2),
-                dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul }, d_any, d_any],
-                same_dtype_as_arg: None,
-            }
+            FormalBufferSpec { dtype_mask: u8_mask, rank: Some(2), dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
         };
         params.push(PtxParam { name: "p_out_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(1));
@@ -587,65 +549,6 @@ const fn encode_tcgen05_mxfp8_idesc(dtype: MmaDType, tile_m: u32, tile_n: u32) -
     let scale_fmt: u32 = 1u32 << 23; // ue8m0
     let m_bits: u32 = ((tile_m >> 7) & 0x3) << 27;
     a_bits | b_bits | n_bits | scale_fmt | m_bits
-}
-
-/// Emits alignment-safe and bounds-safe loading of `n_bytes` (`1..=4`) scale bytes from
-/// `ptr[row * kblks + kblk .. +n_bytes]` into `dst_b32`, substituting `unit_byte` for any
-/// out-of-bounds row or K-block.
-#[allow(clippy::too_many_arguments)]
-fn emit_load_block_scale_word(
-    body: &mut Vec<String>,
-    ptr_reg: &str,
-    row_reg: &str,
-    row_ok_pred: &str,
-    kblk_reg: &str,
-    kblks_reg: &str,
-    n_bytes: u32,
-    fast_u32_aligned: bool,
-    unit_byte: u8,
-    dst_b32: &str,
-    tag: &str,
-) {
-    let ub = unit_byte as u32;
-    let unit_word = ub | (ub << 8) | (ub << 16) | (ub << 24);
-    if fast_u32_aligned && n_bytes == 4 {
-        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-        body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
-        body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
-        body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {kblks_reg};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {kblk_reg};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
-        body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
-        body.push(format!("L_BS_{tag}_END:"));
-        return;
-    }
-    body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-    body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
-    body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {kblks_reg};"));
-    body.push("mov.u32 %r_sb_acc, 0;".into());
-    for j in 0..4u32 {
-        if j < n_bytes {
-            body.push(format!("add.u32 %r_sb_k, {kblk_reg}, {j};"));
-            body.push(format!("setp.lt.u32 %p_kb_ok, %r_sb_k, {kblks_reg};"));
-            body.push(format!("mov.u32 %r_sb_u, {ub};"));
-            body.push(format!("@!%p_kb_ok bra L_BS_{tag}_{j};"));
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_k;".into());
-            body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
-            body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_ptr;"));
-            body.push("ld.global.u8 %r_sb_u, [%rd_ep_ptr];".into());
-            body.push(format!("L_BS_{tag}_{j}:"));
-            if j > 0 {
-                body.push(format!("shl.b32 %r_sb_u, %r_sb_u, {};", j * 8));
-            }
-            body.push("or.b32 %r_sb_acc, %r_sb_acc, %r_sb_u;".into());
-        } else {
-            body.push(format!("or.b32 %r_sb_acc, %r_sb_acc, 0x{:08X};", ub << (j * 8)));
-        }
-    }
-    body.push(format!("mov.b32 {dst_b32}, %r_sb_acc;"));
-    body.push(format!("L_BS_{tag}_END:"));
 }
 
 /// Emits Blackwell Datacenter (`sm_100a`/`sm_103a`) Stage 4 persistent / CLC / double-buffered
@@ -1005,14 +908,15 @@ fn build_stage4_blackwell_tcgen05(
     }
     body.push("@%p_kdone bra L_K_DONE;".into());
 
-    let (blk_shift, blk_size, scale_vec, unit_byte) = if matches!(req.dtype, MmaDType::NvFp4) {
-        (4u32, 16u32, 4u32, 0x38u8)
+    let (blk_shift, blk_size, scale_vec) = if matches!(req.dtype, MmaDType::NvFp4) {
+        (4u32, 16u32, 4u32)
     } else if matches!(req.dtype, MmaDType::MxFp4) {
-        (5u32, 32u32, 2u32, 0x7Fu8)
+        (5u32, 32u32, 2u32)
     } else {
-        (5u32, 32u32, 1u32, 0x7Fu8)
+        (5u32, 32u32, 1u32)
     };
-    let fast_u32_scales = matches!(req.dtype, MmaDType::NvFp4);
+    let fast_u32_scales =
+        matches!(req.dtype, MmaDType::NvFp4) || (spec.input_tiled_scales && (plan.tile_k / blk_size) >= 4);
     let tc_kind = if is_mxfp8 {
         "kind::mxf8f6f4.block_scale.scale_vec::1X"
     } else {
@@ -1022,97 +926,38 @@ fn build_stage4_blackwell_tcgen05(
     let sfb_off = plan.tile_n + 4;
     let emit_stage_tcgen05_scales_at =
         |body: &mut Vec<String>, kblk_off: u32, n_bytes: u32, sfa_col: u32, sfb_col: u32, sync: bool, tag: &str| {
-            if !is_block_scaled_in {
-                let ub = unit_byte as u32;
-                let unit_sf = ub | (ub << 8) | (ub << 16) | (ub << 24);
-                emit_tcgen05_unit_scale_panels(
-                    body,
-                    plan.tile_n,
-                    unit_sf,
-                    "%r_tmem_cur",
-                    "%r_warp",
-                    "%r_sfa0",
-                    cta_group,
-                );
-                return;
+            if is_block_scaled_in {
+                body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
+                body.push(format!("mul.lo.u32 %r_kblk, %r_kidx, {};", plan.tile_k / blk_size));
+                if kblk_off > 0 {
+                    body.push(format!("add.u32 %r_kblk, %r_kblk, {kblk_off};"));
+                }
             }
-            body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_cur, {sfa_col};"));
-            body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_cur, {sfb_col};"));
-            body.push("shl.b32 %r_sf_row, %r_warp, 21;".into());
-            body.push("add.u32 %r_sf_row, %r_sf_row, %r_tmem_cur;".into());
-            body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
-            body.push(format!("mul.lo.u32 %r_kblk, %r_kidx, {};", plan.tile_k / blk_size));
-            if kblk_off > 0 {
-                body.push(format!("add.u32 %r_kblk, %r_kblk, {kblk_off};"));
-            }
-            // A scale factors: lane `r` (`%r_tid`) holds row `r`'s 4-byte word in column `r / 32`.
-            emit_load_block_scale_word(
+            emit_tcgen05_block_scale_panels(
                 body,
+                req.dtype,
+                is_block_scaled_in,
+                spec.input_tiled_scales,
+                plan.tile_n,
+                local_n,
+                cta_group,
+                is_swiglu,
                 "%rd_sfa",
+                "%rd_sfb",
                 "%r_grow",
                 "%p_row_ok",
+                None,
+                "%r_dcol",
+                "%r_N",
                 "%r_kblk",
                 "%r_kblks",
                 n_bytes,
                 fast_u32_scales,
-                unit_byte,
-                "%r_sfa0",
-                &format!("tca_{tag}"),
+                sfa_col,
+                sfb_col,
+                sync,
+                tag,
             );
-            body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sfa_col};"));
-            body.push(
-                "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfa0, %r_sfa0, %r_sfa0, %r_sfa0};"
-                    .into(),
-            );
-            // B scale factors (PTX §9.7.18.10.7.3): every quarter `q` holds `n % 32 == lane` across
-            // columns `c = n / 32` (`0..ceil(tile_n/32)`), emitted in 4-column `x4` chunks (`1..=2`).
-            // Under `cta_group::2`, both CTAs load the full `tile_n` B-scale panels identically.
-            body.push("and.b32 %r_lane, %r_tid, 31;".into());
-            let b_seg = local_n / 2;
-            for chunk in 0..sfb_chunks {
-                for c in 0..4u32 {
-                    let col_panel = chunk * 4 + c;
-                    if is_swiglu {
-                        body.push(format!("add.u32 %r_tmp, %r_lane, {};", col_panel * 32));
-                        body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
-                        body.push("add.u32 %r_sf_col, %r_dcol, %r_sf_col;".into());
-                        body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
-                        body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
-                        body.push("setp.ne.u32 %p_sfb_ok, %r_tmp, 0;".into());
-                        body.push("add.u32 %r_tmp, %r_sf_col, %r_ldo;".into());
-                        body.push("selp.u32 %r_sf_col, %r_tmp, %r_sf_col, %p_sfb_ok;".into());
-                    } else {
-                        body.push("add.u32 %r_sf_col, %r_dcol, %r_lane;".into());
-                        if col_panel > 0 {
-                            body.push(format!("add.u32 %r_sf_col, %r_sf_col, {};", col_panel * 32));
-                        }
-                    }
-                    body.push("setp.lt.u32 %p_sfb_ok, %r_sf_col, %r_N;".into());
-                    emit_load_block_scale_word(
-                        body,
-                        "%rd_sfb",
-                        "%r_sf_col",
-                        "%p_sfb_ok",
-                        "%r_kblk",
-                        "%r_kblks",
-                        n_bytes,
-                        fast_u32_scales,
-                        unit_byte,
-                        &format!("%r_sfb{c}"),
-                        &format!("tcb_{tag}_{chunk}_{c}"),
-                    );
-                }
-                body.push(format!("add.u32 %r_sf_col, %r_sf_row, {};", sfb_col + chunk * 4));
-                body.push(
-                    "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {%r_sfb0, %r_sfb1, %r_sfb2, %r_sfb3};"
-                        .into(),
-                );
-                // The next chunk reuses the source registers.
-                body.push("tcgen05.wait::st.sync.aligned;".into());
-            }
-            if sync {
-                emit_tmem_barrier(body, cta_group);
-            }
         };
 
     if is_block_scaled_tc && !per_subtile_scales {
@@ -1674,8 +1519,16 @@ fn build_stage4_blackwell_tcgen05(
                             );
                             body.push(format!("L_BSWQSC_{p}_{b}_{q}_{c}:"));
                         }
-                        emit_gated_act_f32(&mut body, req.epilogue, &g_reg, "%f_ep_tmp", req.accurate);
-                        body.push(format!("mul.f32 {g_reg}, %f_ep_tmp, {u_reg};"));
+                        emit_gated_pair_f32(
+                            &mut body,
+                            req.epilogue,
+                            req.output_dtype,
+                            &g_reg,
+                            &u_reg,
+                            &g_reg,
+                            spec.round_pre_act,
+                            req.accurate,
+                        );
                     }
                 }
                 body.push(format!("add.u32 %r_gcol, %r_dcol, {};", out_seg + seg_off));
@@ -1730,8 +1583,16 @@ fn build_stage4_blackwell_tcgen05(
                         &mut body, &format!("%f{c}"), &format!("%f{}", 8 + c),
                         "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
                     );
-                    emit_gated_act_f32(&mut body, req.epilogue, &format!("%f{c}"), "%f_ep_tmp", req.accurate);
-                    body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f{};", 8 + c));
+                    emit_gated_pair_f32(
+                        &mut body,
+                        req.epilogue,
+                        req.output_dtype,
+                        &format!("%f{c}"),
+                        &format!("%f{}", 8 + c),
+                        "%f_ep_tmp",
+                        spec.round_pre_act,
+                        req.accurate,
+                    );
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
                     body.push(format!("L_EPSW_{p}_{ch}_{c}:"));
                 }
@@ -1759,8 +1620,16 @@ fn build_stage4_blackwell_tcgen05(
                         &mut body, &format!("%f{c}"), &format!("%f{}", 8 + c),
                         "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
                     );
-                    emit_gated_act_f32(&mut body, req.epilogue, &format!("%f{c}"), "%f_ep_tmp", req.accurate);
-                    body.push(format!("mul.f32 %f_ep_tmp, %f_ep_tmp, %f{};", 8 + c));
+                    emit_gated_pair_f32(
+                        &mut body,
+                        req.epilogue,
+                        req.output_dtype,
+                        &format!("%f{c}"),
+                        &format!("%f{}", 8 + c),
+                        "%f_ep_tmp",
+                        spec.round_pre_act,
+                        req.accurate,
+                    );
                     emit_epilogue_store_f32(&mut body, "%f_ep_tmp", req.output_dtype, "%rd_out", "%r_grow", "%r_gcol", "%r_ldo");
                     body.push(format!("L_EPSWT_{p}_{c}:"));
                 }
@@ -2508,8 +2377,16 @@ fn build_stage4_hopper_wgmma(
                     );
                     body.push(format!("L_HSWSC_{g}_{sub}:"));
                 }
-                emit_gated_act_f32(&mut body, req.epilogue, &gr, "%f_ep_tmp", req.accurate);
-                body.push(format!("mul.f32 {gr}, %f_ep_tmp, {ur};"));
+                emit_gated_pair_f32(
+                    &mut body,
+                    req.epilogue,
+                    req.output_dtype,
+                    &gr,
+                    &ur,
+                    &gr,
+                    spec.round_pre_act,
+                    req.accurate,
+                );
             }
         }
     }
@@ -3147,7 +3024,8 @@ fn build_stage4_mma_sync(
         } else {
             (5u32, 32u32, 1u32, 0x7Fu8)
         };
-        let fast_u32_scales = matches!(req.dtype, MmaDType::NvFp4);
+        let fast_u32_scales =
+        matches!(req.dtype, MmaDType::NvFp4) || (spec.input_tiled_scales && (plan.tile_k / blk_size) >= 4);
         if is_block_scaled_in {
             body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
         }
@@ -3178,6 +3056,7 @@ fn build_stage4_mma_sync(
                         "%r_kblks",
                         scale_vec,
                         fast_u32_scales,
+                        spec.input_tiled_scales,
                         unit_byte,
                         "%r_sfa",
                         &format!("sa_{ks}_{mi}"),
@@ -3224,6 +3103,7 @@ fn build_stage4_mma_sync(
                             "%r_kblks",
                             scale_vec,
                             fast_u32_scales,
+                            spec.input_tiled_scales,
                             unit_byte,
                             "%r_sfb",
                             &format!("sb_{ks}_{mi}_{ni}"),
@@ -3305,8 +3185,16 @@ fn build_stage4_mma_sync(
                         );
                         body.push(format!("L_MSWSC_{mi}_{ni}_{sub}:"));
                     }
-                    emit_gated_act_f32(&mut body, req.epilogue, &gr, "%f_ep_tmp", req.accurate);
-                    body.push(format!("mul.f32 {gr}, %f_ep_tmp, {ur};"));
+                    emit_gated_pair_f32(
+                        &mut body,
+                        req.epilogue,
+                        req.output_dtype,
+                        &gr,
+                        &ur,
+                        &gr,
+                        spec.round_pre_act,
+                        req.accurate,
+                    );
                 }
             }
         }
@@ -3478,7 +3366,7 @@ fn build_stage4_mma_sync(
                 "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr", "%r_swz",
                 "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_a_lane_hi", "%r_rbase", "%r_cbase_tile",
                 "%r_cbase", "%r_gr0", "%r_gr1", "%r_gcol", "%r_bcol_ep", "%r_cvt",
-                "%r_kblks", "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u",
+                "%r_kblks", "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_tmp",
                 "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
                 "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
                 "%r_qnblks", "%r_st0", "%r_st1", "%r_st2",
@@ -3556,6 +3444,17 @@ fn emit_stage4_gemm_ptx_inner(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    if spec.input_tiled_scales
+        && !matches!(
+            spec.req.scale_mode,
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+        )
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    }
+    if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    }
     let (plan, b_kn_swz) =
         derive_gemm_plan_for_layout_and_split(spec.req, facts, spec.b_kn, allow_dense_split_k)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
@@ -3570,7 +3469,7 @@ fn emit_stage4_gemm_ptx_inner(
         String::new()
     };
     let kernel_name = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -3585,6 +3484,8 @@ fn emit_stage4_gemm_ptx_inner(
             "grid"
         },
         if spec.b_kn { "_kn" } else { "" },
+        if spec.input_tiled_scales { "_its" } else { "" },
+        if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
         if spec.req.uses_pdl { "_pdl" } else { "" },
         arch,

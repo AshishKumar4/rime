@@ -750,13 +750,13 @@ fn parse_buffer_contracts(list: &Bound<'_, PyList>) -> PyResult<Vec<BufferContra
             .get_item("dims")?
             .ok_or_else(|| val_err("buffer contract missing `dims`"))?
             .extract()?;
-        if dims_vec.len() > 4 {
+        if dims_vec.len() > 5 {
             return Err(val_err(format!(
-                "buffer contract rank {} exceeds max 4",
+                "buffer contract rank {} exceeds max 5",
                 dims_vec.len()
             )));
         }
-        let mut dims = [0u64; 4];
+        let mut dims = [0u64; 5];
         for (i, &dim) in dims_vec.iter().enumerate() {
             dims[i] = dim;
         }
@@ -1639,6 +1639,8 @@ fn codegen_plan_gemm_launch<'py>(
     has_b_column_scales=false,
     has_out_tensor_scale_buf=false,
     allow_split_k=false,
+    input_tiled_scales=false,
+    round_pre_act=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_stage4_gemm_ptx<'py>(
@@ -1667,6 +1669,8 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     has_b_column_scales: bool,
     has_out_tensor_scale_buf: bool,
     allow_split_k: bool,
+    input_tiled_scales: bool,
+    round_pre_act: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1705,6 +1709,8 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
             has_b_column_scales,
             has_out_tensor_scale_buf,
         },
+        input_tiled_scales,
+        round_pre_act,
     };
     let generated = (if allow_split_k {
         emit_stage4_gemm_ptx(spec)
@@ -1727,6 +1733,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     dtype="bf16",
     output_dtype="bf16",
     epilogue="plain",
+    scale_mode="none",
     gathered_rows=false,
     accumulate=false,
     uses_pdl=false,
@@ -1735,6 +1742,8 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     has_a_tensor_scale=false,
     has_b_tensor_scale=false,
     has_b_column_scales=false,
+    input_tiled_scales=false,
+    round_pre_act=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_grouped_gmm_ptx<'py>(
@@ -1747,6 +1756,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     dtype: &str,
     output_dtype: &str,
     epilogue: &str,
+    scale_mode: &str,
     gathered_rows: bool,
     accumulate: bool,
     uses_pdl: bool,
@@ -1755,6 +1765,8 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     has_a_tensor_scale: bool,
     has_b_tensor_scale: bool,
     has_b_column_scales: bool,
+    input_tiled_scales: bool,
+    round_pre_act: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -1766,7 +1778,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         dtype,
         output_dtype,
         epilogue,
-        "none",
+        scale_mode,
         if gathered_rows { "rows" } else { "none" },
         m,
         n,
@@ -1793,6 +1805,8 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
             has_b_column_scales,
             has_out_tensor_scale_buf: false,
         },
+        input_tiled_scales,
+        round_pre_act,
     })
     .map_err(|err| emit_err("grouped gmm", err))?;
     kernel_to_py(py, &generated)
@@ -1809,10 +1823,15 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     *,
     dtype="bf16",
     output_dtype="f32",
+    scale_mode="none",
     gathered_steps=false,
     accumulate=false,
     uses_pdl=false,
     accurate=false,
+    has_a_tensor_scale=false,
+    has_b_tensor_scale=false,
+    has_b_column_scales=false,
+    input_tiled_scales=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_grouped_tgmm_ptx<'py>(
@@ -1824,17 +1843,22 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     groups: u32,
     dtype: &str,
     output_dtype: &str,
+    scale_mode: &str,
     gathered_steps: bool,
     accumulate: bool,
     uses_pdl: bool,
     accurate: bool,
+    has_a_tensor_scale: bool,
+    has_b_tensor_scale: bool,
+    has_b_column_scales: bool,
+    input_tiled_scales: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let req = build_gemm_plan_request(
         "tgmm",
         dtype,
         output_dtype,
         "plain",
-        "none",
+        scale_mode,
         if gathered_steps { "steps" } else { "none" },
         m,
         n,
@@ -1855,7 +1879,14 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         target_sm: parse_target_sm(target_sm)?,
         req,
         b_kn: false,
-        epilogue_scales: GemmEpilogueScales::default(),
+        epilogue_scales: GemmEpilogueScales {
+            has_a_tensor_scale,
+            has_b_tensor_scale,
+            has_b_column_scales,
+            has_out_tensor_scale_buf: false,
+        },
+        input_tiled_scales,
+        round_pre_act: false,
     })
     .map_err(|err| emit_err("grouped tgmm", err))?;
     kernel_to_py(py, &generated)

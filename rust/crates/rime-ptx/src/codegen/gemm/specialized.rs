@@ -279,26 +279,21 @@ pub fn emit_syrk_ptx_with_facts(
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: in_mask,
         rank: Some(2),
-        dims: [d_any, k_rule, d_any, d_any],
+        dims: [d_any, k_rule, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     if spec.accumulate {
         let acc_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(acc_idx));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(2),
-            dims: [eq_m, eq_m, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
         allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
     }
     let ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
         rank: Some(2),
-        dims: [eq_m, eq_m, d_any, d_any],
+        dims: [eq_m, eq_m, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.extend([
@@ -1270,7 +1265,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: in_mask,
         rank: Some(2),
-        dims: [d_any, k_rule, d_any, d_any],
+        dims: [d_any, k_rule, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
 
@@ -1292,7 +1287,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: in_mask,
             rank: Some(2),
-            dims: [DimConstraint::Fixed(spec.n_dims[p]), eq_k, d_any, d_any],
+            dims: [DimConstraint::Fixed(spec.n_dims[p]), eq_k, d_any, d_any, d_any],
             same_dtype_as_arg: Some(0),
         });
         if plan.uses_tma {
@@ -1314,12 +1309,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
             let arg_i = arg_specs.len() as u8;
             params.push(PtxParam { name: format!("p_bias{p}"), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_i));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(1),
-                dims: [DimConstraint::EqArgDim { arg: (1 + p) as u8, dim: 0 }, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::EqArgDim { arg: (1 + p) as u8, dim: 0 }, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
             scalar_rules.push(ScalarParamRule::Any);
         }
     }
@@ -1329,12 +1319,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         params.push(PtxParam { name: format!("p_out{p}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(p as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(2),
-            dims: [eq_m, DimConstraint::EqArgDim { arg: (1 + p) as u8, dim: 0 }, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, DimConstraint::EqArgDim { arg: (1 + p) as u8, dim: 0 }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     params.push(PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
@@ -2393,48 +2378,33 @@ pub fn emit_batched_gemm_ptx_with_facts(
     scalar_rules.extend([ScalarParamRule::Any; 2]);
 
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, k_rule, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [eq_b, d_any, eq_k, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, k_rule, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [eq_b, d_any, eq_k, d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
     if spec.epilogue.has_bias() {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [eq_b, eq_n, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_b, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if spec.epilogue.has_residual() {
         params.push(PtxParam { name: "p_residual".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(3),
-            dims: [eq_b, eq_m, eq_n, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(3), dims: [eq_b, eq_m, eq_n, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if spec.accumulate {
         let acc_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(acc_idx));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: out_mask,
-            rank: Some(3),
-            dims: [eq_b, eq_m, eq_n, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(3), dims: [eq_b, eq_m, eq_n, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
         allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
     }
     let ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
         rank: Some(3),
-        dims: [eq_b, eq_m, eq_n, d_any],
+        dims: [eq_b, eq_m, eq_n, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.extend([
@@ -3908,12 +3878,9 @@ mod tests {
         let gmm_plan = derive_gemm_plan(gmm_req, b300).unwrap();
         assert!(gmm_plan.uses_cta_group_2);
         assert_eq!((gmm_plan.tile_m, gmm_plan.cluster_ctas), (256, 2));
-        let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: gmm_req,
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
+        req: gmm_req,
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert_eq!(gmm_k.formal_abi.required_cluster, [2, 1, 1]);
         assert!(gmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));
@@ -3933,12 +3900,9 @@ mod tests {
         let tgmm_plan = derive_gemm_plan(tgmm_req, b300).unwrap();
         assert!(tgmm_plan.uses_cta_group_2);
         assert_eq!((tgmm_plan.tile_m, tgmm_plan.cluster_ctas), (256, 2));
-        let tgmm_k = emit_grouped_tgmm_ptx(GroupedGemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: tgmm_req,
-            b_kn: false,
-            epilogue_scales: GemmEpilogueScales::default(),
-        })
+        let tgmm_k = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
+        req: tgmm_req,
+        b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
         assert_eq!(tgmm_k.formal_abi.required_cluster, [2, 1, 1]);
         assert!(tgmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));

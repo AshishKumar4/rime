@@ -2490,6 +2490,8 @@ def codegen_emit_stage4_gemm_ptx(
     has_b_column_scales: bool = False,
     has_out_tensor_scale_buf: bool = False,
     allow_split_k: bool = False,
+    input_tiled_scales: bool = False,
+    round_pre_act: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_gmm_ptx(
     target_sm: str,
@@ -2501,6 +2503,7 @@ def codegen_emit_grouped_gmm_ptx(
     dtype: str = "bf16",
     output_dtype: str = "bf16",
     epilogue: str = "plain",
+    scale_mode: str = "none",
     gathered_rows: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,
@@ -2509,6 +2512,8 @@ def codegen_emit_grouped_gmm_ptx(
     has_a_tensor_scale: bool = False,
     has_b_tensor_scale: bool = False,
     has_b_column_scales: bool = False,
+    input_tiled_scales: bool = False,
+    round_pre_act: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_tgmm_ptx(
     target_sm: str,
@@ -2519,10 +2524,15 @@ def codegen_emit_grouped_tgmm_ptx(
     *,
     dtype: str = "bf16",
     output_dtype: str = "f32",
+    scale_mode: str = "none",
     gathered_steps: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,
     accurate: bool = False,
+    has_a_tensor_scale: bool = False,
+    has_b_tensor_scale: bool = False,
+    has_b_column_scales: bool = False,
+    input_tiled_scales: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_splitk_gemv_ptx(
     target_sm: str,

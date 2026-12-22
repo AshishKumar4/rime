@@ -736,13 +736,13 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: io_mask,
         rank: Some(2),
-        dims: [d_any, d_any, d_any, d_any],
+        dims: [d_any, d_any, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: if is_fp8 { dtype_bit(BufferDType::F8E4M3Fn) } else { io_mask },
         rank: Some(2),
-        dims: [eq_r, eq_c, d_any, d_any],
+        dims: [eq_r, eq_c, d_any, d_any, d_any],
         same_dtype_as_arg: if is_fp8 { None } else { Some(0) },
     }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)];
@@ -751,55 +751,25 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     if has_stream {
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
     scalar_rules.push(ScalarParamRule::Any);
-    ret_specs.push(FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(1),
-        dims: [eq_r, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    });
+    ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     if is_ln {
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     if is_fp8 {
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     let wb_spec = if spec.weight_period == 1 {
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(1),
-            dims: [eq_c, d_any, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        }
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
     } else {
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        }
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
     };
     if spec.has_weight {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
@@ -823,32 +793,17 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         } else {
             eq_r
         };
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [br_dim0, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [br_dim0, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_inject {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     if is_gated {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     param_roles.extend([
         FormalParamRole::ScalarU32,
@@ -1391,19 +1346,19 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(2),
-            dims: [d_any, d_any, d_any, d_any],
+            dims: [d_any, d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
+            dims: [eq_r, eq_c, d_any, d_any, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any],
+            dims: [eq_r, d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
     ];
@@ -1417,51 +1372,26 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     if is_ln {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     if spec.has_weight {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(if spec.weight_period == 1 {
-            FormalBufferSpec {
-                dtype_mask: io_mask,
-                rank: Some(1),
-                dims: [eq_c, d_any, d_any, d_any],
-                same_dtype_as_arg: Some(0),
-            }
+            FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
         } else {
-            FormalBufferSpec {
-                dtype_mask: io_mask,
-                rank: Some(2),
-                dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any],
-                same_dtype_as_arg: Some(0),
-            }
+            FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
         });
     }
     if is_gated {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_ds {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_inject {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
@@ -1475,18 +1405,13 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         } else {
             eq_r
         };
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [br_dim0, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [br_dim0, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
 
     let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: io_mask,
         rank: Some(2),
-        dims: [eq_r, eq_c, d_any, d_any],
+        dims: [eq_r, eq_c, d_any, d_any, d_any],
         same_dtype_as_arg: Some(0),
     }];
     param_roles.push(FormalParamRole::DeviceRet(0));
@@ -1495,22 +1420,12 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     if is_gated {
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any],
-            same_dtype_as_arg: Some(0),
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
     }
     if has_inject {
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     let mut partial_grid_ret: Option<u8> = None;
     if spec.has_weight {
@@ -1518,12 +1433,7 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         partial_grid_ret = Some(idx);
         param_roles.push(FormalParamRole::DeviceRet(idx));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [DimConstraint::MultipleOf(spec.weight_period), eq_c, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [DimConstraint::MultipleOf(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     if spec.has_bias {
         let idx = ret_specs.len() as u8;
@@ -1536,12 +1446,7 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
         };
         param_roles.push(FormalParamRole::DeviceRet(idx));
         scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [dim0, eq_c, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [dim0, eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
 
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);

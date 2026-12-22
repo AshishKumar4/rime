@@ -679,30 +679,15 @@ fn derive_hook_side_specs(
         let entry = match *op {
             GemmHookOp::BiasCol { side_idx } | GemmHookOp::ColScale { side_idx } => Some((
                 side_idx,
-                FormalBufferSpec {
-                    dtype_mask: f32_mask,
-                    rank: Some(1),
-                    dims: [eq_n, d_any, d_any, d_any],
-                    same_dtype_as_arg: None,
-                },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_n, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
             )),
             GemmHookOp::RowScale { side_idx } => Some((
                 side_idx,
-                FormalBufferSpec {
-                    dtype_mask: f32_mask,
-                    rank: Some(1),
-                    dims: [eq_m, d_any, d_any, d_any],
-                    same_dtype_as_arg: None,
-                },
+                FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
             )),
             GemmHookOp::ResidualAdd { side_idx, io_dtype } => Some((
                 side_idx,
-                FormalBufferSpec {
-                    dtype_mask: dtype_bit(io_to_buffer_dtype(io_dtype)),
-                    rank: Some(2),
-                    dims: [eq_m, eq_n, d_any, d_any],
-                    same_dtype_as_arg: None,
-                },
+                FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(io_dtype)), rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
             )),
             _ => None,
         };
@@ -813,7 +798,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(2),
-        dims: [d_any, d_any, d_any, d_any],
+        dims: [d_any, d_any, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
@@ -822,12 +807,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
     if vjp.accumulators == 2 {
         params.push(PtxParam { name: "p_acc1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [eq_m, eq_n, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     let mut side_ptr_names: Vec<String> = Vec::with_capacity(side_specs.len());
@@ -841,7 +821,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
     let ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
         rank: Some(2),
-        dims: [eq_m, eq_n, d_any, d_any],
+        dims: [eq_m, eq_n, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.extend([
@@ -1040,7 +1020,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(2),
-        dims: [d_any, d_any, d_any, d_any],
+        dims: [d_any, d_any, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
@@ -1049,22 +1029,12 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     if vjp.accumulators == 2 {
         params.push(PtxParam { name: "p_acc1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [eq_m, eq_n, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     params.push(PtxParam { name: "p_dout".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-    arg_specs.push(FormalBufferSpec {
-        dtype_mask: cot_mask,
-        rank: Some(2),
-        dims: [eq_m, eq_n, d_any, d_any],
-        same_dtype_as_arg: None,
-    });
+    arg_specs.push(FormalBufferSpec { dtype_mask: cot_mask, rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     scalar_rules.push(ScalarParamRule::Any);
 
     let mut side_ptr_names: Vec<String> = Vec::with_capacity(side_specs.len());
@@ -1079,7 +1049,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(2),
-        dims: [eq_m, eq_n, d_any, d_any],
+        dims: [eq_m, eq_n, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.push(PtxParam { name: "p_dacc0".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1088,12 +1058,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     if vjp.accumulators == 2 {
         params.push(PtxParam { name: "p_dacc1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(1));
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(2),
-            dims: [eq_m, eq_n, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_m, eq_n, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     params.extend([

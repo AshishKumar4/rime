@@ -262,17 +262,7 @@ fn build_recurrence_formal_abi(
         dim: 1,
         div: csize as u16,
     };
-    let k_spec = FormalBufferSpec {
-        dtype_mask: in_mask,
-        rank: Some(3),
-        dims: [
-            d_any,
-            DimConstraint::MultipleOf(csize),
-            DimConstraint::LogicalFixed(spec.key_dim),
-            d_any,
-        ],
-        same_dtype_as_arg: None,
-    };
+    let k_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, DimConstraint::MultipleOf(csize), DimConstraint::LogicalFixed(spec.key_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let v_seq_dim = match spec.stage {
         RecurrenceStage::ChunkOutput => DimConstraint::MulDivArgDim {
             arg: 0,
@@ -284,46 +274,11 @@ fn build_recurrence_formal_abi(
             DimConstraint::EqArgDim { arg: 0, dim: 1 }
         }
     };
-    let v_spec = FormalBufferSpec {
-        dtype_mask: in_mask,
-        rank: Some(3),
-        dims: [
-            DimConstraint::EqArgDim { arg: 0, dim: 0 },
-            v_seq_dim,
-            DimConstraint::LogicalFixed(spec.value_block),
-            d_any,
-        ],
-        same_dtype_as_arg: Some(0),
-    };
+    let v_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, v_seq_dim, DimConstraint::LogicalFixed(spec.value_block), d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) };
     let g_spec = match spec.decay {
-        DecayKind::PerHead => FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(3),
-            dims: [
-                DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                num_chunks_dim,
-                DimConstraint::Fixed(csize),
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        },
-        DecayKind::PerKeyDim => FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(4),
-            dims: [
-                DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                num_chunks_dim,
-                DimConstraint::Fixed(csize),
-                DimConstraint::Fixed(spec.key_dim),
-            ],
-            same_dtype_as_arg: None,
-        },
-        DecayKind::None => FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: None,
-            dims: [d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
+        DecayKind::PerHead => FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
+        DecayKind::PerKeyDim => FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize), DimConstraint::Fixed(spec.key_dim), DimConstraint::AnyPos], same_dtype_as_arg: None },
+        DecayKind::None => FormalBufferSpec { dtype_mask: f32_mask, rank: None, dims: [d_any, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
     };
     let mut arg_specs = vec![k_spec, v_spec, g_spec];
     let mut param_roles = if uses_tma {
@@ -350,17 +305,7 @@ fn build_recurrence_formal_abi(
     if spec.delta_rule {
         param_roles.push(FormalParamRole::DeviceArg(3));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(3),
-            dims: [
-                DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                num_chunks_dim,
-                DimConstraint::Fixed(csize),
-                d_any,
-            ],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     let (out_d2, out_d3) = match spec.stage {
         RecurrenceStage::IntraChunkSolve => (csize, csize),
@@ -375,6 +320,7 @@ fn build_recurrence_formal_abi(
             num_chunks_dim,
             DimConstraint::Fixed(out_d2),
             DimConstraint::Fixed(out_d3),
+            d_any,
         ],
         same_dtype_as_arg: None,
     }];
@@ -3173,28 +3119,28 @@ mod tests {
                 crate::codegen::tma::BufferContract {
                     dtype: crate::codegen::tma::BufferDType::Bf16,
                     rank: 3,
-                    dims: [bh, u64::from(seq_len), u64::from(p.key_dim), 1],
+                    dims: [bh, u64::from(seq_len), u64::from(p.key_dim), 1, 1],
                 },
                 crate::codegen::tma::BufferContract {
                     dtype: crate::codegen::tma::BufferDType::Bf16,
                     rank: 3,
-                    dims: [bh, v_seq, u64::from(p.value_block), 1],
+                    dims: [bh, v_seq, u64::from(p.value_block), 1, 1],
                 },
                 crate::codegen::tma::BufferContract {
                     dtype: crate::codegen::tma::BufferDType::F32,
                     rank: 4,
-                    dims: [bh, nchunks, u64::from(p.chunk_size), u64::from(p.key_dim)],
+                    dims: [bh, nchunks, u64::from(p.chunk_size), u64::from(p.key_dim), 1],
                 },
                 crate::codegen::tma::BufferContract {
                     dtype: crate::codegen::tma::BufferDType::F32,
                     rank: 3,
-                    dims: [bh, nchunks, u64::from(p.chunk_size), 1],
+                    dims: [bh, nchunks, u64::from(p.chunk_size), 1, 1],
                 },
             ];
             let ret_contracts = [crate::codegen::tma::BufferContract {
                 dtype: crate::codegen::tma::BufferDType::F32,
                 rank: 4,
-                dims: [bh, nchunks, out_d2, out_d3],
+                dims: [bh, nchunks, out_d2, out_d3, 1],
             }];
             let bindings = if emitted.uses_tma {
                 let k_tma = crate::codegen::tma::derive_tma_3d_plan_with_swizzle(
@@ -3995,7 +3941,7 @@ mod tests {
             use crate::codegen::abi::validate_stage4_launch_against_abi;
             use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
             let bc = |dtype: Bt, dims: &[u64]| -> BufferContract {
-                let mut arr = [1u64; 4];
+                let mut arr = [1u64; 5];
                 for (i, &v) in dims.iter().enumerate() {
                     arr[i] = v;
                 }

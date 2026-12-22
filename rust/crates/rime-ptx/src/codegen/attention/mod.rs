@@ -417,43 +417,13 @@ fn build_attention_formal_abi(
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
     let gqa = spec.gqa_ratio.max(1);
-    let q_spec = FormalBufferSpec {
-        dtype_mask: in_mask,
-        rank: Some(3),
-        dims: [
-            DimConstraint::MultipleOf(gqa),
-            d_any,
-            DimConstraint::LogicalFixed(spec.head_dim),
-            d_any,
-        ],
-        same_dtype_as_arg: None,
-    };
-    let k_spec = FormalBufferSpec {
-        dtype_mask: in_mask,
-        rank: Some(3),
-        dims: [
-            DimConstraint::DivArgDim {
-                arg: 0,
-                dim: 0,
-                div: gqa as u16,
-            },
-            d_any,
-            DimConstraint::EqArgDim { arg: 0, dim: 2 },
-            d_any,
-        ],
-        same_dtype_as_arg: Some(0),
-    };
-    let v_spec = FormalBufferSpec {
-        dtype_mask: in_mask,
-        rank: Some(3),
-        dims: [
-            DimConstraint::EqArgDim { arg: 1, dim: 0 },
-            DimConstraint::EqArgDim { arg: 1, dim: 1 },
-            DimConstraint::EqArgDim { arg: 0, dim: 2 },
-            d_any,
-        ],
-        same_dtype_as_arg: Some(0),
-    };
+    let q_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::MultipleOf(gqa), d_any, DimConstraint::LogicalFixed(spec.head_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let k_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::DivArgDim {
+        arg: 0,
+        dim: 0,
+        div: gqa as u16,
+    }, d_any, DimConstraint::EqArgDim { arg: 0, dim: 2 }, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) };
+    let v_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, DimConstraint::EqArgDim { arg: 1, dim: 1 }, DimConstraint::EqArgDim { arg: 0, dim: 2 }, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) };
 
     let mut param_roles = if uses_tma {
         vec![
@@ -485,6 +455,7 @@ fn build_attention_formal_abi(
                             DimConstraint::EqArgDim { arg: 0, dim: 1 },
                             DimConstraint::Fixed(spec.head_dim),
                             d_any,
+                            d_any,
                         ],
                         same_dtype_as_arg: None,
                     },
@@ -494,6 +465,7 @@ fn build_attention_formal_abi(
                         dims: [
                             DimConstraint::EqArgDim { arg: 0, dim: 0 },
                             DimConstraint::EqArgDim { arg: 0, dim: 1 },
+                            d_any,
                             d_any,
                             d_any,
                         ],
@@ -528,50 +500,10 @@ fn build_attention_formal_abi(
                 FormalParamRole::DeviceRet(2),
             ]);
             scalar_rules.extend([ScalarParamRule::Any; 6]);
-            let do_spec = FormalBufferSpec {
-                dtype_mask: in_mask,
-                rank: Some(3),
-                dims: [
-                    DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                    DimConstraint::EqArgDim { arg: 0, dim: 1 },
-                    DimConstraint::EqArgDim { arg: 0, dim: 2 },
-                    d_any,
-                ],
-                same_dtype_as_arg: Some(0),
-            };
-            let lse_spec = FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(2),
-                dims: [
-                    DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                    DimConstraint::EqArgDim { arg: 0, dim: 1 },
-                    d_any,
-                    d_any,
-                ],
-                same_dtype_as_arg: None,
-            };
-            let dq_spec = FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [
-                    DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                    DimConstraint::EqArgDim { arg: 0, dim: 1 },
-                    DimConstraint::Fixed(spec.head_dim),
-                    d_any,
-                ],
-                same_dtype_as_arg: None,
-            };
-            let dkv_spec = FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [
-                    DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                    DimConstraint::EqArgDim { arg: 1, dim: 1 },
-                    DimConstraint::Fixed(spec.head_dim),
-                    d_any,
-                ],
-                same_dtype_as_arg: None,
-            };
+            let do_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::EqArgDim { arg: 0, dim: 1 }, DimConstraint::EqArgDim { arg: 0, dim: 2 }, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) };
+            let lse_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
+            let dq_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::EqArgDim { arg: 0, dim: 1 }, DimConstraint::Fixed(spec.head_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
+            let dkv_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 1, dim: 0 }, DimConstraint::EqArgDim { arg: 1, dim: 1 }, DimConstraint::Fixed(spec.head_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
             (
                 vec![q_spec, k_spec, v_spec, do_spec, lse_spec, lse_spec, dq_spec],
                 vec![dq_spec, dkv_spec, dkv_spec],
@@ -3927,7 +3859,7 @@ mod tests {
                 let mk_c = |dims: [u64; 4], rank: u8| BufferContract {
                     dtype: BufferDType::F32,
                     rank,
-                    dims,
+                    dims: [dims[0], dims[1], dims[2], dims[3], 1],
                 };
                 let q_c = mk_c([1, sw_sq as u64, 1, sw_d as u64], 4);
                 let k_c = mk_c([1, sw_skv as u64, 1, sw_d as u64], 4);
@@ -4907,7 +4839,7 @@ mod tests {
             use crate::codegen::abi::validate_stage4_launch_against_abi;
             use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
             let bc = |dtype: Bt, dims: &[u64]| -> BufferContract {
-                let mut d = [0u64; 4];
+                let mut d = [0u64; 5];
                 for (i, &v) in dims.iter().enumerate() {
                     d[i] = v;
                 }
@@ -5139,7 +5071,7 @@ mod tests {
             use crate::codegen::abi::validate_stage4_launch_against_abi;
             use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
             let bc = |dtype: Bt, dims: &[u64]| -> BufferContract {
-                let mut arr = [1u64; 4];
+                let mut arr = [1u64; 5];
                 for (i, &v) in dims.iter().enumerate() {
                     arr[i] = v;
                 }

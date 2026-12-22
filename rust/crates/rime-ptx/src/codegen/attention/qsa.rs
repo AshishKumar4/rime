@@ -137,19 +137,19 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk)],
+            dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv), eq_dqk],
+            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv), eq_dqk, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv), DimConstraint::Fixed(dv)],
+            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv), DimConstraint::Fixed(dv), d_any],
             same_dtype_as_arg: Some(0),
         },
     ];
@@ -163,31 +163,16 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
     if req.has_sinks {
         params.push(PtxParam { name: "p_sinks".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: f32_mask,
-            rank: Some(1),
-            dims: [eq_hq, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if req.has_doc_ids {
         params.push(PtxParam { name: "p_q_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_k_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [eq_b, eq_sq, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_sq, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(2),
-            dims: [eq_b, eq_skv, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_skv, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     }
 
@@ -195,13 +180,13 @@ pub fn emit_qsa_attention_fwd_ptx_with_facts(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_sq, eq_hq, eq_dv],
+            dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(3),
-            dims: [eq_b, eq_hq, eq_sq, d_any],
+            dims: [eq_b, eq_hq, eq_sq, d_any, d_any],
             same_dtype_as_arg: None,
         },
     ];
@@ -358,12 +343,12 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         PtxParam { name: "p_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk)], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, d_any, hkv_dim, eq_dqk], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv)], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_hq, eq_sq, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, d_any, hkv_dim, eq_dqk, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_hq, eq_sq, d_any, d_any], same_dtype_as_arg: None },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -378,37 +363,22 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
     if req.has_sinks {
         params.push(PtxParam { name: "p_sinks".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
     if req.has_doc_ids {
         params.push(PtxParam { name: "p_q_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_k_doc".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_sq, d_any, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_sq, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_skv, d_any, d_any], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, eq_skv, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     }
 
-    let dk_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(4),
-        dims: [eq_b, eq_skv, hkv_dim, eq_dqk],
-        same_dtype_as_arg: None,
-    };
-    let dv_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(4),
-        dims: [eq_b, eq_skv, hkv_dim, eq_dv],
-        same_dtype_as_arg: None,
-    };
-    let dsinks_spec = FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(1),
-        dims: [eq_hq, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    };
+    let dk_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, eq_dqk, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let dv_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, eq_dv, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let dsinks_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_hq, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let dk_in_idx = arg_specs.len() as u8;
     arg_specs.push(dk_spec);
     let dv_in_idx = arg_specs.len() as u8;
@@ -418,7 +388,7 @@ pub fn emit_qsa_attention_bwd_ptx_with_facts(
         AliasRule { arg_index: dv_in_idx, ret_index: 2, required: true },
     ];
     let mut ret_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dqk], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dqk, d_any], same_dtype_as_arg: Some(0) },
         dk_spec,
         dv_spec,
     ];

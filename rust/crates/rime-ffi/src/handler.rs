@@ -1878,11 +1878,7 @@ mod tests {
             rank: 1,
             dims: dims_ok.as_mut_ptr(),
         };
-        let contract = BufferContract {
-            dtype: BufferDType::Bf16,
-            rank: 1,
-            dims: [256, 0, 0, 0],
-        };
+        let contract = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0, 0] };
         assert!(unsafe { validate_xla_buffer_against_contract(&buf_bf16, &contract, "arg", 1) }.is_ok());
 
         // FP32 weight passed where BF16 is contracted MUST fail.
@@ -1902,7 +1898,7 @@ mod tests {
         let full_buf = BufferContract {
             dtype: BufferDType::Bf16,
             rank: 2,
-            dims: [128, 64, 0, 0],
+            dims: [128, 64, 0, 0, 0],
         };
         let wire = encode_buffer_contracts(&[full_buf], &[full_buf]).unwrap();
         let (dec_a, dec_r) = decode_buffer_contracts(&wire).unwrap();
@@ -1935,8 +1931,8 @@ mod tests {
         let abi_bytes = rime_ptx::codegen::abi::encode_formal_abi(&red_gen.formal_abi).unwrap();
         let abi = decode_formal_abi(&abi_bytes).unwrap();
         assert_eq!(abi, red_gen.formal_abi);
-        let x_c = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [32, 256, 0, 0] };
-        let w_c = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0] };
+        let x_c = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [32, 256, 0, 0, 0] };
+        let w_c = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0, 0] };
         let good_bindings = [
             KernelParamBinding::DeviceArg(0),
             KernelParamBinding::DeviceRet(0),
@@ -1980,7 +1976,7 @@ mod tests {
             &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_f32], &[x_c],
             [32, 1, 1], [256, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
         ).is_err());
-        let w_short = BufferContract { dims: [128, 0, 0, 0], ..w_c };
+        let w_short = BufferContract { dims: [128, 0, 0, 0, 0], ..w_c };
         assert!(validate_stage4_launch_against_abi(
             &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_short], &[x_c],
             [32, 1, 1], [256, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
@@ -2009,9 +2005,9 @@ mod tests {
             swizzle: rime_ptx::codegen::ir::SwizzleMode::B32,
         };
         let fp4_gen = rime_ptx::codegen::gemm::emit_gemm_ptx(&fp4_spec).unwrap();
-        let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0] };
-        let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0] };
-        let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0] };
+        let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0, 0] };
+        let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0, 0] };
+        let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0, 0] };
         let tma_a_buggy = derive_tma_2d_plan(128, 32, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         let tma_b_buggy = derive_tma_2d_plan(64, 32, true, 64, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         let buggy_bindings = [
@@ -2044,15 +2040,15 @@ mod tests {
         ).is_ok());
         // Native F4E2M1Fn[128, 128] (1 logical elem/entry) matches the same 64 B stride TMA;
         // native F4E2M1Fn[128, 64] does NOT match 128 logical K and MUST be rejected.
-        let a_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 128, 0, 0] };
-        let b_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 128, 0, 0] };
+        let a_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 128, 0, 0, 0] };
+        let b_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 128, 0, 0, 0] };
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
             &[a_native_ok, b_native_ok], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_ok());
-        let a_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 64, 0, 0] };
-        let b_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 64, 0, 0] };
+        let a_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 64, 0, 0, 0] };
+        let b_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 64, 0, 0, 0] };
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
             &[a_native_short, b_native_short], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
@@ -2439,13 +2435,13 @@ mod tests {
             arg_specs: vec![FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(1),
-                dims: [d_any, d_any, d_any, d_any],
+                dims: [d_any, d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             }],
             ret_specs: vec![FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(1),
-                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any],
+                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             }],
             allowed_aliases: Vec::new(),
@@ -2500,8 +2496,8 @@ mod tests {
         ])
         .unwrap();
         let contracts_bytes = encode_buffer_contracts(
-            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
-            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0, 0] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0, 0] }],
         )
         .unwrap();
 
