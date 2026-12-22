@@ -1879,14 +1879,13 @@ fn derive_plan_splits_and_ctas(
 pub const fn uses_blackwell_warp_spec(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
-    uses_tma: bool,
+    _uses_tma: bool,
 ) -> bool {
     matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && ((uses_tma
-            && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
-            && !req.uses_clc
-            && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128))
-            || matches!(req.kind, GemmKernelKind::GroupedTgmm))
+        && matches!(
+            req.kind,
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+        )
 }
 
 /// Number of `tcgen05.cp.32x128b.warpx4` scale subtile slots staged per K-step on Blackwell
