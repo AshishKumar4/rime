@@ -1631,7 +1631,7 @@ mod tests {
         let stuck = kernel(32, COPY, ADDED).expect_err("no arrival is left over for the count");
         assert!(stuck.contains("lacks 32 of 32 arrivals"), "{stuck}");
         assert!(kernel(160, COPY, &both(ADDED)).is_err_and(|why| why.contains("lacks 32 of 160 arrivals")));
-        assert!(kernel(128, COPY, &both(NOINC)).is_err_and(|why| why.contains("more than its 128 arrivals")));
+        assert!(kernel(128, COPY, &both(NOINC)).is_err_and(|why| why.contains("before a wait has seen phase 1 end")));
         // The 96 threads that copy nothing may arrive before the others have added theirs.
         let early = kernel(96, COPY, &format!("{ADDED} @%p1 {ARRIVE}")).expect_err("the phase may end first");
         assert!(early.contains("before a cp.async.mbarrier.arrive adds to it"), "{early}");
@@ -1676,32 +1676,41 @@ mod tests {
         assert!(many.contains("counts at most"), "{many}");
     }
 
-    /// Threads that arrive again without having seen the phase end may end it in the place of others.
+    /// Before an arrival in the next phase, a wait has to have seen this one end, by the arriving thread or by one that
+    /// it has synchronized with since.
     #[test]
-    fn an_arrival_comes_after_those_of_the_phase_before() {
-        let kernel = |wait: &str| {
+    fn a_wait_sees_each_phase_end_before_the_next_arrival() {
+        let kernel = |count: u32, arrive: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
                  mov.u32 %r1, 0;
                  mov.f32 %f0, 0f00000000;
                  setp.eq.u32 %p0, %r0, 0;
-                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 128;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
                  bar.sync 0;
-                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
-                 {wait}
-                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 {arrive}
                  mul.wide.u32 %rd1, %r0, 4;
                  add.u64 %rd1, %rd0, %rd1;
                  st.global.f32 [%rd1], %f0;
                  ret;"
             ))
         };
-        let first = "L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0; @!%p1 bra L_FIRST;";
-        assert_eq!(kernel(first), Ok(()));
-        assert_eq!(kernel("bar.sync 0;"), Ok(()));
-        let early = kernel("").expect_err("the first warps arrive twice before the last ones arrive");
-        assert!(early.contains("arrival"), "{early}");
+        const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        const WAIT: &str = "L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0;
+                            @!%p1 bra L_POLL;";
+        assert_eq!(kernel(128, &format!("{ARRIVE} {WAIT} {ARRIVE}")), Ok(()));
+        // One thread waits, and the others know of that.
+        let one_waits = format!("{ARRIVE} setp.ne.u32 %p2, %r0, 0; @%p2 bra L_ON; {WAIT} L_ON: bar.sync 0; {ARRIVE}");
+        assert_eq!(kernel(128, &one_waits), Ok(()));
+        for unseen in [
+            kernel(128, &format!("{ARRIVE} {ARRIVE}")),
+            kernel(128, &format!("{ARRIVE} bar.sync 0; {ARRIVE}")),
+            kernel(1, &format!("@%p0 {ARRIVE} @%p0 {ARRIVE}")),
+        ] {
+            let why = unseen.expect_err("nobody has seen the first phase end");
+            assert!(why.contains("before a wait has seen phase 1 end"), "{why}");
+        }
     }
 
     /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
