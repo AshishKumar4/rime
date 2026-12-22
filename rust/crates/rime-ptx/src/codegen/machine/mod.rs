@@ -27,7 +27,7 @@ mod values;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
-pub(crate) use followers::Run;
+pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
@@ -783,7 +783,8 @@ struct Fills {
 }
 
 impl Warp {
-    fn new(program: &Program<'_>) -> Self {
+    /// One that is to run `program` beside `pages` pages of shared memory.
+    fn new(program: &Program<'_>, pages: usize) -> Self {
         Self {
             regs: Regs::new(program.n_regs),
             pc: [0; LANES],
@@ -823,7 +824,7 @@ impl Warp {
             fills: BTreeMap::new(),
             drained: None,
             store_runs: LaneRuns::default(),
-            open: Vec::new(),
+            open: vec![0; pages],
             recent: [(0, 0, 0, None); RECENT],
         }
     }
@@ -1066,14 +1067,15 @@ enum Went {
 type Step<T> = Result<T, String>;
 
 impl<'a> Machine<'a> {
-    /// Runs the cluster `lead` to completion, and with it all of `others` that do what it does: the first 64
-    /// are considered. Which of those did, a bit each; the rest are still to be run.
+    /// Runs the cluster `lead` to completion, and with it all of `others` that do what it does, of which there are 64
+    /// at most. Which of those did, a bit each; `watch` is told of the rest as soon as they do something else. `None`
+    /// where it turned out that nobody needs the run.
     pub(crate) fn run(
         program: &'a Program<'a>,
         lead: Run<'a>,
-        others: &[Run<'a>],
+        (others, watch): (&[Run<'a>], Watch<'a>),
         coverage: &'a mut Coverage,
-    ) -> Step<u64> {
+    ) -> Step<Option<u64>> {
         let launch = lead.launch;
         let threads: u32 = launch.block.iter().product();
         if !threads.is_multiple_of(LANES as u32) {
@@ -1084,10 +1086,11 @@ impl<'a> Machine<'a> {
         for z in 0..launch.cluster[2] {
             for y in 0..launch.cluster[1] {
                 for x in 0..launch.cluster[0] {
+                    let smem = Shadow::new(launch.smem_bytes.div_ceil(4) as usize);
                     ctas.push(Cta {
                         id: [lead.origin[0] + x, lead.origin[1] + y, lead.origin[2] + z],
-                        warps: (0..warps).map(|_| Warp::new(program)).collect(),
-                        smem: Shadow::new(launch.smem_bytes.div_ceil(4) as usize),
+                        warps: (0..warps).map(|_| Warp::new(program, smem.pages.len())).collect(),
+                        smem,
                         barriers: BTreeMap::new(),
                         tmem: None,
                         cells: Shadow::new(0),
@@ -1110,7 +1113,7 @@ impl<'a> Machine<'a> {
             launch,
             index: lead.index,
             coverage,
-            followers: Followers::new(lead, others, ctas.len() * warps, program.n_regs),
+            followers: Followers::new(lead, (others, watch), ctas.len() * warps, program.n_regs),
             ctas,
             barriers: Vec::new(),
             tickets: Vec::new(),
@@ -1136,10 +1139,13 @@ impl<'a> Machine<'a> {
                 }
                 progress |= machine.release_bars(c)?;
             }
+            if machine.followers.needless() {
+                return Ok(None);
+            }
             if machine.ctas.iter().all(|c| c.warps.iter().all(|w| w.live == 0)) {
                 machine.check_exit()?;
                 machine.finish();
-                return Ok(machine.followers.on);
+                return Ok(Some(machine.followers.on));
             }
             if !progress {
                 return Err(machine.deadlock());
@@ -1286,7 +1292,7 @@ impl<'a> Machine<'a> {
             }
         }
         let mut progress = false;
-        loop {
+        while !self.followers.needless() {
             let warp = &self.ctas[c].warps[w];
             let ready = warp.live & !warp.parked;
             let Some(pc) = lanes(ready).map(|l| warp.pc[l]).min() else {
@@ -1296,6 +1302,7 @@ impl<'a> Machine<'a> {
             let next = lanes(ready & !mask).map(|l| warp.pc[l]).min();
             progress |= self.run_lanes((c, w), mask, pc as usize, next.map_or(usize::MAX, |pc| pc as usize))?;
         }
+        Ok(progress)
     }
 
     /// Runs the lanes `mask` from `pc` for as long as they stay together below `next`, where others wait, and
@@ -1323,7 +1330,7 @@ impl<'a> Machine<'a> {
                 Went::Apart => return Ok(true),
             }
             moved = true;
-            if pc >= next {
+            if pc >= next || op.repeats.is_some() && self.followers.needless() {
                 self.ctas[c].warps[w].jump(mask, pc);
                 return Ok(true);
             }
@@ -1842,24 +1849,22 @@ impl<'a> Machine<'a> {
 
     /// Whether every lane of the warp plainly may read all of page `at` of shared memory.
     fn is_open(&mut self, (c, w): (usize, usize), at: usize) -> bool {
-        let Cta { smem, warps, .. } = &mut self.ctas[c];
-        let (page, open) = (&smem.pages[at], &mut warps[w].open);
-        open.resize(smem.pages.len(), 0);
-        if open[at] == page.version + 1 {
+        let cta = &self.ctas[c];
+        let page = &cta.smem.pages[at];
+        let version = page.version + 1;
+        if cta.warps[w].open[at] == version {
             return true;
         }
-        let page = &self.ctas[c].smem.pages[at];
         let known = page.written(WHOLE) == u64::MAX
             && page.touches(Kind::Write).iter().all(|write| self.seen((c, w), write.class).open);
         if known {
-            let version = page.version;
-            self.ctas[c].warps[w].open[at] = version + 1;
+            self.ctas[c].warps[w].open[at] = version;
         }
         known
     }
 
-    /// Notes that each lane of `mask` reads `bytes` at its place, if all of them plainly may. For lanes that are far
-    /// apart: a page each, or nearly.
+    /// Notes that each lane of `mask` reads `bytes` at its place, and returns whether all of them plainly may. For
+    /// lanes that are far apart: a page each, or nearly. Where one may not, what those before it read is noted.
     fn read_apart(
         &mut self,
         (c, w): (usize, usize),
@@ -1868,23 +1873,22 @@ impl<'a> Machine<'a> {
         bytes: u32,
         access: Access,
     ) -> bool {
-        for lane in lanes(mask) {
-            let Some(span) = self.whole_span(places.at[lane], bytes) else {
+        let count = (bytes as usize).div_ceil(4);
+        lanes(mask).all(|lane| {
+            let at = places.at[lane];
+            // Aligned to its size, it is all in one page.
+            let Some(span) = self.whole_span(at, bytes).filter(|_| count <= PAGE) else {
                 return false;
             };
-            if span.len() > PAGE || !self.is_open((c, w), span.start / PAGE) {
-                return false;
+            let (page, first) = (span.start / PAGE, span.start % PAGE);
+            let open = self.is_open((c, w), page);
+            if open {
+                let words = (u64::MAX >> (PAGE - count)) << first;
+                let page = &mut self.ctas[c].smem.pages[page];
+                page.note_lane(words, bytes_in(at, bytes), lane as u8, access.class, &self.events);
             }
-        }
-        for lane in lanes(mask) {
-            let at = places.at[lane];
-            let (first, count) = (at as usize / 4, (bytes as usize).div_ceil(4));
-            // Aligned to its size, it is all in one page.
-            let words = (u64::MAX >> (PAGE - count)) << (first % PAGE);
-            let page = &mut self.ctas[c].smem.pages[first / PAGE];
-            page.note_lane(words, bytes_in(at, bytes), lane as u8, access.class, &self.events);
-        }
-        true
+            open
+        })
     }
 
     /// The words of `bytes` at `at`, where they are aligned to their size and inside shared memory.
@@ -3628,7 +3632,7 @@ impl<'a> Machine<'a> {
     /// unless no address is known.
     fn part_ways(&mut self, (c, w): (usize, usize), mask: u32, addr: &Addr<u32>) {
         if self.followers.on != 0 && lanes(mask).any(|lane| self.operand((c, w, lane), &addr.base).is_known()) {
-            self.followers.on = 0;
+            self.followers.keep(0);
         }
     }
 
@@ -3709,7 +3713,7 @@ impl<'a> Machine<'a> {
             if words {
                 if is_tensor(ty) {
                     // Nothing expects these to differ (`Program::find_differences`).
-                    self.followers.on = 0;
+                    self.followers.keep(0);
                 }
                 self.followers.load_words(warp, base, mask, &reach, (dst, bytes));
                 at = reach.at.map(Some);

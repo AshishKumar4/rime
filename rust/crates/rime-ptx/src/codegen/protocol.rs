@@ -13,11 +13,12 @@
 //! are right (the families' execution tests do that), or anything about extents whose control flow
 //! no audited launch reaches.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::num::NonZero;
-use std::panic::resume_unwind;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread::{self, ScopedJoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, Scope};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -27,7 +28,7 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, buffer_address,
+    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, Watch, buffer_address,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -451,81 +452,185 @@ struct Planned {
     about: String,
 }
 
-/// Clusters to run, first come first served.
+/// Clusters to run, and the threads that do.
 struct Queue<'r, 'l> {
+    program: &'r Program<'l>,
     runs: &'r [Run<'l>],
     /// Clusters the audit had before these.
     before: usize,
+    /// What threads that join later start from: a coverage of the same launches that saw nothing.
+    blank: Coverage,
+    /// For each cluster, whether it ran, or one that does the same.
+    done: Vec<AtomicBool>,
     left: Mutex<Left>,
+    /// Told when there may be more to run, or nothing.
+    changed: Condvar,
 }
 
 struct Left {
-    /// For each run, whether someone has it or it is done.
-    taken: Vec<bool>,
-    /// The first that failed so far, and why.
+    /// For each cluster, whether a thread runs it, and how many of those that others run it follows so far.
+    led: Vec<bool>,
+    followed: Vec<usize>,
+    /// Those that follow one which others left again and again. They may too, so there is reason to run them.
+    doubted: Vec<bool>,
+    /// The first that failed so far, and why. Nothing after it matters, and what is before it may fail earlier.
     failed: Option<(usize, String)>,
+    /// How many more threads may start, and how many have nothing to do.
+    threads: usize,
+    idle: usize,
+    /// What the threads that are done saw.
+    seen: Vec<Coverage>,
+}
+
+/// The clusters that follow the one a thread runs, a bit of `on` each.
+struct Led<'q, 'r, 'l> {
+    queue: &'q Queue<'r, 'l>,
+    runs: Vec<usize>,
+    on: Cell<u64>,
+    /// Whether some have left.
+    parted: Cell<bool>,
+}
+
+impl Led<'_, '_, '_> {
+    /// Notes in `left` that those of `gone` follow no longer.
+    fn let_go(&self, gone: u64, left: &mut Left) {
+        let gone = gone & self.on.replace(self.on.get() & !gone);
+        let runs = self.runs.iter().enumerate().filter(|(bit, _)| gone >> bit & 1 == 1);
+        runs.for_each(|(_, run)| left.followed[*run] -= 1);
+    }
+
+    /// Notes in `left` that those of `gone` did something else.
+    fn part(&self, gone: u64, left: &mut Left) {
+        self.let_go(gone, left);
+        if self.parted.replace(true) {
+            let runs = self.runs.iter().enumerate().filter(|(bit, _)| self.on.get() >> bit & 1 == 1);
+            runs.for_each(|(_, run)| left.doubted[*run] = true);
+        }
+    }
+}
+
+impl Drop for Led<'_, '_, '_> {
+    /// However the run ends, nobody waits for it any more.
+    fn drop(&mut self) {
+        self.let_go(u64::MAX, &mut self.queue.left());
+        self.queue.changed.notify_all();
+    }
 }
 
 impl<'r, 'l> Queue<'r, 'l> {
-    fn of(runs: &'r [Run<'l>], before: usize) -> Self {
-        Self { runs, before, left: Mutex::new(Left { taken: vec![false; runs.len()], failed: None }) }
-    }
-
     fn left(&self) -> MutexGuard<'_, Left> {
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs all, and notes in `coverage` what they do; the first that fails, if one does. Which threads run which
-    /// clusters changes neither.
-    fn run(self, program: &Program<'_>, coverage: &mut Coverage) -> Option<(usize, String)> {
-        // The first says for how many more it stands, which may be all.
-        self.next(program, coverage);
-        let left = self.left().taken.iter().filter(|taken| !**taken).count();
-        let threads = thread::available_parallelism().map_or(1, NonZero::get).min(left);
-        let seen: Vec<Coverage> = thread::scope(|scope| {
-            let workers: Vec<_> = (1..threads)
-                .map(|_| {
-                    let mut coverage = coverage.apart();
-                    let queue = &self;
-                    scope.spawn(move || {
-                        while queue.next(program, &mut coverage) {}
-                        coverage
-                    })
-                })
-                .collect();
-            while self.next(program, coverage) {}
-            let ended = workers.into_iter().map(ScopedJoinHandle::join);
-            ended.map(|worker| worker.unwrap_or_else(|panic| resume_unwind(panic))).collect()
-        });
-        seen.into_iter().for_each(|other| coverage.add(other));
-        self.left.into_inner().unwrap_or_else(PoisonError::into_inner).failed
+    /// Runs `runs` and notes in `coverage` what they do; the first that fails, if one does. Which thread runs which
+    /// cluster changes neither: of those that do the same the first is always one that runs.
+    fn run(
+        program: &'r Program<'l>,
+        runs: &'r [Run<'l>],
+        before: usize,
+        coverage: &mut Coverage,
+    ) -> Option<(usize, String)> {
+        let left = Left {
+            led: vec![false; runs.len()],
+            followed: vec![0; runs.len()],
+            doubted: vec![false; runs.len()],
+            failed: None,
+            threads: thread::available_parallelism().map_or(1, NonZero::get) - 1,
+            idle: 0,
+            seen: Vec::new(),
+        };
+        let queue = Queue {
+            program,
+            runs,
+            before,
+            blank: coverage.apart(),
+            done: runs.iter().map(|_| AtomicBool::new(false)).collect(),
+            left: Mutex::new(left),
+            changed: Condvar::new(),
+        };
+        thread::scope(|scope| queue.work(scope, coverage));
+        let left = queue.left.into_inner().unwrap_or_else(PoisonError::into_inner);
+        left.seen.into_iter().for_each(|other| coverage.add(other));
+        left.failed
     }
 
-    /// Runs the first cluster that nobody has, and with it those that do the same; whether there was one.
-    fn next(&self, program: &Program<'_>, coverage: &mut Coverage) -> bool {
-        let mut left = self.left();
-        // Nothing after a failure matters. What is before it may fail earlier.
+    /// The clusters that nobody runs and that no other stands for yet.
+    fn open<'q>(&'q self, left: &'q Left) -> impl Iterator<Item = usize> + 'q {
         let end = left.failed.as_ref().map_or(self.runs.len(), |(run, _)| *run);
-        let Some(first) = left.taken[..end].iter().position(|taken| !taken) else {
-            return false;
-        };
-        left.taken[first] = true;
-        let others: Vec<usize> = (first + 1..self.runs.len()).filter(|run| !left.taken[*run]).collect();
+        (0..end).filter(|run| !left.led[*run] && !self.done[*run].load(Ordering::Relaxed))
+    }
+
+    /// Those of them worth running now, the most promising first: those that follow none, then those that may stop.
+    fn worthwhile<'q>(&'q self, left: &'q Left) -> impl Iterator<Item = usize> + 'q {
+        let follows = move |run: &usize| left.followed[*run] > 0;
+        let alone = self.open(left).filter(move |run| !follows(run));
+        alone.chain(self.open(left).filter(move |run| follows(run) && left.doubted[*run]))
+    }
+
+    /// Starts a thread for each cluster worth running, as far as there are any.
+    fn start<'scope, 'env: 'scope>(&'env self, scope: &'scope Scope<'scope, 'env>, mut left: MutexGuard<'_, Left>) {
+        let more = self.worthwhile(&left).count().saturating_sub(left.idle).min(left.threads);
+        left.threads -= more;
         drop(left);
-        let followers: Vec<Run<'_>> = others.iter().map(|run| self.runs[*run]).collect();
-        coverage.pipelines.start(self.before + first);
-        let same = Machine::run(program, self.runs[first], &followers, coverage);
-        let mut left = self.left();
-        match same {
-            Ok(same) => {
-                for (bit, run) in others.into_iter().take(u64::BITS as usize).enumerate() {
-                    left.taken[run] |= same >> bit & 1 == 1;
+        self.changed.notify_all();
+        for _ in 0..more {
+            scope.spawn(move || {
+                let mut coverage = self.blank.apart();
+                self.work(scope, &mut coverage);
+                self.left().seen.push(coverage);
+            });
+        }
+    }
+
+    /// Runs clusters until none is left, each with those that do the same.
+    fn work<'scope, 'env: 'scope>(&'env self, scope: &'scope Scope<'scope, 'env>, coverage: &mut Coverage) {
+        loop {
+            let mut left = self.left();
+            let first = loop {
+                if let Some(first) = self.worthwhile(&left).next() {
+                    break first;
+                }
+                if self.open(&left).next().is_none() {
+                    return;
+                }
+                left.idle += 1;
+                left = self.changed.wait(left).unwrap_or_else(PoisonError::into_inner);
+                left.idle -= 1;
+            };
+            left.led[first] = true;
+            let others: Vec<usize> =
+                self.open(&left).filter(|run| *run > first).take(u64::BITS as usize).collect();
+            for run in &others {
+                left.followed[*run] += 1;
+                left.doubted[*run] = false;
+            }
+            let on = others.iter().fold(0, |all, _| all << 1 | 1);
+            let led = Led { queue: self, runs: others, on: Cell::new(on), parted: Cell::new(false) };
+            self.start(scope, left);
+
+            let followers: Vec<Run<'_>> = led.runs.iter().map(|run| self.runs[*run]).collect();
+            let let_go = |gone: u64| {
+                let mut left = self.left();
+                led.part(gone, &mut left);
+                self.start(scope, left);
+            };
+            coverage.pipelines.start(self.before + first);
+            let watch = Watch { left: &let_go, needless: &self.done[first] };
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage) {
+                Ok(Some(same)) => {
+                    let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
+                    same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));
+                    self.done[first].store(true, Ordering::Relaxed);
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    let mut left = self.left();
+                    if left.failed.as_ref().is_none_or(|(run, _)| first < *run) {
+                        left.failed = Some((first, why));
+                    }
                 }
             }
-            Err(why) if left.failed.as_ref().is_none_or(|(run, _)| first < *run) => left.failed = Some((first, why)),
-            Err(_) => {}
         }
-        true
     }
 }
 
@@ -686,7 +791,7 @@ impl Audit<'_> {
             let mut clusters = origins.iter().map(|&origin| Run { launch, index, origin });
             runs.extend(clusters.next().into_iter().chain(steals).chain(clusters));
         }
-        let failed = Queue::of(&runs, self.clusters).run(self.program, &mut self.coverage);
+        let failed = Queue::run(self.program, &runs, self.clusters, &mut self.coverage);
         self.clusters += runs.len();
         // Launches are judged in their order, whichever ended first.
         for (index, plan) in planned.iter().enumerate() {

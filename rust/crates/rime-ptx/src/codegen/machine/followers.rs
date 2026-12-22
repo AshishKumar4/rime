@@ -11,6 +11,8 @@
 //! would decide anything otherwise, or whose access the leader's does not vouch for, leaves. Nothing is
 //! concluded about it: it has to be run itself.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::values::{ALL_LANES, LANES, Out, Regs, Val, eval_val, lanes};
 use super::{Coverage, Launch, ParamValue};
 use crate::codegen::inst::ScalarOp;
@@ -24,6 +26,15 @@ pub(crate) struct Run<'a> {
     pub(crate) index: usize,
     /// Its first CTA.
     pub(crate) origin: [u32; 3],
+}
+
+/// How a run and those who wait for it hear of each other.
+#[derive(Clone, Copy)]
+pub(crate) struct Watch<'a> {
+    /// Told of the followers that leave, a bit each, as they do.
+    pub(crate) left: &'a dyn Fn(u64),
+    /// Set once nobody needs the run any more.
+    pub(crate) needless: &'a AtomicBool,
 }
 
 impl Run<'_> {
@@ -67,6 +78,7 @@ pub(super) struct Followers<'a> {
     runs: Vec<Run<'a>>,
     /// Those that have done all the leader has, a bit each.
     pub(super) on: u64,
+    watch: Watch<'a>,
     regs: usize,
     warps: usize,
     /// Per warp and register, the lanes whose difference `by` holds; what the others hold is lost. 0 where no
@@ -91,13 +103,23 @@ fn each(mut on: u64) -> impl Iterator<Item = usize> {
 
 impl<'a> Followers<'a> {
     /// Of the first 64 of `runs`, those that can follow `lead` through `warps` warps of `regs` registers.
-    pub(super) fn new(lead: Run<'a>, runs: &[Run<'a>], warps: usize, regs: usize) -> Self {
+    pub(super) fn new(
+        lead: Run<'a>,
+        (runs, watch): (&[Run<'a>], Watch<'a>),
+        warps: usize,
+        regs: usize,
+    ) -> Self {
         let runs = runs[..runs.len().min(u64::BITS as usize)].to_vec();
         let on = runs.iter().rev().fold(0, |on, run| on << 1 | u64::from(lead.admits(run)));
+        let others = runs.iter().fold(0, |all, _| all << 1 | 1) & !on;
+        if others != 0 {
+            (watch.left)(others);
+        }
         let count = if on == 0 { 0 } else { runs.len() };
         Self {
             lead,
             on,
+            watch,
             regs,
             warps,
             known: vec![0; if on == 0 { 0 } else { warps * regs }],
@@ -116,8 +138,22 @@ impl<'a> Followers<'a> {
         &self.by[slot * self.new.len()..][..self.new.len()]
     }
 
+    /// Whether nobody needs the run any more.
+    pub(super) fn needless(&self) -> bool {
+        self.watch.needless.load(Ordering::Relaxed)
+    }
+
     fn leave(&mut self, run: usize) {
-        self.on &= !(1 << run);
+        self.keep(!(1 << run));
+    }
+
+    /// Of the followers, those not among `on` leave.
+    pub(super) fn keep(&mut self, on: u64) {
+        let gone = self.on & !on;
+        if gone != 0 {
+            self.on &= on;
+            (self.watch.left)(gone);
+        }
     }
 
     /// Sets a register that every warp holds from the start to `of` each cluster.
@@ -167,11 +203,11 @@ impl<'a> Followers<'a> {
             return;
         }
         if mask & !known != 0 {
-            self.on = 0;
+            self.keep(0);
             return;
         }
         let differ = self.differences(slot).iter().enumerate().filter(|(_, by)| **by != 0);
-        self.on &= !differ.fold(0, |all, (run, _)| all | 1 << run);
+        self.keep(!differ.fold(0, |all, (run, _)| all | 1 << run));
     }
 
     /// How far follower `run`'s `reg` is from the leader's.
@@ -211,7 +247,7 @@ impl<'a> Followers<'a> {
             return self.same(warp, dst, mask);
         }
         if srcs.iter().any(|src| self.lost(warp, *src, mask)) {
-            self.on = 0;
+            self.keep(0);
             return;
         }
         let linear = self.linear(warp, regs, op, srcs, mask);
@@ -339,7 +375,7 @@ impl<'a> Followers<'a> {
             return;
         }
         if self.lost(warp, base, mask) {
-            self.on = 0;
+            self.keep(0);
             return;
         }
         for run in each(self.on) {
