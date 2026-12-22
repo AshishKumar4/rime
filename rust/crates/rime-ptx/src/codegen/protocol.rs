@@ -1595,7 +1595,7 @@ mod tests {
         const NOINC: &str = "@!%p1 cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r1];";
         const ADDED: &str = "@!%p1 cp.async.mbarrier.arrive.shared::cta.b64 [%r1];";
         const ARRIVE: &str = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
-        // The first 32 threads fill 16 bytes each, and all read what another of them filled.
+        // The first 32 threads fill 16 bytes each, and the others read them.
         let kernel = |count: u32, fill: &str, arrive: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
@@ -1614,9 +1614,8 @@ mod tests {
                  {arrive}
                  L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
                  @!%p2 bra L_POLL;
-                 add.u32 %r3, %r2, 16;
-                 and.b32 %r3, %r3, 511;
-                 ld.shared.f32 %f1, [%r3];
+                 and.b32 %r3, %r2, 511;
+                 @%p1 ld.shared.f32 %f1, [%r3];
                  mul.wide.u32 %rd3, %r0, 4;
                  add.u64 %rd3, %rd0, %rd3;
                  st.global.f32 [%rd3], %f0;
