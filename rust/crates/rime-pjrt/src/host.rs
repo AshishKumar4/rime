@@ -31,13 +31,13 @@ impl Memory for HostMemory {
         self.0.read().unwrap_or_else(PoisonError::into_inner).len()
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<(), Error> {
+    fn write(&self, bytes: &[u8]) -> Result<Event, Error> {
         let mut memory = self.0.write().unwrap_or_else(PoisonError::into_inner);
         if memory.len() != bytes.len() {
             return Err(Error::internal(format!("{} bytes for a buffer of {}", bytes.len(), memory.len())));
         }
         memory.copy_from_slice(bytes);
-        Ok(())
+        Ok(Event::over(Ok(())))
     }
 
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
@@ -149,7 +149,7 @@ impl Loaded for HostProgram {
                 match &places[*tensor] {
                     Place::Constant(_) => return Err(Error::internal("a program writes to a constant")),
                     Place::Workspace(at) => workspace[*at..][..bytes.len()].copy_from_slice(&bytes),
-                    Place::Buffer(memory) => memory.write(&bytes)?,
+                    Place::Buffer(memory) => memory.write(&bytes)?.wait()?,
                 }
             }
             for next in &waiting[op] {

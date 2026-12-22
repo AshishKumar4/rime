@@ -84,5 +84,6 @@ jobs:
           target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           export NVGPU_LEAN_GPU=b200
           . "$RUNNER_TEMP/nvgpu-lean/env.sh"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py

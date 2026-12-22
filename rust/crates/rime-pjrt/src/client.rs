@@ -33,8 +33,9 @@ pub trait Memory: Send + Sync {
         self.len() == 0
     }
 
-    /// Replaces all of them once all work on them so far is done.
-    fn write(&self, bytes: &[u8]) -> Result<(), Error>;
+    /// Replaces all of them, once all work on them so far is done. The event returned is over when they are there.
+    /// `bytes` are not needed after this.
+    fn write(&self, bytes: &[u8]) -> Result<Event, Error>;
 
     /// Reads the bytes from `at` on. What writes them is done.
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error>;
@@ -90,16 +91,21 @@ impl Event {
 
     /// Ends it and calls everyone who asked to be. Whether it was not over before.
     pub fn set(&self, outcome: Result<(), Error>) -> bool {
+        self.end(outcome).map(|call| call()).is_some()
+    }
+
+    /// Ends it, and returns what calls everyone who asked to be. They may wait for other events, so whoever ends those
+    /// leaves the calls to someone else. `None` if it was over before.
+    pub fn end(&self, outcome: Result<(), Error>) -> Option<impl FnOnce() + Send + use<>> {
         let mut state = lock(&self.0.state);
         if state.outcome.is_some() {
-            return false;
+            return None;
         }
         state.outcome = Some(outcome.clone());
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
         self.0.over.notify_all();
-        callbacks.into_iter().for_each(|callback| callback(outcome.clone()));
-        true
+        Some(move || callbacks.into_iter().for_each(|callback| callback(outcome.clone())))
     }
 
     /// How it ended, if it did.
@@ -195,8 +201,8 @@ impl Buffer {
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
         let memory = backend.allocate(device, bytes.len())?;
-        memory.write(bytes)?;
-        Ok(Self::new(backend, shape, device, memory, Event::over(Ok(()))))
+        let ready = memory.write(bytes)?;
+        Ok(Self::new(backend, shape, device, memory, ready))
     }
 
     /// Whether `client` made it.
@@ -344,12 +350,14 @@ impl Executable {
             held.insert(place(nth), memory.ok_or_else(deleted)?);
         }
         let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
+        let mut after: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
         for nth in kept {
             let mut bytes = crate::eval::zeroed(memory[nth].len())?;
             memory[nth].read(0, &mut bytes)?;
             memory[nth] = self.backend.allocate(self.device, bytes.len())?;
-            memory[nth].write(&bytes)?;
+            after.push(memory[nth].write(&bytes)?);
         }
+        after.retain(|event| event.outcome().is_none_or(|over| over.is_err()));
         let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; self.compiled.outputs.len()];
         for (alias, memory) in aliases.iter().zip(&memory) {
             alias.iter().for_each(|result| over[*result] = Some(Arc::clone(memory)));
@@ -358,8 +366,6 @@ impl Executable {
         for (over, shape) in over.into_iter().zip(self.compiled.results()) {
             results.push(over.map_or_else(|| self.backend.allocate(self.device, shape.bytes()), Ok)?);
         }
-        let ready = args.iter().map(|arg| &arg.ready);
-        let after: Vec<Event> = ready.filter(|ready| ready.outcome().is_none_or(|over| over.is_err())).cloned().collect();
         // Whatever comes of the run, there is no telling what they hold after it.
         taking.iter_mut().for_each(|memory| drop(memory.take()));
         let ready = loaded.run(&memory, &results, &after)?;

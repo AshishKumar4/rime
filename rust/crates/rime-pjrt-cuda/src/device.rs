@@ -1,12 +1,13 @@
 //! CUDA devices as what a PJRT client runs programs on.
 //!
 //! All programs of a device go on one stream, in the order they are started, so each finds what earlier ones wrote
-//! without waiting for it here. A thread of the device's own waits for each to end and says so. Memory is read on a
-//! second stream, which waits for nothing but what it reads.
+//! without waiting for it here. So does what the host writes. A thread of the device's own waits for each to end and
+//! says so ([`Ends`]). Memory is read on a second stream, which waits for nothing but what it reads.
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rime_pjrt::client::{Event, Loaded, Memory};
@@ -14,7 +15,7 @@ use rime_pjrt::compile::{Action, Compiled, Target};
 use rime_pjrt::kernel::Kernel;
 use rime_pjrt::{Backend, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
-use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Marker, RuntimeError, Scalar, Step, Stream, Tensor};
+use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
 use rime_runtime::{Kernel as LoadedKernel, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
@@ -44,31 +45,64 @@ struct Device {
     gpu: Gpu,
     /// What it is called.
     kind: String,
-    work: Mutex<Stream>,
+    work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
-    /// Marks behind programs, for the device's thread to wait at, and the events that say they ended.
-    ends: Sender<(Marker, Event)>,
+    ends: Ends,
 }
 
-fn say_when_over(ends: &Receiver<(Marker, Event)>) {
-    for (marker, event) in ends {
-        event.set(marker.wait().map_err(failed));
+/// Waits for work that ends in the order it is added, and says when each does.
+struct Ends(Sender<(Wait, Event)>);
+
+type Wait = Box<dyn FnOnce() -> Result<(), Error> + Send>;
+
+impl Ends {
+    /// Its threads end once it is gone and all is said.
+    fn new(ordinal: usize) -> Result<Self, RuntimeError> {
+        let (ends, waiting) = channel::<(Wait, Event)>();
+        let (calls, called) = channel();
+        let wait = move || {
+            for (wait, event) in waiting {
+                // Whoever is called may wait for what ends next, so that is another thread's to do. It is there for as
+                // long as this one.
+                event.end(wait()).into_iter().for_each(|call| drop(calls.send(call)));
+            }
+        };
+        let call = move || called.into_iter().for_each(|call| call());
+        Builder::new().name(format!("rime-ends:{ordinal}")).spawn(wait).map_err(RuntimeError::Thread)?;
+        Builder::new().name(format!("rime-calls:{ordinal}")).spawn(call).map_err(RuntimeError::Thread)?;
+        Ok(Self(ends))
+    }
+
+    /// The event that is over once `wait` returns.
+    fn add(&self, wait: impl FnOnce() -> Result<(), Error> + Send + 'static) -> Result<Event, Error> {
+        let event = Event::default();
+        let sent = self.0.send((Box::new(wait), event.clone()));
+        sent.map_err(|_| Error::internal("the device's thread has ended"))?;
+        Ok(event)
     }
 }
 
 impl Device {
     fn open(ordinal: usize) -> Result<Self, RuntimeError> {
         let gpu = Gpu::open(ordinal)?;
-        let (ends, waiting) = channel();
-        // It ends with the last who can send it something to wait for.
-        let thread = std::thread::Builder::new().name(format!("rime-pjrt-cuda:{ordinal}"));
-        thread.spawn(move || say_when_over(&waiting)).map_err(RuntimeError::Thread)?;
         Ok(Self {
             kind: gpu.context().device_name()?,
-            work: Mutex::new(gpu.stream()?),
+            work: Arc::new(Mutex::new(gpu.stream()?)),
             reads: Mutex::new(gpu.stream()?),
-            ends,
+            ends: Ends::new(ordinal)?,
             gpu,
+        })
+    }
+
+    /// The event that is over once all that was put on `work`, which is this device's, has ended, and nothing holds the
+    /// memory it used on its behalf. It fails where one of `after` does, which are events of this device from before.
+    fn end_of(&self, work: &mut Stream, after: &[Event]) -> Result<Event, Error> {
+        let marker = work.mark().map_err(failed)?;
+        let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
+        self.ends.add(move || {
+            let ended = marker.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
+            // All of them are over by now.
+            after.iter().try_for_each(Event::wait).and(ended)
         })
     }
 
@@ -143,7 +177,7 @@ impl Backend for Cuda {
         // CUDA has no memory of no bytes.
         let tensor = (bytes > 0).then(|| device.gpu.zeros(&mut lock(&device.work), BufferDType::U8, &[bytes as u64]));
         let tensor = tensor.transpose().map_err(failed)?;
-        Ok(Arc::new(CudaMemory { tensor, device, written: Mutex::new(None) }))
+        Ok(Arc::new(CudaMemory { tensor, device }))
     }
 
     fn load(&self, compiled: Arc<Compiled>, device: i64) -> Result<Arc<dyn Loaded>, Error> {
@@ -156,8 +190,6 @@ struct CudaMemory {
     /// `None` where it is no bytes.
     tensor: Option<Tensor>,
     device: Arc<Device>,
-    /// Behind the last write from the host.
-    written: Mutex<Option<Marker>>,
 }
 
 impl Memory for CudaMemory {
@@ -165,23 +197,19 @@ impl Memory for CudaMemory {
         self.tensor.as_ref().map_or(0, |tensor| tensor.storage().len_bytes())
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<(), Error> {
-        if let Some(tensor) = &self.tensor {
-            let mut work = lock(&self.device.work);
-            tensor.write(&mut work, bytes).map_err(failed)?;
-            *lock(&self.written) = Some(work.mark().map_err(failed)?);
-        }
-        Ok(())
+    fn write(&self, bytes: &[u8]) -> Result<Event, Error> {
+        let Some(tensor) = &self.tensor else {
+            return Ok(Event::over(Ok(())));
+        };
+        let mut work = lock(&self.device.work);
+        tensor.write(&mut work, bytes).map_err(failed)?;
+        self.device.end_of(&mut work, &[])
     }
 
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
         let Some(tensor) = &self.tensor else {
             return Ok(());
         };
-        if let Some(written) = &*lock(&self.written) {
-            written.wait().map_err(failed)?;
-        }
-        lock(&self.device.work).release_finished().map_err(failed)?;
         let bytes: Vec<u8> = tensor.to_host(&mut lock(&self.device.reads)).map_err(failed)?;
         let part = bytes.get(at..).and_then(|rest| rest.get(..into.len()));
         into.copy_from_slice(part.ok_or_else(|| Error::internal("a read past the end of a buffer"))?);
@@ -211,7 +239,8 @@ enum Given {
 
 impl CudaProgram {
     fn load(compiled: &Compiled, device: Arc<Device>) -> Result<Self, Error> {
-        let mut work = lock(&device.work);
+        // Not the stream programs run on, which nothing is to wait for as long as this takes.
+        let mut stream = device.gpu.stream().map_err(failed)?;
         let mut step = Step::new();
         let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
         let bytes = |tensor: usize| compiled.tensors[tensor].shape.bytes() as u64;
@@ -227,13 +256,14 @@ impl CudaProgram {
         }
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
             if let Some(content) = compiled.tensors[tensor].content()? {
-                let constant = device.gpu.from_host(&mut work, BufferDType::U8, &[bytes(tensor)], &content);
+                let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
             } else if value.is_none() {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
         }
-        let mut loaded: HashMap<&str, LoadedKernel> = HashMap::new();
+        // By their ABIs, which hold a digest of the code. Kernels that do different things may have one symbol.
+        let mut loaded: HashMap<_, LoadedKernel> = HashMap::new();
         let mut code_bytes = 0;
         for operation in &compiled.steps {
             let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
@@ -245,12 +275,12 @@ impl CudaProgram {
                     }
                 }
                 Action::Launch(kernel) => {
-                    let symbol = kernel.code.kernel.symbol.as_str();
-                    if !loaded.contains_key(symbol) {
+                    let abi = &kernel.code.kernel.formal_abi;
+                    if !loaded.contains_key(abi) {
                         code_bytes += kernel.code.kernel.ptx_text.len();
-                        loaded.insert(symbol, load_kernel(&device.gpu, kernel)?);
+                        loaded.insert(abi, load_kernel(&device.gpu, kernel)?);
                     }
-                    launch(&mut step, &loaded[symbol], kernel, &reads, &writes).map_err(failed)?;
+                    launch(&mut step, &loaded[abi], kernel, &reads, &writes).map_err(failed)?;
                 }
                 Action::Define(_) => {
                     return Err(Error::internal("the program has an operation without a kernel"));
@@ -258,11 +288,12 @@ impl CudaProgram {
             }
         }
         let graph = if compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0)) {
-            Some(Mutex::new(device.gpu.compile(&mut work, step).map_err(failed)?))
+            Some(Mutex::new(device.gpu.compile(&mut stream, step).map_err(failed)?))
         } else {
             None
         };
-        drop(work);
+        // Its constants and workspace are then there for the other stream.
+        stream.synchronize().map_err(failed)?;
         Ok(Self { device, graph, given, code_bytes })
     }
 }
@@ -301,12 +332,12 @@ impl Loaded for CudaProgram {
         outputs: &[Arc<dyn Memory>],
         after: &[Event],
     ) -> Result<Event, Error> {
-        // What is still running is on the same stream, ahead of this.
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
+        // What is still running is on the same stream, ahead of this.
         let Some(graph) = &self.graph else {
-            return Ok(Event::over(Ok(())));
+            return self.device.end_of(&mut lock(&self.device.work), after);
         };
         let mut arguments = Vec::with_capacity(self.given.len());
         for given in &self.given {
@@ -322,15 +353,47 @@ impl Loaded for CudaProgram {
         let mut graph = lock(graph);
         let mut work = lock(&self.device.work);
         work.replay_with(&mut graph, &arguments).map_err(failed)?;
-        let marker = work.mark().map_err(failed)?;
-        let over = Event::default();
-        // In the order they were started, which is the order they end in.
-        let sent = self.device.ends.send((marker, over.clone()));
-        sent.map_err(|_| Error::internal("the device's thread has ended"))?;
-        Ok(over)
+        self.device.end_of(&mut work, after)
     }
 
     fn code_bytes(&self) -> usize {
         self.code_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On whichever device the process sees. Another stream is refused memory that this one still holds.
+    #[test]
+    fn what_has_ended_holds_no_memory() {
+        let cuda = Cuda::open().expect("a device");
+        let device = &cuda.devices[0];
+        let memory = cuda.allocate(0, 4).expect("memory");
+        memory.write(&[1; 4]).expect("an event").wait().expect("a write");
+        let tensor = memory.as_any().downcast_ref::<CudaMemory>().and_then(|memory| memory.tensor.as_ref());
+        let mut other = device.gpu.stream().expect("a stream");
+        tensor.expect("a tensor").write(&mut other, &[2u8; 4]).expect("nothing holds it");
+        other.synchronize().expect("a write");
+        let mut bytes = [0; 4];
+        memory.read(0, &mut bytes).expect("its bytes");
+        assert_eq!(bytes, [2; 4]);
+    }
+
+    /// Whoever is called when one program ends may wait for the next.
+    #[test]
+    fn a_callback_waits_for_what_ends_later() {
+        let ends = Ends::new(0).expect("threads");
+        let (let_go, held) = channel();
+        let first = ends.add(move || held.recv().map_err(|_| Error::internal("let go of too early"))).expect("an event");
+        let second = ends.add(|| Err(Error::internal("lost"))).expect("an event");
+        let (tell, told) = channel();
+        let next = second.clone();
+        first.on_over(move |outcome| drop(tell.send((outcome, next.wait()))));
+        assert!(first.outcome().is_none());
+        let_go.send(()).expect("the thread waits for this");
+        assert_eq!(told.recv(), Ok((Ok(()), Err(Error::internal("lost")))));
+        assert_eq!(second.wait(), Err(Error::internal("lost")));
     }
 }

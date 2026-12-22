@@ -74,6 +74,20 @@ y, wanted = normed(x)
 near(square, wanted, 1e-5)
 near(result, y @ right.T.astype(np.float64), 0.5)
 
+# Kernels that differ only in what they add to the weight are not taken for one.
+def chain(x, w, offset):
+    def define(x, w, **_):
+        scale = lax.rsqrt(jnp.mean(x.astype(jnp.float32) ** 2, axis=-1) + 1e-6)
+        return (x * scale[:, None] * (w + int(offset))).astype(x.dtype)
+
+    options = dict(reduce="rmsnorm", has_weight=True, weight_offset=offset, eps=1e-6)
+    return lax.composite(define, "rime.row_chain", version=1)(x, w, **options)
+
+
+without, offset = jax.jit(lambda x, w: (chain(x, w, False), chain(x, w, True)))(np.ones((M, K), BF16), np.zeros(K, BF16))
+near(without, 0)
+near(offset, 1)
+
 # A donated argument's memory takes the result, and what a program is given stays what it was.
 again = jax.jit(lambda x: rmsnorm(x)[0], donate_argnums=0)
 kept = jax.device_put(x)
