@@ -39,6 +39,13 @@ private theorem u32_saturating_add_val (x y : U32) :
   have hm : U32.max = 2 ^ 32 - 1 := by rw [U32.max_eq]; decide
   exact Nat.mod_eq_of_lt (by omega)
 
+private theorem u64_saturating_add_val (x y : U64) :
+    (core.num.U64.saturating_add x y).val = min U64.max (x.val + y.val) := by
+  simp only [core.num.U64.saturating_add, UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat,
+    UScalar.max_UScalarTy_U64_eq, UScalarTy.U64_numBits_eq]
+  have hm : U64.max = 2 ^ 64 - 1 := by rw [U64.max_eq]; decide
+  exact Nat.mod_eq_of_lt (by omega)
+
 private theorem u64_checked_mul_some {a b r : U64} (h : U64.checked_mul a b = some r) :
     r.val = a.val * b.val := by
   have hs := U64.checked_mul_bv_spec a b
@@ -1123,16 +1130,112 @@ theorem staged_address_injective
       rw [hc_div, hc_rem] at h1d
       omega)⟩
 
-/-- `wavefronts` never panics for any slice of length `≤ Usize.max - 32` and width; accepts iff
-`width` is a 4-byte multiple in `4..=128`, returning `0` on an empty slice and `≥ 1` on a non-empty
-slice. -/
+/-- Counting the words of a phase never panics, and finds at least one pass where there is a word, and never more
+passes than words. -/
+@[step]
+private theorem phase_passes_spec (words : Array Std.U64 64#usize) (count : Std.Usize)
+    (hcount : count.val ≤ 64) :
+    plan.phase_passes words count ⦃ passes =>
+      passes.val ≤ count.val ∧ (count.val > 0 → passes.val ≥ 1) ⦄ := by
+  unfold plan.phase_passes plan.phase_passes_loop0
+  dsimp only
+  apply loop.spec_decr_nat
+    (fun (st : Array Std.U32 32#usize × Std.U32 × Std.Usize) => count.val - st.2.2.val)
+    (fun st => st.2.2.val ≤ count.val ∧ (∀ b < 32, (st.1.val[b]!).val ≤ st.2.2.val) ∧
+      st.2.1.val ≤ st.2.2.val ∧ (st.2.2.val > 0 → st.2.1.val ≥ 1))
+  · rintro ⟨of_bank, passes, i⟩ ⟨hi, hbank, hle, hpos⟩
+    dsimp only at hi hbank hle hpos ⊢
+    unfold plan.phase_passes_loop0.body
+    split
+    · rename_i hlt
+      have hlt' : i.val < count.val := by scalar_tac
+      step as ⟨word, _⟩
+      simp only [lift, bind_ok]
+      -- Whether the word is among those before it.
+      unfold plan.phase_passes_loop0_loop0
+      apply WP.spec_bind
+        (loop.spec_decr_nat
+          (fun (st : Bool × Std.Usize) => i.val - st.2.val)
+          (fun st => st.2.val ≤ i.val ∧ (st.1 = true → i.val ≥ 1))
+          (fun again => again = true → i.val ≥ 1) _ _
+          (by
+            rintro ⟨again, j⟩ ⟨hj, hagain⟩
+            dsimp only at hj hagain ⊢
+            unfold plan.phase_passes_loop0_loop0.body
+            cases again with
+            | true => simp only [↓reduceIte, WP.spec_ok]; exact fun _ => hagain rfl
+            | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte]
+              split
+              · rename_i hjlt
+                have hjlt' : j.val < i.val := by scalar_tac
+                step as ⟨other, _⟩
+                split
+                · step as ⟨j1, hj1⟩; exact ⟨by omega, fun _ => by omega, by omega⟩
+                · step as ⟨j1, hj1⟩; exact ⟨by omega, by simp, by omega⟩
+              · simp only [WP.spec_ok]; simp)
+          ⟨Nat.zero_le _, by simp⟩)
+      intro again hagain
+      cases again with
+      | true =>
+        simp only [↓reduceIte]
+        step as ⟨i1, hi1⟩
+        have hpos' := hpos (hagain rfl)
+        exact ⟨by omega, fun b hb => by have := hbank b hb; omega, by omega, fun _ => hpos', by omega⟩
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨bk, hbk⟩
+        have hbk_lt : bk.val < 32 := by
+          rw [hbk]; exact Nat.mod_lt _ (by decide)
+        have hbk_u : (UScalar.cast .Usize bk).val = bk.val :=
+          cast_usize_val bk (le_trans (by omega) (le_trans (by rw [U32.max_eq]; decide : 32 ≤ U32.max) u32_le_usize))
+        step as ⟨had, hhad⟩
+        have hhad_le : had.val ≤ i.val := by
+          have hget := hbank bk.val hbk_lt
+          have heq : had = of_bank.val[bk.val]! := by
+            conv_rhs => rw [← hbk_u]
+            rw [hhad, getElem!_pos of_bank.val (UScalar.cast .Usize bk).val (by rw [of_bank.property]; scalar_tac)]
+          rw [heq]; exact hget
+        step as ⟨more, hmore⟩
+        step as ⟨now, hnow⟩
+        have hnow_le : ∀ b < 32, (now.val[b]!).val ≤ i.val + 1 := by
+          intro b hb
+          rw [hnow, array_get!_set of_bank (UScalar.cast .Usize bk) more b
+            (by change _ < of_bank.val.length; rw [of_bank.property]; scalar_tac), hbk_u]
+          split_ifs
+          · omega
+          · have := hbank b hb; omega
+        split
+        · step as ⟨i1, hi1⟩
+          exact ⟨by omega, fun b hb => by have := hnow_le b hb; omega, by omega, fun _ => by omega, by omega⟩
+        · rename_i hnot
+          have hnot' : more.val ≤ passes.val := by scalar_tac
+          step as ⟨i1, hi1⟩
+          exact ⟨by omega, fun b hb => by have := hnow_le b hb; omega, by omega, fun _ => by omega, by omega⟩
+    · simp only [WP.spec_ok]
+      have hend : i.val = count.val := by scalar_tac
+      exact ⟨by omega, fun h => hpos (by omega)⟩
+  · refine ⟨Nat.zero_le _, fun b hb => ?_, Nat.le_refl _, fun h => absurd h (Nat.lt_irrefl _)⟩
+    dsimp only
+    have hrep : (Array.repeat 32#usize 0#u32).val = List.replicate 32 0#u32 := rfl
+    rw [hrep, getElem!_pos (List.replicate 32 0#u32) b (by simp; omega), List.getElem_replicate]
+    exact Nat.zero_le _
+
+set_option maxRecDepth 4096 in
+/-- The lanes of a phase touch 64 words at most, wherever each starts. -/
+private theorem phase_words_le :
+    ∀ width < 129, 0 < width → min (128 / width) 32 * ((width + 2) / 4 + 1) ≤ 64 := by decide
+
+/-- `wavefronts` never panics for any slice of length `≤ Usize.max - 32` and width, so the 64 words it keeps of a
+phase are always enough; accepts iff `width` is in `1..=128`, returning `0` on an empty slice and `≥ 1` on a
+non-empty slice. -/
 theorem wavefronts_spec (addresses : Slice Std.U64) (width : Std.U64)
     (hfit : addresses.length + 32 ≤ Usize.max) :
     plan.wavefronts addresses width ⦃ r =>
       match r with
-      | .Err _ => width.val = 0 ∨ width.val % 4 ≠ 0 ∨ width.val > 128
+      | .Err _ => width.val = 0 ∨ width.val > 128
       | .Ok passes =>
-        width.val > 0 ∧ width.val % 4 = 0 ∧ width.val ≤ 128 ∧
+        width.val > 0 ∧ width.val ≤ 128 ∧
         (addresses.length = 0 → passes.val = 0) ∧
         (addresses.length > 0 → passes.val ≥ 1) ⦄ := by
   unfold plan.wavefronts
@@ -1141,235 +1244,147 @@ theorem wavefronts_spec (addresses : Slice Std.U64) (width : Std.U64)
     simp only [WP.spec_ok]; left; scalar_tac
   · rename_i hwnz
     have hwpos : width.val > 0 := by scalar_tac
-    step as ⟨bm, hbm⟩
+    simp only [plan.wavefronts.BANKS]
+    step as ⟨i, hi⟩
+    have hi128 : i.val = 128 := by rw [hi]
     split
-    · rename_i hmult
-      have hw4 : width.val % 4 = 0 := hbm.mp hmult
-      simp only [plan.wavefronts.BANKS]
-      step as ⟨i, hi⟩
-      have hi128 : i.val = 128 := by rw [hi]
-      split
-      · rename_i hgt
-        simp only [WP.spec_ok]; right; right; scalar_tac
-      · rename_i hle
-        have hw128 : width.val ≤ 128 := by scalar_tac
-        step as ⟨i1, hi1⟩
-        have hi1_bounds : 1 ≤ i1.val ∧ i1.val ≤ 32 := by
-          rw [hi1, hi128]
-          constructor
-          · exact Nat.div_pos hw128 hwpos
-          · have : width.val ≥ 4 := by omega
-            have : 128 / width.val ≤ 128 / 4 := Nat.div_le_div_left this (by omega)
-            omega
-        simp only [lift, bind_ok]
-        have hphase_val : (UScalar.cast .Usize i1).val = i1.val :=
-          cast_usize_val i1 (le_trans (by omega) (le_trans (by rw [U32.max_eq]; decide : 32 ≤ U32.max) u32_le_usize))
-        step as ⟨wpl, hwpl⟩
-        have hwpl_bounds : 1 ≤ wpl.val ∧ wpl.val ≤ 32 := by omega
-        unfold plan.wavefronts_loop0
-        apply WP.spec_bind
-          (loop.spec_decr_nat
-            (fun (s : Std.U32 × Std.Usize) => addresses.length - s.2.val)
-            (fun s => s.2.val ≤ addresses.length ∧
-              (s.2.val = 0 → s.1.val = 0) ∧ (s.2.val > 0 → s.1.val ≥ 1))
-            (fun passes => (addresses.length = 0 → passes.val = 0) ∧
-              (addresses.length > 0 → passes.val ≥ 1)) _ _
-            (by
-              rintro ⟨passes, start⟩ ⟨hle_s, hs0, hspos⟩
-              dsimp only at hle_s hs0 hspos ⊢
-              unfold plan.wavefronts_loop0.body
-              dsimp only
-              split
-              · rename_i hlt
-                have hlt' : start.val < addresses.length := by simpa [Slice.len] using hlt
-                step as ⟨i1', hi1'⟩
-                simp only [lift, bind_ok]
-                set end_u := core.cmp.impls.OrdUsize.min i1' (Slice.len addresses)
-                have hend_gt : start.val < end_u.val := by
-                  simp only [end_u, core.cmp.impls.OrdUsize.min, Slice.len]; split_ifs <;> scalar_tac
-                have hend_le : end_u.val ≤ addresses.length := by
-                  simp only [end_u, core.cmp.impls.OrdUsize.min, Slice.len]; split_ifs <;> scalar_tac
-                -- Inner loop 1 over `[start, end_u)`.
-                unfold plan.wavefronts_loop0_loop0
-                apply WP.spec_bind
-                  (loop.spec_decr_nat
-                    (fun (st : Array Std.U64 32#usize × Std.Usize × Array Std.U32 32#usize × Std.Usize) =>
-                      end_u.val - st.2.2.2.val)
-                    (fun st => st.2.1.val ≤ 32 ∧ st.2.2.2.val ≤ end_u.val ∧
-                      (∀ b < 32, (st.2.2.1.val[b]!).val ≤ st.2.1.val) ∧
-                      (st.2.1.val > 0 → ∃ b < 32, (st.2.2.1.val[b]!).val ≥ 1) ∧
-                      (st.2.2.2.val > start.val → st.2.1.val ≥ 1))
-                    (fun bc1 => ∃ b < 32, (bc1.val[b]!).val ≥ 1) _ _
-                    (by
-                      rintro ⟨sw, sl, bc, idx⟩ ⟨hsl, hidx, hbc_le, hbc_pos, hgt_s⟩
-                      dsimp only at hsl hidx hbc_le hbc_pos hgt_s ⊢
-                      unfold plan.wavefronts_loop0_loop0.body
-                      split
-                      · rename_i hidx_lt
-                        have hidx_lt' : idx.val < end_u.val := by scalar_tac
-                        step as ⟨addr_i, _⟩
-                        step as ⟨fw, _⟩
-                        -- Inner loop 2 over `w_off ∈ [0, wpl)`.
-                        unfold plan.wavefronts_loop0_loop0_loop0
-                        apply WP.spec_bind
-                          (loop.spec_decr_nat
-                            (fun (st2 : Array Std.U64 32#usize × Std.Usize × Array Std.U32 32#usize × Std.U64) =>
-                              wpl.val - st2.2.2.2.val)
-                            (fun st2 => st2.2.1.val ≤ 32 ∧ st2.2.2.2.val ≤ wpl.val ∧
-                              (∀ b < 32, (st2.2.2.1.val[b]!).val ≤ st2.2.1.val) ∧
-                              (st2.2.1.val > 0 → ∃ b < 32, (st2.2.2.1.val[b]!).val ≥ 1) ∧
-                              (st2.2.2.2.val > 0 → st2.2.1.val ≥ 1))
-                            (fun p => p.2.1.val ≤ 32 ∧
-                              (∀ b < 32, (p.2.2.val[b]!).val ≤ p.2.1.val) ∧
-                              (p.2.1.val > 0 → ∃ b < 32, (p.2.2.val[b]!).val ≥ 1) ∧
-                              (wpl.val > 0 → p.2.1.val ≥ 1)) _ _
-                            (by
-                              rintro ⟨sw2, sl2, bc2, woff⟩ ⟨hsl2, hwoff, hbc2_le, hbc2_pos, hwgt⟩
-                              dsimp only at hsl2 hwoff hbc2_le hbc2_pos hwgt ⊢
-                              unfold plan.wavefronts_loop0_loop0_loop0.body
-                              split
-                              · rename_i hwlt
-                                have hwlt' : woff.val < wpl.val := by scalar_tac
-                                simp only [lift, bind_ok]
-                                -- Inner loop 3 searching `seen_words[0..sl2]`.
-                                unfold plan.wavefronts_loop0_loop0_loop0_loop0
-                                apply WP.spec_bind
-                                  (loop.spec_decr_nat
-                                    (fun (st3 : Bool × Std.Usize) => sl2.val - st3.2.val)
-                                    (fun st3 => st3.2.val ≤ sl2.val ∧ (st3.1 = true → sl2.val ≥ 1))
-                                    (fun dup => dup = true → sl2.val ≥ 1) _ _
-                                    (by
-                                      rintro ⟨dup, s⟩ ⟨hsle, hdup⟩
-                                      dsimp only at hsle hdup ⊢
-                                      unfold plan.wavefronts_loop0_loop0_loop0_loop0.body
-                                      cases dup with
-                                      | true => simp only [↓reduceIte, WP.spec_ok]; exact fun _ => hdup rfl
-                                      | false =>
-                                        simp only [Bool.false_eq_true, ↓reduceIte]
-                                        split
-                                        · rename_i hslt
-                                          have hslt' : s.val < sl2.val := by scalar_tac
-                                          step as ⟨sws, _⟩
-                                          split
-                                          · step as ⟨s1, hs1⟩; exact ⟨by omega, fun _ => by omega, by omega⟩
-                                          · step as ⟨s1, hs1⟩; exact ⟨by omega, by simp, by omega⟩
-                                        · simp only [WP.spec_ok]; simp)
-                                    ⟨Nat.zero_le _, by simp⟩)
-                                intro dup hdup
-                                cases dup with
-                                | true =>
-                                  simp only [↓reduceIte]
-                                  step as ⟨woff1, hwoff1⟩
-                                  exact ⟨hsl2, by omega, hbc2_le, hbc2_pos, fun _ => hdup rfl, by omega⟩
-                                | false =>
-                                  simp only [Bool.false_eq_true, ↓reduceIte]
-                                  split
-                                  · rename_i hsl_lt
-                                    have hsl_lt' : sl2.val < 32 := by scalar_tac
-                                    step as ⟨sw3, _⟩
-                                    step as ⟨sl3, hsl3⟩
-                                    simp only [plan.wavefronts.BANKS]
-                                    step as ⟨bk64, hbk64⟩
-                                    have hbk_lt : bk64.val < 32 := by
-                                      rw [hbk64]; exact Nat.mod_lt _ (by decide)
-                                    have hbk_u : (UScalar.cast .Usize bk64).val = bk64.val :=
-                                      cast_usize_val bk64 (le_trans (by omega) (le_trans (by rw [U32.max_eq]; decide : 32 ≤ U32.max) u32_le_usize))
-                                    step as ⟨cnt, hcnt⟩
-                                    have hcnt_le : cnt.val ≤ sl2.val := by
-                                      have hget := hbc2_le bk64.val hbk_lt
-                                      have heq : cnt = bc2.val[bk64.val]! := by
-                                        conv_rhs => rw [← hbk_u]
-                                        rw [hcnt, getElem!_pos bc2.val (UScalar.cast .Usize bk64).val (by rw [bc2.property]; scalar_tac)]
-                                      rw [heq]; exact hget
-                                    step as ⟨cnt1, hcnt1⟩
-                                    step as ⟨bc3, hbc3⟩
-                                    step as ⟨woff1, hwoff1⟩
-                                    refine ⟨by omega, by omega, ?_, ?_, fun _ => by omega, by omega⟩
-                                    · intro b hb
-                                      rw [hbc3, array_get!_set bc2 (UScalar.cast .Usize bk64) cnt1 b (by change _ < bc2.val.length; rw [bc2.property]; scalar_tac)]
-                                      rw [hbk_u]
-                                      split_ifs
-                                      · omega
-                                      · have := hbc2_le b hb; omega
-                                    · intro _
-                                      refine ⟨bk64.val, hbk_lt, ?_⟩
-                                      rw [hbc3, array_get!_set bc2 (UScalar.cast .Usize bk64) cnt1 bk64.val (by change _ < bc2.val.length; rw [bc2.property]; scalar_tac)]
-                                      rw [hbk_u, if_pos' rfl]; omega
-                                  · step as ⟨woff1, hwoff1⟩
-                                    exact ⟨hsl2, by omega, hbc2_le, hbc2_pos, fun _ => by scalar_tac, by omega⟩
-                              · simp only [WP.spec_ok]
-                                have hw_eq : woff.val = wpl.val := by scalar_tac
-                                exact ⟨hsl2, hbc2_le, hbc2_pos, fun h => hwgt (by omega)⟩)
-                            ⟨hsl, Nat.zero_le _, hbc_le, hbc_pos, fun h => by dsimp only at h; scalar_tac⟩)
-                        rintro ⟨sw', sl', bc'⟩ ⟨hsl', hbc'_le, hbc'_pos, hwgt'⟩
-                        step as ⟨idx1, hidx1⟩
-                        exact ⟨hsl', by omega, hbc'_le, hbc'_pos, fun _ => hwgt' (by omega), by omega⟩
-                      · simp only [WP.spec_ok]
-                        have hidx_eq : idx.val = end_u.val := by scalar_tac
-                        exact hbc_pos (hgt_s (by omega)))
-                    ⟨by dsimp only; scalar_tac, by dsimp only; omega,
-                      fun b hb => by
-                        dsimp only
-                        have hrep : (Array.repeat 32#usize 0#u32).val = List.replicate 32 0#u32 := rfl
-                        rw [hrep, getElem!_pos (List.replicate 32 0#u32) b (by simp; omega), List.getElem_replicate]
-                        exact Nat.zero_le _,
-                      fun h => by dsimp only at h; scalar_tac,
-                      fun h => by dsimp only at h; omega⟩)
-                intro bc1 ⟨b_wit, hb_wit, hbc_wit⟩
-                -- Inner loop 4 taking `max` over `bank_counts[0..32]`.
-                unfold plan.wavefronts_loop0_loop1
-                apply WP.spec_bind
-                  (loop.spec_decr_nat
-                    (fun (st4 : Std.U32 × Std.Usize) => 32 - st4.2.val)
-                    (fun st4 => st4.2.val ≤ 32 ∧ (b_wit < st4.2.val → st4.1.val ≥ 1))
-                    (fun mb => mb.val ≥ 1) _ _
-                    (by
-                      rintro ⟨mb, b⟩ ⟨hble, hmb⟩
-                      dsimp only at hble hmb ⊢
-                      unfold plan.wavefronts_loop0_loop1.body
-                      split
-                      · rename_i hblt
-                        have hblt' : b.val < 32 := by scalar_tac
-                        step as ⟨v, hv⟩
-                        have hv_wit : b.val = b_wit → v.val ≥ 1 := by
-                          intro heq
-                          have : v = bc1.val[b_wit]! := by
-                            rw [hv, ← heq, getElem!_pos bc1.val b.val (by rw [Std.Array.length_eq]; scalar_tac)]
-                          rw [this]; exact hbc_wit
-                        split
-                        · step as ⟨b1, hb1⟩
-                          refine ⟨by omega, fun h => ?_, by omega⟩
-                          by_cases heq : b.val = b_wit
-                          · exact hv_wit heq
-                          · have : v.val > mb.val := by scalar_tac
-                            have := hmb (by omega); omega
-                        · step as ⟨b1, hb1⟩
-                          refine ⟨by omega, fun h => ?_, by omega⟩
-                          by_cases heq : b.val = b_wit
-                          · have h1 := hv_wit heq; scalar_tac
-                          · exact hmb (by omega)
-                      · simp only [WP.spec_ok]
-                        have hb32 : b.val = 32 := by scalar_tac
-                        exact hmb (by omega))
-                    ⟨by dsimp only; scalar_tac, fun h => by dsimp only at h; scalar_tac⟩)
-                intro max_bank hmb_pos
-                simp only [WP.spec_ok]
-                refine ⟨hend_le, fun h => by omega, fun _ => ?_, by omega⟩
-                rw [u32_saturating_add_val]
-                have : U32.max ≥ 1 := by rw [U32.max_eq]; decide
+    · rename_i hgt
+      simp only [WP.spec_ok]; right; scalar_tac
+    · rename_i hle
+      have hw128 : width.val ≤ 128 := by scalar_tac
+      step as ⟨i1, hi1⟩
+      simp only [lift, bind_ok]
+      have hphase : (core.cmp.impls.OrdU64.min i1 32#u64).val = min (128 / width.val) 32 := by
+        have hi1' : i1.val = 128 / width.val := by rw [hi1, hi128]
+        rw [← hi1']
+        simp only [core.cmp.impls.OrdU64.min]
+        split_ifs <;> scalar_tac
+      generalize core.cmp.impls.OrdU64.min i1 32#u64 = phase at hphase ⊢
+      have hphase_pos : 1 ≤ phase.val := by
+        have : 1 ≤ 128 / width.val := Nat.div_pos hw128 hwpos
+        omega
+      have hphase_le : phase.val ≤ 32 := by omega
+      have hphase_val : (UScalar.cast .Usize phase).val = phase.val :=
+        cast_usize_val phase (le_trans hphase_le (le_trans (by rw [U32.max_eq]; decide : 32 ≤ U32.max) u32_le_usize))
+      -- The most words one lane touches.
+      obtain ⟨k, hk⟩ : ∃ k, k = (width.val + 2) / 4 + 1 := ⟨_, rfl⟩
+      have hphase_words : phase.val * k ≤ 64 := by
+        rw [hphase, hk]
+        exact phase_words_le width.val (by omega) hwpos
+      unfold plan.wavefronts_loop0
+      apply WP.spec_bind
+        (loop.spec_decr_nat
+          (fun (s : Std.U32 × Std.Usize) => addresses.length - s.2.val)
+          (fun s => s.2.val ≤ addresses.length ∧
+            (s.2.val = 0 → s.1.val = 0) ∧ (s.2.val > 0 → s.1.val ≥ 1))
+          (fun passes => (addresses.length = 0 → passes.val = 0) ∧
+            (addresses.length > 0 → passes.val ≥ 1)) _ _
+          (by
+            rintro ⟨passes, start⟩ ⟨hle_s, hs0, hspos⟩
+            dsimp only at hle_s hs0 hspos ⊢
+            unfold plan.wavefronts_loop0.body
+            dsimp only
+            split
+            · rename_i hlt
+              have hlt' : start.val < addresses.length := by simpa [Slice.len] using hlt
+              step as ⟨i1', hi1'⟩
+              simp only [lift, bind_ok]
+              set end_u := core.cmp.impls.OrdUsize.min i1' (Slice.len addresses)
+              have hend_gt : start.val < end_u.val := by
+                simp only [end_u, core.cmp.impls.OrdUsize.min, Slice.len]; split_ifs <;> scalar_tac
+              have hend_le : end_u.val ≤ addresses.length := by
+                simp only [end_u, core.cmp.impls.OrdUsize.min, Slice.len]; split_ifs <;> scalar_tac
+              have hend_phase : end_u.val ≤ start.val + phase.val := by
+                simp only [end_u, core.cmp.impls.OrdUsize.min, Slice.len]; split_ifs <;> scalar_tac
+              -- The lanes of `[start, end_u)`.
+              unfold plan.wavefronts_loop0_loop0
+              apply WP.spec_bind
+                (loop.spec_decr_nat
+                  (fun (st : Array Std.U64 64#usize × Std.Usize × Std.Usize) => end_u.val - st.2.2.val)
+                  (fun st => start.val ≤ st.2.2.val ∧ st.2.2.val ≤ end_u.val ∧
+                    st.2.1.val ≤ (st.2.2.val - start.val) * k ∧
+                    (st.2.2.val > start.val → st.2.1.val ≥ 1))
+                  (fun p => p.2.val ≤ 64 ∧ p.2.val ≥ 1) _ _
+                  (by
+                    rintro ⟨words, count, idx⟩ ⟨hfrom, hidx, hcount, hsome⟩
+                    dsimp only at hfrom hidx hcount hsome ⊢
+                    unfold plan.wavefronts_loop0_loop0.body
+                    have hroom : ∀ n, n ≤ phase.val → n * k ≤ 64 :=
+                      fun n hn => le_trans (Nat.mul_le_mul_right k hn) hphase_words
+                    split
+                    · rename_i hidx_lt
+                      have hidx_lt' : idx.val < end_u.val := by scalar_tac
+                      step as ⟨addr_i, _⟩
+                      step as ⟨first, hfirst⟩
+                      step as ⟨reach, hreach⟩
+                      simp only [lift, bind_ok]
+                      step as ⟨last, hlast⟩
+                      have hsum : (core.num.U64.saturating_add addr_i reach).val =
+                          min U64.max (addr_i.val + reach.val) := u64_saturating_add_val addr_i reach
+                      have haddr : addr_i.val ≤ U64.max := by scalar_tac
+                      have hle_last : first.val ≤ last.val := by
+                        rw [hfirst, hlast, hsum]
+                        exact Nat.div_le_div_right (by omega)
+                      have hlast_max : last.val + 1 ≤ U64.max := by
+                        rw [hlast, hsum]
+                        rw [U64.max_eq]
+                        omega
+                      have hspan : last.val + 1 ≤ first.val + k := by
+                        rw [hfirst, hlast, hsum, hk]
+                        omega
+                      have hnext : (idx.val - start.val + 1) * k = (idx.val - start.val) * k + k :=
+                        Nat.succ_mul _ _
+                      have hfull := hroom (idx.val - start.val + 1) (by omega)
+                      -- Its words, `[first, last]`.
+                      unfold plan.wavefronts_loop0_loop0_loop0
+                      apply WP.spec_bind
+                        (loop.spec_decr_nat
+                          (fun (st2 : Array Std.U64 64#usize × Std.Usize × Std.U64) =>
+                            last.val + 1 - st2.2.2.val)
+                          (fun st2 => first.val ≤ st2.2.2.val ∧ st2.2.2.val ≤ last.val + 1 ∧
+                            st2.2.1.val = count.val + (st2.2.2.val - first.val))
+                          (fun p => p.2.val = count.val + (last.val + 1 - first.val)) _ _
+                          (by
+                            rintro ⟨words2, count2, word⟩ ⟨hfirst_le, hword, hcount2⟩
+                            dsimp only at hfirst_le hword hcount2 ⊢
+                            unfold plan.wavefronts_loop0_loop0_loop0.body
+                            split
+                            · rename_i hwlt
+                              have hwlt' : word.val ≤ last.val := by scalar_tac
+                              have hcount2_lt : count2.val < 64 := by omega
+                              step as ⟨words3, _⟩
+                              step as ⟨count3, hcount3⟩
+                              step as ⟨word1, hword1⟩
+                              exact ⟨by omega, by omega, by omega, by omega⟩
+                            · simp only [WP.spec_ok]
+                              have hw_gt : word.val > last.val := by scalar_tac
+                              omega)
+                          ⟨Nat.le_refl _, Nat.le_succ_of_le hle_last, by dsimp only; omega⟩)
+                      rintro ⟨words', count'⟩ hcount'
+                      dsimp only at hcount'
+                      step as ⟨idx1, hidx1⟩
+                      have hidx1' : idx1.val - start.val = idx.val - start.val + 1 := by omega
+                      exact ⟨by omega, by omega, by rw [hidx1', hnext]; omega, fun _ => by omega, by omega⟩
+                    · simp only [WP.spec_ok]
+                      have hidx_eq : idx.val = end_u.val := by scalar_tac
+                      exact ⟨le_trans hcount (hroom _ (by omega)), hsome (by omega)⟩)
+                  ⟨Nat.le_refl _, Nat.le_of_lt hend_gt, Nat.zero_le _, fun h => absurd h (Nat.lt_irrefl _)⟩)
+              rintro ⟨words, count⟩ ⟨hcount64, hcount1⟩
+              dsimp only at hcount64 hcount1
+              step as ⟨more, hmore_le, hmore⟩
+              have hmore1 := hmore (by omega)
+              refine ⟨hend_le, fun h => by omega, fun _ => ?_, by omega⟩
+              rw [u32_saturating_add_val]
+              have : U32.max ≥ 1 := by rw [U32.max_eq]; decide
+              omega
+            · simp only [WP.spec_ok]
+              have hs_eq : start.val = addresses.length := by
+                have : addresses.length ≤ start.val := by simpa [Slice.len] using ‹¬ start < Slice.len addresses›
                 omega
-              · simp only [WP.spec_ok]
-                have hs_eq : start.val = addresses.length := by
-                  have : addresses.length ≤ start.val := by simpa [Slice.len] using ‹¬ start < Slice.len addresses›
-                  omega
-                exact ⟨fun h0 => hs0 (by omega), fun hp => hspos (by omega)⟩)
-            ⟨Nat.zero_le _, fun _ => by dsimp only; rfl, fun h => by dsimp only at h; scalar_tac⟩)
-        intro passes ⟨hp0, hppos⟩
-        simp only [WP.spec_ok]
-        exact ⟨hwpos, hw4, hw128, hp0, hppos⟩
-    · rename_i hnotmult
-      simp only [WP.spec_ok]; right; left
-      intro h0
-      exact hnotmult (by rw [hbm]; exact h0)
+              exact ⟨fun h0 => hs0 (by omega), fun hp => hspos (by omega)⟩)
+          ⟨Nat.zero_le _, fun _ => by dsimp only; rfl, fun h => by dsimp only at h; scalar_tac⟩)
+      intro passes ⟨hp0, hppos⟩
+      simp only [WP.spec_ok]
+      exact ⟨hwpos, hw128, hp0, hppos⟩
 
 end Rime.Schedule
