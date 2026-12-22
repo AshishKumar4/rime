@@ -4342,7 +4342,7 @@ private theorem plan_splitk_gemv_spec
     hs1, hact, hpdl, hclc,
     fun h => absurd h hngrp, fun h _ _ => absurd h hntg, fun _ _ => trivial,
     fun h => absurd h hnmt, fun h => absurd h hnmt,
-    fun _ => rfl, fun h => by cases h, hasked, hnumbered rfl⟩
+    fun _ => rfl, (fun h => by cases h), hasked, hnumbered rfl⟩
 
 @[step]
 private theorem linear_ce_summary_scratch_bytes_spec
@@ -4482,9 +4482,9 @@ private theorem derive_plan_splits_and_ctas_spec (req : codegen.gemm.plan.GemmPl
       exact (WP.spec_ok _).mpr (fun _ h => absurd (by rw [hone]; rfl) h)
     · rw [ite_eq_right hone]
       cases may_split
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        exact fun h => absurd h Bool.false_ne_true
-      · simp only [↓reduceIte]
+      · rw [ite_eq_right Bool.false_ne_true]
+        exact (WP.spec_ok _).mpr (fun h => absurd h Bool.false_ne_true)
+      · rw [ite_eq_left rfl]
         apply WP.spec_mono (numbers_splits_spec outputs splits)
         exact fun _ h hrun _ => h hrun
   intro run hnumbered
@@ -5190,7 +5190,7 @@ private theorem gemm_grid_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Ok both =>
   obtain ⟨splits, active_ctas⟩ := both
   simp only [try_branch_ok, bind_ok]
-  dsimp only at hrs
+  dsimp only at hrs ⊢
   obtain ⟨hs1, hact, hasked, hnumbered⟩ := hrs
   have hone : (1#u32 : Std.U32).val = 1 := rfl
   by_cases ht : is_tgmm = true
@@ -5255,7 +5255,7 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, by omega, hpdl, hclc,
           (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h),
           (fun h => by rw [hkind] at h; cases h), fun _ _ => trivial,
-          fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, fun h => by cases h,
+          fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, (fun h => by cases h),
           fun h => whole_as_asked h hwhole, fun h => absurd rfl h⟩
 
 set_option maxHeartbeats 1600000 in
@@ -5363,7 +5363,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Ok grid =>
   obtain ⟨splits, active_ctas, band⟩ := grid
   simp only [try_branch_ok, bind_ok]
-  dsimp only at hg
+  dsimp only at hg ⊢
   obtain ⟨hs1, hact, hb1, hsteps, hcol, hasked, hnumbered⟩ := hg
   simp only [WP.spec_ok, GemmPlanOk]
   refine ⟨⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, hst1, hst6,
@@ -5892,8 +5892,8 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
       step as ⟨dense, hdense⟩
       cases dense
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        step as ⟨tgmm, htgmm⟩
-        exact fun ht _ h => absurd (htgmm.mp ht) h
+        apply WP.spec_mono (is_tgmm_spec req.kind)
+        exact fun tgmm htgmm ht _ h => absurd (htgmm.mp ht) h
       · simp only [↓reduceIte]
         exact (WP.spec_ok _).mpr (fun _ h _ => absurd (hdense.mp rfl) h)
   intro run hrun
