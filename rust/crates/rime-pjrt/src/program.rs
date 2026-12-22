@@ -849,7 +849,7 @@ impl Builder {
             ("iota", [], [out]) if number => {
                 Some(Op::Iota { dim: self.dim(op, "iota_dimension", out.dims.len())? })
             }
-            ("compare", [a, b], [out]) if number => {
+            ("compare", [a, b], [out]) => {
                 let Attr::Case(direction) = self.value(op, "comparison_direction")? else {
                     return self.unfit(op, "comparison_direction");
                 };
@@ -865,8 +865,12 @@ impl Builder {
                 let order = self.attr(op, "compare_type").map(|attr| &self.module.attrs[attr]);
                 let total = matches!(order, Some(Attr::Case(order)) if order == "TOTALORDER");
                 let fits = a == b && *out == Shape { element: Element::Pred, dims: a.dims.clone() };
-                let of_floats = a.element.class() == Class::Float;
-                fits.then_some(if total && of_floats { Op::Order(direction) } else { Op::Compare(direction) })
+                // The order of all floats of a type is that of their bits, whatever numbers they are.
+                match total && a.element.class() == Class::Float {
+                    true => fits.then_some(Op::Order(direction)),
+                    false if number => fits.then_some(Op::Compare(direction)),
+                    false => return Ok(Op::Unknown(name.into())),
+                }
             }
             ("select", [pred, yes, no], [out]) => {
                 let fits = pred.element == Element::Pred && (pred.dims.is_empty() || pred.dims == yes.dims);
@@ -1801,6 +1805,16 @@ mod tests {
         let program = with("tensor<4x4xf32>", "%r = \"stablehlo.cholesky\"(%a) : (tensor<4x4xf32>) -> tensor<4x4xf32>");
         assert_eq!(program.expect("a module").unknown(), ["stablehlo.cholesky"]);
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
+        // Floats that nothing is calculated with have an order all the same.
+        for (order, unknown) in [("TOTALORDER", &[][..]), ("FLOAT", &["stablehlo.compare"][..])] {
+            let program = with("tensor<4xf4E2M1FN>", &format!(
+                "%c = \"stablehlo.compare\"(%a, %a) <{{comparison_direction = #stablehlo<comparison_direction LT>, \
+                 compare_type = #stablehlo<comparison_type {order}>}}> : \
+                 (tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xi1>\n \
+                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xf4E2M1FN>"
+            ));
+            assert_eq!(program.expect("a module").unknown(), unknown);
+        }
         // Windows an exabyte apart, of which two are inside.
         let windows = |by: i64| {
             let attrs = format!("window_dimensions = array<i64: 1>, window_strides = array<i64: {by}>, padding = dense<[[0, {by}]]>");

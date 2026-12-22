@@ -12,6 +12,7 @@ use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
 use super::choose::{Layout, Site, Spec, joined, own_axes, spec};
 use super::rules::{Dims, Role, combined_by};
 use crate::Error;
+use crate::composed::Maker;
 use crate::exchange::{Exchange, Kind};
 use crate::number::{Element, Number};
 use crate::program::{
@@ -387,18 +388,18 @@ impl Writer<'_> {
         let results: Vec<Value> = made.iter().zip(&node.results).map(|(spec, value)| parts(self, spec, value)).collect();
         self.scopes[scope].nodes.push(Node { op, operands: operands.clone(), results: results.clone(), captures: Vec::new() });
         for (nth, (value, mut own)) in node.results.iter().zip(results).enumerate() {
-            own = match (&node.op, found) {
-                (Op::Iota { dim }, _) => self.count_on(scope, own, *dim, &made[nth][*dim]),
-                (Op::Gather(gather), Some(has)) => {
-                    let Shape { element, dims } = self.to.values[own].clone();
-                    let places = gather.starts.iter().flatten().copied().collect();
-                    let has = self.op(scope, Op::Broadcast { dims: places }, &[has], (Element::Pred, dims.clone()));
-                    let none = self.nothing(scope, by[nth], (element, dims.clone()))?;
-                    self.op(scope, Op::Select, &[has, own, none], (element, dims))
-                }
-                _ => own,
-            };
             let (shape, to) = (self.from.values[*value].clone(), self.spec(*value).clone());
+            if let (Op::Gather(gather), Some(has)) = (&node.op, found) {
+                let dims = self.to.values[own].dims.clone();
+                let places = gather.starts.iter().flatten().copied().collect();
+                let has = self.op(scope, Op::Broadcast { dims: places }, &[has], (Element::Pred, dims));
+                own = self.brought(scope, (own, has), shape, (made[nth].clone(), to.clone()), &folded)?;
+                self.know(*value, to, own);
+                continue;
+            }
+            if let Op::Iota { dim } = &node.op {
+                own = self.count_on(scope, own, *dim, &made[nth][*dim]);
+            }
             let by = by.get(nth).copied().unwrap_or(Binary::Add);
             let mut own = self.exchanged(scope, own, &shape, (&made[nth], &to), &folded, by)?;
             if apart {
@@ -415,6 +416,55 @@ impl Writer<'_> {
             self.know(*value, to, own);
         }
         Ok(())
+    }
+
+    /// What was looked up, a tensor like `shape` split as `made`, split as `to` on all devices. Each has of `own` what is
+    /// true in `has`, and one of them has each element. Its bits are added up as integers with the zeros of the others,
+    /// which leaves them as they are, as no sum of floats would.
+    fn brought(
+        &mut self,
+        scope: usize,
+        (own, has): (Value, Value),
+        mut shape: Shape,
+        (mut made, mut to): (Spec, Spec),
+        folded: &[usize],
+    ) -> Result<Value, Error> {
+        let Shape { element, dims } = self.to.values[own].clone();
+        let (bits, by) = match (element, element.bytes()) {
+            (Element::Pred, _) => (Element::Pred, Binary::Or),
+            (_, 1) => (Element::U8, Binary::Add),
+            (_, 2) => (Element::U16, Binary::Add),
+            (_, 4) => (Element::U32, Binary::Add),
+            _ => (Element::U64, Binary::Add),
+        };
+        let own = if bits == element { own } else { self.op(scope, Op::Bitcast, &[own], (bits, dims.clone())) };
+        let none = self.nothing(scope, by, (bits, dims.clone()))?;
+        let mut own = self.op(scope, Op::Select, &[has, own, none], (bits, dims.clone()));
+        shape.element = bits;
+        if bits == Element::U16 {
+            // NCCL adds up no integers of 16 bits, but bytes, of which there are no more to send.
+            shape = Shape { element: Element::U8, dims: [&shape.dims[..], &[2]].concat() };
+            own = self.resized(scope, own, (Element::U8, [&dims[..], &[2]].concat()));
+            made.push(Vec::new());
+            to.push(Vec::new());
+        }
+        own = self.exchanged(scope, own, &shape, (&made, &to), folded, by)?;
+        let mut dims = self.to.values[own].dims.clone();
+        if bits == Element::U16 {
+            dims.pop();
+            own = self.resized(scope, own, (bits, dims.clone()));
+        }
+        Ok(if bits == element { own } else { self.op(scope, Op::Bitcast, &[own], (element, dims)) })
+    }
+
+    /// The bits of `value` as elements of another size.
+    fn resized(&mut self, scope: usize, value: Value, (element, dims): (Element, Vec<u64>)) -> Value {
+        let result = self.value(element, dims);
+        let mut maker = Maker { values: &mut self.to.values, bodies: &mut self.to.bodies, nodes: Vec::new() };
+        maker.resized(value, result);
+        let mut nodes = maker.nodes;
+        self.scopes[scope].nodes.append(&mut nodes);
+        result
     }
 
     /// A tensor that changes nothing of what it is combined with by `by`.

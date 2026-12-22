@@ -114,12 +114,27 @@ impl Turn<'_> {
                 let (of, a) = self.node(*a);
                 held(element(*ty), a.convert(of, element(*ty)))
             }
-            loops::Node::Bitcast(ty, a) => {
-                let ((of, a), mut bytes) = (self.node(*a), [0; 16]);
-                a.write(of, &mut bytes);
-                (element(*ty), Number::read(element(*ty), &bytes))
+            loops::Node::Bitcast(ty, a) => (element(*ty), Number::read(element(*ty), &self.bits(*a))),
+        }
+    }
+
+    /// The bits of a number, which are those it was loaded with where it is only moved, as in a kernel.
+    fn bits(&self, nth: usize) -> [u8; 8] {
+        let mut bytes = [0; 8];
+        match &self.part.nodes[nth] {
+            loops::Node::Const(_, bits) => bytes = bits.to_le_bytes(),
+            loops::Node::Load { input, at } => {
+                let size = self.loops.inputs[*input].ty.bytes() as usize;
+                bytes[..size].copy_from_slice(&self.inputs[*input][self.at(at) * size..][..size]);
+            }
+            loops::Node::Select(p, a, b) => return self.bits(if self.node(*p).1.int() != 0 { *a } else { *b }),
+            loops::Node::Bitcast(_, a) => return self.bits(*a),
+            _ => {
+                let (of, val) = self.node(nth);
+                val.write(of, &mut bytes);
             }
         }
+        bytes
     }
 }
 
@@ -140,10 +155,15 @@ fn launch(loops: &Loops, inputs: &[Vec<u8>], outputs: &mut [Vec<u8>]) {
                 if when.is_some_and(|when| turn.node(when).1.int() == 0) {
                     continue;
                 }
-                let ((of, val), to) = (turn.node(*of), turn.at(at));
-                let place = &mut outputs[*output][to * of.bytes()..][..of.bytes()];
-                let val = by.map_or(val, |by| eval::binary(own(by), of, Number::read(of, place), val));
-                val.write(of, place);
+                let element = element(loops.outputs[*output].ty);
+                let place = &mut outputs[*output][turn.at(at) * element.bytes()..][..element.bytes()];
+                match by {
+                    None => place.copy_from_slice(&turn.bits(*of)[..element.bytes()]),
+                    Some(by) => {
+                        let (old, new) = (Number::read(element, place), turn.node(*of).1);
+                        eval::binary(own(*by), element, old, new).write(element, place);
+                    }
+                }
             }
         });
     }

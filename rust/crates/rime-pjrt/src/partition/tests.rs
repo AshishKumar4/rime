@@ -302,6 +302,29 @@ fn composites_stay_whole_where_devices_have_whole_rows() {
     }
 }
 
+/// What is looked up on the one device that has it is that to the last bit, of floats that are no number too.
+#[test]
+fn what_is_looked_up_keeps_every_bit() {
+    use Element::{Bf16, C64, F8E4M3FN, F16, F32, F64, S8, S16, S32, S64};
+    for (int, element) in [(S32, F32), (S16, Bf16), (S16, F16), (S64, F64), (S64, C64), (S8, F8E4M3FN), (S16, S16)] {
+        let mut maker = Maker::new(1);
+        // Small integers below zero have the bits of floats that are no number, each of its own.
+        let (given, places) = (maker.param(int, &[64, 16]), maker.param(Element::S32, &[8]));
+        let table = maker.op(0, Op::Bitcast, &[given], (element, &[64, 16]));
+        let from = vec![Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 16 }];
+        let gather = Op::Gather(Gather { from, starts: vec![Some(0)] });
+        let found = maker.op(0, gather, &[table, places], (element, &[8, 16]));
+        let found = maker.op(0, Op::Bitcast, &[found], (int, &[8, 16]));
+        let mut program = maker.returns(&[found]);
+        program.partitions = 8;
+        program.functions[0].params[0].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+        let options = Options { partitions: 8, ..Options::default() };
+        let compiled = check(&program, &options, &mut maker, "bits");
+        let found = exchanges(&compiled.steps);
+        assert!(matches!(found[..], [Kind::AllReduce(Binary::Add)]), "{element} {found:?}");
+    }
+}
+
 /// What is looked up on the one device that has it, or put where several devices put something, is what it was: to add
 /// zero to its negative would change its sign.
 #[test]
@@ -368,6 +391,36 @@ fn a_composite_can_branch_on_what_is_around_it() {
         }
         check(&program, &Options { partitions, ..anywhere() }, &mut maker, "ways");
     }
+}
+
+/// One definition in another is split as that is, along what they share.
+#[test]
+fn a_composite_in_another_is_split_with_it() {
+    let mut maker = Maker::new(1);
+    let of = (Element::S32, &[16, 4][..]);
+    let x = maker.param(Element::S32, of.1);
+    // The inner one adds up the rows of its argument twice over, and the outer one adds an element of each to them.
+    let [inner, outer] = [0; 2].map(|_| maker.body(&[x]));
+    let own = maker.program.bodies[inner].args[0];
+    let twice = maker.op(inner, Op::Binary(Binary::Add), &[own, own], of);
+    let sums = maker.reduce(inner, twice, &[1], Binary::Add, 0);
+    maker.program.bodies[inner].results = vec![sums];
+    let composite = |function| Op::Composite(Composite { name: "rows".into(), version: 1, attrs: Vec::new(), function });
+    let own = maker.program.bodies[outer].args[0];
+    let sums = maker.op(outer, composite(1), &[own], (Element::S32, &[16]));
+    let square = maker.op(outer, Op::Binary(Binary::Multiply), &[sums, sums], (Element::S32, &[16]));
+    maker.program.bodies[outer].results = vec![square];
+    for (name, body) in [("inner", inner), ("outer", outer)] {
+        let function = Function { name: name.into(), body, params: vec![Default::default()], results: vec![None] };
+        maker.program.functions.push(function);
+    }
+    let found = maker.op(0, composite(2), &[x], (Element::S32, &[16]));
+    let mut program = maker.returns(&[found]);
+    program.partitions = 8;
+    program.functions[0].params[0].sharding = Some(over(vec![along(&[DATA]), along(&[])]));
+    program.functions[0].results[0] = Some(over(vec![along(&[DATA])]));
+    let compiled = check(&program, &anywhere(), &mut maker, "rows");
+    assert!(exchanges(&compiled.steps).is_empty(), "{:#?}", compiled.steps);
 }
 
 /// A definition may itself say what each device does, in a branch and in a definition within it too.

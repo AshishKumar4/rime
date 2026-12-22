@@ -57,8 +57,6 @@ pub(super) fn combined_by(program: &Program, node: &Node) -> Vec<Binary> {
     match node.op {
         Op::Reduce { body, .. } => reducers(program, body).unwrap_or_default(),
         Op::Scatter(Scatter { by: Some(by), .. }) => vec![by],
-        // The others have zeros.
-        Op::Gather(_) if program.values[node.results[0]].element == Element::Pred => vec![Binary::Or],
         _ => vec![Binary::Add; node.results.len()],
     }
 }
@@ -291,7 +289,8 @@ fn looks(rule: &mut Rule, gather: &Gather, of: &Shape, starts: &Shape, to: &Shap
             rule.results[0][at].push(factor);
         }
     }
-    let folds = crate::exchange::reduced_as(to.element, if to.element == Element::Pred { Binary::Or } else { Binary::Add });
+    // The bits of what is looked up are added up as integers, of which there are none larger.
+    let folds = to.element.bytes() <= 8;
     for (dim, along) in gather.from.iter().enumerate().filter(|(dim, _)| of.dims[*dim] > 1) {
         match (along.start, along.at) {
             // The element that belongs to the start.
@@ -303,7 +302,7 @@ fn looks(rule: &mut Rule, gather: &Gather, of: &Shape, starts: &Shape, to: &Shap
                 rule.results[0][at].push(factor);
             }
             // Its numbers are compared as signed ones.
-            (Some(_), _) if along.size == 1 && folds.is_some() && starts.element != Element::U64 => {
+            (Some(_), _) if along.size == 1 && folds && starts.element != Element::U64 => {
                 let factor = rule.factor(of.dims[dim], Role::Look);
                 rule.operands[0][dim].push(factor);
             }
@@ -355,6 +354,8 @@ fn composite(rule: &mut Rule, program: &Program, function: usize) {
     let body = program.body_of(function);
     let mut groups = Groups::default();
     let mut values: Vec<Value> = body.args.clone();
+    // What composites in it have inside, and where each of their factors is out here.
+    let mut nested: Vec<(HashMap<Value, Dims>, Places)> = Vec::new();
     for node in &body.nodes {
         values.extend(&node.results);
         let own = self::rule(program, node);
@@ -364,7 +365,7 @@ fn composite(rule: &mut Rule, program: &Program, function: usize) {
             (0..program.values[*value].dims.len()).for_each(|dim| groups.bar((*value, dim)));
         }
         let tensors = || node.operands.iter().chain(&node.results).zip(own.tensors());
-        let mut firsts: BTreeMap<usize, (Value, usize)> = BTreeMap::new();
+        let mut firsts = Places::new();
         for (value, dims) in tensors() {
             for (dim, factors) in dims.iter().enumerate() {
                 let place = (*value, dim);
@@ -382,6 +383,9 @@ fn composite(rule: &mut Rule, program: &Program, function: usize) {
                     _ => {}
                 }
             }
+        }
+        if !own.inside.is_empty() {
+            nested.push((own.inside, firsts));
         }
     }
     let mut factors: BTreeMap<(Value, usize), usize> = BTreeMap::new();
@@ -407,10 +411,21 @@ fn composite(rule: &mut Rule, program: &Program, function: usize) {
         });
         inside.insert(value, factors.collect());
     }
+    for (theirs, places) in nested {
+        for (value, dims) in theirs {
+            // A factor that is only in there is not divided.
+            let here = |factor: &usize| places.get(factor).map(|(value, dim)| inside[value][*dim].clone()).unwrap_or_default();
+            let dims = dims.iter().map(|factors| factors.iter().flat_map(here).collect()).collect();
+            inside.insert(value, dims);
+        }
+    }
     rule.operands = body.args.iter().map(|value| inside[value].clone()).collect();
     rule.results = body.results.iter().map(|value| inside[value].clone()).collect();
     rule.inside = inside;
 }
+
+/// A dimension of a value for each factor.
+type Places = BTreeMap<usize, (Value, usize)>;
 
 /// Dimensions of values that go together, by the first of them.
 #[derive(Default)]
