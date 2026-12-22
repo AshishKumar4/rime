@@ -1385,10 +1385,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         format!("add.u32 %r_v_addr, %r_v_addr, {};", kv_base + k_tile_bytes),
         "setp.lt.u32 %p_more, %r_qk_kv, %r_kv_end;".into(),
     ]);
-    // The scores of tile `t + lookahead` into the slot of tile `t`, right behind the product that read its `P`. That
-    // tile's stage is free once the products of tile `t + lookahead - stages` are done; where that is tile `t` itself
-    // and another warpgroup still has to multiply it, every warpgroup's `P · V` of tile `t` comes first.
-    let interleaved = consumers == 1 || lookahead < spec.stages;
+    // The scores of tile `t + lookahead` into the slot of tile `t`, right behind the product that read its `P`. Waiting for
+    // that tile's keys before releasing tile `t`'s stage, as a second warpgroup's scores issued between their `P · V`
+    // would, leaves `stages - lookahead` loads on their way, so that order takes two stages beyond the lookahead (and
+    // with fewer the stage could even be tile `t`'s own). Otherwise every warpgroup's `P · V` of tile `t` comes first.
+    let interleaved = consumers == 1 || spec.stages >= lookahead + 2;
     let score_ahead = |body: &mut Vec<String>, g: u32| {
         body.push(format!("@!%p_more bra L_MMA_NEXT_{g};"));
         if g == 0 {

@@ -1060,8 +1060,8 @@ pub const fn blackwell_prefill_consumers(local_q: u32) -> u32 {
 }
 
 /// Tiles of keys whose scores each softmax warpgroup of a Blackwell forward holds in tensor memory at once: two where they
-/// fit beside its output and the ring holds two tiles, so that the next tile's scores multiply while the softmax of this
-/// one runs; one otherwise.
+/// fit beside its output, so that the next tile's scores multiply while the softmax of this one runs, and the ring has a
+/// stage beyond both to keep two loads on their way; one otherwise.
 pub const fn blackwell_prefill_lookahead(
     consumers: u32,
     block_kv: u32,
@@ -1069,7 +1069,7 @@ pub const fn blackwell_prefill_lookahead(
     stages: u32,
     max_tmem_columns: u32,
 ) -> u32 {
-    if stages < 2 {
+    if stages < 3 {
         return 1;
     }
     let two = match block_kv.checked_mul(2) {

@@ -974,32 +974,32 @@ private theorem blackwell_prefill_consumers_spec (local_q : Std.U32) :
     codegen.attention.plan.blackwell_prefill_consumers local_q ⦃ c => 1 ≤ c.val ∧ c.val ≤ 2 ⦄ := by
   unfold codegen.attention.plan.blackwell_prefill_consumers
   by_cases h : local_q > 128#u32
-  · simp only [h, ↓reduceIte, WP.spec_ok]
-  · simp only [h, ↓reduceIte, WP.spec_ok]
+  · simp only [h, ↓reduceIte, WP.spec_ok]; decide
+  · simp only [h, ↓reduceIte, WP.spec_ok]; decide
 
 @[step]
 private theorem blackwell_prefill_lookahead_spec (consumers block_kv head_dim stages max_tmem_columns : Std.U32) :
     codegen.attention.plan.blackwell_prefill_lookahead consumers block_kv head_dim stages max_tmem_columns ⦃ l =>
       1 ≤ l.val ∧ l.val ≤ 2 ⦄ := by
   unfold codegen.attention.plan.blackwell_prefill_lookahead
-  by_cases hs : stages < 2#u32
-  · simp only [hs, ↓reduceIte, WP.spec_ok]
+  by_cases hs : stages < 3#u32
+  · simp only [hs, ↓reduceIte, WP.spec_ok]; decide
   · simp only [hs, ↓reduceIte, lift, bind_ok]
     cases hm : U32.checked_mul block_kv 2#u32 with
-    | none => simp only [WP.spec_ok]
+    | none => simp only [WP.spec_ok]; decide
     | some v =>
       dsimp only
       cases ha : U32.checked_add v head_dim with
-      | none => simp only [WP.spec_ok]
+      | none => simp only [WP.spec_ok]; decide
       | some v1 =>
         dsimp only
         cases hm1 : U32.checked_mul v1 consumers with
-        | none => simp only [WP.spec_ok]
+        | none => simp only [WP.spec_ok]; decide
         | some need =>
           dsimp only
           by_cases hn : need ≤ max_tmem_columns
-          · simp only [hn, ↓reduceIte, WP.spec_ok]
-          · simp only [hn, ↓reduceIte, WP.spec_ok]
+          · simp only [hn, ↓reduceIte, WP.spec_ok]; decide
+          · simp only [hn, ↓reduceIte, WP.spec_ok]; decide
 
 @[step]
 private theorem derive_prefill_tmem_spec
@@ -1096,7 +1096,12 @@ private theorem derive_prefill_tmem_spec
             intro r hr; cases r with
             | Err _ => trivial
             | Ok c =>
-              exact ⟨hr.1, hr.2.2.1, fun _ => ⟨hr.2.1, (fun h => by cases h), fun _ => by omega⟩⟩
+              have hc32 := hr.2.1
+              have hle := hr.2.2.2
+              refine ⟨hr.1, hr.2.2.1, ?_⟩
+              first
+                | exact fun _ => ⟨hc32, (fun h => by cases h), fun _ => by omega⟩
+                | exact ⟨hc32, (fun h => by cases h), by omega⟩
     · simp only [↓reduceIte]
       have htail :
           (if block_kv ≥ head_dim then ok block_kv else ok head_dim) ⦃ t =>
