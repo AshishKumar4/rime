@@ -9,4 +9,5 @@ pub mod cert;
 pub mod framing;
 pub mod graph;
 pub mod keys;
+mod recipe;
 pub mod region;

@@ -211,7 +211,7 @@ fn edge_key_less(a: &EdgeSortKey, b: &EdgeSortKey, sort_comparisons: &mut usize)
 }
 
 /// What a heapsort orders by: a strict order, each comparison counted in `sort_comparisons`.
-trait SortKey {
+pub(crate) trait SortKey {
     fn less(&self, other: &Self, sort_comparisons: &mut usize) -> bool;
 }
 
@@ -256,7 +256,7 @@ fn sift_down<K: SortKey>(arr: &mut [K], start: usize, end: usize, sort_compariso
 }
 
 /// Sorts `arr` ascending (`O(k log k)` comparisons worst case, no allocation).
-fn heapsort<K: SortKey>(arr: &mut [K], sort_comparisons: &mut usize) {
+pub(crate) fn heapsort<K: SortKey>(arr: &mut [K], sort_comparisons: &mut usize) {
     let len = arr.len();
     if len < 2 {
         return;

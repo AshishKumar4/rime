@@ -94,6 +94,14 @@ vstd::prelude::verus! {
         live_at(slots, t, slots.len() as int)
     }
 
+    /// `bytes` is over the budget; nothing is over none.
+    pub open spec fn exceeds(budget: Option<u64>, bytes: int) -> bool {
+        match budget {
+            Some(limit) => bytes > limit,
+            None => false,
+        }
+    }
+
     /// Each slot's `2 * m` tree nodes lie apart, in slot order, below `len`.
     spec fn laid_out(base: Seq<usize>, slots: Seq<Vec<Interval>>, n: int, len: int) -> bool {
         base.len() == n
@@ -639,10 +647,10 @@ fn set_leaf(tree: &mut Vec<u64>, b: usize, m: usize, entry: usize, value: u64) {
     ensures
         forall|t: int| #[trigger] live(slots@, t) <= ret.peak_bytes,
         live(slots@, ret.peak_time as int) == ret.peak_bytes,
-        forall|t: int| t < ret.peak_time ==> #[trigger] live(slots@, t) < ret.peak_bytes,
-        budget.is_some() ==> (ret.over_budget@.len() == 0 <==> ret.peak_bytes <= budget.unwrap()),
+        forall|t: int| 0 <= t < ret.peak_time ==> #[trigger] live(slots@, t) < ret.peak_bytes,
+        ret.over_budget@.len() == 0 <==> !exceeds(budget, ret.peak_bytes as int),
         forall|k: int| 0 <= k < ret.over_budget@.len() ==>
-            budget.is_some() && live(slots@, (#[trigger] ret.over_budget@[k]) as int) > budget.unwrap(),
+            exceeds(budget, live(slots@, (#[trigger] ret.over_budget@[k]) as int)),
 ))]
 pub fn live_profile(slots: &[Vec<Interval>], budget: Option<u64>) -> LiveProfile {
     let mut base: Vec<usize> = Vec::new();
@@ -776,11 +784,11 @@ pub fn live_profile(slots: &[Vec<Interval>], budget: Option<u64>) -> LiveProfile
             forall|t: int| (p < total ==> t < events@[p as int].time) ==>
                 #[trigger] live(slots@, t) <= peak_bytes,
             peak_bytes == 0 || live(slots@, peak_time as int) == peak_bytes,
-            forall|t: int| t < peak_time ==> #[trigger] live(slots@, t) < peak_bytes,
+            forall|t: int| 0 <= t < peak_time ==> #[trigger] live(slots@, t) < peak_bytes,
             peak_bytes == 0 ==> peak_time == 0,
-            budget.is_some() ==> (over_budget@.len() == 0 <==> peak_bytes <= budget.unwrap()),
-            forall|k: int| 0 <= k < over_budget@.len() ==> budget.is_some()
-                && live(slots@, (#[trigger] over_budget@[k]) as int) > budget.unwrap(),
+            over_budget@.len() == 0 <==> !exceeds(budget, peak_bytes as int),
+            forall|k: int| 0 <= k < over_budget@.len() ==>
+                exceeds(budget, live(slots@, (#[trigger] over_budget@[k]) as int)),
         decreases total - p,
     ))]
     while p < total {

@@ -16,22 +16,14 @@
 //!    count, ordered mesh shape, build-target compatibility digest, program binding, optional
 //!    kernel bundle, optional topology, and ordered compiler flags.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rime_facts::{AssemblerFingerprint, TargetSm};
 use thiserror::Error;
 
-use crate::framing::{DigestWriter, to_hex};
+use crate::framing::to_hex;
 use crate::graph::{CanonArena, CanonError, NodeId};
-
-const DOMAIN_TARGET_ARTIFACT_V1: &[u8] = b"dew.keys.artifact.v1";
-const DOMAIN_CONFIG_V1: &[u8] = b"rime.canon.config.v1";
-const DOMAIN_PROGRAM_BINDING_V1: &[u8] = b"rime.canon.program_binding.v1";
-const DOMAIN_PROGRAM_PLACED_V1: &[u8] = b"rime.canon.program_placed.v1";
-const DOMAIN_RUNG_PROGRAM_V1: &[u8] = b"rime.canon.rung_program.v1";
-const DOMAIN_RUNG_RECORD_V1: &[u8] = b"rime.canon.rung_record.v1";
-const DOMAIN_AHEAD_ARTIFACT_V1: &[u8] = b"rime.canon.ahead_artifact.v1";
+use crate::recipe::{self, ArtifactFields, RecipeFault};
 
 /// Typed validation errors for canonical recipe/key derivation.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -134,18 +126,17 @@ pub struct ArtifactRecipe<'a> {
 
 impl TargetArtifactKey {
     pub fn derive(recipe: &ArtifactRecipe<'_>) -> Self {
-        let mut w = DigestWriter::new(DOMAIN_TARGET_ARTIFACT_V1);
-        w.write_hash32(&recipe.semantic_key.0);
-        w.write_u16(recipe.target_sm.as_u16());
-        w.write_hash32(&recipe.target_facts_digest);
-        w.write_hash32(&recipe.schedule_layout_digest);
-        w.write_hash32(&recipe.compiler_options_digest);
-        w.write_u32(recipe.abi_version);
-        w.write_u32(recipe.schema_version);
-        w.write_u32(recipe.rules_revision);
-        w.write_hash32(&recipe.assembler.digest());
-        let (digest, _) = w.finalize();
-        Self(digest)
+        Self(recipe::target_artifact(&ArtifactFields {
+            semantic_key: recipe.semantic_key.0,
+            target_sm: recipe.target_sm.as_u16(),
+            target_facts: recipe.target_facts_digest,
+            schedule_layout: recipe.schedule_layout_digest,
+            compiler_options: recipe.compiler_options_digest,
+            abi_version: recipe.abi_version,
+            schema_version: recipe.schema_version,
+            rules_revision: recipe.rules_revision,
+            assembler: recipe.assembler.digest(),
+        }))
     }
 }
 
@@ -166,76 +157,18 @@ impl LocalExecKey {
     }
 }
 
-fn write_str_slice(w: &mut DigestWriter, items: &[&str]) {
-    w.write_u64(items.len() as u64);
-    for item in items {
-        w.write_str(item);
-    }
-}
-
-fn write_sorted_str_set(w: &mut DigestWriter, items: &[&str]) {
-    let mut sorted: Vec<&str> = items.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    write_str_slice(w, &sorted);
-}
-
-fn sort_unique_pairs<'a, V>(
-    field: &'static str,
-    entries: &'a [(&'a str, V)],
-) -> Result<Vec<(&'a str, &'a V)>, CanonKeyError> {
-    let mut sorted: Vec<(&'a str, &'a V)> = entries.iter().map(|(k, v)| (*k, v)).collect();
-    sorted.sort_by(|a, b| a.0.cmp(b.0));
-    for pair in sorted.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(CanonKeyError::DuplicateKey {
+impl From<RecipeFault<'_>> for CanonKeyError {
+    fn from(fault: RecipeFault<'_>) -> Self {
+        match fault {
+            RecipeFault::Repeated { field, name } => Self::DuplicateKey {
                 field,
-                key: pair[0].0.to_owned(),
-            });
+                key: name.to_owned(),
+            },
+            RecipeFault::ZeroAxis(name) => Self::ZeroMeshAxis {
+                axis: name.to_owned(),
+            },
         }
     }
-    Ok(sorted)
-}
-
-fn write_sorted_str_kv(
-    w: &mut DigestWriter,
-    field: &'static str,
-    entries: &[(&str, &str)],
-) -> Result<(), CanonKeyError> {
-    let sorted = sort_unique_pairs(field, entries)?;
-    w.write_u64(sorted.len() as u64);
-    for (k, v) in sorted {
-        w.write_str(k);
-        w.write_str(v);
-    }
-    Ok(())
-}
-
-/// Validates unique axis names and positive axis sizes while preserving exact caller axis order
-/// (mesh axis order defines device placement topology over flat device IDs).
-fn write_ordered_mesh_shape(
-    w: &mut DigestWriter,
-    field: &'static str,
-    mesh_shape: &[(&str, u64)],
-) -> Result<(), CanonKeyError> {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(mesh_shape.len());
-    w.write_u64(mesh_shape.len() as u64);
-    for &(axis, size) in mesh_shape {
-        if !seen.insert(axis) {
-            return Err(CanonKeyError::DuplicateKey {
-                field,
-                key: axis.to_owned(),
-            });
-        }
-        if size == 0 {
-            return Err(CanonKeyError::ZeroMeshAxis {
-                axis: axis.to_owned(),
-            });
-        }
-        w.write_str(axis);
-        w.write_u64(size);
-    }
-    Ok(())
 }
 
 impl ConfigKey {
@@ -268,11 +201,7 @@ impl ConfigKey {
         if unordered_cyclic_tie {
             return Err(CanonKeyError::UnorderedCyclicTie);
         }
-        let mut w = DigestWriter::new(DOMAIN_CONFIG_V1);
-        w.write_str(domain);
-        w.write_u32(canon_version);
-        w.write_hash32(&canon_digest);
-        Ok(Self(w.finalize().0))
+        Ok(Self(recipe::config(domain, canon_version, &canon_digest)))
     }
 }
 
@@ -290,26 +219,12 @@ pub struct ProgramBindingRecipe<'a> {
 
 impl ProgramBindingKey {
     pub fn derive(recipe: &ProgramBindingRecipe<'_>) -> Result<Self, CanonKeyError> {
-        let mut w = DigestWriter::new(DOMAIN_PROGRAM_BINDING_V1);
-        w.write_str(recipe.program_text_digest);
-        w.write_str(recipe.in_tree_digest);
-        w.write_str(recipe.out_tree_digest);
-        write_str_slice(&mut w, recipe.arg_types);
-        write_sorted_str_kv(&mut w, "untold_attrs", recipe.untold_attrs)?;
-        write_sorted_str_kv(&mut w, "compiler_options", recipe.compiler_options)?;
-        write_str_slice(&mut w, recipe.hoisted_constant_digests);
-        Ok(Self(w.finalize().0))
+        Ok(Self(recipe::program_binding(recipe)?))
     }
 
     /// Binds this program fingerprint to a specific ordered sequence of target device IDs.
     pub fn placed(&self, device_ids: &[u32]) -> PlacedProgramKey {
-        let mut w = DigestWriter::new(DOMAIN_PROGRAM_PLACED_V1);
-        w.write_hash32(&self.0);
-        w.write_u64(device_ids.len() as u64);
-        for &dev in device_ids {
-            w.write_u32(dev);
-        }
-        PlacedProgramKey(w.finalize().0)
+        PlacedProgramKey(recipe::placed_program(&self.0, device_ids))
     }
 }
 
@@ -330,20 +245,7 @@ pub struct RungProgramRecipe<'a> {
 
 impl RungProgramKey {
     pub fn derive(recipe: &RungProgramRecipe<'_>) -> Result<Self, CanonKeyError> {
-        let mut w = DigestWriter::new(DOMAIN_RUNG_PROGRAM_V1);
-        w.write_u32(recipe.record_version);
-        w.write_str(recipe.traced_digest);
-        write_str_slice(&mut w, recipe.code_digests);
-        w.write_u64(recipe.splits.len() as u64);
-        for &split in recipe.splits {
-            w.write_i64(split);
-        }
-        write_ordered_mesh_shape(&mut w, "mesh_shape", recipe.mesh_shape)?;
-        w.write_str(recipe.target_key);
-        write_sorted_str_kv(&mut w, "runtime_versions", recipe.runtime_versions)?;
-        write_sorted_str_kv(&mut w, "allocator_env", recipe.allocator_env)?;
-        w.write_str(recipe.remat_policy);
-        Ok(Self(w.finalize().0))
+        Ok(Self(recipe::rung_program(recipe)?))
     }
 }
 
@@ -359,11 +261,7 @@ pub struct RungRecordRecipe<'a> {
 
 impl RungRecordKey {
     pub fn derive(recipe: &RungRecordRecipe<'_>) -> Self {
-        let mut w = DigestWriter::new(DOMAIN_RUNG_RECORD_V1);
-        w.write_hash32(&recipe.program.0);
-        write_sorted_str_set(&mut w, recipe.device_limits);
-        write_str_slice(&mut w, recipe.xla_flags);
-        Self(w.finalize().0)
+        Self(recipe::rung_record(recipe))
     }
 }
 
@@ -395,28 +293,7 @@ impl AheadArtifactKey {
         if recipe.build_target_digest.is_empty() {
             return Err(CanonKeyError::EmptyBuildTarget);
         }
-        let mut w = DigestWriter::new(DOMAIN_AHEAD_ARTIFACT_V1);
-        w.write_str(recipe.generation);
-        w.write_u32(recipe.device_count);
-        write_ordered_mesh_shape(&mut w, "mesh_shape", recipe.mesh_shape)?;
-        w.write_str(recipe.build_target_digest);
-        w.write_hash32(&recipe.program.0);
-        match &recipe.kernel_bundle_digest {
-            Some(digest) => {
-                w.write_bool(true);
-                w.write_hash32(digest);
-            }
-            None => w.write_bool(false),
-        }
-        match recipe.topology_digest {
-            Some(topo) => {
-                w.write_bool(true);
-                w.write_str(topo);
-            }
-            None => w.write_bool(false),
-        }
-        write_str_slice(&mut w, recipe.xla_flags);
-        Ok(Self(w.finalize().0))
+        Ok(Self(recipe::ahead_artifact(recipe)?))
     }
 }
 
