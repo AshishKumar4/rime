@@ -55,6 +55,7 @@ pub enum Emitter {
     GatherRow,
     TopKMask,
     PrefixScan,
+    Loops,
 }
 
 use Emitter::*;

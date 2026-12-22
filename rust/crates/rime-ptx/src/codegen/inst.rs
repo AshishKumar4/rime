@@ -119,13 +119,15 @@ pub enum Imm {
     Hex(u64),
     /// Single-precision bit pattern (`0f3f800000`).
     F32(u32),
+    /// Double-precision bit pattern (`0d3ff0000000000000`).
+    F64(u64),
 }
 
 impl Imm {
     /// The 64-bit register image of the immediate (two's complement where negative).
     pub const fn bits(self) -> u64 {
         match self {
-            Self::Dec(v) | Self::Hex(v) => v,
+            Self::Dec(v) | Self::Hex(v) | Self::F64(v) => v,
             Self::Neg(v) => v as u64,
             Self::F32(bits) => bits as u64,
         }
@@ -137,6 +139,12 @@ impl Imm {
                 .then(|| u32::from_str_radix(hex, 16).ok())
                 .flatten()
                 .map(Self::F32);
+        }
+        if let Some(hex) = token.strip_prefix("0d") {
+            return (hex.len() == 16)
+                .then(|| u64::from_str_radix(hex, 16).ok())
+                .flatten()
+                .map(Self::F64);
         }
         if let Some(hex) = token.strip_prefix("0x") {
             return u64::from_str_radix(hex, 16).ok().map(Self::Hex);
@@ -155,6 +163,7 @@ impl Display for Imm {
             Self::Neg(v) => write!(f, "{v}"),
             Self::Hex(v) => write!(f, "{v:#x}"),
             Self::F32(bits) => write!(f, "0f{bits:08x}"),
+            Self::F64(bits) => write!(f, "0d{bits:016x}"),
         }
     }
 }
@@ -265,23 +274,56 @@ spelled! {
     /// A pure function of its operands into one register: no memory, no other lane, no state.
     ScalarOp {
         AbsF32 = "abs.f32",
+        AbsF64 = "abs.f64",
+        AbsS32 = "abs.s32",
+        AbsS64 = "abs.s64",
         AddF32 = "add.f32",
+        AddF64 = "add.f64",
         AddU32 = "add.u32",
         AddU64 = "add.u64",
         AndB32 = "and.b32",
+        AndB64 = "and.b64",
         AndPred = "and.pred",
+        ClzB32 = "clz.b32",
+        ClzB64 = "clz.b64",
         CvtF32Bf16 = "cvt.f32.bf16",
         CvtF32F16 = "cvt.f32.f16",
+        CvtF64F32 = "cvt.f64.f32",
+        FloorF32 = "cvt.rmi.f32.f32",
+        FloorF64 = "cvt.rmi.f64.f64",
         CvtBf16F32 = "cvt.rn.bf16.f32",
         CvtBf16x2F32 = "cvt.rn.bf16x2.f32",
         CvtF16F32 = "cvt.rn.f16.f32",
         CvtF16x2E4m3x2 = "cvt.rn.f16x2.e4m3x2",
         CvtF16x2F32 = "cvt.rn.f16x2.f32",
+        CvtF32F64 = "cvt.rn.f32.f64",
+        CvtF32S32 = "cvt.rn.f32.s32",
+        CvtF32S64 = "cvt.rn.f32.s64",
         CvtF32U32 = "cvt.rn.f32.u32",
+        CvtF32U64 = "cvt.rn.f32.u64",
+        CvtF64S32 = "cvt.rn.f64.s32",
+        CvtF64S64 = "cvt.rn.f64.s64",
+        CvtF64U32 = "cvt.rn.f64.u32",
+        CvtF64U64 = "cvt.rn.f64.u64",
         CvtE2m1x2F32 = "cvt.rn.satfinite.e2m1x2.f32",
         CvtE4m3x2F32 = "cvt.rn.satfinite.e4m3x2.f32",
         CvtE5m2x2F32 = "cvt.rn.satfinite.e5m2x2.f32",
+        RoundF32 = "cvt.rni.f32.f32",
+        RoundF64 = "cvt.rni.f64.f64",
+        CeilF32 = "cvt.rpi.f32.f32",
+        CeilF64 = "cvt.rpi.f64.f64",
+        TruncF32 = "cvt.rzi.f32.f32",
+        TruncF64 = "cvt.rzi.f64.f64",
+        CvtS32F32 = "cvt.rzi.s32.f32",
+        CvtS32F64 = "cvt.rzi.s32.f64",
+        CvtS64F32 = "cvt.rzi.s64.f32",
+        CvtS64F64 = "cvt.rzi.s64.f64",
+        CvtU32F32 = "cvt.rzi.u32.f32",
+        CvtU32F64 = "cvt.rzi.u32.f64",
+        CvtU64F32 = "cvt.rzi.u64.f32",
+        CvtU64F64 = "cvt.rzi.u64.f64",
         CvtS32U32 = "cvt.s32.u32",
+        CvtS64S32 = "cvt.s64.s32",
         CvtU16U32 = "cvt.u16.u32",
         CvtU32S32 = "cvt.u32.s32",
         CvtU32U16 = "cvt.u32.u16",
@@ -290,22 +332,36 @@ spelled! {
         CvtaParamU64 = "cvta.param.u64",
         CvtaGlobalU64 = "cvta.to.global.u64",
         DivApproxF32 = "div.approx.f32",
+        DivFullF32 = "div.full.f32",
         DivF32 = "div.rn.f32",
+        DivF64 = "div.rn.f64",
+        DivS32 = "div.s32",
+        DivS64 = "div.s64",
         DivU32 = "div.u32",
+        DivU64 = "div.u64",
         Ex2F32 = "ex2.approx.f32",
         Ex2FtzF32 = "ex2.approx.ftz.f32",
         FmaF32 = "fma.rn.f32",
+        FmaF64 = "fma.rn.f64",
         Lg2F32 = "lg2.approx.f32",
         Lg2FtzF32 = "lg2.approx.ftz.f32",
         MadLoU32 = "mad.lo.u32",
+        MadLoU64 = "mad.lo.u64",
         MaxF32 = "max.f32",
+        MaxNanF32 = "max.NaN.f32",
         MaxS32 = "max.s32",
+        MaxS64 = "max.s64",
         MaxU32 = "max.u32",
+        MaxU64 = "max.u64",
         MinF32 = "min.f32",
+        MinNanF32 = "min.NaN.f32",
         MinS32 = "min.s32",
+        MinS64 = "min.s64",
         MinU32 = "min.u32",
+        MinU64 = "min.u64",
         MovB16 = "mov.b16",
         MovB32 = "mov.b32",
+        MovB64 = "mov.b64",
         MovF32 = "mov.f32",
         MovPred = "mov.pred",
         MovS32 = "mov.s32",
@@ -313,49 +369,86 @@ spelled! {
         MovU32 = "mov.u32",
         MovU64 = "mov.u64",
         MulF32 = "mul.f32",
-        MulRnF32 = "mul.rn.f32",
+        MulF64 = "mul.f64",
         MulLoU32 = "mul.lo.u32",
         MulLoU64 = "mul.lo.u64",
+        MulRnF32 = "mul.rn.f32",
         MulWideU32 = "mul.wide.u32",
         NegF32 = "neg.f32",
+        NegF64 = "neg.f64",
+        NegS32 = "neg.s32",
+        NegS64 = "neg.s64",
+        NotB32 = "not.b32",
+        NotB64 = "not.b64",
         NotPred = "not.pred",
         OrB32 = "or.b32",
         OrB64 = "or.b64",
         OrPred = "or.pred",
         PopcB32 = "popc.b32",
+        PopcB64 = "popc.b64",
         RcpF32 = "rcp.approx.f32",
         RcpFtzF32 = "rcp.approx.ftz.f32",
+        RemS32 = "rem.s32",
+        RemS64 = "rem.s64",
         RemU32 = "rem.u32",
+        RemU64 = "rem.u64",
+        RsqrtF32 = "rsqrt.approx.f32",
         RsqrtFtzF32 = "rsqrt.approx.ftz.f32",
+        SelpB32 = "selp.b32",
+        SelpB64 = "selp.b64",
         SelpF32 = "selp.f32",
         SelpU16 = "selp.u16",
         SelpU32 = "selp.u32",
         SetpEqF32 = "setp.eq.f32",
-        SetpGeF32 = "setp.ge.f32",
-        SetpGtF32 = "setp.gt.f32",
-        SetpLeF32 = "setp.le.f32",
-        SetpLtF32 = "setp.lt.f32",
-        SetpNanF32 = "setp.nan.f32",
+        SetpEqF64 = "setp.eq.f64",
         SetpEqS32 = "setp.eq.s32",
-        SetpGeS32 = "setp.ge.s32",
-        SetpLtS32 = "setp.lt.s32",
         SetpEqU32 = "setp.eq.u32",
-        SetpGeU32 = "setp.ge.u32",
-        SetpGtU32 = "setp.gt.u32",
-        SetpLeU32 = "setp.le.u32",
-        SetpLtU32 = "setp.lt.u32",
-        SetpNeU32 = "setp.ne.u32",
         SetpEqU64 = "setp.eq.u64",
+        SetpGeF32 = "setp.ge.f32",
+        SetpGeF64 = "setp.ge.f64",
+        SetpGeS32 = "setp.ge.s32",
+        SetpGeS64 = "setp.ge.s64",
+        SetpGeU32 = "setp.ge.u32",
+        SetpGeU64 = "setp.ge.u64",
+        SetpGtF32 = "setp.gt.f32",
+        SetpGtF64 = "setp.gt.f64",
+        SetpGtS32 = "setp.gt.s32",
+        SetpGtS64 = "setp.gt.s64",
+        SetpGtU32 = "setp.gt.u32",
+        SetpGtU64 = "setp.gt.u64",
+        SetpLeF32 = "setp.le.f32",
+        SetpLeF64 = "setp.le.f64",
+        SetpLeS32 = "setp.le.s32",
+        SetpLeS64 = "setp.le.s64",
+        SetpLeU32 = "setp.le.u32",
+        SetpLeU64 = "setp.le.u64",
+        SetpLtF32 = "setp.lt.f32",
+        SetpLtF64 = "setp.lt.f64",
+        SetpLtS32 = "setp.lt.s32",
+        SetpLtS64 = "setp.lt.s64",
+        SetpLtU32 = "setp.lt.u32",
+        SetpLtU64 = "setp.lt.u64",
+        SetpNanF32 = "setp.nan.f32",
+        SetpNeU32 = "setp.ne.u32",
+        SetpNeU64 = "setp.ne.u64",
+        SetpNeuF32 = "setp.neu.f32",
+        SetpNeuF64 = "setp.neu.f64",
         ShlB32 = "shl.b32",
         ShlB64 = "shl.b64",
+        ShrS32 = "shr.s32",
+        ShrS64 = "shr.s64",
         ShrU32 = "shr.u32",
         ShrU64 = "shr.u64",
         SqrtF32 = "sqrt.rn.f32",
+        SqrtF64 = "sqrt.rn.f64",
         SubF32 = "sub.f32",
+        SubF64 = "sub.f64",
         SubU32 = "sub.u32",
         SubU64 = "sub.u64",
         TanhF32 = "tanh.approx.f32",
         XorB32 = "xor.b32",
+        XorB64 = "xor.b64",
+        XorPred = "xor.pred",
     }
 }
 
@@ -364,26 +457,54 @@ impl ScalarOp {
     pub const fn arity(self) -> usize {
         match self {
             Self::AbsF32
-            | Self::CvtF32Bf16
-            | Self::CvtF32F16
+            | Self::AbsF64
+            | Self::AbsS32
+            | Self::AbsS64
+            | Self::CeilF32
+            | Self::CeilF64
+            | Self::ClzB32
+            | Self::ClzB64
             | Self::CvtBf16F32
             | Self::CvtF16F32
             | Self::CvtF16x2E4m3x2
+            | Self::CvtF32Bf16
+            | Self::CvtF32F16
+            | Self::CvtF32F64
+            | Self::CvtF32S32
+            | Self::CvtF32S64
             | Self::CvtF32U32
+            | Self::CvtF32U64
+            | Self::CvtF64F32
+            | Self::CvtF64S32
+            | Self::CvtF64S64
+            | Self::CvtF64U32
+            | Self::CvtF64U64
+            | Self::CvtS32F32
+            | Self::CvtS32F64
             | Self::CvtS32U32
+            | Self::CvtS64F32
+            | Self::CvtS64F64
+            | Self::CvtS64S32
             | Self::CvtU16U32
+            | Self::CvtU32F32
+            | Self::CvtU32F64
             | Self::CvtU32S32
             | Self::CvtU32U16
             | Self::CvtU32U64
+            | Self::CvtU64F32
+            | Self::CvtU64F64
             | Self::CvtU64U32
-            | Self::CvtaParamU64
             | Self::CvtaGlobalU64
+            | Self::CvtaParamU64
             | Self::Ex2F32
             | Self::Ex2FtzF32
+            | Self::FloorF32
+            | Self::FloorF64
             | Self::Lg2F32
             | Self::Lg2FtzF32
             | Self::MovB16
             | Self::MovB32
+            | Self::MovB64
             | Self::MovF32
             | Self::MovPred
             | Self::MovS32
@@ -391,14 +512,34 @@ impl ScalarOp {
             | Self::MovU32
             | Self::MovU64
             | Self::NegF32
+            | Self::NegF64
+            | Self::NegS32
+            | Self::NegS64
+            | Self::NotB32
+            | Self::NotB64
             | Self::NotPred
             | Self::PopcB32
+            | Self::PopcB64
             | Self::RcpF32
             | Self::RcpFtzF32
+            | Self::RoundF32
+            | Self::RoundF64
+            | Self::RsqrtF32
             | Self::RsqrtFtzF32
             | Self::SqrtF32
-            | Self::TanhF32 => 1,
-            Self::FmaF32 | Self::MadLoU32 | Self::SelpF32 | Self::SelpU16 | Self::SelpU32 => 3,
+            | Self::SqrtF64
+            | Self::TanhF32
+            | Self::TruncF32
+            | Self::TruncF64 => 1,
+            Self::FmaF32
+            | Self::FmaF64
+            | Self::MadLoU32
+            | Self::MadLoU64
+            | Self::SelpB32
+            | Self::SelpB64
+            | Self::SelpF32
+            | Self::SelpU16
+            | Self::SelpU32 => 3,
             _ => 2,
         }
     }
@@ -408,21 +549,39 @@ impl ScalarOp {
         matches!(
             self,
             Self::SetpEqF32
-                | Self::SetpGeF32
-                | Self::SetpGtF32
-                | Self::SetpLeF32
-                | Self::SetpLtF32
-                | Self::SetpNanF32
+                | Self::SetpEqF64
                 | Self::SetpEqS32
-                | Self::SetpGeS32
-                | Self::SetpLtS32
                 | Self::SetpEqU32
-                | Self::SetpGeU32
-                | Self::SetpGtU32
-                | Self::SetpLeU32
-                | Self::SetpLtU32
-                | Self::SetpNeU32
                 | Self::SetpEqU64
+                | Self::SetpGeF32
+                | Self::SetpGeF64
+                | Self::SetpGeS32
+                | Self::SetpGeS64
+                | Self::SetpGeU32
+                | Self::SetpGeU64
+                | Self::SetpGtF32
+                | Self::SetpGtF64
+                | Self::SetpGtS32
+                | Self::SetpGtS64
+                | Self::SetpGtU32
+                | Self::SetpGtU64
+                | Self::SetpLeF32
+                | Self::SetpLeF64
+                | Self::SetpLeS32
+                | Self::SetpLeS64
+                | Self::SetpLeU32
+                | Self::SetpLeU64
+                | Self::SetpLtF32
+                | Self::SetpLtF64
+                | Self::SetpLtS32
+                | Self::SetpLtS64
+                | Self::SetpLtU32
+                | Self::SetpLtU64
+                | Self::SetpNanF32
+                | Self::SetpNeU32
+                | Self::SetpNeU64
+                | Self::SetpNeuF32
+                | Self::SetpNeuF64
         )
     }
 }

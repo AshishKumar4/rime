@@ -9,6 +9,7 @@ pub mod gemm;
 pub mod inst;
 pub mod ir;
 pub mod legalize;
+pub mod loops;
 mod machine;
 pub mod pipeline;
 mod prefetch;

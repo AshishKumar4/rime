@@ -78,11 +78,13 @@ impl Val {
 
 /// `op` on known operands; `None` where the result is only ever tensor data (narrow float
 /// conversions and hardware approximations), which the audit keeps unknown.
-fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
+pub(crate) fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
     let [a, b, c] = s;
     let (a32, b32, c32) = (a as u32, b as u32, c as u32);
     let (fa, fb, fc) = (f32::from_bits(a32), f32::from_bits(b32), f32::from_bits(c32));
     let f = |v: f32| u64::from(v.to_bits());
+    let (da, db, dc) = (f64::from_bits(a), f64::from_bits(b), f64::from_bits(c));
+    let signed = |v: i32| u64::from(v as u32);
     Some(match op {
         ScalarOp::AbsF32 => f(fa.abs()),
         ScalarOp::AddF32 => f(fa + fb),
@@ -119,7 +121,7 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::OrPred => a | b,
         ScalarOp::PopcB32 => a32.count_ones().into(),
         ScalarOp::RemU32 => a32.checked_rem(b32).unwrap_or(a32).into(),
-        ScalarOp::SelpF32 | ScalarOp::SelpU32 => (if c != 0 { a32 } else { b32 }).into(),
+        ScalarOp::SelpF32 | ScalarOp::SelpU32 | ScalarOp::SelpB32 => (if c != 0 { a32 } else { b32 }).into(),
         ScalarOp::SelpU16 => (if c != 0 { a } else { b }) & 0xffff,
         ScalarOp::SetpEqF32 => (fa == fb).into(),
         ScalarOp::SetpGeF32 => (fa >= fb).into(),
@@ -145,6 +147,87 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::SubU32 => a32.wrapping_sub(b32).into(),
         ScalarOp::SubU64 => a.wrapping_sub(b),
         ScalarOp::XorB32 => (a32 ^ b32).into(),
+        ScalarOp::AbsF64 => da.abs().to_bits(),
+        ScalarOp::AbsS32 => signed((a32 as i32).wrapping_abs()),
+        ScalarOp::AbsS64 => (a as i64).wrapping_abs() as u64,
+        ScalarOp::AddF64 => (da + db).to_bits(),
+        ScalarOp::AndB64 => a & b,
+        ScalarOp::ClzB32 => a32.leading_zeros().into(),
+        ScalarOp::ClzB64 => a.leading_zeros().into(),
+        ScalarOp::CvtF64F32 => f64::from(fa).to_bits(),
+        ScalarOp::CvtF32F64 => f(da as f32),
+        ScalarOp::CvtF32S32 => f(a32 as i32 as f32),
+        ScalarOp::CvtF32S64 => f(a as i64 as f32),
+        ScalarOp::CvtF32U64 => f(a as f32),
+        ScalarOp::CvtF64S32 => f64::from(a32 as i32).to_bits(),
+        ScalarOp::CvtF64U32 => f64::from(a32).to_bits(),
+        ScalarOp::CvtF64S64 => (a as i64 as f64).to_bits(),
+        ScalarOp::CvtF64U64 => (a as f64).to_bits(),
+        ScalarOp::CvtS32F32 => signed(fa as i32),
+        ScalarOp::CvtU32F32 => u64::from(fa as u32),
+        ScalarOp::CvtS64F32 => fa as i64 as u64,
+        ScalarOp::CvtU64F32 => fa as u64,
+        ScalarOp::CvtS32F64 => signed(da as i32),
+        ScalarOp::CvtU32F64 => u64::from(da as u32),
+        ScalarOp::CvtS64F64 => da as i64 as u64,
+        ScalarOp::CvtU64F64 => da as u64,
+        ScalarOp::RoundF32 => f(fa.round_ties_even()),
+        ScalarOp::FloorF32 => f(fa.floor()),
+        ScalarOp::CeilF32 => f(fa.ceil()),
+        ScalarOp::TruncF32 => f(fa.trunc()),
+        ScalarOp::RoundF64 => da.round_ties_even().to_bits(),
+        ScalarOp::FloorF64 => da.floor().to_bits(),
+        ScalarOp::CeilF64 => da.ceil().to_bits(),
+        ScalarOp::TruncF64 => da.trunc().to_bits(),
+        ScalarOp::CvtS64S32 => i64::from(a32 as i32) as u64,
+        ScalarOp::DivF64 => (da / db).to_bits(),
+        ScalarOp::DivS32 => signed(if b32 == 0 { -1 } else { (a32 as i32).wrapping_div(b32 as i32) }),
+        ScalarOp::DivS64 => (if b == 0 { -1 } else { (a as i64).wrapping_div(b as i64) }) as u64,
+        ScalarOp::DivU64 => a.checked_div(b).unwrap_or(u64::MAX),
+        ScalarOp::FmaF64 => da.mul_add(db, dc).to_bits(),
+        ScalarOp::MadLoU64 => a.wrapping_mul(b).wrapping_add(c),
+        ScalarOp::MaxNanF32 => f(if fa.is_nan() || fb.is_nan() { f32::NAN } else { fa.max(fb) }),
+        ScalarOp::MinNanF32 => f(if fa.is_nan() || fb.is_nan() { f32::NAN } else { fa.min(fb) }),
+        ScalarOp::MaxS64 => (a as i64).max(b as i64) as u64,
+        ScalarOp::MaxU64 => a.max(b),
+        ScalarOp::MinS64 => (a as i64).min(b as i64) as u64,
+        ScalarOp::MinU64 => a.min(b),
+        ScalarOp::MovB64 => a,
+        ScalarOp::MulF64 => (da * db).to_bits(),
+        ScalarOp::NegF64 => (-da).to_bits(),
+        ScalarOp::NegS32 => signed((a32 as i32).wrapping_neg()),
+        ScalarOp::NegS64 => a.wrapping_neg(),
+        ScalarOp::NotB32 => (!a32).into(),
+        ScalarOp::NotB64 => !a,
+        ScalarOp::PopcB64 => a.count_ones().into(),
+        ScalarOp::RemS32 => signed(if b32 == 0 { a32 as i32 } else { (a32 as i32).wrapping_rem(b32 as i32) }),
+        ScalarOp::RemS64 => (if b == 0 { a as i64 } else { (a as i64).wrapping_rem(b as i64) }) as u64,
+        ScalarOp::RemU64 => a.checked_rem(b).unwrap_or(a),
+        ScalarOp::SelpB64 => if c != 0 { a } else { b },
+        ScalarOp::SetpEqF64 => (da == db).into(),
+        ScalarOp::SetpGeF64 => (da >= db).into(),
+        ScalarOp::SetpGtF64 => (da > db).into(),
+        ScalarOp::SetpLeF64 => (da <= db).into(),
+        ScalarOp::SetpLtF64 => (da < db).into(),
+        ScalarOp::SetpNeuF32 => (fa != fb).into(),
+        ScalarOp::SetpNeuF64 => (da != db).into(),
+        ScalarOp::SetpGtS32 => (a32 as i32 > b32 as i32).into(),
+        ScalarOp::SetpLeS32 => (a32 as i32 <= b32 as i32).into(),
+        ScalarOp::SetpGeS64 => (a as i64 >= b as i64).into(),
+        ScalarOp::SetpGtS64 => (a as i64 > b as i64).into(),
+        ScalarOp::SetpLeS64 => (a as i64 <= b as i64).into(),
+        ScalarOp::SetpLtS64 => ((a as i64) < b as i64).into(),
+        ScalarOp::SetpGeU64 => (a >= b).into(),
+        ScalarOp::SetpGtU64 => (a > b).into(),
+        ScalarOp::SetpLeU64 => (a <= b).into(),
+        ScalarOp::SetpLtU64 => (a < b).into(),
+        ScalarOp::SetpNeU64 => (a != b).into(),
+        ScalarOp::ShrS32 => signed(a32 as i32 >> b32.min(31)),
+        ScalarOp::ShrS64 => (a as i64 >> b32.min(63)) as u64,
+        ScalarOp::SqrtF64 => da.sqrt().to_bits(),
+        ScalarOp::SubF64 => (da - db).to_bits(),
+        ScalarOp::XorB64 => a ^ b,
+        ScalarOp::XorPred => a ^ b,
         ScalarOp::CvtF32Bf16
         | ScalarOp::CvtF32F16
         | ScalarOp::CvtBf16F32
@@ -156,12 +239,14 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         | ScalarOp::CvtE4m3x2F32
         | ScalarOp::CvtE5m2x2F32
         | ScalarOp::DivApproxF32
+        | ScalarOp::DivFullF32
         | ScalarOp::Ex2F32
         | ScalarOp::Ex2FtzF32
         | ScalarOp::Lg2F32
         | ScalarOp::Lg2FtzF32
         | ScalarOp::RcpF32
         | ScalarOp::RcpFtzF32
+        | ScalarOp::RsqrtF32
         | ScalarOp::RsqrtFtzF32
         | ScalarOp::TanhF32 => return None,
     })
@@ -227,7 +312,7 @@ pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Va
         ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::CvtU16U32 | ScalarOp::CvtU32U16 => {
             if a1 <= 0xffff { within(a0, a1) } else { within(0, 0xffff) }
         }
-        ScalarOp::SelpF32 | ScalarOp::SelpU16 | ScalarOp::SelpU32 => {
+        ScalarOp::SelpF32 | ScalarOp::SelpU16 | ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpB64 => {
             match (c.is_known(), c.bits != 0) {
                 (true, true) => a,
                 (true, false) => b,
@@ -256,7 +341,7 @@ const fn bounds_unknowns(op: ScalarOp) -> bool {
         AndB32 | AndPred | OrPred | OrB32 | XorB32 | AddU32 | SubU32 | MulLoU32 | MulLoU64 | MulWideU32
             | MadLoU32 | ShlB32 | ShrU32 | DivU32 | RemU32 | MinU32 | MaxU32 | MinS32 | MaxS32 | PopcB32
             | MovB32 | MovF32 | MovS32 | MovU32 | CvtS32U32 | CvtU32S32 | CvtU32U64 | CvtU64U32 | MovB16
-            | MovU16 | CvtU16U32 | CvtU32U16 | SelpF32 | SelpU16 | SelpU32 | SetpEqU32 | SetpNeU32
+            | MovU16 | CvtU16U32 | CvtU32U16 | SelpF32 | SelpU16 | SelpU32 | SelpB32 | SelpB64 | SetpEqU32 | SetpNeU32
             | SetpLtU32 | SetpLeU32 | SetpGtU32 | SetpGeU32 | SetpLtS32 | SetpGeS32
     )
 }

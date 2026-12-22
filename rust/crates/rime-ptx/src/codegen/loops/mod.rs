@@ -1,0 +1,521 @@
+//! Kernels that compute tensors one element at a time, however many operations each element takes.
+//!
+//! Elementwise operations, broadcasts, transposes, reshapes, slices, concatenations, updates of a part and reductions
+//! all fit one form. A [`Loops`] has [`Part`]s, each a loop over an index space whose steps can be taken in any order.
+//! A step works out some numbers ([`Node`]s) from elements it loads at [`Index`]es, and stores them. A part may also
+//! fold numbers along dimensions of its own ([`Fold`]).
+//!
+//! # How they run
+//!
+//! Every thread takes steps of its own and none waits for another, so there is nothing to synchronize. Where the
+//! elements along the innermost dimension lie side by side, one thread takes as many steps as fill vectors of 16
+//! bytes, and loads and stores them whole. What is left over at the end, and all of it where a buffer is not aligned
+//! to 16 bytes, is done an element at a time.
+//!
+//! A fold runs in one thread from start to end, so whoever makes a [`Loops`] of a long one splits it: into one that
+//! folds pieces, and one that folds what those come to.
+
+mod index;
+mod math;
+mod write;
+
+use rime_facts::TargetSm;
+
+pub use index::Index;
+
+use crate::codegen::abi::{
+    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
+    dtype_bit,
+};
+use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ir::{
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxType,
+};
+use crate::codegen::legalize::{IsaLegalityError, IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use crate::codegen::ratchet::Emitter;
+use crate::codegen::tma::{BufferContract, BufferDType};
+use crate::leaf::CUDA_MAX_GRID_X;
+
+/// Threads of a block for a loop of `steps`: whole warps, and eight at most. What is past the last step does nothing.
+const fn threads(steps: u64) -> u64 {
+    if steps > 224 { 256 } else { steps.next_multiple_of(32) }
+}
+
+/// Inputs a kernel can have, and outputs: its ABI numbers each in a byte.
+pub const MOST_BUFFERS: usize = 1 << u8::BITS;
+
+/// The type of a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ty {
+    Pred,
+    S8,
+    S16,
+    S32,
+    S64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F16,
+    Bf16,
+    F32,
+    F64,
+}
+
+impl Ty {
+    /// Bytes an element of a tensor takes.
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Pred | Self::S8 | Self::U8 => 1,
+            Self::S16 | Self::U16 | Self::F16 | Self::Bf16 => 2,
+            Self::S32 | Self::U32 | Self::F32 => 4,
+            Self::S64 | Self::U64 | Self::F64 => 8,
+        }
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
+    }
+
+    pub const fn is_signed(self) -> bool {
+        matches!(self, Self::S8 | Self::S16 | Self::S32 | Self::S64)
+    }
+
+    /// What a buffer of it is declared as. The type says only how large elements are and how they are aligned: a
+    /// loop's integers never decide which steps it takes, as those of other kernels do.
+    const fn storage(self) -> BufferDType {
+        match self.bytes() {
+            1 => BufferDType::U8,
+            2 => BufferDType::U16,
+            4 => BufferDType::F32,
+            _ => BufferDType::F64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unary {
+    Abs,
+    Cbrt,
+    Ceil,
+    Cosine,
+    Exp,
+    ExpMinusOne,
+    Floor,
+    IsFinite,
+    LeadingZeros,
+    Log,
+    LogPlusOne,
+    Logistic,
+    Negate,
+    Not,
+    Popcnt,
+    RoundAwayFromZero,
+    RoundEven,
+    Rsqrt,
+    Sign,
+    Sine,
+    Sqrt,
+    Tan,
+    Tanh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Binary {
+    Add,
+    And,
+    Atan2,
+    Divide,
+    Maximum,
+    Minimum,
+    Multiply,
+    Or,
+    Power,
+    Remainder,
+    ShiftLeft,
+    ShiftRightArithmetic,
+    ShiftRightLogical,
+    Subtract,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Compare {
+    Eq,
+    Ne,
+    Ge,
+    Gt,
+    Le,
+    Lt,
+}
+
+/// A number that a step works out, from those of nodes before it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    /// The number whose bits, as an element of this type, are these.
+    Const(Ty, u64),
+    /// Where the step is, as an `S64`.
+    Count(Index),
+    /// An integer, moved to between 0 and `most`, for [`Index::start`].
+    Start { of: usize, most: u64 },
+    Load { input: usize, at: Index },
+    /// What a fold has come to: in [`Fold::next`] so far, and in a [`Store`] in the end.
+    Held(usize),
+    Unary(Unary, usize),
+    Binary(Binary, usize, usize),
+    Compare(Compare, usize, usize),
+    /// The second where the first is true, else the third.
+    Select(usize, usize, usize),
+    /// The product of the first two and the third, rounded once.
+    Fma(usize, usize, usize),
+    Convert(Ty, usize),
+    /// The same bits as another type of the same size.
+    Bitcast(Ty, usize),
+}
+
+/// A loop over all of `dims`, whose counters are the first dimensions of its indices. Those of its fold follow.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Part {
+    pub dims: Vec<u64>,
+    pub nodes: Vec<Node>,
+    pub fold: Option<Fold>,
+    pub stores: Vec<Store>,
+}
+
+/// Numbers that each step of a part goes over `dims` to work out.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Fold {
+    pub dims: Vec<u64>,
+    /// What it starts from. Any number of pieces of it may.
+    pub inits: Vec<usize>,
+    /// What each is after one more.
+    pub next: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Store {
+    pub output: usize,
+    pub at: Index,
+    pub of: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Buffer {
+    pub ty: Ty,
+    /// Elements, one after the other.
+    pub count: u64,
+}
+
+/// What a kernel computes. Together its parts store every element of each output once, but for one that is in place.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Loops {
+    pub inputs: Vec<Buffer>,
+    pub outputs: Vec<Buffer>,
+    pub parts: Vec<Part>,
+    /// Each output that is an input's own memory, and that input. It keeps the elements that nothing stores, and
+    /// only the step that stores one can load it.
+    pub in_place: Vec<(usize, usize)>,
+}
+
+/// Why there is no kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoopsError {
+    Target(IsaLegalityError),
+    /// More elements than a kernel's ABI, or more steps than one launch, can count.
+    TooLarge,
+    /// The loops themselves make no sense.
+    Malformed(String),
+}
+
+fn malformed<T>(what: impl Into<String>) -> Result<T, LoopsError> {
+    Err(LoopsError::Malformed(what.into()))
+}
+
+/// Whether `op` can be computed of numbers of type `ty`.
+pub const fn has_unary(op: Unary, ty: Ty) -> bool {
+    match op {
+        Unary::Abs | Unary::Negate | Unary::Sign => !matches!(ty, Ty::Pred),
+        Unary::Not => !ty.is_float(),
+        Unary::LeadingZeros | Unary::Popcnt => !ty.is_float() && !matches!(ty, Ty::Pred),
+        Unary::Ceil
+        | Unary::Floor
+        | Unary::IsFinite
+        | Unary::RoundAwayFromZero
+        | Unary::RoundEven
+        | Unary::Rsqrt
+        | Unary::Sqrt => ty.is_float(),
+        // The target has instructions for the parts of these in 32 bits, and none in 64.
+        _ => ty.is_float() && !matches!(ty, Ty::F64),
+    }
+}
+
+/// Whether `op` can be computed of numbers of type `ty`.
+pub const fn has_binary(op: Binary, ty: Ty) -> bool {
+    match op {
+        Binary::Add | Binary::Multiply | Binary::Maximum | Binary::Minimum => true,
+        Binary::Subtract | Binary::Divide => !matches!(ty, Ty::Pred),
+        Binary::And | Binary::Or | Binary::Xor => !ty.is_float(),
+        Binary::Remainder | Binary::ShiftLeft | Binary::ShiftRightArithmetic | Binary::ShiftRightLogical => {
+            !ty.is_float() && !matches!(ty, Ty::Pred)
+        }
+        Binary::Atan2 | Binary::Power => ty.is_float() && !matches!(ty, Ty::F64),
+    }
+}
+
+impl Part {
+    /// The extent of each counter: those of its own dimensions, then those of its fold.
+    fn extents(&self) -> Vec<u64> {
+        let fold = self.fold.iter().flat_map(|fold| &fold.dims);
+        self.dims.iter().chain(fold).copied().collect()
+    }
+
+    fn indices(&mut self) -> impl Iterator<Item = &mut Index> {
+        let nodes = self.nodes.iter_mut().filter_map(|node| match node {
+            Node::Count(at) | Node::Load { at, .. } => Some(at),
+            _ => None,
+        });
+        nodes.chain(self.stores.iter_mut().map(|store| &mut store.at))
+    }
+
+    /// The type of each node.
+    fn types(&self, inputs: &[Buffer]) -> Result<Vec<Ty>, LoopsError> {
+        let mut types: Vec<Ty> = Vec::with_capacity(self.nodes.len());
+        for (nth, node) in self.nodes.iter().enumerate() {
+            // A start is an index, and a number to nothing else.
+            let of = |node: usize| match (types.get(node), &self.nodes[node.min(nth)]) {
+                (Some(_), Node::Start { .. }) => malformed("a node takes a start for a number"),
+                (Some(ty), _) => Ok(*ty),
+                (None, _) => malformed("a node uses a later one"),
+            };
+            let ty = match *node {
+                Node::Const(ty, _) => ty,
+                Node::Count(_) => Ty::S64,
+                Node::Start { of: start, .. } if !of(start)?.is_float() && of(start)? != Ty::Pred => Ty::U64,
+                Node::Load { input, .. } => match inputs.get(input) {
+                    Some(buffer) => buffer.ty,
+                    None => return malformed("a node loads from no input"),
+                },
+                Node::Held(held) => match self.fold.as_ref().and_then(|fold| fold.inits.get(held)) {
+                    Some(init) if *init < nth => of(*init)?,
+                    _ => return malformed("a node uses what no fold holds"),
+                },
+                Node::Unary(Unary::IsFinite, a) if has_unary(Unary::IsFinite, of(a)?) => Ty::Pred,
+                Node::Unary(op, a) if has_unary(op, of(a)?) => of(a)?,
+                Node::Binary(op, a, b) if of(a)? == of(b)? && has_binary(op, of(a)?) => of(a)?,
+                Node::Compare(_, a, b) if of(a)? == of(b)? => Ty::Pred,
+                Node::Select(p, a, b) if of(p)? == Ty::Pred && of(a)? == of(b)? => of(a)?,
+                Node::Fma(a, b, c) if of(a)?.is_float() && of(a)? == of(b)? && of(b)? == of(c)? => of(a)?,
+                Node::Convert(ty, a) => {
+                    of(a)?;
+                    ty
+                }
+                Node::Bitcast(ty, a) if ty.bytes() == of(a)?.bytes() => ty,
+                _ => return malformed(format!("node {nth}, {node:?}, is of types it cannot be of")),
+            };
+            types.push(ty);
+        }
+        Ok(types)
+    }
+
+    /// Checks that every index is inside its buffer, and that a store is of its output's type.
+    fn check(&self, loops: &Loops) -> Result<(), LoopsError> {
+        let (types, extents) = (self.types(&loops.inputs)?, self.extents());
+        if extents.contains(&0) {
+            return malformed("a part takes no steps");
+        }
+        let inside = |at: &Index, extents: &[u64], count: u64| {
+            let known = |dim: usize| dim < extents.len();
+            let named = !at.depends(&|atom| match atom {
+                index::Atom::Dim(dim) => !known(*dim),
+                index::Atom::Start(node, most) => {
+                    self.nodes.get(*node).is_none_or(|node| !matches!(node, Node::Start { most: own, .. } if own <= most))
+                }
+                _ => false,
+            });
+            named && {
+                let (low, high) = at.bounds(extents);
+                low >= 0 && high < i128::from(count)
+            }
+        };
+        for (nth, node) in self.nodes.iter().enumerate() {
+            match node {
+                Node::Load { input, at } if !inside(at, &extents, loops.inputs[*input].count) => {
+                    return malformed(format!("node {nth} loads outside input {input}"));
+                }
+                Node::Count(at) if !inside(at, &extents, i64::MAX as u64) => {
+                    return malformed(format!("node {nth} counts below zero"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(Fold { inits, next, .. }) = &self.fold {
+            let of = |nodes: &[usize]| nodes.iter().map(|node| types.get(*node).copied()).collect::<Option<Vec<_>>>();
+            if inits.is_empty() || of(inits).is_none() || of(inits) != of(next) {
+                return malformed("a fold comes to other types than it starts from");
+            }
+        }
+        // Those that are different for each step of the fold, which is over when results are stored.
+        let mut inside_fold = vec![false; self.nodes.len()];
+        for (nth, node) in self.nodes.iter().enumerate() {
+            let counts = |at: &Index| at.depends(&|atom| matches!(atom, index::Atom::Dim(dim) if *dim >= self.dims.len()));
+            let own = matches!(node, Node::Count(at) | Node::Load { at, .. } if counts(at));
+            inside_fold[nth] = own || write::operands(node).iter().any(|operand| inside_fold[*operand]);
+        }
+        if self.stores.iter().any(|store| inside_fold.get(store.of).is_none_or(|inside| *inside)) {
+            return malformed("a part stores what is only known inside its fold");
+        }
+        for Store { output, at, of } in &self.stores {
+            let Some(buffer) = loops.outputs.get(*output) else {
+                return malformed("a part stores to no output");
+            };
+            if types.get(*of) != Some(&buffer.ty) || !inside(at, &self.dims, buffer.count) {
+                return malformed(format!("a part stores {of} outside output {output}, or as another type"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes away dimensions of one step, and makes one of neighbours that every index counts through as one.
+    fn simplify(&mut self) {
+        let kept = self.dims.len();
+        let old = self.extents();
+        // Each of the old counters, by the new one it is, or a part of.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (dim, extent) in old.iter().enumerate().filter(|(_, extent)| **extent > 1) {
+            let own = groups.last().and_then(|group| group.last()).copied();
+            let joins = own.is_some_and(|outer| {
+                (outer < kept) == (dim < kept) && self.indices().all(|at| at.is_one(outer, dim, *extent))
+            });
+            match groups.last_mut() {
+                Some(group) if joins => group.push(dim),
+                _ => groups.push(vec![dim]),
+            }
+        }
+        let extents: Vec<u64> = groups.iter().map(|group| group.iter().map(|dim| old[*dim]).product()).collect();
+        // Where counters count as one, the innermost of them has the factor of the new one, and the others go along.
+        let to = |dim: usize| match groups.iter().position(|group| group.last() == Some(&dim)) {
+            Some(new) => Index::dim(new),
+            None => Index::default(),
+        };
+        self.indices().for_each(|at| *at = at.with_dims(&to, &extents));
+        let own = groups.iter().filter(|group| group[0] < kept).count();
+        self.dims = extents[..own].to_vec();
+        if let Some(fold) = &mut self.fold {
+            fold.dims = extents[own..].to_vec();
+        }
+    }
+}
+
+impl Loops {
+    /// Whether `output` can be `input`'s own memory: no step loads from it what another may already have stored.
+    pub fn can_update(&self, output: usize, input: usize) -> bool {
+        let stores = |part: &Part| part.stores.iter().any(|store| store.output == output);
+        let alone = self.parts.iter().filter(|part| stores(part)).count() == 1;
+        self.parts.iter().all(|part| {
+            let own = |at: &Index| alone && part.stores.iter().any(|store| store.output == output && store.at == *at);
+            part.nodes.iter().all(|node| !matches!(node, Node::Load { input: from, at } if *from == input && !own(at)))
+        })
+    }
+}
+
+/// The kernel for `loops` on `target`.
+pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    for part in &loops.parts {
+        part.check(loops)?;
+    }
+    if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
+        let why = format!("input {input} is loaded where another step may have stored output {output}");
+        return Err(LoopsError::Malformed(why).into());
+    }
+    if loops.parts.is_empty() || loops.outputs.is_empty() {
+        return Err(LoopsError::Malformed("there is nothing to compute".into()).into());
+    }
+    let mut loops = loops.clone();
+    loops.parts.iter_mut().for_each(Part::simplify);
+    let written = write::write(&loops)?;
+    let threads = threads(written.steps);
+    let grid = u32::try_from(written.steps.div_ceil(threads)).ok().filter(|grid| *grid <= CUDA_MAX_GRID_X);
+    let grid = grid.ok_or(LoopsError::TooLarge)?;
+
+    let spec = |buffer: &Buffer| -> Result<FormalBufferSpec, LoopsError> {
+        let count = u32::try_from(buffer.count).map_err(|_| LoopsError::TooLarge)?;
+        Ok(FormalBufferSpec {
+            dtype_mask: dtype_bit(buffer.ty.storage()),
+            rank: Some(1),
+            dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(count) } else { DimConstraint::AnyPos }),
+            same_dtype_as_arg: None,
+        })
+    };
+    let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Result<Vec<_>, _>>();
+    let (arg_specs, ret_specs) = (specs(&loops.inputs)?, specs(&loops.outputs)?);
+    let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
+    let mut param_roles = Vec::with_capacity(loops.inputs.len() + loops.outputs.len());
+    for nth in 0..loops.inputs.len() {
+        param_roles.push(FormalParamRole::DeviceArg(place(nth)?));
+    }
+    for nth in 0..loops.outputs.len() {
+        param_roles.push(FormalParamRole::DeviceRet(place(nth)?));
+    }
+    let alias = |(output, input): &(usize, usize)| -> Result<AliasRule, LoopsError> {
+        Ok(AliasRule { arg_index: place(*input)?, ret_index: place(*output)?, required: true })
+    };
+    let abi = FormalKernelAbi {
+        scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
+        param_roles,
+        tma_expectations: Vec::new(),
+        arg_specs,
+        ret_specs,
+        allowed_aliases: loops.in_place.iter().map(alias).collect::<Result<_, _>>()?,
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads as u32, 1, 1],
+        required_cluster: [1; 3],
+        grid_rules: [GridDimRule::Fixed(grid), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        ptx_blake3: [0; 32],
+    };
+    let request = IsaRequest {
+        target_sm: target,
+        // It says nothing where there are no products.
+        mma_dtype: MmaDType::Bf16,
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads as u32,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: false,
+    };
+    let plan = legalize_nvidia_request(request).map_err(LoopsError::Target)?;
+    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
+    // Programs have many of these, and in a profile each is told by its name.
+    let digest = blake3::hash(written.body.join("\n").as_bytes()).to_hex();
+    let pointer = |name: String| PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) };
+    let kernel = PtxKernel {
+        name: format!("rime_loops_{}", &digest[..16]),
+        params: written.params.into_iter().map(pointer).collect(),
+        directives: KernelDirectives { reqntid: Some([threads as u32, 1, 1]), ..KernelDirectives::default() },
+        extern_shared_sym: None,
+        reg_decls: written.registers,
+        body: written.body.into(),
+    };
+    certify_kernel(Emitter::Loops, facts, plan, 0, kernel, abi)
+}
+
+impl Buffer {
+    /// What a launch is given for it.
+    pub fn contract(&self) -> BufferContract {
+        let dims = std::array::from_fn(|dim| if dim == 0 { self.count } else { 0 });
+        BufferContract { dtype: self.ty.storage(), rank: 1, dims }
+    }
+}
+
+#[cfg(test)]
+mod tests;

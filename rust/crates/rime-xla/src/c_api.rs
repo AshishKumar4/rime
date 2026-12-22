@@ -136,7 +136,7 @@ fn status_for_error(err: &XlaError) -> RimeXlaErrorStatus {
         XlaError::Wire(_) | XlaError::InvalidContract { .. } | XlaError::UnsupportedLayout(_) => {
             RimeXlaErrorStatus::InvalidInput
         }
-        XlaError::Ptx(_) | XlaError::Verification(_) => RimeXlaErrorStatus::CompileFailed,
+        XlaError::Ptx(_) | XlaError::Verification(_) | XlaError::UnsupportedLoops(_) => RimeXlaErrorStatus::CompileFailed,
     }
 }
 
