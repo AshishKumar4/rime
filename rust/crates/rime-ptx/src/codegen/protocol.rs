@@ -33,7 +33,7 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, Watch,
+    Buffer, Coverage, Launch, Machine, ParamValue, Program, Rounds, Run, Watch,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -698,22 +698,19 @@ impl Audit<'_> {
         // Phases completed at the previous length, until that stops growing or parities repeated.
         let mut growing = Vec::new();
         for &i in &looped {
-            let phases = self.run_long(i, SHORT_RUNS[0])?;
-            let (steps, meetings) = (self.coverage.longest_trip, self.coverage.meetings);
-            let reached = self.run_long(i, SHORT_RUNS[1])?;
+            let few = self.run_long(i, SHORT_RUNS[0])?;
+            let more = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles. Copies show steps, and so do barriers
             // where no CTA has had a second tile.
-            let waits_more = reached > phases || self.coverage.meetings > meetings;
-            if ctas > 1 && self.coverage.longest_trip <= steps && (!waits_more || ctas < SHORT_RUNS[1]) {
+            let waits_more = more.phases > few.phases || more.meetings > few.meetings;
+            if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < SHORT_RUNS[1]) {
                 let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
                     .is_some_and(is_integer);
                 let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
-            if reached < REPEATED_PHASES
-                && (reached != phases || self.coverage.longest_trip > steps)
-            {
-                growing.push((i, reached));
+            if more.phases < REPEATED_PHASES && (more.phases != few.phases || more.trip > few.trip) {
+                growing.push((i, more.phases));
             }
         }
         // A mask or the integer operands may leave a loop one step where the launches above ran it.
@@ -735,7 +732,7 @@ impl Audit<'_> {
             }
             let mut still = Vec::new();
             for (i, phases) in growing {
-                let reached = self.run_long(i, tiles)?;
+                let reached = self.run_long(i, tiles)?.phases;
                 if reached < REPEATED_PHASES && reached != phases {
                     still.push((i, reached));
                 }
@@ -756,18 +753,19 @@ impl Audit<'_> {
         Ok(self.coverage.pipelines.defects(self.abi.smem_bytes, self.facts.max_smem_bytes, text))
     }
 
-    /// Launches with `tiles` tiles along the free dimension `i` and one along the others; the phases
-    /// some barrier completed.
-    fn run_long(&mut self, i: usize, tiles: u64) -> Result<u32, String> {
+    /// Launches with `tiles` tiles along the free dimension `i` and one along the others; how far they got.
+    fn run_long(&mut self, i: usize, tiles: u64) -> Result<Rounds, String> {
         let mut shape = vec![Extent::Whole(1); self.free.len()];
         shape[i] = Extent::Tiles(tiles);
         self.run_shapes(&[(shape.clone(), Values::Ordinary)])?;
+        let mut rounds = self.coverage.rounds;
         // Some kernels copy rows of whole vectors another way than others.
         if self.missed().is_some() {
             shape[i] = Extent::Whole(tiles);
             self.run_shapes(&[(shape, Values::Ordinary)])?;
+            rounds = rounds.most(self.coverage.rounds);
         }
-        Ok(self.coverage.phases)
+        Ok(rounds)
     }
 
     /// Launches with `tiles` tiles along the looped dimension `i` and as many elements along the grid, so that

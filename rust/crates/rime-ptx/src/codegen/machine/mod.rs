@@ -773,17 +773,34 @@ impl Bytes {
     }
 }
 
+/// How far a launch got in its loops: the most any cluster did.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Rounds {
+    /// Phases one barrier completed.
+    pub(crate) phases: u32,
+    /// Times the warps of a CTA met at `bar.sync`.
+    pub(crate) meetings: u32,
+    /// Batches in one trip.
+    pub(crate) trip: usize,
+}
+
+impl Rounds {
+    pub(crate) fn most(self, other: Self) -> Self {
+        Self {
+            phases: self.phases.max(other.phases),
+            meetings: self.meetings.max(other.meetings),
+            trip: self.trip.max(other.trip),
+        }
+    }
+}
+
 /// What a set of launches exercised.
 #[derive(Debug, Clone)]
 pub(crate) struct Coverage {
     /// Per program index, whether some lane executed it.
     pub(crate) executed: Vec<bool>,
-    /// Most phases any barrier completed in the last launch.
-    pub(crate) phases: u32,
-    /// Most times the warps of a CTA met at `bar.sync` in the last launch.
-    pub(crate) meetings: u32,
-    /// Most batches in one trip of the last launch.
-    pub(crate) longest_trip: usize,
+    /// Of the last launch.
+    pub(crate) rounds: Rounds,
     /// How all launches overlapped their asynchronous work.
     pub(crate) pipelines: Pipelines,
     /// For each buffer, each statement that moves some of it. One whose address is unknown may move some of any buffer.
@@ -809,9 +826,7 @@ pub(crate) struct Moves {
 
 #[derive(Debug, Clone, Default)]
 struct LaunchCoverage {
-    phases: u32,
-    meetings: u32,
-    longest_trip: usize,
+    rounds: Rounds,
     /// Bytes written per buffer.
     written: Vec<Bytes>,
     /// A store happened only for data-dependent lanes, so `written` is a lower bound.
@@ -823,9 +838,7 @@ impl Coverage {
     pub(crate) fn new(program: &Program<'_>, smem_bytes: u32) -> Self {
         Self {
             executed: vec![false; program.len()],
-            phases: 0,
-            meetings: 0,
-            longest_trip: 0,
+            rounds: Rounds::default(),
             pipelines: Pipelines::new(smem_bytes),
             moves: BTreeMap::new(),
             needs: BTreeMap::new(),
@@ -856,9 +869,7 @@ impl Coverage {
         let launches = self.launches.iter();
         Self {
             executed: vec![false; self.executed.len()],
-            phases: 0,
-            meetings: 0,
-            longest_trip: 0,
+            rounds: Rounds::default(),
             pipelines: self.pipelines.apart(),
             moves: BTreeMap::new(),
             needs: BTreeMap::new(),
@@ -875,9 +886,7 @@ impl Coverage {
         other.needs.into_iter().for_each(|(buffer, bytes)| self.note_need(buffer, bytes));
         let sets = self.pipelines.add(other.pipelines);
         for (launch, other) in self.launches.iter_mut().zip(other.launches) {
-            launch.phases = launch.phases.max(other.phases);
-            launch.meetings = launch.meetings.max(other.meetings);
-            launch.longest_trip = launch.longest_trip.max(other.longest_trip);
+            launch.rounds = launch.rounds.most(other.rounds);
             launch.conditional_store |= other.conditional_store;
             for (written, other) in launch.written.iter_mut().zip(other.written) {
                 written.words.iter_mut().zip(other.words).for_each(|(words, other)| *words |= other);
@@ -889,7 +898,7 @@ impl Coverage {
     /// Ends the launch `index` of those begun, all of whose clusters ran.
     pub(crate) fn end(&mut self, index: usize) {
         let launch = &mut self.launches[index];
-        (self.phases, self.meetings, self.longest_trip) = (launch.phases, launch.meetings, launch.longest_trip);
+        self.rounds = launch.rounds;
         self.pipelines.stores.end_launch(std::mem::take(&mut launch.stores));
     }
 
@@ -3149,13 +3158,12 @@ impl<'a> Machine<'a> {
 
     /// Hands what this run showed to the verdict over all launches, for each of the launches it stands for.
     fn finish(&mut self) {
-        let longest_trip = self.note_pipelines();
+        let trip = self.note_pipelines();
         let meetings = self.ctas.iter().map(|cta| cta.meetings).max().unwrap_or(0);
+        let rounds = Rounds { phases: self.phases, meetings, trip };
         for index in std::iter::once(self.index).chain(self.followers.finished()) {
             let launch = &mut self.coverage.launches[index];
-            launch.phases = launch.phases.max(self.phases);
-            launch.meetings = launch.meetings.max(meetings);
-            launch.longest_trip = launch.longest_trip.max(longest_trip);
+            launch.rounds = launch.rounds.most(rounds);
             launch.conditional_store |= self.conditional_store;
         }
     }
