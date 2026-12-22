@@ -1834,7 +1834,8 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(7)]
+    // A wire frame, compared byte by byte, and the end of the loop.
+    #[kani::unwind(137)]
     fn verify_tma_spec_validation_and_2d_derivation_no_panic() {
         let target = match kani::any::<u8>() % 8 {
             0 => TargetSm::Sm80,
@@ -1881,7 +1882,8 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(7)]
+    // A wire frame, compared byte by byte, and the end of the loop.
+    #[kani::unwind(137)]
     fn verify_tma_3d_derivation_exact_no_panic() {
         let target = match kani::any::<u8>() % 8 {
             0 => TargetSm::Sm80,
@@ -1927,7 +1929,8 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(7)]
+    // A wire frame, compared byte by byte, and the end of the loop.
+    #[kani::unwind(137)]
     fn verify_tma_spec_wire_decode_arbitrary_bytes_bijective_no_panic() {
         let raw: [u8; TMA_SPEC_WIRE_BYTES] = kani::any();
         if let Ok(spec) = TmaTiledSpec::decode_wire(&raw) {
