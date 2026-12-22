@@ -312,6 +312,11 @@ spelled! {
         RoundF64 = "cvt.rni.f64.f64",
         CeilF32 = "cvt.rpi.f32.f32",
         CeilF64 = "cvt.rpi.f64.f64",
+        CutF32F64 = "cvt.rz.f32.f64",
+        CutF32S32 = "cvt.rz.f32.s32",
+        CutF32S64 = "cvt.rz.f32.s64",
+        CutF32U32 = "cvt.rz.f32.u32",
+        CutF32U64 = "cvt.rz.f32.u64",
         TruncF32 = "cvt.rzi.f32.f32",
         TruncF64 = "cvt.rzi.f64.f64",
         CvtS32F32 = "cvt.rzi.s32.f32",
@@ -464,6 +469,11 @@ impl ScalarOp {
             | Self::CeilF64
             | Self::ClzB32
             | Self::ClzB64
+            | Self::CutF32F64
+            | Self::CutF32S32
+            | Self::CutF32S64
+            | Self::CutF32U32
+            | Self::CutF32U64
             | Self::CvtBf16F32
             | Self::CvtF16F32
             | Self::CvtF16x2E4m3x2

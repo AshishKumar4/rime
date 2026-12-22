@@ -79,6 +79,9 @@ impl Val {
 /// `op` on known operands; `None` where the result is only ever tensor data (narrow float
 /// conversions and hardware approximations), which the audit keeps unknown.
 pub(crate) fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
+    // The bits of `near`, the nearest float to a number, or of the one before it where it is `past` the number.
+    let cut = |near: f32, past: &dyn Fn(f32) -> bool| u64::from(near.to_bits() - u32::from(past(near)));
+    let cut_integer = |val: i128| cut(val as f32, &|near| (near as i128).unsigned_abs() > val.unsigned_abs());
     let [a, b, c] = s;
     let (a32, b32, c32) = (a as u32, b as u32, c as u32);
     let (fa, fb, fc) = (f32::from_bits(a32), f32::from_bits(b32), f32::from_bits(c32));
@@ -159,6 +162,11 @@ pub(crate) fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::CvtF32S32 => f(a32 as i32 as f32),
         ScalarOp::CvtF32S64 => f(a as i64 as f32),
         ScalarOp::CvtF32U64 => f(a as f32),
+        ScalarOp::CutF32F64 => cut(da as f32, &|near| f64::from(near).abs() > da.abs()),
+        ScalarOp::CutF32S32 => cut_integer((a32 as i32).into()),
+        ScalarOp::CutF32S64 => cut_integer((a as i64).into()),
+        ScalarOp::CutF32U32 => cut_integer(a32.into()),
+        ScalarOp::CutF32U64 => cut_integer(a.into()),
         ScalarOp::CvtF64S32 => f64::from(a32 as i32).to_bits(),
         ScalarOp::CvtF64U32 => f64::from(a32).to_bits(),
         ScalarOp::CvtF64S64 => (a as i64 as f64).to_bits(),

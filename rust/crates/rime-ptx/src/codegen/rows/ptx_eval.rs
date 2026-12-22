@@ -104,12 +104,8 @@ pub fn f32_to_f16(x: f32) -> u16 {
         return sign | 0x7c00;
     }
     if h_exp <= 0 {
-        if h_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x80_0000) >> (1 - h_exp);
-        let round = (m + 0x1000 + ((m >> 13) & 1)) >> 13;
-        return sign | (round as u16);
+        // In units of 2^-24, which a float has all digits for.
+        return sign | (x.abs() * 2.0f32.powi(24)).round_ties_even() as u16;
     }
     let lsb = (mant >> 13) & 1;
     let rounded = mant + 0x0fff + lsb;

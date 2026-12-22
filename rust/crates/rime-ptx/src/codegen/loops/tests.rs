@@ -201,6 +201,120 @@ fn every_type_is_loaded_and_stored_as_it_is() {
 }
 
 #[test]
+fn halves_that_are_only_moved_keep_every_bit() {
+    // What is no number has many forms, of which arithmetic leaves one.
+    let count = 1 << 16;
+    let bytes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+    let back: Vec<u8> = (0..=u16::MAX).rev().flat_map(u16::to_le_bytes).collect();
+    let turned = Index::constant(count as i64 - 1).plus(&Index::dim(0).times(-1));
+    for (ty, to) in [(Ty::F16, Ty::U16), (Ty::Bf16, Ty::S16), (Ty::U16, Ty::F16), (Ty::F16, Ty::Bf16), (Ty::F16, Ty::F16)] {
+        let picked = vec![
+            load(0, turned.clone()),
+            load(1, Index::dim(0)),
+            Node::Compare(Compare::Eq, 1, 1),
+            Node::Select(2, 0, 0),
+            Node::Bitcast(to, 3),
+        ];
+        let loops = one(vec![buffer(ty, count), buffer(Ty::U16, count)], buffer(to, count), each(&[count], picked));
+        for shift in SHIFTS {
+            assert!(run(&loops, &[bytes.clone(), bytes.clone()], shift)[0] == back, "{ty:?} as {to:?}");
+        }
+    }
+    let loops = one(Vec::new(), buffer(Ty::F16, 9), each(&[9], vec![Node::Const(Ty::F16, 0x7c01)]));
+    assert_eq!(run(&loops, &[], 0)[0], [0x01, 0x7c].repeat(9));
+}
+
+/// The bits of the float of type `ty`, of 16 bits, nearest to `val`: the even one of two as near.
+fn half(ty: Ty, val: f64) -> u16 {
+    let (digits, least) = if ty == Ty::F16 { (10, -24) } else { (7, -133) };
+    let size = val.abs();
+    let exponent = (size.to_bits() >> 52) as i32 - 1023;
+    let unit = 2f64.powi((exponent - digits).max(least));
+    let near = ((size / unit).round_ties_even() * unit) as f32;
+    let bits = if ty == Ty::F16 { f32_to_f16(near) } else { f32_to_bf16(near) };
+    bits | u16::from(val.is_sign_negative()) << 15
+}
+
+fn halves(bytes: &[u8]) -> Vec<u16> {
+    bytes.as_chunks::<2>().0.iter().map(|val| u16::from_le_bytes(*val)).collect()
+}
+
+#[test]
+fn numbers_of_many_digits_are_rounded_once() {
+    // Between two floats of 16 bits, and a little to either side, which a float of 32 does not show.
+    let mut points = vec![0.0, -0.0, 65519.99999999, 65520.0, 1e300, -1e300, 3.4e38, 2f64.powi(-25), 1e-310];
+    for digits in [7, 10] {
+        for exponent in [-140, -133, -126, -25, -24, -20, -14, -3, 0, 1, 15, 16, 40, 100] {
+            for part in [0, 1, 5] {
+                let between = 1.0 + (f64::from(part) + 0.5) * 2f64.powi(-digits);
+                for off in [0.0, 2f64.powi(-26), -(2f64.powi(-26)), 2f64.powi(-50), -(2f64.powi(-50))] {
+                    points.extend([(between + off) * 2f64.powi(exponent), -(between + off) * 2f64.powi(exponent)]);
+                }
+            }
+        }
+    }
+    let integers: Vec<i64> = points.iter().filter(|val| val.abs() < 2f64.powi(62)).map(|val| *val as i64)
+        .chain((0..60).flat_map(|by| [(1 << by) + (1 << by >> 11) + 1, (1 << by) + (1 << by >> 8) + 1, -(1 << by) - (1 << by >> 8) - 1]))
+        .collect();
+    let converted = |from: Ty, to: Ty, bytes: Vec<u8>| {
+        let count = bytes.len() as u64 / from.bytes();
+        let nodes = vec![load(0, Index::dim(0)), Node::Convert(to, 0)];
+        halves(&run(&one(vec![buffer(from, count)], buffer(to, count), each(&[count], nodes)), &[bytes], 0)[0])
+    };
+    for to in [Ty::F16, Ty::Bf16] {
+        let found = converted(Ty::F64, to, points.iter().flat_map(|val| val.to_le_bytes()).collect());
+        for (point, found) in points.iter().zip(found) {
+            assert_eq!(found, half(to, *point), "{point:e} as {to:?}");
+        }
+        for from in [Ty::S64, Ty::U64, Ty::S32, Ty::U32] {
+            let bytes = from.bytes() as usize;
+            let vals: Vec<i64> = integers.iter().copied().map(|val| match from {
+                Ty::S64 => val,
+                Ty::U64 => val.wrapping_abs(),
+                Ty::S32 => i64::from(val as i32),
+                _ => i64::from(val as u32),
+            }).collect();
+            let found = converted(from, to, vals.iter().flat_map(|val| val.to_le_bytes()[..bytes].to_vec()).collect());
+            for (val, found) in vals.iter().zip(found) {
+                // One with more digits than 64-bit floats have keeps its first, and an odd one for the rest.
+                let cut = (64 - val.unsigned_abs().leading_zeros()).saturating_sub(51);
+                let first = val.unsigned_abs() >> cut;
+                let odd = first | u64::from(first << cut != val.unsigned_abs());
+                let want = odd as f64 * 2f64.powi(cut as i32);
+                assert_eq!(found, half(to, if *val < 0 { -want } else { want }), "{val} of {from:?} as {to:?}");
+            }
+        }
+    }
+
+    // a * b + c, whose exact value has at most 80 digits.
+    let some = |seed: u32| (0..4000u32).map(move |nth| {
+        let bits = nth.wrapping_add(seed).wrapping_mul(0x9e37_79b9) >> 13;
+        let bits = bits as u16;
+        if bits & 0x7c00 == 0x7c00 { bits & 0x83ff } else { bits }
+    });
+    // 1 + 2^-10 squared is 2^-20 more than the middle of two of 11 digits, once 2^-11 less 2^-9 is added; and so on.
+    let near = [(0x3c01u16, 0x3c01u16, 0x1000u16), (0x3c01, 0x3c01, 0x9000), (0x3bff, 0x3bff, 0x0001), (0x4001, 0x3c01, 0x8001)];
+    let all: Vec<(u16, u16, u16)> = some(1).zip(some(77)).zip(some(5000)).map(|((a, b), c)| (a, b, c)).chain(near).collect();
+    let count = all.len() as u64;
+    let nodes = vec![load(0, Index::dim(0)), load(1, Index::dim(0)), load(2, Index::dim(0)), Node::Fma(0, 1, 2)];
+    let loops = one(vec![buffer(Ty::F16, count); 3], buffer(Ty::F16, count), each(&[count], nodes));
+    let column = |of: fn(&(u16, u16, u16)) -> u16| all.iter().flat_map(|all| of(all).to_le_bytes()).collect::<Vec<u8>>();
+    let found = run(&loops, &[column(|all| all.0), column(|all| all.1), column(|all| all.2)], 0);
+    for ((a, b, c), found) in all.iter().zip(halves(&found[0])) {
+        // In units of 2^-48.
+        let whole = |bits: u16, by: i32| (f64::from(f16_to_f32(bits)) * 2f64.powi(by)) as i128;
+        let exact = whole(*a, 24) * whole(*b, 24) + whole(*c, 48);
+        let size = exact.unsigned_abs();
+        let cut = (128 - size.leading_zeros()).saturating_sub(51);
+        let odd = size >> cut | u128::from(size >> cut << cut != size);
+        let want = odd as f64 * 2f64.powi(cut as i32 - 48);
+        let want = half(Ty::F16, if exact < 0 { -want } else { want });
+        assert_eq!(found & 0x7fff, want & 0x7fff, "{a:#x} * {b:#x} + {c:#x}");
+        assert!(want & 0x7fff == 0 || found == want, "{a:#x} * {b:#x} + {c:#x}");
+    }
+}
+
+#[test]
 fn folds_go_over_every_element_once() {
     // The sum, and the first largest with its place, over the second and last of three dimensions, or the first.
     let dims = [6u64, 5, 9];
@@ -412,6 +526,25 @@ fn a_step_can_load_what_it_updates() {
     for shift in SHIFTS {
         assert_eq!(read(&run(&own(Index::dim(0)), &[floats(&vals), floats(&vals)], shift)[0]), want);
     }
+    // Zeros go where the old numbers were, and those elsewhere, in either order; and two change places.
+    let of = |output, of| Store { output, at: Index::dim(0), of };
+    let (old, new) = (load(0, Index::dim(0)), load(1, Index::dim(0)));
+    let zeros = vec![0f32; 37];
+    let others: Vec<f32> = vals.iter().map(|val| -val).collect();
+    let both = vec![(0, 0), (1, 1)];
+    for (nodes, stores, in_place, want) in [
+        (vec![Node::Const(Ty::F32, 0), old.clone()], vec![of(0, 0), of(1, 1)], vec![(0, 0)], [&zeros, &vals]),
+        (vec![Node::Const(Ty::F32, 0), old.clone()], vec![of(1, 1), of(0, 0)], vec![(0, 0)], [&zeros, &vals]),
+        (vec![old, new], vec![of(0, 1), of(1, 0)], both, [&others, &vals]),
+    ] {
+        let part = Part { dims: vec![37], nodes, fold: None, stores };
+        let f32s = vec![buffer(Ty::F32, 37); 2];
+        let loops = Loops { inputs: f32s.clone(), outputs: f32s, parts: vec![part], in_place };
+        for shift in SHIFTS {
+            let found = run(&loops, &[floats(&vals), floats(&others)], shift);
+            assert_eq!([&read(&found[0]), &read(&found[1])], want);
+        }
+    }
     let backwards = own(Index::constant(36).plus(&Index::dim(0).times(-1)));
     assert!(matches!(emit(&backwards, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_)))));
 }
@@ -433,4 +566,40 @@ fn loops_that_make_no_sense_are_refused() {
     assert!(refused(f32s(4), vec![own(), Node::Binary(Binary::And, 0, 0)], 4));
     assert!(refused(f32s(4), vec![Node::Unary(Unary::Exp, 1), own()], 4));
     assert!(refused(f32s(4), vec![own(), Node::Held(0)], 4));
+    // Made for three steps, of which none divides less than nothing, and used for as many or more.
+    let divided = |steps: u64| {
+        let at = Index::constant(4).plus(&Index::dim(0).times(-1)).div(3, &[3]);
+        let loops = one(f32s(2), buffer(Ty::F32, steps), each(&[steps], vec![load(0, at)]));
+        matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))
+    };
+    assert_eq!([3, 5, 6, 8].map(divided), [false, false, true, true]);
+
+    // A start is known before the step that names it, and is a number to nothing.
+    let s32s = || vec![buffer(Ty::S32, 4)];
+    let start = |of| Node::Start { of, most: 3 };
+    let part = |nodes: Vec<Node>, fold: Option<Fold>, of: usize| {
+        let loops = Loops {
+            inputs: s32s(),
+            outputs: vec![buffer(if of >= 9 { Ty::U64 } else { Ty::S32 }, 1)],
+            parts: vec![Part { dims: vec![1], nodes, fold, stores: vec![Store { output: 0, at: Index::dim(0), of: of % 9 }] }],
+            in_place: Vec::new(),
+        };
+        matches!(emit(&loops, TargetSm::Sm103a), Err(EmitError::Plan(LoopsError::Malformed(_))))
+    };
+    let at = |node| load(0, Index::start(node, 3));
+    assert!(!part(vec![load(0, Index::dim(0)), start(0), at(1)], None, 2));
+    assert!(part(vec![at(1), start(0)], None, 0));
+    assert!(part(vec![start(1), load(0, Index::dim(0))], None, 1));
+    assert!(part(vec![Node::Const(Ty::S32, 0), start(0)], None, 9 + 1));
+
+    // A fold starts from what is known before it, and is over when its results are stored.
+    let zero = Node::Const(Ty::S32, 0);
+    let fold = |inits: Vec<usize>, next: Vec<usize>| Some(Fold { dims: vec![4], inits, next });
+    let sum = Node::Binary(Binary::Add, 1, 2);
+    let each = load(0, Index::dim(1));
+    assert!(!part(vec![zero.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0], vec![3]), 1));
+    assert!(part(vec![each.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0], vec![3]), 1));
+    assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0, 1], vec![3, 3]), 1));
+    assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum], fold(vec![0], vec![4]), 1));
+    assert!(part(vec![zero, Node::Held(0), each], fold(vec![0], vec![1]), 2));
 }

@@ -2,7 +2,8 @@
 //!
 //! Integers of 32 bits or fewer are in 32-bit registers, extended by their sign or by zeros. Floats of 16 bits are
 //! computed in 32 and rounded after each operation, as StableHLO has it. That is the nearest number of 16 bits, since
-//! 32-bit sums, products, quotients and roots have more than twice as many digits.
+//! 32-bit sums, products, quotients and roots have more than twice as many digits. What comes from more digits than 32
+//! bits have is rounded once too, by way of [`Writer::odd`].
 //!
 //! What the target has no exact instruction for comes from its approximations where they are as good as the numbers'
 //! own rounding, and otherwise from 64-bit arithmetic, which is slower but as good for every argument.
@@ -158,6 +159,13 @@ impl Writer {
         };
         let half = self.narrow(ty, &val);
         self.widen(ty, &half)
+    }
+
+    /// `low`, a 32-bit float with what it had no digits for cut off, and an odd last digit where anything was. It
+    /// rounds to the 16-bit float that the number itself does: only what is exactly between two of them is even.
+    fn odd(&mut self, low: &str, cut: &str) -> String {
+        let odd = self.v("or.b32", &[low, "1"]);
+        self.v("selp.b32", &[&odd, low, cut])
     }
 
     /// The bits of a 16-bit float.
@@ -718,11 +726,30 @@ impl Writer {
     }
 
     pub(super) fn fma(&mut self, ty: Ty, a: &str, b: &str, c: &str) -> String {
-        if ty == Ty::F64 {
-            return self.w("fma.rn.f64", &[a, b, c]);
+        match ty {
+            Ty::F64 => return self.w("fma.rn.f64", &[a, b, c]),
+            Ty::F32 => return self.v("fma.rn.f32", &[a, b, c]),
+            _ => {}
         }
-        let val = self.v("fma.rn.f32", &[a, b, c]);
-        self.rounded(ty, val)
+        // The product has all its digits in 64 bits. The sum may not, and is made odd where it does not.
+        let [a, b, c] = [a, b, c].map(|val| self.w("cvt.f64.f32", &[val]));
+        let product = self.w("mul.f64", &[&a, &b]);
+        let sum = self.w("add.f64", &[&product, &c]);
+        let of_c = self.w("sub.f64", &[&sum, &product]);
+        let of_product = self.w("sub.f64", &[&sum, &of_c]);
+        let (rest, more) = (self.w("sub.f64", &[&product, &of_product]), self.w("sub.f64", &[&c, &of_c]));
+        let lost = self.w("add.f64", &[&rest, &more]);
+        let size = self.w("abs.f64", &[&lost]);
+        let some = self.p("setp.gt.f64", &[&size, &f64_bits(0.0)]);
+        let last = self.w("and.b64", &[&sum, "1"]);
+        let even = self.p("setp.eq.u64", &[&last, "0"]);
+        let signs = self.w("xor.b64", &[&lost, &sum]);
+        let against = self.p("setp.lt.s64", &[&signs, "0"]);
+        let (less, more) = (self.w("sub.u64", &[&sum, "1"]), self.w("add.u64", &[&sum, "1"]));
+        let next = self.w("selp.b64", &[&less, &more, &against]);
+        let moves = self.p("and.pred", &[&some, &even]);
+        let val = self.w("selp.b64", &[&next, &sum, &moves]);
+        self.convert(Ty::F64, ty, &val)
     }
 
     pub(super) fn compare(&mut self, op: Compare, ty: Ty, a: &str, b: &str) -> String {
@@ -770,8 +797,12 @@ impl Writer {
                 let zero = self.constant(from, 0);
                 self.compare(Compare::Ne, from, a, &zero)
             }
+            (Ty::F64, Ty::F32) => self.v("cvt.rn.f32.f64", &[a]),
             (Ty::F64, _) if to.is_float() => {
-                let val = self.v("cvt.rn.f32.f64", &[a]);
+                let low = self.v("cvt.rz.f32.f64", &[a]);
+                let back = self.w("cvt.f64.f32", &[&low]);
+                let cut = self.p("setp.neu.f64", &[&back, a]);
+                let val = self.odd(&low, &cut);
                 self.rounded(to, val)
             }
             (_, Ty::F64) if from.is_float() => self.w("cvt.f64.f32", &[a]),
@@ -781,7 +812,16 @@ impl Writer {
                 if to == Ty::F64 {
                     return self.w(&format!("cvt.rn.f64.{kind}"), &[a]);
                 }
-                let val = self.v(&format!("cvt.rn.f32.{kind}"), &[a]);
+                // Those of 16 bits or fewer have no more digits than a 32-bit float.
+                if to == Ty::F32 || from.bytes() < 4 {
+                    let val = self.v(&format!("cvt.rn.f32.{kind}"), &[a]);
+                    return self.rounded(to, val);
+                }
+                let low = self.v(&format!("cvt.rz.f32.{kind}"), &[a]);
+                let (bank, bits) = if wide { (Bank::B64, 64) } else { (Bank::B32, 32) };
+                let back = self.op(bank, &format!("cvt.rzi.{kind}.f32"), &[&low]);
+                let cut = self.p(&format!("setp.ne.u{bits}"), &[&back, a]);
+                let val = self.odd(&low, &cut);
                 self.rounded(to, val)
             }
             _ if from.is_float() => {
@@ -813,28 +853,20 @@ impl Writer {
         }
     }
 
+    /// `a` as another type of as many bytes, neither of them a float of 16 bits.
     pub(super) fn bitcast(&mut self, from: Ty, to: Ty, a: &str) -> String {
-        const fn half(ty: Ty) -> bool {
-            matches!(ty, Ty::Bf16 | Ty::F16)
-        }
         match (from, to) {
             _ if from == to || from.bytes() >= 4 => a.into(),
             (Ty::Pred, _) => self.v("selp.b32", &["1", "0", a]),
             (_, Ty::Pred) => self.p("setp.ne.u32", &[a, "0"]),
-            (from, to) if half(from) => {
-                let bits = self.narrow(from, a);
-                if half(to) {
-                    return self.widen(to, &bits);
-                }
-                let bits = self.v("cvt.u32.u16", &[&bits]);
-                self.wrapped(to, bits)
-            }
-            (_, to) if half(to) => {
-                let bits = self.op(Bank::B16, "cvt.u16.u32", &[a]);
-                self.widen(to, &bits)
-            }
             _ => self.wrapped(to, a.into()),
         }
+    }
+
+    /// The integer of type `to` whose 16 bits are `half`.
+    pub(super) fn unsigned(&mut self, to: Ty, half: &str) -> String {
+        let bits = self.v("cvt.u32.u16", &[half]);
+        self.wrapped(to, bits)
     }
 }
 

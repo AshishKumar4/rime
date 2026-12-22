@@ -94,11 +94,17 @@ fn shares(part: &Part, loops: &Loops) -> Shares {
     found
 }
 
+const fn is_half(ty: Ty) -> bool {
+    matches!(ty, Ty::Bf16 | Ty::F16)
+}
+
 /// What does not have to be worked out again.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Known {
     /// A node, for a step of the vector.
     Node(usize, u64),
+    /// The bits of one that is a float of 16.
+    Raw(usize, u64),
     Atom(Atom, u64),
     /// The address of the element that a node loads, or a store stores, in the first step of the vector.
     Address(usize, bool),
@@ -106,10 +112,10 @@ enum Known {
 
 /// What a node depends on.
 #[derive(Clone, Copy, Default)]
-struct Needs {
+pub(super) struct Needs {
     axis: bool,
     /// The fold's counters, or what it holds.
-    fold: bool,
+    pub(super) fold: bool,
 }
 
 struct Body<'a> {
@@ -350,6 +356,17 @@ impl<'a> Body<'a> {
         if let Some(fold) = &part.fold {
             self.fold(fold, count, lanes);
         }
+        // What it takes from memory that stores go to, before any of them.
+        let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
+        let old = part.nodes.iter().enumerate().filter(|(nth, node)| {
+            matches!(node, Node::Load { input, .. } if in_place(input)) && !self.needs[*nth].fold
+        });
+        for (nth, _) in old.collect::<Vec<_>>() {
+            let steps = if self.needs[nth].axis { count } else { 1 };
+            for step in 0..steps {
+                if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+            }
+        }
         for (nth, store) in part.stores.iter().enumerate() {
             self.store(nth, store, count);
         }
@@ -488,6 +505,7 @@ impl<'a> Body<'a> {
         (address, by.unwrap_or(0) * step as i64 * bytes as i64)
     }
 
+    /// The register with an element, or with its bits where it is a float of 16.
     fn load(&mut self, node: usize, input: usize, at: &Index, step: u64) -> String {
         let ty = self.types[node];
         let base = self.inputs[input].clone();
@@ -498,10 +516,7 @@ impl<'a> Body<'a> {
             return match ty {
                 Ty::S64 | Ty::U64 | Ty::F64 => self.out.op(Bank::B64, "ld.global.b64", &[&from]),
                 Ty::S32 | Ty::U32 | Ty::F32 => self.out.op(Bank::B32, "ld.global.b32", &[&from]),
-                Ty::Bf16 | Ty::F16 => {
-                    let half = self.out.op(Bank::B16, "ld.global.b16", &[&from]);
-                    self.out.widen(ty, &half)
-                }
+                Ty::Bf16 | Ty::F16 => self.out.op(Bank::B16, "ld.global.b16", &[&from]),
                 Ty::S16 | Ty::U16 => {
                     let word = self.out.op(Bank::B32, "ld.global.u16", &[&from]);
                     self.element(ty, &word, 0)
@@ -513,6 +528,7 @@ impl<'a> Body<'a> {
             };
         }
         let first = step / per * per;
+        let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
         let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
         let (bank, op, words) =
             if ty.bytes() == 8 { (Bank::B64, "ld.global.v2.b64", 2) } else { (Bank::B32, "ld.global.v4.b32", 4) };
@@ -520,18 +536,18 @@ impl<'a> Body<'a> {
         self.out.put(format!("{op} {{{}}}, {};", words.join(", "), place(&address, offset)));
         let in_word = per / words.len() as u64;
         for (nth, word) in words.iter().enumerate() {
-            let elements: Vec<String> = if matches!(ty, Ty::Bf16 | Ty::F16) {
+            let elements: Vec<String> = if is_half(ty) {
                 let halves = [self.out.reg(Bank::B16), self.out.reg(Bank::B16)];
                 self.out.put(format!("mov.b32 {{{}, {}}}, {word};", halves[0], halves[1]));
-                halves.iter().map(|half| self.out.widen(ty, half)).collect()
+                halves.into()
             } else {
                 (0..in_word).map(|at| self.element(ty, word, at)).collect()
             };
             for (at, element) in (first + nth as u64 * in_word..).zip(elements) {
-                self.know(Known::Node(node, at), &element);
+                self.know(known(at), &element);
             }
         }
-        self.find(&Known::Node(node, step)).unwrap_or_default()
+        self.find(&known(step)).unwrap_or_default()
     }
 
     /// Element `nth` of those that a word holds, which is not of floats of 16 bits.
@@ -547,13 +563,13 @@ impl<'a> Body<'a> {
         if ty == Ty::Pred { self.out.op(Bank::Pred, "setp.ne.u32", &[&own, "0"]) } else { own }
     }
 
-    /// The bits of an element, in the register it is stored from.
-    fn bits(&mut self, ty: Ty, val: &str) -> String {
-        match ty {
-            Ty::Bf16 | Ty::F16 => self.out.narrow(ty, val),
-            Ty::Pred => self.out.op(Bank::B32, "selp.b32", &["1", "0", val]),
-            _ => val.to_owned(),
+    /// The bits of node `of`, an element of type `ty`, in the register it is stored from.
+    fn bits(&mut self, ty: Ty, of: usize, step: u64) -> String {
+        if is_half(ty) {
+            return self.raw(of, step);
         }
+        let val = self.node(of, step);
+        if ty == Ty::Pred { self.out.op(Bank::B32, "selp.b32", &["1", "0", &val]) } else { val }
     }
 
     fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
@@ -567,8 +583,7 @@ impl<'a> Body<'a> {
             let elements = if vectors { per } else { 1 };
             let mut values = Vec::with_capacity(elements as usize);
             for step in step..step + elements {
-                let val = self.node(*of, step);
-                values.push(self.bits(ty, &val));
+                values.push(self.bits(ty, *of, step));
             }
             let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
             let to = place(&address, offset);
@@ -593,7 +608,7 @@ impl<'a> Body<'a> {
 
     /// The words that hold `values` side by side.
     fn words(&mut self, ty: Ty, values: &[String]) -> Vec<String> {
-        if matches!(ty, Ty::Bf16 | Ty::F16) {
+        if is_half(ty) {
             let word = |halves: &[String]| self.out.op(Bank::B32, "mov.b32", &[&format!("{{{}}}", halves.join(", "))]);
             return values.chunks(2).map(word).collect();
         }
@@ -626,6 +641,40 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The register that holds the bits of node `node`, a float of 16, in step `step` of the vector. Where it is only
+    /// moved they are what they were: to be a float of 32 on the way would change what is no number.
+    fn raw(&mut self, node: usize, step: u64) -> String {
+        let step = if self.needs[node].axis { step } else { 0 };
+        let known = Known::Raw(node, step);
+        if let Some(register) = self.find(&known) {
+            return register;
+        }
+        let ty = self.types[node];
+        let register = match &self.part.nodes[node] {
+            Node::Load { input, at } => self.load(node, *input, at, step),
+            Node::Const(_, bits) => {
+                let word = self.out.op(Bank::B32, "mov.b32", &[&(bits & 0xffff).to_string()]);
+                self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
+            }
+            Node::Select(pred, a, b) => {
+                let (pred, a, b) = (self.node(*pred, step), self.raw(*a, step), self.raw(*b, step));
+                self.out.op(Bank::B16, "selp.u16", &[&a, &b, &pred])
+            }
+            Node::Convert(_, a) if self.types[*a] == ty => self.raw(*a, step),
+            Node::Bitcast(_, a) if is_half(self.types[*a]) => self.raw(*a, step),
+            Node::Bitcast(_, a) => {
+                let word = self.node(*a, step);
+                self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
+            }
+            _ => {
+                let val = self.node(node, step);
+                self.out.narrow(ty, &val)
+            }
+        };
+        self.know(known, &register);
+        register
+    }
+
     /// The register that holds node `node`, in step `step` of the vector.
     fn node(&mut self, node: usize, step: u64) -> String {
         let step = if self.needs[node].axis { step } else { 0 };
@@ -642,6 +691,10 @@ impl<'a> Body<'a> {
                 if self.wide { at } else { self.out.op(Bank::B64, "cvt.u64.u32", &[&at]) }
             }
             Node::Start { of, most } => self.start(*of, *most, step),
+            Node::Load { .. } | Node::Bitcast(..) if is_half(ty) => {
+                let bits = self.raw(node, step);
+                self.out.widen(ty, &bits)
+            }
             Node::Load { input, at } => self.load(node, *input, at, step),
             // Where the axis is the fold's there is one, which each step takes from the step before it.
             Node::Held(held) => self.held[*held][if self.folds { 0 } else { step as usize }].clone(),
@@ -671,6 +724,10 @@ impl<'a> Body<'a> {
                 let from = self.types[*a];
                 let a = self.node(*a, step);
                 self.out.convert(from, *to, &a)
+            }
+            Node::Bitcast(to, a) if is_half(self.types[*a]) => {
+                let bits = self.raw(*a, step);
+                self.out.unsigned(*to, &bits)
             }
             Node::Bitcast(to, a) => {
                 let from = self.types[*a];
@@ -781,7 +838,7 @@ pub(super) fn operands(node: &Node) -> Vec<usize> {
 }
 
 /// What each node of `part` depends on.
-fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
+pub(super) fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
     let mut all: Vec<Needs> = Vec::with_capacity(part.nodes.len());
     for node in &part.nodes {
         let mut own = match node {

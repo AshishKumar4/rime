@@ -323,35 +323,45 @@ impl Part {
         if extents.contains(&0) {
             return malformed("a part takes no steps");
         }
-        let inside = |at: &Index, extents: &[u64], count: u64| {
+        // By the counters there are, and starts among the first `before` nodes.
+        let inside = |at: &Index, extents: &[u64], count: u64, before: usize| {
             let known = |dim: usize| dim < extents.len();
             let named = !at.depends(&|atom| match atom {
                 index::Atom::Dim(dim) => !known(*dim),
                 index::Atom::Start(node, most) => {
-                    self.nodes.get(*node).is_none_or(|node| !matches!(node, Node::Start { most: own, .. } if own <= most))
+                    let start = self.nodes[..before].get(*node);
+                    start.is_none_or(|node| !matches!(node, Node::Start { most: own, .. } if own <= most))
                 }
                 _ => false,
             });
-            named && {
+            named && at.divides_no_debts(extents) && {
                 let (low, high) = at.bounds(extents);
                 low >= 0 && high < i128::from(count)
             }
         };
         for (nth, node) in self.nodes.iter().enumerate() {
             match node {
-                Node::Load { input, at } if !inside(at, &extents, loops.inputs[*input].count) => {
+                Node::Load { input, at } if !inside(at, &extents, loops.inputs[*input].count, nth) => {
                     return malformed(format!("node {nth} loads outside input {input}"));
                 }
-                Node::Count(at) if !inside(at, &extents, i64::MAX as u64) => {
+                Node::Count(at) if !inside(at, &extents, i64::MAX as u64, nth) => {
                     return malformed(format!("node {nth} counts below zero"));
                 }
                 _ => {}
             }
         }
+        let is_start = |node: &usize| matches!(self.nodes.get(*node), Some(Node::Start { .. }));
         if let Some(Fold { inits, next, .. }) = &self.fold {
+            if inits.iter().chain(next).any(is_start) {
+                return malformed("a fold takes a start for a number");
+            }
             let of = |nodes: &[usize]| nodes.iter().map(|node| types.get(*node).copied()).collect::<Option<Vec<_>>>();
             if inits.is_empty() || of(inits).is_none() || of(inits) != of(next) {
                 return malformed("a fold comes to other types than it starts from");
+            }
+            let needs = write::needs(self, None);
+            if inits.iter().any(|init| needs[*init].fold) {
+                return malformed("a fold starts from what it works out itself");
             }
         }
         // Those that are different for each step of the fold, which is over when results are stored.
@@ -361,15 +371,19 @@ impl Part {
             let own = matches!(node, Node::Count(at) | Node::Load { at, .. } if counts(at));
             inside_fold[nth] = own || write::operands(node).iter().any(|operand| inside_fold[*operand]);
         }
-        if self.stores.iter().any(|store| inside_fold.get(store.of).is_none_or(|inside| *inside)) {
+        let ends = |store: &Store| [store.at.starts(), vec![store.of]].concat();
+        if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
             return malformed("a part stores what is only known inside its fold");
         }
         for Store { output, at, of } in &self.stores {
             let Some(buffer) = loops.outputs.get(*output) else {
                 return malformed("a part stores to no output");
             };
-            if types.get(*of) != Some(&buffer.ty) || !inside(at, &self.dims, buffer.count) {
-                return malformed(format!("a part stores {of} outside output {output}, or as another type"));
+            if is_start(of) || types.get(*of) != Some(&buffer.ty) {
+                return malformed(format!("a part stores {of} as another type than output {output} has"));
+            }
+            if !inside(at, &self.dims, buffer.count, self.nodes.len()) {
+                return malformed(format!("a part stores {of} outside output {output}"));
             }
         }
         Ok(())
@@ -407,7 +421,8 @@ impl Part {
 }
 
 impl Loops {
-    /// Whether `output` can be `input`'s own memory: no step loads from it what another may already have stored.
+    /// Whether `output` can be `input`'s own memory: no step loads from it what another may already have stored. A step
+    /// loads all it does from there before it stores anything.
     pub fn can_update(&self, output: usize, input: usize) -> bool {
         let stores = |part: &Part| part.stores.iter().any(|store| store.output == output);
         let alone = self.parts.iter().filter(|part| stores(part)).count() == 1;

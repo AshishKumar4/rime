@@ -127,6 +127,15 @@ impl Index {
         bounds
     }
 
+    /// Whether nothing that it divides is ever below zero in a loop of `extents`, which may be another than it was made
+    /// for: the registers it is worked out in have no sign.
+    pub(super) fn divides_no_debts(&self, extents: &[u64]) -> bool {
+        self.terms.iter().all(|(atom, _)| match atom {
+            Atom::Dim(_) | Atom::Start(..) => true,
+            Atom::Div(of, _) | Atom::Mod(of, _) => of.divides_no_debts(extents) && of.bounds(extents).0 >= 0,
+        })
+    }
+
     /// The largest number that comes up in working it out.
     pub(super) fn largest(&self, extents: &[u64]) -> i128 {
         let inside = self.terms.iter().map(|(atom, _)| match atom {
