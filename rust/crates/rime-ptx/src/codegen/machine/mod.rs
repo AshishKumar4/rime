@@ -1335,7 +1335,7 @@ impl<'a> Machine<'a> {
         let pending: Vec<String> = self
             .barriers
             .iter()
-            .filter(|b| b.left != b.count || b.tx != 0)
+            .filter(|b| b.left != b.count || b.tx != 0 || b.n_added != 0)
             .map(|b| {
                 format!(
                     "barrier at shared byte {} lacks {} of {} arrivals and {} bytes",
@@ -4351,12 +4351,12 @@ impl<'a> Machine<'a> {
             }
         }
         // The products of earlier commits are done before those of this one.
-        let by = (comp, self.ctas[c].warps[w].commits);
-        raise(&mut shows.sync, by.0, by.1);
-        raise(&mut shows.over, by.0, by.1);
+        let done = (comp, self.ctas[c].warps[w].commits);
+        raise(&mut shows.sync, done.0, done.1);
+        raise(&mut shows.over, done.0, done.1);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
-            self.arrive(index, &Arrival { count: 1, tx: 0, by, shows: &shows })?;
+            self.arrive(index, &Arrival { count: 1, tx: 0, by: done, shows: &shows })?;
         }
         Ok(())
     }
