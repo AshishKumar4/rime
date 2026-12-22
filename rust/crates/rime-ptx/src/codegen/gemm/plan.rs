@@ -2061,25 +2061,24 @@ fn raw_stage_bytes(
 }
 
 /// `tile_k`, or half of it where two stages of that many steps do not fit together with the rows kept beside them.
+#[allow(clippy::question_mark)]
 fn fitting_tile_k(
     req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
     rows: GemmRows,
-    local_m: u32,
-    local_n: u32,
-    tile_k: u32,
-    max_smem_bytes: u32,
+    tile: (u32, u32, u32, u32),
 ) -> Result<u32, GemmPlanError> {
+    let (tile_m, tile_n, tile_k, cta_group) = tile;
     if req.requested_tile_k > 0 || (rows.a_tma && rows.b_tma) {
         return Ok(tile_k);
     }
-    let raw = raw_stage_bytes(req, rows, local_m, local_n, tile_k)?;
-    let row_bytes = match req.dtype.checked_tile_bytes(tile_k) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
-    let stage = (local_m as u64 + local_n as u64) * (row_bytes as u64) + raw as u64;
-    // Two stages, each rounded up to 1024 bytes, and as much for barriers.
-    if 2 * (stage + 1023) + 1024 > max_smem_bytes as u64 { Ok(tile_k / 2) } else { Ok(tile_k) }
+    let raw_bytes = raw_stage_bytes(req, rows, tile_m / cta_group, tile_n / cta_group, tile_k)?;
+    let two_stages = GemmPlanRequest { requested_stages: 2, ..req };
+    match gemm_stages(two_stages, exec_family, facts, tile, rows.a_tma, raw_bytes) {
+        Ok(_) => Ok(tile_k),
+        Err(_) => Ok(tile_k / 2),
+    }
 }
 
 /// Bytes a stage keeps for operands staged by threads: none where TMA loads them, and grouped `tgmm` and
@@ -2294,7 +2293,7 @@ fn plan_gemm_rows(
     let local_n = tile_n / cta_group;
     let long_tile_k = derive_gemm_tile_k(req, exec_family)?;
     let tile_k = if stages_rows(req, exec_family) {
-        fitting_tile_k(req, rows, local_m, local_n, long_tile_k, facts.max_smem_bytes)?
+        fitting_tile_k(req, exec_family, facts, rows, (tile_m, tile_n, long_tile_k, cta_group))?
     } else {
         long_tile_k
     };
