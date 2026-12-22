@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
         assert!(take_buf_bytes(cerr).is_empty());
         let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
-        assert!(kresp.entry_symbol.starts_with("rime_swiglu_"));
+        assert!(kresp.entry_symbol.starts_with("rime_rows_swiglu_"));
         assert_eq!(kresp.metrics, None);
         let CompiledKernelPayload::Ptx(ptx) = &kresp.payload else {
             panic!("expected PTX payload when ptxas_path is None");

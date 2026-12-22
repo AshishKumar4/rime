@@ -4151,7 +4151,7 @@ mod tests {
         let sib_res = run_ptx_grid(
             &sib_192.ptx_text,
             [1, 1],
-            128,
+            sib_192.threads_per_block,
             sib_192.smem_bytes,
             &[
                 ("out_ptr", ParamVal::Buf(0)),
@@ -4264,7 +4264,7 @@ mod tests {
         let bs_res = run_ptx_grid(
             &bs_nv_k.ptx_text,
             [1, 1],
-            128,
+            bs_nv_k.threads_per_block,
             bs_nv_k.smem_bytes,
             &[
                 (
