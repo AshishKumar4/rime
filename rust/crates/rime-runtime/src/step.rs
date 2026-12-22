@@ -220,8 +220,11 @@ impl Step {
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
     /// takes them in the order of these calls.
     ///
-    /// Neither a loop nor a collective can use one. Copy it to workspace for them.
+    /// Neither a loop nor a collective can use one, nor can one be added in a loop. Copy it to workspace for them.
     pub fn argument(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        if self.frames.len() > 1 {
+            return Err(RuntimeError::ArgumentIn("a loop"));
+        }
         let (contract, bytes) = contract(dtype, dims)?;
         self.slots.push(Slot {
             bytes: bytes as u64,

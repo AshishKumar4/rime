@@ -1092,6 +1092,15 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
     let refused = step.repeat_while(given, |_| Ok(()));
     assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
+    let refused = step.repeat(2, |step| step.argument(BufferDType::U32, &[1]).map(drop));
+    assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
+    step.zero(given).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let one = gpu
+        .from_host(&mut stream, BufferDType::U32, &[1], &[1u32])
+        .unwrap();
+    stream.replay_with(&mut graph, &[&one]).unwrap();
+    assert_eq!(one.to_host::<u32>(&mut stream).unwrap(), [0]);
 
     // A view is the same memory in another shape, for a copy of that shape or a kernel.
     let bytes = gpu
