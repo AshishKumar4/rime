@@ -129,7 +129,8 @@ fn attention(
     .unwrap()
 }
 
-/// Every size of tile the target has, a pair of CTAs that share theirs among them.
+/// Every size of tile the target has: on Blackwell one or two softmax warpgroups, with the scores of one or two tiles of
+/// keys in flight, rows of 64 and a pair of CTAs that share theirs among them.
 #[test]
 fn attention_does_not_depend_on_its_tiles() {
     let (gpu, mut stream, target) = device();
@@ -137,7 +138,15 @@ fn attention_does_not_depend_on_its_tiles() {
     let operands = [(QUERIES, &q), (KEYS, &k), (KEYS, &v)]
         .map(|(rows, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values));
     let tiles: &[[u32; 3]] = match target {
-        TargetSm::Sm100a | TargetSm::Sm103a => &[[128, 128, 1], [256, 128, 2], [128, 256, 1], [256, 256, 2]],
+        TargetSm::Sm100a | TargetSm::Sm103a => &[
+            [128, 128, 1],
+            [256, 128, 2],
+            [128, 256, 1],
+            [256, 256, 2],
+            [256, 64, 1],
+            [256, 128, 1],
+            [64, 128, 1],
+        ],
         TargetSm::Sm90a => &[[64, 128, 1], [128, 128, 1], [128, 64, 1]],
         _ => &[[64, 128, 1]],
     };

@@ -42,7 +42,7 @@ use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Regs, Val, eval_val, lane
 
 use crate::codegen::inst::{
     Access as Role, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, Reg, ScalarOp, Scope, ShflMode,
-    Space, SpecialReg, Tcgen05Kind, WgmmaA,
+    Space, SpecialReg, Tcgen05A, Tcgen05Kind, WgmmaA,
 };
 use crate::codegen::ir::PtxType;
 use crate::codegen::pipeline::{
@@ -4605,8 +4605,8 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// `tcgen05.mma`: both factors out of the shared memory of every CTA in the group, the product
-    /// into their tensor memory.
+    /// `tcgen05.mma`: B out of the shared memory of every CTA in the group, A out of it too or out of their tensor
+    /// memory, the product into their tensor memory.
     fn tensor_product(
         &mut self,
         place: (usize, usize, usize),
@@ -4623,7 +4623,10 @@ impl<'a> Machine<'a> {
         };
         let regs = &self.ctas[c].warps[w].regs;
         let idesc = self.known(regs.get(*idesc, lane), "an instruction descriptor")?;
-        let a = self.known(regs.get(*a, lane), "a matrix descriptor")?;
+        let a = match a {
+            Tcgen05A::Desc(desc) => Ok(self.known(regs.get(*desc, lane), "a matrix descriptor")?),
+            Tcgen05A::Tmem(at) => Err(at),
+        };
         let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
         let (bits, rows) = match kind {
             Tcgen05Kind::F16 => (16, idesc >> 24 & 0x1f),
@@ -4638,8 +4641,16 @@ impl<'a> Machine<'a> {
         let k = 256 / bits;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
-        let mut spans = matrix_spans(a, m / group, k, bits, idesc >> 15 & 1 == 1);
+        let mut spans = match a {
+            Ok(desc) => matrix_spans(desc, m / group, k, bits, idesc >> 15 & 1 == 1),
+            Err(_) => Vec::new(),
+        };
         spans.extend(matrix_spans(b, n / group, k, bits, idesc >> 16 & 1 == 1));
+        // A in tensor memory holds the 32 bytes of K a product consumes in 8 columns of D's lanes.
+        let a_tmem = match a {
+            Err(at) => Some(self.shared_addr(place, at)?),
+            Ok(_) => None,
+        };
         let accumulates = self.operand(place, accumulate);
         let to = self.shared_addr(place, dst)?;
         let mut causes = Vec::new();
@@ -4647,6 +4658,11 @@ impl<'a> Machine<'a> {
             for &(at, bytes) in &spans {
                 self.shared_causes(&mut causes, cta, &[(at, bytes)], false)?;
                 self.shared_read(cta, by, at, bytes, access)?;
+            }
+            if let Some(at) = a_tmem {
+                let cells = self.cells(cta, at, 8, None)?;
+                self.tmem_causes(&mut causes, cta, &cells, false, queue);
+                self.tmem_operand(cta, by, &cells, access)?;
             }
             for scale in scales.iter().flat_map(|s| s.iter()) {
                 let at = self.shared_addr(place, scale)?;

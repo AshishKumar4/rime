@@ -830,7 +830,7 @@ fn build_family_plan(
                     } else if is_blackwell_dc && uses_cta_group_2 {
                         &[256, 128]
                     } else if is_blackwell_dc && !is_bwd {
-                        &[128, 64]
+                        &[256, 128, 64]
                     } else {
                         &[64]
                     };
