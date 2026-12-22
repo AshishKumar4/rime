@@ -335,6 +335,7 @@ spelled! {
         SetpGtF32 = "setp.gt.f32",
         SetpLeF32 = "setp.le.f32",
         SetpLtF32 = "setp.lt.f32",
+        SetpNeF32 = "setp.ne.f32",
         SetpNanF32 = "setp.nan.f32",
         SetpEqS32 = "setp.eq.s32",
         SetpGeS32 = "setp.ge.s32",
@@ -412,6 +413,7 @@ impl ScalarOp {
                 | Self::SetpGtF32
                 | Self::SetpLeF32
                 | Self::SetpLtF32
+                | Self::SetpNeF32
                 | Self::SetpNanF32
                 | Self::SetpEqS32
                 | Self::SetpGeS32
@@ -860,6 +862,7 @@ impl<R> PtxInst<R> {
                 | Self::Store { .. }
                 | Self::AtomSharedAddU32 { .. }
                 | Self::RedGlobalAddF32 { .. }
+                | Self::NoUnroll
         )
     }
 

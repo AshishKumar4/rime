@@ -150,6 +150,7 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::SetpGtF32 => (fa > fb).into(),
         ScalarOp::SetpLeF32 => (fa <= fb).into(),
         ScalarOp::SetpLtF32 => (fa < fb).into(),
+        ScalarOp::SetpNeF32 => (fa != fb).into(),
         ScalarOp::SetpNanF32 => (fa.is_nan() || fb.is_nan()).into(),
         ScalarOp::SetpEqS32 | ScalarOp::SetpEqU32 => (a32 == b32).into(),
         ScalarOp::SetpGeS32 => (a32 as i32 >= b32 as i32).into(),
