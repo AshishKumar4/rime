@@ -56,9 +56,11 @@ pub enum RuntimeError {
     #[error("a value belongs to another step, or to a loop that has ended")]
     OutOfScope,
     #[error(
-        "{0} cannot use an argument of its step, whose address changes: copy it to workspace first"
+        "{0} cannot be an argument of the step, whose address changes: copy it to workspace first"
     )]
     ArgumentIn(&'static str),
+    #[error("an argument of a step is named before or after its loops, not in one")]
+    ArgumentOfLoop,
     #[error("a step takes {expected} arguments, not {got}")]
     Arguments { expected: usize, got: usize },
     #[error("argument {index} of a step is {expected:?}, not {got:?}")]
