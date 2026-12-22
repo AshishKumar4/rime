@@ -3506,7 +3506,9 @@ pub fn emit_grouped_tgmm_ptx_with_facts_and_splits(
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
     let splits = plan.splits.max(1);
     let uses_tma = is_block_scaled_in && plan.uses_tma;
-    if is_block_scaled_in && !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+    if is_block_scaled_in
+        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || !uses_tma)
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
 

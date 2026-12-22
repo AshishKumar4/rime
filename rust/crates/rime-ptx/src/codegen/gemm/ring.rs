@@ -2966,31 +2966,22 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
     // ============================================================================================
     // ROLE 2: Auxiliary Stager (warps 6..7, 64 threads) — coalesced transpose (unscaled) OR
-    // `tma_done` wait + boundary-poison masking + 512 B scale staging (block-scaled).
+    // `tma_done` wait + boundary-poison masking + 512 B scale staging (block-scaled TMA).
     // ============================================================================================
-    let tg_aux_uses_cp = is_block_scaled_in && !uses_tma;
-    let tg_aux_prefetch = if tg_aux_uses_cp { stages.saturating_sub(1) } else { 0 };
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
     body.push("sub.u32 %r_tid, %r_tid, 192;".into());
-    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
     body.push("mov.u32 %r_gstep, 0;".into());
     body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_astage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
     emit_tgmm_init(&mut body);
 
     body.push("L_AUX_TILE:".into());
     emit_tgmm_hdr(&mut body, "L_REJOIN", true);
-    body.push("mov.u32 %r_tstep, 0;".into());
     body.push("mov.u32 %r_t, %r_sstart;".into());
     body.push("L_AUX_K:".into());
     body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
-    body.push(if tg_aux_prefetch > 0 {
-        "@%p_kdone bra L_AUX_TILE_DRAIN;".into()
-    } else {
-        "@%p_kdone bra L_AUX_NEXT;".into()
-    });
+    body.push("@%p_kdone bra L_AUX_NEXT;".into());
 
     if uses_tma {
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
@@ -3011,72 +3002,29 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         ));
         body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
     }
-    // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic/cp.async writes.
+    // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic writes.
     body.push("fence.proxy.async.shared::cta;".into());
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
-        if !uses_tma {
-            if req.dtype.is_block_scaled_fp4() {
-                body.push("shr.u32 %r_koff, %r_t, 1;".into());
-            } else {
-                body.push("mov.u32 %r_koff, %r_t;".into());
-            }
-            emit_stage_rowmajor_tile_to_smem(
-                &mut body,
-                req.dtype,
-                local_m,
-                tile_k,
-                64,
-                "%r_sbase",
-                0,
-                "%rd_dy",
-                "%r_kbytes",
-                "%r_koff",
-                TileRowSource::Direct { base_row: "%r_my_nbase", row_lim: "%r_N" },
-                true,
-                "WSTGA",
-            );
-            emit_stage_rowmajor_tile_to_smem(
-                &mut body,
-                req.dtype,
-                local_n,
-                tile_k,
-                64,
-                "%r_sbase",
-                a_bytes,
-                "%rd_x",
-                "%r_kbytes",
-                "%r_koff",
-                TileRowSource::Direct { base_row: "%r_my_kbase", row_lim: "%r_K" },
-                true,
-                "WSTGB",
-            );
-            body.push("cp.async.commit_group;".into());
-            if tg_aux_prefetch == 0 {
-                body.push("cp.async.wait_group 0;".into());
-            }
-        }
-        if tg_aux_prefetch == 0 {
-            emit_tgmm_smem_mask_k_bounds(
-                &mut body,
-                req.dtype,
-                uses_tma,
-                plan.swizzle,
-                tile_k,
-                local_m,
-                local_n,
-                a_bytes,
-                64,
-                cta_group,
-                false,
-                "%r_sbase",
-                "%r_t",
-                "%r_gstart",
-                "%r_gend",
-                "wstg",
-            );
-        }
+        debug_assert!(uses_tma, "block-scaled TGMM requires TMA");
+        emit_tgmm_smem_mask_k_bounds(
+            &mut body,
+            req.dtype,
+            plan.swizzle,
+            tile_k,
+            local_m,
+            local_n,
+            a_bytes,
+            64,
+            cta_group,
+            false,
+            "%r_sbase",
+            "%r_t",
+            "%r_gstart",
+            "%r_gend",
+            "wstg",
+        );
         let n_bytes = if per_subtile_nvfp4 {
             4u32
         } else {
@@ -3138,104 +3086,21 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         );
     }
 
-    if tg_aux_prefetch > 0 {
-        body.push(format!("setp.lt.u32 %p_v, %r_tstep, {tg_aux_prefetch};"));
-        body.push("@%p_v bra L_AUX_ARR_DONE;".into());
-        body.push(format!("cp.async.wait_group {tg_aux_prefetch};"));
-        body.push(format!("mad.lo.u32 %r_asbase, %r_astage, {stage_stride}, %r_smem;"));
-        body.push(format!("sub.u32 %r_at, %r_t, {};", tg_aux_prefetch * tile_k));
-        emit_tgmm_smem_mask_k_bounds(
-            &mut body,
-            req.dtype,
-            uses_tma,
-            plan.swizzle,
-            tile_k,
-            local_m,
-            local_n,
-            a_bytes,
-            64,
-            cta_group,
-            false,
-            "%r_asbase",
-            "%r_at",
-            "%r_gstart",
-            "%r_gend",
-            "wstg",
-        );
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.warp.sync 0xffffffff;".into());
-        body.push("@!%p_l0 bra L_AUX_AST_ADV;".into());
-        body.push("shl.b32 %r_boff, %r_astage, 3;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-        body.push("L_AUX_AST_ADV:".into());
-        body.push("add.u32 %r_astage, %r_astage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_astage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_astage, 0;".into());
-        body.push("L_AUX_ARR_DONE:".into());
-    } else {
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.warp.sync 0xffffffff;".into());
-        body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-        body.push("L_AUX_ARR_DONE:".into());
-    }
+    body.push("fence.proxy.async.shared::cta;".into());
+    body.push("bar.warp.sync 0xffffffff;".into());
+    body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
+    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+    body.push("L_AUX_ARR_DONE:".into());
 
     body.push("add.u32 %r_gstep, %r_gstep, 1;".into());
-    body.push("add.u32 %r_tstep, %r_tstep, 1;".into());
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
     body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
     body.push("bra L_AUX_K;".into());
-
-    if tg_aux_prefetch > 0 {
-        body.push("L_AUX_TILE_DRAIN:".into());
-        body.push(format!("min.u32 %r_rem, %r_tstep, {tg_aux_prefetch};"));
-        body.push("setp.eq.u32 %p_v, %r_rem, 0;".into());
-        body.push("@%p_v bra L_AUX_NEXT;".into());
-        body.push("cp.async.wait_group 0;".into());
-        body.push(format!("mul.lo.u32 %r_at, %r_rem, {tile_k};"));
-        body.push("sub.u32 %r_at, %r_t, %r_at;".into());
-        body.push("L_ATD_LOOP:".into());
-        body.push("setp.eq.u32 %p_v, %r_rem, 0;".into());
-        body.push("@%p_v bra L_AUX_NEXT;".into());
-        body.push(format!("mad.lo.u32 %r_asbase, %r_astage, {stage_stride}, %r_smem;"));
-        emit_tgmm_smem_mask_k_bounds(
-            &mut body,
-            req.dtype,
-            uses_tma,
-            plan.swizzle,
-            tile_k,
-            local_m,
-            local_n,
-            a_bytes,
-            64,
-            cta_group,
-            false,
-            "%r_asbase",
-            "%r_at",
-            "%r_gstart",
-            "%r_gend",
-            "wstgd",
-        );
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.warp.sync 0xffffffff;".into());
-        body.push("@!%p_l0 bra L_ATD_ADV;".into());
-        body.push("shl.b32 %r_boff, %r_astage, 3;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-        body.push("L_ATD_ADV:".into());
-        body.push("add.u32 %r_astage, %r_astage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_astage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_astage, 0;".into());
-        body.push(format!("add.u32 %r_at, %r_at, {tile_k};"));
-        body.push("sub.u32 %r_rem, %r_rem, 1;".into());
-        body.push("bra L_ATD_LOOP;".into());
-    }
 
     body.push("L_AUX_NEXT:".into());
     body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));

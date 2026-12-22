@@ -797,7 +797,6 @@ pub fn derive_gemm_plan_for_layout_and_split(
 pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    uses_tma: bool,
     swizzle: SwizzleMode,
     tile_k: u32,
     local_m: u32,
@@ -824,14 +823,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 
     for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
         let total_bytes = rows * row_bytes;
-        // When `!uses_tma`, each lane masks strictly the 16-byte vectors (`tid * 16 + v * threads * 16`)
-        // that it staged via `cp.async.cg`, so per-thread `cp.async.wait_group` suffices with zero
-        // inter-warp barrier (PTX 9.7.10.28.3.3).
-        if uses_tma {
-            body.push("mov.u32 %r_el, %r_tid;".into());
-        } else {
-            body.push("shl.b32 %r_el, %r_tid, 4;".into());
-        }
+        body.push("mov.u32 %r_el, %r_tid;".into());
         body.push(format!("L_KM_{tag}_{pfx}:"));
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
         body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
@@ -858,37 +850,20 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             body.push(format!("@%p_r_in bra L_KMN_{tag}_{pfx};"));
         }
 
-        if uses_tma {
-            if atom_bytes < row_bytes {
-                body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
-                body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
-                body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
-                body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
-                body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-            } else {
-                body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
-            }
-            if base_off > 0 {
-                body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
-            }
-            body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-            emit_tma_swizzle(body, "%r_dst", "%r_tmp", swizzle);
+        if atom_bytes < row_bytes {
+            body.push(format!("div.u32 %r_soff, %r_lc, {atom_bytes};"));
+            body.push(format!("rem.u32 %r_tmp, %r_lc, {atom_bytes};"));
+            body.push(format!("mul.lo.u32 %r_dst, %r_soff, {};", rows * atom_bytes));
+            body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_dst;"));
+            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
         } else {
-            body.push("shr.u32 %r_dst, %r_lr, 3;".into());
-            body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
-            body.push("shr.u32 %r_tmp, %r_lc, 4;".into());
-            body.push("shl.b32 %r_tmp, %r_tmp, 7;".into());
-            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-            body.push("and.b32 %r_tmp, %r_lr, 7;".into());
-            body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
-            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-            body.push("and.b32 %r_tmp, %r_lc, 15;".into());
-            body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-            if base_off > 0 {
-                body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
-            }
-            body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+            body.push(format!("mad.lo.u32 %r_dst, %r_lr, {atom_bytes}, %r_lc;"));
         }
+        if base_off > 0 {
+            body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
+        }
+        body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+        emit_tma_swizzle(body, "%r_dst", "%r_tmp", swizzle);
 
         if is_fp4 {
             body.push("or.pred %p_v, %p_r_in, %p_k_in;".into());
@@ -904,14 +879,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             body.push("st.shared.u8 [%r_dst], %r_val;".into());
         }
         body.push(format!("L_KMN_{tag}_{pfx}:"));
-        if uses_tma {
-            body.push(format!("add.u32 %r_el, %r_el, {threads};"));
-        } else {
-            body.push("add.u32 %r_el, %r_el, 1;".into());
-            body.push("and.b32 %r_tmp, %r_el, 15;".into());
-            body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
-            body.push(format!("@%p_v add.u32 %r_el, %r_el, {};", (threads - 1) * 16));
-        }
+        body.push(format!("add.u32 %r_el, %r_el, {threads};"));
         body.push(format!("bra L_KM_{tag}_{pfx};"));
         body.push(format!("L_KME_{tag}_{pfx}:"));
     }
