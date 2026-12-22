@@ -742,6 +742,36 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
     }
     assert!(driver.position(&unloaded).is_some());
     assert_driver_error(stream.synchronize(), lost);
+
+    // So too for the device's pool, whose streams may outlive it.
+    gpu.context().record_err(Err::<(), _>(DriverError(lost)));
+    drop(gpu);
+    assert_driver_error(stream.synchronize(), lost);
+}
+
+/// A stream let go of while its context has an error to report still holds what its work uses until that is
+/// done, then lets go of it, and leaves the error to be reported.
+#[test]
+fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let tensor = gpu.zeros(&mut other, BufferDType::F32, &[4]).unwrap();
+    other.synchronize().unwrap();
+    let freed = format!("free {}", address(&tensor));
+    driver.hold(handle);
+    tensor.write(&mut stream, &[1.0f32; 4]).unwrap();
+    drop(tensor);
+    let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
+    gpu.context().record_err(Err::<(), _>(DriverError(lost)));
+    drop(stream);
+    assert_driver_error(other.synchronize(), lost);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(driver.position(&freed), None);
+    driver.finish(handle);
+    driver.wait_for(&freed);
+    driver.assert_no_misuse();
 }
 
 #[test]
@@ -765,15 +795,23 @@ fn a_step_refuses_what_could_not_run() {
             tensor: 0
         }))
     ));
-    // Zeroing it is writing it.
-    x.write(&mut stream, &[1u16; 3 * 2560]).unwrap();
+    // Zeroing it is writing it, whatever the turn before left there.
+    let ones = gpu.from_host(
+        &mut stream,
+        BufferDType::Bf16,
+        &[3, 2560],
+        &[1u16; 3 * 2560],
+    );
+    let ones = ones.unwrap();
     let mut zeroed = Step::new();
-    let to = zeroed.tensor(&x);
+    let [to, ones] = [&x, &ones].map(|tensor| zeroed.tensor(tensor));
     let from = zeroed.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
     zeroed.zero(from).unwrap();
     zeroed.copy(from, to).unwrap();
+    zeroed.copy(ones, from).unwrap();
     let mut zeroed = gpu.compile(&mut stream, zeroed).unwrap();
     for _ in 0..2 {
+        x.write(&mut stream, &[2u16; 3 * 2560]).unwrap();
         stream.replay(&mut zeroed).unwrap();
         assert_eq!(x.to_host::<u16>(&mut stream).unwrap(), [0; 3 * 2560]);
     }

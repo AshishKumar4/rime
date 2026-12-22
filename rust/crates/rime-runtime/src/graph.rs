@@ -7,6 +7,7 @@ use rime_ptx::codegen::tma::BufferDType;
 
 use crate::error::INVALID_CONTEXT;
 use crate::kernel::Buffer;
+use crate::owned::Owned;
 use crate::step::{Action, Frame, Slot};
 use crate::work::{EntryPoint, Param, Work, add_node, zeroed_node};
 use crate::{Gpu, RuntimeError, Step, Stream};
@@ -448,9 +449,14 @@ impl Builder<'_> {
             None => {
                 let context = self.gpu.context();
                 let module = context.load_module_from_ptx_src(include_str!("conditions.ptx"))?;
+                let module = Owned::new(context.clone(), module);
+                let function = |name| -> Result<_, DriverError> {
+                    let function = module.load_function(name)?;
+                    Ok(Arc::new(EntryPoint::new(context.clone(), function)))
+                };
                 ConditionKernels {
-                    count: EntryPoint::new(module.load_function("rime_count")?),
-                    test: EntryPoint::new(module.load_function("rime_test")?),
+                    count: function("rime_count")?,
+                    test: function("rime_test")?,
                 }
             }
         };

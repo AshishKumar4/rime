@@ -12,6 +12,7 @@ use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding, TmaTiledSpec};
 
 use crate::error::INVALID_CONTEXT;
+use crate::owned::Owned;
 use crate::work::{EntryPoint, Param, Work};
 use crate::{Gpu, RuntimeError, Tensor};
 
@@ -64,6 +65,7 @@ impl Kernel {
         require_target(gpu, record.target_sm, Code::Machine)?;
         // SAFETY: the caller promises a whole cubin, and `verify` matched these bytes to its digest.
         let module = unsafe { gpu.context().load_module_from_bytes(&image.cubin) }?;
+        let module = Owned::new(gpu.context().clone(), module);
         Self::from_module(&module, &record.entry_symbol, abi, record.target_sm)
     }
 
@@ -78,6 +80,7 @@ impl Kernel {
         let target = kernel.module.target_sm;
         require_target(gpu, target, Code::Ptx)?;
         let module = gpu.context().load_module_from_ptx_src(&kernel.ptx_text)?;
+        let module = Owned::new(gpu.context().clone(), module);
         Self::from_module(&module, &kernel.symbol, abi.clone(), target)
     }
 
@@ -88,10 +91,11 @@ impl Kernel {
         target: TargetSm,
     ) -> Result<Self, RuntimeError> {
         let function = module.load_function(symbol)?;
+        let function = EntryPoint::new(function.context().clone(), function);
         // Above the portable limit, the driver refuses shared memory a function has not opted into.
         function.set_max_dynamic_shared_memory_bytes(abi.smem_bytes)?;
         Ok(Self {
-            function: EntryPoint::new(function),
+            function: Arc::new(function),
             abi: Arc::new(abi),
             target,
         })

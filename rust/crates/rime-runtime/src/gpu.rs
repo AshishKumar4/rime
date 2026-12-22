@@ -6,6 +6,7 @@ use cuda_core::{Context, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_poo
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::error::INVALID_CONTEXT;
+use crate::owned::Owned;
 use crate::tensor::contract;
 use crate::{Graph, RuntimeError, Step, Stream, Tensor};
 
@@ -13,7 +14,7 @@ use crate::{Graph, RuntimeError, Step, Stream, Tensor};
 #[derive(Clone, Debug)]
 pub struct Gpu {
     context: Arc<Context>,
-    pool: Arc<MemPool>,
+    pool: Arc<Owned<Arc<MemPool>>>,
 }
 
 impl Gpu {
@@ -38,7 +39,7 @@ impl Gpu {
     }
 
     fn with_context(context: Arc<Context>) -> Result<Self, RuntimeError> {
-        let pool = context.new_mem_pool()?;
+        let pool = Arc::new(Owned::new(context.clone(), context.new_mem_pool()?));
         // A pool returns its free memory to the driver at every synchronize unless told to keep it.
         pool.set_release_threshold(u64::MAX)?;
         Ok(Self { context, pool })

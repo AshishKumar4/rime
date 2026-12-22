@@ -40,6 +40,7 @@ mod error;
 mod gpu;
 mod graph;
 mod kernel;
+mod owned;
 mod step;
 mod stream;
 mod tensor;

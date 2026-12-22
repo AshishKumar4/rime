@@ -6,6 +6,7 @@ use cuda_core::completion::retain_until_complete;
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
+use crate::owned::{Owned, Unreported};
 use crate::{Graph, Launch, RuntimeError};
 
 /// A queue of work on one device, run in the order it is put there.
@@ -17,7 +18,7 @@ use crate::{Graph, Launch, RuntimeError};
 /// [`synchronize`](Self::synchronize) or any later call. Until then another stream may read what it
 /// reads, but using what it writes fails there with `CUDA_ERROR_NOT_READY`.
 pub struct Stream {
-    raw: Arc<cuda_core::Stream>,
+    raw: Owned<Arc<cuda_core::Stream>>,
     running: VecDeque<Submission>,
 }
 
@@ -30,7 +31,7 @@ struct Submission {
 impl Stream {
     pub(crate) fn new(raw: Arc<cuda_core::Stream>) -> Self {
         Self {
-            raw,
+            raw: Owned::new(raw.context().clone(), raw),
             running: VecDeque::new(),
         }
     }
@@ -135,6 +136,8 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         if !self.running.is_empty() {
+            // With an error still to report the call below would fail, and leak.
+            let _unreported = Unreported::take(self.raw.context());
             // Even finished submissions go along: dropping one runs its buffers' owners, and if one
             // panicked here, the unfinished ones would be dropped too. If this call fails it has
             // leaked what it was given, which is all that is safe.
