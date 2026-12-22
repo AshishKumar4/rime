@@ -388,7 +388,10 @@ fn share(program: &Program, plan: &Plan, users: &[Vec<usize>], a: usize, b: usiz
         return false;
     }
     match (program.tensors[a], program.tensors[b]) {
-        (Memory::Workspace { bytes: a_bytes, .. }, Memory::Workspace { bytes: b_bytes, .. }) => {
+        (
+            Memory::Workspace { bytes: a_bytes, .. },
+            Memory::Workspace { bytes: b_bytes, .. },
+        ) => {
             // `check_places` has shown that neither sum overflows.
             a_bytes > 0
                 && b_bytes > 0
