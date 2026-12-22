@@ -3054,6 +3054,7 @@ mod tests {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::F32,
                 req: step_req, // dtype=Bf16 != F32
+                has_active: false,
             })
             .unwrap_err(),
             RecurrencePlanError::UnsupportedDTypeOnTarget.into()
@@ -3229,6 +3230,7 @@ mod tests {
                         uses_pdl: pdl,
                         ..step_req
                     },
+                    has_active: false,
                 })
                 .unwrap();
                 assert_eq!(
@@ -3251,6 +3253,7 @@ mod tests {
                     uses_pdl: pdl,
                     ..step_req
                 },
+                has_active: false,
             })
             .unwrap();
             assert_eq!(stateless.formal_abi.ret_specs.len(), 1);
@@ -3268,6 +3271,7 @@ mod tests {
                     uses_pdl: pdl,
                     ..step_req
                 },
+                has_active: false,
             })
             .unwrap();
             assert_eq!(
@@ -3349,6 +3353,7 @@ mod tests {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
             req: base_step_req,
+            has_active: false,
         })
         .unwrap();
         let bwd_k = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
@@ -3359,6 +3364,7 @@ mod tests {
                 seq_len: steps as u32,
                 ..base_step_req
             },
+            has_active: false,
         })
         .unwrap();
 
@@ -3587,6 +3593,7 @@ mod tests {
                 has_state_out: false,
                 ..base_step_req
             },
+            has_active: false,
         })
         .unwrap();
         let q0 = &qs[..bh * dk];
@@ -3629,6 +3636,105 @@ mod tests {
                 let expect = (dot_qk * bt + sk) * v;
                 assert!(((sl_y[lane * dv + j] as f64) - expect).abs() < 2e-4);
             }
+        }
+
+        // 2b. Masked `RecurrentStep` (`has_active=true`): active row updates state & output,
+        //     inactive row zeroes output & preserves state bit-for-bit BOTH out-of-place AND
+        //     in-place aliased (`p_state_in == p_state_out`, zero state reads/writes).
+        {
+            let act_k = emit_recurrence_step_ptx(RecurrenceStepSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                req: base_step_req,
+                has_active: true,
+            })
+            .unwrap();
+            assert!(act_k.module.kernels[0].name.contains("_act"));
+            // batch=2, heads=2 -> lanes 0,1 active (b=0), lanes 2,3 inactive (b=1).
+            let active_mask = vec![1u8, 0u8];
+            let init_state: Vec<f32> = (0..bh * dk * dv).map(|i| ((i as f32) * 0.13 - 0.3).sin()).collect();
+            let oop_res = run_ptx_grid(
+                &act_k.ptx_text,
+                [bh as u32, 1],
+                act_k.threads_per_block,
+                act_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_beta", ParamVal::Buf(5)),
+                    ("p_skip", ParamVal::Buf(6)),
+                    ("p_active", ParamVal::Buf(7)),
+                    ("p_out", ParamVal::Buf(8)),
+                    ("p_state_out", ParamVal::Buf(9)),
+                    ("p_batch", ParamVal::U32(batch as u32)),
+                ],
+                vec![
+                    f32_bytes(q0),
+                    f32_bytes(k0),
+                    f32_bytes(v0),
+                    f32_bytes(&init_state),
+                    f32_bytes(g0),
+                    f32_bytes(b0),
+                    f32_bytes(&skips),
+                    active_mask.clone(),
+                    vec![0x7fu8; bh * dv * 4], // poison output to verify inactive zero-fill
+                    vec![0x7fu8; bh * dk * dv * 4],
+                ],
+            );
+            let inp_res = run_ptx_grid(
+                &act_k.ptx_text,
+                [bh as u32, 1],
+                act_k.threads_per_block,
+                act_k.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_state_in", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_beta", ParamVal::Buf(5)),
+                    ("p_skip", ParamVal::Buf(6)),
+                    ("p_active", ParamVal::Buf(7)),
+                    ("p_out", ParamVal::Buf(8)),
+                    ("p_state_out", ParamVal::Buf(3)), // exact in-place alias!
+                    ("p_batch", ParamVal::U32(batch as u32)),
+                ],
+                vec![
+                    f32_bytes(q0),
+                    f32_bytes(k0),
+                    f32_bytes(v0),
+                    f32_bytes(&init_state),
+                    f32_bytes(g0),
+                    f32_bytes(b0),
+                    f32_bytes(&skips),
+                    active_mask,
+                    vec![0x7fu8; bh * dv * 4],
+                ],
+            );
+            let oop_y = read_f32s(&oop_res.buffers[8]);
+            let oop_s = read_f32s(&oop_res.buffers[9]);
+            let inp_y = read_f32s(&inp_res.buffers[8]);
+            let inp_s = read_f32s(&inp_res.buffers[3]);
+            assert_eq!(oop_y, inp_y, "in-place and out-of-place masked step outputs must match bit-for-bit");
+            assert_eq!(oop_s, inp_s, "in-place and out-of-place masked step states must match bit-for-bit");
+            // Inactive batch row (b=1 -> lanes heads..2*heads) must zero output and preserve state exactly.
+            for lane in heads..bh {
+                for j in 0..dv {
+                    assert_eq!(oop_y[lane * dv + j].to_bits(), 0u32, "inactive output must be 0.0");
+                }
+                for idx in 0..dk * dv {
+                    assert_eq!(
+                        oop_s[lane * dk * dv + idx].to_bits(),
+                        init_state[lane * dk * dv + idx].to_bits(),
+                        "inactive state must be preserved bit-for-bit"
+                    );
+                }
+            }
+            // Active batch row (b=0 -> lanes 0..heads) must have updated state away from init_state.
+            assert_ne!(&oop_s[..dk * dv], &init_state[..dk * dv]);
         }
 
         // 3. Zero-atomic Causal Depthwise Conv1D Fwd & Bwd:
@@ -3944,6 +4050,7 @@ mod tests {
                 requested_chunk_size: 0,
                 requested_value_block: 0,
             },
+            has_active: false,
         })
         .unwrap();
         assert!(pool_k.ptx_text.contains("ld.global.v4.f32"));
@@ -4117,6 +4224,7 @@ mod tests {
                     requested_chunk_size: 0,
                     requested_value_block: 0,
                 },
+                has_active: false,
             })
             .unwrap();
             let fork_res = run_ptx_grid(

@@ -177,6 +177,7 @@ pub struct Stage4RecurrencePlan {
     pub value_dim: u32,
     pub conv_width: u32,
     pub has_skip: bool,
+    pub has_active: bool,
     pub has_state_in: bool,
     pub has_state_out: bool,
     pub has_silu: bool,
@@ -337,6 +338,7 @@ impl Stage4RecurrencePlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
+                    has_active: self.has_active,
                 },
                 facts,
             ),
@@ -345,6 +347,7 @@ impl Stage4RecurrencePlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
+                    has_active: false,
                 },
                 facts,
             ),
@@ -378,6 +381,7 @@ impl Stage4RecurrencePlan {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req,
+                    has_active: false,
                 },
                 facts,
             ),
@@ -442,7 +446,9 @@ impl Stage4RecurrencePlan {
         out.push(u8::from(self.uses_pdl));
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
-        if matches!(
+        if matches!(self.kind, Stage4RecurrenceKind::RecurrentStep) {
+            out.push(u8::from(self.has_active));
+        } else if matches!(
             self.kind,
             Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
         ) {
@@ -493,11 +499,16 @@ impl Stage4RecurrencePlan {
         let uses_pdl = cur.read_bool()?;
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let (requested_chunk_size, requested_value_block, staged) = if matches!(
+        let (has_active, requested_chunk_size, requested_value_block, staged) = if matches!(
+            kind,
+            Stage4RecurrenceKind::RecurrentStep
+        ) {
+            (cur.read_bool()?, 0, 0, None)
+        } else if matches!(
             kind,
             Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey
         ) {
-            (cur.read_u32()?, cur.read_u32()?, None)
+            (false, cur.read_u32()?, cur.read_u32()?, None)
         } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let state_dtype = io_dtype_from_u8(cur.read_u8()?)?;
             let hist_dtype = io_dtype_from_u8(cur.read_u8()?)?;
@@ -512,6 +523,7 @@ impl Stage4RecurrencePlan {
             let q_scale_bits = cur.read_u32()?;
             let norm_eps_bits = cur.read_u32()?;
             (
+                false,
                 0,
                 0,
                 Some(StagedStepExtra {
@@ -530,7 +542,7 @@ impl Stage4RecurrencePlan {
                 }),
             )
         } else {
-            (0, 0, None)
+            (false, 0, 0, None)
         };
         cur.finish()?;
         let plan = Self {
@@ -546,6 +558,7 @@ impl Stage4RecurrencePlan {
             value_dim,
             conv_width,
             has_skip,
+            has_active,
             has_state_in,
             has_state_out,
             has_silu,
@@ -620,6 +633,11 @@ fn build_recurrence_plan(
             };
             let delta_rule = attrs.take_req_bool("delta_rule")?;
             let has_skip = attrs.take_bool("has_skip", false)?;
+            let has_active = if is_pool {
+                false
+            } else {
+                attrs.take_bool("has_active", false)?
+            };
             let (has_state_in, has_state_out) = if is_pool {
                 (true, true)
             } else {
@@ -654,6 +672,7 @@ fn build_recurrence_plan(
                 value_dim,
                 conv_width: 0,
                 has_skip,
+                has_active,
                 has_state_in,
                 has_state_out,
                 has_silu: false,
@@ -767,6 +786,7 @@ fn build_recurrence_plan(
                 value_dim,
                 conv_width,
                 has_skip,
+                has_active: false,
                 has_state_in: true,
                 has_state_out: true,
                 has_silu,
@@ -848,6 +868,7 @@ fn build_recurrence_plan(
                 value_dim,
                 conv_width: 0,
                 has_skip: false,
+                has_active: false,
                 has_state_in: false,
                 has_state_out,
                 has_silu: false,
@@ -943,6 +964,7 @@ fn build_recurrence_plan(
                 value_dim,
                 conv_width: 0,
                 has_skip,
+                has_active: false,
                 has_state_in: true,
                 has_state_out,
                 has_silu: false,
@@ -1007,6 +1029,7 @@ fn build_recurrence_plan(
                 value_dim: channels,
                 conv_width,
                 has_skip: false,
+                has_active: false,
                 has_state_in,
                 has_state_out,
                 has_silu,
@@ -1370,6 +1393,7 @@ mod tests {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: b300_step_plan.to_plan_request(),
+                has_active: false,
             },
             h100_facts,
         )
@@ -1619,5 +1643,43 @@ mod tests {
         let staged_compiled = compile_planned(&staged_req, &staged_plan);
         assert!(staged_compiled.entry_symbol.contains("rime_rec_staged_bf16_stbf16"));
         assert_eq!(staged_compiled.grid_dims, [8, 1, 1]);
+
+        // Single-step `rime.recurrence_step` with `has_active=true` (`Pred` [B] mask) roundtrips
+        // cleanly and preserves optional in-place state aliasing (`ret 1 -> op 3`).
+        let act_step_req = RegionPlanRequest {
+            composite_name: COMPOSITE_RECURRENCE_STEP.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 4, 64]),        // Q
+                tensor(Dtype::Bf16, &[2, 4, 64]),        // K
+                tensor(Dtype::Bf16, &[2, 4, 64]),        // V
+                tensor(Dtype::F32, &[2, 4, 64, 64]),     // state_in
+                tensor(Dtype::F32, &[2, 4]),             // g
+                tensor(Dtype::F32, &[2, 4]),             // beta
+                tensor(Dtype::Pred, &[2]),               // active [B]
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 4, 64]),        // out
+                tensor(Dtype::F32, &[2, 4, 64, 64]),     // state_out
+            ],
+            attrs: vec![
+                ("decay".into(), AttrValue::Str("per_head".into())),
+                ("delta_rule".into(), AttrValue::Bool(true)),
+                ("has_state_in".into(), AttrValue::Bool(true)),
+                ("has_state_out".into(), AttrValue::Bool(true)),
+                ("has_active".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(act_plan) = plan_region(&act_step_req).unwrap() else {
+            panic!("masked rime.recurrence_step must be accepted");
+        };
+        let decoded_act = Stage4RecurrencePlan::decode(&act_plan.backend_config).unwrap();
+        assert!(decoded_act.has_active);
+        assert_eq!(decoded_act.encode().unwrap(), act_plan.backend_config);
+        let act_compiled = compile_planned(&act_step_req, &act_plan);
+        assert!(act_compiled.entry_symbol.contains("_act"));
+        assert_eq!(act_compiled.grid_dims, [8, 1, 1]);
     }
 }

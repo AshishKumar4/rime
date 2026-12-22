@@ -1593,12 +1593,25 @@ pub fn emit_thread_block_quantize_store(
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_u32};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-        for (idx, reg) in regs_f32.iter().enumerate() {
-            body.push(format!("mul.f32 %f_qsc, {reg}, %f_qinv;"));
-            body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_qsc, %f_qsc;".into());
-            body.push("mov.b16 %uh0, %h0;".into());
-            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
-            body.push(format!("st.global.u8 [%rd_ep_ptr + {idx}], %r_cvt;"));
+        // 32 contiguous E4M3 codes (col_base and ld_out are multiples of 32 -> 16B aligned):
+        // pack 4 bytes per b32 word and emit two 16-byte `st.global.v4.b32` vector stores.
+        for chunk in 0..2usize {
+            let base = chunk * 16;
+            for w in 0..4usize {
+                let b = base + w * 4;
+                body.push(format!("mul.f32 %f_qsc, {}, %f_qinv;", regs_f32[b]));
+                body.push(format!("mul.f32 %f_qodd, {}, %f_qinv;", regs_f32[b + 1]));
+                body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_qodd, %f_qsc;".into());
+                body.push(format!("mul.f32 %f_qsc, {}, %f_qinv;", regs_f32[b + 2]));
+                body.push(format!("mul.f32 %f_qodd, {}, %f_qinv;", regs_f32[b + 3]));
+                body.push("cvt.rn.satfinite.e4m3x2.f32 %h1, %f_qodd, %f_qsc;".into());
+                body.push(format!("mov.b32 %r_pk{w}, {{%h0, %h1}};"));
+            }
+            if chunk == 0 {
+                body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            } else {
+                body.push("st.global.v4.b32 [%rd_ep_ptr + 16], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            }
         }
         body.push(format!("shr.u32 %r_qblk, {col_base_u32}, 5;"));
         body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, 5;"));

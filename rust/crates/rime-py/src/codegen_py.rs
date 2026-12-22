@@ -2714,6 +2714,7 @@ fn codegen_plan_recurrence_launch<'py>(
     decay="per_head",
     delta_rule=true,
     has_skip=false,
+    has_active=false,
     has_state_in=true,
     has_state_out=None,
     accurate=false,
@@ -2733,6 +2734,7 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     decay: &str,
     delta_rule: bool,
     has_skip: bool,
+    has_active: bool,
     has_state_in: bool,
     has_state_out: Option<bool>,
     accurate: bool,
@@ -2767,6 +2769,7 @@ fn codegen_emit_recurrence_step_ptx<'py>(
             requested_chunk_size: 0,
             requested_value_block: 0,
         },
+        has_active,
     };
     let generated = if backward {
         emit_recurrence_bwd_ptx(spec)
@@ -3019,6 +3022,7 @@ fn codegen_emit_recurrence_step_pool_ptx<'py>(
             requested_chunk_size: 0,
             requested_value_block: 0,
         },
+        has_active: false,
     };
     let generated = emit_recurrence_step_pool_ptx(spec)
         .map_err(|err| emit_err("recurrence step_pool", err))?;

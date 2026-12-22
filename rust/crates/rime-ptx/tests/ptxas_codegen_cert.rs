@@ -2926,6 +2926,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2937,10 +2938,27 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        let step_act_k = emit_recurrence_step_ptx(RecurrenceStepSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: base_req,
+            has_active: true,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "rec_s4_step_pkd_delta_skip_act",
+            &step_act_k,
+            sm,
+            &step_act_k.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
         let step_f32 = emit_recurrence_step_ptx(RecurrenceStepSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::F32,
             req: RecurrencePlanRequest { dtype: MmaDType::Tf32, ..base_req },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2961,6 +2979,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 has_state_out: false,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2983,6 +3002,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 has_state_out: true,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3007,6 +3027,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 has_state_out: false,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3088,6 +3109,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 kind: RecurrenceKernelKind::RecurrentStepPool,
                 ..base_req
             },
+            has_active: false,
         })
         .unwrap();
         check_clean_cubin(

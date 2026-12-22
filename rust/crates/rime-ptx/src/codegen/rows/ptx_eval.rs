@@ -2107,6 +2107,19 @@ fn exec_scalar(
                         _ => panic!("unsupported setp.u32 cmp {cmp}"),
                     }
                 }
+                "u64" => {
+                    let x = st.get(&a[1], t, cx, cy, nx);
+                    let y = st.get(&a[2], t, cx, cy, nx);
+                    match cmp {
+                        "eq" => x == y,
+                        "ne" => x != y,
+                        "lt" => x < y,
+                        "le" => x <= y,
+                        "gt" => x > y,
+                        "ge" => x >= y,
+                        _ => panic!("unsupported setp.u64 cmp {cmp}"),
+                    }
+                }
                 "s32" => {
                     let x = st.get(&a[1], t, cx, cy, nx) as i32;
                     let y = st.get(&a[2], t, cx, cy, nx) as i32;

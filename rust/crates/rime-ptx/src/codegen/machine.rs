@@ -1889,6 +1889,13 @@ impl<'a> Machine<'a> {
         let arriving = std::mem::take(&mut barrier.arriving);
         barrier.published.acquire(&arriving);
         raise(&mut barrier.published.sync, comp, barrier.phases);
+        // Record the exact arriving clock on the completed barrier phase so consumers learning
+        // from this phase (e.g. `cp.async.mbarrier.arrive` across aux producer warps) inherit
+        // every copy queue that completed it.
+        self.issued
+            .entry((comp, barrier.phases))
+            .and_modify(|(_, known)| join(known, &arriving.sync))
+            .or_insert_with(|| (self.pc, arriving.sync));
         self.completions += 1;
         self.coverage.phases = self.coverage.phases.max(barrier.phases);
         Ok(())

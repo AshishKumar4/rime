@@ -2689,6 +2689,7 @@ def codegen_emit_recurrence_step_ptx(
     decay: str = "per_head",
     delta_rule: bool = True,
     has_skip: bool = False,
+    has_active: bool = False,
     has_state_in: bool = True,
     has_state_out: bool | None = None,
     accurate: bool = False,
