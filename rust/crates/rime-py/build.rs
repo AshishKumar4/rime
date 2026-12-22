@@ -103,7 +103,7 @@ fn main() {
     push_file(&rust_root, "crates/rime-py/src/online_cal_py.rs", &mut algebra_files);
 
     let mut all_files = algebra_files.clone();
-    for crate_name in ["rime-schedule", "rime-ptx", "rime-ffi"] {
+    for crate_name in ["rime-schedule", "rime-ptx", "rime-ffi", "rime-xla"] {
         collect_crate(&rust_root, crate_name, &mut all_files);
     }
     push_file(&rust_root, "crates/rime-py/Cargo.toml", &mut all_files);

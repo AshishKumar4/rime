@@ -300,8 +300,22 @@ jobs:
           )
           uv pip install --python "$smoke_py" "$whl" pytest z3-solver
           "$smoke_py" -I - <<'PY'
+          import ctypes
+          import importlib.util
           import os
           import pickle
+          import sys
+          from pathlib import Path
+
+          if sys.platform == "linux":
+              spec = importlib.util.find_spec("rime")
+              assert spec is not None and spec.origin is not None
+              xla_so = Path(spec.origin).parent / "librime_xla.so"
+              assert xla_so.is_file(), f"missing bundled {xla_so}"
+              lib = ctypes.CDLL(str(xla_so))
+              lib.rime_xla_abi_version.restype = ctypes.c_uint32
+              assert lib.rime_xla_abi_version() == 3
+
           import rime
 
           expected = os.environ.get("EXPECTED_VERSION", "").strip()

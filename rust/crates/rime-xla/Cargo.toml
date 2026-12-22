@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "In-process XLA:GPU static library (librime_xla.a) for stablehlo.composite planning and CustomKernelThunk emission"
+description = "In-process XLA:GPU library (librime_xla.so / librime_xla.a) for stablehlo.composite planning and CustomKernelThunk emission"
 
 [lib]
 name = "rime_xla"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 rime-canon = { path = "../rime-canon" }
