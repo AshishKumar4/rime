@@ -149,7 +149,7 @@ cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace --release
 ```
 
-The safe compiler crates also have machine-checked proofs in Lean 4 (extracted from Rust via Charon and Aeneas); the unsafe FFI, solver, and filesystem boundaries and the remat memory evaluator have Verus proofs, and Miri runs the boundaries' tests. CI runs those three. Kani harnesses and the Spock protocol models (`rust/spock/`) are run by hand:
+The safe compiler crates also have machine-checked proofs in Lean 4 (extracted from Rust via Charon and Aeneas); the unsafe FFI, solver, and filesystem boundaries and the remat memory evaluator have Verus proofs, Miri runs the boundaries' tests, and Kani checks bounded invariants of the compiler crates and `rime-ffi`. CI runs all four. The Spock protocol models (`rust/spock/`) are run by hand:
 
 ```bash
 sh tools/aeneas_lean.sh
