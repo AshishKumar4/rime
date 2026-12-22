@@ -140,6 +140,7 @@ fn assert_sound(driver: &mut Driver) {
         "mismatched-collective",
         "communicator-destroyed-early",
         "stuck",
+        "out-of-bounds",
     ];
     for fault in faults {
         assert_eq!(driver.position(fault), None, "{:#?}", driver.seen);
@@ -149,7 +150,9 @@ fn assert_sound(driver: &mut Driver) {
 #[test]
 fn collectives_leave_each_rank_what_it_should_have() {
     let mut driver = Driver::take();
-    for ranks in [2, 3, 8] {
+    // NCCL can be set to return at once and go on by itself, as it is here for some.
+    for (ranks, delays) in [(2, true), (3, false), (8, true)] {
+        driver.refuse(b"stand_in_delay", delays);
         on_ranks(ranks, |mut rank| {
             let (n, own) = (ranks as u32, rank.number as u32);
             let world = rank.world();
@@ -172,6 +175,15 @@ fn collectives_leave_each_rank_what_it_should_have() {
                 .zeros(&mut rank.stream, BufferDType::U16, &dims)
                 .unwrap();
 
+            // Two elements in each byte.
+            let packed = |step: &mut Step, rank: &mut Rank, parts: u64, bytes: &[u8]| {
+                let dtype = BufferDType::F4E2M1Fn;
+                let tensor = rank
+                    .gpu
+                    .from_host(&mut rank.stream, dtype, &[parts, 2], bytes)
+                    .unwrap();
+                (step.tensor(&tensor), tensor)
+            };
             let mut step = Step::new();
             let tensors = [
                 &mine,
@@ -208,6 +220,10 @@ fn collectives_leave_each_rank_what_it_should_have() {
                 .unwrap();
             step.collective(&world, Collective::AllToAll, &[(halves_, halves_swapped_)])
                 .unwrap();
+            let (nibbles_, _) = packed(&mut step, &mut rank, 1, &[own as u8]);
+            let (gathered_, gathered) = packed(&mut step, &mut rank, n.into(), &vec![0; ranks]);
+            step.collective(&world, Collective::AllGather, &[(nibbles_, gathered_)])
+                .unwrap();
             let mut graph = rank.compile(step).unwrap();
             drop(world);
 
@@ -229,6 +245,8 @@ fn collectives_leave_each_rank_what_it_should_have() {
                     .flat_map(|r| [0, 1].map(|i| word(turn, r, 2 * own + i)))
                     .collect();
                 assert_eq!(rank.read(&swapped), swapped_to);
+                let gathered = gathered.to_host::<u8>(&mut rank.stream).unwrap();
+                assert_eq!(gathered, (0..n as u8).collect::<Vec<_>>());
                 let halves = halves_swapped.to_host::<u16>(&mut rank.stream).unwrap();
                 assert_eq!(
                     halves,
@@ -696,6 +714,28 @@ fn a_borrowed_communicator_of_one_rank_keeps_the_order() {
     assert_sound(&mut driver);
 }
 
+/// Ranks that cannot join get an error, and what NCCL had made by then is given back.
+#[test]
+fn a_communicator_no_one_can_join_is_aborted() {
+    let mut driver = Driver::take();
+    driver.refuse(b"stand_in_refuse_joining", true);
+    for delays in [false, true] {
+        driver.refuse(b"stand_in_delay", delays);
+        on_ranks(2, |rank| {
+            let refused = rank
+                .gpu
+                .join(&CommunicatorId([1; 128]), &[0, 1], rank.number)
+                .map(drop);
+            assert!(
+                matches!(refused, Err(RuntimeError::Nccl { code: 2, .. })),
+                "{refused:?}"
+            );
+        });
+    }
+    let aborted = |line: &&String| line.starts_with("abort-communicator ");
+    assert_eq!(driver.journal().iter().filter(aborted).count(), 4);
+}
+
 #[test]
 fn collectives_that_make_no_sense_are_refused() {
     let driver = Driver::take();
@@ -716,6 +756,12 @@ fn collectives_that_make_no_sense_are_refused() {
         let [two_, four_, halves, more] =
             [&two, &four, &halves, &more].map(|tensor| step.tensor(tensor));
         let [three, too] = [&three, &too].map(|tensor| step.tensor(tensor));
+        let [odd, odds] = [3, 6].map(|count| {
+            let zeros = rank
+                .gpu
+                .zeros(&mut rank.stream, BufferDType::F4E2M1Fn, &[count]);
+            step.tensor(&zeros.unwrap())
+        });
         let scatter = Collective::ReduceScatter(Reduction::Sum);
         for (kind, pairs) in [
             (SUM, &[(two_, four_)][..]),
@@ -723,6 +769,8 @@ fn collectives_that_make_no_sense_are_refused() {
             (scatter, &[(two_, four_)]),
             (Collective::AllToAll, &[(two_, two_)]),
             (Collective::AllToAll, &[(three, too)]),
+            // Three elements of half a byte.
+            (Collective::AllGather, &[(odd, odds)]),
             (SUM, &[(halves, more)]),
             (SUM, &[(two_, halves)]),
             (SUM, &[(two_, two_), (two_, two_)]),

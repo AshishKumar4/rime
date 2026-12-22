@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use cuda_core::sys::CUstream;
 use libloading::Library;
@@ -88,6 +89,9 @@ impl Config {
     }
 }
 
+/// `ncclInProgress`.
+const IN_PROGRESS: c_int = 7;
+
 /// NCCL 2.29.0, the first to let a communicator say how graphs use it.
 const OLDEST: c_int = 22_900;
 
@@ -97,7 +101,6 @@ macro_rules! functions {
         pub(crate) struct Nccl {
             $($field: unsafe extern "C" fn($($arg),*) -> c_int,)*
             error_string: unsafe extern "C" fn(c_int) -> *const c_char,
-            last_error: unsafe extern "C" fn(Handle) -> *const c_char,
         }
 
         impl Nccl {
@@ -109,7 +112,6 @@ macro_rules! functions {
                     Ok(Self {
                         $($field: *library.get(concat!($name, "\0").as_bytes())?,)*
                         error_string: *library.get(b"ncclGetErrorString\0")?,
-                        last_error: *library.get(b"ncclGetLastError\0")?,
                     })
                 }
             }
@@ -122,6 +124,7 @@ functions! {
     get_unique_id = "ncclGetUniqueId": fn(*mut CommunicatorId);
     comm_init = "ncclCommInitRankConfig": fn(*mut Handle, c_int, CommunicatorId, c_int, *mut Config);
     comm_destroy = "ncclCommDestroy": fn(Handle);
+    comm_abort = "ncclCommAbort": fn(Handle);
     comm_count = "ncclCommCount": fn(Handle, *mut c_int);
     comm_rank = "ncclCommUserRank": fn(Handle, *mut c_int);
     async_error = "ncclCommGetAsyncError": fn(Handle, *mut c_int);
@@ -176,19 +179,36 @@ impl Nccl {
         if code == 0 {
             return Ok(());
         }
-        // SAFETY: NCCL returns a string of its own for any code, and one for no communicator.
-        let (kind, last) = unsafe {
-            (
-                CStr::from_ptr((self.error_string)(code)),
-                CStr::from_ptr((self.last_error)(Handle(null_mut()))),
-            )
-        };
-        let message = format!("{}: {}", kind.to_string_lossy(), last.to_string_lossy());
+        // Its text for the last error, `ncclGetLastError`, is written by any thread at any time.
+        // SAFETY: NCCL has a constant string for any code.
+        let message = unsafe { CStr::from_ptr((self.error_string)(code)) };
+        let message = message.to_string_lossy().into_owned();
         Err(RuntimeError::Nccl {
             call,
             code,
             message,
         })
+    }
+
+    /// The outcome of a call on a communicator that returned `code`, once there is one. NCCL can be set, by its
+    /// caller or its environment, to return at once and go on with what it was asked on a thread of its own.
+    ///
+    /// # Safety
+    /// `handle` must be live, and no other thread may use it meanwhile.
+    unsafe fn finish(
+        &self,
+        call: &'static str,
+        handle: Handle,
+        mut code: c_int,
+    ) -> Result<(), RuntimeError> {
+        while code == IN_PROGRESS {
+            std::thread::sleep(Duration::from_millis(1));
+            // SAFETY: the handle is live, and NCCL writes one integer.
+            self.check("ncclCommGetAsyncError", unsafe {
+                (self.async_error)(handle, &mut code)
+            })?;
+        }
+        self.check(call, code)
     }
 
     /// Joins the communicator `id` as rank `own` of `ranks`, once all of them have come.
@@ -205,8 +225,16 @@ impl Nccl {
         let (ranks, own) = (ranks as c_int, own as c_int);
         // SAFETY: NCCL reads the configuration during the call, and writes one handle.
         let code = unsafe { (self.comm_init)(&mut handle, ranks, *id, own, &mut Config::new()) };
-        self.check("ncclCommInitRankConfig", code)?;
-        Ok(handle)
+        if handle.0.is_null() {
+            self.check("ncclCommInitRankConfig", code)?;
+        }
+        // SAFETY: the handle is live once NCCL has set it, and no one else has it.
+        let joined = unsafe { self.finish("ncclCommInitRankConfig", handle, code) };
+        if joined.is_err() && !handle.0.is_null() {
+            // SAFETY: as above, and it is not used after this.
+            unsafe { (self.comm_abort)(handle) };
+        }
+        joined.map(|()| handle)
     }
 
     /// The number of ranks of a communicator, and which of them this one is.
@@ -236,7 +264,10 @@ impl Nccl {
         self.check("ncclCommGetAsyncError", unsafe {
             (self.async_error)(handle, &mut met)
         })?;
-        self.check("a collective", met)
+        match met {
+            IN_PROGRESS => Ok(()),
+            met => self.check("a collective", met),
+        }
     }
 
     /// Waits for every graph that uses the communicator to be gone, then frees it.
@@ -245,10 +276,14 @@ impl Nccl {
     /// `handle` must be live, and is not after this.
     pub(crate) unsafe fn destroy(&self, handle: Handle) -> Result<(), RuntimeError> {
         // SAFETY: the caller's promise.
-        self.check("ncclCommDestroy", unsafe { (self.comm_destroy)(handle) })
+        match unsafe { (self.comm_destroy)(handle) } {
+            // NCCL goes on to destroy it, and the handle can no longer be asked about it.
+            IN_PROGRESS => Ok(()),
+            code => self.check("ncclCommDestroy", code),
+        }
     }
 
-    /// Puts one collective on `stream` for each of `parts`, all started together.
+    /// Puts one collective on `stream` for each of `parts`, all started together, and returns once all are there.
     ///
     /// # Safety
     /// `handle` and `stream` must be live and of one device, no other thread may use `handle` meanwhile, and
@@ -295,10 +330,14 @@ impl Nccl {
                     ),
                 }
             };
-            started = started.and(self.check(call, code));
+            // Within a group nothing is begun yet.
+            if code != IN_PROGRESS {
+                started = started.and(self.check(call, code));
+            }
         }
-        // SAFETY: it ends what this thread started above, which it must whatever happened since.
-        let ended = self.check("ncclGroupEnd", unsafe { (self.group_end)() });
+        // SAFETY: it ends what this thread started above, which it must whatever happened since. The caller has
+        // `handle` to itself until this returns.
+        let ended = unsafe { self.finish("ncclGroupEnd", handle, (self.group_end)()) };
         started.and(ended)
     }
 }

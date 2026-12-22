@@ -597,8 +597,23 @@ fn exchange(
     }
     match (nccl::element(dtype), kind) {
         (Some(element), _) => Ok((element, count)),
-        // What is only moved can be moved as bytes.
-        (None, Kind::AllGather | Kind::AllToAll) => Ok((nccl::BYTE, count * dtype.element_bytes())),
+        // What is only moved can be moved as bytes, if each rank's part is whole bytes: some types have two
+        // elements in one.
+        (None, Kind::AllGather | Kind::AllToAll) => {
+            let part = BufferContract {
+                dtype,
+                rank: 1,
+                dims: [count, 0, 0, 0],
+            };
+            let whole = if had < got { to } else { from };
+            let part = part.checked_byte_len();
+            part.filter(|part| part.checked_mul(ranks) == whole.checked_byte_len())
+                .map(|part| (nccl::BYTE, part))
+                .ok_or_else(|| {
+                    let what = format!("{count} elements of {dtype:?} are not whole bytes");
+                    RuntimeError::Collective(what)
+                })
+        }
         (None, _) => Err(RuntimeError::Collective(format!(
             "NCCL cannot reduce {dtype:?}"
         ))),

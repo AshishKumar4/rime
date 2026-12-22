@@ -58,7 +58,13 @@ impl Driver {
         driver.set_capability(10, 3);
         driver.refuse_launches(false);
         driver.refuse_events(false);
-        driver.refuse(b"stand_in_reach_out", false);
+        for setting in [
+            &b"stand_in_reach_out"[..],
+            b"stand_in_delay",
+            b"stand_in_refuse_joining",
+        ] {
+            driver.refuse(setting, false);
+        }
         driver.journal();
         driver.seen.clear();
         driver

@@ -6,6 +6,9 @@
 // two under way at once.
 #include <nccl.h>
 
+#include <atomic>
+#include <utility>
+
 namespace {
 
 enum class Kind { AllReduce, AllGather, ReduceScatter, AllToAll };
@@ -38,11 +41,13 @@ struct Comm {
     bool one_graph;      // Whether graphs need no events of it.
     uint64_t met = 0;
     int captured = 0;    // Collectives in graphs that are still there.
-    ncclResult_t error = ncclSuccess;
+    std::atomic<ncclResult_t> error{ncclSuccess};
 };
 
 std::map<std::string, World> worlds;
 std::map<CUcontext, int> under_way;
+bool delaying = false;      // Whether NCCL returns at once, and goes on by itself.
+bool refusing = false;      // Whether no one can join.
 bool reaching_out = false;  // Whether collectives go to another machine, which the host must help with.
 thread_local int depth = 0;
 thread_local ncclResult_t grouped_error = ncclSuccess;
@@ -73,6 +78,16 @@ void reduce(std::vector<uint8_t>& into, const uint8_t* from, ncclRedOp_t op) {
     }
 }
 
+// Notes a buffer that goes past the end of its memory.
+void within(const uint8_t* start, size_t bytes) {
+    auto address = reinterpret_cast<CUdeviceptr>(start);
+    auto after = memory.upper_bound(address);
+    if (after == memory.begin()) return;
+    const auto& [block, what] = *std::prev(after);
+    // Allocations have room to spare, which must not hide it.
+    if (address < block + what.bytes && address + bytes > block + what.bytes) note("out-of-bounds ", address);
+}
+
 // The reduction of `bytes` bytes of every rank.
 std::vector<uint8_t> reduced(const std::vector<Call>& calls, size_t bytes) {
     std::vector<uint8_t> all(calls[0].from, calls[0].from + bytes);
@@ -91,6 +106,10 @@ std::vector<std::vector<uint8_t>> exchange(const std::vector<Call>& calls) {
     std::vector<std::vector<uint8_t>> left(ranks);
     for (size_t rank = 0; rank < ranks; ++rank) {
         const Call& call = calls[rank];
+        size_t in = call.kind == Kind::ReduceScatter || call.kind == Kind::AllToAll ? part * ranks : part;
+        size_t out = call.kind == Kind::AllGather || call.kind == Kind::AllToAll ? part * ranks : part;
+        within(call.from, in);
+        within(call.to, out);
         touch("collective", reinterpret_cast<CUdeviceptr>(call.from));
         touch("collective", reinterpret_cast<CUdeviceptr>(call.to));
         switch (call.kind) {
@@ -201,6 +220,16 @@ ncclResult_t until(F done) {
     }
 }
 
+// Does something on a thread of NCCL's, after a while.
+template <class F>
+void later(Comm* comm, F work) {
+    std::thread([=] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        current = comm->context;
+        comm->error = work();
+    }).detach();
+}
+
 void forget(Graph* graph) {
     for (Comm* comm : graph->comms) --comm->captured;
     for (Node* node : graph->nodes)
@@ -214,6 +243,14 @@ extern "C" {
 void stand_in_reach_out(int reach) {
     Guard guard(lock);
     reaching_out = reach;
+}
+void stand_in_delay(int delay) {
+    Guard guard(lock);
+    delaying = delay;
+}
+void stand_in_refuse_joining(int refuse) {
+    Guard guard(lock);
+    refusing = refuse;
 }
 // A communicator of one rank some other runtime made.
 ncclComm_t stand_in_host_communicator() {
@@ -246,8 +283,15 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* out, int ranks, ncclUniqueId uni
         world = &worlds[std::string(unique.internal, sizeof unique.internal)];
         ++world->joined;
     }
-    *out = reinterpret_cast<ncclComm_t>(new Comm{world, rank, ranks, current, config->graphUsageMode == 1});
-    return until([=] { return world->joined == ranks; });
+    auto* comm = new Comm{world, rank, ranks, current, config->graphUsageMode == 1};
+    *out = reinterpret_cast<ncclComm_t>(comm);
+    auto join = [=, refused = refusing] {
+        return refused ? ncclSystemError : until([=] { return world->joined == ranks; });
+    };
+    if (!delaying) return join();
+    comm->error = ncclInProgress;
+    later(comm, join);
+    return ncclInProgress;
 }
 ncclResult_t ncclCommDestroy(ncclComm_t handle) {
     Comm* comm = of(handle);
@@ -260,6 +304,11 @@ ncclResult_t ncclCommDestroy(ncclComm_t handle) {
     Guard guard(lock);
     note("destroy-communicator ", id(comm->context));
     return left;
+}
+ncclResult_t ncclCommAbort(ncclComm_t handle) {
+    Guard guard(lock);
+    note("abort-communicator ", id(of(handle)->context));
+    return ncclSuccess;
 }
 ncclResult_t ncclCommCount(const ncclComm_t comm, int* count) {
     *count = of(comm)->ranks;
@@ -274,7 +323,6 @@ ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t* error) {
     return ncclSuccess;
 }
 const char* ncclGetErrorString(ncclResult_t code) { return code == ncclRemoteError ? "remote error" : "an error"; }
-const char* ncclGetLastError(ncclComm_t) { return "the stand-in's last"; }
 
 ncclResult_t ncclGroupStart() {
     ++depth;
@@ -288,7 +336,11 @@ ncclResult_t ncclGroupEnd() {
     Comm* comm = grouped[0].first;
     grouped.clear();
     ncclResult_t error = std::exchange(grouped_error, ncclSuccess);
-    return error == ncclSuccess ? capture(comm, calls, grouped_on) : error;
+    if (error != ncclSuccess) return error;
+    if (!delaying) return capture(comm, calls, grouped_on);
+    comm->error = ncclInProgress;
+    later(comm, [=, on = grouped_on] { return capture(comm, calls, on); });
+    return ncclInProgress;
 }
 ncclResult_t ncclAllReduce(const void* from, void* to, size_t count, ncclDataType_t type, ncclRedOp_t op,
                            ncclComm_t comm, cudaStream_t stream) {
