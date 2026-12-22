@@ -155,7 +155,7 @@ use crate::codegen::legalize::{
     legalize_nvidia_request,
 };
 use crate::codegen::tma::{
-    check_tma_swizzle_row, target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
+    check_tma_swizzle_row, emit_tma_swizzle, target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
 };
 
 /// Unified GEMM lowering specification shared across ALL NVIDIA generations.
@@ -1212,11 +1212,7 @@ fn emit_mma_sync_warp_tile(
     } else {
         row_bytes
     };
-    let swiz_mask = if uses_tma {
-        spec.swizzle.tma_xor_mask()
-    } else {
-        0
-    };
+    let swizzle = if uses_tma { spec.swizzle } else { SwizzleMode::None };
     let subtiles_per_atom = (stride_bytes / k_sub_stride_bytes.max(1)).max(1);
     let a_swz_atom_bytes = spec.tile_m * stride_bytes;
     let b_swz_atom_bytes = spec.tile_n * stride_bytes;
@@ -1232,11 +1228,7 @@ fn emit_mma_sync_warp_tile(
             if a_in_atom > 0 {
                 body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
             }
-            if swiz_mask != 0 {
-                body.push("shr.u32 %r_swz, %r_aaddr, 3;".into());
-                body.push(format!("and.b32 %r_swz, %r_swz, {swiz_mask};"));
-                body.push("xor.b32 %r_aaddr, %r_aaddr, %r_swz;".into());
-            }
+            emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
             if a_blk_off > 0 {
                 body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
             }
@@ -1248,11 +1240,7 @@ fn emit_mma_sync_warp_tile(
                 if b_in_atom > 0 {
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                 }
-                if swiz_mask != 0 {
-                    body.push("shr.u32 %r_swz, %r_baddr, 3;".into());
-                    body.push(format!("and.b32 %r_swz, %r_swz, {swiz_mask};"));
-                    body.push("xor.b32 %r_baddr, %r_baddr, %r_swz;".into());
-                }
+                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
                 let b_base_off = a_bytes + b_blk_off;
                 body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
                 body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase_reg};"));
@@ -5476,189 +5464,201 @@ mod tests {
             let round = ((b >> 16) & 1) + 0x7FFF;
             f32::from_bits(b.wrapping_add(round) & 0xFFFF_0000)
         };
-        // Non-power-of-2 `(M=19, V=147, K=35)` -> 3 vocab tiles (`64 + 64 + 19`) on `sm_80`!
-        let (m, v, k) = (19usize, 147usize, 35usize);
-        let lce_req = GemmPlanRequest {
-            kind: GemmKernelKind::LinearCe,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Bias,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: m as u32,
-            n: v as u32,
-            k: k as u32,
-            groups: 1,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: false,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 64,
-            requested_tile_n: 64,
-            requested_tile_k: 32,
-            requested_stages: 0,
-            requested_splits: 0,
-        };
-        let k_fwd = emit_linear_ce_fwd_ptx(LinearCeSpec {
-            target_sm: TargetSm::Sm80,
-            req: lce_req,
-            round_logits: true,
-            emit_best: true,
-            keep_oob_logsumexp: false,
-        })
-        .unwrap();
-        let k_mg = emit_linear_ce_merge_ptx(LinearCeSpec {
-            target_sm: TargetSm::Sm80,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::LinearCeMerge,
-                epilogue: GemmEpilogue::Plain,
-                ..lce_req
-            },
-            round_logits: false,
-            emit_best: true,
-            keep_oob_logsumexp: false,
-        })
-        .unwrap();
-
-        let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 9 + 1) % 13) as f32 - 6.0) * 0.125)).collect();
-        let w: Vec<f32> = (0..v * k).map(|i| round_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.125)).collect();
-        let mut bias: Vec<f32> = (0..v).map(|c| ((c % 17) as f32 - 8.0) * 0.05).collect();
-        // Force an exact tie across tile 0 (col 5) and tile 2 (col 130) on row 0 via zeroed row 0 + equal bias!
-        let mut x_mut = x.clone();
-        x_mut[..k].fill(0.0);
-        bias[5] = 3.5;
-        bias[130] = 3.5;
-        // Include valid targets, negative padding (-1), and OOB target (v) to verify masked loss = 0.
-        let targets: Vec<i32> = (0..m)
-            .map(|r| match r {
-                0 => 130,
-                1 => -1,
-                2 => v as i32,
-                _ => ((r * 19 + 7) % v) as i32,
+        // 3 vocab tiles (`64 + 64 + 19`), of rows that threads load and rows that TMA does.
+        let (m, v) = (19usize, 147usize);
+        for (target_sm, k) in [(TargetSm::Sm80, 35usize), (TargetSm::Sm120a, 48)] {
+            let lce_req = GemmPlanRequest {
+                kind: GemmKernelKind::LinearCe,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Bias,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: m as u32,
+                n: v as u32,
+                k: k as u32,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: false,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 64,
+                requested_tile_n: 64,
+                requested_tile_k: 32,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let k_fwd = emit_linear_ce_fwd_ptx(LinearCeSpec {
+                target_sm,
+                req: lce_req,
+                round_logits: true,
+                emit_best: true,
+                keep_oob_logsumexp: false,
             })
-            .collect();
-        let col_tiles = v.div_ceil(64);
-        let tgt_bytes: Vec<u8> = targets.iter().flat_map(|t| t.to_le_bytes()).collect();
-        let fwd_res = run_ptx_grid(
-            &k_fwd.ptx_text,
-            [col_tiles as u32, (m as u32).div_ceil(64)],
-            k_fwd.threads_per_block,
-            k_fwd.smem_bytes,
-            &[
-                ("p_a", ParamVal::Buf(0)),
-                ("p_b", ParamVal::Buf(1)),
-                ("p_targets", ParamVal::Buf(2)),
-                ("p_bias", ParamVal::Buf(3)),
-                ("p_out_m", ParamVal::Buf(4)),
-                ("p_out_l", ParamVal::Buf(5)),
-                ("p_out_t", ParamVal::Buf(6)),
-                ("p_out_r", ParamVal::Buf(7)),
-                ("p_out_b", ParamVal::Buf(8)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_v", ParamVal::U32(v as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
-            ],
-            vec![
-                bf16_bytes(&x_mut),
-                bf16_bytes(&w),
-                tgt_bytes.clone(),
-                f32_bytes(&bias),
-                vec![0u8; col_tiles * m * 4],
-                vec![0u8; col_tiles * m * 4],
-                vec![0u8; col_tiles * m * 4],
-                vec![0u8; col_tiles * m * 4],
-                vec![0u8; col_tiles * m * 4],
-            ],
-        );
-        let mg_res = run_ptx_grid(
-            &k_mg.ptx_text,
-            [(m as u32).div_ceil(128), 1],
-            k_mg.threads_per_block,
-            0,
-            &[
-                ("p_in_m", ParamVal::Buf(0)),
-                ("p_in_l", ParamVal::Buf(1)),
-                ("p_in_t", ParamVal::Buf(2)),
-                ("p_in_r", ParamVal::Buf(3)),
-                ("p_in_b", ParamVal::Buf(4)),
-                ("p_targets", ParamVal::Buf(5)),
-                ("p_loss", ParamVal::Buf(6)),
-                ("p_peak", ParamVal::Buf(7)),
-                ("p_l", ParamVal::Buf(8)),
-                ("p_rest", ParamVal::Buf(9)),
-                ("p_best", ParamVal::Buf(10)),
-                ("p_col_tiles", ParamVal::U32(col_tiles as u32)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_v", ParamVal::U32(v as u32)),
-            ],
-            vec![
-                fwd_res.buffers[4].clone(),
-                fwd_res.buffers[5].clone(),
-                fwd_res.buffers[6].clone(),
-                fwd_res.buffers[7].clone(),
-                fwd_res.buffers[8].clone(),
-                tgt_bytes,
-                vec![0u8; m * 4],
-                vec![0u8; m * 4],
-                vec![0u8; m * 4],
-                vec![0u8; m * 4],
-                vec![0u8; m * 4],
-            ],
-        );
-        let got_loss = read_f32s(&mg_res.buffers[6]);
-        let got_peak = read_f32s(&mg_res.buffers[7]);
-        let got_l = read_f32s(&mg_res.buffers[8]);
-        let got_rest = read_f32s(&mg_res.buffers[9]);
-        let got_best: Vec<u32> = mg_res.buffers[10]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
+            .unwrap();
+            let k_mg = emit_linear_ce_merge_ptx(LinearCeSpec {
+                target_sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::LinearCeMerge,
+                    epilogue: GemmEpilogue::Plain,
+                    ..lce_req
+                },
+                round_logits: false,
+                emit_best: true,
+                keep_oob_logsumexp: false,
+            })
+            .unwrap();
 
-        // Row 0 tie between col 5 and col 130 MUST pick smallest index 5!
-        assert_eq!(got_best[0], 5, "first-max tie-break across tiles must choose col 5");
-        assert_eq!(got_loss[1], 0.0, "negative target must yield zero loss");
-        assert_eq!(got_loss[2], 0.0, "target >= V must yield zero loss");
-        for r in 0..m {
-            let mut logits = vec![0.0f64; v];
-            let mut peak = f64::NEG_INFINITY;
-            let mut best = 0u32;
-            for c in 0..v {
-                let mut dot = 0.0f64;
-                for kk in 0..k {
-                    dot += f64::from(x_mut[r * k + kk]) * f64::from(w[c * k + kk]);
+            let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 9 + 1) % 13) as f32 - 6.0) * 0.125)).collect();
+            let w: Vec<f32> = (0..v * k).map(|i| round_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.125)).collect();
+            let mut bias: Vec<f32> = (0..v).map(|c| ((c % 17) as f32 - 8.0) * 0.05).collect();
+            // Force an exact tie across tile 0 (col 5) and tile 2 (col 130) on row 0 via zeroed row 0 + equal bias!
+            let mut x_mut = x.clone();
+            x_mut[..k].fill(0.0);
+            bias[5] = 3.5;
+            bias[130] = 3.5;
+            // Include valid targets, negative padding (-1), and OOB target (v) to verify masked loss = 0.
+            let targets: Vec<i32> = (0..m)
+                .map(|r| match r {
+                    0 => 130,
+                    1 => -1,
+                    2 => v as i32,
+                    _ => ((r * 19 + 7) % v) as i32,
+                })
+                .collect();
+            let col_tiles = v.div_ceil(64);
+            // TMA loads rows of 32 elements, half as wide as its widest swizzle.
+            let operand = |buf: usize, rows: usize| {
+                if !k_fwd.uses_tma {
+                    return (["p_a", "p_b"][buf], ParamVal::Buf(buf));
                 }
-                let z = f64::from(round_bf16(dot as f32) + bias[c]);
-                logits[c] = z;
-                if z > peak {
-                    peak = z;
-                    best = c as u32;
+                let [box_cols, box_rows, ..] = k_fwd.formal_abi.tma_expectations[buf].box_dim;
+                let (rows, cols) = (rows as u32, k as u32);
+                let map = ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes: 2 };
+                (["tmap_a", "tmap_b"][buf], map)
+            };
+            let tgt_bytes: Vec<u8> = targets.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let fwd_res = run_ptx_grid(
+                &k_fwd.ptx_text,
+                [col_tiles as u32, (m as u32).div_ceil(64)],
+                k_fwd.threads_per_block,
+                k_fwd.smem_bytes,
+                &[
+                    operand(0, m),
+                    operand(1, v),
+                    ("p_targets", ParamVal::Buf(2)),
+                    ("p_bias", ParamVal::Buf(3)),
+                    ("p_out_m", ParamVal::Buf(4)),
+                    ("p_out_l", ParamVal::Buf(5)),
+                    ("p_out_t", ParamVal::Buf(6)),
+                    ("p_out_r", ParamVal::Buf(7)),
+                    ("p_out_b", ParamVal::Buf(8)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_v", ParamVal::U32(v as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x_mut),
+                    bf16_bytes(&w),
+                    tgt_bytes.clone(),
+                    f32_bytes(&bias),
+                    vec![0u8; col_tiles * m * 4],
+                    vec![0u8; col_tiles * m * 4],
+                    vec![0u8; col_tiles * m * 4],
+                    vec![0u8; col_tiles * m * 4],
+                    vec![0u8; col_tiles * m * 4],
+                ],
+            );
+            let mg_res = run_ptx_grid(
+                &k_mg.ptx_text,
+                [(m as u32).div_ceil(128), 1],
+                k_mg.threads_per_block,
+                0,
+                &[
+                    ("p_in_m", ParamVal::Buf(0)),
+                    ("p_in_l", ParamVal::Buf(1)),
+                    ("p_in_t", ParamVal::Buf(2)),
+                    ("p_in_r", ParamVal::Buf(3)),
+                    ("p_in_b", ParamVal::Buf(4)),
+                    ("p_targets", ParamVal::Buf(5)),
+                    ("p_loss", ParamVal::Buf(6)),
+                    ("p_peak", ParamVal::Buf(7)),
+                    ("p_l", ParamVal::Buf(8)),
+                    ("p_rest", ParamVal::Buf(9)),
+                    ("p_best", ParamVal::Buf(10)),
+                    ("p_col_tiles", ParamVal::U32(col_tiles as u32)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_v", ParamVal::U32(v as u32)),
+                ],
+                vec![
+                    fwd_res.buffers[4].clone(),
+                    fwd_res.buffers[5].clone(),
+                    fwd_res.buffers[6].clone(),
+                    fwd_res.buffers[7].clone(),
+                    fwd_res.buffers[8].clone(),
+                    tgt_bytes,
+                    vec![0u8; m * 4],
+                    vec![0u8; m * 4],
+                    vec![0u8; m * 4],
+                    vec![0u8; m * 4],
+                    vec![0u8; m * 4],
+                ],
+            );
+            let got_loss = read_f32s(&mg_res.buffers[6]);
+            let got_peak = read_f32s(&mg_res.buffers[7]);
+            let got_l = read_f32s(&mg_res.buffers[8]);
+            let got_rest = read_f32s(&mg_res.buffers[9]);
+            let got_best: Vec<u32> = mg_res.buffers[10]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+
+            // Row 0 tie between col 5 and col 130 MUST pick smallest index 5!
+            assert_eq!(got_best[0], 5, "first-max tie-break across tiles must choose col 5");
+            assert_eq!(got_loss[1], 0.0, "negative target must yield zero loss");
+            assert_eq!(got_loss[2], 0.0, "target >= V must yield zero loss");
+            for r in 0..m {
+                let mut logits = vec![0.0f64; v];
+                let mut peak = f64::NEG_INFINITY;
+                let mut best = 0u32;
+                for c in 0..v {
+                    let mut dot = 0.0f64;
+                    for kk in 0..k {
+                        dot += f64::from(x_mut[r * k + kk]) * f64::from(w[c * k + kk]);
+                    }
+                    let z = f64::from(round_bf16(dot as f32) + bias[c]);
+                    logits[c] = z;
+                    if z > peak {
+                        peak = z;
+                        best = c as u32;
+                    }
                 }
-            }
-            let tgt = targets[r];
-            let mut l_sum = 0.0f64;
-            let mut r_sum = 0.0f64;
-            for (c, &z) in logits.iter().enumerate() {
-                let e = (z - peak).exp();
-                l_sum += e;
-                if tgt < 0 || (tgt as usize) != c {
-                    r_sum += e;
+                let tgt = targets[r];
+                let mut l_sum = 0.0f64;
+                let mut r_sum = 0.0f64;
+                for (c, &z) in logits.iter().enumerate() {
+                    let e = (z - peak).exp();
+                    l_sum += e;
+                    if tgt < 0 || (tgt as usize) != c {
+                        r_sum += e;
+                    }
                 }
-            }
-            assert_eq!(got_best[r], best, "best mismatch at row {r}");
-            assert!((got_peak[r] - peak as f32).abs() < 1e-4, "peak mismatch at row {r}");
-            assert!((got_l[r] - l_sum as f32).abs() / (l_sum.max(1.0) as f32) < 1e-4, "l mismatch at row {r}");
-            assert!((got_rest[r] - r_sum as f32).abs() / (r_sum.max(1.0) as f32) < 1e-4, "rest mismatch at row {r}");
-            if tgt >= 0 && (tgt as usize) < v {
-                let exp_loss = (peak - logits[tgt as usize] + l_sum.ln()) as f32;
-                assert!(
-                    (got_loss[r] - exp_loss).abs() < 2e-3,
-                    "loss mismatch at row {r}: got {} exp {exp_loss}",
-                    got_loss[r]
-                );
+                assert_eq!(got_best[r], best, "best mismatch at row {r}");
+                assert!((got_peak[r] - peak as f32).abs() < 1e-4, "peak mismatch at row {r}");
+                assert!((got_l[r] - l_sum as f32).abs() / (l_sum.max(1.0) as f32) < 1e-4, "l mismatch at row {r}");
+                assert!((got_rest[r] - r_sum as f32).abs() / (r_sum.max(1.0) as f32) < 1e-4, "rest mismatch at row {r}");
+                if tgt >= 0 && (tgt as usize) < v {
+                    let exp_loss = (peak - logits[tgt as usize] + l_sum.ln()) as f32;
+                    assert!(
+                        (got_loss[r] - exp_loss).abs() < 2e-3,
+                        "loss mismatch at row {r}: got {} exp {exp_loss}",
+                        got_loss[r]
+                    );
+                }
             }
         }
     }
