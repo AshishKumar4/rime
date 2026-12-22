@@ -268,6 +268,17 @@ fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Val {
         ScalarOp::SetpGeU32 => decided(a0 >= b1, a1 < b0),
         ScalarOp::SetpLtS32 if signless => decided(a1 < b0, a0 >= b1),
         ScalarOp::SetpGeS32 if signless => decided(a0 >= b1, a1 < b0),
+        // Floating-point transcendentals produce computed values (e.g. softmax `P = ex2(S - m)`),
+        // not raw global-to-shared staging copies tracked by `note_fill`.
+        ScalarOp::Ex2F32
+        | ScalarOp::Ex2FtzF32
+        | ScalarOp::Lg2F32
+        | ScalarOp::Lg2FtzF32
+        | ScalarOp::TanhF32
+        | ScalarOp::RcpF32
+        | ScalarOp::RcpFtzF32
+        | ScalarOp::RsqrtFtzF32
+        | ScalarOp::SqrtF32 => Val::unknown(pc),
         _ => Val { bits: ANYTHING, by },
     }
 }
