@@ -621,7 +621,11 @@ pub fn gemm_kn_b_tma_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Opti
         return None;
     }
     let hw_ok = match plan.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => !req.dtype.is_block_scaled_fp4(),
+        // PTX ISA 9.7.18.10.1: transposed TF32 operands of `tcgen05.mma` require 128B swizzle
+        // with 32B atoms (not emitted); fall back to K-major SMEM staging for Blackwell TF32 `b_kn`.
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            !req.dtype.is_block_scaled_fp4() && !matches!(req.dtype, MmaDType::Tf32)
+        }
         NvidiaIsaFamily::HopperWgmmaTma => matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16),
         _ => false,
     };

@@ -322,11 +322,11 @@ pub fn validate_chunked_recurrence_tiles(
     };
     match cfg.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            if cfg.dtype.is_block_scaled_fp4()
-                && (!matches!(cfg.stage, RecurrenceStage::IntraChunkSolve) || tile_m != 128)
-            {
-                return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
-            }
+            if cfg.dtype.is_block_scaled_fp4() {
+                if !matches!(cfg.stage, RecurrenceStage::IntraChunkSolve) || tile_m != 128 {
+                    return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+                }
+            } else if matches!(cfg.dtype, MmaDType::Tf32) && !matches!(cfg.stage, RecurrenceStage::IntraChunkSolve) { return Err(RecurrencePlanError::UnsupportedDTypeOnTarget); }
             let tc_k = cfg.dtype.tcgen05_k();
             if tile_m != 64 && tile_m != 128 {
                 return Err(RecurrencePlanError::TileUnsupportedOnFamily);

@@ -3855,6 +3855,77 @@ mod tests {
         assert_eq!(derive_blackwell_tmem_turns(192, true, 512), Ok((2, 512)));
         assert_eq!(derive_blackwell_tmem_turns(248, true, 512), Ok((1, 512)));
         assert_eq!(derive_blackwell_tmem_turns(256, true, 512), Ok((1, 512)));
+
+        // PTX ISA 9.7.18.10.1: Blackwell `tcgen05` transposed TF32 requires 128B 32B-atom swizzle.
+        // `gemm_kn_b_tma_swizzle` must decline TF32 on Blackwell (falling back to K-major SMEM),
+        // and Blackwell attention prefill / transposed chunked recurrence must refuse TF32.
+        let bw_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let tf32_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Tf32,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 128,
+            n: 128,
+            k: 64,
+            groups: 1,
+            persistent: true,
+            accumulate: false,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+        };
+        let (tf32_kn_plan, tf32_kn_swz) =
+            epilogue::derive_gemm_plan_for_layout(tf32_req, bw_facts, true).unwrap();
+        assert_eq!(tf32_kn_swz, None);
+        assert!(!tf32_kn_plan.uses_tma);
+        let tf32_kn_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: tf32_req,
+            b_kn: true,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        assert!(!tf32_kn_k.ptx_text.contains("tcgen05.mma"));
+        assert_eq!(
+            crate::codegen::attention::plan::validate_prefill_tiles(
+                NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                false,
+                MmaDType::Tf32,
+                128,
+                64,
+                64,
+                false,
+            ),
+            Err(crate::codegen::attention::plan::AttentionPlanError::UnsupportedDTypeOnTarget)
+        );
+        for (stage, ok) in [
+            (crate::codegen::recurrence::RecurrenceStage::IntraChunkSolve, true),
+            (crate::codegen::recurrence::RecurrenceStage::InterChunkState, false),
+            (crate::codegen::recurrence::RecurrenceStage::ChunkOutput, false),
+        ] {
+            let res = crate::codegen::recurrence::plan::validate_chunked_recurrence_tiles(
+                crate::codegen::recurrence::plan::ChunkedRecurrenceConfig {
+                    family: NvidiaIsaFamily::BlackwellTcgen05Tmem,
+                    stage,
+                    dtype: MmaDType::Tf32,
+                    decay: crate::codegen::recurrence::DecayKind::PerHead,
+                    chunk_size: 64,
+                    key_dim: 64,
+                    value_block: 64,
+                    stages: 2,
+                },
+            );
+            assert_eq!(res.is_ok(), ok, "Blackwell TF32 recurrence stage {stage:?}");
+        }
         let decode_e2m1 = |nib: u8| -> f64 {
             const MAG: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
             let v = MAG[(nib & 0x7) as usize];
