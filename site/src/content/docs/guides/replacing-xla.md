@@ -32,10 +32,10 @@ Rime is built in six concrete stages. Each stage retires a layer of Python or he
 
 On `main`:
 
-- `rime-pjrt-cuda`: a PJRT plugin on which JAX compiles and runs whole programs. Rime's own kernels, loops generated and audited for the rest, control flow and the collectives of `shard_map` become one CUDA graph, whose order and memory `rime-graph` plans and checks. It has run on an emulated B200 only, and its collectives only on a stand-in for NCCL.
+- `rime-pjrt-cuda`: a PJRT plugin on which JAX compiles and runs whole programs. Rime's own kernels, loops generated and audited for the rest, control flow and collectives become one CUDA graph, whose order and memory `rime-graph` plans and checks. A program that only says how some of its tensors are sharded is split among the devices so that it takes the least time by a model of their speeds. It has run on an emulated B200 only, and its collectives only on a stand-in for NCCL.
 
 Planned:
 
-- A partitioner for programs that only say how their tensors are sharded, scatter, sort, and other frontends than JAX.
+- Other frontends than JAX.
 - Verified global layout negotiation, collective communication scheduling (NCCL/NVSHMEM overlap), static buffer/rematerialization memory planning, and a minimal native CUDA/PTX host runtime with zero XLA dependency.
 - Standalone CLI (`rime compile`, `rime explain`, `rime verify`) with deterministic JSON output for both human engineers and AI agents.
