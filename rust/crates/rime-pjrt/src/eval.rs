@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::Error;
+use crate::exchange::{Exchange, Kind, Peers};
 use crate::number::{Class, Element, Number, fused};
 use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program, Shape, Unary, Value};
 
@@ -35,14 +36,19 @@ pub(crate) fn literal(literal: &Literal, shape: &Shape) -> Result<Vec<u8>, Error
 }
 
 /// Computes one operation of `program`, with all that is in its bodies. `ins` has its operands, then what its bodies
-/// know as its captures.
-pub(crate) fn node(program: &Program, node: &Node, mut ins: Vec<Bytes>) -> Result<Vec<Bytes>, Error> {
+/// know as its captures. `peers` are the devices that compute it together.
+pub(crate) fn node(
+    program: &Program,
+    node: &Node,
+    mut ins: Vec<Bytes>,
+    peers: &dyn Peers,
+) -> Result<Vec<Bytes>, Error> {
     let captured = ins.split_off(node.operands.len());
     let around: HashMap<Value, Bytes> = node.captures.iter().copied().zip(captured).collect();
     // Each body can use the values of those around it, which are the frames below its own.
     let mut frames = Vec::new();
     // What the last frame to end was for.
-    let mut done = match enter(program, node, ins)? {
+    let mut done = match enter(program, node, ins, peers)? {
         Entered::Done(results) => return Ok(results),
         Entered::Inside(frame) => {
             frames.push(frame);
@@ -56,7 +62,7 @@ pub(crate) fn node(program: &Program, node: &Node, mut ins: Vec<Bytes>) -> Resul
             frame.at += 1;
         }
         if let Some(node) = body.nodes.get(frame.at) {
-            match enter(program, node, get(&frames, &around, &node.operands)?)? {
+            match enter(program, node, get(&frames, &around, &node.operands)?, peers)? {
                 Entered::Done(results) => done = Some(results),
                 Entered::Inside(frame) => frames.push(frame),
             }
@@ -139,7 +145,7 @@ enum Entered {
     Inside(Frame),
 }
 
-fn enter(program: &Program, node: &Node, ins: Vec<Bytes>) -> Result<Entered, Error> {
+fn enter(program: &Program, node: &Node, ins: Vec<Bytes>, peers: &dyn Peers) -> Result<Entered, Error> {
     let (body, args, then) = match &node.op {
         Op::Call { function } | Op::Composite(Composite { function, .. }) => {
             (program.functions[*function].body, ins, Then::Return)
@@ -157,11 +163,68 @@ fn enter(program: &Program, node: &Node, ins: Vec<Bytes>) -> Result<Entered, Err
         _ => {
             let shapes = |values: &[Value]| values.iter().map(|value| &program.values[*value]).collect::<Vec<_>>();
             let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
-            let results = compute(program, &node.op, &shapes(&node.operands), &ins, &shapes(&node.results))?;
+            let (of, to) = (shapes(&node.operands), shapes(&node.results));
+            let results = match &node.op {
+                Op::Exchange(what) => exchange(program, what, &of, &ins, &to, peers)?,
+                Op::PartitionId => vec![peers.own().to_le_bytes().to_vec()],
+                op => compute(program, op, &of, &ins, &to)?,
+            };
             return Ok(Entered::Done(results.into_iter().map(Rc::new).collect()));
         }
     };
     Ok(Entered::Inside(Frame::new(program, body, args, then)))
+}
+
+/// What this device gets of each operand that it and its peers have.
+fn exchange(
+    program: &Program,
+    Exchange { kind, groups }: &Exchange,
+    of: &[&Shape],
+    ins: &[&[u8]],
+    to: &[&Shape],
+    peers: &dyn Peers,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let own = peers.own();
+    let group = groups.iter().find(|group| group.contains(&own));
+    let group = group.ok_or_else(|| Error::internal("a device exchanges tensors in no group"))?;
+    let place = group.iter().position(|device| *device == own).unwrap_or_default();
+    let mut results = Vec::with_capacity(to.len());
+    for ((of, mine), to) in of.iter().zip(ins).zip(to) {
+        let all = peers.gather(group, mine.to_vec())?;
+        let all: Vec<&[u8]> = all.iter().map(|bytes| &bytes[..]).collect();
+        let one = |op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape| -> Result<Vec<u8>, Error> {
+            compute(program, op, of, ins, &[to]).map(|mut found| found.swap_remove(0))
+        };
+        // Part number `place` of `whole`, along `dim`.
+        let part = |whole: &[u8], dim: usize, to: &Shape| {
+            let (mut start, stride) = (vec![0; to.dims.len()], vec![1; to.dims.len()]);
+            start[dim] = place as u64 * to.dims[dim];
+            one(&Op::Slice { start, stride }, &[of], &[whole], to)
+        };
+        let reduced = |by: Binary| {
+            let sum = |sum: Result<Vec<u8>, Error>, next: &&[u8]| one(&Op::Binary(by), &[of, of], &[&sum?, next], of);
+            all[1..].iter().fold(Ok(all[0].to_vec()), sum)
+        };
+        results.push(match kind {
+            Kind::AllReduce(by) => reduced(*by)?,
+            Kind::AllGather { dim } => one(&Op::Concatenate { dim: *dim }, &vec![*of; all.len()], &all, to)?,
+            Kind::ReduceScatter { by, dim } => part(&reduced(*by)?, *dim, to)?,
+            Kind::AllToAll { split, concat } => {
+                let mut each = (*of).clone();
+                each.dims[*split] /= all.len() as u64;
+                let parts: Vec<Vec<u8>> =
+                    all.iter().map(|whole| part(whole, *split, &each)).collect::<Result<_, _>>()?;
+                let parts: Vec<&[u8]> = parts.iter().map(|part| &part[..]).collect();
+                one(&Op::Concatenate { dim: *concat }, &vec![&each; parts.len()], &parts, to)?
+            }
+            Kind::Permute(pairs) => {
+                let from = pairs.iter().find(|(_, to)| *to == own).map(|(from, _)| from);
+                let from = from.and_then(|from| group.iter().position(|device| device == from));
+                from.map_or_else(|| zeroed(to.bytes()), |from| Ok(all[from].to_vec()))?
+            }
+        });
+    }
+    Ok(results)
 }
 
 /// Computes an operation that has no bodies of its own but, perhaps, one to combine elements by.
@@ -172,7 +235,7 @@ fn compute(
     ins: &[&[u8]],
     to: &[&Shape],
 ) -> Result<Vec<Vec<u8>>, Error> {
-    if matches!(op, Op::Same) {
+    if matches!(op, Op::Same | Op::Constrain(_)) {
         return Ok(ins.iter().map(|bytes| bytes.to_vec()).collect());
     }
     if let Op::Reduce { dims, body } = op {
@@ -251,7 +314,7 @@ fn strides(shape: &Shape) -> Vec<usize> {
 }
 
 /// Calls `visit` with every index of a tensor of extents `dims`, in row-major order.
-fn indices(dims: &[u64], mut visit: impl FnMut(&[u64])) {
+pub(crate) fn indices(dims: &[u64], mut visit: impl FnMut(&[u64])) {
     if dims.contains(&0) {
         return;
     }
@@ -270,18 +333,21 @@ fn offset(index: &[u64], strides: &[usize]) -> usize {
     index.iter().zip(strides).map(|(at, stride)| *at as usize * stride).sum()
 }
 
+/// The integer that `bytes` hold, moved to between 0 and `most`.
+fn inside(element: Element, bytes: &[u8], most: u64) -> u64 {
+    let at = Number::read(element, bytes).int();
+    let at = if element.class() == Class::Signed { at.max(0) } else { at };
+    (at as u64).min(most)
+}
+
 /// Operations that put elements elsewhere without changing them.
 fn moves(op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> Result<(), Error> {
     let size = to.element.bytes();
     let (from, into) = (strides(of[0]), strides(to));
     // Where a slice of extents `dims` starts, moved so that all of it is inside.
     let start = |first: usize, dims: &[u64]| -> Vec<u64> {
-        let starts = of[0].dims.iter().zip(dims).enumerate().map(|(dim, (size, dims))| {
-            let at = Number::read(of[first + dim].element, ins[first + dim]).int();
-            let at = if of[first + dim].element.class() == Class::Signed { at.max(0) } else { at };
-            (at as u64).min(size - dims)
-        });
-        starts.collect()
+        let starts = of[0].dims.iter().zip(dims).enumerate();
+        starts.map(|(dim, (size, dims))| inside(of[first + dim].element, ins[first + dim], size - dims)).collect()
     };
     let mut copy = |from: usize, into: usize| out[into..into + size].copy_from_slice(&ins[0][from..from + size]);
     match op {
@@ -307,6 +373,22 @@ fn moves(op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> R
             let start = start(1, &to.dims);
             indices(&to.dims, |index| {
                 copy(offset(&start, &from) + offset(index, &from), offset(index, &into));
+            });
+        }
+        Op::Gather(gather) => {
+            let (element, at) = (of[1].element, strides(of[1]));
+            // From one number of a start to the next.
+            let next = gather.starts.iter().zip(&at).find_map(|(dim, stride)| dim.is_none().then_some(*stride)).unwrap_or(0);
+            indices(&to.dims, |index| {
+                let own = |dim: Option<usize>| dim.map_or(0, |dim| index[dim]);
+                let first: usize = gather.starts.iter().zip(&at).map(|(dim, stride)| own(*dim) as usize * stride).sum();
+                let source = gather.from.iter().zip(&of[0].dims).zip(&from).map(|((along, size), stride)| {
+                    let start = along.start.map_or(0, |nth| {
+                        inside(element, &ins[1][first + nth * next..][..element.bytes()], size - along.size)
+                    });
+                    (start + own(along.at)) as usize * stride
+                });
+                copy(source.sum(), offset(index, &into));
             });
         }
         Op::DynamicUpdateSlice => {
@@ -429,7 +511,7 @@ fn reduce(
     failed.map_or(Ok(held), Err)
 }
 
-fn unary(op: Unary, of: Element, val: Number) -> Number {
+pub(crate) fn unary(op: Unary, of: Element, val: Number) -> Number {
     let float = |f: fn(f64) -> f64| Number::Float(f(val.float()));
     match (op, val) {
         (Unary::Abs, Number::Complex(re, im)) => Number::Float(re.hypot(im)),
@@ -473,7 +555,7 @@ fn unary(op: Unary, of: Element, val: Number) -> Number {
     }
 }
 
-fn binary(op: Binary, of: Element, a: Number, b: Number) -> Number {
+pub(crate) fn binary(op: Binary, of: Element, a: Number, b: Number) -> Number {
     match (a, b) {
         (Number::Int(a), Number::Int(b)) => Number::Int(match of.class() {
             Class::Pred => match op {
@@ -565,7 +647,7 @@ fn integers(op: Binary, unsigned: bool, of: Element, a: i64, b: i64) -> i64 {
     }
 }
 
-fn compare(op: Compare, of: Element, a: Number, b: Number) -> bool {
+pub(crate) fn compare(op: Compare, of: Element, a: Number, b: Number) -> bool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     let order = match (a, b) {
         (Number::Int(a), Number::Int(b)) if of.class() == Class::Unsigned => Some((a as u64).cmp(&(b as u64))),

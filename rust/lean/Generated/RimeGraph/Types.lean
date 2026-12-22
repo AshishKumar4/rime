@@ -94,7 +94,7 @@ structure Program where
   ops : alloc.vec.Vec (alloc.vec.Vec Access)
 
 /-- [rime_graph::ranks::Turns]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 68:0-78:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 74:0-84:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ranks.Turns where
@@ -102,7 +102,7 @@ inductive ranks.Turns where
 | While : Std.Usize → Std.Usize → ranks.Turns
 
 /-- [rime_graph::ranks::Reduction]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 58:0-64:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 64:0-70:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ranks.Reduction where
@@ -113,7 +113,7 @@ inductive ranks.Reduction where
 | Average : ranks.Reduction
 
 /-- [rime_graph::ranks::Kind]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 46:0-55:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 49:0-61:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ranks.Kind where
@@ -121,9 +121,10 @@ inductive ranks.Kind where
 | AllGather : ranks.Kind
 | ReduceScatter : ranks.Reduction → ranks.Kind
 | AllToAll : ranks.Kind
+| Permute : Std.Usize → ranks.Kind
 
 /-- [rime_graph::ranks::Collective]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 35:0-43:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 38:0-46:1
     Visibility: public -/
 structure ranks.Collective where
   group : Std.Usize
@@ -133,7 +134,7 @@ structure ranks.Collective where
   joined : Bool
 
 /-- [rime_graph::ranks::Event]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 26:0-32:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 29:0-35:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ranks.Event where
@@ -142,21 +143,22 @@ inductive ranks.Event where
 | End : ranks.Event
 
 /-- [rime_graph::ranks::Group]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 18:0-23:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 21:0-26:1
     Visibility: public -/
 structure ranks.Group where
   «name» : Std.U64
   ranks : alloc.vec.Vec Std.Usize
 
 /-- [rime_graph::ranks::Schedule]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 11:0-14:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 11:0-17:1
     Visibility: public -/
 structure ranks.Schedule where
   groups : alloc.vec.Vec ranks.Group
+  permutations : alloc.vec.Vec (alloc.vec.Vec Std.Usize)
   events : alloc.vec.Vec ranks.Event
 
 /-- [rime_graph::ranks::Disagreement]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 82:0-93:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 88:0-99:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ranks.Disagreement where
@@ -169,20 +171,20 @@ inductive ranks.Disagreement where
   ranks.Disagreement
 
 /-- [rime_graph::ranks::State]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 161:0-168:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 167:0-174:1 -/
 structure ranks.State where
   «at» : alloc.vec.Vec Std.Usize
   met : alloc.vec.Vec (alloc.vec.Vec Std.Usize)
   meetings : alloc.vec.Vec (alloc.vec.Vec Std.Usize)
 
 /-- [rime_graph::ranks::Ranks]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 153:0-158:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 159:0-164:1 -/
 structure ranks.Ranks where
   loops : alloc.vec.Vec (alloc.vec.Vec Std.Usize)
   groups : alloc.vec.Vec (alloc.vec.Vec Std.Usize)
 
 /-- [rime_graph::ranks::Place]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 184:0-187:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 190:0-193:1 -/
 structure ranks.Place where
   rank : Std.Usize
   group : Std.Usize

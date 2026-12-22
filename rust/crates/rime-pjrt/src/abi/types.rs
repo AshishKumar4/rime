@@ -1,6 +1,7 @@
-//! The PJRT C API at version 0.120, as far as this plugin implements it, and version 4 of its layouts extension.
+//! The PJRT C API at version 0.120, as far as this plugin implements it, version 4 of its layouts extension and version 1
+//! of that for shardings.
 //!
-//! From `pjrt_c_api.h` and `pjrt_c_api_layouts_extension.h` of openxla/xla at 2c6e89b2879476c2f085e044fa1b80e5aca4ac77.
+//! From `pjrt_c_api.h`, `pjrt_c_api_layouts_extension.h` and `pjrt_c_api_shardings_extension.h` of openxla/xla at 2c6e89b2879476c2f085e044fa1b80e5aca4ac77.
 //! `rime-pjrt-client` compares every size and offset here with what a C compiler makes of those headers.
 
 // Everything has the name it has there, and structs have all their fields, used or not.
@@ -1780,6 +1781,41 @@ pub(crate) struct PJRT_Layouts_Extension {
     pub(crate) PJRT_Layouts_PJRT_Executable_GetParameterLayouts: Option<unsafe extern "C" fn(*mut PJRT_Layouts_PJRT_Executable_GetParameterLayouts_Args) -> *mut PJRT_Error>,
 }
 
+#[repr(C)]
+pub(crate) struct PJRT_Shardings_PJRT_Executable_ParameterShardings_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) executable: *mut PJRT_Executable,
+    pub(crate) num_parameters: usize,
+    pub(crate) shardings: *const *const c_char,
+    pub(crate) sharding_sizes: *const usize,
+}
+
+impl Args for PJRT_Shardings_PJRT_Executable_ParameterShardings_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, sharding_sizes) + size_of::<*const usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Shardings_PJRT_Executable_OutputShardings_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) executable: *mut PJRT_Executable,
+    pub(crate) num_outputs: usize,
+    pub(crate) shardings: *const *const c_char,
+    pub(crate) sharding_sizes: *const usize,
+}
+
+impl Args for PJRT_Shardings_PJRT_Executable_OutputShardings_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, sharding_sizes) + size_of::<*const usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Shardings_Extension {
+    pub(crate) base: PJRT_Extension_Base,
+    pub(crate) PJRT_Shardings_PJRT_Executable_ParameterShardings: Option<unsafe extern "C" fn(*mut PJRT_Shardings_PJRT_Executable_ParameterShardings_Args) -> *mut PJRT_Error>,
+    pub(crate) PJRT_Shardings_PJRT_Executable_OutputShardings: Option<unsafe extern "C" fn(*mut PJRT_Shardings_PJRT_Executable_OutputShardings_Args) -> *mut PJRT_Error>,
+}
+
 pub(crate) type PJRT_CallbackError = Option<unsafe extern "C" fn(PJRT_Error_Code, *const c_char, usize) -> *mut PJRT_Error>;
 
 pub(crate) type PJRT_Error_PayloadVisitor = Option<unsafe extern "C" fn(*const c_char, usize, *const c_char, usize, *mut c_void)>;
@@ -2137,6 +2173,16 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
             PJRT_Layouts_PJRT_Client_GetDefaultLayout PJRT_Layouts_PJRT_Buffer_MemoryLayout
             PJRT_Layouts_PJRT_Topology_GetDefaultLayout PJRT_Layouts_PJRT_Executable_GetOutputLayouts
             PJRT_Layouts_PJRT_Executable_GetParameterLayouts
+        }
+        PJRT_Shardings_PJRT_Executable_ParameterShardings_Args {
+            struct_size extension_start executable num_parameters shardings sharding_sizes
+        }
+        PJRT_Shardings_PJRT_Executable_OutputShardings_Args {
+            struct_size extension_start executable num_outputs shardings sharding_sizes
+        }
+        PJRT_Shardings_Extension {
+            base PJRT_Shardings_PJRT_Executable_ParameterShardings
+            PJRT_Shardings_PJRT_Executable_OutputShardings
         }
     }
 }

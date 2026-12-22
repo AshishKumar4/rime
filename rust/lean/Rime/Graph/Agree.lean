@@ -229,7 +229,7 @@ theorem partners_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (r : Std.Usiz
       cases v' with
       | Collective c =>
         simp only at hsense ⊢
-        refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hsense) fun g hg => ?_
+        refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hsense.1) fun g hg => ?_
         have h4 := hgroup g (by rw [hg]; exact List.getElem_mem _)
         have h5 : p.slice.val.length = S.val.length := h1
         apply WP.spec_mono (mark_spec _ p.slice (by
@@ -350,6 +350,7 @@ theorem needed_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (r : Std.Usize)
   | Collective c =>
     simp only at hsense ⊢
     rw [hsv] at hsense
+    replace hsense := hsense.1
     refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hsense) fun g hg => ?_
     have hgroup := hR.group _ hr g (by rw [hsv, hg]; exact List.getElem_mem _)
     apply WP.spec_mono (clone_spec _)
@@ -1425,7 +1426,7 @@ theorem Met.meetings_of (hR : Ready S rk) (hM : Met S rk st) (hall : ∀ r < S.l
       unfold Sense at hsense
       rw [h2] at hsense
       show r ∈ (groupOf S[r]! c.group.val).2
-      rw [groupOf_eq hsense]
+      rw [groupOf_eq hsense.1]
       exact (hR.group r hr _ (List.getElem_mem _)).2.2
   · -- all
     intro r hr e d h q hq

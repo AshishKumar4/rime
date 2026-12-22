@@ -701,11 +701,12 @@ impl Audit<'_> {
             let few = self.run_long(i, SHORT_RUNS[0])?;
             let more = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles. Copies show steps, and so do barriers
-            // where no CTA has had a second tile.
+            // where no CTA has had a second tile: a guessed one may be a single element.
             let waits_more = more.phases > few.phases || more.meetings > few.meetings;
-            if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < SHORT_RUNS[1]) {
-                let one_by_one = self.free[i].stated_tile().is_some() || self.steers(self.free[i].at);
-                let scale = if one_by_one { 1 } else { 64 };
+            let stated = self.free[i].stated_tile().is_some();
+            let elements = if stated { 1 } else { UNKNOWN_TILE };
+            if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < SHORT_RUNS[1] * elements) {
+                let scale = if stated || self.steers(self.free[i].at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             if more.phases < REPEATED_PHASES && (more.phases != few.phases || more.trip > few.trip) {
@@ -1559,14 +1560,23 @@ mod tests {
     /// A row of `ctas` blocks of 128 threads that run `body`, which has each thread write its float of those at
     /// `[out]`, maybe from as many at `[in]`.
     fn handwritten(ctas: u32, body: String) -> Result<(), String> {
-        audited(ctas, body).map(|_| ())
+        handwritten_for(TargetSm::Sm90a, ctas, body)
     }
 
-    fn audited(ctas: u32, body: String) -> Result<Audited, String> {
-        audit_of(&[("in", PtxType::U64), ("out", PtxType::U64)], &row_of_floats(ctas), body)
+    fn handwritten_for(target: TargetSm, ctas: u32, body: String) -> Result<(), String> {
+        audited(target, ctas, body).map(|_| ())
     }
 
-    fn audit_of(params: &[(&str, PtxType)], abi: &FormalKernelAbi, body: String) -> Result<Audited, String> {
+    fn audited(target: TargetSm, ctas: u32, body: String) -> Result<Audited, String> {
+        audit_of(target, &[("in", PtxType::U64), ("out", PtxType::U64)], &row_of_floats(ctas), body)
+    }
+
+    fn audit_of(
+        target: TargetSm,
+        params: &[(&str, PtxType)],
+        abi: &FormalKernelAbi,
+        body: String,
+    ) -> Result<Audited, String> {
         let param = |(name, ty): &(&str, PtxType)| PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(*ty) };
         let kernel = PtxKernel {
             name: "handwritten".into(),
@@ -1576,7 +1586,7 @@ mod tests {
             reg_decls: Vec::new(),
             body: vec![body].into(),
         };
-        audit_protocol(&kernel, abi, facts(TargetSm::Sm90a))
+        audit_protocol(&kernel, abi, facts(target))
     }
 
     fn row_of_floats(ctas: u32) -> FormalKernelAbi {
@@ -1639,7 +1649,7 @@ mod tests {
                  st.global.f32 [%rd4], %f0;
                  L_END: ret;"
             );
-            let BufferStarts { args, rets } = audited(1, body).expect("a kernel without defects").starts;
+            let BufferStarts { args, rets } = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects").starts;
             (args[0], rets[0])
         };
         let look = |at: &str| format!("cvt.u32.u64 %r2, {at}; or.b32 %r1, %r1, %r2;");
@@ -1703,7 +1713,7 @@ mod tests {
                  ret;"
             );
             let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
-            audit_of(&params, &abi, body).expect("a kernel without defects").starts
+            audit_of(TargetSm::Sm90a, &params, &abi, body).expect("a kernel without defects").starts
         };
         let needs = |arg: u8| BufferStarts { args: vec![arg], rets: vec![4] };
         assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
@@ -1756,7 +1766,7 @@ mod tests {
                  L_END: ret;"
             );
             let params = [("in", PtxType::U64), ("out", PtxType::U64), ("n", PtxType::U32)];
-            audit_of(&params, &abi, body).map(|_| ())
+            audit_of(TargetSm::Sm90a, &params, &abi, body).map(|_| ())
         };
         assert_eq!(kernel("bar.sync 0;"), Ok(()));
         let race = kernel("").expect_err("nothing orders the read before the write of the tile after");
@@ -1965,6 +1975,56 @@ mod tests {
         assert!(race.contains("a write"), "{race}");
         let many = kernel(1 << 20, release).expect_err("more arrivals than an mbarrier counts");
         assert!(many.contains("counts at most"), "{many}");
+    }
+
+    /// A commit arrives once the products that its own thread issued are done, and says nothing of another lane's.
+    #[test]
+    fn a_commit_is_for_the_products_of_its_own_lane() {
+        let kernel = |issues: u32, commits: u32| {
+            handwritten_for(TargetSm::Sm100a, 1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.u32 %r2, 8;
+                 mov.u32 %r5, 0xffffffff;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, {issues};
+                 setp.eq.u32 %p1, %r0, {commits};
+                 setp.lt.u32 %p2, %r0, 32;
+                 shl.b32 %r3, %r0, 2;
+                 st.shared.u32 [%r3 + 1024], %r0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @!%p2 bra L_READY;
+                 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r2], 32;
+                 tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+                 L_READY: fence.proxy.async.shared::cta;
+                 tcgen05.fence::before_thread_sync;
+                 bar.sync 0;
+                 tcgen05.fence::after_thread_sync;
+                 ld.shared.u32 %r4, [%r2];
+                 mov.u64 %rd2, 64;
+                 @!%p2 bra L_DONE;
+                 @%p0 tcgen05.cp.cta_group::1.32x128b.warpx4 [%r4], %rd2;
+                 @%p1 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @!%p3 bra L_POLL;
+                 tcgen05.fence::before_thread_sync;
+                 bar.warp.sync %r5;
+                 tcgen05.fence::after_thread_sync;
+                 tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r4, 32;
+                 L_DONE: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        for lane in [0, 5] {
+            assert_eq!(kernel(lane, lane), Ok(()));
+        }
+        for (issues, commits) in [(0, 1), (1, 0)] {
+            let why = kernel(issues, commits).expect_err("the commit is not of the lane that copied");
+            assert!(why.contains(&format!("lane {commits} commits")), "{why}");
+        }
     }
 
     /// Before an arrival in the next phase, a wait has to have seen this one end, by the arriving thread or by one that

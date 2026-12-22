@@ -384,6 +384,16 @@ impl<'a> Reader<'a> {
                 Attr::Dense(self.module.dense(ty, data.blob()?)?)
             }
             17 => Attr::Type(self.type_id(data)?),
+            21 => Attr::SubAxis { pre_size: data.signed()?, size: data.signed()? },
+            // Structs, as the dictionaries that text has them as.
+            22 => {
+                let mut fields = vec![("name".into(), self.attr_id(data)?)];
+                if data.varint()? != 0 {
+                    fields.push(("sub_axis_info".into(), self.attr_id(data)?));
+                }
+                Attr::Dict(fields)
+            }
+            23 => Attr::Dict(vec![("mesh".into(), self.attr_id(data)?), ("axes".into(), self.attr_id(data)?)]),
             _ => return Ok(None),
         }))
     }

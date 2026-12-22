@@ -121,7 +121,10 @@ pub(crate) enum Action {
     },
     Collective {
         among: Communicator,
+        /// Which permutation of the ranks' schedule a [`Kind::Permute`] is turns out when that is written.
         kind: Kind,
+        /// Whom each rank gets from, for a permutation: see [`rime_graph::Schedule::permutations`].
+        from: Vec<usize>,
         pairs: Vec<Pair>,
     },
     /// Adds one to `counter`, and sets `condition` to whether it is still below `limit`.
@@ -369,22 +372,70 @@ impl Step {
         kind: Kind,
         pairs: &[(Value, Value)],
     ) -> Result<(), RuntimeError> {
+        if matches!(kind, Kind::Permute(_)) {
+            let what = "a permutation says who gets from whom: see `Step::permute`";
+            return Err(RuntimeError::Collective(what.into()));
+        }
+        self.exchange(among, kind, Vec::new(), pairs)
+    }
+
+    /// Has each rank of `among` get a tensor of another: the one at place `i` gets what the one at place `from[i]` has,
+    /// which may be itself, or zeros where that is `None`. No rank gives to two.
+    ///
+    /// For each pair, a rank's first tensor is what it gives and the second where it gets the other's. All else is as
+    /// for [`collective`](Self::collective): every rank of `among` must run it, those too that neither give nor get.
+    pub fn permute(
+        &mut self,
+        among: &Communicator,
+        from: &[Option<usize>],
+        pairs: &[(Value, Value)],
+    ) -> Result<(), RuntimeError> {
+        let ranks = among.ranks().len();
+        let mut givers: Vec<usize> = from.iter().copied().flatten().collect();
+        givers.sort_unstable();
+        let once = givers.windows(2).all(|pair| pair[0] != pair[1]);
+        if from.len() != ranks || givers.last().is_some_and(|&last| last >= ranks) || !once {
+            let what = format!("{from:?} does not say whom each of {ranks} ranks gets from");
+            return Err(RuntimeError::Collective(what));
+        }
+        let places = from.iter().map(|from| from.unwrap_or(ranks)).collect();
+        self.exchange(among, Kind::Permute(0), places, pairs)?;
+        if from[among.own()].is_none() {
+            for &(_, to) in pairs {
+                self.zero(to)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exchange(
+        &mut self,
+        among: &Communicator,
+        kind: Kind,
+        from: Vec<usize>,
+        pairs: &[(Value, Value)],
+    ) -> Result<(), RuntimeError> {
         if pairs.is_empty() {
             return Ok(());
         }
         let ranks = among.ranks().len() as u64;
+        let own = among.own();
+        // A rank of a permutation may have nothing to give, or nothing to get.
+        let gives = from.is_empty() || from.contains(&own);
+        let gets = from.get(own).is_none_or(|&giver| giver < from.len());
         let mut accesses = Vec::new();
-        let mut exchanged = Vec::new();
-        for &(from, to) in pairs {
-            let (contracts, slots) = self.operands(&[from, to])?;
+        let mut exchanged: Vec<Pair> = Vec::new();
+        for &(given, got) in pairs {
+            let (contracts, slots) = self.operands(&[given, got])?;
             let (from, to) = (slots[0], slots[1]);
             if self.is_argument(from) || self.is_argument(to) {
                 // NCCL is given their addresses when the graph is made.
                 return Err(RuntimeError::ArgumentIn("a collective"));
             }
-            let (element, count) = exchange(kind, ranks, contracts[0], contracts[1])?;
+            let (element, count) = elements(kind, ranks, contracts[0], contracts[1])?;
             let in_place = from == to && matches!(kind, Kind::AllReduce(_));
-            let used = |slot| accesses.iter().any(|access: &Access| access.tensor == slot);
+            // Whether this rank uses them or not, so that all ranks refuse the same.
+            let used = |slot| (exchanged.iter()).any(|pair| pair.from == slot || pair.to == slot);
             if used(from) || used(to) || (from == to && !in_place) {
                 let what = "its tensors must all be different, but for an all-reduce's own two";
                 return Err(RuntimeError::Collective(what.into()));
@@ -392,7 +443,8 @@ impl Step {
             if in_place {
                 accesses.push(update(to));
             } else {
-                accesses.extend([read(from), write(to)]);
+                accesses.extend(gives.then(|| read(from)));
+                accesses.extend(gets.then(|| write(to)));
             }
             exchanged.push(Pair {
                 from,
@@ -422,6 +474,7 @@ impl Step {
             Action::Collective {
                 among,
                 kind,
+                from,
                 pairs: exchanged,
             },
         );
@@ -659,7 +712,7 @@ fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
 }
 
 /// The element type and count to ask NCCL for, to run `kind` among `ranks` ranks from one tensor to another.
-fn exchange(
+fn elements(
     kind: Kind,
     ranks: u64,
     from: BufferContract,
@@ -670,7 +723,7 @@ fn exchange(
     };
     let (dtype, had, got) = (from.dtype, size(from), size(to));
     let (fits, count) = match kind {
-        Kind::AllReduce(_) => (had == got, had),
+        Kind::AllReduce(_) | Kind::Permute(_) => (had == got, had),
         Kind::AllGather => (had.checked_mul(ranks) == Some(got), had),
         Kind::ReduceScatter(_) => (got.checked_mul(ranks) == Some(had), got),
         Kind::AllToAll => (had == got && had.is_multiple_of(ranks), had / ranks),
@@ -683,9 +736,14 @@ fn exchange(
         (Some(element), _) => Ok((element, count)),
         // What is only moved can be moved as bytes, if each rank's part is whole bytes: some types have two
         // elements in one.
-        (None, Kind::AllGather | Kind::AllToAll) => {
+        (None, Kind::AllGather | Kind::AllToAll | Kind::Permute(_)) => {
             let part = contract(dtype, &[count]).map(|(_, bytes)| bytes as u64);
             let whole = if had < got { to } else { from };
+            let ranks = if matches!(kind, Kind::Permute(_)) {
+                1
+            } else {
+                ranks
+            };
             part.ok()
                 .filter(|part| part.checked_mul(ranks) == whole.checked_byte_len())
                 .map(|part| (nccl::BYTE, part))

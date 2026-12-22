@@ -1052,8 +1052,9 @@ def guarantees : List Guarantee := [
       makes is at most isize::MAX bytes (Rime.Graph.Ranks.RanksFit): no panic, and where it says Ok, every \
       state the ranks can come to, in whatever order they go and whatever words the collectives leave, has \
       all ranks done or lets one go on. In the model (Rime.Graph.Ranks.Step) a collective happens once all \
-      of its group are at it, an all-reduce leaves one word on all its ranks, and a rank waits for nothing \
-      else. That loops end, that all it refuses would get stuck, and what NCCL and CUDA do are not claimed" },
+      of its group are at it and mean the same by it, of a permutation also who gets from whom; an all-reduce \
+      leaves one word on all its ranks, and a rank waits for nothing else. That loops end, that all it refuses \
+      would get stuck, that what it takes for a permutation is one, and what NCCL and CUDA do are not claimed" },
   -- Stage 5 in-process XLA:GPU library (`rime-xla`):
   { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
     proof := `Rime.Xla.arch_suffix_from_u8_opt_spec

@@ -30,6 +30,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
 pub(crate) use followers::{Run, Watch};
+#[cfg(test)]
+pub(crate) use values::eval_scalar;
 use followers::{Followers, Reach};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
@@ -1446,6 +1448,8 @@ impl<'a> Machine<'a> {
             checked.then(|| Bytes::none_in(buffer))
         });
         let unzeroed = unzeroed.collect();
+        // What it holds is of another leader, with other followers.
+        coverage.moved.fill(None);
         let mut machine = Machine {
             program,
             launch,

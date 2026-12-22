@@ -141,7 +141,7 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries 
 | `rime-fs` | Root-anchored, handle-relative no-follow filesystem I/O, bounded framed reads, atomic temp-file writes |
 | `rime-py` | PyO3 `abi3-py312` bridge exposing `_rime` to Python |
 | `rime-pjrt`, `rime-pjrt-host` | A PJRT plugin: JAX compiles and runs StableHLO programs on it, on the host, as a reference |
-| `rime-pjrt-cuda` | The PJRT plugin for CUDA devices, which runs programs made of what Rime has kernels for; a workspace of its own, as `rime-runtime` |
+| `rime-pjrt-cuda` | The PJRT plugin for CUDA devices: Rime's kernels, loops made for the rest of a program, control flow in the CUDA graph, and `shard_map` over NCCL; a workspace of its own, as `rime-runtime` |
 | `rime-pjrt-client` | A PJRT client in C that checks the plugins |
 | `rime-runtime` | Loads and launches Rime kernels on a CUDA device, one at a time or a whole step in one CUDA graph, NCCL collectives included; a workspace of its own, since building it needs CUDA 13 headers |
 
@@ -185,7 +185,7 @@ python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link
 | Stage 3 | Async/TMA/tcgen05 schedule IR (`rime-schedule`) | On `main` |
 | Stage 4 | Direct PTX/CUBIN codegen across `sm_80` through `sm_120a` (GEMM, Grouped GEMM, GEMV, Linear-CE, Attention/QSA/Decode, Recurrence/Conv1D, Rows) | On `main` |
 | Stage 5 | In-process `librime_xla.so` / `librime_xla.a` pass (`rime-xla`) inside XLA:GPU over 36 `stablehlo.composite` ops | On `main` (`v0.1.6`) |
-| Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Whole-step ordering, workspace planning and collectives (`rime-graph`), the GPU runtime (`rime-runtime`), and PJRT plugins that run StableHLO on the host (`rime-pjrt-host`) and Rime's kernels on CUDA devices (`rime-pjrt-cuda`) on `main`; the rest planned |
+| Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Whole-step ordering, workspace planning and collectives (`rime-graph`), the GPU runtime (`rime-runtime`), and PJRT plugins that run StableHLO on the host (`rime-pjrt-host`) and on CUDA devices (`rime-pjrt-cuda`), `shard_map` included, on `main`; a partitioner and the rest planned |
 
 ## Related
 

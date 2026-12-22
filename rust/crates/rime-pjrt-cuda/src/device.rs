@@ -10,13 +10,15 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Event, Loaded, Memory};
-use rime_pjrt::compile::{Action, Compiled, Target};
+use rime_pjrt::client::{Event, Loaded, Memory, Run};
+use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
+use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::Kernel;
-use rime_pjrt::{Backend, Error};
+use rime_pjrt::program::Binary;
+use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
-use rime_runtime::{Kernel as LoadedKernel, Value};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Kernel as LoadedKernel, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -39,6 +41,9 @@ fn failed(why: RuntimeError) -> Error {
 pub(crate) struct Cuda {
     target: Target,
     devices: Vec<Arc<Device>>,
+    /// Held while a program is started on several devices. They wait for each other, so all have to start their programs
+    /// in one order.
+    order: Arc<Mutex<()>>,
 }
 
 struct Device {
@@ -146,7 +151,8 @@ impl Cuda {
                 devices[other].kind, devices[0].kind
             )));
         }
-        Ok(Self { target: Target { device: Some(first), devices: (0..count as i64).collect() }, devices })
+        let target = Target { device: Some(first), devices: (0..count as i64).collect() };
+        Ok(Self { target, devices, order: Arc::default() })
     }
 
     fn device(&self, device: i64) -> Result<&Arc<Device>, Error> {
@@ -180,8 +186,10 @@ impl Backend for Cuda {
         Ok(Arc::new(CudaMemory { tensor, device }))
     }
 
-    fn load(&self, compiled: Arc<Compiled>, device: i64) -> Result<Arc<dyn Loaded>, Error> {
-        Ok(Arc::new(CudaProgram::load(&compiled, Arc::clone(self.device(device)?))?))
+    fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
+        let devices = devices.iter().map(|device| self.device(*device).cloned()).collect::<Result<_, _>>()?;
+        let parts = Room::run(devices, |peer, device| Part::load(&compiled, device, &peer))?;
+        Ok(Arc::new(CudaProgram { parts, order: Arc::clone(&self.order) }))
     }
 }
 
@@ -221,11 +229,19 @@ impl Memory for CudaMemory {
     }
 }
 
-/// A program as one CUDA graph, whose arguments and results are named each time it runs.
 struct CudaProgram {
+    /// What each of its devices does.
+    parts: Vec<Part>,
+    order: Arc<Mutex<()>>,
+}
+
+/// What one device does of a program, as one CUDA graph whose arguments and results are named each time it runs.
+struct Part {
     device: Arc<Device>,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
+    /// What it exchanges tensors through.
+    joined: Vec<Communicator>,
     /// For each argument of the graph, the argument or result of the program that it is.
     given: Vec<Given>,
     code_bytes: usize,
@@ -237,8 +253,9 @@ enum Given {
     Output(usize),
 }
 
-impl CudaProgram {
-    fn load(compiled: &Compiled, device: Arc<Device>) -> Result<Self, Error> {
+impl Part {
+    /// Makes the part of the device that `peer` is, once those of all others are as far.
+    fn load(compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>) -> Result<Self, Error> {
         // Not the stream programs run on, which nothing is to wait for as long as this takes.
         let mut stream = device.gpu.stream().map_err(failed)?;
         let mut step = Step::new();
@@ -254,47 +271,229 @@ impl CudaProgram {
                 given.push(which);
             }
         }
+        let mut inside = Vec::new();
+        for_each(&compiled.steps, &mut |step| {
+            if let Action::Loop { own, .. } = &step.action {
+                inside.extend(own.iter().copied());
+            }
+        });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
-            if let Some(content) = compiled.tensors[tensor].content()? {
+            if let Some(content) = compiled.tensors[tensor].content(peer.own())? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
-            } else if value.is_none() {
+            } else if value.is_none() && !inside.contains(&tensor) {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
         }
         // By their ABIs, which hold a digest of the code. Kernels that do different things may have one symbol.
-        let mut loaded: HashMap<_, LoadedKernel> = HashMap::new();
-        let mut code_bytes = 0;
-        for operation in &compiled.steps {
-            let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
-            let (reads, writes) = (of(&operation.reads), of(&operation.writes));
-            match &operation.action {
-                Action::Copy => {
-                    for (from, to) in reads.iter().zip(&writes) {
-                        step.copy(*from, *to).map_err(failed)?;
-                    }
-                }
-                Action::Launch(kernel) => {
-                    let abi = &kernel.code.kernel.formal_abi;
-                    if !loaded.contains_key(abi) {
-                        code_bytes += kernel.code.kernel.ptx_text.len();
-                        loaded.insert(abi, load_kernel(&device.gpu, kernel)?);
-                    }
-                    launch(&mut step, &loaded[abi], kernel, &reads, &writes).map_err(failed)?;
-                }
-                Action::Define(_) => {
-                    return Err(Error::internal("the program has an operation without a kernel"));
-                }
+        let mut loaded = HashMap::new();
+        let (mut code_bytes, mut kernels) = (0, Vec::new());
+        for_each(&compiled.steps, &mut |step| {
+            if let Action::Launch(kernel) = &step.action {
+                kernels.push(kernel);
+            }
+        });
+        for kernel in kernels {
+            let abi = &kernel.code.kernel.formal_abi;
+            if !loaded.contains_key(abi) {
+                code_bytes += kernel.code.kernel.ptx_text.len();
+                loaded.insert(abi, load_kernel(&device.gpu, kernel)?);
             }
         }
+        let joined = join(compiled, &device.gpu, peer)?;
+        let writer = Writer {
+            kernel: &|kernel| &loaded[&kernel.code.kernel.formal_abi],
+            own: peer.own(),
+            joined: &joined,
+            tensors: &compiled.tensors,
+        };
+        writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
+        let all: Vec<u32> = (0..compiled.program.partitions).collect();
+        let exchange = |mine: &[u8]| {
+            let all = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
+            Ok(all.iter().map(|given| given.to_vec()).collect())
+        };
         let graph = if compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0)) {
-            Some(Mutex::new(device.gpu.compile(&mut stream, step).map_err(failed)?))
+            Some(Mutex::new(device.gpu.compile_among(&mut stream, step, exchange).map_err(failed)?))
         } else {
             None
         };
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
-        Ok(Self { device, graph, given, code_bytes })
+        Ok(Self { device, graph, joined: joined.into_values().collect(), given, code_bytes })
+    }
+}
+
+/// Calls `visit` with each of `steps`, and those of the loops in them.
+fn for_each<'s>(steps: &'s [Operation], visit: &mut impl FnMut(&'s Operation)) {
+    for step in steps {
+        visit(step);
+        if let Action::Loop { steps, .. } = &step.action {
+            for_each(steps, visit);
+        }
+    }
+}
+
+/// The communicators of the groups in which `peer`'s device, `gpu`, exchanges tensors with others.
+fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u32>, Communicator>, Error> {
+    // In one order on all devices, as the steps are.
+    let mut groups: Vec<&Vec<u32>> = Vec::new();
+    for_each(&compiled.steps, &mut |step| {
+        if let Action::Exchange(exchange) = &step.action {
+            for group in exchange.groups.iter().filter(|group| group.len() > 1) {
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
+            }
+        }
+    });
+    if groups.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // The first of each group makes its id. All get this far, or none joins and waits for the others.
+    let mut ids = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let own = group[0] == peer.own();
+        ids.push(if own { CommunicatorId::new().map_err(failed)?.to_bytes() } else { [0; CommunicatorId::BYTES] });
+    }
+    let all: Vec<u32> = (0..compiled.program.partitions).collect();
+    let ids = peer.gather(&all, ids.concat())?;
+    let mut joined = HashMap::new();
+    for (nth, group) in groups.into_iter().enumerate() {
+        if group.contains(&peer.own()) {
+            let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
+            let ranks: Vec<usize> = group.iter().map(|device| *device as usize).collect();
+            joined.insert(group.clone(), gpu.join(&id, &ranks, peer.own() as usize).map_err(failed)?);
+        }
+    }
+    Ok(joined)
+}
+
+/// What the runtime calls a way to combine elements; what is compiled for a device has no other.
+fn reduction(by: Binary) -> Result<Reduction, RuntimeError> {
+    match by {
+        Binary::Add => Ok(Reduction::Sum),
+        Binary::Multiply => Ok(Reduction::Product),
+        Binary::Maximum => Ok(Reduction::Max),
+        Binary::Minimum => Ok(Reduction::Min),
+        by => Err(RuntimeError::Collective(format!("no network reduces by {by:?}"))),
+    }
+}
+
+/// The type that a network adds up or compares elements in.
+fn dtype(element: Element) -> Result<BufferDType, RuntimeError> {
+    Ok(match element {
+        Element::U8 => BufferDType::U8,
+        Element::S32 => BufferDType::S32,
+        Element::U32 => BufferDType::U32,
+        Element::S64 => BufferDType::S64,
+        Element::U64 => BufferDType::U64,
+        Element::F16 => BufferDType::F16,
+        Element::Bf16 => BufferDType::Bf16,
+        Element::F32 => BufferDType::F32,
+        Element::F64 => BufferDType::F64,
+        element => return Err(RuntimeError::Collective(format!("no network reduces {element}"))),
+    })
+}
+
+/// Writes steps down for the runtime.
+struct Writer<'c> {
+    kernel: &'c dyn Fn(&Kernel) -> &'c LoadedKernel,
+    /// The number of the device, and its communicators by the groups they are of.
+    own: u32,
+    joined: &'c HashMap<Vec<u32>, Communicator>,
+    tensors: &'c [Shaped],
+}
+
+impl Writer<'_> {
+    fn bytes(&self, tensor: usize) -> u64 {
+        self.tensors[tensor].shape.bytes() as u64
+    }
+
+    /// Adds `operations` to `step`, on `values`, which has one for each tensor that has bytes but for those that loops
+    /// have of their own.
+    fn add(
+        &self,
+        step: &mut Step,
+        operations: &[Operation],
+        values: &mut [Option<Value>],
+    ) -> Result<(), RuntimeError> {
+        for operation in operations {
+            let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
+            let (reads, writes) = (of(&operation.reads), of(&operation.writes));
+            match &operation.action {
+                Action::Copy => {
+                    for (from, to) in reads.iter().zip(&writes) {
+                        step.copy(*from, *to)?;
+                    }
+                }
+                Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
+                Action::Launch(kernel) => launch(step, (self.kernel)(kernel), kernel, &reads, &writes)?,
+                Action::Exchange(what) => {
+                    let pairs = operation.reads.iter().zip(&operation.writes);
+                    let pairs = pairs.filter_map(|(from, to)| Some((*from, values[*from]?, *to, values[*to]?)));
+                    let pairs: Vec<(usize, Value, usize, Value)> = pairs.collect();
+                    self.exchange(step, what, &pairs)?;
+                }
+                Action::Loop { until, own, steps } => {
+                    let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
+                    let turn = |step: &mut Step| {
+                        for tensor in own.iter().filter(|tensor| self.bytes(**tensor) > 0) {
+                            values[*tensor] = Some(step.workspace(BufferDType::U8, &[self.bytes(*tensor)])?);
+                        }
+                        self.add(step, steps, values)
+                    };
+                    match (until, flag) {
+                        (Until::Count(count), _) => step.repeat(*count, turn)?,
+                        (Until::Zero(_), Some(flag)) => {
+                            let flag = step.view(flag, BufferDType::U32, &[1])?;
+                            step.repeat_while(flag, turn)?;
+                        }
+                        (Until::Zero(_), None) => {}
+                    }
+                }
+                // A program for a device has none that is computed so.
+                Action::Define(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes.
+    fn exchange(
+        &self,
+        step: &mut Step,
+        what: &Exchange,
+        pairs: &[(usize, Value, usize, Value)],
+    ) -> Result<(), RuntimeError> {
+        let kind = match &what.kind {
+            Kind::AllReduce(by) => Some(Collective::AllReduce(reduction(*by)?)),
+            Kind::ReduceScatter { by, .. } => Some(Collective::ReduceScatter(reduction(*by)?)),
+            Kind::AllGather { .. } => Some(Collective::AllGather),
+            Kind::AllToAll { .. } => Some(Collective::AllToAll),
+            Kind::Permute(_) => None,
+        };
+        let reduces = matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. });
+        let mut seen = Vec::with_capacity(pairs.len());
+        for (from, given, to, got) in pairs {
+            // What is only moved is bytes, whatever they are of.
+            let see = |tensor: usize, value: Value| {
+                let element = self.tensors[tensor].shape.element;
+                let (dtype, size) = if reduces { (dtype(element)?, element.bytes() as u64) } else { (BufferDType::U8, 1) };
+                step.view(value, dtype, &[self.bytes(tensor) / size])
+            };
+            seen.push((see(*from, *given)?, see(*to, *got)?));
+        }
+        let group = what.group(self.own);
+        let givers = what.givers(group);
+        match (self.joined.get(group), kind) {
+            (Some(among), Some(kind)) => step.collective(among, kind, &seen),
+            (Some(among), None) => step.permute(among, &givers, &seen),
+            // Alone it gets what it gives, unless a permutation leaves it out.
+            (None, _) => seen.into_iter().try_for_each(|(given, got)| {
+                if givers == [None] { step.zero(got) } else { step.copy(given, got) }
+            }),
+        }
     }
 }
 
@@ -325,20 +524,12 @@ fn launch(
     step.launch(loaded, &args, &rets, &scalars)
 }
 
-impl Loaded for CudaProgram {
-    fn run(
-        &self,
-        inputs: &[Arc<dyn Memory>],
-        outputs: &[Arc<dyn Memory>],
-        after: &[Event],
-    ) -> Result<Event, Error> {
+impl Part {
+    /// What its graph is to run on, which is then ready for it.
+    fn ready<'r>(&self, Run { inputs, outputs, after }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
-        // What is still running is on the same stream, ahead of this.
-        let Some(graph) = &self.graph else {
-            return self.device.end_of(&mut lock(&self.device.work), after);
-        };
         let mut arguments = Vec::with_capacity(self.given.len());
         for given in &self.given {
             let memory = match given {
@@ -350,20 +541,183 @@ impl Loaded for CudaProgram {
             let tensor = memory.tensor.as_ref();
             arguments.push(tensor.ok_or_else(|| Error::internal("a buffer has no memory"))?);
         }
-        let mut graph = lock(graph);
-        let mut work = lock(&self.device.work);
-        work.replay_with(&mut graph, &arguments).map_err(failed)?;
-        self.device.end_of(&mut work, after)
+        if let Some(graph) = &self.graph {
+            lock(graph).ready(&arguments).map_err(failed)?;
+        }
+        Ok(arguments)
+    }
+
+    /// Starts it on what it is ready for, after all that was started on its device before.
+    fn start(&self, arguments: &[&Tensor]) -> Result<(), Error> {
+        let Some(graph) = &self.graph else {
+            return Ok(());
+        };
+        lock(&self.device.work).replay_with(&mut lock(graph), arguments).map_err(failed)
+    }
+}
+
+impl Loaded for CudaProgram {
+    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+        let _order = (self.parts.len() > 1).then(|| lock(&self.order));
+        let all = || self.parts.iter().zip(&runs);
+        // A device that starts waits for those that do not, so none does before all can.
+        let ready: Vec<Vec<&Tensor>> = all().map(|(part, run)| part.ready(run)).collect::<Result<_, _>>()?;
+        let started = self.parts.iter().zip(&ready).try_for_each(|(part, arguments)| part.start(arguments));
+        if started.is_err() {
+            // Those that did start wait for one that never will.
+            self.parts.iter().flat_map(|part| &part.joined).for_each(Communicator::abort);
+        }
+        started?;
+        // What is still running is on the same stream, ahead of this.
+        all().map(|(part, run)| part.device.end_of(&mut lock(&part.device.work), &run.after)).collect()
     }
 
     fn code_bytes(&self) -> usize {
-        self.code_bytes
+        // Devices have the same code.
+        self.parts.first().map_or(0, |part| part.code_bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rime_pjrt::client::{Buffer, Client};
+    use rime_pjrt::program::Shape;
+
     use super::*;
+
+    /// Runs on `rime-runtime`'s stand-in for the driver and NCCL, which computes no kernels: what is only exchanged and
+    /// moved by copies is all there. Two
+    /// programs are started again and again by a thread each.
+    #[test]
+    #[ignore = "it needs four devices, and rows of elements to be exchanged by the stand-in for NCCL"]
+    fn four_devices_exchange_what_they_have() {
+        let (part, own) = ("tensor<2xi32>", "tensor<8xi32>");
+        let groups = "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, use_global_device_ids, \
+                      replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>";
+        let ring = "source_target_pairs = dense<[[0, 1], [1, 2], [2, 3]]> : tensor<3x2xi64>, \
+                    channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>";
+        let program = format!(
+            "\"builtin.module\"() ({{
+               \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({own}) -> ({part}, {own}, {own}, {own})}}> ({{
+                 ^bb0(%x: {own}):
+                 %r:4 = \"sdy.manual_computation\"(%x) <{{
+                   in_shardings = #sdy.sharding_per_value<[<@mesh, [{{\"d\"}}]>]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
+                   out_shardings = #sdy.sharding_per_value<
+                     [<@mesh, [{{}}]>, <@mesh, [{{}}]>, <@mesh, [{{\"d\"}}]>, <@mesh, [{{\"d\"}}]>]>}}> ({{
+                   ^bb0(%a: {part}):
+                   %sum = \"stablehlo.all_reduce\"(%a) <{{{groups}}}> ({{
+                     ^bb0(%p: tensor<i32>, %q: tensor<i32>):
+                     %s = \"stablehlo.add\"(%p, %q) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                     \"stablehlo.return\"(%s) : (tensor<i32>) -> ()
+                   }}) : ({part}) -> {part}
+                   %all = \"stablehlo.all_gather\"(%a) <{{all_gather_dim = 0 : i64, {groups}}}> : ({part}) -> {own}
+                   %next = \"stablehlo.collective_permute\"(%a) <{{{ring}}}> : ({part}) -> {part}
+                   \"sdy.return\"(%sum, %all, %next, %a) : ({part}, {own}, {part}, {part}) -> ()
+                 }}) : ({own}) -> ({part}, {own}, {own}, {own})
+                 \"func.return\"(%r#0, %r#1, %r#2, %r#3) : ({part}, {own}, {own}, {own}) -> ()
+               }}) : () -> ()
+             }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+        );
+        let client = Client::new(Box::new(Cuda::open().expect("devices")));
+        // Of a program for four partitions.
+        let options = [0x1a, 2, 0x28, 4];
+        // Two by two they go their own ways, through a branch and a loop: what the runtime asks of all of them is asked of
+        // those that meet. The stand-in could not compute which way that is.
+        let pairs = "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, use_global_device_ids, \
+                     replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>";
+        let (int, word) = ("tensor<i32>", "tensor<ui32>");
+        let sum = |of: &str| {
+            format!(
+                "\"stablehlo.all_reduce\"({of}) <{{{pairs}}}> ({{
+                   ^bb0(%p: {int}, %q: {int}):
+                   %s = \"stablehlo.add\"(%p, %q) : ({int}, {int}) -> {int}
+                   \"stablehlo.return\"(%s) : ({int}) -> ()
+                 }}) : ({part}) -> {part}"
+            )
+        };
+        let compare = |a: &str, b: &str, by: &str| {
+            format!(
+                "\"stablehlo.compare\"({a}, {b}) <{{comparison_direction = #stablehlo<comparison_direction {by}>}}> : \
+                 ({word}, {word}) -> tensor<i1>"
+            )
+        };
+        let divided = format!(
+            "\"builtin.module\"() ({{
+               \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({own}) -> ({own})}}> ({{
+                 ^bb0(%x: {own}):
+                 %r = \"sdy.manual_computation\"(%x) <{{
+                   in_shardings = #sdy.sharding_per_value<[<@mesh, [{{\"d\"}}]>]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
+                   out_shardings = #sdy.sharding_per_value<[<@mesh, [{{\"d\"}}]>]>}}> ({{
+                   ^bb0(%a: {part}):
+                   %id = \"stablehlo.partition_id\"() : () -> {word}
+                   %two = \"stablehlo.constant\"() <{{value = dense<2> : {word}}}> : () -> {word}
+                   %one = \"stablehlo.constant\"() <{{value = dense<1> : {word}}}> : () -> {word}
+                   %none = \"stablehlo.constant\"() <{{value = dense<0> : {word}}}> : () -> {word}
+                   %row = \"stablehlo.divide\"(%id, %two) : ({word}, {word}) -> {word}
+                   %first = {first}
+                   %b = \"stablehlo.if\"(%first) ({{
+                     %y = {of_a}
+                     \"stablehlo.return\"(%y) : ({part}) -> ()
+                   }}, {{
+                     %y = {of_a}
+                     %z = {of_y}
+                     \"stablehlo.return\"(%z) : ({part}) -> ()
+                   }}) : (tensor<i1>) -> {part}
+                   %l:2 = \"stablehlo.while\"(%none, %b) ({{
+                     ^bb0(%i: {word}, %c: {part}):
+                     %more = {more}
+                     \"stablehlo.return\"(%more) : (tensor<i1>) -> ()
+                   }}, {{
+                     ^bb0(%i: {word}, %c: {part}):
+                     %n = \"stablehlo.add\"(%i, %one) : ({word}, {word}) -> {word}
+                     %t = \"stablehlo.collective_permute\"(%c) <{{
+                       source_target_pairs = dense<[[0, 1], [3, 2]]> : tensor<2x2xi64>,
+                       channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>}}> : ({part}) -> {part}
+                     \"stablehlo.return\"(%n, %t) : ({word}, {part}) -> ()
+                   }}) : ({word}, {part}) -> ({word}, {part})
+                   \"sdy.return\"(%l#1) : ({part}) -> ()
+                 }}) : ({own}) -> {own}
+                 \"func.return\"(%r) : ({own}) -> ()
+               }}) : () -> ()
+             }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()",
+            first = compare("%row", "%none", "EQ"),
+            more = compare("%i", "%row", "LT"),
+            of_a = sum("%a"),
+            of_y = sum("%y"),
+        );
+        client.compile(divided.as_bytes(), &options).expect("a program whose devices go their own ways");
+        let compile = || client.compile(program.as_bytes(), &options).expect("a program");
+        let programs = [compile(), compile()];
+        let run = |program: &rime_pjrt::client::Executable, first: i32| {
+            let part = |device: i32| [first + 2 * device, first + 2 * device + 1];
+            let given = |device: i32| {
+                let bytes: Vec<u8> = part(device).iter().flat_map(|val| val.to_le_bytes()).collect();
+                client.buffer(device.into(), Shape { element: Element::S32, dims: vec![2] }, &bytes).expect("a buffer")
+            };
+            let given: Vec<Buffer> = (0..4).map(given).collect();
+            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
+            for (device, (results, end)) in (0..4).zip(ended) {
+                end.wait().expect("results");
+                let read = |buffer: &Buffer| -> Vec<i32> {
+                    let mut bytes = vec![0; buffer.shape().bytes()];
+                    buffer.read(0, &mut bytes).expect("its bytes");
+                    bytes.as_chunks::<4>().0.iter().map(|val| i32::from_le_bytes(*val)).collect()
+                };
+                let all: Vec<i32> = (0..4).flat_map(part).collect();
+                let next = if device == 0 { [0, 0] } else { part(device - 1) };
+                let want = [vec![4 * first + 12, 4 * first + 16], all, next.to_vec(), part(device).to_vec()];
+                assert_eq!(results.iter().map(read).collect::<Vec<_>>(), want, "device {device}");
+            }
+        };
+        std::thread::scope(|scope| {
+            for (nth, program) in (0..).zip(&programs) {
+                let run = &run;
+                scope.spawn(move || (0..5).for_each(|turn| run(program, 100 * nth + turn)));
+            }
+        });
+    }
 
     /// On whichever device the process sees. Another stream is refused memory that this one still holds.
     #[test]

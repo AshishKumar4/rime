@@ -9,9 +9,10 @@ use std::rc::Rc;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::Error;
-use crate::client::{Backend, Event, Loaded, Memory};
+use crate::client::{Backend, Event, Loaded, Memory, Run};
 use crate::compile::{Action, Compiled, Target};
 use crate::eval::{self, Bytes};
+use crate::exchange::{Peers, Room};
 
 /// The host, as several devices.
 pub struct Host {
@@ -73,10 +74,11 @@ impl Backend for Host {
         Ok(Arc::new(HostMemory(RwLock::new(eval::zeroed(bytes)?))))
     }
 
-    fn load(&self, compiled: Arc<Compiled>, _: i64) -> Result<Arc<dyn Loaded>, Error> {
-        let mut constants = Vec::with_capacity(compiled.tensors.len());
-        for tensor in &compiled.tensors {
-            constants.push(tensor.content()?);
+    fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
+        let mut constants = Vec::with_capacity(devices.len());
+        for (own, _) in (0..).zip(devices) {
+            let content = compiled.tensors.iter().map(|tensor| tensor.content(own));
+            constants.push(content.collect::<Result<_, _>>()?);
         }
         Ok(Arc::new(HostProgram { compiled, constants }))
     }
@@ -84,8 +86,8 @@ impl Backend for Host {
 
 struct HostProgram {
     compiled: Arc<Compiled>,
-    /// What each tensor holds that is constant.
-    constants: Vec<Option<Vec<u8>>>,
+    /// By device, what each tensor holds that is constant.
+    constants: Vec<Vec<Option<Vec<u8>>>>,
 }
 
 /// Where a tensor is during a run.
@@ -96,22 +98,19 @@ enum Place<'a> {
     Buffer(&'a Arc<dyn Memory>),
 }
 
-impl Loaded for HostProgram {
-    fn run(
-        &self,
-        inputs: &[Arc<dyn Memory>],
-        outputs: &[Arc<dyn Memory>],
-        after: &[Event],
-    ) -> Result<Event, Error> {
+impl HostProgram {
+    /// Runs it to its end on the device that `peers` says.
+    fn run_one(&self, Run { inputs, outputs, after }: Run, peers: &dyn Peers) -> Result<(), Error> {
         after.iter().try_for_each(Event::wait)?;
+        let constants = &self.constants[peers.own() as usize];
         let Compiled { program, steps, graph, plan, tensors, .. } = &*self.compiled;
         let mut places: Vec<Place<'_>> = (0..tensors.len())
-            .map(|tensor| match &self.constants[tensor] {
+            .map(|tensor| match &constants[tensor] {
                 Some(bytes) => Place::Constant(bytes),
                 None => Place::Workspace(plan.offsets[tensor] as usize),
             })
             .collect();
-        let given = self.compiled.inputs.iter().zip(inputs).chain(self.compiled.outputs.iter().zip(outputs));
+        let given = self.compiled.inputs.iter().zip(&inputs).chain(self.compiled.outputs.iter().zip(&outputs));
         given.for_each(|(tensor, memory)| places[*tensor] = Place::Buffer(memory));
         let bytes = usize::try_from(plan.bytes).map_err(|_| Error::exhausted("no memory for the workspace"))?;
         let mut workspace = eval::zeroed(bytes)?;
@@ -139,10 +138,10 @@ impl Loaded for HostProgram {
                 ins.push(Rc::new(bytes));
             }
             let results: Vec<Bytes> = match &step.action {
-                Action::Define(node) => eval::node(program, node, ins)?,
+                Action::Define(node) => eval::node(program, node, ins, peers)?,
                 Action::Copy => ins,
-                Action::Launch(kernel) => {
-                    return Err(Error::internal(format!("the host was given a kernel, {}", kernel.name)));
+                Action::Launch(_) | Action::Zero | Action::Exchange(_) | Action::Loop { .. } => {
+                    return Err(Error::internal("the host was given a program for a device"));
                 }
             };
             for (tensor, bytes) in step.writes.iter().zip(results) {
@@ -159,7 +158,14 @@ impl Loaded for HostProgram {
                 }
             }
         }
-        Ok(Event::over(Ok(())))
+        Ok(())
+    }
+}
+
+impl Loaded for HostProgram {
+    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+        let ends = Room::run(runs, |peer, run| self.run_one(run, &peer))?;
+        Ok(ends.into_iter().map(|()| Event::over(Ok(()))).collect())
     }
 
     fn code_bytes(&self) -> usize {

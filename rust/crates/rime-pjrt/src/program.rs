@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::Error;
-use crate::number::{Class, Element};
+use crate::exchange::{Exchange, Kind, together};
+use crate::number::{Class, Element, Number};
 use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, module};
 use crate::sharding::{Meshes, Sharding};
 
@@ -36,7 +37,7 @@ impl Shape {
 /// The number of a value, in [`Program::values`].
 pub type Value = usize;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     pub name: String,
     /// The shape of each value.
@@ -46,10 +47,9 @@ pub struct Program {
     pub bodies: Vec<Body>,
     pub replicas: u32,
     pub partitions: u32,
-    pub meshes: Meshes,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
     pub body: usize,
@@ -73,7 +73,7 @@ pub struct Body {
     pub results: Vec<Value>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Node {
     pub op: Op,
     pub operands: Vec<Value>,
@@ -89,7 +89,7 @@ pub struct Literal {
     pub splat: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum Op {
     Constant(Literal),
     Iota { dim: usize },
@@ -116,6 +116,8 @@ pub enum Op {
     DynamicSlice,
     /// The operand, the update, then a start for each dimension.
     DynamicUpdateSlice,
+    /// The operand, then where slices of it start.
+    Gather(Gather),
     Dot(Dot),
     /// The inputs, then a start value for each; `body` combines what is so far with one more of each.
     Reduce { dims: Vec<usize>, body: usize },
@@ -126,9 +128,38 @@ pub enum Op {
     /// A call that may be computed another way by whoever knows `name`.
     Composite(Composite),
     /// Each result is the operand at its place.
+    #[default]
     Same,
+    /// The operand, where it is to be split over devices so.
+    Constrain(Sharding),
+    /// `body`, run by each device on its part of each operand, for its part of each result.
+    Manual { body: usize, inputs: Vec<Sharding>, outputs: Vec<Sharding> },
+    Exchange(Exchange),
+    /// The number of the device that computes it, among those that run the program together.
+    PartitionId,
     /// Something this crate has no meaning for.
     Unknown(String),
+}
+
+/// Slices of a tensor, which start where another tensor has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gather {
+    /// Where an element of the result is from, along each dimension of the operand.
+    pub from: Vec<Along>,
+    /// The dimension of the result that each dimension of the starts is. The numbers of one start lie along the one that
+    /// is none.
+    pub starts: Vec<Option<usize>>,
+}
+
+/// Where an element is along one dimension: at the sum of what is here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Along {
+    /// Which number of its start, moved so that all of the slice is inside.
+    pub start: Option<usize>,
+    /// The dimension of the result whose index it is.
+    pub at: Option<usize>,
+    /// The extent of the slice.
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +258,13 @@ impl Program {
         Builder::new(module(code)?).build()
     }
 
+    /// Itself, once calls and bodies are known to fit, and what each operation's bodies use from around it.
+    pub(crate) fn checked(mut self) -> Result<Self, Error> {
+        let order = check_calls(&self)?;
+        find_captures(&mut self, &order)?;
+        Ok(self)
+    }
+
     pub fn main(&self) -> &Function {
         &self.functions[self.main]
     }
@@ -261,6 +299,9 @@ struct Builder {
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
+    meshes: Meshes,
+    replicas: u32,
+    partitions: u32,
 }
 
 fn invalid<T>(why: impl Into<String>) -> Result<T, Error> {
@@ -271,7 +312,8 @@ impl Builder {
     fn new(module: Module) -> Self {
         let shapes = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
-        Self { module, shapes, known, symbols, values: Vec::new(), bodies: Vec::new(), open }
+        let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
+        Self { module, shapes, known, symbols, values, bodies, open, meshes, replicas: 1, partitions: 1 }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -281,7 +323,12 @@ impl Builder {
         };
         let blocks = self.module.ops[root].regions.concat();
         let ops: Vec<OpId> = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops).copied().collect();
-        let mut meshes = Meshes::default();
+        let count = |name: &str| match self.attr(root, name).map(|attr| &self.module.attrs[attr]) {
+            None => Ok(1),
+            Some(Attr::Integer { value, .. }) if *value >= 1 => Ok(*value as u32),
+            Some(_) => invalid(format!("{name} is no count")),
+        };
+        (self.replicas, self.partitions) = (count("mhlo.num_replicas")?, count("mhlo.num_partitions")?);
         let mut functions = Vec::new();
         for op in ops {
             match self.module.ops[op].name.as_str() {
@@ -294,38 +341,31 @@ impl Builder {
                 }
                 "sdy.mesh" => {
                     let mesh = self.attr(op, "mesh").ok_or_else(|| Error::invalid("a mesh has no axes"))?;
-                    meshes.add(self.text(op, "sym_name")?, &self.module, mesh)?;
+                    let name = self.text(op, "sym_name")?;
+                    self.meshes.add(name, &self.module, mesh)?;
                 }
                 name => return invalid(format!("the module has a {name} outside its functions")),
             }
         }
         let functions: Vec<Function> = functions
             .into_iter()
-            .map(|(op, name)| self.function(op, name, &meshes))
+            .map(|(op, name)| self.function(op, name))
             .collect::<Result<_, Error>>()?;
         while let Some((body, block)) = self.open.pop_front() {
             self.fill(body, block)?;
         }
         let main = self.symbols.get("main").copied();
         let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
-        let count = |name: &str| match self.attr(root, name).map(|attr| &self.module.attrs[attr]) {
-            None => Ok(1),
-            Some(Attr::Integer { value, .. }) if *value >= 1 => Ok(*value as u32),
-            Some(_) => invalid(format!("{name} is no count")),
-        };
-        let mut program = Program {
+        let program = Program {
             name: self.attr(root, "sym_name").map_or(Ok("main".into()), |_| self.text(root, "sym_name"))?,
-            replicas: count("mhlo.num_replicas")?,
-            partitions: count("mhlo.num_partitions")?,
+            replicas: self.replicas,
+            partitions: self.partitions,
             values: self.values,
             functions,
             main,
             bodies: self.bodies,
-            meshes,
         };
-        let order = check_calls(&program)?;
-        find_captures(&mut program, &order)?;
-        Ok(program)
+        program.checked()
     }
 
     // --- the module --------------------------------------------------------------------------
@@ -378,7 +418,7 @@ impl Builder {
                     return None;
                 };
                 let element = Element::from_name(name).filter(|element| element.class() == Class::Signed)?;
-                let read = |bytes| crate::number::Number::read(element, bytes).int();
+                let read = |bytes| Number::read(element, bytes).int();
                 let mut items: Vec<i64> = dense.bytes.chunks_exact(element.bytes()).map(read).collect();
                 if let ([Some(count)], [one], true) = (&dims[..], &items[..], dense.splat) {
                     // One integer for each dimension, of which there cannot be many.
@@ -463,7 +503,7 @@ impl Builder {
         }
     }
 
-    fn function(&mut self, op: OpId, name: String, meshes: &Meshes) -> Result<Function, Error> {
+    fn function(&mut self, op: OpId, name: String) -> Result<Function, Error> {
         let Attr::Type(ty) = *self.value(op, "function_type")? else {
             return self.unfit(op, "function_type");
         };
@@ -491,7 +531,7 @@ impl Builder {
         };
         let sharding = |attrs: &[(String, AttrId)]| -> Result<Option<Sharding>, Error> {
             let found = attrs.iter().find(|(name, _)| name == "sdy.sharding");
-            found.map(|(_, attr)| meshes.sharding(&self.module, *attr)).transpose()
+            found.map(|(_, attr)| self.meshes.sharding(&self.module, *attr)).transpose()
         };
         let mut params = Vec::with_capacity(n_inputs);
         for attrs in attrs("arg_attrs", n_inputs)? {
@@ -559,9 +599,13 @@ impl Builder {
         let Some(short) = name.strip_prefix("stablehlo.") else {
             return match name {
                 "func.call" => Ok(Op::Call { function: self.function_of(op, "callee")? }),
-                "builtin.unrealized_conversion_cast" | "sdy.sharding_constraint" => {
-                    if ins == outs { Ok(Op::Same) } else { misshapen() }
+                "builtin.unrealized_conversion_cast" => if ins == outs { Ok(Op::Same) } else { misshapen() },
+                "sdy.sharding_constraint" => {
+                    let sharding = self.attr(op, "sharding").map(|attr| self.meshes.sharding(&self.module, attr));
+                    let sharding = sharding.unwrap_or_else(|| self.unfit(op, "sharding"))?;
+                    if ins == outs { Ok(Op::Constrain(sharding)) } else { misshapen() }
                 }
+                "sdy.manual_computation" => self.manual(op, ins, outs),
                 _ => Ok(Op::Unknown(name.into())),
             };
         };
@@ -687,6 +731,7 @@ impl Builder {
                 let inside = from.dims.len() == to.dims.len() && from.dims.iter().zip(&to.dims).all(|(a, b)| a >= b);
                 (inside && from.element == to.element && are_starts(starts, from)).then_some(Op::DynamicSlice)
             }
+            ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
             ("dynamic_update_slice", [into, from, starts @ ..], [to]) => {
                 let inside = into.dims.len() == from.dims.len() && into.dims.iter().zip(&from.dims).all(|(a, b)| a >= b);
                 (inside && into == to && into.element == from.element && are_starts(starts, into))
@@ -713,10 +758,21 @@ impl Builder {
                 (*index == Shape::scalar(Element::S32) && count > 0).then_some(Op::Case { bodies })
             }
             ("optimization_barrier", _, _) => (ins == outs).then_some(Op::Same),
+            // One program for all devices is one replica of it.
+            ("replica_id", [], [out]) if self.replicas == 1 && *out == Shape::scalar(Element::U32) => {
+                Some(Op::Constant(Literal { bytes: vec![0; 4], splat: true }))
+            }
+            ("partition_id", [], [out]) => (*out == Shape::scalar(Element::U32)).then_some(Op::PartitionId),
+            ("all_reduce" | "all_gather" | "reduce_scatter" | "all_to_all" | "collective_permute", _, _) => {
+                return self.exchange(op, short, ins, outs)?.map_or_else(misshapen, Ok);
+            }
             // Marks where a sharding is wanted, for whoever splits the program.
             ("custom_call", [one], [out])
                 if matches!(self.text(op, "call_target_name")?.as_str(), "Sharding" | "xla.sdy.FuncResultSharding") =>
             {
+                if self.partitions > 1 {
+                    return Ok(Op::Unknown(format!("{name} that asks for a sharding")));
+                }
                 (one == out).then_some(Op::Same)
             }
             ("custom_call", _, _) => {
@@ -764,7 +820,7 @@ impl Builder {
                         return self.unfit(op, name);
                     };
                     let element = Element::from_name(element).map_or_else(|| self.unfit(op, name), Ok)?;
-                    Setting::Float(crate::number::Number::read(element, &bits.to_le_bytes()).float())
+                    Setting::Float(Number::read(element, &bits.to_le_bytes()).float())
                 }
                 Attr::String(text) => Setting::Text(text.clone()),
                 _ => match self.listed(*attr) {
@@ -811,6 +867,53 @@ impl Builder {
         Ok(fits.then_some(Op::Pad { low, interior }))
     }
 
+    fn gather(&self, op: OpId, from: &Shape, starts: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let (rank, places) = (from.dims.len(), starts.dims.len());
+        let offsets = self.dims(op, "offset_dims", to.dims.len())?;
+        let dropped = self.dims(op, "collapsed_slice_dims", rank)?;
+        let batch = self.dims(op, "operand_batching_dims", rank)?;
+        let paired = self.dims(op, "start_indices_batching_dims", places)?;
+        let map = self.dims(op, "start_index_map", rank)?;
+        let sizes: Option<Vec<u64>> = self.integers(op, "slice_sizes")?.into_iter().map(|size| size.try_into().ok()).collect();
+        // Text leaves it out where it is 0.
+        let along = if self.attr(op, "index_vector_dim").is_some() { self.integer(op, "index_vector_dim")? } else { 0 };
+        let along = usize::try_from(along).ok().filter(|along| *along <= places);
+        let (Some(sizes), Some(along)) = (sizes.filter(|sizes| sizes.len() == rank), along) else {
+            return Ok(None);
+        };
+        // Both the starts' dimensions and those of slices are the result's in their order.
+        let mut outer = (0..to.dims.len()).filter(|dim| !offsets.contains(dim));
+        let own: Vec<Option<usize>> = (0..places).map(|dim| if dim == along { None } else { outer.next() }).collect();
+        let mut inner = offsets.iter().copied();
+        let alike = |dim: Option<usize>, size: u64| dim.is_some_and(|dim| to.dims[dim] == size);
+        let numbers = starts.dims.get(along).map_or(1, |count| *count);
+        let mut fits = from.element == to.element
+            && matches!(starts.element.class(), Class::Signed | Class::Unsigned)
+            && offsets.is_sorted()
+            && map.len() as u64 == numbers
+            && batch.len() == paired.len()
+            && own.iter().zip(&starts.dims).enumerate().all(|(dim, (own, size))| dim == along || alike(*own, *size));
+        let mut parts = Vec::with_capacity(rank);
+        for (dim, (size, whole)) in sizes.into_iter().zip(&from.dims).enumerate() {
+            let start = map.iter().position(|other| *other == dim);
+            let pair = batch.iter().position(|other| *other == dim).and_then(|nth| paired.get(nth));
+            let drops = dropped.contains(&dim);
+            let at = match pair {
+                Some(place) => own[*place],
+                None if drops => None,
+                None => inner.next(),
+            };
+            fits &= size <= *whole && if pair.is_some() {
+                size == 1 && start.is_none() && !drops && alike(at, *whole)
+            } else {
+                if drops { size == 1 } else { alike(at, size) }
+            };
+            parts.push(Along { start, at, size });
+        }
+        fits &= outer.next().is_none() && inner.next().is_none();
+        Ok(fits.then_some(Op::Gather(Gather { from: parts, starts: own })))
+    }
+
     fn dot(&self, op: OpId, a: &Shape, b: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
         let of = |name: &str, shape: &Shape| self.dims(op, name, shape.dims.len());
         let (a_batch, b_batch) = (of("lhs_batching_dimensions", a)?, of("rhs_batching_dimensions", b)?);
@@ -847,9 +950,185 @@ impl Builder {
         Ok(fits.then_some(Op::Dot(dot)))
     }
 
+    fn manual(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
+        let shardings = |name: &str, count: usize| -> Result<Vec<Sharding>, Error> {
+            let listed = self.attr(op, name).map(|attr| self.meshes.shardings(&self.module, attr));
+            let listed = listed.unwrap_or_else(|| Ok(Vec::new()))?;
+            if listed.len() == count { Ok(listed) } else { self.unfit(op, name) }
+        };
+        let (inputs, outputs) = (shardings("in_shardings", ins.len())?, shardings("out_shardings", outs.len())?);
+        let manual: BTreeSet<&str> = match self.attr(op, "manual_axes").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Array(axes)) => axes.iter().filter_map(|axis| match &self.module.attrs[*axis] {
+                Attr::Axis { name, sub: None } | Attr::String(name) => Some(name.as_str()),
+                _ => None,
+            }).collect(),
+            _ => return self.unfit(op, "manual_axes"),
+        };
+        let axes = inputs.iter().chain(&outputs).flat_map(|sharding| sharding.mesh.axes.axes());
+        let left: BTreeSet<&str> = axes
+            .filter(|(name, size)| *size > 1 && !manual.contains(name.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !left.is_empty() {
+            let left: Vec<&str> = left.into_iter().collect();
+            return Ok(Op::Unknown(format!("sdy.manual_computation that leaves the mesh axes {} out", left.join(", "))));
+        }
+        Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs })
+    }
+
+    /// The operation that combines two elements in the one body of `op`, if that is all it does.
+    fn combines(&self, op: OpId) -> Option<Binary> {
+        let [region] = &self.module.ops[op].regions[..] else {
+            return None;
+        };
+        let [block] = &region[..] else {
+            return None;
+        };
+        let block = &self.module.blocks[*block];
+        let [one, last] = block.ops[..] else {
+            return None;
+        };
+        let (one, last) = (&self.module.ops[one], &self.module.ops[last]);
+        let (by, _) = binary(one.name.strip_prefix("stablehlo.")?)?;
+        let commutes = matches!(
+            by,
+            Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
+        );
+        let mut operands = one.operands.clone();
+        operands.sort_unstable();
+        (commutes && operands == block.args && last.operands == one.results).then_some(by)
+    }
+
+    /// Which devices do `op` among each other, in as large groups.
+    fn groups(&self, op: OpId, name: &str) -> Result<Vec<Vec<u32>>, Error> {
+        let is_set = |name: &str| match self.attr(op, name).map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Integer { value, .. }) => *value > 0,
+            Some(Attr::Bool(set)) => *set,
+            Some(Attr::Unit) => true,
+            _ => false,
+        };
+        let all = || vec![(0..self.partitions).collect()];
+        if !is_set("channel_id") {
+            // Among replicas, of which there is one.
+            return Ok((0..self.partitions).map(|device| vec![device]).collect());
+        }
+        if !is_set("use_global_device_ids") && !matches!(name, "all_to_all" | "collective_permute") {
+            // Among all devices of these replicas.
+            return Ok(all());
+        }
+        let groups = match self.value(op, "replica_groups")? {
+            Attr::Dict(fields) => self.meshes.groups(&self.module, fields, self.partitions)?,
+            Attr::Dense(dense) => {
+                let rows = match &self.module.types[dense.ty] {
+                    Type::Tensor { dims, .. } => dims.first().copied().flatten().unwrap_or(0) as usize,
+                    _ => 0,
+                };
+                let ids = self.integers(op, "replica_groups")?;
+                if rows == 0 {
+                    return Ok(all());
+                }
+                // Those of fewer devices are filled up with -1.
+                let row = |row: &[i64]| row.iter().filter(|id| **id != -1).map(|id| u32::try_from(*id).ok()).collect();
+                let groups: Option<Vec<Vec<u32>>> = ids.chunks(ids.len().div_ceil(rows).max(1)).map(row).collect();
+                groups.map_or_else(|| self.unfit(op, "replica_groups"), Ok)?
+            }
+            _ => return self.unfit(op, "replica_groups"),
+        };
+        let mut devices = groups.concat();
+        devices.sort_unstable();
+        if !devices.into_iter().eq(0..self.partitions) {
+            return self.unfit(op, "replica_groups");
+        }
+        if groups.iter().any(|group| group.len() != groups[0].len()) {
+            return Err(Error::unimplemented(format!("stablehlo.{name} among groups of different sizes")));
+        }
+        Ok(groups)
+    }
+
+    fn exchange(&self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
+        if self.replicas != 1 {
+            return Ok(Some(Op::Unknown(format!("stablehlo.{name} among replicas"))));
+        }
+        let reduction = matches!(name, "all_reduce" | "reduce_scatter").then(|| self.combines(op));
+        let Some(by) = reduction.unwrap_or(Some(Binary::Add)) else {
+            return Ok(Some(Op::Unknown(format!("stablehlo.{name} by more than one operation"))));
+        };
+        if name == "collective_permute" {
+            let pairs = self.integers(op, "source_target_pairs")?;
+            let pair = |[from, to]: &[i64; 2]| Some((u32::try_from(*from).ok()?, u32::try_from(*to).ok()?));
+            let pairs: Option<Vec<(u32, u32)>> = pairs.as_chunks().0.iter().map(pair).collect();
+            let once = |mut devices: Vec<u32>| {
+                devices.sort_unstable();
+                devices.windows(2).all(|pair| pair[0] != pair[1]) && devices.last().is_none_or(|id| *id < self.partitions)
+            };
+            let pairs = pairs.filter(|pairs| {
+                let (from, to) = pairs.iter().copied().unzip();
+                once(from) && once(to)
+            });
+            let pairs = pairs.map_or_else(|| self.unfit(op, "source_target_pairs"), Ok)?;
+            if self.is_among_replicas(op) {
+                return Ok(Some(Op::Unknown("stablehlo.collective_permute among replicas".into())));
+            }
+            // Those that no pair joins do not wait for each other.
+            let joined: Vec<[u32; 2]> = pairs.iter().map(|(from, to)| [*from, *to]).collect();
+            let groups = together(self.partitions, joined.iter().map(|pair| &pair[..]));
+            return Ok((ins == outs).then_some(Op::Exchange(Exchange { kind: Kind::Permute(pairs), groups })));
+        }
+        let groups = self.groups(op, name)?;
+        let count = groups.first().map_or(1, |group| group.len() as u64);
+        let rank = ins.first().map_or(0, |shape| shape.dims.len());
+        // Each operand with its extent along `dim` changed.
+        let changed = |dim: usize, to: &dyn Fn(u64) -> Option<u64>| -> Option<Vec<Shape>> {
+            let one = |shape: &Shape| {
+                let mut shape = shape.clone();
+                let size = shape.dims.get_mut(dim)?;
+                *size = to(*size)?;
+                Some(shape)
+            };
+            ins.iter().map(one).collect()
+        };
+        let more = |size: u64| size.checked_mul(count);
+        let part = |size: u64| size.is_multiple_of(count).then(|| size / count);
+        let (kind, want) = match name {
+            "all_reduce" => (Kind::AllReduce(by), Some(ins.to_vec())),
+            "all_gather" => {
+                let dim = self.dim(op, "all_gather_dim", rank)?;
+                (Kind::AllGather { dim }, changed(dim, &more))
+            }
+            "reduce_scatter" => {
+                let dim = self.dim(op, "scatter_dimension", rank)?;
+                (Kind::ReduceScatter { by, dim }, changed(dim, &part))
+            }
+            _ => {
+                let (split, concat) = (self.dim(op, "split_dimension", rank)?, self.dim(op, "concat_dimension", rank)?);
+                if self.integer(op, "split_count")? != count as i64 {
+                    return self.unfit(op, "split_count");
+                }
+                let want = changed(split, &part).and_then(|parts| {
+                    let one = |mut shape: Shape| {
+                        shape.dims[concat] = more(shape.dims[concat])?;
+                        Some(shape)
+                    };
+                    parts.into_iter().map(one).collect()
+                });
+                (Kind::AllToAll { split, concat }, want)
+            }
+        };
+        let fits = !ins.is_empty() && want.as_deref() == Some(outs);
+        Ok(fits.then_some(Op::Exchange(Exchange { kind, groups })))
+    }
+
+    /// Whether `op` is among replicas, and not among the devices of one.
+    fn is_among_replicas(&self, op: OpId) -> bool {
+        let channel = self.attr(op, "channel_id").map(|attr| &self.module.attrs[attr]);
+        self.partitions > 1 && !matches!(channel, Some(Attr::Integer { value, .. }) if *value > 0)
+    }
+
     fn reduce(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
         let (inputs, starts) = ins.split_at(outs.len());
-        let dims = self.dims(op, "dimensions", inputs[0].dims.len())?;
+        // Whichever way it goes over them is as good, so it is one way everywhere: row after row.
+        let mut dims = self.dims(op, "dimensions", inputs[0].dims.len())?;
+        dims.sort_unstable();
         let kept = |shape: &Shape| -> Vec<u64> {
             let kept = shape.dims.iter().enumerate().filter(|(i, _)| !dims.contains(i));
             kept.map(|(_, size)| *size).collect()
@@ -999,6 +1278,14 @@ fn check_calls(program: &Program) -> Result<Vec<usize>, Error> {
                     }
                     bodies.clone()
                 }
+                Op::Manual { body, inputs, outputs } => {
+                    let parts = |shardings: &[Sharding], of: &[&Shape]| -> Result<Vec<Shape>, Error> {
+                        shardings.iter().zip(of).map(|(sharding, shape)| sharding.part(shape)).collect()
+                    };
+                    let (ins, outs) = (parts(inputs, &ins)?, parts(outputs, &outs)?);
+                    fits(*body, &ins.iter().collect::<Vec<_>>(), &outs.iter().collect::<Vec<_>>())?;
+                    vec![*body]
+                }
                 Op::Reduce { body, .. } => {
                     let starts: Vec<Shape> = outs.iter().map(|out| Shape::scalar(out.element)).collect();
                     let starts: Vec<&Shape> = starts.iter().collect();
@@ -1053,6 +1340,10 @@ fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
             let captures: BTreeSet<Value> = match &node.op {
                 Op::While { condition, body } => free[*condition].union(&free[*body]).copied().collect(),
                 Op::Case { bodies } => bodies.iter().flat_map(|body| &free[*body]).copied().collect(),
+                Op::Manual { body, .. } if !free[*body].is_empty() => {
+                    node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
+                    BTreeSet::new()
+                }
                 Op::Reduce { body, .. } if !free[*body].is_empty() => {
                     node.op = Op::Unknown("stablehlo.reduce that uses values from around it".into());
                     BTreeSet::new()
@@ -1086,8 +1377,9 @@ mod tests {
                 let program = Program::read(&crate::fixtures::read(&format!("{name}.{form}")));
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
-                assert_eq!(unknown.is_empty(), *name != "manual", "{name}.{form}: {unknown:?}");
+                // Without Shardy's own operations, what each device does is hidden in calls that nothing here knows.
                 let split = matches!(*name, "manual" | "sharded");
+                assert_eq!(unknown.is_empty(), !split || form != "1.9.0.plain.mlirbc", "{name}.{form}: {unknown:?}");
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }
         }

@@ -20,8 +20,23 @@ enum Part {
 /// A random step of ranks that agree.
 struct Step {
     groups: Vec<Group>,
+    permutations: Vec<Vec<usize>>,
     parts: Vec<Part>,
     ranks: usize,
+}
+
+/// Whom each of `ranks` ranks gets from, some of them from none.
+fn permutation(random: &mut Random, ranks: usize) -> Vec<usize> {
+    let mut from: Vec<usize> = (0..ranks).collect();
+    for i in 0..ranks {
+        from.swap(i, random.below(ranks));
+    }
+    for from in &mut from {
+        if random.below(4) == 0 {
+            *from = ranks;
+        }
+    }
+    from
 }
 
 impl Step {
@@ -44,8 +59,14 @@ impl Step {
                 });
             }
         }
+        // Two for each group.
+        let two = groups.iter().chain(&groups);
+        let permutations = two
+            .map(|group| permutation(random, group.ranks.len()))
+            .collect();
         let mut step = Self {
             groups,
+            permutations,
             parts: Vec::new(),
             ranks,
         };
@@ -111,8 +132,9 @@ impl Step {
                     Kind::AllGather,
                     Kind::ReduceScatter(reduction),
                     Kind::AllToAll,
+                    Kind::Permute(group + random.below(2) * self.groups.len()),
                 ];
-                let kind = kinds[random.below(4)];
+                let kind = kinds[random.below(5)];
                 let (element, count) = (random.below(2) as u32, 1 + random.below(2) as u64);
                 let what = Collective {
                     group,
@@ -134,7 +156,7 @@ impl Step {
             let groups: Vec<Group> = self.groups.iter().filter(mine).cloned().collect();
             let mut schedule = Schedule {
                 groups,
-                events: Vec::new(),
+                ..Schedule::default()
             };
             self.project(&self.parts, &mut Vec::new(), &mut schedule);
             schedule
@@ -161,8 +183,19 @@ impl Step {
             match part {
                 Part::Collective(number, _, what) => {
                     numbers.push((*number, to.events.len()));
-                    to.events
-                        .push(Event::Collective(Collective { group, ..*what }));
+                    let kind = match what.kind {
+                        // Each rank has numbers of its own for them.
+                        Kind::Permute(from) => {
+                            to.permutations.push(self.permutations[from].clone());
+                            Kind::Permute(to.permutations.len() - 1)
+                        }
+                        kind => kind,
+                    };
+                    to.events.push(Event::Collective(Collective {
+                        group,
+                        kind,
+                        ..*what
+                    }));
                 }
                 Part::Loop(_, turns, body) => {
                     let begin = to.events.len();
@@ -255,26 +288,33 @@ fn run(schedules: &[Schedule], random: &mut Random) -> bool {
     // Loops that go on by chance end by chance, long before this many collectives.
     for _ in 0..100_000 {
         let at = |rank: usize| match schedules[rank].events.get(ranks[rank].at) {
-            Some(&Event::Collective(what)) => Some((
-                &schedules[rank].groups[what.group],
-                Collective { group: 0, ..what },
-            )),
+            Some(&Event::Collective(what)) => {
+                let group = &schedules[rank].groups[what.group];
+                let (kind, from) = match what.kind {
+                    Kind::Permute(from) => {
+                        (Kind::Permute(0), &schedules[rank].permutations[from][..])
+                    }
+                    kind => (kind, &[][..]),
+                };
+                let what = Collective {
+                    group: 0,
+                    kind,
+                    ..what
+                };
+                Some((group, from, what))
+            }
             _ => None,
         };
         let ready: Vec<usize> = (0..schedules.len())
             .filter(|&rank| {
-                at(rank).is_some_and(|(group, what)| {
-                    group
-                        .ranks
-                        .iter()
-                        .all(|&other| at(other) == Some((group, what)))
-                })
+                at(rank)
+                    .is_some_and(|mine| mine.0.ranks.iter().all(|&other| at(other) == Some(mine)))
             })
             .collect();
         if ready.is_empty() {
             return (0..schedules.len()).all(|rank| at(rank).is_none());
         }
-        let (group, what) = at(ready[random.below(ready.len())]).unwrap();
+        let (group, _, what) = at(ready[random.below(ready.len())]).unwrap();
         let word = random.below(2);
         for &rank in &group.ranks {
             let same = matches!(what.kind, Kind::AllReduce(_));
@@ -290,7 +330,11 @@ fn run(schedules: &[Schedule], random: &mut Random) -> bool {
 /// One change to one rank's schedule.
 fn change(schedules: &mut [Schedule], random: &mut Random) {
     let rank = random.below(schedules.len());
-    let Schedule { groups, events } = &mut schedules[rank];
+    let Schedule {
+        groups,
+        permutations,
+        events,
+    } = &mut schedules[rank];
     let (count, last) = (events.len(), groups.len());
     if count == 0 {
         let what = Collective {
@@ -304,7 +348,16 @@ fn change(schedules: &mut [Schedule], random: &mut Random) {
         return;
     }
     let event = random.below(count);
-    match (random.below(6), &mut events[event]) {
+    match (random.below(7), &mut events[event]) {
+        (6, _) if !permutations.is_empty() => {
+            let count_of = permutations.len();
+            let from = &mut permutations[random.below(count_of)];
+            let (one, other) = (random.below(from.len()), random.below(from.len()));
+            match random.below(2) {
+                0 => from.swap(one, other),
+                _ => from[one] = other,
+            }
+        }
         (0, _) if event + 1 < count => events.swap(event, event + 1),
         (1, _) => drop(events.remove(event)),
         (2, &mut copied) => events.insert(event, copied),
@@ -385,6 +438,7 @@ fn all_reduce(group: usize) -> Event {
 fn the_answer_says_who_waits_for_whom() {
     let pair = |events: &[Event]| Schedule {
         groups: vec![group(1, &[0, 1]), group(2, &[0, 1])],
+        permutations: Vec::new(),
         events: events.to_vec(),
     };
     // One goes first here and the other there. Each rank waits for the other.
@@ -426,6 +480,7 @@ fn the_answer_says_who_waits_for_whom() {
                 group(rank as u64, &with_next),
                 group((rank as u64 + 2) % 3, &with_last),
             ],
+            permutations: Vec::new(),
             events: vec![all_reduce(0), all_reduce(1)],
         }
     };
@@ -525,6 +580,7 @@ fn the_answer_says_who_waits_for_whom() {
     // Groups that no communicator can be, and a rank in one it is not of.
     let alone = |ranks: &[usize]| Schedule {
         groups: vec![group(1, ranks)],
+        permutations: Vec::new(),
         events: vec![all_reduce(0)],
     };
     for ranks in [&[0, 0][..], &[0, 2], &[1], &[]] {
@@ -566,6 +622,7 @@ fn the_answer_says_who_waits_for_whom() {
                 group(rank as u64 / 2, &[rank / 2 * 2, rank / 2 * 2 + 1]),
                 group(2 + rank as u64 % 2, &[rank % 2, rank % 2 + 2]),
             ],
+            permutations: Vec::new(),
             events: vec![
                 Event::Begin(Turns::Count(turns[rank])),
                 all_reduce(0),
@@ -591,13 +648,76 @@ fn the_answer_says_who_waits_for_whom() {
     let own = [Event::Begin(Turns::Count(2)), all_reduce(1), Event::End];
     let shared = Schedule {
         groups: vec![group(1, &[0, 1])],
+        permutations: Vec::new(),
         events: turn.to_vec(),
     };
     let more = Schedule {
         groups: vec![group(1, &[0, 1]), group(2, &[1])],
+        permutations: Vec::new(),
         events: [own, turn].concat(),
     };
     assert_eq!(agree(&[shared, more]), Ok(()));
+}
+
+/// Ranks have to mean the same givers and takers, and what they mean has to be a permutation, or part of one.
+#[test]
+fn ranks_agree_on_who_gets_from_whom() {
+    let permute = |permutations: &[&[usize]], number: usize| Schedule {
+        groups: vec![group(1, &[0, 1, 2])],
+        permutations: permutations.iter().map(|from| from.to_vec()).collect(),
+        events: vec![Event::Collective(Collective {
+            group: 0,
+            kind: Kind::Permute(number),
+            element: 3,
+            count: 1,
+            joined: false,
+        })],
+    };
+    let ranks = |one: Schedule, last: Schedule| agree(&[one.clone(), one, last]);
+    // A ring; one that gives and gets nothing beside one that gives itself; each by another number.
+    for from in [[2, 0, 1], [3, 0, 2], [3, 3, 3]] {
+        assert_eq!(
+            ranks(permute(&[&from], 0), permute(&[&[0, 1, 2], &from], 1)),
+            Ok(())
+        );
+    }
+    let stuck = Err(Stuck {
+        rank: 0,
+        event: 0,
+        other: 2,
+        at: 0,
+    });
+    for other in [[1, 2, 0], [3, 0, 1], [2, 0, 3]] {
+        assert_eq!(
+            ranks(permute(&[&[2, 0, 1]], 0), permute(&[&other], 0)),
+            stuck
+        );
+    }
+    let mut gather = permute(&[&[2, 0, 1]], 0);
+    gather.events = vec![Event::Collective(Collective {
+        group: 0,
+        kind: Kind::AllGather,
+        element: 3,
+        count: 1,
+        joined: false,
+    })];
+    assert_eq!(ranks(permute(&[&[2, 0, 1]], 0), gather), stuck);
+    // Too few or too many, one that gives twice, a rank there is none of, and a number there is none of.
+    let wrong: [(&[usize], usize); 5] = [
+        (&[1, 0], 0),
+        (&[1, 0, 2, 3], 0),
+        (&[1, 1, 2], 0),
+        (&[4, 0, 1], 0),
+        (&[2, 0, 1], 1),
+    ];
+    for (from, number) in wrong {
+        let malformed = Err(Malformed { rank: 0, event: 0 });
+        assert_eq!(
+            ranks(permute(&[from], number), permute(&[from], number)),
+            malformed,
+            "{from:?}"
+        );
+    }
 }
 
 #[test]

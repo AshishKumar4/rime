@@ -1,4 +1,4 @@
-use rime_graph::{Collective, Event, Group, Kind, Schedule, Turns, last_writer};
+use rime_graph::{Collective, Event, Kind, Schedule, Turns, last_writer};
 
 use crate::graph::StepPlan;
 use crate::step::{Action, Frame, Slot, Until};
@@ -38,15 +38,26 @@ impl Writer<'_> {
         let mut loops = plan.loops.iter();
         for (op, node) in frame.nodes.iter().enumerate() {
             match &node.action {
-                Action::Collective { among, kind, pairs } => {
+                Action::Collective {
+                    among,
+                    kind,
+                    from,
+                    pairs,
+                } => {
                     firsts[op] = Some(self.schedule.events.len());
-                    let group = self.group(among.group().clone());
+                    let group = add(&mut self.schedule.groups, among.group());
+                    let kind = match kind {
+                        Kind::Permute(_) => {
+                            Kind::Permute(add(&mut self.schedule.permutations, from))
+                        }
+                        kind => *kind,
+                    };
                     for (i, pair) in pairs.iter().enumerate() {
                         // As the step has them. What NCCL is asked for may be alike where these are not.
                         let from = pair.shape;
                         self.schedule.events.push(Event::Collective(Collective {
                             group,
-                            kind: *kind,
+                            kind,
                             element: from.dtype as u32,
                             count: from.checked_numel().expect("its bytes were counted"),
                             joined: i > 0,
@@ -82,17 +93,6 @@ impl Writer<'_> {
         Ok(firsts)
     }
 
-    fn group(&mut self, group: Group) -> usize {
-        let groups = &mut self.schedule.groups;
-        groups
-            .iter()
-            .position(|known| *known == group)
-            .unwrap_or_else(|| {
-                groups.push(group);
-                groups.len() - 1
-            })
-    }
-
     /// The event that wrote the word in `flag` last before operation `before`, if that is an all-reduce whose
     /// result is that word.
     fn all_reduce(
@@ -126,4 +126,13 @@ impl Writer<'_> {
         });
         event.ok_or(RuntimeError::OwnWord)
     }
+}
+
+/// The place of `item` in `known`, at whose end it is put where it is not there yet.
+fn add<T: Clone + PartialEq>(known: &mut Vec<T>, item: &T) -> usize {
+    let found = known.iter().position(|known| known == item);
+    found.unwrap_or_else(|| {
+        known.push(item.clone());
+        known.len() - 1
+    })
 }

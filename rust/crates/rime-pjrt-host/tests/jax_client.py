@@ -71,6 +71,10 @@ same(lambda x: lax.scan(lambda c, row: (c + row, c * row), jnp.zeros(7), x), x)
 same(lambda x, i: lax.switch(i, [lambda: x.sum(), lambda: x.max(), lambda: x[0, 0]]), x, 1)
 same(lambda x: lax.cond(x.sum() > 0, lambda: x * 2, lambda: x - 1), x)
 same(lambda x, i: lax.dynamic_update_slice(x, lax.dynamic_slice(x, (i, 1), (2, 3)) * 2, (0, i)), x, 2)
+some = np.array([[2, 0, -1], [1, 9, 2]])
+same(lambda x, i: (x[i], x[:, i], x[i, i], jnp.take(x, i, axis=0, mode="clip")), x, some)
+same(lambda x: jnp.take_along_axis(x, (x * 9).astype(jnp.int32) % 7, 1), x)
+same(jax.vmap(lambda x, i: (x[i], lax.dynamic_slice(x, (i,), (2,)))), x, np.array([0, 6, 3, 9, 1], np.uint8))
 
 shapes = [(16, 8), (16, 8), (16, 16), (16, 32), (32, 16)]
 weights = [normal(10 + i, *shape) / 4 for i, shape in enumerate(shapes)]

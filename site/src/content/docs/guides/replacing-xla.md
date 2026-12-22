@@ -28,8 +28,14 @@ Rime is built in six concrete stages. Each stage retires a layer of Python or he
 - `rime-xla` (`librime_xla.a`): static C ABI library linked directly inside XLA:GPU after SPMD partitioning and collective scheduling.
 - Reads `stablehlo.composite` regions alongside surrounding HLO, negotiates layouts across boundaries, runs Stages 1 through 4 in process, and emits native `CustomKernelThunk` entries directly into XLA's `ThunkSequence`, retiring Python JAXpr fusion and Pallas-GPU glue.
 
-## Stage 6: Standalone verified GPU compiler replacing XLA (Planned)
+## Stage 6: Standalone verified GPU compiler replacing XLA (In progress)
 
-- Whole-module StableHLO and framework-agnostic graph frontend (JAX, PyTorch, standalone Rust/Python IR).
+On `main`:
+
+- `rime-pjrt-cuda`: a PJRT plugin on which JAX compiles and runs whole programs. Rime's own kernels, loops generated and audited for the rest, control flow and the collectives of `shard_map` become one CUDA graph, whose order and memory `rime-graph` plans and checks. It has run on an emulated B200 only, and its collectives only on a stand-in for NCCL.
+
+Planned:
+
+- A partitioner for programs that only say how their tensors are sharded, scatter, sort, and other frontends than JAX.
 - Verified global layout negotiation, collective communication scheduling (NCCL/NVSHMEM overlap), static buffer/rematerialization memory planning, and a minimal native CUDA/PTX host runtime with zero XLA dependency.
 - Standalone CLI (`rime compile`, `rime explain`, `rime verify`) with deterministic JSON output for both human engineers and AI agents.

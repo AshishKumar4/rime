@@ -263,12 +263,24 @@ fn a_program_runs_and_everything_it_gave_is_let_go_of() {
         list(args.layouts, args.num_outputs)[0]
     };
     assert_eq!(ask_layout(of_output), "{0}");
+    // SAFETY: the extension after that one is of this type, and the rest as in `ask`.
+    unsafe {
+        let shardings = &*layouts.base.next.cast::<PJRT_Shardings_Extension>();
+        assert_eq!(shardings.base.type_, PJRT_Extension_Type_Shardings);
+        let mut args: PJRT_Shardings_PJRT_Executable_ParameterShardings_Args = std::mem::zeroed();
+        (args.struct_size, args.executable) = (size_of_val(&args), executable);
+        let get = shardings.PJRT_Shardings_PJRT_Executable_ParameterShardings.expect("a function");
+        assert_eq!(outcome(get(&raw mut args)), Ok(()));
+        // The device has all of it, which an empty message says.
+        assert_eq!(list(args.sharding_sizes, args.num_parameters), [0]);
+        assert!(!list(args.shardings, args.num_parameters)[0].is_null());
+    }
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
 
     let assigned = get!(LoadedExecutable_GetDeviceAssignment(PJRT_LoadedExecutable_GetDeviceAssignment_Args {
         executable: loaded,
     }));
-    assert_eq!(list(assigned.serialized_bytes.cast::<u8>(), assigned.serialized_bytes_size), assignment(0));
+    assert_eq!(list(assigned.serialized_bytes.cast::<u8>(), assigned.serialized_bytes_size), assignment(&[0]));
     // SAFETY: it was just given out, and is not used again.
     unsafe {
         assigned.serialized_device_assignment_deleter.expect("a function")(assigned.serialized_device_assignment);
@@ -527,4 +539,15 @@ fn every_code_comes_back() {
         assert_eq!(found, Err((code, "a".into())));
         get!(Event_Destroy(PJRT_Event_Destroy_Args { event }));
     }
+}
+
+/// As XLA writes them down: numbers of fields, and lengths of what is packed.
+#[test]
+fn messages_say_which_device_has_what() {
+    assert_eq!(assignment(&[2, 300]), [8, 1, 16, 2, 26, 3, 10, 1, 2, 26, 4, 10, 2, 172, 2]);
+    // Four devices, of which the first and third have the first half of the rows.
+    let split = Split { counts: vec![2, 1], places: vec![vec![0, 0], vec![1, 0], vec![0, 0], vec![1, 0]] };
+    assert_eq!(sharding(&split), [8, 3, 26, 3, 2, 1, 2, 34, 4, 0, 2, 1, 3, 48, 1]);
+    let split = Split { counts: vec![1, 2], places: vec![vec![0, 1], vec![0, 0]] };
+    assert_eq!(sharding(&split), [8, 3, 26, 2, 1, 2, 34, 2, 1, 0]);
 }
