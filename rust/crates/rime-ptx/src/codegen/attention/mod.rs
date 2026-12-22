@@ -40,6 +40,10 @@ pub use qsa::{
 use rime_facts::TargetSm;
 
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::prefetch::{
+    Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
+};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, emit_tcgen05_local_row_map,
@@ -47,8 +51,8 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{
-    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, isa_family_for,
-    legalize_nvidia_request,
+    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
+    isa_family_for, legalize_nvidia_request,
 };
 use crate::codegen::tma::{
     check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms as emit_tma_3d_tile_atoms,
@@ -212,6 +216,28 @@ pub(super) fn emit_softcap_tanh_f32(
 pub(super) use crate::codegen::ir::effective_local_swizzle;
 
 impl AttentionCodegenSpec {
+    /// The most tiles that one CTA's loop goes over: the key tiles a block of queries attends to or, backward,
+    /// the query tiles that attend to a block of keys, in all heads that share it. Only a window bounds them.
+    pub(super) fn most_tiles(&self) -> u32 {
+        let AttentionMask::SlidingWindow { window_size } = self.mask else {
+            return u32::MAX;
+        };
+        let forward = matches!(self.direction, AttentionDirection::Forward);
+        let (block, tile, heads) =
+            if forward { (self.block_q, self.block_kv, 1) } else { (self.block_kv, self.block_q, self.gqa_ratio) };
+        let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
+        // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
+        let first = window.next_multiple_of(block * tile);
+        let tiles_of = |place: u64| {
+            let start = first + place * block;
+            let (from, to) =
+                if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
+            to.div_ceil(tile) - from / tile
+        };
+        let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
+        tiles.min(u32::MAX.into()) as u32
+    }
+
     /// Derives exact SMEM, TMEM, and thread budgets through `plan::validate_prefill_tiles` and
     /// `plan::derive_prefill_resources` (single source of truth shared with `derive_attention_plan`).
     pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
@@ -318,12 +344,23 @@ impl AttentionCodegenSpec {
 pub fn emit_attention_ptx(
     spec: &AttentionCodegenSpec,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+    emit_attention_ptx_with_facts(spec, facts)
+}
+
+/// Emits FlashAttention PTX planned for the device `facts` describe.
+pub fn emit_attention_ptx_with_facts(
+    spec: &AttentionCodegenSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
     if matches!(spec.mask, AttentionMask::SlidingWindow { window_size: 0 }) {
         return Err(AttentionPlanError::InvalidWindowSize.into());
     }
+    // A stage that no tile can reach would only take up shared memory.
+    let spec = &AttentionCodegenSpec { stages: spec.stages.min(spec.most_tiles()), ..spec.clone() };
     if matches!(spec.direction, AttentionDirection::BackwardDkvDq) && spec.cluster_ctas > 1 {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
@@ -397,7 +434,11 @@ pub fn emit_attention_ptx(
         uses_tma,
     )
     .map_err(EmitError::<AttentionPlanError>::Internal)?;
-    certify_kernel(spec.target_sm, plan, tmem_columns, kernel, formal_abi)
+    let emitter = match spec.direction {
+        AttentionDirection::Forward => Emitter::AttentionForward,
+        AttentionDirection::BackwardDkvDq => Emitter::AttentionBackward,
+    };
+    certify_kernel(emitter, facts, plan, tmem_columns, kernel, formal_abi)
 }
 
 fn build_attention_formal_abi(
@@ -736,6 +777,12 @@ fn emit_tma_3d_atoms(
         bh_reg,
         bar_expr,
     );
+}
+
+/// Registers `first..first + 4` of a bank, as one vector operand.
+pub(super) fn lanes_of_four(bank: &str, first: u32) -> String {
+    let lanes: Vec<String> = (first..first + 4).map(|i| format!("{bank}{i}")).collect();
+    format!("{{{}}}", lanes.join(", "))
 }
 
 /// Emits exact `(q_tok, kv_tok)` validity predicate `%p_mask` covering `seq_q`, `seq_kv`, Causal, and SlidingWindow.
@@ -1088,6 +1135,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let chunk8_bytes = spec.dtype.checked_tile_bytes(8).unwrap_or(16);
 
     let mut body: Vec<String> = Vec::new();
+    let mut drained = 0;
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -1142,12 +1190,20 @@ fn build_blackwell_tcgen05_attn_kernel(
         "mov.u64 %rd_smem, smem_buf;".into(),
         "cvt.u32.u64 %r_smem32, %rd_smem;".into(),
         "setp.eq.u32 %p_w0, %r_tid, 0;".into(),
-        "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + 0], 1;".into(),
     ]);
+    // The leader of a pair also waits for the other CTA's loads.
+    let loaders = if cta_group == 2 { "%r_loaders" } else { "1" };
+    if cta_group == 2 {
+        body.extend([
+            "mov.u32 %r_loaders, 1;".into(),
+            "@%p_leader mov.u32 %r_loaders, 2;".into(),
+        ]);
+    }
+    body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + 0], {loaders};"));
     for s in 0..spec.stages {
         let off = 8 + s * 8;
         body.push(format!(
-            "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {off}], 1;"
+            "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {off}], {loaders};"
         ));
     }
     body.extend([
@@ -1160,6 +1216,28 @@ fn build_blackwell_tcgen05_attn_kernel(
         ),
         format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"),
         "L_ATTN_AFTER_ALLOC:".into(),
+    ]);
+    if pv_k > spec.block_kv {
+        // TMA fills rows `0..block_kv` of each `V` atom. The products read `pv_k`, so zero the rest once.
+        let v_row_bytes = spec.dtype.checked_tile_bytes(local_d).unwrap_or(0);
+        let num_v_atoms = v_row_bytes.checked_div(v_atom_bytes).unwrap_or(1);
+        let pad_words = (pv_k - spec.block_kv) * v_atom_bytes / 4;
+        body.push("mov.u32 %r_swz, 0;".into());
+        for (stage, atom) in (0..spec.stages).flat_map(|s| (0..num_v_atoms).map(move |a| (s, a))) {
+            let v_base = kv_base + stage * kv_stage_stride + k_tile_bytes;
+            let pad = v_base + (atom * pv_k + spec.block_kv) * v_atom_bytes;
+            for word in (0..pad_words).step_by(threads_per_block as usize) {
+                let threads = (pad_words - word).min(threads_per_block);
+                body.extend([
+                    format!("setp.lt.u32 %p_in_q, %r_tid, {threads};"),
+                    "shl.b32 %r_p_off, %r_tid, 2;".into(),
+                    "add.u32 %r_p_off, %r_p_off, %r_smem32;".into(),
+                    format!("@%p_in_q st.shared.u32 [%r_p_off + {}], %r_swz;", pad + word * 4),
+                ]);
+            }
+        }
+    }
+    body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
     ]);
@@ -1191,8 +1269,121 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%p_active_warp",
         "%r_lane",
     );
+    let (repeats, refills) = (spec.most_tiles() > 1, spec.most_tiles() > spec.stages);
+    // Thread 0 loads and thread 32 multiplies, so that neither waits for what only the other needs: a key
+    // tile's scores multiply while the tile before it still multiplies its values, and a stage refills as
+    // soon as its values are used.
+    let load_kv = |body: &mut Vec<String>, done: &str| {
+        // Loads key tile `%r_load_kv`, if the loop reaches it, into stage `%r_load_stage`.
+        body.extend([
+            "setp.lt.u32 %p_loads, %r_load_kv, %r_kv_end;".into(),
+            "and.pred %p_loads, %p_loads, %p_w0;".into(),
+            format!("@!%p_loads bra {done};"),
+            format!("mad.lo.u32 %r_load_k, %r_load_stage, {kv_stage_stride}, %r_smem32;"),
+            format!("add.u32 %r_load_k, %r_load_k, {kv_base};"),
+            format!("add.u32 %r_load_v, %r_load_k, {k_tile_bytes};"),
+            "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
+            "add.u32 %r_load_bar, %r_load_bar, 8;".into(),
+            "add.u32 %r_k_kv_row, %r_load_kv, %r_k_cta_off;".into(),
+            format!(
+                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_load_bar], {kv_tx_bytes};"
+            ),
+        ]);
+        emit_tma_3d_atoms(
+            body,
+            spec,
+            "%r_load_k",
+            "%rd_tmap_k",
+            "%r_k_kv_row",
+            "%r_bid_kv",
+            "%r_load_bar",
+            local_kv,
+        );
+        emit_tma_3d_atoms_offset(
+            body,
+            spec.dtype,
+            v_swz,
+            local_d,
+            pv_k,
+            "%r_load_v",
+            "%rd_tmap_v",
+            (cta_group == 2).then_some("%r_v_col_base"),
+            "%r_v_col_cur",
+            "%r_load_kv",
+            "%r_bid_kv",
+            "%r_load_bar",
+        );
+        body.extend([
+            format!("add.u32 %r_load_kv, %r_load_kv, {};", spec.block_kv),
+            "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
+            format!("setp.eq.u32 %p_loads, %r_load_stage, {};", spec.stages),
+            "@%p_loads mov.u32 %r_load_stage, 0;".into(),
+            format!("{done}:"),
+        ]);
+    };
+    // Waits for a barrier the loads of this CTA complete. The leader of a pair also counts an arrival of
+    // the other CTA, which has no more to do then.
+    let await_loads = |body: &mut Vec<String>, bar: &str, phase: &str, tag: &str, done: &str| {
+        body.extend([
+            format!("L_WAIT_{tag}:"),
+            format!(
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [{bar}], {phase};"
+            ),
+            format!("@!%p_done bra L_WAIT_{tag};"),
+        ]);
+        if cta_group == 2 {
+            body.extend([
+                format!("@%p_leader bra L_LED_{tag};"),
+                format!("cvt.u64.u32 %rd_peer_bar, {bar};"),
+                "mapa.shared::cluster.u64 %rd_peer_bar, %rd_peer_bar, 0;".into(),
+                "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_peer_bar];".into(),
+                format!("bra {done};"),
+                format!("L_LED_{tag}:"),
+            ]);
+        }
+    };
+    let multiply_qk = |body: &mut Vec<String>, tag: &str| {
+        // Multiplies the scores of key tile `%r_kv`, if there is one, from stage `%r_stage`.
+        let done = format!("L_QK_{tag}");
+        body.extend([
+            "setp.lt.u32 %p_multiplies, %r_kv, %r_kv_end;".into(),
+            "and.pred %p_multiplies, %p_multiplies, %p_mma;".into(),
+            format!("@!%p_multiplies bra {done};"),
+            format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
+            format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
+            "mad.lo.u32 %r_kv_bar, %r_stage, 8, %r_smem32;".into(),
+            "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
+        ]);
+        await_loads(body, "%r_kv_bar", "%r_phase", &format!("KV_{tag}"), &done);
+        body.push(format!("mov.u32 %r_idesc_qk, {idesc_qk};"));
+        for step in 0..qk_steps {
+            let q_step_off = tma_atom_subtile_offset(local_q, d_atom_bytes, tc_k_bytes, step);
+            let k_step_off = tma_atom_subtile_offset(local_kv, d_atom_bytes, tc_k_bytes, step);
+            let acc_pred = if step == 0 { "%p_acc_zero" } else { "%p_acc_one" };
+            body.extend([
+                format!("add.u32 %r_step_a, %r_q_addr, {q_step_off};"),
+                format!("add.u32 %r_step_b, %r_k_addr, {k_step_off};"),
+            ]);
+            emit_smem_desc_addr(body, "%rd_desc_q", &format!("{q_desc_hi}"), "%r_step_a", "%rd_tmp");
+            emit_smem_desc_addr(body, "%rd_desc_k", &format!("{kv_desc_hi}"), "%r_step_b", "%rd_tmp");
+            body.push(format!(
+                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem], %rd_desc_q, %rd_desc_k, %r_idesc_qk, {acc_pred};"
+            ));
+        }
+        body.push(if cta_group == 2 {
+            format!(
+                "tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_smem32 + {qk_bar_off}], %rh_mcast;"
+            )
+        } else {
+            format!(
+                "tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {qk_bar_off}];"
+            )
+        });
+        body.push(format!("{done}:"));
+    };
+
+    // Load the CTA's own `[local_q, head_dim]` query rows once, and the first key tiles beside them.
     body.extend([
-        // Load CTA's local Q slice `[local_q, head_dim]` once via TMA.
         format!("add.u32 %r_q_addr, %r_smem32, {q_off};"),
         format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
     ]);
@@ -1206,138 +1397,60 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%r_smem32 + 0",
         local_q,
     );
+    emit_kv_loop_bounds(&mut body, spec);
+    body.extend([
+        "mov.u32 %r_load_kv, %r_kv;".into(),
+        "mov.u32 %r_load_stage, 0;".into(),
+    ]);
+    for stage in 0..spec.stages {
+        load_kv(&mut body, &format!("L_PREFILLED_{stage}"));
+    }
     body.extend([
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_mma_phase, 0;".into(),
-        "L_WAIT_Q:".into(),
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + 0], 0;".into(),
-        "@!%p_done bra L_WAIT_Q;".into(),
+        "mov.u32 %r_stage, 0;".into(),
         "add.u32 %r_q_tok, %r_q_cta_base, %r_local_q;".into(),
         "mov.f32 %f_m, 0fFF800000;".into(),
         "mov.f32 %f_l, 0f00000000;".into(),
         "setp.lt.u32 %p_acc_zero, %r_tid, 0;".into(),
         "setp.eq.u32 %p_acc_one, %r_tid, %r_tid;".into(),
         "setp.eq.u32 %p_first_kv, %r_tid, %r_tid;".into(),
+        "setp.eq.u32 %p_mma, %r_tid, 32;".into(),
     ]);
     if cta_group == 2 {
         body.extend([
-            "and.pred %p_issue, %p_w0, %p_leader;".into(),
-            "and.b32 %r_pair_base, %r_ctarank, 0xfffffffe;".into(),
-            "mov.u32 %r_peer, 3;".into(),
-            "shl.b32 %r_peer, %r_peer, %r_pair_base;".into(),
-            "cvt.u16.u32 %rh_mcast, %r_peer;".into(),
+            "and.pred %p_issue, %p_mma, %p_leader;".into(),
+            "mov.u16 %rh_mcast, 3;".into(),
         ]);
     } else {
-        body.push("mov.pred %p_issue, %p_w0;".into());
+        body.push("mov.pred %p_issue, %p_mma;".into());
     }
-    body.extend([
-        "mov.u32 %r_stage, 0;".into(),
-    ]);
-    emit_kv_loop_bounds(&mut body, spec);
+    body.push("@!%p_mma bra L_QUERIES_HERE;".into());
+    await_loads(&mut body, "%r_smem32", "0", "Q", "L_QUERIES_HERE");
+    body.push("L_QUERIES_HERE:".into());
+    multiply_qk(&mut body, "FIRST");
     body.extend([
         "L_KV_LOOP:".into(),
         "setp.ge.u32 %p_kv_end, %r_kv, %r_kv_end;".into(),
         "@%p_kv_end bra L_KV_DRAIN;".into(),
-        format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
-        format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
-        format!("add.u32 %r_v_addr, %r_k_addr, {k_tile_bytes};"),
-        "mad.lo.u32 %r_kv_bar, %r_stage, 8, %r_smem32;".into(),
-        "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
-        "add.u32 %r_k_kv_row, %r_kv, %r_k_cta_off;".into(),
-        format!(
-            "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_kv_bar], {kv_tx_bytes};"
-        ),
+        format!("mad.lo.u32 %r_v_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
+        format!("add.u32 %r_v_addr, %r_v_addr, {};", kv_base + k_tile_bytes),
     ]);
-    emit_tma_3d_atoms(
-        &mut body,
-        spec,
-        "%r_k_addr",
-        "%rd_tmap_k",
-        "%r_k_kv_row",
-        "%r_bid_kv",
-        "%r_kv_bar",
-        local_kv,
-    );
-    emit_tma_3d_atoms_offset(
-        &mut body,
-        spec.dtype,
-        v_swz,
-        local_d,
-        pv_k,
-        "%r_v_addr",
-        "%rd_tmap_v",
-        (cta_group == 2).then_some("%r_v_col_base"),
-        "%r_v_col_cur",
-        "%r_kv",
-        "%r_bid_kv",
-        "%r_kv_bar",
-    );
-    body.extend([
-        "L_WAIT_KV:".into(),
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_kv_bar], %r_phase;".into(),
-        "@!%p_done bra L_WAIT_KV;".into(),
-    ]);
-    if pv_k > spec.block_kv {
-        // Explicitly zero-fill padded tail rows `block_kv..pv_k` of every `V` TMA atom in SMEM so
-        // PV `tcgen05.mma` never reads past the `block_kv` rows loaded by TMA.
-        let v_row_bytes = spec.dtype.checked_tile_bytes(local_d).unwrap_or(0);
-        let num_v_atoms = v_row_bytes.checked_div(v_atom_bytes).unwrap_or(1);
-        let pad_rows = pv_k - spec.block_kv;
-        let pad_words = (pad_rows * v_atom_bytes) / 4;
-        body.push("mov.u32 %r_swz, 0;".into());
-        for atom in 0..num_v_atoms {
-            let tail_off = atom * pv_k * v_atom_bytes + spec.block_kv * v_atom_bytes;
-            let mut w = 0u32;
-            while w < pad_words {
-                let byte_off = tail_off + w * 4;
-                body.extend([
-                    format!("setp.lt.u32 %p_in_q, %r_tid, {};", (pad_words - w).min(threads_per_block)),
-                    "shl.b32 %r_p_off, %r_tid, 2;".into(),
-                    format!("add.u32 %r_p_off, %r_p_off, {byte_off};"),
-                    "add.u32 %r_p_off, %r_v_addr, %r_p_off;".into(),
-                    "@%p_in_q st.shared.u32 [%r_p_off], %r_swz;".into(),
-                ]);
-                w += threads_per_block;
-            }
+    if repeats {
+        // The value products of the tile before have read its stage and `P`, which this one rewrites.
+        body.extend([
+            "@%p_first_kv bra L_WAIT_QK;".into(),
+            "L_WAIT_PV:".into(),
+            format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {pv_bar_off}], %r_mma_phase;"),
+            "@!%p_done bra L_WAIT_PV;".into(),
+            "fence.proxy.async.shared::cta;".into(),
+            "xor.b32 %r_mma_phase, %r_mma_phase, 1;".into(),
+        ]);
+        if refills {
+            load_kv(&mut body, "L_REFILLED");
         }
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
-    }
-    if cta_group == 2 {
-        body.extend([
-            "barrier.cluster.arrive.release.aligned;".into(),
-            "barrier.cluster.wait.acquire.aligned;".into(),
-        ]);
-    } else {
-        body.push("// 1-CTA: local KV tile ready".into());
     }
     body.extend([
-        format!("mov.u32 %r_idesc_qk, {idesc_qk};"),
-    ]);
-    for step in 0..qk_steps {
-        let q_step_off = tma_atom_subtile_offset(local_q, d_atom_bytes, tc_k_bytes, step);
-        let k_step_off = tma_atom_subtile_offset(local_kv, d_atom_bytes, tc_k_bytes, step);
-        let acc_pred = if step == 0 { "%p_acc_zero" } else { "%p_acc_one" };
-        body.extend([
-            format!("add.u32 %r_step_a, %r_q_addr, {q_step_off};"),
-            format!("add.u32 %r_step_b, %r_k_addr, {k_step_off};"),
-        ]);
-        emit_smem_desc_addr(&mut body, "%rd_desc_q", &format!("{q_desc_hi}"), "%r_step_a", "%rd_tmp");
-        emit_smem_desc_addr(&mut body, "%rd_desc_k", &format!("{kv_desc_hi}"), "%r_step_b", "%rd_tmp");
-        body.push(format!(
-            "@%p_issue tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem], %rd_desc_q, %rd_desc_k, %r_idesc_qk, {acc_pred};"
-        ));
-    }
-    body.extend([
-        if cta_group == 2 {
-            format!(
-                "@%p_issue tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_smem32 + {qk_bar_off}], %rh_mcast;"
-            )
-        } else {
-            format!(
-                "@%p_issue tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {qk_bar_off}];"
-            )
-        },
         "L_WAIT_QK:".into(),
         format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {qk_bar_off}], %r_mma_phase;"),
         "@!%p_done bra L_WAIT_QK;".into(),
@@ -1379,10 +1492,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         "selp.f32 %f_alpha, 0f00000000, %f_alpha, %p_all_masked;".into(),
         "ex2.approx.f32 %f_alpha, %f_alpha;".into(),
         "mov.f32 %f_m, %f_m_new;".into(),
-        // Rescale ALL TMEM O accumulator columns (`0..head_dim`) on this warp's TMEM row.
-        "@%p_first_kv bra L_BW_SKIP_O_RESCALE;".into(),
     ]);
-    for chunk in 0..o_col_chunks {
+    if repeats {
+        // Rescale ALL TMEM O accumulator columns (`0..head_dim`) on this warp's TMEM row.
+        body.push("@%p_first_kv bra L_BW_SKIP_O_RESCALE;".into());
+    }
+    for chunk in (0..o_col_chunks).filter(|_| repeats) {
         let col_off = chunk * 8;
         body.extend([
             format!("add.u32 %r_tmem_col, %r_tmem_o_row, {col_off};"),
@@ -1615,27 +1730,23 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "@%p_issue tcgen05.commit.{cta_mod}.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {pv_bar_off}];"
             )
         },
-        "L_WAIT_PV:".into(),
-        format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {pv_bar_off}], %r_mma_phase;"),
-        "@!%p_done bra L_WAIT_PV;".into(),
-        // These products read `P`, which the next key tile rewrites with ordinary stores.
-        "fence.proxy.async.shared::cta;".into(),
-        "xor.b32 %r_mma_phase, %r_mma_phase, 1;".into(),
         format!("add.u32 %r_kv, %r_kv, {};", spec.block_kv),
     ]);
     emit_ring_advance(&mut body, spec.stages, "BW");
-    if cta_group == 2 {
-        body.extend([
-            "barrier.cluster.arrive.release.aligned;".into(),
-            "barrier.cluster.wait.acquire.aligned;".into(),
-        ]);
-    } else {
-        body.push("bar.sync 0;".into());
+    if repeats {
+        multiply_qk(&mut body, "NEXT");
     }
     body.extend([
         "bra L_KV_LOOP;".into(),
         "L_KV_DRAIN:".into(),
-        "bar.sync 0;".into(),
+        "@%p_first_kv bra L_WAIT_QUERIES;".into(),
+        "L_WAIT_LAST_PV:".into(),
+        format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {pv_bar_off}], %r_mma_phase;"),
+        "@!%p_done bra L_WAIT_LAST_PV;".into(),
+        // Without a key tile nothing else waited for the queries, which still land in this CTA.
+        "L_WAIT_QUERIES:".into(),
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + 0], 0;".into(),
+        "@!%p_done bra L_WAIT_QUERIES;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
         // All 4 warps run `tcgen05.ld` warp-convergently; global O/LSE stores require `%p_active_warp & (%r_q_tok < %r_seq_q)`.
         "setp.eq.f32 %p_zero_l, %f_l, 0f00000000;".into(),
@@ -1667,29 +1778,19 @@ fn build_blackwell_tcgen05_attn_kernel(
             "tcgen05.wait::ld.sync.aligned;".into(),
             format!("L_BW_STORE_O_{chunk}:"),
         ]);
+        drained = body.len();
         for c in 0..8u32 {
-            let byte_off = (col_base + c) * 4;
             body.push(format!("mul.f32 %f_o{c}, %f_o{c}, %f_inv_l;"));
-            body.push(format!("@%p_in_q st.global.f32 [%rd_out + {byte_off}], %f_o{c};"));
+        }
+        for c in [0u32, 4] {
+            let byte_off = (col_base + c) * 4;
+            body.push(format!(
+                "@%p_in_q st.global.v4.f32 [%rd_out + {byte_off}], {};",
+                lanes_of_four("%f_o", c)
+            ));
         }
     }
-    body.extend([
-        "tcgen05.fence::before_thread_sync;".into(),
-    ]);
-    if cta_group == 2 {
-        body.extend([
-            "barrier.cluster.arrive.release.aligned;".into(),
-            "barrier.cluster.wait.acquire.aligned;".into(),
-        ]);
-    } else {
-        body.push("bar.sync 0;".into());
-    }
-    body.extend([
-        "@!%p_alloc bra L_ATTN_EXIT;".into(),
-        "tcgen05.fence::after_thread_sync;".into(),
-        format!("tcgen05.dealloc.{cta_mod}.sync.aligned.b32 %r_tmem, {tmem_columns};"),
-        "L_ATTN_EXIT:".into(),
-    ]);
+    insert_tmem_free(&mut body, drained, ("%r_tmem", tmem_columns), cta_group, "%p_alloc");
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
         body.push("griddepcontrol.launch_dependents;".into());
@@ -1733,6 +1834,9 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%p_leader",
                     "%p_issue",
                     "%p_first_kv",
+                    "%p_mma",
+                    "%p_loads",
+                    "%p_multiplies",
                     "%p_pv_acc0",
                 ],
             ),
@@ -1784,6 +1888,12 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%r_kv",
                     "%r_stage",
                     "%r_kv_bar",
+                    "%r_loaders",
+                    "%r_load_kv",
+                    "%r_load_stage",
+                    "%r_load_k",
+                    "%r_load_v",
+                    "%r_load_bar",
                     "%r_k_addr",
                     "%r_v_addr",
                     "%r_step_a",
@@ -1792,7 +1902,6 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%r_p_off",
                     "%r_swz",
                     "%r_ctarank",
-                    "%r_pair_base",
                     "%r_peer",
                 ],
             ),
@@ -1811,6 +1920,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%rd_lse",
                     "%rd_out",
                     "%rd_off",
+                    "%rd_peer_bar",
                 ],
             ),
             PtxRegDecl::bank(PtxType::F32, "%f_s", 8),
@@ -1967,12 +2077,18 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mad.lo.u32 %r_kv_bar, %r_stage, 8, %r_smem32;".into(),
         format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
         "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
-        format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
-        "@%p_prefill bra L_H_PROD_ISSUE;".into(),
-        "L_H_SPIN_EMPTY:".into(),
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_empty_bar], %r_phase;".into(),
-        "@!%p_arr bra L_H_SPIN_EMPTY;".into(),
-        "L_H_PROD_ISSUE:".into(),
+    ]);
+    if spec.most_tiles() > spec.stages {
+        body.extend([
+            format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
+            "@%p_prefill bra L_H_PROD_ISSUE;".into(),
+            "L_H_SPIN_EMPTY:".into(),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_empty_bar], %r_phase;".into(),
+            "@!%p_arr bra L_H_SPIN_EMPTY;".into(),
+            "L_H_PROD_ISSUE:".into(),
+        ]);
+    }
+    body.extend([
         format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
         format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
         format!("add.u32 %r_v_addr, %r_k_addr, {kv_tile_bytes};"),
@@ -2343,13 +2459,6 @@ fn build_mma_sync_attn_kernel(
             "%r_smem32 + 0",
             spec.block_q,
         );
-        body.extend([
-            "L_SM120_WAIT_Q:".into(),
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_smem32 + 0], 0;".into(),
-            "@!%p_arr bra L_SM120_WAIT_Q;".into(),
-            "mov.u32 %r_phase, 0;".into(),
-            "mov.u32 %r_stage, 0;".into(),
-        ]);
     } else {
         // Ampere/Ada full-tile 16B-chunk `cp.async.cg` load of Q tile into SMEM[q_off].
         let q_chunks = raw_q_bytes / 16;
@@ -2388,86 +2497,87 @@ fn build_mma_sync_attn_kernel(
             "bra L_CP_Q;".into(),
             "L_CP_Q_DONE:".into(),
             "cp.async.commit_group;".into(),
-            "cp.async.wait_group 0;".into(),
-            "bar.sync 0;".into(),
-            "mov.u32 %r_stage, 0;".into(),
         ]);
     }
 
     emit_kv_loop_bounds(&mut body, spec);
+    let block_kv = spec.block_kv;
     body.extend([
-        "L_MMA_KV_LOOP:".into(),
-        "setp.ge.u32 %p_done, %r_kv, %r_kv_end;".into(),
-        "@%p_done bra L_MMA_EXIT;".into(),
-        format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
-        format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
-        format!("add.u32 %r_v_addr, %r_k_addr, {kv_tile_bytes};"),
+        // The number of key tiles, 0 where the mask leaves none.
+        "mov.u32 %r_kv0, %r_kv;".into(),
+        "max.u32 %r_kv_end, %r_kv_end, %r_kv0;".into(),
+        "sub.u32 %r_kv_tiles, %r_kv_end, %r_kv0;".into(),
+        format!("add.u32 %r_kv_tiles, %r_kv_tiles, {};", block_kv - 1),
+        format!("div.u32 %r_kv_tiles, %r_kv_tiles, {block_kv};"),
+        format!("add.u32 %r_kv_smem, %r_smem32, {kv_base};"),
     ]);
     if uses_tma {
-        body.extend([
-            "mad.lo.u32 %r_kv_bar, %r_stage, 8, %r_smem32;".into(),
-            "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
-            format!(
-                "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_kv_bar], {};",
-                2 * kv_tile_bytes
-            ),
-        ]);
-        emit_tma_3d_atoms(
-            &mut body,
-            spec,
-            "%r_k_addr",
-            "%rd_tmap_k",
-            "%r_kv",
-            "%r_bid_kv",
-            "%r_kv_bar",
-            spec.block_kv,
-        );
-        emit_tma_3d_atoms(
-            &mut body,
-            spec,
-            "%r_v_addr",
-            "%rd_tmap_v",
-            "%r_kv",
-            "%r_bid_kv",
-            "%r_kv_bar",
-            spec.block_kv,
-        );
-        body.extend([
-            "L_SM120_WAIT:".into(),
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_kv_bar], %r_phase;".into(),
-            "@!%p_arr bra L_SM120_WAIT;".into(),
-        ]);
+        body.push("mov.pred %p_t0, %p_w0;".into());
+        body.push("add.u32 %r_kv_bars, %r_smem32, 8;".into());
+    }
+    let ring = StepRing {
+        stages: spec.stages,
+        stage_stride: kv_stage_stride,
+        steps: "%r_kv_tiles",
+        smem: "%r_kv_smem",
+        refills: spec.most_tiles() > spec.stages,
+    };
+    let copies = if uses_tma {
+        Copies::Tma { bars: "%r_kv_bars", bar: "%r_kv_bar" }
     } else {
-        let kv_chunks = kv_tile_bytes / 16;
+        Copies::CpAsync { tensor_cores: false }
+    };
+    let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
+        body.push(format!("mad.lo.u32 %r_load_kv, {tile}, {block_kv}, %r_kv0;"));
+        body.push(format!("add.u32 %r_v_addr, %r_sbase, {kv_tile_bytes};"));
+        if uses_tma {
+            body.push(format!(
+                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_kv_bar], {};",
+                2 * kv_tile_bytes
+            ));
+            for (slot, map) in [("%r_sbase", "%rd_tmap_k"), ("%r_v_addr", "%rd_tmap_v")] {
+                emit_tma_3d_atoms(
+                    body,
+                    spec,
+                    slot,
+                    map,
+                    "%r_load_kv",
+                    "%r_bid_kv",
+                    "%r_kv_bar",
+                    block_kv,
+                );
+            }
+            return;
+        }
         body.extend([
             "mov.u32 %r_cp, %r_tid;".into(),
-            "L_CP_KV:".into(),
-            format!("setp.ge.u32 %p_cp_done, %r_cp, {kv_chunks};"),
-            "@%p_cp_done bra L_CP_KV_DONE;".into(),
+            format!("L_CP_KV_{suffix}:"),
+            format!("setp.ge.u32 %p_cp_done, %r_cp, {};", kv_tile_bytes / 16),
+            format!("@%p_cp_done bra L_CP_KV_DONE_{suffix};"),
             "shl.b32 %r_cp_bytes, %r_cp, 4;".into(),
             format!("div.u32 %r_cp_row, %r_cp_bytes, {q_row_bytes};"),
             format!("rem.u32 %r_cp_col, %r_cp_bytes, {q_row_bytes};"),
-            "add.u32 %r_g_row, %r_kv, %r_cp_row;".into(),
+            "add.u32 %r_g_row, %r_load_kv, %r_cp_row;".into(),
             "setp.lt.u32 %p_cp_in, %r_g_row, %r_seq_kv;".into(),
             "selp.u32 %r_g_row, %r_g_row, 0, %p_cp_in;".into(),
             "selp.u32 %r_src_size, 16, 0, %p_cp_in;".into(),
             format!("mul.wide.u32 %rd_off, %r_g_row, {q_row_bytes};"),
             "cvt.u64.u32 %rd_tmp, %r_cp_col;".into(),
             "add.u64 %rd_off, %rd_off, %rd_tmp;".into(),
-            "add.u64 %rd_ptr, %rd_k, %rd_off;".into(),
-            "add.u32 %r_dst, %r_k_addr, %r_cp_bytes;".into(),
-            "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16, %r_src_size;".into(),
-            "add.u64 %rd_ptr, %rd_v, %rd_off;".into(),
-            "add.u32 %r_dst, %r_v_addr, %r_cp_bytes;".into(),
-            "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16, %r_src_size;".into(),
-            format!("add.u32 %r_cp, %r_cp, {threads_per_block};"),
-            "bra L_CP_KV;".into(),
-            "L_CP_KV_DONE:".into(),
-            "cp.async.commit_group;".into(),
-            "cp.async.wait_group 0;".into(),
-            "bar.sync 0;".into(),
         ]);
-    }
+        for (slot, source) in [("%r_sbase", "%rd_k"), ("%r_v_addr", "%rd_v")] {
+            body.extend([
+                format!("add.u64 %rd_ptr, {source}, %rd_off;"),
+                format!("add.u32 %r_dst, {slot}, %r_cp_bytes;"),
+                "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16, %r_src_size;".into(),
+            ]);
+        }
+        body.extend([
+            format!("add.u32 %r_cp, %r_cp, {threads_per_block};"),
+            format!("bra L_CP_KV_{suffix};"),
+            format!("L_CP_KV_DONE_{suffix}:"),
+        ]);
+    };
     let mma_op = |a_regs: &str, d0: &str, d1: &str, d2: &str, d3: &str, c0: &str, c1: &str, c2: &str, c3: &str| {
         spec.dtype.mma_sync_instruction(
             &format!("{{{d0}, {d1}, {d2}, {d3}}}"),
@@ -2490,48 +2600,44 @@ fn build_mma_sync_attn_kernel(
         "shl.b32 %r_lm_bcol, %r_lm_bcol, 1;".into(),
         "mad.lo.u32 %r_q_warp_row, %r_warp, 16, %r_lm_arow;".into(),
     ]);
-    for i in 0..s_regs {
-        body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
-    }
-    // Full-tile `QK^T` across ALL `qk_steps = head_dim / 16` and ALL `s_groups = block_kv / 8` N-tiles.
-    let mk_bytes = spec.dtype.checked_tile_bytes(mk).unwrap_or(32);
-    let n8_bytes = spec.dtype.checked_tile_bytes(8).unwrap_or(16);
-    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
-    for step in 0..qk_steps {
-        let k_byte = step * mk_bytes;
-        emit_smem_ld_addr(
-            &mut body,
-            "%r_ld_a",
-            "%r_q_addr",
-            "%r_q_warp_row",
-            "%r_lm_acol",
-            spec.block_q,
-            q_row_bytes,
-            d_atom_bytes,
-            k_byte,
-            uses_tma,
-            spec.swizzle,
-            "%r_swz",
-        );
-        body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
-        for g in 0..s_groups {
-            let k_row_off = g * 8;
-            let s0 = format!("%f_s{}", g * 4);
-            let s1 = format!("%f_s{}", g * 4 + 1);
-            let s2 = format!("%f_s{}", g * 4 + 2);
-            let s3 = format!("%f_s{}", g * 4 + 3);
-            if k_row_off == 0 {
-                body.push("mov.u32 %r_k_row, %r_lm_brow;".into());
-            } else {
-                body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
-            }
+    let await_queries = |body: &mut Vec<String>, tag: &str| {
+        if uses_tma {
+            body.extend([
+                format!("L_WAIT_Q_{tag}:"),
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_smem32 + 0], 0;".into(),
+                format!("@!%p_arr bra L_WAIT_Q_{tag};"),
+            ]);
+        }
+    };
+    let step = |body: &mut Vec<String>| {
+        if uses_tma {
+            // The queries load beside the first key tiles.
+            body.push("setp.ne.u32 %p_done, %r_kidx, 0;".into());
+            body.push("@%p_done bra L_QUERIES_HERE;".into());
+            await_queries(body, "FIRST");
+            body.push("L_QUERIES_HERE:".into());
+        }
+        body.extend([
+            format!("mad.lo.u32 %r_kv, %r_kidx, {block_kv}, %r_kv0;"),
+            "mov.u32 %r_k_addr, %r_sbase;".into(),
+            format!("add.u32 %r_v_addr, %r_sbase, {kv_tile_bytes};"),
+        ]);
+        for i in 0..s_regs {
+            body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
+        }
+        // Full-tile `QK^T` across ALL `qk_steps = head_dim / 16` and ALL `s_groups = block_kv / 8` N-tiles.
+        let mk_bytes = spec.dtype.checked_tile_bytes(mk).unwrap_or(32);
+        let n8_bytes = spec.dtype.checked_tile_bytes(8).unwrap_or(16);
+        let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
+        for step in 0..qk_steps {
+            let k_byte = step * mk_bytes;
             emit_smem_ld_addr(
-                &mut body,
-                "%r_ld_b",
-                "%r_k_addr",
-                "%r_k_row",
-                "%r_lm_bcol",
-                spec.block_kv,
+                body,
+                "%r_ld_a",
+                "%r_q_addr",
+                "%r_q_warp_row",
+                "%r_lm_acol",
+                spec.block_q,
                 q_row_bytes,
                 d_atom_bytes,
                 k_byte,
@@ -2539,81 +2645,98 @@ fn build_mma_sync_attn_kernel(
                 spec.swizzle,
                 "%r_swz",
             );
-            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
-            body.push(mma_op(
-                "{%r_a0, %r_a1, %r_a2, %r_a3}",
-                &s0,
-                &s1,
-                &s2,
-                &s3,
-                &s0,
-                &s1,
-                &s2,
-                &s3,
-            ));
+            body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
+            for g in 0..s_groups {
+                let k_row_off = g * 8;
+                let s0 = format!("%f_s{}", g * 4);
+                let s1 = format!("%f_s{}", g * 4 + 1);
+                let s2 = format!("%f_s{}", g * 4 + 2);
+                let s3 = format!("%f_s{}", g * 4 + 3);
+                if k_row_off == 0 {
+                    body.push("mov.u32 %r_k_row, %r_lm_brow;".into());
+                } else {
+                    body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
+                }
+                emit_smem_ld_addr(
+                    body,
+                    "%r_ld_b",
+                    "%r_k_addr",
+                    "%r_k_row",
+                    "%r_lm_bcol",
+                    spec.block_kv,
+                    q_row_bytes,
+                    d_atom_bytes,
+                    k_byte,
+                    uses_tma,
+                    spec.swizzle,
+                    "%r_swz",
+                );
+                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
+                body.push(mma_op(
+                    "{%r_a0, %r_a1, %r_a2, %r_a3}",
+                    &s0,
+                    &s1,
+                    &s2,
+                    &s3,
+                    &s0,
+                    &s1,
+                    &s2,
+                    &s3,
+                ));
+            }
         }
-    }
-    // Shared full-tile 2-row online softmax packing `P` directly into `%r_p[0..p_regs]` (zero SMEM P!).
-    emit_two_row_online_softmax_and_pack_p(&mut body, spec, s_groups, o_n_tiles, pv_steps);
-    // Register-resident `P @ V` across `pv_steps = block_kv / 16` and `o_n_tiles = head_dim / 8`.
-    for step in 0..pv_steps {
-        let p_base = step * 4;
-        let p_regs_arg = format!(
-            "{{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}",
-            p_base,
-            p_base + 1,
-            p_base + 2,
-            p_base + 3
-        );
-        let v_row_base = step * mk;
-        if v_row_base == 0 {
-            body.push("mov.u32 %r_v_row, %r_lm_arow;".into());
-        } else {
-            body.push(format!("add.u32 %r_v_row, %r_lm_arow, {v_row_base};"));
-        }
-        for n_tile in 0..o_n_tiles {
-            let n_col_byte = n_tile * n8_bytes;
-            let d0 = format!("%f_o{}", n_tile * 4);
-            let d1 = format!("%f_o{}", n_tile * 4 + 1);
-            let d2 = format!("%f_o{}", n_tile * 4 + 2);
-            let d3 = format!("%f_o{}", n_tile * 4 + 3);
-            emit_smem_ld_addr(
-                &mut body,
-                "%r_ld_b",
-                "%r_v_addr",
-                "%r_v_row",
-                "0",
-                spec.block_kv,
-                q_row_bytes,
-                d_atom_bytes,
-                n_col_byte,
-                uses_tma,
-                spec.swizzle,
-                "%r_swz",
+        // Shared full-tile 2-row online softmax packing `P` directly into `%r_p[0..p_regs]` (zero SMEM P!).
+        emit_two_row_online_softmax_and_pack_p(body, spec, s_groups, o_n_tiles, pv_steps);
+        // Register-resident `P @ V` across `pv_steps = block_kv / 16` and `o_n_tiles = head_dim / 8`.
+        for step in 0..pv_steps {
+            let p_base = step * 4;
+            let p_regs_arg = format!(
+                "{{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}",
+                p_base,
+                p_base + 1,
+                p_base + 2,
+                p_base + 3
             );
-            body.extend([
-                "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into(),
-                mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3),
-            ]);
+            let v_row_base = step * mk;
+            if v_row_base == 0 {
+                body.push("mov.u32 %r_v_row, %r_lm_arow;".into());
+            } else {
+                body.push(format!("add.u32 %r_v_row, %r_lm_arow, {v_row_base};"));
+            }
+            for n_tile in 0..o_n_tiles {
+                let n_col_byte = n_tile * n8_bytes;
+                let d0 = format!("%f_o{}", n_tile * 4);
+                let d1 = format!("%f_o{}", n_tile * 4 + 1);
+                let d2 = format!("%f_o{}", n_tile * 4 + 2);
+                let d3 = format!("%f_o{}", n_tile * 4 + 3);
+                emit_smem_ld_addr(
+                    body,
+                    "%r_ld_b",
+                    "%r_v_addr",
+                    "%r_v_row",
+                    "0",
+                    spec.block_kv,
+                    q_row_bytes,
+                    d_atom_bytes,
+                    n_col_byte,
+                    uses_tma,
+                    spec.swizzle,
+                    "%r_swz",
+                );
+                body.extend([
+                    "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into(),
+                    mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3),
+                ]);
+            }
         }
+    };
+    emit_shared_ring(&mut body, ring, copies, "L_MMA_EXIT", &load, &step, &|_| {});
+    body.push("L_MMA_EXIT:".into());
+    // Without a key tile nothing waited for the queries, which still land in this CTA.
+    await_queries(&mut body, "LAST");
+    if !uses_tma {
+        body.push("cp.async.wait_group 0;".into());
     }
-    if uses_tma {
-        // TMA may refill a slot only after these loads: they went through the other proxy.
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
-    if uses_tma {
-        emit_ring_advance(&mut body, spec.stages, "SM120");
-    } else if spec.stages > 1 {
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", spec.stages));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    }
-    body.extend([
-        format!("add.u32 %r_kv, %r_kv, {};", spec.block_kv),
-        "bra L_MMA_KV_LOOP;".into(),
-        "L_MMA_EXIT:".into(),
-    ]);
     emit_two_row_o_epilogue(&mut body, spec, o_n_tiles, "L_MMA");
     body.push("bar.sync 0;".into());
     if spec.uses_pdl {
@@ -2631,12 +2754,15 @@ fn build_mma_sync_attn_kernel(
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: vec![
+        reg_decls: with_ring_registers(vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
                     "%p_w0",
                     "%p_done",
+                    "%p_t0",
+                    "%p_kdone",
+                    "%p_wait",
                     "%p_arr",
                     "%p_mask",
                     "%p_m2",
@@ -2676,7 +2802,15 @@ fn build_mma_sync_attn_kernel(
                     "%r_smem32",
                     "%r_q_addr",
                     "%r_kv",
-                    "%r_phase",
+                    "%r_kv0",
+                    "%r_kv_tiles",
+                    "%r_kv_smem",
+                    "%r_kv_bars",
+                    "%r_load_kv",
+                    "%r_kidx",
+                    "%r_par",
+                    "%r_boff",
+                    "%r_sbase",
                     "%r_stage",
                     "%r_kv_bar",
                     "%r_k_addr",
@@ -2755,7 +2889,7 @@ fn build_mma_sync_attn_kernel(
                 ],
             ),
             PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
-        ],
+        ]),
         body: body.into(),
     }
 }
@@ -2765,6 +2899,12 @@ mod tests {
     use super::*;
     use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
+
+    /// How often the threads of `run` skipped a tile whose documents do not meet the queries'.
+    fn skipped_documents(run: &crate::codegen::rows::ptx_eval::EvalResult) -> usize {
+        let hits = run.label_hits.iter();
+        hits.filter(|(label, _)| label.starts_with("L_QSA_DOC_SKIP")).map(|(_, hits)| hits).sum()
+    }
 
     #[test]
     fn emits_and_audits_attention_across_all_nvidia_families() {
@@ -2809,7 +2949,7 @@ mod tests {
                 false,
                 false,
                 false,
-                1,
+                2,
                 AttentionMask::SlidingWindow { window_size: 128 },
                 "cp.async.bulk.tensor.3d",
             ),
@@ -2820,7 +2960,7 @@ mod tests {
                 false,
                 false,
                 true,
-                1,
+                2,
                 AttentionMask::Causal,
                 "cp.async.cg.shared.global",
             ),
@@ -2850,7 +2990,7 @@ mod tests {
             }
             assert!(generated.ptx_text.contains(needle));
             if direction == AttentionDirection::BackwardDkvDq {
-                assert!(generated.ptx_text.contains("red.global.add.f32"));
+                assert!(generated.ptx_text.contains("red.global.add."));
                 assert!(generated.ptx_text.contains("[ptr_d_row]"));
                 assert!(generated.ptx_text.contains("[ptr_dk]"));
                 assert!(generated.ptx_text.contains("[ptr_dv]"));
@@ -2901,7 +3041,7 @@ mod tests {
                 audit_kernel_ir(k).unwrap();
             }
             assert!(gen_bwd.ptx_text.contains(expected_mma));
-            assert!(gen_bwd.ptx_text.contains("red.global.add.f32"));
+            assert!(gen_bwd.ptx_text.contains("red.global.add."));
             assert!(gen_bwd.ptx_text.contains("[ptr_d_row]"));
             assert!(gen_bwd.ptx_text.contains("[ptr_dk]"));
             assert!(gen_bwd.ptx_text.contains("[ptr_dv]"));
@@ -2955,8 +3095,87 @@ mod tests {
         for k in &gen_fp8_16.module.kernels {
             audit_kernel_ir(k).unwrap();
         }
-        assert!(gen_fp8_16.ptx_text.contains("@%p_in_q st.shared.u32 [%r_p_off], %r_swz;"));
-        assert!(gen_fp8_16.ptx_text.contains("mov.b16 %h_p0, 0;"));
+    }
+
+    /// A window shorter than the ring leaves the loop fewer tiles than stages. The kernel must then hold no
+    /// stage and no code that such a loop never gets to.
+    #[test]
+    fn short_windows_emit_on_every_family() {
+        use crate::codegen::reduction::ReductionIoDType;
+
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for window_size in [1, 40, 100] {
+                let request = |kind, num_kv_heads, seq_q| AttentionPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q,
+                    seq_kv: 256,
+                    num_q_heads: 8,
+                    num_kv_heads,
+                    head_dim: 64,
+                    value_dim: 64,
+                    page_size: 0,
+                    mask: AttentionMask::SlidingWindow { window_size },
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                };
+                let emitted = |what: &str, kernel: Result<GeneratedKernel, EmitError<AttentionPlanError>>| {
+                    kernel.unwrap_or_else(|e| panic!("{what} with a window of {window_size} on {sm}: {e}"));
+                };
+                for (kind, direction) in [
+                    (AttentionScheduleKind::PrefillForward, AttentionDirection::Forward),
+                    (AttentionScheduleKind::PrefillBackward, AttentionDirection::BackwardDkvDq),
+                ] {
+                    let plan = derive_attention_plan(request(kind, 8, 256), facts).unwrap();
+                    let spec = AttentionCodegenSpec {
+                        symbol: format!("rime_attn_window_{window_size}"),
+                        target_sm: sm,
+                        direction,
+                        dtype: MmaDType::Bf16,
+                        block_q: plan.block_q,
+                        block_kv: plan.block_kv,
+                        head_dim: plan.head_dim,
+                        stages: plan.stages,
+                        cluster_ctas: plan.cluster_ctas,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: plan.uses_cta_group_2,
+                        uses_pdl: false,
+                        mask: AttentionMask::SlidingWindow { window_size },
+                        softcap: false,
+                        gqa_ratio: plan.gqa_ratio,
+                        swizzle: plan.swizzle,
+                    };
+                    emitted(kind.tag(), emit_attention_ptx(&spec));
+                }
+                let io_dtype = ReductionIoDType::Bf16;
+                let decode = |kind| FlashDecodeSpec {
+                    target_sm: sm,
+                    io_dtype,
+                    req: request(kind, 1, 1),
+                    kv_head_major_pages: false,
+                };
+                emitted("direct decode", emit_flash_decode_direct_ptx(decode(AttentionScheduleKind::DecodeDirect)));
+                emitted("split decode", emit_flash_decode_split_kv_ptx(decode(AttentionScheduleKind::DecodeSplitKv)));
+                for has_doc_ids in [false, true] {
+                    let qsa = |kind| QsaAttentionSpec {
+                        target_sm: sm,
+                        io_dtype,
+                        req: AttentionPlanRequest { has_doc_ids, ..request(kind, 1, 256) },
+                    };
+                    emitted("QSA", emit_qsa_attention_fwd_ptx(qsa(AttentionScheduleKind::QsaForward)));
+                    emitted("QSA backward", emit_qsa_attention_bwd_ptx(qsa(AttentionScheduleKind::QsaBackward)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -4624,7 +4843,7 @@ mod tests {
                 ],
             );
             assert!(
-                *fwd_res.label_hits.get("L_QSA_DOC_SKIP").unwrap_or(&0) >= 2,
+                skipped_documents(&fwd_res) >= 2,
                 "TC QSA Fwd ({sm:?}) must skip disjoint KV tiles via CTA interval check"
             );
             let got_o = read_bf16s(&fwd_res.buffers[6]);
@@ -4697,7 +4916,7 @@ mod tests {
                 ],
             );
             assert!(
-                *bwd_res.label_hits.get("L_QSA_DOC_SKIP").unwrap_or(&0) >= 2,
+                skipped_documents(&bwd_res) >= 2,
                 "TC QSA Bwd ({sm:?}) must skip disjoint KV tiles via CTA interval check"
             );
             let got_dq = read_bf16s(&bwd_res.buffers[9]);

@@ -1894,12 +1894,16 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.wrapping_shr(y));
         }
-        "red.global.add.f32" => {
+        "red.global.add.f32" | "red.global.add.v4.f32" => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
-            let delta = st.get_f32(&a[1], t, cx, cy, nx);
-            let b = gmem.read(addr, 4);
-            let cur = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            gmem.write(addr, &(cur + delta).to_le_bytes());
+            let srcs = strip_braces(&a[1]);
+            assert_eq!(addr % (4 * srcs.len() as u64), 0, "unaligned {op} at {addr:#x}");
+            for (at, src) in (addr..).step_by(4).zip(&srcs) {
+                let delta = st.get_f32(src, t, cx, cy, nx);
+                let b = gmem.read(at, 4);
+                let cur = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                gmem.write(at, &(cur + delta).to_le_bytes());
+            }
         }
         "cvt.u32.u64" | "cvt.u32.s32" | "cvt.s32.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
         "cvt.u64.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
@@ -1935,6 +1939,10 @@ fn exec_scalar(
             let hi = f32_to_e2m1_satfinite(st.get_f32(&a[1], t, cx, cy, nx)) & 0x0f;
             let lo = f32_to_e2m1_satfinite(st.get_f32(&a[2], t, cx, cy, nx)) & 0x0f;
             st.set(&a[0], ((hi << 4) | lo) as u64);
+        }
+        "mov.pred" => {
+            let v = st.get(&a[1], t, cx, cy, nx);
+            st.set(&a[0], v);
         }
         "and.pred" => {
             let x = st.get(&a[1], t, cx, cy, nx) != 0;

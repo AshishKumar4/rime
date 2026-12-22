@@ -17,6 +17,7 @@ use crate::codegen::abi::{
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType,
@@ -484,7 +485,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::Conv1d, facts, isa_plan, 0, kernel, formal_abi)
 }
 
 /// Emits zero-atomic, deterministic causal depthwise conv1d backward kernel (`dx[B, T, C]`,
@@ -806,8 +807,14 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         body.push("bra L_B;".into());
         body.push("L_B_END:".into());
 
+        // Rows of whole vectors all start at a multiple of 16 bytes.
         for k in 0..w_len {
-            body.push(format!("st.global.f32 [%rd_dwrow + {}], %f_dw{k};", k * 4));
+            if !w_len.is_multiple_of(4) {
+                body.push(format!("st.global.f32 [%rd_dwrow + {}], %f_dw{k};", k * 4));
+            } else if k.is_multiple_of(4) {
+                let taps: Vec<String> = (k..k + 4).map(|k| format!("%f_dw{k}")).collect();
+                body.push(format!("st.global.v4.f32 [%rd_dwrow + {}], {{{}}};", k * 4, taps.join(", ")));
+            }
         }
     } else {
         // Arbitrary long-tap backward (`W > 16`): thread `c` owns channel `c` exclusively across
@@ -819,8 +826,15 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         body.push("@%p_kdone bra L_ZDW_END;".into());
         body.push("mul.wide.u32 %rd_off, %r_k, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_dwrow, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], 0f00000000;".into());
-        body.push("add.u32 %r_k, %r_k, 1;".into());
+        // Rows of whole vectors all start at a multiple of 16 bytes.
+        if w_len.is_multiple_of(4) {
+            body.push("mov.f32 %f_tmp, 0f00000000;".into());
+            body.push("st.global.v4.f32 [%rd_ptr], {%f_tmp, %f_tmp, %f_tmp, %f_tmp};".into());
+            body.push("add.u32 %r_k, %r_k, 4;".into());
+        } else {
+            body.push("st.global.f32 [%rd_ptr], 0f00000000;".into());
+            body.push("add.u32 %r_k, %r_k, 1;".into());
+        }
         body.push("bra L_ZDW;".into());
         body.push("L_ZDW_END:".into());
 
@@ -1086,5 +1100,5 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(spec.target_sm, isa_plan, 0, kernel, formal_abi)
+    certify_kernel(Emitter::Conv1dBackward, facts, isa_plan, 0, kernel, formal_abi)
 }

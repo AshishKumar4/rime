@@ -5,17 +5,17 @@
 //! an audit rejects is always reported as the codegen defect it is ([`EmitError::Internal`]), never as
 //! a shape the target does not support.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
-
-use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
     FormalKernelAbi, compute_ptx_blake3, encode_formal_abi, verify_ptx_header_matches_abi,
 };
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
-use crate::codegen::legalize::LegalizedIsaPlan;
+use crate::codegen::legalize::{LegalizedIsaPlan, NvidiaTargetFacts};
+use crate::codegen::pipeline::Defect;
 use crate::codegen::protocol::audit_protocol;
+use crate::codegen::ratchet::{Emitter, is_known};
 
 /// Why an emitter returned no kernel. `P` is the family's own `Copy`, Aeneas-extractable planning
 /// error; an audit's diagnosis is text, so it lives here and never in the planner's error.
@@ -42,34 +42,39 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
     }
 }
 
-/// Digests of the kernels that passed [`audit_protocol`] in this process. Emission is deterministic and a
-/// compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
-static AUDITED: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
+/// What [`audit_protocol`] found in each kernel it accepted in this process, by the kernel's digest and the
+/// shared memory it was planned for. Emission is deterministic and a compiler emits one kernel for every
+/// plan, compile and repeated layer, so each is executed once.
+static AUDITED: Mutex<Audited> = Mutex::new(BTreeMap::new());
+type Audited = BTreeMap<([u8; 32], u32), Vec<Defect>>;
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
 fn audit_once(
     kernel: &PtxKernel,
     formal_abi: &FormalKernelAbi,
-    target_sm: TargetSm,
-) -> Result<(), String> {
+    facts: NvidiaTargetFacts,
+) -> Result<Vec<Defect>, String> {
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
+    let kernel_on_device = (digest, facts.max_smem_bytes);
     let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
-    if audited().contains(&digest) {
-        return Ok(());
+    if let Some(defects) = audited().get(&kernel_on_device) {
+        return Ok(defects.clone());
     }
-    audit_protocol(kernel, formal_abi, target_sm)?;
-    audited().insert(digest);
-    Ok(())
+    let defects = audit_protocol(kernel, formal_abi, facts)?;
+    audited().insert(kernel_on_device, defects.clone());
+    Ok(defects)
 }
 
-/// Audits `kernel`, prints it, and binds the printed text to `formal_abi`.
+/// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
+/// `formal_abi`. A kernel that breaks an overlap rule is a defect unless `emitter` is known to (`ratchet`).
 ///
 /// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, whatever the emitter
 /// left in it; shared memory, block and TMA use are the ABI's, so the artifact cannot disagree
 /// with the launch rules it ships with.
 pub fn certify_kernel<P>(
-    target_sm: TargetSm,
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
     plan: LegalizedIsaPlan,
     tmem_columns: u32,
     kernel: PtxKernel,
@@ -79,15 +84,21 @@ pub fn certify_kernel<P>(
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version: plan.ptx_version,
-        target_sm,
+        target_sm: facts.target_sm,
         kernels: vec![kernel],
     };
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
-    audit_once(&module.kernels[0], &formal_abi, target_sm).map_err(EmitError::<P>::Internal)?;
+    let known_defects = audit_once(&module.kernels[0], &formal_abi, facts)
+        .map_err(EmitError::<P>::Internal)?;
+    let new = known_defects.iter().find(|defect| !is_known(emitter, plan.family, defect.rule));
+    if let Some(Defect { rule, what }) = new {
+        return Err(EmitError::Internal(format!("kernel {symbol} breaks {rule}: {what}")));
+    }
     Ok(GeneratedKernel {
         symbol,
+        emitter,
         plan,
         smem_bytes: formal_abi.smem_bytes,
         tmem_columns,
@@ -96,5 +107,6 @@ pub fn certify_kernel<P>(
         formal_abi,
         module,
         ptx_text,
+        known_defects,
     })
 }

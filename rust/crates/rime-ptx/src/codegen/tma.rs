@@ -364,6 +364,12 @@ pub const fn target_supports_tma(target: TargetSm) -> bool {
     target.supports_tma()
 }
 
+/// Whether `red.global.add` takes a vector.
+#[inline]
+pub const fn target_reduces_vectors(target: TargetSm) -> bool {
+    matches!(target.compute_capability(), Some((maj, _)) if maj >= 9)
+}
+
 #[inline]
 pub const fn target_is_blackwell_tma(target: TargetSm) -> bool {
     matches!(target.compute_capability(), Some((maj, _)) if maj >= 10)
