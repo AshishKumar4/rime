@@ -1826,7 +1826,8 @@ fn build_tc_gqa_decode_kernel(
             body.push(format!("mad.lo.u32 %r_hq, %r_hkv, {gqa}, %r_gi;"));
             body.push(format!("mad.lo.u32 %r_bh, %r_b, {h_q}, %r_hq;"));
             let split = splits.to_string();
-            emit_row(&mut body, "%r_bh", if is_direct { &[] } else { &[(&split, "%r_sp")] });
+            let of_split = [(split.as_str(), "%r_sp")];
+            emit_row(&mut body, "%r_bh", if is_direct { &[] } else { &of_split });
             body.push("setp.eq.u32 %p_c0, %r_clane, 0;".into());
             body.push("and.pred %p_tmp, %p_row_act, %p_c0;".into());
             body.push(format!("@!%p_tmp bra L_T2_LSE_{ri};"));
