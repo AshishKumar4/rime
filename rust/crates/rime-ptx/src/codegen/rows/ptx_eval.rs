@@ -1621,6 +1621,40 @@ fn exec_scalar(
                 }
             }
         }
+        _ if op.starts_with("tcgen05.cp.") => {
+            assert!(
+                op.contains(".32x128b.warpx4"),
+                "ptx_eval tcgen05.cp currently models .32x128b.warpx4, got {op}"
+            );
+            let tcol = (eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32 & 0xFFFF) as usize;
+            let desc = st.get(&a[1], t, cx, cy, nx);
+            let smem_off = ((desc & 0x3FFF) << 4) as usize;
+            assert!(
+                tcol + 4 <= astate.tmem_cols,
+                "tcgen05.cp TMEM OOB: col={tcol}+4 > {}",
+                astate.tmem_cols
+            );
+            assert!(
+                smem_off + 512 <= smem.bytes.len(),
+                "tcgen05.cp SMEM OOB: off={smem_off}+512 > {}",
+                smem.bytes.len()
+            );
+            for r in 0..32usize {
+                for j in 0..4usize {
+                    let b = smem_off + r * 16 + j * 4;
+                    let w = u32::from_le_bytes([
+                        smem.bytes[b],
+                        smem.bytes[b + 1],
+                        smem.bytes[b + 2],
+                        smem.bytes[b + 3],
+                    ]);
+                    let val = f32::from_bits(w);
+                    for q in 0..4usize {
+                        astate.tmem[(q * 32 + r) * astate.tmem_cols + tcol + j] = val;
+                    }
+                }
+            }
+        }
         _ if op.starts_with("tcgen05.commit.") => {
             let bar = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let mb = astate

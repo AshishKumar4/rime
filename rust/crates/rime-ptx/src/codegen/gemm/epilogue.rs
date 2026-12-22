@@ -560,6 +560,143 @@ pub(crate) fn emit_tcgen05_block_scale_panels(
     }
 }
 
+/// Stages one 512-byte `[32, 16]` A-scale panel (`[dst_smem .. +512)`) and `sfb_chunks` 512-byte
+/// B-scale panels (`[dst_smem + 512 .. +512*(1+sfb_chunks))`) into SMEM using **64 threads**
+/// (`warps 6..7`, `%r_warp ∈ {6, 7}`, `%r_lane = %r_tid & 31`) in exact `tcgen05.cp.32x128b.warpx4`
+/// layout (`NV/Async/Tcgen05.lean:558-634`: SMEM row `r` word `q` holds logical row/col `32*q + r`).
+///
+/// Caller ensures `dst_smem_reg` is 128-byte aligned and finishes the stage with
+/// `fence.proxy.async.shared::cta; bar.warp.sync 0xffffffff;` + lane-0 `mbarrier.arrive` on
+/// `full[stage]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_block_scales_to_smem(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    input_tiled_scales: bool,
+    tile_n: u32,
+    local_n: u32,
+    is_swiglu: bool,
+    dst_smem_reg: &str,
+    sfa_ptr_reg: &str,
+    sfb_ptr_reg: &str,
+    a_base_row_reg: &str,
+    a_lim_row_reg: &str,
+    gather_a: Option<(&str, &str)>,
+    b_base_col_reg: &str,
+    b_lim_reg: &str,
+    kblk_reg: &str,
+    kblks_reg: &str,
+    kblk_bounds: Option<(&str, &str)>,
+    n_bytes: u32,
+    fast_u32_scales: bool,
+    tag: &str,
+) {
+    let unit_byte: u8 = if matches!(dtype, MmaDType::NvFp4) { 0x38 } else { 0x7F };
+    let sfb_chunks = tcgen05_sfb_panel_chunks(tile_n);
+    // `w_bit = %r_warp - 6` (`0` for warp 6, `1` for warp 7).
+    body.push("sub.u32 %r_sf_wbit, %r_warp, 6;".into());
+    // Base row byte offset inside each 512 B `[32, 16]` panel: `%r_lane * 16`.
+    body.push("shl.b32 %r_sf_r16, %r_lane, 4;".into());
+
+    // 1. A-scale 512 B panel at `[dst_smem + 0 .. +512)`: 2 passes (`q = w_bit`, `q = w_bit + 2`).
+    for pass in 0..2u32 {
+        if pass == 0 {
+            body.push("mov.u32 %r_sf_q, %r_sf_wbit;".into());
+        } else {
+            body.push("add.u32 %r_sf_q, %r_sf_wbit, 2;".into());
+        }
+        body.push("shl.b32 %r_sf_row, %r_sf_q, 5;".into());
+        body.push("add.u32 %r_sf_row, %r_sf_row, %r_lane;".into());
+        body.push(format!("add.u32 %r_sf_row, {a_base_row_reg}, %r_sf_row;"));
+        body.push(format!("setp.lt.u32 %p_sfb_ok, %r_sf_row, {a_lim_row_reg};"));
+        let (eff_row, eff_pred) = if let Some((gath_ptr, m_src_reg)) = gather_a {
+            body.push("mov.u32 %r_src_row, 0;".into());
+            body.push(format!("@!%p_sfb_ok bra L_SSG_{tag}_{pass};"));
+            body.push("mul.wide.u32 %rd_ep_off, %r_sf_row, 4;".into());
+            body.push(format!("add.u64 %rd_ep_ptr, {gath_ptr}, %rd_ep_off;"));
+            body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            body.push("setp.lt.u32 %p_kb_ok, %r_src_row, 0x80000000;".into());
+            body.push("and.pred %p_sfb_ok, %p_sfb_ok, %p_kb_ok;".into());
+            body.push(format!("setp.lt.u32 %p_kb_ok, %r_src_row, {m_src_reg};"));
+            body.push("and.pred %p_sfb_ok, %p_sfb_ok, %p_kb_ok;".into());
+            body.push(format!("L_SSG_{tag}_{pass}:"));
+            ("%r_src_row", "%p_sfb_ok")
+        } else {
+            ("%r_sf_row", "%p_sfb_ok")
+        };
+        emit_load_block_scale_word(
+            body,
+            sfa_ptr_reg,
+            eff_row,
+            eff_pred,
+            kblk_reg,
+            kblks_reg,
+            kblk_bounds,
+            n_bytes,
+            fast_u32_scales,
+            input_tiled_scales,
+            unit_byte,
+            "%r_sfa0",
+            &format!("ssa_{tag}_{pass}"),
+        );
+        body.push("shl.b32 %r_sf_dst, %r_sf_q, 2;".into());
+        body.push("add.u32 %r_sf_dst, %r_sf_dst, %r_sf_r16;".into());
+        body.push(format!("add.u32 %r_sf_dst, {dst_smem_reg}, %r_sf_dst;"));
+        body.push("st.shared.b32 [%r_sf_dst], %r_sfa0;".into());
+    }
+
+    // 2. B-scale 512 B panels at `[dst_smem + 512 * (1 + chunk) .. +512]`.
+    let b_seg = local_n / 2;
+    for chunk in 0..sfb_chunks {
+        let panel_off = (1 + chunk) * 512;
+        for pass in 0..2u32 {
+            if pass == 0 {
+                body.push("mov.u32 %r_sf_q, %r_sf_wbit;".into());
+            } else {
+                body.push("add.u32 %r_sf_q, %r_sf_wbit, 2;".into());
+            }
+            // `col_panel = chunk * 4 + q`, logical column = `col_panel * 32 + %r_lane`.
+            body.push("shl.b32 %r_tmp, %r_sf_q, 5;".into());
+            body.push("add.u32 %r_tmp, %r_tmp, %r_lane;".into());
+            if chunk > 0 {
+                body.push(format!("add.u32 %r_tmp, %r_tmp, {};", chunk * 128));
+            }
+            if is_swiglu {
+                body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
+                body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_sf_col;"));
+                body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
+                body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                body.push("setp.ne.u32 %p_sfb_ok, %r_tmp, 0;".into());
+                body.push("add.u32 %r_tmp, %r_sf_col, %r_ldo;".into());
+                body.push("selp.u32 %r_sf_col, %r_tmp, %r_sf_col, %p_sfb_ok;".into());
+            } else {
+                body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_tmp;"));
+            }
+            body.push(format!("setp.lt.u32 %p_sfb_ok, %r_sf_col, {b_lim_reg};"));
+            emit_load_block_scale_word(
+                body,
+                sfb_ptr_reg,
+                "%r_sf_col",
+                "%p_sfb_ok",
+                kblk_reg,
+                kblks_reg,
+                kblk_bounds,
+                n_bytes,
+                fast_u32_scales,
+                input_tiled_scales,
+                unit_byte,
+                "%r_sfb0",
+                &format!("ssb_{tag}_{chunk}_{pass}"),
+            );
+            body.push("shl.b32 %r_sf_dst, %r_sf_q, 2;".into());
+            body.push("add.u32 %r_sf_dst, %r_sf_dst, %r_sf_r16;".into());
+            body.push(format!("add.u32 %r_sf_dst, %r_sf_dst, {panel_off};"));
+            body.push(format!("add.u32 %r_sf_dst, {dst_smem_reg}, %r_sf_dst;"));
+            body.push("st.shared.b32 [%r_sf_dst], %r_sfb0;".into());
+        }
+    }
+}
+
 /// Formats a Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction with dtype-exact trailing
 /// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, 0, tb)`,
 /// whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper WGMMA hardware).

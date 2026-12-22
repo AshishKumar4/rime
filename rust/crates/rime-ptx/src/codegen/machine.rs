@@ -2269,9 +2269,9 @@ impl<'a> Machine<'a> {
                 self.tensor_product((c, w, mask.trailing_zeros() as usize), inst)?;
                 Ok(Next::Advance)
             }
-            PtxInst::Tcgen05Cp { dst, src, .. } => {
+            PtxInst::Tcgen05Cp { group, dst, src } => {
                 let lane = mask.trailing_zeros() as usize;
-                self.copy_scales((c, w, lane), dst, *src)?;
+                self.copy_scales((c, w, lane), *group, dst, *src)?;
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Commit { bar, peers, .. } => {
@@ -2941,9 +2941,20 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns.
-    fn copy_scales(&mut self, place: (usize, usize, usize), dst: &Addr<u32>, src: u32) -> Step<()> {
+    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns (both CTAs on `cta_group::2`).
+    fn copy_scales(
+        &mut self,
+        place: (usize, usize, usize),
+        group: u8,
+        dst: &Addr<u32>,
+        src: u32,
+    ) -> Step<()> {
         let (c, w, lane) = place;
+        let ctas = match group {
+            1 => c..c + 1,
+            _ if self.ctas.len() == 2 => 0..2,
+            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
+        };
         let desc = self.known(self.ctas[c].warps[w].get(src, lane), "a matrix descriptor")?;
         let queue = Queue::Products(self.warp_comp(c, w));
         let ticket = match self.ctas[c].warps[w].products {
@@ -2953,9 +2964,14 @@ impl<'a> Machine<'a> {
         self.ctas[c].warps[w].products = Some(ticket);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let event = self.ticket_event(ticket, Proxy::Tensor);
-        self.shared_read(c, by, ((desc & 0x3fff) << 4) as u32, 512, event)?;
-        let cells = self.cells(c, self.shared_addr(place, dst)?, 4, None)?;
-        self.tmem_write(c, by, &cells, event)
+        let src_at = ((desc & 0x3fff) << 4) as u32;
+        let dst_at = self.shared_addr(place, dst)?;
+        for cta in ctas {
+            self.shared_read(cta, by, src_at, 512, event)?;
+            let cells = self.cells(cta, dst_at, 4, None)?;
+            self.tmem_write(cta, by, &cells, event)?;
+        }
+        Ok(())
     }
 
     /// `tcgen05.commit`: each named barrier's current phase now proves the lane's products done.

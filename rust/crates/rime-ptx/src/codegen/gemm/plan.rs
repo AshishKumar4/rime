@@ -243,22 +243,19 @@ pub fn next_tmem_pow2(cols: u32) -> Result<u32, GemmPlanError> {
     }
 }
 
-/// Derives Blackwell `tcgen05` double-buffered TMEM turns `(turns, alloc_tmem_columns)`:
-/// - Reserves `+8` scale-factor columns when `needs_tmem_scales` (block-scaled FP4 or MXFP8).
-/// - Allocates `turns = 2` (overlapping epilogue drain with next tile's MMA) whenever
-///   `2 * single_turn_cols <= max_tmem_cols` and `<= 512`; otherwise `turns = 1`.
-pub fn derive_blackwell_tmem_turns(
+/// Derives Blackwell `tcgen05` double-buffered TMEM turns `(turns, alloc_tmem_columns)` with
+/// explicit `scale_cols` reserved alongside `tile_n` accumulator columns.
+pub fn derive_blackwell_tmem_turns_with_scales(
     tile_n: u32,
-    needs_tmem_scales: bool,
+    scale_cols: u32,
     max_tmem_cols: u32,
 ) -> Result<(u32, u32), GemmPlanError> {
     if tile_n == 0 || tile_n > 256 || !tile_n.is_multiple_of(8) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let raw = if needs_tmem_scales {
-        tile_n + if tile_n > 128 { 12 } else { 8 }
-    } else {
-        tile_n
+    let raw = match tile_n.checked_add(scale_cols) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::TmemBudgetExceeded),
     };
     let single = next_tmem_pow2(raw)?;
     if single > max_tmem_cols {
@@ -271,6 +268,23 @@ pub fn derive_blackwell_tmem_turns(
         }
     }
     Ok((1, single))
+}
+
+/// Derives Blackwell `tcgen05` double-buffered TMEM turns `(turns, alloc_tmem_columns)`:
+/// - Reserves `+8` (`+12` when `tile_n > 128`) scale-factor columns when `needs_tmem_scales`.
+/// - Allocates `turns = 2` (overlapping epilogue drain with next tile's MMA) whenever
+///   `2 * single_turn_cols <= max_tmem_cols` and `<= 512`; otherwise `turns = 1`.
+pub fn derive_blackwell_tmem_turns(
+    tile_n: u32,
+    needs_tmem_scales: bool,
+    max_tmem_cols: u32,
+) -> Result<(u32, u32), GemmPlanError> {
+    let scale_cols = if needs_tmem_scales {
+        if tile_n > 128 { 12 } else { 8 }
+    } else {
+        0
+    };
+    derive_blackwell_tmem_turns_with_scales(tile_n, scale_cols, max_tmem_cols)
 }
 
 /// Derives L2 planar-snake column band width (`grid_block_n` in `[1, min(16, max(1, tiles_n))]`).
@@ -404,16 +418,17 @@ pub fn derive_gemv_splits(
 }
 
 /// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
-/// within `max_smem_bytes` (including optional `StepScales1x128` scale buffers and mbarrier/TMEM/CLC
-/// trailer aligned to 1024 bytes).
+/// within `max_smem_bytes` (including optional `StepScales1x128` buffers, `extra_stage_bytes` for
+/// Blackwell `tcgen05.cp` block-scale panels, and mbarrier/TMEM/CLC trailer aligned to 1024 B).
 #[allow(clippy::too_many_arguments)]
-pub fn derive_gemm_stage_budget(
+pub fn derive_gemm_stage_budget_with_extra(
     dtype: MmaDType,
     tile_m: u32,
     tile_n: u32,
     tile_k: u32,
     cta_group: u32,
     has_step_scales: bool,
+    extra_stage_bytes: u32,
     max_smem_bytes: u32,
     requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
@@ -457,7 +472,11 @@ pub fn derive_gemm_stage_budget(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    let raw_stage = match ab_bytes.checked_add(scale_bytes) {
+    let with_step = match ab_bytes.checked_add(scale_bytes) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    let raw_stage = match with_step.checked_add(extra_stage_bytes) {
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
@@ -468,8 +487,8 @@ pub fn derive_gemm_stage_budget(
     if stage_stride == 0 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
-    // Trailer holds up to `2 * GEMM_MAX_STAGES` mbarriers (96 B), TMEM addr (4 B), and CLC
-    // response buffer (16 B) — always <= 1024 B.
+    // Trailer holds up to `3 * GEMM_MAX_STAGES + 2 * 2` mbarriers (176 B), TMEM addr (4 B), and
+    // CLC response buffer (16 B) — always <= 1024 B.
     let trailer: u32 = 1024;
     if requested_stages > 0 {
         if requested_stages > GEMM_MAX_STAGES {
@@ -503,6 +522,33 @@ pub fn derive_gemm_stage_budget(
     };
     let total = stage_stride * stages + trailer;
     Ok((stages, stage_stride, total))
+}
+
+/// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
+/// within `max_smem_bytes` (including optional `StepScales1x128` scale buffers and mbarrier/TMEM/CLC
+/// trailer aligned to 1024 bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn derive_gemm_stage_budget(
+    dtype: MmaDType,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    cta_group: u32,
+    has_step_scales: bool,
+    max_smem_bytes: u32,
+    requested_stages: u32,
+) -> Result<(u32, u32, u32), GemmPlanError> {
+    derive_gemm_stage_budget_with_extra(
+        dtype,
+        tile_m,
+        tile_n,
+        tile_k,
+        cta_group,
+        has_step_scales,
+        0,
+        max_smem_bytes,
+        requested_stages,
+    )
 }
 
 fn check_gemm_dims_groups(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
@@ -1812,7 +1858,8 @@ fn derive_plan_splits_and_ctas(
 }
 
 /// Whether a Blackwell `tcgen05` kernel uses the 256-thread 3-role warp-specialized
-/// `RingPipeline` (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA, `warps 6..7` scales/idle).
+/// `RingPipeline` (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA + `tcgen05.cp`,
+/// `warps 6..7` gathered-A / block-scale stager or idle).
 pub const fn uses_blackwell_warp_spec(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -1820,10 +1867,61 @@ pub const fn uses_blackwell_warp_spec(
 ) -> bool {
     matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && uses_tma
-        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
         && !req.uses_clc
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && !req.dtype.is_block_scaled_fp4()
+        && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+}
+
+/// Number of `tcgen05.cp.32x128b.warpx4` scale subtile slots staged per K-step on Blackwell
+/// warp-specialized block-scaled kernels (`1` for MXFP8/MxFp4, `tile_k / 64` for NVFP4).
+pub const fn block_scale_sf_slots(req: GemmPlanRequest, tile_k: u32) -> u32 {
+    if matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
+        && matches!(req.dtype, MmaDType::NvFp4)
+    {
+        let slots = tile_k / 64;
+        if slots == 0 { 1 } else { slots }
+    } else if matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    ) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Extra SMEM bytes per stage needed by warps 6..7 to stage 512 B `[32, 16]` scale blocks for
+/// `tcgen05.cp.32x128b.warpx4` on Blackwell warp-specialized block-scaled kernels.
+pub const fn block_scale_smem_bytes_per_stage(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    uses_tma: bool,
+    tile_n: u32,
+    tile_k: u32,
+) -> u32 {
+    if !uses_blackwell_warp_spec(req, exec_family, uses_tma) {
+        return 0;
+    }
+    let slots = block_scale_sf_slots(req, tile_k);
+    if slots == 0 {
+        return 0;
+    }
+    let sfb_chunks = if tile_n > 128 { 2 } else { 1 };
+    slots * (1 + sfb_chunks) * 512
+}
+
+/// Exact TMEM scale-factor columns needed per turn on Blackwell `tcgen05` block-scaled kernels
+/// (enough for ALL `k_subtiles` simultaneously on NVFP4, eliminating per-subtile stalls).
+pub const fn block_scale_tmem_cols(req: GemmPlanRequest, tile_n: u32, tile_k: u32) -> u32 {
+    let needs = req.dtype.is_block_scaled_fp4()
+        || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
+    if !needs {
+        return 0;
+    }
+    let sfb_chunks = if tile_n > 128 { 2 } else { 1 };
+    let slots = block_scale_sf_slots(req, tile_k);
+    let eff_slots = if slots == 0 { 1 } else { slots };
+    eff_slots * (4 + 4 * sfb_chunks)
 }
 
 #[allow(clippy::question_mark)]
@@ -1908,18 +2006,12 @@ fn plan_gemm_for_tma(
         return Ok(None);
     }
 
-    let threads_per_block = match exec_family {
-        NvidiaIsaFamily::HopperWgmmaTma => {
-            if is_tgmm { 128 } else { (1 + warpgroups) * 128 }
-        }
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            if uses_blackwell_warp_spec(req, exec_family, uses_tma) {
-                256
-            } else {
-                128
-            }
-        }
-        _ => 128,
+    let threads_per_block = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+        if is_tgmm { 128 } else { (1 + warpgroups) * 128 }
+    } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) {
+        256
+    } else {
+        128
     };
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -1930,18 +2022,26 @@ fn plan_gemm_for_tma(
 
     let (tmem_turns, tmem_columns) =
         if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-            derive_blackwell_tmem_turns(tile_n, needs_tmem_scales, facts.max_tmem_columns)?
+            let sf_cols = if needs_tmem_scales {
+                block_scale_tmem_cols(req, tile_n, tile_k)
+            } else {
+                0
+            };
+            derive_blackwell_tmem_turns_with_scales(tile_n, sf_cols, facts.max_tmem_columns)?
         } else {
             (1, 0)
         };
 
-    let (stages, stage_stride_bytes, stage_smem_bytes) = derive_gemm_stage_budget(
+    let extra_stage_bytes =
+        block_scale_smem_bytes_per_stage(req, exec_family, uses_tma, tile_n, tile_k);
+    let (stages, stage_stride_bytes, stage_smem_bytes) = derive_gemm_stage_budget_with_extra(
         req.dtype,
         tile_m,
         tile_n,
         tile_k,
         cta_group,
         has_step_scales,
+        extra_stage_bytes,
         facts.max_smem_bytes,
         req.requested_stages,
     )?;

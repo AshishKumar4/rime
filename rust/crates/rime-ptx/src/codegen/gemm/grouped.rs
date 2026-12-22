@@ -42,7 +42,9 @@ use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
 };
-use crate::codegen::gemm::ring::emit_pipelined_mma_sync_k_loop;
+use crate::codegen::gemm::ring::{
+    PipelineMode, build_ws_tcgen05_gmm_kernel, derive_pipeline_mode, emit_pipelined_mma_sync_k_loop,
+};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map,
@@ -86,7 +88,7 @@ fn grouped_output_mask(out: GemmOutputDType) -> u16 {
 /// Emits 2D TMA loads for ungathered `A` (when `load_a_tma`) and 3D TMA loads for expert `W[g]`
 /// (`swiglu_b_segments ∈ {0, 2, 4}`).
 #[allow(clippy::too_many_arguments)]
-fn emit_gmm_tma_atoms(
+pub(crate) fn emit_gmm_tma_atoms(
     body: &mut Vec<String>,
     dtype: MmaDType,
     swizzle: SwizzleMode,
@@ -529,6 +531,12 @@ fn build_gmm_blackwell(
     params: Vec<PtxParam>,
 ) -> PtxKernel {
     let req = spec.req;
+    if matches!(
+        derive_pipeline_mode(req, NvidiaIsaFamily::BlackwellTcgen05Tmem, plan.uses_tma),
+        PipelineMode::WarpSpecializedTcgen05
+    ) {
+        return build_ws_tcgen05_gmm_kernel(spec, plan, b_kn_swz, kernel_name, params);
+    }
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     let a_uses_tma = plan.uses_tma && !has_gather;
@@ -774,7 +782,6 @@ fn build_gmm_blackwell(
     }
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
-    body.push("mov.u32 %r_pstage, 0;".into());
     body.push("mov.u32 %r_turn, 0;".into());
     if per_subtile_scales && !batched_nvfp4_scales {
         body.push("mov.u32 %r_sub_par, 0;".into());
@@ -2887,16 +2894,18 @@ fn emit_tgmm_transpose_stage(
 ) {
     let a_elems = tile_m * tile_k;
     let b_elems = tile_n * tile_k;
-    for (total_el, base_c_reg, lim_c_reg, gptr, s_off, use_gath, pfx) in [
-        (a_elems, dy_base_reg, "%r_N", "%rd_dy", 0u32, false, "DY"),
-        (b_elems, x_base_reg, "%r_K", "%rd_x", a_bytes, has_gather, "X"),
+    for (total_el, tile_cols, base_c_reg, lim_c_reg, gptr, s_off, use_gath, pfx) in [
+        (a_elems, tile_m, dy_base_reg, "%r_N", "%rd_dy", 0u32, false, "DY"),
+        (b_elems, tile_n, x_base_reg, "%r_K", "%rd_x", a_bytes, has_gather, "X"),
     ] {
         body.push("mov.u32 %r_el, %r_tid;".into());
         body.push(format!("L_LD_{pfx}:"));
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_el};"));
         body.push(format!("@%p_v bra L_LDE_{pfx};"));
-        body.push(format!("div.u32 %r_lr, %r_el, {tile_k};"));
-        body.push(format!("rem.u32 %r_lt, %r_el, {tile_k};"));
+        // Coalesced global reads: neighboring lanes walk contiguous columns (`%r_lr`) within the
+        // same token row (`%r_lt`), sharing 1 cache line + 1 broadcast `gather[gt]` per warp.
+        body.push(format!("div.u32 %r_lt, %r_el, {tile_cols};"));
+        body.push(format!("rem.u32 %r_lr, %r_el, {tile_cols};"));
         body.push(format!("add.u32 %r_gc, {base_c_reg}, %r_lr;"));
         body.push("add.u32 %r_gt, %r_t, %r_lt;".into());
         body.push(format!("setp.lt.u32 %p_r_in, %r_gc, {lim_c_reg};"));
@@ -2946,7 +2955,10 @@ fn emit_tgmm_transpose_stage(
                 body.push(format!("add.u32 %r_dst, %r_dst, {s_off};"));
             }
         } else {
-            body.push(format!("mul.lo.u32 %r_soff, %r_el, {elem_bytes};"));
+            body.push(format!("mad.lo.u32 %r_soff, %r_lr, {tile_k}, %r_lt;"));
+            if elem_bytes > 1 {
+                body.push(format!("mul.lo.u32 %r_soff, %r_soff, {elem_bytes};"));
+            }
             body.push(format!("add.u32 %r_dst, %r_sbase, {s_off};"));
             body.push("add.u32 %r_dst, %r_dst, %r_soff;".into());
         }
@@ -3292,7 +3304,6 @@ fn build_tgmm_blackwell(
     }
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
-    body.push("mov.u32 %r_pstage, 0;".into());
     body.push("mov.u32 %r_turn, 0;".into());
     if per_subtile_scales && !batched_nvfp4_scales {
         body.push("mov.u32 %r_sub_par, 0;".into());

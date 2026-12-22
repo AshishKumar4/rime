@@ -2425,7 +2425,7 @@ mod tests {
                 &[buf2(in_dt, 128, in_k), buf2(in_dt, 128, in_k), buf2(Bt::U8, 128, 16), buf2(Bt::U8, 128, 16)],
                 &[buf2(Bt::Bf16, 128, 128)],
                 [1, 1, 1],
-                [128, 1, 1],
+                k.formal_abi.required_block,
                 [1, 1, 1],
                 k.smem_bytes,
                 Some(&[]),
@@ -2446,7 +2446,7 @@ mod tests {
                 ],
                 &[buf2(Bt::Bf16, 128, 128)],
                 [1, 1, 1],
-                [128, 1, 1],
+                k.formal_abi.required_block,
                 [1, 1, 1],
                 k.smem_bytes,
                 Some(&[]),
@@ -2474,7 +2474,7 @@ mod tests {
                 &[buf2(Bt::U8, 128, 48), buf2(Bt::U8, 128, 48), buf2(Bt::U8, 128, 6), buf2(Bt::U8, 128, 6)],
                 &[buf2(Bt::Bf16, 128, 128)],
                 [1, 1, 1],
-                [128, 1, 1],
+                k.formal_abi.required_block,
                 [1, 1, 1],
                 k.smem_bytes,
                 Some(&[]),
@@ -7483,6 +7483,122 @@ mod tests {
                     (got[r * n + c] - want).abs() <= 1e-2,
                     "WS tcgen05 mismatch at ({r},{c}): got {} want {want}",
                     got[r * n + c]
+                );
+            }
+        }
+
+        // Block-scaled MXFP8 256-thread 3-role `RingPipeline` (`warps 6..7` stage 512 B `[32, 16]`
+        // scale panels -> `warp 5` issues `tcgen05.cp.cta_group::1.32x128b.warpx4` + `tcgen05.mma`).
+        let mx_req = GemmPlanRequest {
+            m: 128,
+            n: 128,
+            k: 256,
+            dtype: MmaDType::F8E4M3,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_n: 64,
+            requested_tile_k: 128,
+            requested_stages: 2,
+            ..base_stage4_req()
+        };
+        let mx_plan = derive_gemm_plan(mx_req, facts_1sm).unwrap();
+        assert_eq!(mx_plan.threads_per_block, 256);
+        let mx_k = emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: mx_req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            facts_1sm,
+        )
+        .unwrap();
+        assert!(mx_k.ptx_text.contains("tcgen05.cp.cta_group::1.32x128b.warpx4"));
+        let (mx_m, mx_n, mx_kk) = (128usize, 128usize, 256usize);
+        let mx_a_bytes: Vec<u8> = (0..mx_m * mx_kk)
+            .map(|i| [0x38u8, 0x3Cu8, 0x40u8, 0xB8u8][i % 4]) // 1.0, 1.5, 2.0, -1.0
+            .collect();
+        let mx_b_bytes: Vec<u8> = (0..mx_n * mx_kk)
+            .map(|i| [0x38u8, 0x40u8, 0xBCu8, 0x3Cu8][(i * 3 + 1) % 4]) // 1.0, 2.0, -1.5, 1.5
+            .collect();
+        let mx_sfa: Vec<u8> = (0..mx_m * (mx_kk / 32))
+            .map(|i| 0x7Eu8 + (i % 3) as u8) // 0.5, 1.0, 2.0
+            .collect();
+        let mx_sfb: Vec<u8> = (0..mx_n * (mx_kk / 32))
+            .map(|i| 0x7Eu8 + ((i * 5 + 1) % 3) as u8)
+            .collect();
+        let (mx_bm, mx_bn) = derive_gemm_tma_box_mn(mx_plan, mx_req.epilogue);
+        let mx_res = run_ptx_grid(
+            &mx_k.ptx_text,
+            [1, 1],
+            mx_k.threads_per_block,
+            mx_k.smem_bytes,
+            &[
+                (
+                    "tmap_a",
+                    ParamVal::Tma2d {
+                        buf: 0,
+                        rows: mx_m as u32,
+                        cols: mx_kk as u32,
+                        box_rows: mx_bm,
+                        box_cols: mx_plan.tile_k,
+                        elem_bytes: 1,
+                    },
+                ),
+                (
+                    "tmap_b",
+                    ParamVal::Tma2d {
+                        buf: 1,
+                        rows: mx_n as u32,
+                        cols: mx_kk as u32,
+                        box_rows: mx_bn,
+                        box_cols: mx_plan.tile_k,
+                        elem_bytes: 1,
+                    },
+                ),
+                ("p_sfa", ParamVal::Buf(2)),
+                ("p_sfb", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_m", ParamVal::U32(mx_m as u32)),
+                ("p_n", ParamVal::U32(mx_n as u32)),
+                ("p_k", ParamVal::U32(mx_kk as u32)),
+            ],
+            vec![
+                mx_a_bytes.clone(),
+                mx_b_bytes.clone(),
+                mx_sfa.clone(),
+                mx_sfb.clone(),
+                vec![0u8; mx_m * mx_n * 4],
+            ],
+        );
+        let dec_e4m3 = |b: u8| -> f32 {
+            let s = (b & 0x80) != 0;
+            let e = ((b >> 3) & 0xF) as i32;
+            let m = (b & 0x7) as f32;
+            let v = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+            if s { -v } else { v }
+        };
+        let dec_ue8m0 = |b: u8| f32::from_bits((b as u32) << 23);
+        let mx_got = crate::codegen::rows::ptx_eval::read_f32s(&mx_res.buffers[4]);
+        for r in [0usize, 31, 32, 64, 96, 127] {
+            for c in [0usize, 31, 32, 63, 64, 95, 127] {
+                let mut want = 0.0f32;
+                for p in 0..mx_kk {
+                    let sa = dec_ue8m0(mx_sfa[r * (mx_kk / 32) + p / 32]);
+                    let sb = dec_ue8m0(mx_sfb[c * (mx_kk / 32) + p / 32]);
+                    want += (dec_e4m3(mx_a_bytes[r * mx_kk + p]) * sa)
+                        * (dec_e4m3(mx_b_bytes[c * mx_kk + p]) * sb);
+                }
+                assert!(
+                    (mx_got[r * mx_n + c] - want).abs() <= 1e-2,
+                    "WS tcgen05.cp MXFP8 mismatch at ({r},{c}): got {} want {want}",
+                    mx_got[r * mx_n + c]
                 );
             }
         }
