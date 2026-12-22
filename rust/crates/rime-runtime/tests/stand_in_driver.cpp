@@ -10,12 +10,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -25,7 +25,8 @@ using Op = std::function<void()>;
 struct Stream {
     uint64_t submitted = 0, completed = 0;
     bool held = false, capturing = false;
-    std::vector<Op> captured, waiting;
+    std::vector<Op> captured;
+    std::deque<Op> waiting;
 };
 struct Event {
     Stream* stream = nullptr;
@@ -49,6 +50,7 @@ struct Graph {
 struct Block {
     size_t bytes;
     bool live;
+    CUcontext context;
 };
 struct Descriptor {
     uint64_t address;
@@ -64,6 +66,7 @@ std::recursive_mutex lock;
 std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
+bool refusing_launches = false;
 int primary_context, host_context;
 thread_local CUcontext current = nullptr;
 
@@ -79,9 +82,15 @@ void note(const T&... parts) {
 Stream* of(CUstream handle) { return reinterpret_cast<Stream*>(handle); }
 uint64_t id(const void* handle) { return reinterpret_cast<uint64_t>(handle); }
 
+void step(Stream* stream) {
+    Op op = std::move(stream->waiting.front());
+    stream->waiting.pop_front();
+    op();
+    ++stream->completed;
+}
+
 void finish(Stream* stream) {
-    for (const Op& op : std::exchange(stream->waiting, {})) op();
-    stream->completed = stream->submitted;
+    while (!stream->waiting.empty()) step(stream);
 }
 
 CUresult submit(CUstream handle, Op op) {
@@ -96,11 +105,23 @@ CUresult submit(CUstream handle, Op op) {
     return CUDA_SUCCESS;
 }
 
-void touch(const char* what, CUdeviceptr address) {
+const Block* find(CUdeviceptr address) {
     auto after = memory.upper_bound(address);
-    if (after == memory.begin()) return;
+    if (after == memory.begin()) return nullptr;
     const auto& [start, block] = *std::prev(after);
-    if (address < start + block.bytes && !block.live) note("use-after-free ", what, " ", address);
+    return address < start + block.bytes ? &block : nullptr;
+}
+
+// Checked when work runs.
+void touch(const char* what, CUdeviceptr address) {
+    const Block* block = find(address);
+    if (block && !block->live) note("use-after-free ", what, " ", address);
+}
+
+// Checked when work is put on a stream, recording or not.
+void name(const char* what, CUdeviceptr address) {
+    const Block* block = find(address);
+    if (block && block->context != current) note("wrong-context ", what, " ", address);
 }
 
 CUresult allocate(CUdeviceptr* out, size_t bytes) {
@@ -108,7 +129,7 @@ CUresult allocate(CUdeviceptr* out, size_t bytes) {
     void* block = std::aligned_alloc(512, (bytes + 511) / 512 * 512);
     std::memset(block, 0xCD, bytes);
     *out = reinterpret_cast<CUdeviceptr>(block);
-    memory[*out] = {bytes, true};
+    memory[*out] = {bytes, true, current};
     return CUDA_SUCCESS;
 }
 
@@ -151,16 +172,22 @@ std::ostream& operator<<(std::ostream& out, const Shape& shape) {
 
 CUresult launch(CUfunction handle, Shape grid, Shape block, Shape cluster, unsigned smem,
                 CUstream stream, void** values) {
+    if (refusing_launches) return CUDA_ERROR_LAUNCH_FAILED;
     auto* function = reinterpret_cast<Function*>(handle);
     if (smem > kPortableSmem && smem > unsigned(function->opted_in_smem)) return CUDA_ERROR_INVALID_VALUE;
     if (grid.x % cluster.x || grid.y % cluster.y || grid.z % cluster.z) return CUDA_ERROR_INVALID_VALUE;
     std::vector<std::vector<uint8_t>> params;
     for (size_t i = 0; i < function->params.size(); ++i) {
         const auto* value = static_cast<const uint8_t*>(values[i]);
+        if (function->params[i].bytes >= sizeof(CUdeviceptr)) {
+            CUdeviceptr address;
+            std::memcpy(&address, value, sizeof address);
+            name("launch", address);
+        }
         if (reinterpret_cast<uintptr_t>(value) % function->params[i].align) note("misaligned parameter ", i);
         params.emplace_back(value, value + function->params[i].bytes);
     }
-    std::string name = function->name;
+    std::string symbol = function->name;
     return submit(stream, [=] {
         std::ostringstream bytes;
         for (const auto& param : params) {
@@ -170,7 +197,7 @@ CUresult launch(CUfunction handle, Shape grid, Shape block, Shape cluster, unsig
             bytes << " ";
             for (uint8_t byte : param) bytes << "0123456789abcdef"[byte >> 4] << "0123456789abcdef"[byte & 15];
         }
-        note("launch ", name, " ", grid, " ", block, " ", cluster, " ", smem, " ", id(stream), bytes.str());
+        note("launch ", symbol, " ", grid, " ", block, " ", cluster, " ", smem, " ", id(stream), bytes.str());
     });
 }
 
@@ -195,9 +222,18 @@ void stand_in_set_capability(int major, int minor) {
     capability[0] = major;
     capability[1] = minor;
 }
+void stand_in_refuse_launches(int refuse) {
+    Guard guard(lock);
+    refusing_launches = refuse;
+}
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
+}
+// Runs the first piece of work a held stream has left undone.
+void stand_in_step(CUstream stream) {
+    Guard guard(lock);
+    step(of(stream));
 }
 void stand_in_finish(CUstream stream) {
     Guard guard(lock);
@@ -327,6 +363,7 @@ CUresult CUDAAPI cuMemFreeAsync(CUdeviceptr address, CUstream stream) {
 }
 CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr address, unsigned char value, size_t bytes, CUstream stream) {
     Guard guard(lock);
+    name("memset", address);
     return submit(stream, [=] {
         touch("memset", address);
         std::memset(reinterpret_cast<void*>(address), value, bytes);
@@ -335,6 +372,7 @@ CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr address, unsigned char value, size_
 }
 CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr to, const void* from, size_t bytes, CUstream stream) {
     Guard guard(lock);
+    name("upload", to);
     return submit(stream, [=] {
         touch("upload", to);
         std::memcpy(reinterpret_cast<void*>(to), from, bytes);
@@ -342,6 +380,7 @@ CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr to, const void* from, size_t byte
 }
 CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUstream stream) {
     Guard guard(lock);
+    name("download", from);
     return submit(stream, [=] {
         touch("download", from);
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);

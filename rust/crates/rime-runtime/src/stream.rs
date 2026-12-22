@@ -6,7 +6,7 @@ use cuda_async::cuda_graph::CudaGraph;
 use cuda_async::device_operation::{DeviceOp, ExecutionContext, value, with_context};
 use cuda_async::error::DeviceError;
 use cuda_core::completion::retain_until_complete;
-use cuda_core::{Context, Event, RawDeviceBuffer};
+use cuda_core::{Context, DriverError, Event, RawDeviceBuffer};
 
 use crate::{Launch, RuntimeError};
 
@@ -62,9 +62,17 @@ impl Stream {
 
     /// Waits for everything put on the stream so far.
     pub fn synchronize(&mut self) -> Result<(), RuntimeError> {
-        self.raw.synchronize()?;
-        self.release_finished();
-        Ok(())
+        self.wait_with(cuda_core::Stream::synchronize)
+    }
+
+    /// Calls `wait`, which returns `Ok` only when everything put on the stream is done.
+    pub(crate) fn wait_with<T>(
+        &mut self,
+        wait: impl FnOnce(&cuda_core::Stream) -> Result<T, DriverError>,
+    ) -> Result<T, RuntimeError> {
+        let waited = wait(&self.raw)?;
+        self.running.clear();
+        Ok(waited)
     }
 
     /// Takes a lease on each of `buffers`, to write it where the flag says so, then calls `enqueue`
@@ -75,7 +83,13 @@ impl Stream {
         kept: impl Send + 'static,
         enqueue: impl FnOnce(&Arc<cuda_core::Stream>) -> Result<(), DeviceError>,
     ) -> Result<(), RuntimeError> {
-        self.release_finished();
+        while let Some(submission) = self.running.front() {
+            // An error here is an earlier failure, reported before any new work goes on.
+            if !submission.finished.query()? {
+                break;
+            }
+            self.running.pop_front();
+        }
         let mut leases = Vec::with_capacity(buffers.len());
         for (storage, written) in buffers {
             leases.push(storage.acquire(&self.raw, *written, false)?);
@@ -96,21 +110,14 @@ impl Stream {
         }
         Ok(enqueued?)
     }
-
-    pub(crate) fn release_finished(&mut self) {
-        while let Some(submission) = self.running.front()
-            && matches!(submission.finished.query(), Ok(true))
-        {
-            self.running.pop_front();
-        }
-    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        self.release_finished();
         if !self.running.is_empty() {
-            // If this fails it has leaked what it was given, which is all that is safe.
+            // Even finished submissions go along: dropping one runs its buffers' owners, and if one
+            // panicked here, the unfinished ones would be dropped too. If this call fails it has
+            // leaked what it was given, which is all that is safe.
             let _ = retain_until_complete((take(&mut self.running), self.raw.clone()), &self.raw);
         }
     }
@@ -133,6 +140,9 @@ impl Graph {
         let mut buffers = Vec::new();
         for launch in &mut launches {
             buffers.append(&mut launch.buffers);
+        }
+        if (buffers.iter()).any(|(storage, _)| storage.context() != context) {
+            return Err(RuntimeError::invalid_context());
         }
         // CUDA records whatever reaches the stream meanwhile, so it is one nothing else can reach.
         let stream = context.new_stream()?;

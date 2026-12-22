@@ -98,9 +98,7 @@ impl Tensor {
         // memory before handing it out, and `from_storage` asks it of any other. Any are a valid `T`.
         let typed =
             unsafe { DeviceBuffer::<T>::from_storage_copy(self.storage.clone(), elements)? };
-        let elements = typed.to_host_vec(stream.raw())?;
-        stream.release_finished();
-        Ok(elements)
+        stream.wait_with(|raw| typed.to_host_vec(raw))
     }
 }
 

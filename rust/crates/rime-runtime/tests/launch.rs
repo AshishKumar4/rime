@@ -52,6 +52,7 @@ impl Driver {
             _turn: turn,
         };
         driver.set_capability(10, 3);
+        driver.refuse_launches(false);
         driver.journal();
         driver.seen.clear();
         driver
@@ -126,8 +127,23 @@ impl Driver {
     }
 
     fn assert_no_misuse(&mut self) {
-        for fault in ["use-after-free", "double-free", "misaligned"] {
+        for fault in [
+            "use-after-free",
+            "double-free",
+            "misaligned",
+            "wrong-context",
+        ] {
             assert_eq!(self.position(fault), None, "{:#?}", self.seen);
+        }
+    }
+
+    fn refuse_launches(&self, refuse: bool) {
+        type Refuse = unsafe extern "C" fn(c_int);
+        // SAFETY: the stand-in defines this function with this signature.
+        unsafe {
+            self.library
+                .get::<Refuse>(b"stand_in_refuse_launches")
+                .unwrap()(refuse.into())
         }
     }
 
@@ -140,6 +156,11 @@ impl Driver {
     /// Leaves work put on `stream` undone, until it is waited for or let [`finish`](Self::finish).
     fn hold(&self, stream: *mut c_void) {
         self.on_stream(b"stand_in_hold", stream);
+    }
+
+    /// Does the first piece of work a held `stream` has left undone.
+    fn step(&self, stream: *mut c_void) {
+        self.on_stream(b"stand_in_step", stream);
     }
 
     fn finish(&self, stream: *mut c_void) {
@@ -303,6 +324,7 @@ fn a_refused_launch_has_not_zeroed_its_results() {
 
     assert_eq!(driver.launches().len(), 0);
     assert_eq!(y.to_host::<f32>(&mut stream).unwrap(), ones);
+    driver.assert_no_misuse();
 }
 
 /// Once a stream is synchronized, others can use what it wrote at once, not when some worker has
@@ -418,14 +440,14 @@ fn an_unfinished_launch_keeps_its_buffers_and_keeps_other_streams_off_them() {
     driver.assert_no_misuse();
 }
 
-/// Another runtime's array, whose owner this holds.
-struct HostArray {
+/// Another runtime's array. `released` is called where it is let go.
+struct HostArray<F: Fn() + Send + Sync + 'static> {
     memory: RawDeviceBuffer,
-    _owner: Arc<()>,
+    released: F,
 }
 
 // SAFETY: it holds the storage these describe.
-unsafe impl DeviceAllocation for HostArray {
+unsafe impl<F: Fn() + Send + Sync + 'static> DeviceAllocation for HostArray<F> {
     fn device_ptr(&self) -> sys::CUdeviceptr {
         self.memory.cu_deviceptr()
     }
@@ -435,6 +457,80 @@ unsafe impl DeviceAllocation for HostArray {
     fn context(&self) -> Arc<Context> {
         self.memory.context().clone()
     }
+}
+
+impl<F: Fn() + Send + Sync + 'static> Drop for HostArray<F> {
+    fn drop(&mut self) {
+        (self.released)();
+    }
+}
+
+/// `tensor`'s memory, brought back in as another runtime's array.
+fn from_host_array(tensor: &Tensor, released: impl Fn() + Send + Sync + 'static) -> Tensor {
+    let memory = tensor.storage().clone();
+    let (contract, bytes) = (tensor.contract(), memory.len_bytes());
+    let storage = RawDeviceBuffer::foreign(Arc::new(HostArray { memory, released }), bytes);
+    let dims = &contract.dims[..contract.rank as usize];
+    // SAFETY: the tests that call this use the memory only through the tensor it returns.
+    unsafe { Tensor::from_storage(contract.dtype, dims, storage) }.unwrap()
+}
+
+/// Dropping a stream must not run a buffer's owner while later work is unfinished: were it to panic,
+/// the buffers of that work would go with it.
+#[test]
+fn a_dropped_stream_keeps_unfinished_buffers_whatever_their_owners_do() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let [first, second] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap());
+    stream.synchronize().unwrap();
+    let here = std::thread::current().id();
+    let first = from_host_array(&first, move || {
+        assert_ne!(std::thread::current().id(), here)
+    });
+
+    driver.hold(handle);
+    first.write(&mut stream, &[1.0f32; 4]).unwrap();
+    second.write(&mut stream, &[2.0f32; 4]).unwrap();
+    driver.step(handle);
+    drop(first);
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stream)));
+    assert_driver_error(
+        second.to_host::<f32>(&mut other),
+        sys::cudaError_enum_CUDA_ERROR_NOT_READY,
+    );
+    assert!(dropped.is_ok());
+    driver.finish(handle);
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn a_launch_the_driver_refuses_is_an_error_run_or_recorded() {
+    let driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+    let [x, y, sum] = norm_buffers(&gpu, &mut stream);
+    let launch = || kernel.launch(&[&x], &[&y, &sum], &[EPS]).unwrap();
+    driver.refuse_launches(true);
+    let failed = sys::cudaError_enum_CUDA_ERROR_LAUNCH_FAILED;
+    assert_driver_error(stream.run(launch()), failed);
+    assert_driver_error(gpu.record(vec![launch()]).map(drop), failed);
+    driver.refuse_launches(false);
+    stream.run(launch()).unwrap();
+}
+
+#[test]
+fn an_earlier_failure_is_reported_before_more_work_goes_on() {
+    let _driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
+    let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;
+    gpu.context().record_err(Err::<(), _>(DriverError(lost)));
+    assert_driver_error(tensor.write(&mut stream, &[1.0f32; 4]), lost);
+    assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [0.0; 4]);
 }
 
 #[test]
@@ -450,13 +546,8 @@ fn a_host_runtimes_context_stream_and_memory_are_used_in_place_and_left_alive() 
         // SAFETY: nor this stream, which nothing else uses.
         let mut stream = unsafe { gpu.borrow_stream(host_stream, stream_owner.clone()) };
         let [x, y, sum] = norm_buffers(&gpu, &mut stream);
-        let array = Arc::new(HostArray {
-            memory: x.storage().clone(),
-            _owner: memory_owner.clone(),
-        });
-        let storage = RawDeviceBuffer::foreign(array, x.storage().len_bytes());
-        // SAFETY: nothing else uses the array.
-        let x = unsafe { Tensor::from_storage(BufferDType::Bf16, &[3, 2560], storage) }.unwrap();
+        let held = memory_owner.clone();
+        let x = from_host_array(&x, move || assert!(Arc::strong_count(&held) > 1));
         let launch = load(&gpu, &norm()).launch(&[&x], &[&y, &sum], &[EPS]);
         stream.run(launch.unwrap()).unwrap();
 
