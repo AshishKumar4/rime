@@ -431,7 +431,7 @@ inductive codegen.attention.AttentionMask where
 | SlidingWindow : Std.U32 → codegen.attention.AttentionMask
 
 /-- [rime_ptx::codegen::attention::plan::AttentionScheduleKind]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 28:0-36:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 27:0-35:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.plan.AttentionScheduleKind where
@@ -480,7 +480,7 @@ inductive codegen.legalize.IsaLegalityError where
 | ArithmeticOverflow : codegen.legalize.IsaLegalityError
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanError]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 54:0-66:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 53:0-65:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.plan.AttentionPlanError where
@@ -512,7 +512,7 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 70:0-93:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 69:0-92:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionPlanRequest where
   kind : codegen.attention.plan.AttentionScheduleKind
@@ -557,7 +557,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 97:0-119:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 96:0-118:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -580,7 +580,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 123:0-132:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 122:0-131:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -593,7 +593,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   cta_div : Std.U32
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 136:0-141:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 135:0-140:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
@@ -625,7 +625,7 @@ structure codegen.legalize.NvidiaTargetFacts where
   supports_pingpong : Bool
 
 /-- [rime_ptx::codegen::gemm::plan::GemmKernelKind]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 27:0-35:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 24:0-32:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmKernelKind where
@@ -638,7 +638,7 @@ inductive codegen.gemm.plan.GemmKernelKind where
 | LinearCeMerge : codegen.gemm.plan.GemmKernelKind
 
 /-- [rime_ptx::codegen::gemm::plan::GemmGatherMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 44:0-48:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 41:0-45:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmGatherMode where
@@ -647,7 +647,7 @@ inductive codegen.gemm.plan.GemmGatherMode where
 | GatheredSteps : codegen.gemm.plan.GemmGatherMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmOutputDType]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 52:0-59:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 49:0-56:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmOutputDType where
@@ -659,7 +659,7 @@ inductive codegen.gemm.plan.GemmOutputDType where
 | NvFp4 : codegen.gemm.plan.GemmOutputDType
 
 /-- [rime_ptx::codegen::gemm::plan::GemmEpilogue]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 115:0-127:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 116:0-128:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmEpilogue where
@@ -674,7 +674,7 @@ inductive codegen.gemm.plan.GemmEpilogue where
 | GegluPacked : codegen.gemm.plan.GemmEpilogue
 
 /-- [rime_ptx::codegen::gemm::plan::GemmScaleMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 159:0-170:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 160:0-171:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmScaleMode where
@@ -685,7 +685,7 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | WeightOnlyMxFp8 : codegen.gemm.plan.GemmScaleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 200:0-218:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 201:0-219:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmPlanError where
@@ -710,7 +710,7 @@ inductive codegen.gemm.plan.GemmPlanError where
   codegen.gemm.plan.GemmPlanError
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 222:0-244:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 223:0-248:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmPlanRequest where
   kind : codegen.gemm.plan.GemmKernelKind
@@ -733,9 +733,10 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_tile_n : Std.U32
   requested_tile_k : Std.U32
   requested_stages : Std.U32
+  requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 248:0-273:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 252:0-277:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -762,7 +763,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2052:0-2056:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1954:0-1958:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool

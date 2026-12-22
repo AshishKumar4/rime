@@ -1678,7 +1678,7 @@ mod tests {
         else {
             panic!("expected Attention plan");
         };
-        assert_eq!((block_q, block_kv, head_dim, stages, gqa_ratio, swizzle), (128, 64, 64, 2, 4, SwizzleMode::B128));
+        assert_eq!((block_q, block_kv, head_dim, stages, gqa_ratio, swizzle), (128, 64, 64, 3, 4, SwizzleMode::B128));
         let b300_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: b300_plan.backend_config,
             target: b300,

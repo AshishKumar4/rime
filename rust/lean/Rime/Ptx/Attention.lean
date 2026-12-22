@@ -2,6 +2,7 @@ import RimePtx.Funs
 import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Gemm
+import Rime.Facts.Wave
 
 /-!
 # Stage 4 `attention` / FlashDecoding / QSA hardware planners (`rime_ptx::codegen::attention::plan`)
@@ -11,7 +12,8 @@ Unbounded Lean 4 proofs over all 4 Aeneas-extracted certifying planners and vali
 - `derive_attention_gqa_ratio_spec`: exact positive integer GQA divisibility `num_q_heads = g * num_kv_heads`
   and `num_q_heads ≤ 65535` (no CUDA `grid.z` or `u16` ABI truncation).
 - `validate_paged_kv_alignment_spec`: exact paged-KV block alignment (`page_size | block_kv` or `block_kv | page_size`).
-- `derive_decode_kv_splits_spec`: panic-free FlashDecoding Split-KV wave sizing in `[1, 64]`.
+- `derive_decode_kv_splits_spec`: panic-free FlashDecoding Split-KV wave sizing: what is asked for, or the fewest splits of
+  least time (`Rime.Facts.split_parts_spec`).
 - `derive_attention_plan_sound`: end-to-end certified `AttentionLaunchPlan` invariants across
   DecodeSplitKv / DecodeMerge / QsaForward / QsaBackward / PrefillForward / PrefillBackward,
   preserving exact GQA quotient, exact requested `head_dim`/`value_dim`, CUDA grid bounds,
@@ -431,8 +433,8 @@ theorem validate_paged_kv_alignment_spec (page_size block_kv : Std.U32) :
           simpa [core.num.U32.is_multiple_of] using hbm
         exact fun _ => ⟨hb_pos, Or.inl hmod⟩
 
-/-- `derive_decode_kv_splits` never panics and certifies `splits ∈ [1, 64]` alongside positive
-`batch`, `num_kv_heads`, `seq_kv`, and `block_kv`. -/
+/-- `derive_decode_kv_splits` never panics and takes at least one split of positive `batch`, `num_kv_heads`, `seq_kv` and
+`block_kv`: those asked for, or what `split_parts` finds. -/
 @[step]
 theorem derive_decode_kv_splits_spec
     (batch num_kv_heads seq_kv block_kv multiprocessors requested_splits : Std.U32) :
@@ -441,7 +443,7 @@ theorem derive_decode_kv_splits_spec
       match r with
       | .Err _ => True
       | .Ok s =>
-        1 ≤ s.val ∧ s.val ≤ 64 ∧
+        1 ≤ s.val ∧ (requested_splits.val > 0 → s = requested_splits) ∧
         batch.val > 0 ∧ num_kv_heads.val > 0 ∧ seq_kv.val > 0 ∧ block_kv.val > 0 ⦄ := by
   unfold codegen.attention.plan.derive_decode_kv_splits
   by_cases hb : batch = 0#u32
@@ -467,80 +469,20 @@ theorem derive_decode_kv_splits_spec
             have : seq_kv.val ≤ U32.max := by scalar_tac
             omega
           step as ⟨kv_tiles, _⟩
-          have h64 : codegen.attention.plan.ATTENTION_MAX_KV_SPLITS.val = 64 := by
-            simp [codegen.attention.plan.ATTENTION_MAX_KV_SPLITS]
           by_cases hreq : requested_splits > 0#u32
-          · simp only [hreq, ↓reduceIte]
-            by_cases hgt : requested_splits > codegen.attention.plan.ATTENTION_MAX_KV_SPLITS
-            · simp only [hgt, ↓reduceIte, WP.spec_ok]
-            · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              have hlo : 1 ≤ requested_splits.val := by scalar_tac
-              have hhi : requested_splits.val ≤ codegen.attention.plan.ATTENTION_MAX_KV_SPLITS.val := by scalar_tac
-              exact ⟨hlo, by omega, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
-          · simp only [hreq, ↓reduceIte, lift, bind_ok]
+          · simp only [hreq, ↓reduceIte, WP.spec_ok]
+            exact ⟨by scalar_tac, fun _ => trivial, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
+          · simp only [hreq, ↓reduceIte, lift, bind_ok, core.num.U32.saturating_mul]
             have hbw_fit : (UScalar.cast .U64 batch).val * (UScalar.cast .U64 num_kv_heads).val ≤ U64.max := by
               have h1 : (UScalar.cast .U64 batch).val ≤ U32.max := by scalar_tac
               have h2 : (UScalar.cast .U64 num_kv_heads).val ≤ U32.max := by scalar_tac
               rw [U32.max_eq, U64.max_eq] at *
               have := Nat.mul_le_mul h1 h2; omega
-            step as ⟨base_work, hbw⟩
-            have hbw_pos : base_work.val > 0 := by
-              have h1 : (UScalar.cast .U64 batch).val = batch.val := by scalar_tac
-              have h2 : (UScalar.cast .U64 num_kv_heads).val = num_kv_heads.val := by scalar_tac
-              have := Nat.mul_pos hb_pos hkv_pos
-              rw [hbw, h1, h2]; exact this
-            have htw_spec :
-                (if multiprocessors = 0#u32 then ok 1#u64
-                 else (UScalar.cast .U64 multiprocessors) * 2#u64) ⦃ tw =>
-                  1 ≤ tw.val ∧ tw.val ≤ 2 * U32.max ⦄ := by
-              by_cases hmp : multiprocessors = 0#u32
-              · simp only [hmp, ↓reduceIte, WP.spec_ok]; rw [U32.max_eq]; decide
-              · simp only [hmp, ↓reduceIte]
-                have hmp_pos : multiprocessors.val > 0 := by scalar_tac
-                have hmp_le : (UScalar.cast .U64 multiprocessors).val ≤ U32.max := by scalar_tac
-                have hm2_fit : (UScalar.cast .U64 multiprocessors).val * 2 ≤ U64.max := by
-                  rw [U32.max_eq, U64.max_eq] at *; omega
-                step as ⟨tw, htw⟩
-                have hc : (UScalar.cast .U64 multiprocessors).val = multiprocessors.val := by scalar_tac
-                omega
-            apply WP.spec_bind htw_spec
-            intro target_wave ⟨htw_pos, htw_hi⟩
-            by_cases hge : base_work ≥ target_wave
-            · simp only [hge, ↓reduceIte, WP.spec_ok]
-              exact ⟨by decide, by decide, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
-            · simp only [hge, ↓reduceIte]
-              by_cases hkv1 : kv_tiles ≤ 1#u32
-              · simp only [hkv1, ↓reduceIte, WP.spec_ok]
-                exact ⟨by decide, by decide, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
-              · simp only [hkv1, ↓reduceIte]
-                step as ⟨i4, hi4⟩
-                step as ⟨i5, hi5⟩
-                have hi5_le : i5.val ≤ i4.val := by rw [hi5]; exact Nat.div_le_self _ _
-                have hrn_fit : i5.val + 1 ≤ U64.max := by rw [U32.max_eq, U64.max_eq] at *; omega
-                step as ⟨raw_need, _⟩
-                have hcap_spec :
-                    (if raw_need > UScalar.cast .U64 kv_tiles
-                     then ok (UScalar.cast .U64 kv_tiles) else ok raw_need) ⦃ _ => True ⦄ := by
-                  split_ifs <;> simp only [WP.spec_ok]
-                apply WP.spec_bind hcap_spec
-                intro capped_by_tiles _
-                by_cases hgt64 : capped_by_tiles > UScalar.cast .U64 codegen.attention.plan.ATTENTION_MAX_KV_SPLITS
-                · simp only [hgt64, ↓reduceIte, WP.spec_ok]
-                  exact ⟨by omega, by omega, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
-                · simp only [hgt64, ↓reduceIte]
-                  by_cases hc0 : capped_by_tiles = 0#u64
-                  · simp only [hc0, ↓reduceIte, WP.spec_ok]
-                    exact ⟨by decide, by decide, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
-                  · simp only [hc0, ↓reduceIte, WP.spec_ok]
-                    have hc_pos : 1 ≤ capped_by_tiles.val := by scalar_tac
-                    have hc_le64 : capped_by_tiles.val ≤ 64 := by
-                      have h1 : capped_by_tiles.val ≤ (UScalar.cast .U64 codegen.attention.plan.ATTENTION_MAX_KV_SPLITS).val := by scalar_tac
-                      have h2 : (UScalar.cast .U64 codegen.attention.plan.ATTENTION_MAX_KV_SPLITS).val = codegen.attention.plan.ATTENTION_MAX_KV_SPLITS.val := by scalar_tac
-                      omega
-                    have hcast : (UScalar.cast .U32 capped_by_tiles).val = capped_by_tiles.val := by
-                      have : capped_by_tiles.val ≤ U32.max := by rw [U32.max_eq]; omega
-                      scalar_tac
-                    exact ⟨by omega, by omega, hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
+            step as ⟨base_work, _⟩
+            apply WP.spec_bind (Rime.Facts.split_parts_spec base_work kv_tiles 1#u32 _ _)
+            rintro splits ⟨hs1, _⟩
+            simp only [WP.spec_ok]
+            exact ⟨hs1, fun h => absurd h (by scalar_tac), hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
 
 /-- Certified hardware-legality invariant satisfied by every accepted `AttentionLaunchPlan`,
 including exact GQA quotient, exact requested dimensions, CUDA grid bounds, exact per-family
@@ -562,7 +504,9 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
   p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   p.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ p.tmem_columns.val ≤ 512 ∧
-  1 ≤ p.kv_splits.val ∧ p.kv_splits.val ≤ 64 ∧
+  1 ≤ p.kv_splits.val ∧ p.kv_splits.val ≤ 65535 ∧
+  ((req.kind = .DecodeSplitKv ∨ req.kind = .DecodeMerge) → req.requested_splits.val > 0 →
+    p.kv_splits = req.requested_splits) ∧
   (req.page_size.val > 0 →
     p.page_size = req.page_size ∧
     (req.page_size.val % p.block_kv.val = 0 ∨ p.block_kv.val % req.page_size.val = 0)) ∧
@@ -582,7 +526,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
   (req.kind = .DecodeMerge →
     req.has_doc_ids = false ∧ p.block_q = req.seq_q ∧
     req.seq_q.val ≤ 65535 ∧ req.batch.val * req.num_q_heads.val ≤ 2147483647 ∧
-    p.smem_bytes.val = 256) ∧
+    p.smem_bytes.val = 4 * p.kv_splits.val) ∧
   (req.kind = .DecodeDirect →
     req.has_doc_ids = false ∧ p.kv_splits.val = 1 ∧ p.block_q = req.seq_q ∧
     req.seq_q.val ≤ 65535 ∧ req.batch.val * req.num_q_heads.val ≤ 2147483647 ∧
@@ -2342,26 +2286,25 @@ private theorem pick_decode_tc_spec
         t.2.2.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.2.2.val ≤ 512 ∧
         (facts.family = .BlackwellTcgen05Tmem → t.2.1.val + req.head_dim.val ≤ t.2.2.2.2.val) ⦄ := by
   unfold codegen.attention.plan.pick_decode_tc
-  step as ⟨full, hf1, hf3⟩
-  step as ⟨o, ho⟩
-  cases o with
-  | some t =>
-    rcases t with ⟨bkv, g_tile, sm, tm⟩
-    dsimp only at ho
-    change ok (some (full, bkv, g_tile, sm, tm)) ⦃ _ ⦄
-    rw [WP.spec_ok]
-    exact ⟨hf1, hf3, ho⟩
-  | none =>
-    step as ⟨o1, ho1⟩
-    cases o1 with
-    | some t =>
-      rcases t with ⟨bkv, g_tile, sm, tm⟩
-      dsimp only at ho1
-      change ok (some (1#u32, bkv, g_tile, sm, tm)) ⦃ _ ⦄
-      rw [WP.spec_ok]
-      exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa using ho1⟩
-    | none => simp only [WP.spec_ok]
-
+  step as ⟨full, _, hf3⟩
+  unfold codegen.attention.plan.pick_decode_tc_loop
+  apply loop.spec_decr_nat (fun (s : Std.U32) => s.val) (fun s => s.val ≤ 3)
+  · intro s hs
+    unfold codegen.attention.plan.pick_decode_tc_loop.body
+    by_cases h0 : s > 0#u32
+    · simp only [h0, ↓reduceIte]
+      have hs1 : 1 ≤ s.val := by scalar_tac
+      apply WP.spec_bind (pick_decode_tc_candidate_spec req facts gqa_ratio default_block_kv prefer_64 s hs)
+      intro o ho
+      cases o with
+      | none =>
+        step as ⟨s1, hs1'⟩
+        exact ⟨by omega, by omega⟩
+      | some t =>
+        obtain ⟨bkv, g_tile, sm, tm⟩ := t
+        exact (WP.spec_ok _).mpr ⟨hs1, hs, ho⟩
+    · simp only [h0, ↓reduceIte, WP.spec_ok]
+  · exact hf3
 
 @[step]
 private theorem qsa_tc_valid_block_q_spec
@@ -2978,6 +2921,110 @@ private theorem pick_qsa_tc_spec
       exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa using ho1⟩
     | none => simp only [WP.spec_ok]
 
+set_option maxHeartbeats 800000 in
+/-- The splits of a decode kernel: as many as were asked for, one where nothing is merged, and never more than a launch
+numbers. Its shared memory is within the device's, and for a merge the FP32 weight of each split. -/
+@[step]
+private theorem decode_splits_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (block_kv tile_bytes : Std.U32) :
+    codegen.attention.plan.decode_splits req facts block_kv tile_bytes ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok s =>
+        1 ≤ s.1.val ∧ s.1.val ≤ 65535 ∧ s.2.val ≤ facts.max_smem_bytes.val ∧
+        (req.kind = .DecodeDirect → s.1.val = 1) ∧
+        (req.kind ≠ .DecodeDirect → req.requested_splits.val > 0 → s.1 = req.requested_splits) ∧
+        (req.kind = .DecodeMerge → s.2.val = 4 * s.1.val) ∧
+        (req.kind ≠ .DecodeMerge → s.2 = tile_bytes) ⦄ := by
+  have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
+    simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
+  unfold codegen.attention.plan.decode_splits
+  have hkind :
+      (match req.kind with
+       | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
+       | .PrefillBackward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward, false)
+       | .DecodeSplitKv => ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv, false)
+       | .DecodeMerge => ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge, false)
+       | .DecodeDirect => ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect, true)
+       | .QsaForward => ok (codegen.attention.plan.AttentionScheduleKind.QsaForward, false)
+       | .QsaBackward => ok (codegen.attention.plan.AttentionScheduleKind.QsaBackward, false)) ⦃ p =>
+        p.1 = req.kind ∧ (p.2 = true ↔ req.kind = .DecodeDirect) ⦄ := by
+    cases req.kind <;> simp
+  apply attn_spec_bind_prod2 hkind
+  intro ask direct ⟨hask, hdirect⟩
+  have hfound :
+      (if direct = true then ok (facts, core.result.Result.Ok 1#u32)
+       else do
+         let found1 ← codegen.attention.plan.derive_decode_kv_splits req.batch req.num_kv_heads req.seq_kv block_kv
+           facts.multiprocessors req.requested_splits
+         ok (facts, found1)) ⦃ p =>
+        p.1 = facts ∧
+          (match p.2 with
+           | .Err _ => True
+           | .Ok s => 1 ≤ s.val ∧ (req.kind = .DecodeDirect → s.val = 1) ∧
+              (req.kind ≠ .DecodeDirect → req.requested_splits.val > 0 → s = req.requested_splits)) ⦄ := by
+    cases direct
+    · rw [ite_eq_right Bool.false_ne_true]
+      have hother : req.kind ≠ .DecodeDirect := fun h => by have := hdirect.mpr h; cases this
+      apply WP.spec_bind (derive_decode_kv_splits_spec _ _ _ _ _ _)
+      intro found hfound
+      refine (WP.spec_ok _).mpr ⟨rfl, ?_⟩
+      cases found with
+      | Err _ => trivial
+      | Ok s => exact ⟨hfound.1, fun h => absurd h hother, fun _ => hfound.2.1⟩
+    · rw [ite_eq_left rfl]
+      exact (WP.spec_ok _).mpr ⟨rfl, by decide, fun _ => rfl, fun h => absurd (hdirect.mp rfl) h⟩
+  apply attn_spec_bind_prod2 hfound
+  intro facts1 found ⟨hfacts1, hfound⟩
+  dsimp only at hfacts1 hfound
+  rw [hfacts1]
+  cases found with
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Ok splits =>
+    simp only [attn_try_branch_ok, bind_ok]
+    obtain ⟨hs1, hdir, hasked⟩ := hfound
+    by_cases hmax : splits > codegen.attention.plan.CUDA_MAX_GRID_YZ
+    · rw [ite_eq_left hmax]
+      exact (WP.spec_ok _).mpr trivial
+    rw [ite_eq_right hmax]
+    have hs : splits.val ≤ 65535 := by
+      have : splits.val ≤ codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+      omega
+    simp only [lift, bind_ok]
+    have hfit : (UScalar.cast .U64 splits).val * (4#u64 : Std.U64).val ≤ U64.max := by
+      have h4 : (4#u64 : Std.U64).val = 4 := rfl
+      rw [U32.cast_U64_val_eq, h4, U64.max_eq]; omega
+    step as ⟨i1, _⟩
+    simp only [core.num.U64.saturating_mul, bind_ok]
+    split
+    · exact (WP.spec_ok _).mpr trivial
+    have hmerge :
+        (match ask with
+         | .PrefillForward => ok false | .PrefillBackward => ok false
+         | .DecodeSplitKv => ok false | .DecodeMerge => ok true
+         | .DecodeDirect => ok false | .QsaForward => ok false | .QsaBackward => ok false) ⦃ b =>
+          b = true ↔ req.kind = .DecodeMerge ⦄ := by
+      cases ha : ask <;> simp [← hask, ha]
+    apply WP.spec_bind hmerge
+    intro is_merge hmerge
+    apply WP.spec_bind (Pₘ := fun (v : Std.U32) =>
+      (req.kind = .DecodeMerge → v.val = 4 * splits.val) ∧ (req.kind ≠ .DecodeMerge → v = tile_bytes))
+    · cases is_merge
+      · rw [ite_eq_right Bool.false_ne_true]
+        exact (WP.spec_ok _).mpr ⟨(fun h => by have := hmerge.mpr h; cases this), fun _ => rfl⟩
+      · rw [ite_eq_left rfl]
+        have hfit4 : splits.val * (4#u32 : Std.U32).val ≤ U32.max := by
+          have h4 : (4#u32 : Std.U32).val = 4 := rfl
+          rw [h4, U32.max_eq]; omega
+        step as ⟨v, hv⟩
+        exact ⟨fun _ => by omega, fun h => absurd (hmerge.mp rfl) h⟩
+    intro bytes ⟨hweights, htile⟩
+    by_cases hbig : bytes > facts.max_smem_bytes
+    · rw [ite_eq_left hbig]
+      exact (WP.spec_ok _).mpr trivial
+    rw [ite_eq_right hbig]
+    exact (WP.spec_ok _).mpr ⟨hs1, hs, by dsimp only; scalar_tac, hdir, hasked, hweights, htile⟩
+
 private theorem plan_attention_decode_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
@@ -3011,15 +3058,6 @@ private theorem plan_attention_decode_spec
       cases req.kind <;> simp
     apply attn_spec_bind_prod2 hmrg
     intro ask is_merge ⟨hask, hmrg_iff⟩
-    have hdir :
-        (match ask with
-         | .PrefillForward => ok false | .PrefillBackward => ok false
-         | .DecodeSplitKv => ok false | .DecodeMerge => ok false
-         | .DecodeDirect => ok true | .QsaForward => ok false | .QsaBackward => ok false) ⦃ b =>
-          b = true ↔ req.kind = .DecodeDirect ⦄ := by
-      cases ha : ask <;> simp [← hask, ha]
-    apply WP.spec_bind hdir
-    intro is_direct hdir_iff
     have hfam :
         (match facts.family with
          | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
@@ -3072,132 +3110,69 @@ private theorem plan_attention_decode_spec
       have hnot_qsa_b : req.kind ≠ .QsaBackward := by rcases hkind with h | h | h <;> simp [h]
       have hnot_pre_f : req.kind ≠ .PrefillForward := by rcases hkind with h | h | h <;> simp [h]
       have hnot_pre_b : req.kind ≠ .PrefillBackward := by rcases hkind with h | h | h <;> simp [h]
-      have hfinish_decode : ∀ (st bkv g_tile sm tm : U32) (uses_tc : Bool),
+      have hfinish_decode : ∀ (st bkv g_tile tb tm : U32) (uses_tc : Bool),
           1 ≤ st.val → st.val ≤ 4 →
           bkv.val > 0 → 1 ≤ g_tile.val →
-          sm.val ≤ facts.max_smem_bytes.val →
           tm.val ≤ facts.max_tmem_columns.val → tm.val ≤ 512 →
           (req.page_size.val > 0 → req.page_size.val % bkv.val = 0 ∨ bkv.val % req.page_size.val = 0) →
-          (req.kind = .DecodeMerge → sm.val = 256) →
           ((req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect) → uses_tc = false →
-            128 + g_tile.val * ((req.head_dim.val + req.value_dim.val) * 4) ≤ sm.val) →
+            128 + g_tile.val * ((req.head_dim.val + req.value_dim.val) * 4) ≤ tb.val) →
           ((req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect) → uses_tc = true →
             (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
             16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
             16 ≤ bkv.val ∧ bkv.val ≤ 128 ∧ bkv.val % 16 = 0 ∧
             req.head_dim = req.value_dim ∧ req.seq_q.val = 1 ∧ gqa.val ≥ 8 ∧
-            sm.val = decodeTcSmemBytes facts.family req.dtype bkv.val req.head_dim.val st.val ∧
+            tb.val = decodeTcSmemBytes facts.family req.dtype bkv.val req.head_dim.val st.val ∧
             (facts.family = .BlackwellTcgen05Tmem → bkv.val + req.head_dim.val ≤ tm.val)) →
-          (if is_direct = true then do
-             let o ← lift (U32.checked_mul req.value_dim 4#u32)
-             match o with
-             | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-             | some v =>
-               let o1 ← lift (U32.checked_mul 1#u32 v)
-               let b := core.option.Option.is_none o1
-               if b = true then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-               else ok (core.result.Result.Ok
+          (do
+             let r2 ← codegen.attention.plan.decode_splits req facts bkv tb
+             let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+             match cf2 with
+             | .Continue val =>
+               let (kv_splits, smem_bytes) := val
+               ok (core.result.Result.Ok
                  ({ family := nif, block_q := req.seq_q, block_kv := bkv,
                     head_dim := req.head_dim, value_dim := req.value_dim,
                     gqa_ratio := gqa, gqa_packed_q := (gqa > 1#u32),
                     gqa_group_tile := g_tile, uses_tensor_core := uses_tc,
                     stages := st, cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                    threads_per_block := 128#u32, smem_bytes := sm, tmem_columns := tm,
-                    kv_splits := 1#u32, page_size := req.page_size, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan))
-           else do
-             let r2 ← codegen.attention.plan.derive_decode_kv_splits req.batch
-               req.num_kv_heads req.seq_kv bkv facts.multiprocessors req.requested_splits
-             let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-             match cf2 with
-             | .Continue val =>
-               let o ← lift (U32.checked_mul req.value_dim 4#u32)
-               match o with
-               | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-               | some v =>
-                 let o1 ← lift (U32.checked_mul val v)
-                 let b := core.option.Option.is_none o1
-                 if b = true then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                 else ok (core.result.Result.Ok
-                   ({ family := nif, block_q := req.seq_q, block_kv := bkv,
-                      head_dim := req.head_dim, value_dim := req.value_dim,
-                      gqa_ratio := gqa, gqa_packed_q := (gqa > 1#u32),
-                      gqa_group_tile := g_tile, uses_tensor_core := uses_tc,
-                      stages := st, cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                      threads_per_block := 128#u32, smem_bytes := sm, tmem_columns := tm,
-                      kv_splits := val, page_size := req.page_size, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan))
+                    threads_per_block := 128#u32, smem_bytes, tmem_columns := tm,
+                    kv_splits, page_size := req.page_size, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan))
              | .Break residual =>
                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                  codegen.attention.plan.AttentionLaunchPlan
                  (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
             match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-        intro st bkv g_tile sm tm uses_tc hst1 hst4 hbkv_pos hgt1 hsm_hw htm_hw htm512 hpg_ok hmrg_sm hsc_ok htc_ok
-        have hmk : ∀ (sp : U32), 1 ≤ sp.val → sp.val ≤ 64 → (req.kind = .DecodeDirect → sp.val = 1) →
-            AttentionPlanOk
-              ({ family := nif, block_q := req.seq_q, block_kv := bkv,
-                 head_dim := req.head_dim, value_dim := req.value_dim,
-                 gqa_ratio := gqa, gqa_packed_q := (gqa > 1#u32),
-                 gqa_group_tile := g_tile, uses_tensor_core := uses_tc,
-                 stages := st, cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                 threads_per_block := 128#u32, smem_bytes := sm, tmem_columns := tm,
-                 kv_splits := sp, page_size := req.page_size, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan)
-              req facts := by
-          intro sp hsp1 hsp64 hsp_dir
+        intro st bkv g_tile tb tm uses_tc hst1 hst4 hbkv_pos hgt1 htm_hw htm512 hpg_ok hsc_ok htc_ok
+        step as ⟨r2, hr2⟩
+        cases r2 with
+        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok val =>
+          obtain ⟨sp, sm⟩ := val
+          simp only [attn_try_branch_ok, bind_ok]
+          dsimp only [uncurry] at hr2 ⊢
+          obtain ⟨hsp1, hsp_hi, hsm_hw, hsp_dir, hsp_asked, hsm_mrg, hsm_tile⟩ := hr2
+          have hsm_eq : (req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect) → sm = tb := fun h =>
+            hsm_tile (by rcases h with h | h <;> simp [h])
+          refine (WP.spec_ok _).mpr ?_
           unfold AttentionPlanOk
           exact ⟨hnif, rfl, rfl, hhd_pos, hvd_pos, hsq_pos, hbkv_pos,
             hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hgt1,
             hst1, hst4, by scalar_tac, by scalar_tac, htp_le,
-            hsm_hw, htm_hw, htm512, hsp1, hsp64,
+            hsm_hw, htm_hw, htm512, hsp1, hsp_hi,
+            fun h => hsp_asked (by rcases h with h | h <;> simp [h]),
             fun hp => ⟨rfl, hpg_ok hp⟩, hpdl_ok,
-            fun hds => ⟨hdoc_f, rfl, hsq_le, hbh_le, hsc_ok (Or.inl hds), htc_ok (Or.inl hds)⟩,
-            fun hdm => ⟨hdoc_f, rfl, hsq_le, hbh_le, hmrg_sm hdm⟩,
-            fun hdd => ⟨hdoc_f, hsp_dir hdd, rfl, hsq_le, hbh_le, hsc_ok (Or.inr hdd), htc_ok (Or.inr hdd)⟩,
+            fun hds => ⟨hdoc_f, rfl, hsq_le, hbh_le,
+              fun h => by rw [hsm_eq (Or.inl hds)]; exact hsc_ok (Or.inl hds) h,
+              fun h => by rw [hsm_eq (Or.inl hds)]; exact htc_ok (Or.inl hds) h⟩,
+            fun hdm => ⟨hdoc_f, rfl, hsq_le, hbh_le, hsm_mrg hdm⟩,
+            fun hdd => ⟨hdoc_f, hsp_dir hdd, rfl, hsq_le, hbh_le,
+              fun h => by rw [hsm_eq (Or.inr hdd)]; exact hsc_ok (Or.inr hdd) h,
+              fun h => by rw [hsm_eq (Or.inr hdd)]; exact htc_ok (Or.inr hdd) h⟩,
             fun h => False.elim (hnot_qsa_f h),
             fun h => False.elim (hnot_qsa_b h),
             fun h => False.elim (hnot_pre_f h),
             fun h => False.elim (hnot_pre_b h)⟩
-        have hcheck_mul : ∀ (sp : U32), 1 ≤ sp.val → sp.val ≤ 64 → (req.kind = .DecodeDirect → sp.val = 1) →
-            (do
-              let o ← lift (U32.checked_mul req.value_dim 4#u32)
-              match o with
-              | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-              | some v =>
-                let o1 ← lift (U32.checked_mul sp v)
-                let b := core.option.Option.is_none o1
-                if b = true then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
-                else ok (core.result.Result.Ok
-                  ({ family := nif, block_q := req.seq_q, block_kv := bkv,
-                     head_dim := req.head_dim, value_dim := req.value_dim,
-                     gqa_ratio := gqa, gqa_packed_q := (gqa > 1#u32),
-                     gqa_group_tile := g_tile, uses_tensor_core := uses_tc,
-                     stages := st, cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                     threads_per_block := 128#u32, smem_bytes := sm, tmem_columns := tm,
-                     kv_splits := sp, page_size := req.page_size, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan))) ⦃ r =>
-              match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-          intro sp hsp1 hsp64 hsp_dir
-          rw [lift, bind_ok]
-          cases U32.checked_mul req.value_dim 4#u32 with
-          | none => rw [WP.spec_ok]; trivial
-          | some v =>
-            dsimp only
-            rw [lift, bind_ok]
-            cases U32.checked_mul sp v with
-            | none =>
-              rw [attn_is_none_none, ite_eq_left rfl, WP.spec_ok]; trivial
-            | some _ =>
-              rw [attn_is_none_some, ite_eq_right Bool.false_ne_true, WP.spec_ok]
-              exact hmk sp hsp1 hsp64 hsp_dir
-        cases is_direct
-        · rw [ite_eq_right Bool.false_ne_true]
-          have hnot_dd : req.kind ≠ .DecodeDirect := fun hd => by
-            have := hdir_iff.mpr hd; cases this
-          step as ⟨r2, hr2⟩
-          cases r2 with
-          | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-          | Ok val =>
-            simp only [attn_try_branch_ok, bind_ok]
-            exact hcheck_mul val hr2.1 hr2.2.1 (fun hd => False.elim (hnot_dd hd))
-        · rw [ite_eq_left rfl]
-          exact hcheck_mul 1#u32 (by decide) (by decide) (fun _ => rfl)
       rw [hreq_eq, hfacts_eq]
       step as ⟨o, ho⟩
       cases is_merge
@@ -3218,19 +3193,17 @@ private theorem plan_attention_decode_spec
               simp only [attn_try_branch_ok, bind_ok]
               rcases val with ⟨g_blk, sc_smem⟩
               dsimp only at hr2
-              obtain ⟨hg1, _, _, hlb, hmax, _⟩ := hr2
+              obtain ⟨hg1, _, _, hlb, _, _⟩ := hr2
               exact hfinish_decode 1#u32 default_block_kv g_blk sc_smem 0#u32 false
-                (by decide) (by decide) hdef_bkv_pos hg1 hmax (Nat.zero_le _) (by decide)
-                (fun hp => (hr1 hp).2) (fun hm => False.elim (hnot_mrg hm))
-                (fun _ _ => hlb) (fun _ h => by cases h)
+                (by decide) (by decide) hdef_bkv_pos hg1 (Nat.zero_le _) (by decide)
+                (fun hp => (hr1 hp).2) (fun _ _ => hlb) (fun _ h => by cases h)
         | some t =>
           rcases t with ⟨tc_st, tc_bkv, g_tile, tc_smem, tc_tmem⟩
           dsimp only at ho ⊢
           obtain ⟨hst1, hst3, hpg_tc, hbf16, hd16, hd256, hdmod, hbk16, hbk128, hbkmod, hg8, hsq1, hdeq,
-            hgt1, _, _, hsm_eq, hsm_hw, htm_hw, htm512, htm_bw⟩ := ho
+            hgt1, _, _, hsm_eq, _, htm_hw, htm512, htm_bw⟩ := ho
           exact hfinish_decode tc_st tc_bkv g_tile tc_smem tc_tmem true
-            hst1 (by omega) (by omega) hgt1 hsm_hw htm_hw htm512 hpg_tc
-            (fun hm => False.elim (hnot_mrg hm)) (fun _ h => by cases h)
+            hst1 (by omega) (by omega) hgt1 htm_hw htm512 hpg_tc (fun _ h => by cases h)
             (fun _ _ => ⟨hbf16, hd16, hd256, hdmod, hbk16, hbk128, hbkmod, hdeq, hsq1, hg8, hsm_eq, htm_bw⟩)
       · rw [ite_eq_left rfl]
         have hnot_sp : req.kind ≠ .DecodeSplitKv := fun hs => by
@@ -3244,28 +3217,19 @@ private theorem plan_attention_decode_spec
           | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
           | Ok _ =>
             simp only [attn_try_branch_ok, bind_ok]
-            by_cases hgt : 256#u32 > facts.max_smem_bytes
-            · simp only [hgt, ↓reduceIte, WP.spec_ok]
-            · simp only [hgt, ↓reduceIte]
-              exact hfinish_decode 1#u32 default_block_kv 1#u32 256#u32 0#u32 false
-                (by decide) (by decide) hdef_bkv_pos (by decide) (by scalar_tac) (Nat.zero_le _) (by decide)
-                (fun hp => (hr1 hp).2) (fun _ => rfl)
-                (fun h _ => by rcases h with h | h; exact False.elim (hnot_sp h); exact False.elim (hnot_dd h))
-                (fun _ h => by cases h)
+            exact hfinish_decode 1#u32 default_block_kv 1#u32 0#u32 0#u32 false
+              (by decide) (by decide) hdef_bkv_pos (by decide) (Nat.zero_le _) (by decide)
+              (fun hp => (hr1 hp).2)
+              (fun h _ => by rcases h with h | h; exact False.elim (hnot_sp h); exact False.elim (hnot_dd h))
+              (fun _ h => by cases h)
         | some t =>
           rcases t with ⟨_, tc_bkv, _, _, _⟩
           dsimp only at ho
           obtain ⟨_, _, hpg_tc, _, _, _, _, hbk16, _⟩ := ho
-          by_cases hgt : 256#u32 > facts.max_smem_bytes
-          · simp only [hgt, ↓reduceIte]
-            change ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded) ⦃ _ ⦄
-            rw [WP.spec_ok]; trivial
-          · simp only [hgt, ↓reduceIte]
-            exact hfinish_decode 1#u32 tc_bkv 1#u32 256#u32 0#u32 false
-              (by decide) (by decide) (by omega) (by decide) (by scalar_tac) (Nat.zero_le _) (by decide)
-              hpg_tc (fun _ => rfl)
-              (fun h _ => by rcases h with h | h; exact False.elim (hnot_sp h); exact False.elim (hnot_dd h))
-              (fun _ h => by cases h)
+          exact hfinish_decode 1#u32 tc_bkv 1#u32 0#u32 0#u32 false
+            (by decide) (by decide) (by omega) (by decide) (Nat.zero_le _) (by decide) hpg_tc
+            (fun h _ => by rcases h with h | h; exact False.elim (hnot_sp h); exact False.elim (hnot_dd h))
+            (fun _ h => by cases h)
 
 private theorem plan_attention_qsa_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -3342,7 +3306,7 @@ private theorem plan_attention_qsa_spec
         refine ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
           hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac,
           hst1, by omega, by scalar_tac, by scalar_tac, htp_le,
-          hsm_hw, htm_hw, htm512, by scalar_tac, by scalar_tac,
+          hsm_hw, htm_hw, htm512, by scalar_tac, by scalar_tac, fun h => False.elim (h.elim hnot_ds hnot_dm),
           fun hp => by omega, hpdl_ok,
           fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
           fun h => False.elim (hnot_dd h),
@@ -3385,7 +3349,7 @@ private theorem plan_attention_qsa_spec
             hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac,
             by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, htp_le,
             hr1.2, Nat.zero_le _, by scalar_tac, by scalar_tac, by scalar_tac,
-            fun hp => by omega, hpdl_ok,
+            fun h => False.elim (h.elim hnot_ds hnot_dm), fun hp => by omega, hpdl_ok,
             fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
             fun h => False.elim (hnot_dd h),
             fun hqf => ?_, fun hqb => ?_,
@@ -3443,6 +3407,50 @@ private theorem plan_attention_qsa_spec
         · rw [ite_eq_right Bool.false_ne_true, hreq_eq]; exact hscalar_tail
         · rw [ite_eq_left rfl, WP.spec_ok]; trivial
 
+/-- A prefill tile has the stages asked for, or one to three, and is a legal candidate with them. -/
+@[step]
+private theorem pick_prefill_spec
+    (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (hst : req.requested_stages.val ≤ 4) :
+    codegen.attention.plan.pick_prefill req facts is_bwd ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok t => 1 ≤ t.1.val ∧ t.1.val ≤ 4 ∧
+          PrefillCandOk facts is_bwd req.dtype t.2.1 t.2.2.1 req.head_dim t.1 t.2.2.2 ⦄ := by
+  unfold codegen.attention.plan.pick_prefill
+  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaTargetFacts × Std.U32) =>
+    p.1 = facts ∧ 1 ≤ p.2.val ∧ p.2.val ≤ 4)
+  · by_cases h : req.requested_stages > 0#u32
+    · simp only [h, ↓reduceIte, WP.spec_ok]
+      exact ⟨trivial, by scalar_tac, hst⟩
+    · simp only [h, ↓reduceIte]
+      step as ⟨s, h1, h3⟩
+      exact ⟨h1, by omega⟩
+  rintro ⟨facts1, stages⟩ ⟨hf, h1, h4⟩
+  dsimp only [uncurry] at hf h1 h4 ⊢
+  subst hf
+  unfold codegen.attention.plan.pick_prefill_loop
+  apply loop.spec_decr_nat (fun (s : Std.U32) => s.val) (fun s => 1 ≤ s.val ∧ s.val ≤ 4)
+  · rintro s ⟨hs1, hs4⟩
+    unfold codegen.attention.plan.pick_prefill_loop.body
+    apply WP.spec_bind (pick_prefill_for_stages_spec req facts1 is_bwd s)
+    intro r hr
+    cases r with
+    | Ok t =>
+      obtain ⟨bq, bkv, res⟩ := t
+      exact (WP.spec_ok _).mpr ⟨hs1, hs4, hr⟩
+    | Err e =>
+      dsimp only
+      split
+      · simp only [WP.spec_ok]
+      · split
+        · simp only [WP.spec_ok]
+        · rename_i h
+          have : 1 < s.val := by scalar_tac
+          step as ⟨s1, hs1'⟩
+          exact ⟨by omega, by omega, by omega⟩
+  · exact ⟨h1, h4⟩
+
 private theorem plan_attention_prefill_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
@@ -3456,165 +3464,82 @@ private theorem plan_attention_prefill_spec
     codegen.attention.plan.plan_attention_prefill req facts gqa ⦃ r =>
       match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
   unfold codegen.attention.plan.plan_attention_prefill
-  have hbody : ∀ (ask : codegen.attention.plan.AttentionScheduleKind) (is_bwd : Bool),
-      ask = req.kind → (is_bwd = true ↔ req.kind = .PrefillBackward) →
-      (do
-        let r ← codegen.attention.plan.check_prefill_caps { req with kind := ask } is_bwd
-        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue _ =>
-          if req.requested_stages > 0#u32 then
-            let r1 ← codegen.attention.plan.pick_prefill_for_stages { req with kind := ask } facts is_bwd req.requested_stages
-            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              let (bq, bkv, r2) := val
-              let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
-              ok (core.result.Result.Ok
-                ({ family := facts.family, block_q := bq, block_kv := bkv,
-                   head_dim := req.head_dim, value_dim := req.value_dim,
-                   gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
-                   uses_tensor_core := true, stages := req.requested_stages,
-                   cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                   threads_per_block := r2.threads_per_block, smem_bytes := r2.smem_bytes,
-                   tmem_columns := r2.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
-                   swizzle } : codegen.attention.plan.AttentionLaunchPlan))
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                codegen.attention.plan.AttentionLaunchPlan
-                (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-          else
-            let r1 ← codegen.attention.plan.pick_prefill_for_stages { req with kind := ask } facts is_bwd 2#u32
-            match r1 with
-            | core.result.Result.Ok t =>
-              let (bq, bkv, r2) := t
-              let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
-              ok (core.result.Result.Ok
-                ({ family := facts.family, block_q := bq, block_kv := bkv,
-                   head_dim := req.head_dim, value_dim := req.value_dim,
-                   gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
-                   uses_tensor_core := true, stages := 2#u32,
-                   cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                   threads_per_block := r2.threads_per_block, smem_bytes := r2.smem_bytes,
-                   tmem_columns := r2.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
-                   swizzle } : codegen.attention.plan.AttentionLaunchPlan))
-            | core.result.Result.Err first_err =>
-              let r2 ← codegen.attention.plan.pick_prefill_for_stages { req with kind := ask } facts is_bwd 1#u32
-              match r2 with
-              | core.result.Result.Ok t =>
-                let (bq, bkv, r3) := t
-                let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
-                ok (core.result.Result.Ok
-                  ({ family := facts.family, block_q := bq, block_kv := bkv,
-                     head_dim := req.head_dim, value_dim := req.value_dim,
-                     gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
-                     uses_tensor_core := true, stages := 1#u32,
-                     cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                     threads_per_block := r3.threads_per_block, smem_bytes := r3.smem_bytes,
-                     tmem_columns := r3.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
-                     swizzle } : codegen.attention.plan.AttentionLaunchPlan))
-              | core.result.Result.Err _ => ok (core.result.Result.Err first_err)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            codegen.attention.plan.AttentionLaunchPlan
-            (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
-        match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-    intro ask is_bwd hask hisbwd_iff
-    have hreq_eq : ({ req with kind := ask } : codegen.attention.plan.AttentionPlanRequest) = req := by
-      cases req; cases hask; rfl
-    rw [hreq_eq]
-    step as ⟨rc, hrc⟩
-    cases rc with
+  apply WP.spec_bind (Pₘ := fun (p : codegen.attention.plan.AttentionScheduleKind × Bool) =>
+    p.1 = req.kind ∧ (p.2 = true ↔ req.kind = .PrefillBackward))
+  · cases req.kind <;> simp
+  rintro ⟨ask, is_bwd⟩ ⟨hask, hisbwd_iff⟩
+  dsimp only [uncurry] at hask hisbwd_iff ⊢
+  have hreq_eq : ({ req with kind := ask } : codegen.attention.plan.AttentionPlanRequest) = req := by
+    cases req; cases hask; rfl
+  rw [hreq_eq]
+  step as ⟨rc, hrc⟩
+  cases rc with
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Ok _ =>
+    simp only [attn_try_branch_ok, bind_ok]
+    obtain ⟨hdim_eq, hpg0, hsink, hdoc, hst_max, hgf, hgb⟩ := hrc
+    have hnot_ds : req.kind ≠ .DecodeSplitKv := by rcases hkind with h | h <;> simp [h]
+    have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
+    have hnot_dd : req.kind ≠ .DecodeDirect := by rcases hkind with h | h <;> simp [h]
+    have hnot_qf : req.kind ≠ .QsaForward := by rcases hkind with h | h <;> simp [h]
+    have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
+    have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
+        1 ≤ st.val → st.val ≤ 4 →
+        PrefillCandOk facts is_bwd req.dtype bq bkv req.head_dim st res →
+        (do
+          let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
+          ok (core.result.Result.Ok (E := codegen.attention.plan.AttentionPlanError)
+            ({ family := facts.family, block_q := bq, block_kv := bkv,
+               head_dim := req.head_dim, value_dim := req.value_dim,
+               gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
+               uses_tensor_core := true, stages := st,
+               cluster_ctas := 1#u32, uses_cta_group_2 := false,
+               threads_per_block := res.threads_per_block, smem_bytes := res.smem_bytes,
+               tmem_columns := res.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
+               swizzle } : codegen.attention.plan.AttentionLaunchPlan))) ⦃ r =>
+          match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
+      intro st bq bkv res hst1 hst4 hcand
+      apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
+      intro swizzle _
+      simp only [WP.spec_ok, AttentionPlanOk]
+      obtain ⟨htiles, hsm_min, hsm_max, htp128, htp256, htp_hw, htm_hw, htm512, htm_bw⟩ := hcand
+      have hbq_pos : bq.val > 0 := by
+        cases hfam_c : facts.family with
+        | BlackwellTcgen05Tmem =>
+          have hq := (htiles.2.2.2.2.2.2.1 hfam_c).1; omega
+        | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+          have hq := (htiles.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
+      have hbkv_pos : bkv.val > 0 := by have := htiles.1; omega
+      refine ⟨trivial, trivial, trivial, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
+        hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac, hst1, hst4, htp128, htp256, htp_hw,
+        hsm_max, htm_hw, htm512, by scalar_tac, by scalar_tac, fun h => False.elim (h.elim hnot_ds hnot_dm),
+        fun hp => by omega, hpdl_ok,
+        fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
+        fun h => False.elim (hnot_dd h),
+        fun h => False.elim (hnot_qf h), fun h => False.elim (hnot_qb h),
+        fun hpf => ?_, fun hpb => ?_⟩
+      · have hf : is_bwd = false := by
+          cases h : is_bwd with
+          | false => rfl
+          | true => have := hisbwd_iff.mp h; rw [hpf] at this; cases this
+        obtain ⟨hg1, hg2⟩ := hgf hf
+        rw [hf] at htiles hsm_min
+        refine ⟨hdim_eq, hpg0, hsink, hdoc, hg1, hg2, htiles, hsm_min, fun hbw => ?_⟩
+        obtain ⟨hc32, _, hcf⟩ := htm_bw hbw
+        exact ⟨hc32, hcf hf⟩
+      · have ht : is_bwd = true := hisbwd_iff.mpr hpb
+        obtain ⟨hg1, hg2⟩ := hgb ht
+        rw [ht] at htiles hsm_min
+        refine ⟨hdim_eq, hpg0, hsink, hdoc, hg1, hg2, htiles, hsm_min, fun hbw => ?_⟩
+        obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
+        exact ⟨hc32, hcb ht⟩
+    step as ⟨r1, hr1⟩
+    cases r1 with
     | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-    | Ok _ =>
+    | Ok t =>
+      obtain ⟨st, bq, bkv, res⟩ := t
       simp only [attn_try_branch_ok, bind_ok]
-      obtain ⟨hdim_eq, hpg0, hsink, hdoc, hst_max, hgf, hgb⟩ := hrc
-      have hnot_ds : req.kind ≠ .DecodeSplitKv := by rcases hkind with h | h <;> simp [h]
-      have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
-      have hnot_dd : req.kind ≠ .DecodeDirect := by rcases hkind with h | h <;> simp [h]
-      have hnot_qf : req.kind ≠ .QsaForward := by rcases hkind with h | h <;> simp [h]
-      have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
-      have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
-          1 ≤ st.val → st.val ≤ 4 →
-          PrefillCandOk facts is_bwd req.dtype bq bkv req.head_dim st res →
-          (do
-            let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
-            ok (core.result.Result.Ok (E := codegen.attention.plan.AttentionPlanError)
-              ({ family := facts.family, block_q := bq, block_kv := bkv,
-                 head_dim := req.head_dim, value_dim := req.value_dim,
-                 gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
-                 uses_tensor_core := true, stages := st,
-                 cluster_ctas := 1#u32, uses_cta_group_2 := false,
-                 threads_per_block := res.threads_per_block, smem_bytes := res.smem_bytes,
-                 tmem_columns := res.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
-                 swizzle } : codegen.attention.plan.AttentionLaunchPlan))) ⦃ r =>
-            match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-        intro st bq bkv res hst1 hst4 hcand
-        apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
-        intro swizzle _
-        simp only [WP.spec_ok, AttentionPlanOk]
-        obtain ⟨htiles, hsm_min, hsm_max, htp128, htp256, htp_hw, htm_hw, htm512, htm_bw⟩ := hcand
-        have hbq_pos : bq.val > 0 := by
-          cases hfam_c : facts.family with
-          | BlackwellTcgen05Tmem =>
-            have hq := (htiles.2.2.2.2.2.2.1 hfam_c).1; omega
-          | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
-            have hq := (htiles.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
-        have hbkv_pos : bkv.val > 0 := by have := htiles.1; omega
-        refine ⟨trivial, trivial, trivial, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
-          hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac, hst1, hst4, htp128, htp256, htp_hw,
-          hsm_max, htm_hw, htm512, by scalar_tac, by scalar_tac,
-          fun hp => by omega, hpdl_ok,
-          fun h => False.elim (hnot_ds h), fun h => False.elim (hnot_dm h),
-          fun h => False.elim (hnot_dd h),
-          fun h => False.elim (hnot_qf h), fun h => False.elim (hnot_qb h),
-          fun hpf => ?_, fun hpb => ?_⟩
-        · have hf : is_bwd = false := by
-            cases h : is_bwd with
-            | false => rfl
-            | true => have := hisbwd_iff.mp h; rw [hpf] at this; cases this
-          obtain ⟨hg1, hg2⟩ := hgf hf
-          rw [hf] at htiles hsm_min
-          refine ⟨hdim_eq, hpg0, hsink, hdoc, hg1, hg2, htiles, hsm_min, fun hbw => ?_⟩
-          obtain ⟨hc32, _, hcf⟩ := htm_bw hbw
-          exact ⟨hc32, hcf hf⟩
-        · have ht : is_bwd = true := hisbwd_iff.mpr hpb
-          obtain ⟨hg1, hg2⟩ := hgb ht
-          rw [ht] at htiles hsm_min
-          refine ⟨hdim_eq, hpg0, hsink, hdoc, hg1, hg2, htiles, hsm_min, fun hbw => ?_⟩
-          obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
-          exact ⟨hc32, hcb ht⟩
-      by_cases hst : req.requested_stages > 0#u32
-      · simp only [hst, ↓reduceIte]
-        have hst1 : 1 ≤ req.requested_stages.val := by scalar_tac
-        step as ⟨r1, hr1⟩
-        cases r1 with
-        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-        | Ok t =>
-          rcases t with ⟨bq, bkv, res⟩
-          simp only [attn_try_branch_ok, bind_ok]
-          exact hmk req.requested_stages bq bkv res hst1 hst_max hr1
-      · simp only [hst, ↓reduceIte]
-        step as ⟨r1, hr1⟩
-        cases r1 with
-        | Ok t =>
-          rcases t with ⟨bq, bkv, res⟩
-          exact hmk 2#u32 bq bkv res (by decide) (by decide) hr1
-        | Err _ =>
-          step as ⟨r2, hr2⟩
-          cases r2 with
-          | Ok t =>
-            rcases t with ⟨bq, bkv, res⟩
-            exact hmk 1#u32 bq bkv res (by decide) (by decide) hr2
-          | Err _ => simp only [WP.spec_ok]
-  cases hk : req.kind
-  · simp only [bind_ok]; exact hbody _ false hk.symm (by rw [hk]; simp)
-  · simp only [bind_ok]; exact hbody _ true hk.symm (by rw [hk]; simp)
-  · exact False.elim (by rcases hkind with h | h <;> rw [hk] at h <;> cases h)
-  · exact False.elim (by rcases hkind with h | h <;> rw [hk] at h <;> cases h)
-  · exact False.elim (by rcases hkind with h | h <;> rw [hk] at h <;> cases h)
-  · exact False.elim (by rcases hkind with h | h <;> rw [hk] at h <;> cases h)
-  · exact False.elim (by rcases hkind with h | h <;> rw [hk] at h <;> cases h)
+      exact hmk st bq bkv res hr1.1 hr1.2.1 hr1.2.2
 
 /-- `derive_attention_plan` never panics and certifies every GQA, paged-KV, split-KV, direct-decode,
 tensor-core QSA, CUDA grid, per-family tile legality, thread, layout-size SMEM lower/upper, TMEM,

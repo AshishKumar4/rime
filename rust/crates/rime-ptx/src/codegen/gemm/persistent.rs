@@ -15,7 +15,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout_with_splits,
+    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_gated_pair_f32,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
@@ -2234,7 +2234,8 @@ pub fn emit_stage4_gemm_ptx_overwrite(
     spec: Stage4GemmSpec,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
-    emit_stage4_gemm_ptx_inner(spec, facts, false, 0)
+    let req = GemmPlanRequest { requested_splits: 1, ..spec.req };
+    emit_stage4_gemm_ptx_with_facts(Stage4GemmSpec { req, ..spec }, facts)
 }
 
 /// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
@@ -2242,27 +2243,6 @@ pub fn emit_stage4_gemm_ptx_overwrite(
 pub fn emit_stage4_gemm_ptx_with_facts(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    emit_stage4_gemm_ptx_inner(spec, facts, true, 0)
-}
-
-/// Emits a Stage 4 dense/persistent GEMM kernel under explicit [`NvidiaTargetFacts`], split-K
-/// capability, and optional `requested_splits` (`0` = derived, `1` = deterministic overwrite,
-/// `2..=8` = explicit split-K).
-pub fn emit_stage4_gemm_ptx_with_facts_and_splits(
-    spec: Stage4GemmSpec,
-    facts: NvidiaTargetFacts,
-    allow_split_k: bool,
-    requested_splits: u32,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    emit_stage4_gemm_ptx_inner(spec, facts, allow_split_k, requested_splits)
-}
-
-fn emit_stage4_gemm_ptx_inner(
-    spec: Stage4GemmSpec,
-    facts: NvidiaTargetFacts,
-    allow_dense_split_k: bool,
-    requested_splits: u32,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
@@ -2283,13 +2263,7 @@ fn emit_stage4_gemm_ptx_inner(
     if !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act) {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout_with_splits(
-        spec.req,
-        facts,
-        spec.b_kn,
-        allow_dense_split_k,
-        requested_splits,
-    )?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())

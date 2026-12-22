@@ -944,6 +944,7 @@ mod tests {
                         requested_tile_n: 0,
                         requested_tile_k: 0,
                         requested_stages: 0,
+                        requested_splits: 0,
                     };
                     let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn).unwrap();
                     assert_eq!(plan.exec_family(), family, "{what}");

@@ -9,7 +9,7 @@ use rime_facts::TargetSm;
 
 use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
 };
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{
@@ -636,90 +636,6 @@ pub fn derive_gemm_plan_for_layout(
     }
     let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn)?;
     Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
-}
-
-/// Derives a layout-aware GEMM plan honoring caller split-K capability and optional explicit
-/// `requested_splits` (`0` = hardware-derived, `1` = deterministic single-split overwrite,
-/// `2..=8` = explicit split-K when supported by the kind/output/backend).
-pub fn derive_gemm_plan_for_layout_with_splits(
-    req: GemmPlanRequest,
-    facts: NvidiaTargetFacts,
-    b_kn: bool,
-    allow_split_k: bool,
-    requested_splits: u32,
-) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    if requested_splits > 8 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    let (mut plan, b_kn_swz) = derive_gemm_plan_for_layout(req, facts, b_kn)?;
-    let is_dense = matches!(req.kind, super::plan::GemmKernelKind::Dense);
-    let is_tgmm = matches!(req.kind, super::plan::GemmKernelKind::GroupedTgmm);
-    let can_split = if is_dense {
-        allow_split_k
-            && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && matches!(req.output_dtype, GemmOutputDType::F32)
-            && matches!(req.epilogue, GemmEpilogue::Plain)
-            && !req.accumulate
-            && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
-            && !req.uses_clc
-    } else if is_tgmm {
-        allow_split_k
-            && matches!(req.output_dtype, GemmOutputDType::F32)
-            && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
-    } else {
-        false
-    };
-    if requested_splits > 1 {
-        if !can_split {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-        plan.splits = requested_splits;
-        if is_dense {
-            let cluster = plan.cluster_ctas.max(1);
-            let tiles_m = req.m.div_ceil(plan.tile_m);
-            let tiles_n = req.n.div_ceil(plan.tile_n);
-            let base_sms = facts.multiprocessors.max(1);
-            plan.active_ctas = if plan.persistent {
-                let aligned = (base_sms / cluster) * cluster;
-                if aligned == 0 { cluster } else { aligned }
-            } else {
-                let total = (tiles_m as u64)
-                    .saturating_mul(requested_splits as u64)
-                    .saturating_mul(tiles_n as u64)
-                    .saturating_mul(cluster as u64);
-                u32::try_from(total).unwrap_or(u32::MAX)
-            };
-        }
-    } else if (requested_splits == 1 || !allow_split_k) && (is_dense || is_tgmm) && plan.splits > 1
-    {
-        plan.splits = 1;
-        if is_dense {
-            let cluster = plan.cluster_ctas.max(1);
-            let tiles_m = req.m.div_ceil(plan.tile_m);
-            let tiles_n = req.n.div_ceil(plan.tile_n);
-            let base_sms = facts.multiprocessors.max(1);
-            plan.active_ctas = if plan.persistent {
-                let aligned = (base_sms / cluster) * cluster;
-                if aligned == 0 { cluster } else { aligned }
-            } else {
-                let total = (tiles_m as u64)
-                    .saturating_mul(tiles_n as u64)
-                    .saturating_mul(cluster as u64);
-                u32::try_from(total).unwrap_or(u32::MAX)
-            };
-        }
-    }
-    Ok((plan, b_kn_swz))
-}
-
-/// Derives a layout-aware GEMM plan honoring caller split-K capability (`requested_splits = 0`).
-pub fn derive_gemm_plan_for_layout_and_split(
-    req: GemmPlanRequest,
-    facts: NvidiaTargetFacts,
-    b_kn: bool,
-    allow_split_k: bool,
-) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    derive_gemm_plan_for_layout_with_splits(req, facts, b_kn, allow_split_k, 0)
 }
 
 /// Masks out-of-group token elements (`t < gstart || t >= gend`) to zero in SMEM for BOTH A and B

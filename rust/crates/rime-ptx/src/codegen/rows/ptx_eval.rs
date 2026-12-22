@@ -1240,7 +1240,8 @@ fn run_ptx_grid_3d_with_opts(
                 // Resolve CTA-level `bar.sync 0`.
                 if states.iter().all(|s| !s.done) {
                     let pc0 = states[0].pc;
-                    if states.iter().all(|s| s.pc == pc0) && parsed.insts[pc0].op == "bar.sync" {
+                    let every = parsed.insts[pc0].op == "bar.sync" && parsed.insts[pc0].args.len() == 1;
+                    if every && states.iter().all(|s| s.pc == pc0) {
                         smem.cta_barrier();
                         for s in &mut states {
                             s.pc += 1;

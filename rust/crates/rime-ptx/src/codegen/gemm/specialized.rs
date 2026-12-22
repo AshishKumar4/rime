@@ -229,6 +229,7 @@ pub fn emit_syrk_ptx_with_facts(
         requested_tile_n: tile_req,
         requested_tile_k: 0,
         requested_stages: 0,
+        requested_splits: 0,
     };
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
     if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
@@ -1159,6 +1160,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         requested_tile_n: tile_n_req,
         requested_tile_k: 0,
         requested_stages: 0,
+        requested_splits: 0,
     };
     // A stage holds one shared `X[tile_m, tile_k]` and `P` weight tiles `W_p[tile_n, tile_k]`, and beside each the rows
     // TMA cannot load, if it cannot.
@@ -2257,6 +2259,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
         requested_tile_n: 0,
         requested_tile_k: 0,
         requested_stages: 0,
+        requested_splits: 0,
     };
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
     if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
@@ -3365,18 +3368,18 @@ mod tests {
                 requested_tile_n: 0,
                 requested_tile_k: 0,
                 requested_stages: 0,
+                requested_splits: 0,
             };
             let gk = emit_splitk_gemv_ptx(SplitKGemvSpec {
                 target_sm,
                 io_dtype: ReductionIoDType::Bf16,
-                req,
+                req: GemmPlanRequest { requested_splits: 1, ..req },
                 round_pre_act: false,
-                requested_splits: 1,
             })
             .unwrap();
             let res = run_ptx_grid(
                 &gk.ptx_text,
-                [m as u32, (n as u32).div_ceil(16)],
+                [(n as u32).div_ceil(16), m as u32],
                 64,
                 0,
                 &[
@@ -3460,18 +3463,18 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         };
         let gk_fp4 = emit_splitk_gemv_ptx(SplitKGemvSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
-            req: req_fp4,
+            req: GemmPlanRequest { requested_splits: 1, ..req_fp4 },
             round_pre_act: false,
-            requested_splits: 1,
         })
         .unwrap();
         let res_fp4 = run_ptx_grid(
             &gk_fp4.ptx_text,
-            [m_out as u32, (out_n as u32).div_ceil(16)],
+            [(out_n as u32).div_ceil(16), m_out as u32],
             64,
             0,
             &[
@@ -3813,6 +3816,7 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         };
         let gmm_plan = derive_gemm_plan(gmm_req, b300).unwrap();
         assert!(gmm_plan.uses_cta_group_2);

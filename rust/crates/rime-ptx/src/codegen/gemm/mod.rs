@@ -31,13 +31,11 @@ pub use specialized::{
     emit_syrk_ptx, emit_syrk_ptx_with_facts,
 };
 pub use epilogue::{
-    GemmEpilogueScales, derive_gemm_plan_for_layout, derive_gemm_plan_for_layout_and_split,
-    derive_gemm_plan_for_layout_with_splits, validate_gemm_round_pre_act,
+    GemmEpilogueScales, derive_gemm_plan_for_layout, validate_gemm_round_pre_act,
 };
 pub use grouped::{
     GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_overwrite, emit_grouped_tgmm_ptx_with_facts,
-    emit_grouped_tgmm_ptx_with_facts_and_splits,
 };
 pub use hooks::{
     DerivedEpilogueVjp, GemmGateActivation, GemmHookKernelSpec, GemmHookOp, GemmPrologueOp,
@@ -51,15 +49,15 @@ pub use linear_ce::{
 };
 pub use persistent::{
     Stage4GemmSpec, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
-    emit_stage4_gemm_ptx_with_facts, emit_stage4_gemm_ptx_with_facts_and_splits,
+    emit_stage4_gemm_ptx_with_facts,
 };
 pub use plan::{
-    GEMM_MAX_BAND, GEMM_MAX_SPLITS, GEMM_MAX_STAGES, GEMV_MAX_SPLITS, GemmEpilogue, GemmGatherMode,
+    GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
     GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, derive_blackwell_tmem_turns, derive_gemm_plan,
     derive_gemm_stage_budget, derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
-    derive_gemm_tma_box_mn, derive_gemv_splits, derive_planar_snake_band,
-    derive_tcgen05_halves_swizzle, derive_tgmm_splits, next_tmem_pow2,
+    derive_gemm_tma_box_mn, derive_planar_snake_band,
+    derive_tcgen05_halves_swizzle, next_tmem_pow2,
     validate_gemm_epilogue_and_scales,
 };
 
@@ -1956,6 +1954,7 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         };
         let p_dense = derive_gemm_plan(dense_req, b300).unwrap();
         assert!(p_dense.uses_cta_group_2 && p_dense.cluster_ctas == 2);
@@ -2036,6 +2035,7 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         }
     }
 
@@ -2108,10 +2108,10 @@ mod tests {
         use crate::codegen::tma::{BufferDType as Bt, KernelParamBinding as Kpb};
 
         let base = base_stage4_req();
-        // Exact ungathered TGMM repro: BF16 N=K=128, G=2 across both M_tok=64 (splits=1) and
-        // M_tok=128 (splits=2) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
+        // Exact ungathered TGMM repro: BF16 N=K=128, G=2 across both M_tok=64 (whole) and
+        // M_tok=1024 (split) must reject undersized dW[1,..], mismatched X[64,..], and arbitrary p_groups.
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
-        for (m_tok, expected_splits) in [(64u32, 1u32), (128u32, 2u32)] {
+        for (m_tok, splits) in [(64u32, false), (1024u32, true)] {
             let tgmm_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 gather_mode: GemmGatherMode::None,
@@ -2124,7 +2124,7 @@ mod tests {
                 ..base
             };
             let plan_t = derive_gemm_plan(tgmm_req, facts).unwrap();
-            assert_eq!(plan_t.splits, expected_splits);
+            assert_eq!(plan_t.splits > 1, splits);
             let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
             req: tgmm_req,
             b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
@@ -2146,7 +2146,7 @@ mod tests {
                 buf1(Bt::S32, 3),
             ];
             let valid_t_rets = vec![buf3(Bt::F32, 2, 128, 128)];
-            if expected_splits > 1 {
+            if splits {
                 assert_eq!(tgmm.formal_abi.zeroed_ret_indices, vec![0]);
             } else {
                 assert!(tgmm.formal_abi.zeroed_ret_indices.is_empty());
@@ -2883,9 +2883,10 @@ mod tests {
                     accumulate,
                     persistent: true,
                     uses_pdl: false,
+                    requested_splits: req_splits,
                     ..base
                 };
-                let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+                let kern = emit_grouped_tgmm_ptx_with_facts(
                     GroupedGemmSpec {
                         target_sm: TargetSm::Sm100a,
                         req,
@@ -2895,8 +2896,6 @@ mod tests {
                         round_pre_act: false,
                     },
                     b200_2sm,
-                    true,
-                    req_splits,
                 )
                 .unwrap();
                 let tma_a = kern.formal_abi.tma_expectations[0];
@@ -3013,9 +3012,10 @@ mod tests {
                 persistent: true,
                 uses_pdl: false,
                 requested_tile_k: 96,
+                requested_splits: 2,
                 ..base
             };
-            let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+            let kern = emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm100a,
                     req,
@@ -3025,8 +3025,6 @@ mod tests {
                     round_pre_act: false,
                 },
                 b200_2sm,
-                true,
-                2,
             )
             .unwrap();
             let tma_a = kern.formal_abi.tma_expectations[0];
@@ -3137,9 +3135,10 @@ mod tests {
                     accumulate: false,
                     persistent: true,
                     uses_pdl: false,
+                    requested_splits: req_splits,
                     ..base
                 };
-                let kern = emit_grouped_tgmm_ptx_with_facts_and_splits(
+                let kern = emit_grouped_tgmm_ptx_with_facts(
                     GroupedGemmSpec {
                         target_sm: TargetSm::Sm100a,
                         req,
@@ -3149,8 +3148,6 @@ mod tests {
                         round_pre_act: false,
                     },
                     b200_2sm,
-                    true,
-                    req_splits,
                 )
                 .unwrap();
                 let tma_a = kern.formal_abi.tma_expectations[0];
@@ -4014,13 +4011,14 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 64,
             requested_stages: 0,
+            requested_splits: 1,
         };
         let sm100_no_tma = NvidiaTargetFacts {
             supports_tma: false,
             ..NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap()
         };
         assert!(matches!(
-            grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
+            grouped::emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm100a,
                     req: mxfp8_tgmm_req,
@@ -4030,8 +4028,6 @@ mod tests {
                     round_pre_act: false,
                 },
                 sm100_no_tma,
-                true,
-                1,
             ),
             Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))
         ));
@@ -4917,6 +4913,7 @@ mod tests {
             requested_tile_n: 192,
             requested_tile_k: 128,
             requested_stages: 0,
+            requested_splits: 0,
         };
 
         // 1. `Tcgen05Rings64` 2D stream `halves_swizzle`: M=64, N=192 BF16 halves (96 cols = 192B)
@@ -5182,73 +5179,110 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         };
 
-        // 1. Aligned K=128 (`LDG.E.128` vector path) with `splits = 4` -> `SplitKGemvMerge` -> direct BF16 store.
-        let (m, n, k, splits) = (3usize, 20usize, 128usize, 4usize);
-        let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
-        let w: Vec<f32> = (0..n * k).map(|i| round_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)).collect();
-        let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 9.0) * 0.05).collect();
-        let spec_sp = SplitKGemvSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
-            req: GemmPlanRequest { epilogue: GemmEpilogue::Bias, ..base },
-            round_pre_act: false,
-            requested_splits: splits as u32,
-        };
-        let k_sp = emit_splitk_gemv_ptx(spec_sp).unwrap();
-        assert!(k_sp.ptx_text.contains("ld.global.v4.b32"));
-        assert_eq!(k_sp.smem_bytes, 0);
-        let sp_res = run_ptx_grid_3d(
-            &k_sp.ptx_text,
-            [m as u32, (n as u32).div_ceil(16), splits as u32],
-            k_sp.threads_per_block,
-            0,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_w", ParamVal::Buf(1)),
-                ("p_out", ParamVal::Buf(2)),
-                ("p_m_src", ParamVal::U32(m as u32)),
-                ("p_m_out", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
-                ("p_groups", ParamVal::U32(1)),
-            ],
-            vec![bf16_bytes(&x), bf16_bytes(&w), vec![0u8; m * splits * n * 4]],
-        );
-        let k_mg = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
-            req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, ..spec_sp.req },
-            ..spec_sp
-        })
-        .unwrap();
-        let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mg_res = run_ptx_grid(
-            &k_mg.ptx_text,
-            [(n as u32).div_ceil(128), m as u32],
-            k_mg.threads_per_block,
-            0,
-            &[
+        // What a plan admits can be launched: tiles of columns go along the axis with the most room, rows along another.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let plan = |req: GemmPlanRequest| derive_gemm_plan(req, facts);
+        let sized = |m: u32, n: u32| GemmPlanRequest { m, n, requested_splits: 2, ..base };
+        assert!(plan(sized(1, 1 << 20)).is_ok());
+        assert!(plan(sized(65_535, 64)).is_ok());
+        assert!(plan(sized(65_536, 64)).is_err());
+        // A split may not end within a block of 32 elements that share a scale.
+        for scale_mode in [GemmScaleMode::BlockScaledMxFp8, GemmScaleMode::WeightOnlyMxFp8] {
+            let blocks = |tile_k| GemmPlanRequest { scale_mode, requested_tile_k: tile_k, ..sized(3, 32) };
+            assert!(plan(blocks(32)).is_ok(), "{scale_mode:?}");
+            assert!(plan(blocks(16)).is_err(), "{scale_mode:?}");
+        }
+
+        // 1. K in parts, then merged: more parts than steps, 11 parts of 19 steps, and the same with gated halves.
+        let (m, out_n) = (3usize, 20usize);
+        for (epilogue, k, splits, tile_k) in [
+            (GemmEpilogue::Bias, 128usize, 4usize, 0),
+            (GemmEpilogue::Bias, 304, 11, 16),
+            (GemmEpilogue::SwigluPacked, 304, 11, 16),
+        ] {
+            let gated = epilogue.is_gated_packed();
+            let n = if gated { 2 * out_n } else { out_n };
+            let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
+            let w: Vec<f32> = (0..n * k).map(|i| round_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)).collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 9.0) * 0.05).collect();
+            let spec_sp = SplitKGemvSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                req: GemmPlanRequest {
+                    epilogue,
+                    n: n as u32,
+                    k: k as u32,
+                    requested_tile_k: tile_k,
+                    requested_splits: splits as u32,
+                    ..base
+                },
+                round_pre_act: false,
+            };
+            let k_sp = emit_splitk_gemv_ptx(spec_sp).unwrap();
+            assert!(k_sp.ptx_text.contains("ld.global.v4.b32"));
+            assert_eq!(k_sp.smem_bytes, 0);
+            let sp_res = run_ptx_grid_3d(
+                &k_sp.ptx_text,
+                [out_n.div_ceil(16) as u32, m as u32, splits as u32],
+                k_sp.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m_src", ParamVal::U32(m as u32)),
+                    ("p_m_out", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_groups", ParamVal::U32(1)),
+                ],
+                vec![bf16_bytes(&x), bf16_bytes(&w), vec![0u8; m * splits * n * 4]],
+            );
+            let k_mg = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+                req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, ..spec_sp.req },
+                ..spec_sp
+            })
+            .unwrap();
+            let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut params = vec![
                 ("p_partials", ParamVal::Buf(0)),
                 ("p_bias", ParamVal::Buf(1)),
                 ("p_out", ParamVal::Buf(2)),
                 ("p_m", ParamVal::U32(m as u32)),
-                ("p_out_n", ParamVal::U32(n as u32)),
-            ],
-            vec![sp_res.buffers[2].clone(), bias_bytes, vec![0u8; m * n * 2]],
-        );
-        let got_bf16 = read_bf16s(&mg_res.buffers[2]);
-        for r in 0..m {
-            for c in 0..n {
-                let mut acc = 0.0f64;
-                for kk in 0..k {
-                    acc += f64::from(x[r * k + kk]) * f64::from(w[c * k + kk]);
+                ("p_out_n", ParamVal::U32(out_n as u32)),
+            ];
+            if gated {
+                params.remove(1);
+            }
+            let mg_res = run_ptx_grid(
+                &k_mg.ptx_text,
+                [out_n.div_ceil(128) as u32, m as u32],
+                k_mg.threads_per_block,
+                0,
+                &params,
+                vec![sp_res.buffers[2].clone(), bias_bytes, vec![0u8; m * out_n * 2]],
+            );
+            let got_bf16 = read_bf16s(&mg_res.buffers[2]);
+            for r in 0..m {
+                let dot = |c: usize| -> f64 {
+                    (0..k).map(|kk| f64::from(x[r * k + kk]) * f64::from(w[c * k + kk])).sum()
+                };
+                for c in 0..out_n {
+                    let exp = if gated {
+                        let gate = dot(c);
+                        gate / (1.0 + (-gate).exp()) * dot(out_n + c)
+                    } else {
+                        dot(c) + f64::from(bias[c])
+                    };
+                    let got = f64::from(got_bf16[r * out_n + c]);
+                    assert!(
+                        (got - exp).abs() <= 1e-2 * exp.abs().max(1.0),
+                        "SplitKGemv+Merge {epilogue:?} in {splits} at ({r},{c}): got {got} exp {exp}"
+                    );
                 }
-                let exp = round_bf16((acc as f32) + bias[c]);
-                assert!(
-                    (got_bf16[r * n + c] - exp).abs() <= 1e-2,
-                    "SplitKGemv+Merge BF16 mismatch at ({r},{c}): got {} exp {exp}",
-                    got_bf16[r * n + c]
-                );
             }
         }
 
@@ -5272,15 +5306,15 @@ mod tests {
                 n: n2 as u32,
                 k: k_odd as u32,
                 groups: g as u32,
+                requested_splits: 1,
                 ..base
             },
             round_pre_act: true,
-            requested_splits: 1,
         })
         .unwrap();
         let rt_res = run_ptx_grid_3d(
             &k_rt.ptx_text,
-            [m_out as u32, (out_n as u32).div_ceil(16), 1],
+            [(out_n as u32).div_ceil(16), m_out as u32, 1],
             k_rt.threads_per_block,
             0,
             &[
@@ -5341,16 +5375,16 @@ mod tests {
                     m: m192 as u32,
                     n: n192 as u32,
                     k: k192 as u32,
+                    requested_splits: 1,
                     ..base
                 },
                 round_pre_act: false,
-                requested_splits: 1,
             })
             .unwrap();
             for (x_at, w_at) in [(0, 0), (2, 0), (0, 2)] {
                 let res_192 = run_ptx_grid_3d(
                     &k_192_sp1.ptx_text,
-                    [m192 as u32, 1, 1],
+                    [1, m192 as u32, 1],
                     k_192_sp1.threads_per_block,
                     0,
                     &[
@@ -5394,10 +5428,10 @@ mod tests {
                     n: 16,
                     k: 16,
                     groups: 2,
+                    requested_splits: 1,
                     ..base
                 },
                 round_pre_act: false,
-                requested_splits: 1,
             })
             .unwrap();
             let wire = encode_formal_abi(&k_r_bias_sp1.formal_abi)
@@ -5431,7 +5465,7 @@ mod tests {
                     TargetSm::Sm103a,
                     &bad_args,
                     &bad_rets,
-                    [9, 1, 1],
+                    [1, 9, 1],
                     [64, 1, 1],
                     [1, 1, 1],
                     0,
@@ -5455,7 +5489,7 @@ mod tests {
                 TargetSm::Sm103a,
                 &ok_args,
                 &ok_rets,
-                [8, 1, 1],
+                [1, 8, 1],
                 [64, 1, 1],
                 [1, 1, 1],
                 0,
@@ -5483,7 +5517,7 @@ mod tests {
             // 5a. `splits = 1` routed bias with dropped routes `-1` and `G`.
             let sp1_res = run_ptx_grid_3d(
                 &k_r_bias_sp1.ptx_text,
-                [mob as u32, 1, 1],
+                [1, mob as u32, 1],
                 k_r_bias_sp1.threads_per_block,
                 0,
                 &[
@@ -5523,14 +5557,13 @@ mod tests {
             let k_r_sp2 = emit_splitk_gemv_ptx(SplitKGemvSpec {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
-                req: r_bias_req,
+                req: GemmPlanRequest { requested_splits: 2, ..r_bias_req },
                 round_pre_act: false,
-                requested_splits: 2,
             })
             .unwrap();
             let sp2_res = run_ptx_grid_3d(
                 &k_r_sp2.ptx_text,
-                [mob as u32, 1, 2],
+                [1, mob as u32, 2],
                 k_r_sp2.threads_per_block,
                 0,
                 &[
@@ -5554,9 +5587,8 @@ mod tests {
             let k_r_mg = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
-                req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, ..r_bias_req },
+                req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, requested_splits: 2, ..r_bias_req },
                 round_pre_act: false,
-                requested_splits: 2,
             })
             .unwrap();
             // Verify merge ABI binds `p_groups` to bias arg dim 0 (`EqArgDim { arg: 2, dim: 0 }`).
@@ -5637,6 +5669,7 @@ mod tests {
                 requested_tile_n: 64,
                 requested_tile_k: 32,
                 requested_stages: 0,
+                requested_splits: 0,
             };
             let k_fwd = emit_linear_ce_fwd_ptx(LinearCeSpec {
                 target_sm,
@@ -6337,6 +6370,7 @@ mod tests {
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
+            requested_splits: 0,
         };
         let k_zero = emit_linear_ce_merge_ptx(LinearCeSpec {
             target_sm: TargetSm::Sm103a,
@@ -6440,6 +6474,7 @@ mod tests {
                 requested_tile_n: 0,
                 requested_tile_k: 0,
                 requested_stages: 0,
+                requested_splits: 0,
             };
             let plan = derive_gemm_plan(req, b300).unwrap();
             assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (256, 256, 64));
@@ -7125,10 +7160,10 @@ mod tests {
                     k: k_v as u32,
                     persistent: false,
                     uses_pdl: false,
+                    requested_splits: 1,
                     ..base
                 },
                 round_pre_act: false,
-                requested_splits: 1,
             })
             .unwrap();
             if sm == TargetSm::Sm80 {
@@ -7195,9 +7230,8 @@ mod tests {
         let k_sw1 = emit_splitk_gemv_ptx(SplitKGemvSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
-            req: sw_req,
+            req: GemmPlanRequest { requested_splits: 1, ..sw_req },
             round_pre_act: true,
-            requested_splits: 1,
         })
         .unwrap();
         let res_sw1 = run_ptx_grid_3d(
@@ -7223,9 +7257,8 @@ mod tests {
         let k_sw_mg = crate::codegen::gemm::gemv::emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
-            req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, ..sw_req },
+            req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, requested_splits: 2, ..sw_req },
             round_pre_act: true,
-            requested_splits: 2,
         })
         .unwrap();
         let mut parts = vec![0.0f32; 2 * 2 * 16];

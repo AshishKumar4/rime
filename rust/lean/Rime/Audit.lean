@@ -120,6 +120,10 @@ def atLeastOne : List Name :=
     `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add, `core.num.I64.unsigned_abs,
     `clamped_ne_zero]
 
+/-- `split_parts`': the wave it counts by, and the splits it goes through. -/
+def splitParts : List Name := readsNonZeroU64 ++ [`core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
+  `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add, `core.num.I64.unsigned_abs, `clamped_ne_zero]
+
 /-- Widening a `NonZero<u32>` into a `NonZero<u64>`. -/
 def widensNonZeroU32 : List Name :=
   [`core.num.niche_types.NonZeroU32Inner,
@@ -310,12 +314,17 @@ def guarantees : List Guarantee := [
     trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ [`core.num.I64.saturating_mul,
       `core.num.I64.unsigned_abs] },
   { entry := `rime_facts.work.spans_price, proof := `Rime.Facts.spans_price_spec
-    domain := "every blocks, programs: u64 and wave_size, count: NonZeroU64"
+    domain := "every blocks, each, joined, programs: u64 and wave_size, count: NonZeroU64 with blocks + each + \
+      count in u64"
     trusts := readsNonZeroU64 },
   { entry := `rime_facts.work.waved_spans, proof := `Rime.Facts.waved_spans_spec
-    domain := "every blocks, programs, fewest: u64 and wave_size: NonZeroU64"
+    domain := "every blocks, each, joined, programs, fewest: u64 with blocks + each + max(fewest, 1, blocks) in \
+      u64, and wave_size: NonZeroU64"
     trusts := readsNonZeroU64 ++ [`clamped_ne_zero, `core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
       `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add] },
+  { entry := `rime_facts.work.split_parts, proof := `Rime.Facts.split_parts_spec
+    domain := "every outputs: u64 and steps, output_steps, joined, wave: u32"
+    trusts := splitParts },
   -- Dtype containment: a cast `lossless_in` admits loses no value.
   { entry := `rime_facts.op_work.DtypeInfo.lossless_in, proof := `Rime.Facts.lossless_in_sound
     domain := "every source and target DtypeInfo: where it holds, every value of the source (a \
@@ -840,13 +849,8 @@ def guarantees : List Guarantee := [
     domain := "every tile_n, is_block_scaled_fp4 and max_tmem_cols: panic-free double-buffered TMEM turns in {1,2} fitting max_tmem_cols and 512" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_planar_snake_band,
     proof := `Rime.Ptx.derive_planar_snake_band_spec
-    domain := "every tiles_m, tiles_n, active_ctas and GemmGatherMode: panic-free L2 swizzle band in {1,2,4,8,16} forced to 1 on GatheredSteps and bounded by tiles_n" },
-  { entry := `rime_ptx.codegen.gemm.plan.derive_tgmm_splits,
-    proof := `Rime.Ptx.derive_tgmm_splits_spec
-    domain := "every groups, tiles_m, tiles_n, k_tiles and active_ctas: panic-free split-K count in {1,2,4,8} forced to 1 when k_tiles < 4" },
-  { entry := `rime_ptx.codegen.gemm.plan.derive_gemv_splits,
-    proof := `Rime.Ptx.derive_gemv_splits_spec
-    domain := "every m, out_n, k, block_k, block_n, multiprocessors and paired: panic-free split-K count in {1,2,4,8,16} forced to 1 on zero inputs" },
+    domain := "every tile, tiles, programs and GemmGatherMode: panic-free L2 swizzle band of at least 1 and at most the output's tile columns, and 1 on GatheredSteps"
+    trusts := [`core.num.U64.isqrt] },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_stage_budget_with_extra,
     proof := `Rime.Ptx.derive_gemm_stage_budget_with_extra_spec
     domain := "every dtype, tile, cta_group, scale flag, extra_stage_bytes, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
@@ -870,10 +874,12 @@ def guarantees : List Guarantee := [
     domain := "every NvidiaIsaFamily, MmaDType, tile_k and SwizzleMode: panic-free TMA core-matrix descriptor legality forbidding SwizzleMode.None with k_row_bytes > 16 on Hopper WGMMA and Blackwell DC tcgen05" },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan,
     proof := `Rime.Ptx.derive_gemm_plan_sound
-    domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada for Dense, native Blackwell/Hopper GroupedGmm/GroupedTgmm, SplitKGemv/Merge and LinearCe/Merge" },
+    domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free end-to-end GemmPlanOk across Blackwell DC, Hopper, SM120 and Ampere/Ada for Dense, native Blackwell/Hopper GroupedGmm/GroupedTgmm, SplitKGemv/Merge and LinearCe/Merge, with the splits asked for, at most 65535, and at most 65535 rows of a GEMV"
+    trusts := splitParts ++ [`core.num.U32.saturating_mul, `core.num.U64.saturating_mul, `core.num.U64.isqrt] },
   { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_plan_for_b,
     proof := `Rime.Ptx.derive_gemm_plan_for_b_sound
-    domain := "the same for a B that lies K-minor or N-minor: every tiled product on Hopper and Blackwell runs on their tensor cores, whether or not TMA can load its rows" },
+    domain := "the same for a B that lies K-minor or N-minor: every tiled product on Hopper and Blackwell runs on their tensor cores, whether or not TMA can load its rows"
+    trusts := splitParts ++ [`core.num.U32.saturating_mul, `core.num.U64.saturating_mul, `core.num.U64.isqrt] },
   { entry := `rime_ptx.codegen.gemm.plan.gemm_n_minor_swizzle,
     proof := `Rime.Ptx.gemm_n_minor_swizzle_spec
     domain := "every family, dtype, box and swizzle: a B lies N-minor only where wgmma or tcgen05 reads its type so" },
@@ -885,13 +891,15 @@ def guarantees : List Guarantee := [
     domain := "every page_size and block_kv: panic-free exact paged-KV divisibility alignment" },
   { entry := `rime_ptx.codegen.attention.plan.derive_decode_kv_splits,
     proof := `Rime.Ptx.derive_decode_kv_splits_spec
-    domain := "every batch, num_kv_heads, seq_kv, block_kv, multiprocessors and requested_splits: panic-free FlashDecoding split count in [1,64]" },
+    domain := "every batch, num_kv_heads, seq_kv, block_kv, multiprocessors and requested_splits: panic-free, as many splits as asked for, or at least one"
+    trusts := splitParts ++ [`core.num.U32.saturating_mul] },
   { entry := `rime_ptx.codegen.attention.plan.derive_decode_gqa_group_tile,
     proof := `Rime.Ptx.derive_decode_gqa_group_tile_spec
     domain := "every gqa_ratio, head_dim, value_dim and max_smem_bytes: panic-free KV-once GQA group tile in [1,min(gqa,16)] with aligned SMEM budget" },
   { entry := `rime_ptx.codegen.attention.plan.derive_attention_plan,
     proof := `Rime.Ptx.derive_attention_plan_sound
-    domain := "every AttentionPlanRequest and NvidiaTargetFacts: panic-free end-to-end AttentionPlanOk across DecodeSplitKv, DecodeMerge, DecodeDirect, QSA (tensor-core and scalar) and Prefill" },
+    domain := "every AttentionPlanRequest and NvidiaTargetFacts: panic-free end-to-end AttentionPlanOk across DecodeSplitKv, DecodeMerge, DecodeDirect, QSA (tensor-core and scalar) and Prefill, with the splits asked for and at most 65535"
+    trusts := splitParts ++ [`core.num.U32.saturating_mul, `core.num.U64.saturating_mul] },
   { entry := `rime_ptx.codegen.recurrence.plan.validate_chunked_recurrence_tiles,
     proof := `Rime.Ptx.validate_chunked_recurrence_tiles_spec
     domain := "every ChunkedRecurrenceConfig: panic-free exact family, dtype, decay, and K-alignment legality (ChunkedFamilyTilesOk)" },

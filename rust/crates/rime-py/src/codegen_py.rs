@@ -32,11 +32,11 @@ use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
     GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    derive_gemm_plan_for_layout_with_splits, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
+    derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
     emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx,
-    emit_grouped_tgmm_ptx_with_facts_and_splits, emit_linear_ce_fwd_ptx,
+    emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx,
     emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_stage4_gemm_ptx_with_facts_and_splits, validate_gemm_round_pre_act,
+    emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
@@ -1475,6 +1475,7 @@ fn build_gemm_plan_request(
     requested_tile_n: u32,
     requested_tile_k: u32,
     requested_stages: u32,
+    requested_splits: u32,
 ) -> PyResult<GemmPlanRequest> {
     Ok(GemmPlanRequest {
         kind: parse_gemm_kind(kind)?,
@@ -1497,7 +1498,18 @@ fn build_gemm_plan_request(
         requested_tile_n,
         requested_tile_k,
         requested_stages,
+        requested_splits,
     })
+}
+
+/// The splits of K to ask of a kernel whose parts add themselves to one output. The caller, who has to zero that output,
+/// has to allow them.
+fn splits_if_allowed(allow_split_k: bool, requested_splits: u32) -> PyResult<u32> {
+    match requested_splits {
+        splits if allow_split_k => Ok(splits),
+        0 | 1 => Ok(1),
+        splits => Err(val_err(format!("requested_splits={splits} needs allow_split_k=True"))),
+    }
 }
 
 /// Hardware-derived Stage 4 GEMM & MoE grouped GEMM tile/schedule planner (`derive_gemm_plan`).
@@ -1572,6 +1584,12 @@ fn codegen_plan_gemm_launch<'py>(
     };
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    // The parts of a split vector product are summed by a launch of their own.
+    let splits = if parse_gemm_kind(kind)?.is_gemv() {
+        requested_splits
+    } else {
+        splits_if_allowed(allow_split_k, requested_splits)?
+    };
     let req = build_gemm_plan_request(
         kind,
         dtype,
@@ -1593,6 +1611,7 @@ fn codegen_plan_gemm_launch<'py>(
         requested_tile_n,
         requested_tile_k,
         requested_stages,
+        splits,
     )?;
     if b_kn && !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
         return Err(val_err("b_layout='kn' is only supported for dense and grouped_gmm"));
@@ -1621,14 +1640,8 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout_with_splits(
-        req,
-        facts,
-        b_kn,
-        allow_split_k,
-        requested_splits,
-    )
-    .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
+    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn)
+        .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;
     d.set_item("family", format!("{:?}", plan.family))?;
@@ -1751,6 +1764,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         requested_tile_n,
         requested_tile_k,
         requested_stages,
+        splits_if_allowed(allow_split_k, requested_splits)?,
     )?;
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
@@ -1768,8 +1782,7 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         round_pre_act,
     };
     let generated =
-        emit_stage4_gemm_ptx_with_facts_and_splits(spec, facts, allow_split_k, requested_splits)
-            .map_err(|err| emit_err("stage4 gemm", err))?;
+        emit_stage4_gemm_ptx_with_facts(spec, facts).map_err(|err| emit_err("stage4 gemm", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1842,6 +1855,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
         uses_pdl,
         false,
         accurate,
+        0,
         0,
         0,
         0,
@@ -1932,8 +1946,9 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         0,
         0,
         0,
+        splits_if_allowed(allow_split_k, requested_splits)?,
     )?;
-    let generated = emit_grouped_tgmm_ptx_with_facts_and_splits(
+    let generated = emit_grouped_tgmm_ptx_with_facts(
         GroupedGemmSpec {
             target_sm: sm,
             req,
@@ -1948,8 +1963,6 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
             round_pre_act: false,
         },
         facts,
-        allow_split_k,
-        requested_splits,
     )
     .map_err(|err| emit_err("grouped tgmm", err))?;
     kernel_to_py(py, &generated)
@@ -2028,13 +2041,13 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
         0,
         requested_tile_k,
         0,
+        requested_splits,
     )?;
     let spec = SplitKGemvSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
         req,
         round_pre_act,
-        requested_splits,
     };
     let generated = if merge {
         emit_splitk_gemv_merge_ptx(spec)
@@ -2115,6 +2128,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
         requested_tile_m,
         requested_tile_n,
         requested_tile_k,
+        0,
         0,
     )?;
     let spec = LinearCeSpec {

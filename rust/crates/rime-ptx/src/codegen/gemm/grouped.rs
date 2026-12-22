@@ -27,8 +27,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
-    derive_gemm_plan_for_layout_with_splits, emit_apply_epilogue_input_scales_f32,
+    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout, emit_apply_epilogue_input_scales_f32,
     emit_apply_gated_input_scales_f32, emit_epilogue_elem_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
@@ -3465,7 +3464,7 @@ fn build_tgmm_mma_sync(
 /// (`plan.splits`), and `grid_block_n = 1` column-major band walk across `sm_80`..`sm_120a`.
 pub fn emit_grouped_tgmm_ptx(spec: GroupedGemmSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
-    emit_grouped_tgmm_ptx_with_facts_and_splits(spec, facts, true, 0)
+    emit_grouped_tgmm_ptx_with_facts(spec, facts)
 }
 
 /// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel forced onto the deterministic
@@ -3475,26 +3474,15 @@ pub fn emit_grouped_tgmm_ptx_overwrite(
     spec: GroupedGemmSpec,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
-    emit_grouped_tgmm_ptx_with_facts_and_splits(spec, facts, false, 0)
+    let req = GemmPlanRequest { requested_splits: 1, ..spec.req };
+    emit_grouped_tgmm_ptx_with_facts(GroupedGemmSpec { req, ..spec }, facts)
 }
 
 /// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
-/// [`NvidiaTargetFacts`].
+/// [`NvidiaTargetFacts`]. Its parts of the rows, where it has several, are added up by `red.global.add.f32`.
 pub fn emit_grouped_tgmm_ptx_with_facts(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    emit_grouped_tgmm_ptx_with_facts_and_splits(spec, facts, true, 0)
-}
-
-/// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
-/// [`NvidiaTargetFacts`], split-K capability, and optional `requested_splits` (`0` = derived,
-/// `1` = deterministic overwrite, `2..=8` = explicit in-kernel `red.global.add.f32` split-K).
-pub fn emit_grouped_tgmm_ptx_with_facts_and_splits(
-    spec: GroupedGemmSpec,
-    facts: NvidiaTargetFacts,
-    allow_split_k: bool,
-    requested_splits: u32,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let is_block_scaled_in = matches!(
         spec.req.scale_mode,
@@ -3509,13 +3497,7 @@ pub fn emit_grouped_tgmm_ptx_with_facts_and_splits(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout_with_splits(
-        spec.req,
-        facts,
-        false,
-        allow_split_k,
-        requested_splits,
-    )?;
+    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, false)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);

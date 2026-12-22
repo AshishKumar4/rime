@@ -8,12 +8,12 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
-    GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
+    GemmEpilogue, GemmEpilogueScales, GemmGatherMode,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
     SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
-    emit_grouped_tgmm_ptx_with_facts_and_splits, emit_linear_ce_fwd_ptx_with_facts,
+    emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
-    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts_and_splits, validate_gemm_round_pre_act,
+    emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -282,7 +282,6 @@ pub struct Stage4GemmPlan {
     pub sm_count: u32,
     pub io_dtype: ReductionIoDType,
     pub round_pre_act: bool,
-    pub requested_splits: u32,
     pub round_logits: bool,
     pub emit_best: bool,
     pub keep_oob_logsumexp: bool,
@@ -353,8 +352,7 @@ impl Stage4GemmPlan {
                             .into(),
                     );
                 }
-                if self.requested_splits > 8
-                    || self.round_logits
+                if self.round_logits
                     || self.emit_best
                     || self.keep_oob_logsumexp
                 {
@@ -407,9 +405,7 @@ impl Stage4GemmPlan {
                     );
                 }
                 if (matches!(self.req.kind, GemmKernelKind::GroupedGmm)
-                    && self.requested_splits != 0)
-                    || (matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
-                        && self.requested_splits > 8)
+                    && self.req.requested_splits != 0)
                     || self.round_logits
                     || self.emit_best
                     || self.keep_oob_logsumexp
@@ -459,12 +455,10 @@ impl Stage4GemmPlan {
                     );
                 }
                 if matches!(self.req.kind, GemmKernelKind::SplitKGemv) {
-                    if !(1..=GEMV_MAX_SPLITS).contains(&self.requested_splits) {
-                        return Err(format!(
-                            "SplitKGemv requested_splits must be in 1..={GEMV_MAX_SPLITS}"
-                        ));
+                    if self.req.requested_splits == 0 {
+                        return Err("SplitKGemv requested_splits must be at least 1".into());
                     }
-                    if self.requested_splits > 1 {
+                    if self.req.requested_splits > 1 {
                         if self.req.accumulate {
                             return Err(
                                 "multi-split SplitKGemv does not accumulate; set accumulate on rime.splitk_gemv_merge"
@@ -496,10 +490,8 @@ impl Stage4GemmPlan {
                         }
                     }
                 } else {
-                    if !(2..=GEMV_MAX_SPLITS).contains(&self.requested_splits) {
-                        return Err(format!(
-                            "SplitKGemvMerge requested_splits must be in 2..={GEMV_MAX_SPLITS}"
-                        ));
+                    if self.req.requested_splits < 2 {
+                        return Err("SplitKGemvMerge requested_splits must be at least 2".into());
                     }
                     if self.req.requested_tile_k != 0 {
                         return Err("SplitKGemvMerge does not accept requested_tile_k".into());
@@ -517,7 +509,7 @@ impl Stage4GemmPlan {
                     || self.req.persistent
                     || self.req.uses_clc
                     || self.round_pre_act
-                    || self.requested_splits != 0
+                    || self.req.requested_splits != 0
                     || self.keep_oob_logsumexp
                     || self.b_kn
                     || self.epilogue_scales.any()
@@ -541,7 +533,7 @@ impl Stage4GemmPlan {
                     || self.req.requested_tile_k != 0
                     || self.req.requested_stages != 0
                     || self.round_pre_act
-                    || self.requested_splits != 0
+                    || self.req.requested_splits != 0
                     || self.round_logits
                     || self.b_kn
                     || self.epilogue_scales.any()
@@ -556,7 +548,7 @@ impl Stage4GemmPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let res = match self.req.kind {
-            GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts_and_splits(
+            GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts(
                 Stage4GemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -566,8 +558,6 @@ impl Stage4GemmPlan {
                     round_pre_act: self.round_pre_act,
                 },
                 facts,
-                true,
-                self.requested_splits,
             ),
             GemmKernelKind::GroupedGmm => emit_grouped_gmm_ptx_with_facts(
                 GroupedGemmSpec {
@@ -580,7 +570,7 @@ impl Stage4GemmPlan {
                 },
                 facts,
             ),
-            GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts_and_splits(
+            GemmKernelKind::GroupedTgmm => emit_grouped_tgmm_ptx_with_facts(
                 GroupedGemmSpec {
                     target_sm: self.target_sm,
                     req: self.req,
@@ -590,8 +580,6 @@ impl Stage4GemmPlan {
                     round_pre_act: false,
                 },
                 facts,
-                true,
-                self.requested_splits,
             ),
             GemmKernelKind::SplitKGemv => emit_splitk_gemv_ptx_with_facts(
                 SplitKGemvSpec {
@@ -599,7 +587,6 @@ impl Stage4GemmPlan {
                     io_dtype: self.io_dtype,
                     req: self.req,
                     round_pre_act: self.round_pre_act,
-                    requested_splits: self.requested_splits,
                 },
                 facts,
             ),
@@ -609,7 +596,6 @@ impl Stage4GemmPlan {
                     io_dtype: self.io_dtype,
                     req: self.req,
                     round_pre_act: self.round_pre_act,
-                    requested_splits: self.requested_splits,
                 },
                 facts,
             ),
@@ -676,7 +662,7 @@ impl Stage4GemmPlan {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
                 out.push(io_dtype_to_u8(self.io_dtype));
                 out.push(u8::from(self.round_pre_act));
-                out.extend_from_slice(&self.requested_splits.to_le_bytes());
+                out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
             }
             GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
                 out.push(u8::from(self.round_logits));
@@ -691,7 +677,7 @@ impl Stage4GemmPlan {
         let gemm_splits = matches!(
             self.req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm
-        ) && self.requested_splits != 0;
+        ) && self.req.requested_splits != 0;
         let has_v016_ext = self.input_tiled_scales || gemm_rpa || gemm_splits;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             out.push(u8::from(self.b_kn));
@@ -703,7 +689,7 @@ impl Stage4GemmPlan {
                     | (u8::from(gemm_splits) << 2);
                 out.push(flags);
                 if gemm_splits {
-                    out.extend_from_slice(&self.requested_splits.to_le_bytes());
+                    out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
                 }
             }
         }
@@ -845,13 +831,13 @@ impl Stage4GemmPlan {
                 requested_tile_n,
                 requested_tile_k,
                 requested_stages,
+                requested_splits,
             },
             out_tensor_scale_bits,
             max_smem_bytes,
             sm_count,
             io_dtype,
             round_pre_act,
-            requested_splits,
             round_logits,
             emit_best,
             keep_oob_logsumexp,
@@ -1279,13 +1265,13 @@ fn build_gemm_plan(
                     requested_tile_n,
                     requested_tile_k,
                     requested_stages,
+                    requested_splits,
                 },
                 out_tensor_scale_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 io_dtype: ReductionIoDType::F32,
                 round_pre_act,
-                requested_splits,
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
@@ -1457,13 +1443,13 @@ fn build_gemm_plan(
                     requested_tile_n: 0,
                     requested_tile_k,
                     requested_stages: 0,
+                    requested_splits,
                 },
                 out_tensor_scale_bits: w_tensor_scale_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 io_dtype,
                 round_pre_act,
-                requested_splits,
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
@@ -1598,13 +1584,13 @@ fn build_gemm_plan(
                     requested_tile_n: 0,
                     requested_tile_k: 0,
                     requested_stages: 0,
+                    requested_splits: inferred_splits,
                 },
                 out_tensor_scale_bits: None,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 io_dtype,
                 round_pre_act,
-                requested_splits: inferred_splits,
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
@@ -1671,13 +1657,13 @@ fn build_gemm_plan(
                     requested_tile_n,
                     requested_tile_k,
                     requested_stages,
+                    requested_splits: 0,
                 },
                 out_tensor_scale_bits: None,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 io_dtype: ReductionIoDType::F32,
                 round_pre_act: false,
-                requested_splits: 0,
                 round_logits,
                 emit_best,
                 keep_oob_logsumexp: false,
@@ -1727,13 +1713,13 @@ fn build_gemm_plan(
                     requested_tile_n: 0,
                     requested_tile_k: 0,
                     requested_stages: 0,
+                    requested_splits: 0,
                 },
                 out_tensor_scale_bits: None,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 io_dtype: ReductionIoDType::F32,
                 round_pre_act: false,
-                requested_splits: 0,
                 round_logits: false,
                 emit_best,
                 keep_oob_logsumexp,
@@ -2114,8 +2100,8 @@ mod tests {
         // 2. `rime.grouped_tgmm` on B300 with `M_tok=16384, N=128, K=128, G=4` (`GatheredSteps`):
         //    v0.1.6 reduces Split-K partials in-kernel via `red.global.add.f32` directly into
         //    `dW[G, N, K]` (`[4, 128, 128]`):
-        //    - F32 `!accumulate` -> `sp8` with `zeroed_ret_indices = [0]` and no aliases;
-        //    - F32 `accumulate=true` (even with `has_inplace_accumulator=false`) -> `sp8` with
+        //    - F32 `!accumulate` -> a split for each step with `zeroed_ret_indices = [0]` and no aliases;
+        //    - F32 `accumulate=true` (even with `has_inplace_accumulator=false`) -> the same splits with
         //      required in-place alias `ret 0 -> operand 4` and `zeroed_ret_indices = []`;
         //    - F32 `requested_splits=1` -> `sp1` deterministic overwrite (`zeroed_ret_indices = []`);
         //    - BF16 -> `sp1` overwrite directly into `[4, 128, 128]`.
@@ -2133,7 +2119,7 @@ mod tests {
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp8_gath"));
+        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
         assert!(tgmm_f32_plan.output_aliases.is_empty());
         assert_eq!(tgmm_f32.zeroed_output_indices, vec![0]);
         assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
@@ -2153,7 +2139,7 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp8_gath"));
+        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
         assert_eq!(
             tgmm_acc_plan.output_aliases,
             vec![OutputAlias { result_index: 0, operand_index: 4 }]
@@ -2310,7 +2296,7 @@ mod tests {
             false,
         );
         assert!(gemv1.use_pdl);
-        assert_eq!(gemv1.grid_dims, [4, 16, 1]);
+        assert_eq!(gemv1.grid_dims, [16, 4, 1]);
         assert_eq!(
             Stage4GemmPlan::decode(&gemv1_plan.backend_config)
                 .unwrap()
@@ -2332,7 +2318,7 @@ mod tests {
             vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
             false,
         );
-        assert_eq!(gemv4.grid_dims, [8, 16, 4]);
+        assert_eq!(gemv4.grid_dims, [16, 8, 4]);
         let (merge_plan, gemv_merge) = plan_and_compile(
             COMPOSITE_SPLITK_GEMV_MERGE,
             b300,

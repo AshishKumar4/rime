@@ -7,14 +7,13 @@
 //! shared with `attention/mod.rs` and certified unboundedly in Lean 4 (`Rime/Ptx/Attention.lean`).
 
 use crate::codegen::attention::AttentionMask;
-use crate::codegen::gemm::plan::derive_gemm_swizzle;
+use crate::codegen::gemm::plan::{PARTS_MERGED_AT_ONCE, derive_gemm_swizzle};
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
+use rime_facts::work::split_parts;
 
-/// Maximum FlashDecoding split-KV partitions auto-derived to fill an SM wave.
-pub const ATTENTION_MAX_KV_SPLITS: u32 = 64;
 /// Maximum attention pipeline ring stages.
 pub const ATTENTION_MAX_STAGES: u32 = 4;
 /// CUDA maximum `grid.y` / `grid.z` launch extent (`65,535`).
@@ -172,8 +171,8 @@ pub fn validate_paged_kv_alignment(page_size: u32, block_kv: u32) -> Result<(), 
     }
 }
 
-/// Derives FlashDecoding split-KV count (`splits ∈ [1, 64]`) saturating the SM wave while
-/// keeping at least one `block_kv` tile per split.
+/// Splits of the keys and values a decode kernel gives its queries, unless some are asked for. Two of its blocks run on
+/// a multiprocessor at once.
 pub fn derive_decode_kv_splits(
     batch: u32,
     num_kv_heads: u32,
@@ -187,34 +186,11 @@ pub fn derive_decode_kv_splits(
     }
     let kv_tiles = (seq_kv - 1) / block_kv + 1;
     if requested_splits > 0 {
-        if requested_splits > ATTENTION_MAX_KV_SPLITS {
-            return Err(AttentionPlanError::InvalidSplitCount);
-        }
         return Ok(requested_splits);
     }
-    let base_work = (batch as u64) * (num_kv_heads as u64);
-    let target_wave = if multiprocessors == 0 {
-        1u64
-    } else {
-        (multiprocessors as u64) * 2
-    };
-    if base_work >= target_wave || kv_tiles <= 1 {
-        return Ok(1);
-    }
-    let raw_need = (target_wave - 1) / base_work + 1;
-    let capped_by_tiles = if raw_need > (kv_tiles as u64) {
-        kv_tiles as u64
-    } else {
-        raw_need
-    };
-    let capped_final = if capped_by_tiles > (ATTENTION_MAX_KV_SPLITS as u64) {
-        ATTENTION_MAX_KV_SPLITS
-    } else if capped_by_tiles == 0 {
-        1
-    } else {
-        capped_by_tiles as u32
-    };
-    Ok(capped_final)
+    let blocks = batch as u64 * num_kv_heads as u64;
+    // What a split writes for the merge is less than a step loads.
+    Ok(split_parts(blocks, kv_tiles, 1, PARTS_MERGED_AT_ONCE, multiprocessors.saturating_mul(2)))
 }
 
 fn check_attention_request(
@@ -519,8 +495,8 @@ fn pick_decode_tc_candidate(
     try_decode_tc_aligned(req, facts, gqa_ratio, 128, stages)
 }
 
-/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`: with one stage
-/// only where no tile leaves room for the ring.
+/// The tensor-core tile of a decode kernel, as `(stages, block_kv, gqa_group_tile, smem, tmem)`, with as many stages
+/// as overlap its loads, or the most that some tile leaves room for.
 fn pick_decode_tc(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -528,18 +504,56 @@ fn pick_decode_tc(
     default_block_kv: u32,
     prefer_64: bool,
 ) -> Option<(u32, u32, u32, u32, u32)> {
-    let full = overlapped_stages(facts.family, false);
-    if let Some((bkv, g_tile, smem, tmem)) =
-        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, full)
-    {
-        return Some((full, bkv, g_tile, smem, tmem));
-    }
-    if let Some((bkv, g_tile, smem, tmem)) =
-        pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, 1)
-    {
-        return Some((1, bkv, g_tile, smem, tmem));
+    let mut stages = overlapped_stages(facts.family, false);
+    while stages > 0 {
+        if let Some((bkv, g_tile, smem, tmem)) =
+            pick_decode_tc_candidate(req, facts, gqa_ratio, default_block_kv, prefer_64, stages)
+        {
+            return Some((stages, bkv, g_tile, smem, tmem));
+        }
+        stages -= 1;
     }
     None
+}
+
+/// The splits of a decode kernel, and the shared memory of its blocks: `tile_bytes`, or for a merge the FP32 weight of
+/// each split.
+fn decode_splits(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    block_kv: u32,
+    tile_bytes: u32,
+) -> Result<(u32, u32), AttentionPlanError> {
+    let found = if matches!(req.kind, AttentionScheduleKind::DecodeDirect) {
+        Ok(1)
+    } else {
+        derive_decode_kv_splits(
+            req.batch,
+            req.num_kv_heads,
+            req.seq_kv,
+            block_kv,
+            facts.multiprocessors,
+            req.requested_splits,
+        )
+    };
+    let splits = found?;
+    // They lie along one axis of a launch.
+    if splits > CUDA_MAX_GRID_YZ {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    // The kernels multiply the FP32 bytes of a row in all its splits in 32 bits.
+    if (splits as u64 * 4).saturating_mul(req.value_dim as u64) > u32::MAX as u64 {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let bytes = if matches!(req.kind, AttentionScheduleKind::DecodeMerge) {
+        splits * 4
+    } else {
+        tile_bytes
+    };
+    if bytes > facts.max_smem_bytes {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    Ok((splits, bytes))
 }
 
 fn plan_attention_decode(
@@ -549,7 +563,6 @@ fn plan_attention_decode(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_decode_caps(req)?;
     let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
-    let is_direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
     let is_bw_or_hop = matches!(
         facts.family,
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
@@ -569,7 +582,7 @@ fn plan_attention_decode(
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     let tc_choice = pick_decode_tc(req, facts, gqa_ratio, default_block_kv, prefer_64);
-    let (stages, block_kv, uses_tensor_core, gqa_group_tile, smem_bytes, tmem_columns) = if is_merge {
+    let (stages, block_kv, uses_tensor_core, gqa_group_tile, tile_bytes, tmem_columns) = if is_merge {
         let merge_bkv = match tc_choice {
             Some((_, tc_bkv, _, _, _)) => tc_bkv,
             None => {
@@ -577,10 +590,7 @@ fn plan_attention_decode(
                 default_block_kv
             }
         };
-        if 256u32 > facts.max_smem_bytes {
-            return Err(AttentionPlanError::SmemBudgetExceeded);
-        }
-        (1u32, merge_bkv, false, 1u32, 256u32, 0u32)
+        (1u32, merge_bkv, false, 1u32, 0u32, 0u32)
     } else if let Some((tc_stages, tc_bkv, g_tile, tc_smem, tc_tmem)) = tc_choice {
         (tc_stages, tc_bkv, true, g_tile, tc_smem, tc_tmem)
     } else {
@@ -593,26 +603,7 @@ fn plan_attention_decode(
         )?;
         (1u32, default_block_kv, false, g_blk, sc_smem, 0u32)
     };
-    let kv_splits = if is_direct {
-        1
-    } else {
-        derive_decode_kv_splits(
-            req.batch,
-            req.num_kv_heads,
-            req.seq_kv,
-            block_kv,
-            facts.multiprocessors,
-            req.requested_splits,
-        )?
-    };
-    // Check `splits * value_dim * 4` so global partial row strides never overflow `u32`.
-    let dv_bytes = match req.value_dim.checked_mul(4) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    if kv_splits.checked_mul(dv_bytes).is_none() {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
-    }
+    let (kv_splits, smem_bytes) = decode_splits(req, facts, block_kv, tile_bytes)?;
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q: req.seq_q,
@@ -1435,6 +1426,29 @@ fn pick_prefill_for_stages(
     }
 }
 
+/// The tile of a prefill kernel, as `(stages, block_q, block_kv, resources)`, with the stages that are asked for, as many
+/// as overlap its loads, or the most that fit.
+fn pick_prefill(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
+    let asked = req.requested_stages > 0;
+    let mut stages =
+        if asked { req.requested_stages } else { overlapped_stages(facts.family, is_bwd) };
+    loop {
+        match pick_prefill_for_stages(req, facts, is_bwd, stages) {
+            Ok((block_q, block_kv, res)) => return Ok((stages, block_q, block_kv, res)),
+            Err(why) => {
+                if asked || stages <= 1 {
+                    return Err(why);
+                }
+            }
+        }
+        stages -= 1;
+    }
+}
+
 fn check_prefill_caps(
     req: AttentionPlanRequest,
     is_bwd: bool,
@@ -1477,18 +1491,7 @@ fn plan_attention_prefill(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let is_bwd = matches!(req.kind, AttentionScheduleKind::PrefillBackward);
     check_prefill_caps(req, is_bwd)?;
-    let (stages, block_q, block_kv, res) = if req.requested_stages > 0 {
-        let (bq, bkv, r) = pick_prefill_for_stages(req, facts, is_bwd, req.requested_stages)?;
-        (req.requested_stages, bq, bkv, r)
-    } else {
-        match pick_prefill_for_stages(req, facts, is_bwd, 2) {
-            Ok((bq, bkv, r)) => (2, bq, bkv, r),
-            Err(first_err) => match pick_prefill_for_stages(req, facts, is_bwd, 1) {
-                Ok((bq, bkv, r)) => (1, bq, bkv, r),
-                Err(_) => return Err(first_err),
-            },
-        }
-    };
+    let (stages, block_q, block_kv, res) = pick_prefill(req, facts, is_bwd)?;
     let swizzle = derive_gemm_swizzle(facts.family, req.dtype, req.head_dim);
     Ok(AttentionLaunchPlan {
         family: facts.family,
