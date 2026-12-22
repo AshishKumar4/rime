@@ -92,6 +92,8 @@ struct FreeDim {
     least: u64,
     /// Elements one CTA (or one copy box) covers.
     tile: Option<u64>,
+    /// Tiles that launch together: the grid holds whole clusters of CTAs.
+    cluster_tiles: u64,
     /// Whether the grid grows with it, as opposed to a loop inside each CTA.
     in_grid: bool,
 }
@@ -100,19 +102,20 @@ struct FreeDim {
 enum Extent {
     /// The smallest legal extent.
     Least,
-    /// This many tiles exactly.
+    /// This many clusters of tiles exactly.
     Whole(u64),
-    /// This many tiles and a partial one.
+    /// This many clusters of tiles and one whose last tile is partial.
     Tiles(u64),
 }
 
 impl FreeDim {
     fn size(&self, extent: Extent) -> u64 {
         let tile = self.tile.unwrap_or(UNKNOWN_TILE.max(self.step));
+        let clusters = |n: u64| n * self.cluster_tiles;
         let elems = match extent {
-            Extent::Least => 1,
-            Extent::Whole(n) => n * tile,
-            Extent::Tiles(n) => n * tile + 1,
+            Extent::Least => (clusters(1) - 1) * tile + 1,
+            Extent::Whole(n) => clusters(n) * tile,
+            Extent::Tiles(n) => (clusters(n + 1) - 1) * tile + 1,
         };
         elems.max(self.least).next_multiple_of(self.step)
     }
@@ -225,9 +228,18 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                 DimConstraint::AtLeast(least) => (1, least.into()),
                 _ => (1, 1),
             };
-            FreeDim { at, step, least, tile: None, in_grid: false }
+            FreeDim { at, step, least, tile: None, cluster_tiles: 1, in_grid: false }
         })
         .collect();
+    for (rule, cluster) in abi.grid_rules.iter().zip(abi.required_cluster) {
+        if let GridDimRule::CeilDivArgDim { arg, dim, mul, .. }
+        | GridDimRule::CeilDivArgDimClamped { arg, dim, mul, .. } = *rule
+            && let Some((root, _)) = root_of(abi, arg_dim(arg, dim))
+            && let Some(free) = free.iter_mut().find(|f| f.at == root)
+        {
+            free.cluster_tiles = u64::from(cluster) / gcd(cluster.into(), mul.into());
+        }
+    }
     let mut refine = |at: DimRef, multiple: u64, tile: Option<u64>, in_grid: bool| {
         let Some((root, factor)) = root_of(abi, at) else {
             return;

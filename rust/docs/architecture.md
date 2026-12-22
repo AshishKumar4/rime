@@ -27,7 +27,7 @@ Every kernel for every target, `sm_80` through `sm_120a`, goes through the same 
 2. **Plans.** The planners decide legality in integers, and Lean proves them. Their default tiles follow policies measured for Dew's kernels. `cost` prices a dense plan with `rime_facts::work`; no run of Rime's own kernels has calibrated that price yet, so it is reported beside the plan and does not choose the tile.
 3. **Typed PTX (`inst`).** A kernel body is a list of typed statements with one printer and one strict parser. A statement outside that vocabulary, or an opcode that would not print back exactly, is a codegen defect.
 4. **Launch rules (`abi`).** `FormalKernelAbi::eval_launch` alone maps buffer shapes to a grid, parameter bindings, tensor maps and aliases. The emitters, XLA, the FFI handlers and Python all call it.
-5. **Certification (`certify`).** `certify_kernel` is the only way to a `GeneratedKernel`. It runs the static audit (`ir`) and the protocol audit (`protocol`), prints the kernel, and binds the printed bytes to the ABI. A rejected request is `EmitError::Plan`, which a caller may answer with another kernel; a kernel that fails its audit is `EmitError::Internal`, which no caller may treat as unsupported.
+5. **Certification (`certify`).** `certify_kernel` is the only way to a `GeneratedKernel`. It runs the static audit (`ir`), prints the kernel, binds the printed bytes to the ABI, and runs the protocol audit (`protocol`) once for each distinct kernel in a process. A rejected request is `EmitError::Plan`, which a caller may answer with another kernel; a kernel that fails its audit is `EmitError::Internal`, which no caller may treat as unsupported.
 
 ### Protocol audit
 

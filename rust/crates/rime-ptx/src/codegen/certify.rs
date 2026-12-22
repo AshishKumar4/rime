@@ -5,9 +5,14 @@
 //! an audit rejects is always reported as the codegen defect it is ([`EmitError::Internal`]), never as
 //! a shape the target does not support.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
+use crate::codegen::abi::{
+    FormalKernelAbi, compute_ptx_blake3, encode_formal_abi, verify_ptx_header_matches_abi,
+};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
 use crate::codegen::legalize::LegalizedIsaPlan;
 use crate::codegen::protocol::audit_protocol;
@@ -37,6 +42,27 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
     }
 }
 
+/// Digests of the kernels that passed [`audit_protocol`] in this process. Emission is deterministic and a
+/// compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
+static AUDITED: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
+
+/// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
+/// printed text, which names the target.
+fn audit_once(
+    kernel: &PtxKernel,
+    formal_abi: &FormalKernelAbi,
+    target_sm: TargetSm,
+) -> Result<(), String> {
+    let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
+    let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
+    if audited().contains(&digest) {
+        return Ok(());
+    }
+    audit_protocol(kernel, formal_abi, target_sm)?;
+    audited().insert(digest);
+    Ok(())
+}
+
 /// Audits `kernel`, prints it, and binds the printed text to `formal_abi`.
 ///
 /// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, whatever the emitter
@@ -50,7 +76,6 @@ pub fn certify_kernel<P>(
     mut formal_abi: FormalKernelAbi,
 ) -> Result<GeneratedKernel, EmitError<P>> {
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
-    audit_protocol(&kernel, &formal_abi, target_sm).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version: plan.ptx_version,
@@ -60,6 +85,7 @@ pub fn certify_kernel<P>(
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
+    audit_once(&module.kernels[0], &formal_abi, target_sm).map_err(EmitError::<P>::Internal)?;
     Ok(GeneratedKernel {
         symbol,
         plan,

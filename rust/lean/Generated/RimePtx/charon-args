@@ -52,3 +52,4 @@
 --include=rime_facts::_::min_ptx_isa
 --include=rime_facts::_::compute_capability
 --include=rime_facts::_::supports_tma
+--start-from=rime_ptx::codegen::abi::_::eval_launch

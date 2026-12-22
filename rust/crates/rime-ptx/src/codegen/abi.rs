@@ -1635,6 +1635,34 @@ const fn is_free_scalar(role: FormalParamRole, rule: ScalarParamRule) -> bool {
     is_scalar_role(role) && matches!(rule, ScalarParamRule::Any)
 }
 
+/// The extents, innermost first, and byte strides of a contiguous row-major `buffer` of rank 1 to 4 whose
+/// rows hold `inner` elements in `row_bytes`; `None` where a stride overflows.
+fn tensor_map_extents(
+    buffer: BufferContract,
+    inner: u64,
+    row_bytes: u64,
+) -> Option<([u64; 5], [u64; 4])> {
+    let rank = buffer.rank as usize;
+    let mut extents = [1u64; 5];
+    let mut strides = [0u64; 4];
+    extents[0] = inner;
+    let mut stride = row_bytes;
+    let mut fits = true;
+    let mut d = 1usize;
+    while fits && d < rank {
+        let extent = buffer.dims[rank - 1 - d];
+        extents[d] = extent;
+        strides[d - 1] = stride;
+        if extent != 0 && stride > u64::MAX / extent {
+            fits = false;
+        } else {
+            stride *= extent;
+        }
+        d += 1;
+    }
+    if fits { Some((extents, strides)) } else { None }
+}
+
 /// The tensor map covering all of a contiguous row-major `buffer` with the copy box `exp` fixes.
 fn eval_tma_spec(
     exp: FormalTmaExpectation,
@@ -1657,30 +1685,17 @@ fn eval_tma_spec(
     else {
         return Err(incompatible);
     };
-    let mut stride = match exp.data_type.inner_extent_bytes(inner) {
+    let row_bytes = match exp.data_type.inner_extent_bytes(inner) {
         Ok(bytes) => bytes,
         Err(error) => return Err(AbiError::TmaIllegal { param, error }),
     };
-    let mut global_dim = [1u64; 5];
-    let mut global_stride_bytes = [0u64; 4];
-    global_dim[0] = inner;
-    let mut overflow = false;
-    let mut d = 1usize;
-    while !overflow && d < rank {
-        global_dim[d] = buffer.dims[rank - 1 - d];
-        global_stride_bytes[d - 1] = stride;
-        match stride.checked_mul(global_dim[d]) {
-            Some(next) => stride = next,
-            None => overflow = true,
-        }
-        d += 1;
-    }
-    if overflow {
+    let Some((global_dim, global_stride_bytes)) = tensor_map_extents(buffer, inner, row_bytes)
+    else {
         return Err(AbiError::TmaIllegal {
             param,
             error: TmaSpecError::ArithmeticOverflow,
         });
-    }
+    };
     let spec = TmaTiledSpec {
         rank: exp.rank as u32,
         data_type: exp.data_type,
