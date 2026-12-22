@@ -1283,12 +1283,24 @@ fn build_blackwell_tcgen05_attn_kernel(
         format!("ld.shared.u32 %r_tmem, [%r_smem32 + {tmem_slot_off}];"),
     ]);
     emit_kv_loop_bounds(&mut body, spec);
+    // Warps past the one that multiplies only fill its warpgroup, whose registers `setmaxnreg` hands to the softmax: an
+    // SM sub-partition holds a quarter of the register file, and the warps of the block spread over all four.
+    let idle_warps = threads_per_block / 32 - load_warp - 2;
+    let registers = (idle_warps > 0).then(|| hopper_setmaxnreg_budgets(consumers + 1, 1));
     body.extend([
         format!("setp.lt.u32 %p_role, %r_warp, {load_warp};"),
         "@%p_role bra L_SOFTMAX;".into(),
+    ]);
+    if let Some((fewer, _)) = registers {
+        body.push(format!("setmaxnreg.dec.sync.aligned.u32 {fewer};"));
+    }
+    body.extend([
         format!("setp.eq.u32 %p_role, %r_warp, {load_warp};"),
         "@%p_role bra L_LOAD;".into(),
     ]);
+    if idle_warps > 0 {
+        body.extend([format!("setp.gt.u32 %p_role, %r_warp, {};", load_warp + 1), "@%p_role bra L_REJOIN;".into()]);
+    }
 
     // ============================================================================================
     // MMA warp: lane 0 issues every product. In a pair the leader's does, and the other's passes on its loads.
@@ -1573,8 +1585,11 @@ fn build_blackwell_tcgen05_attn_kernel(
     // ============================================================================================
     // Softmax warpgroups: each thread holds one row of its warpgroup's queries (Layout D/A; Layout F for 64 rows).
     // ============================================================================================
+    body.push("L_SOFTMAX:".into());
+    if let Some((_, more)) = registers {
+        body.push(format!("setmaxnreg.inc.sync.aligned.u32 {more};"));
+    }
     body.extend([
-        "L_SOFTMAX:".into(),
         "shr.u32 %r_g, %r_warp, 2;".into(),
         "and.b32 %r_wq, %r_warp, 3;".into(),
         "and.b32 %r_sm_tid, %r_tid, 127;".into(),

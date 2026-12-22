@@ -1374,13 +1374,14 @@ pub fn derive_prefill_resources(
     let tmem_columns =
         derive_prefill_tmem(cfg.family, cfg.is_bwd, local_q, cfg.block_kv, cfg.head_dim, cfg.stages, 512)?;
     // A Hopper forward has a warpgroup that loads beside one for every 64 rows of queries; a Blackwell forward a warp
-    // that loads and one that multiplies beside a softmax warpgroup for every 128.
+    // that loads and one that multiplies beside a softmax warpgroup for every 128. Beside two, those two warps fill a
+    // warpgroup that hands its registers to the softmax: ten warps would cap every thread at 168.
     let threads_per_block = if cfg.is_bwd {
         128
     } else if is_hopper {
         if local_q == 128 { 384 } else { 256 }
     } else if is_blackwell_dc {
-        if blackwell_prefill_consumers(local_q) == 2 { 320 } else { 192 }
+        if blackwell_prefill_consumers(local_q) == 2 { 384 } else { 192 }
     } else {
         128
     };
