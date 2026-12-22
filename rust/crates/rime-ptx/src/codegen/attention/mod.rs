@@ -1424,12 +1424,17 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.push(format!("add.u32 %r_bar, %r_smem32, {};", o_full_off + 8 * g));
         commit(&mut body, "%r_bar");
         if g + 1 == consumers {
-            // Every product that reads this stage is issued: it is free once they finish.
+            // Every product that reads this stage is issued: it is free once they finish. Only a stage that loads again
+            // is released, so no arrival comes after the CTA is done.
             body.extend([
+                format!("add.u32 %r_mma_a, %r_kv, {};", spec.stages * spec.block_kv),
+                "setp.lt.u32 %p_refill, %r_mma_a, %r_kv_end;".into(),
+                "@!%p_refill bra L_MMA_STAGE_KEPT;".into(),
                 "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
                 format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
             ]);
             commit(&mut body, "%r_bar");
+            body.push("L_MMA_STAGE_KEPT:".into());
         }
         if interleaved {
             score_ahead(&mut body, g);
@@ -1722,9 +1727,10 @@ fn build_blackwell_tcgen05_attn_kernel(
     // asks), which then takes the new maximum.
     body.push("@%p_first_kv bra L_SM_KEPT;".into());
     wait(&mut body, "%r_obar", "%r_opar", "SM_O", false);
+    // The data decides whether the output is rescaled, so the fence that orders it comes first, unconditionally.
     body.extend([
-        "@!%p_rescale bra L_SM_KEPT;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
+        "@!%p_rescale bra L_SM_KEPT;".into(),
     ]);
     for chunk in 0..o_chunks {
         if chunk > 0 {
@@ -1864,6 +1870,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "%p_issue",
         "%p_first_kv",
         "%p_first_round",
+        "%p_refill",
         "%p_more",
         "%p_rescale",
         "%p_role",
@@ -2243,11 +2250,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("mad.lo.u32 %r_q_addr, %r_local_q, {}, %r_q_addr;", 64 * d_atom_bytes),
         ]);
     }
-    // With two stages or more, a tile's scores multiply while the tile before multiplies its values, and its softmax runs
+    // With three stages or more, a tile's scores multiply while the tile before multiplies its values, and its softmax runs
     // while those values multiply (FlashAttention 3's overlap within a warpgroup): a stage is free once the values of its
-    // tile are multiplied, a tile later. With one stage the next tile could not load before then, so each tile multiplies
-    // its values before the next scores.
-    let overlapped = spec.stages >= 2;
+    // tile are multiplied, a tile later, and the third keeps two loads on their way. With fewer, each tile multiplies its
+    // values before the next scores.
+    let overlapped = spec.stages >= 3;
     body.extend([
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         "mov.u32 %r_phase, 0;".into(),

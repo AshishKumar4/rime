@@ -234,6 +234,22 @@ const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
     }
 }
 
+/// Stages of keys and values a prefill ring keeps, as many as keep two loads on their way while the tensor cores work. A
+/// Hopper forward multiplies a tile's values behind the next tile's scores, and so holds each stage a tile longer, as a
+/// Blackwell forward does.
+const fn prefill_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
+    match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => {
+            if is_bwd {
+                2
+            } else {
+                3
+            }
+        }
+        _ => 2,
+    }
+}
+
 fn check_decode_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
     if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
@@ -1527,7 +1543,7 @@ fn pick_prefill(
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
     let asked = req.requested_stages > 0;
     let mut stages =
-        if asked { req.requested_stages } else { overlapped_stages(facts.family, is_bwd) };
+        if asked { req.requested_stages } else { prefill_stages(facts.family, is_bwd) };
     loop {
         match pick_prefill_for_stages(req, facts, is_bwd, stages) {
             Ok((block_q, block_kv, res)) => return Ok((stages, block_q, block_kv, res)),
