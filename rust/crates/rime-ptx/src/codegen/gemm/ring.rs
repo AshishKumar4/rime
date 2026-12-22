@@ -2444,7 +2444,7 @@ fn build_ws_tcgen05_kernel(
     if plan.uses_clc {
         reg_decls.push(PtxRegDecl::named(PtxType::B128, &["%q_clc"]));
     }
-    let reg_decls = staging.with_registers(reg_decls);
+    let mut reg_decls = staging.with_registers(reg_decls);
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", plan.tile_n));
     }
@@ -2874,6 +2874,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             tile_k,
             local_m,
             local_n,
+            (true, true),
             "%r_sbase",
             "%r_bbase",
             "%r_kcoord",
