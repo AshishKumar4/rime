@@ -1096,19 +1096,23 @@ def package_wheel(
         ext_bytes = verify_extension_binary(ext_src, plat_tag, glibc=glibc, ext_bytes=raw_ext)
 
         is_linux_wheel = plat_tag.startswith(("linux_", "manylinux_"))
-        if is_linux_wheel and (prebuilt_xla_lib is not None or prebuilt_ext is None):
+        if is_linux_wheel:
             ml = _parse_manylinux_tag(plat_tag)
             arch = ml[1] if ml is not None else plat_tag.split("_", 1)[1]
-            xla_src = (
-                prebuilt_xla_lib
-                if prebuilt_xla_lib is not None
-                else build_xla_cdylib(
+            if prebuilt_xla_lib is not None:
+                xla_src = prebuilt_xla_lib
+            elif prebuilt_ext is not None:
+                raise ValueError(
+                    "Linux wheel packaging with --prebuilt-ext requires --prebuilt-xla-lib "
+                    "(librime_xla.so must always be bundled in Linux wheels)"
+                )
+            else:
+                xla_src = build_xla_cdylib(
                     repo_root,
                     build_path / "xla",
                     glibc=glibc,
                     target_triple=f"{arch}-unknown-linux-gnu",
                 )
-            )
             xla_lib_bytes = verify_xla_cdylib(xla_src, arch)
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"
@@ -1338,7 +1342,9 @@ def smoke_link_archive(archive_path: Path, scratch_root: Path) -> str:
             raise RuntimeError(f"unexpected smoke binary output: {out!r}")
 
         cdylib_path = pkg / "lib" / "librime_xla.so"
-        if sys.platform == "linux" and cdylib_path.is_file():
+        if sys.platform == "linux":
+            if not cdylib_path.is_file():
+                raise RuntimeError(f"missing required Linux dynamic library {cdylib_path}")
             dl_cpp = tmp / "smoke_dlopen.cpp"
             dl_bin = tmp / "smoke_dlopen"
             dl_cpp.write_text(_SMOKE_DLOPEN_CPP, encoding="utf-8")
@@ -1417,10 +1423,15 @@ def package_rime_xla_archive(
     lib_bytes = verify_staticlib_archive(lib_src, triple)
 
     cdylib_bytes: bytes | None = None
-    if "linux" in triple and (prebuilt_cdylib is not None or prebuilt_lib is None):
+    if "linux" in triple:
         arch = triple.split("-", 1)[0]
         if prebuilt_cdylib is not None:
             cdylib_bytes = verify_xla_cdylib(prebuilt_cdylib, arch)
+        elif prebuilt_lib is not None:
+            raise ValueError(
+                "Linux xla-archive packaging with --prebuilt-lib requires --prebuilt-xla-lib "
+                "(librime_xla.so must always be bundled in Linux @rime_xla archives)"
+            )
         else:
             with tempfile.TemporaryDirectory(prefix=".rime_xla_so_", dir=out_dir) as so_dir:
                 so_src = build_xla_cdylib(

@@ -2800,6 +2800,9 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     io_dtype="bf16",
     state_dtype="bf16",
     hist_dtype="bf16",
+    taps_dtype=None,
+    cbias_dtype=None,
+    out_weight_dtype=None,
     decay="per_head",
     delta_rule=true,
     conv_width=0,
@@ -2831,6 +2834,9 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     io_dtype: &str,
     state_dtype: &str,
     hist_dtype: &str,
+    taps_dtype: Option<&str>,
+    cbias_dtype: Option<&str>,
+    out_weight_dtype: Option<&str>,
     decay: &str,
     delta_rule: bool,
     conv_width: u32,
@@ -2852,12 +2858,27 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     let io = parse_io_dtype(io_dtype)?;
     let st = parse_io_dtype(state_dtype)?;
     let hd = parse_io_dtype(hist_dtype)?;
+    let td = match taps_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let cd = match cbias_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let owd = match out_weight_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
     let order = ConvChannelOrder::from_str_name(conv_order).map_err(val_err)?;
     let spec = RecurrenceStagedStepSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
         state_dtype: st,
         hist_dtype: hd,
+        taps_dtype: td,
+        cbias_dtype: cd,
+        out_weight_dtype: owd,
         req: RecurrencePlanRequest {
             kind: RecurrenceKernelKind::RecurrentStepStaged,
             dtype: io.to_mma_dtype(),
@@ -2883,7 +2904,7 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
         conv_order: order,
         has_active,
         qk_l2norm,
-        q_scale_bits: if q_scale == 1.0 { 0 } else { q_scale.to_bits() },
+        q_scale_bits: q_scale.to_bits(),
         has_gated_rmsnorm,
         gate_first,
         norm_eps_bits: norm_eps.to_bits(),
@@ -3457,8 +3478,13 @@ fn parse_xla_attr_value(key: &str, val: &Bound<'_, PyAny>) -> PyResult<XlaAttrVa
     )))
 }
 
-/// Plan-only admission query backed directly by `rime_xla::plan::plan_region` (the exact single
-/// source of truth called by XLA's `RimeCompositeRewriter`, with zero PTX generation or auditing).
+/// XLA composite admission query backed directly by `rime_xla::plan::plan_region` (the exact
+/// single source of truth called by XLA's `RimeCompositeRewriter`, including kernel emission,
+/// ABI launch validation, and protocol audit).
+///
+/// Returns `admitted=True` on `PlanOutcome::Accepted`, `admitted=False` strictly on
+/// `PlanOutcome::Declined`, and raises `ValueError`/`RuntimeError` on contract or internal
+/// emission/verification failures so internal defects never disguise themselves as declines.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3578,14 +3604,15 @@ fn codegen_plan_xla_composite<'py>(
             out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
             out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
         }
-        Err(err) => {
-            out.set_item("admitted", false)?;
-            out.set_item("reason", err.to_string())?;
-            out.set_item("plan_digest", py.None())?;
-            out.set_item("custom_call_target", py.None())?;
-            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
-            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
-            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+        Err(
+            err @ (rime_xla::XlaError::InvalidContract { .. }
+            | rime_xla::XlaError::Wire(_)
+            | rime_xla::XlaError::UnsupportedLayout(_)),
+        ) => {
+            return Err(val_err(err.to_string()));
+        }
+        Err(err @ (rime_xla::XlaError::Verification(_) | rime_xla::XlaError::Ptx(_))) => {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(err.to_string()));
         }
     }
     Ok(out)

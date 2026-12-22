@@ -302,10 +302,10 @@ pub(crate) fn emit_load_block_scale_word(
     let unit_word = ub | (ub << 8) | (ub << 16) | (ub << 24);
     let allow_fast_u32 = fast_u32_aligned && n_bytes == 4 && kblk_bounds.is_none();
     if input_tiled_scales {
+        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
+        body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
         if allow_fast_u32 {
-            body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
             body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
-            body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
             body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
             body.push(format!("add.u32 %r_sb_k, {kblks_reg}, 3;"));
             body.push("shr.u32 %r_sb_k, %r_sb_k, 2;".into());
@@ -322,12 +322,13 @@ pub(crate) fn emit_load_block_scale_word(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_u;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
+            body.push("and.b64 %rd_ep_off, %rd_ep_ptr, 3;".into());
+            body.push("setp.ne.u64 %p_kb_ok, %rd_ep_off, 0;".into());
+            body.push(format!("@%p_kb_ok bra L_BS_{tag}_SCAL;"));
             body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
-            body.push(format!("L_BS_{tag}_END:"));
-            return;
+            body.push(format!("bra L_BS_{tag}_END;"));
+            body.push(format!("L_BS_{tag}_SCAL:"));
         }
-        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-        body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
         body.push("mov.u32 %r_sb_acc, 0;".into());
         for j in 0..4u32 {
             if j < n_bytes {
@@ -373,21 +374,22 @@ pub(crate) fn emit_load_block_scale_word(
         body.push(format!("L_BS_{tag}_END:"));
         return;
     }
+    body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
+    body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
     if allow_fast_u32 {
-        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
         body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
-        body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
         body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {kblks_reg};"));
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {kblk_reg};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
+        body.push("and.b64 %rd_ep_off, %rd_ep_ptr, 3;".into());
+        body.push("setp.ne.u64 %p_kb_ok, %rd_ep_off, 0;".into());
+        body.push(format!("@%p_kb_ok bra L_BS_{tag}_SCAL;"));
         body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
-        body.push(format!("L_BS_{tag}_END:"));
-        return;
+        body.push(format!("bra L_BS_{tag}_END;"));
+        body.push(format!("L_BS_{tag}_SCAL:"));
     }
-    body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-    body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
     body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {kblks_reg};"));
     body.push("mov.u32 %r_sb_acc, 0;".into());
     for j in 0..4u32 {

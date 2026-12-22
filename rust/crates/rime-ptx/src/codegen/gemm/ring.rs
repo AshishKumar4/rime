@@ -843,6 +843,117 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     }
 }
 
+/// Waits for the current stage's `full_bars` (and peer CTA `pfull_bars` in 2-CTA mode), bridging
+/// generic `cp.async` writes into the async proxy when `aux_uses_cp` is true.
+fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp: bool) {
+    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+    body.push("L_MMA_SPIN_F:".into());
+    body.push(
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
+    );
+    body.push("@!%p_wait bra L_MMA_SPIN_F;".into());
+    if cta_group == 2 {
+        body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
+        body.push("L_MMA_SPIN_PF:".into());
+        body.push(
+            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
+                .into(),
+        );
+        body.push("@!%p_wait bra L_MMA_SPIN_PF;".into());
+    }
+    if aux_uses_cp {
+        // `cp.async.mbarrier.arrive.noinc` completes generic-proxy writes asynchronously; bridge
+        // generic -> async proxy on the consumer before issuing `tcgen05.mma`.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+}
+
+/// Issues pipelined `tcgen05.cp` for every 512 B block-scale panel staged in SMEM at `a_plus_b_bytes`.
+fn emit_mma_copy_block_scales(
+    body: &mut Vec<String>,
+    cta_mod: &str,
+    a_plus_b_bytes: u32,
+    tile_n: u32,
+    total_panels: u32,
+    desc_sf_template: u64,
+) {
+    body.push(format!("add.u32 %r_sf_base, %r_sbase, {a_plus_b_bytes};"));
+    body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {tile_n};"));
+    if total_panels > 1 {
+        body.push("mov.u32 %r_sf_ch, 0;".into());
+        body.push("L_MMA_CP:".into());
+    }
+    body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
+    body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+    body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+    body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
+    body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
+    if total_panels > 1 {
+        body.push("add.u32 %r_sf_base, %r_sf_base, 512;".into());
+        body.push("add.u32 %r_tcol, %r_tcol, 4;".into());
+        body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
+        body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
+        body.push("@%p_v bra L_MMA_CP;".into());
+    }
+}
+
+/// Emits the 2-CTA peer-CTA MMA warp K-loop: waits on local `full_bars`, bridges `cp.async` if
+/// present, and signals leader CTA's `pfull_bars` via `mapa.shared::cluster` + cluster arrive.
+fn emit_mma_peer_k_loop(
+    body: &mut Vec<String>,
+    aux_uses_cp: bool,
+    stages: u32,
+    init_inst: &str,
+    cond_inst: &str,
+    step_inst: &str,
+) {
+    body.push("L_MMA_PEER:".into());
+    body.push(init_inst.into());
+    body.push("L_MMA_PEER_K:".into());
+    body.push(cond_inst.into());
+    body.push("@%p_kdone bra L_MMA_NEXT;".into());
+    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+    body.push("L_MMA_PEER_SPIN:".into());
+    body.push(
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
+    );
+    body.push("@!%p_wait bra L_MMA_PEER_SPIN;".into());
+    if aux_uses_cp {
+        // Bridge peer CTA's completed `cp.async` generic-proxy writes into async proxy before
+        // notifying leader CTA's `tcgen05.mma.cta_group::2`.
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+    body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
+    body.push("cvt.u64.u32 %rd_pbar, %r_bar;".into());
+    body.push("mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_lrank;".into());
+    body.push("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
+    body.push("add.u32 %r_stage, %r_stage, 1;".into());
+    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+    body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+    body.push(step_inst.into());
+    body.push("bra L_MMA_PEER_K;".into());
+}
+
+/// Emits the shared warp-specialized rejoin barrier and warp-0 TMEM deallocation (`L_REJOIN`..`L_EXIT`).
+fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cta_group: u32, cta_mod: &str, tmem_columns: u32) {
+    body.push("L_REJOIN:".into());
+    body.push("tcgen05.fence::before_thread_sync;".into());
+    if cta_group == 2 {
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else {
+        body.push("bar.sync 0;".into());
+    }
+    body.push("@!%p_w0 bra L_EXIT;".into());
+    body.push("tcgen05.fence::after_thread_sync;".into());
+    body.push(format!(
+        "tcgen05.dealloc.{cta_mod}.sync.aligned.b32 %r_tmem_base, {tmem_columns};"
+    ));
+}
+
 /// Family-specific configuration driving the ONE unified Blackwell 256-thread 3-role `RingPipeline`.
 struct WsTcgen05Config {
     target_sm: TargetSm,
@@ -1891,51 +2002,20 @@ fn build_ws_tcgen05_kernel(
         }
     }
 
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-    body.push("L_MMA_SPIN_F:".into());
-    body.push(
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
-    );
-    body.push("@!%p_wait bra L_MMA_SPIN_F;".into());
-    if cta_group == 2 {
-        body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
-        body.push("L_MMA_SPIN_PF:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-                .into(),
-        );
-        body.push("@!%p_wait bra L_MMA_SPIN_PF;".into());
-    }
-    if aux_uses_cp {
-        // `cp.async.mbarrier.arrive.noinc` completes generic-proxy writes asynchronously; bridge
-        // generic -> async proxy on the consumer before issuing `tcgen05.mma`.
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
+    emit_mma_wait_full_stage(&mut body, cta_group, aux_uses_cp);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 
     // Issue pipelined `tcgen05.cp` for every 512 B block-scale panel staged by warps 6..7.
     if is_block_scaled_in {
-        let total_panels = sf_slots * (1 + sfb_chunks);
-        body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
-        body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {};", plan.tile_n));
-        if total_panels > 1 {
-            body.push("mov.u32 %r_sf_ch, 0;".into());
-            body.push("L_MMA_CP:".into());
-        }
-        body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
-        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
-        body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
-        if total_panels > 1 {
-            body.push("add.u32 %r_sf_base, %r_sf_base, 512;".into());
-            body.push("add.u32 %r_tcol, %r_tcol, 4;".into());
-            body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
-            body.push("@%p_v bra L_MMA_CP;".into());
-        }
+        emit_mma_copy_block_scales(
+            &mut body,
+            cta_mod,
+            a_bytes + b_bytes,
+            plan.tile_n,
+            sf_slots * (1 + sfb_chunks),
+            desc_sf_template,
+        );
     }
 
     let sub_sf_cols = 4 + 4 * sfb_chunks;
@@ -2066,34 +2146,14 @@ fn build_ws_tcgen05_kernel(
     body.push("bra L_MMA_NEXT;".into());
 
     if cta_group == 2 {
-        body.push("L_MMA_PEER:".into());
-        body.push("mov.u32 %r_kidx, %r_kstart;".into());
-        body.push("L_MMA_PEER_K:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kend;".into());
-        body.push("@%p_kdone bra L_MMA_NEXT;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("L_MMA_PEER_SPIN:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-                .into(),
+        emit_mma_peer_k_loop(
+            &mut body,
+            aux_uses_cp,
+            stages,
+            "mov.u32 %r_kidx, %r_kstart;",
+            "setp.ge.u32 %p_kdone, %r_kidx, %r_kend;",
+            "add.u32 %r_kidx, %r_kidx, 1;",
         );
-        body.push("@!%p_wait bra L_MMA_PEER_SPIN;".into());
-        if aux_uses_cp {
-            // Bridge peer CTA's completed `cp.async` generic-proxy writes into async proxy before
-            // notifying leader CTA's `tcgen05.mma.cta_group::2`.
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
-        body.push("cvt.u64.u32 %rd_pbar, %r_bar;".into());
-        body.push("mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_lrank;".into());
-        body.push("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("bra L_MMA_PEER_K;".into());
     }
 
     emit_role_end(&mut body, "MMA", "L_MMA_DRAIN");
@@ -2354,20 +2414,7 @@ fn build_ws_tcgen05_kernel(
     // ============================================================================================
     // REJOIN, DEALLOC, & OPTIONAL UNROUTED TAIL ZERO-FILL
     // ============================================================================================
-    body.push("L_REJOIN:".into());
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    if cta_group == 2 {
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("bar.sync 0;".into());
-    }
-    body.push("@!%p_w0 bra L_EXIT;".into());
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    body.push(format!(
-        "tcgen05.dealloc.{cta_mod}.sync.aligned.b32 %r_tmem_base, {};",
-        plan.tmem_columns
-    ));
+    emit_ring_rejoin_dealloc(&mut body, cta_group, cta_mod, plan.tmem_columns);
 
     body.push("L_EXIT:".into());
     if is_gmm {
@@ -3008,6 +3055,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push("cp.async.commit_group;".into());
             if tg_aux_prefetch == 0 {
                 body.push("cp.async.wait_group 0;".into());
+                // PTX 9.7.10.28.3.3: `cp.async.wait_group` is per-thread; sync both AUX warps
+                // (64 threads) before `emit_tgmm_smem_mask_k_bounds` modifies cross-warp SMEM bytes.
+                body.push("bar.sync 3, 64;".into());
             }
         }
         if tg_aux_prefetch == 0 {
@@ -3095,6 +3145,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push(format!("setp.lt.u32 %p_v, %r_tstep, {tg_aux_prefetch};"));
         body.push("@%p_v bra L_AUX_ARR_DONE;".into());
         body.push(format!("cp.async.wait_group {tg_aux_prefetch};"));
+        body.push("bar.sync 3, 64;".into());
         body.push(format!("mad.lo.u32 %r_asbase, %r_astage, {stage_stride}, %r_smem;"));
         body.push(format!("sub.u32 %r_at, %r_t, {};", tg_aux_prefetch * tile_k));
         emit_tgmm_smem_mask_k_bounds(
@@ -3151,6 +3202,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.eq.u32 %p_v, %r_rem, 0;".into());
         body.push("@%p_v bra L_AUX_NEXT;".into());
         body.push("cp.async.wait_group 0;".into());
+        body.push("bar.sync 3, 64;".into());
         body.push(format!("mul.lo.u32 %r_at, %r_rem, {tile_k};"));
         body.push("sub.u32 %r_at, %r_t, %r_at;".into());
         body.push("L_ATD_LOOP:".into());
@@ -3237,44 +3289,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
     body.push("@%p_kdone bra L_MMA_TILE_END;".into());
 
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-    body.push("L_MMA_SPIN_F:".into());
-    body.push(
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
-    );
-    body.push("@!%p_wait bra L_MMA_SPIN_F;".into());
-    if cta_group == 2 {
-        body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
-        body.push("L_MMA_SPIN_PF:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-                .into(),
-        );
-        body.push("@!%p_wait bra L_MMA_SPIN_PF;".into());
-    }
+    emit_mma_wait_full_stage(&mut body, cta_group, false);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
-        let total_panels = sf_slots * (1 + sfb_chunks);
-        body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
-        body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {tile_n};"));
-        if total_panels > 1 {
-            body.push("mov.u32 %r_sf_ch, 0;".into());
-            body.push("L_MMA_CP:".into());
-        }
-        body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
-        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
-        body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
-        if total_panels > 1 {
-            body.push("add.u32 %r_sf_base, %r_sf_base, 512;".into());
-            body.push("add.u32 %r_tcol, %r_tcol, 4;".into());
-            body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
-            body.push("@%p_v bra L_MMA_CP;".into());
-        }
+        emit_mma_copy_block_scales(
+            &mut body,
+            cta_mod,
+            a_bytes + b_bytes,
+            tile_n,
+            sf_slots * (1 + sfb_chunks),
+            desc_sf_template,
+        );
     }
 
     for ks in 0..k_subtiles {
@@ -3384,29 +3410,14 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("bra L_MMA_NEXT;".into());
 
     if cta_group == 2 {
-        body.push("L_MMA_PEER:".into());
-        body.push("mov.u32 %r_t, %r_sstart;".into());
-        body.push("L_MMA_PEER_K:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
-        body.push("@%p_kdone bra L_MMA_NEXT;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("L_MMA_PEER_SPIN:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-                .into(),
+        emit_mma_peer_k_loop(
+            &mut body,
+            false,
+            stages,
+            "mov.u32 %r_t, %r_sstart;",
+            "setp.ge.u32 %p_kdone, %r_t, %r_send;",
+            &format!("add.u32 %r_t, %r_t, {tile_k};"),
         );
-        body.push("@!%p_wait bra L_MMA_PEER_SPIN;".into());
-        body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
-        body.push("cvt.u64.u32 %rd_pbar, %r_bar;".into());
-        body.push("mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, %r_lrank;".into());
-        body.push("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-        body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
-        body.push("bra L_MMA_PEER_K;".into());
     }
 
     body.push("L_MMA_NEXT:".into());
@@ -3687,20 +3698,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     // REJOIN & DEALLOC
     // ============================================================================================
-    body.push("L_REJOIN:".into());
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    if cta_group == 2 {
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("bar.sync 0;".into());
-    }
-    body.push("@!%p_w0 bra L_EXIT;".into());
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    body.push(format!(
-        "tcgen05.dealloc.{cta_mod}.sync.aligned.b32 %r_tmem_base, {};",
-        plan.tmem_columns
-    ));
+    emit_ring_rejoin_dealloc(&mut body, cta_group, cta_mod, plan.tmem_columns);
     body.push("L_EXIT:".into());
     if req.uses_pdl {
         body.push("bar.sync 0;".into());

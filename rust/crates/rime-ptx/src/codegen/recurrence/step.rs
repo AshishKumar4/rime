@@ -103,6 +103,77 @@ pub fn emit_recurrence_step_pool_ptx_with_facts(
     emit_recurrence_step_core(spec, facts, true)
 }
 
+/// Emits a 16-byte alignment-guarded `ld.global.v4.f32` (falling back to 4 scalar `ld.global.f32`
+/// loads when `ptr` is not 16-byte aligned, e.g. a foreign F32 subview at `base + 4`).
+fn emit_guarded_v4_load_f32(body: &mut Vec<String>, ptr: &str, regs: [&str; 4], tag: &str) {
+    body.push(format!("and.b64 %rd_al, {ptr}, 15;"));
+    body.push("setp.ne.u64 %p_al, %rd_al, 0;".into());
+    body.push(format!("@%p_al bra L_V4LS_{tag};"));
+    body.push(format!(
+        "ld.global.v4.f32 {{{}, {}, {}, {}}}, [{ptr}];",
+        regs[0], regs[1], regs[2], regs[3]
+    ));
+    body.push(format!("bra L_V4LE_{tag};"));
+    body.push(format!("L_V4LS_{tag}:"));
+    for (i, r) in regs.iter().enumerate() {
+        let addr = if i == 0 {
+            format!("[{ptr}]")
+        } else {
+            format!("[{ptr} + {}]", i * 4)
+        };
+        body.push(format!("ld.global.f32 {r}, {addr};"));
+    }
+    body.push(format!("L_V4LE_{tag}:"));
+}
+
+/// Emits a 16-byte alignment-guarded `st.global.v4.f32` (falling back to 4 scalar `st.global.f32`
+/// stores when `ptr` is not 16-byte aligned).
+fn emit_guarded_v4_store_f32(body: &mut Vec<String>, ptr: &str, regs: [&str; 4], tag: &str) {
+    body.push(format!("and.b64 %rd_al, {ptr}, 15;"));
+    body.push("setp.ne.u64 %p_al, %rd_al, 0;".into());
+    body.push(format!("@%p_al bra L_V4SS_{tag};"));
+    body.push(format!(
+        "st.global.v4.f32 [{ptr}], {{{}, {}, {}, {}}};",
+        regs[0], regs[1], regs[2], regs[3]
+    ));
+    body.push(format!("bra L_V4SE_{tag};"));
+    body.push(format!("L_V4SS_{tag}:"));
+    for (i, r) in regs.iter().enumerate() {
+        let addr = if i == 0 {
+            format!("[{ptr}]")
+        } else {
+            format!("[{ptr} + {}]", i * 4)
+        };
+        body.push(format!("st.global.f32 {addr}, {r};"));
+    }
+    body.push(format!("L_V4SE_{tag}:"));
+}
+
+/// Emits an 8-byte alignment-guarded `st.global.v2.b32` of two packed 16-bit pairs (falling back
+/// to 4 scalar `st.global.u16` stores when `ptr` is not 8-byte aligned).
+fn emit_guarded_v2_store_16(body: &mut Vec<String>, ptr: &str, pk0: &str, pk1: &str, tag: &str) {
+    body.push(format!("and.b64 %rd_al, {ptr}, 7;"));
+    body.push("setp.ne.u64 %p_al, %rd_al, 0;".into());
+    body.push(format!("@%p_al bra L_V2SS_{tag};"));
+    body.push(format!("st.global.v2.b32 [{ptr}], {{{pk0}, {pk1}}};"));
+    body.push(format!("bra L_V2SE_{tag};"));
+    body.push(format!("L_V2SS_{tag}:"));
+    for (w_idx, pk) in [pk0, pk1].iter().enumerate() {
+        let base = w_idx * 4;
+        body.push(format!("mov.b32 %r_cvt, {pk};"));
+        body.push("cvt.u16.u32 %uh0, %r_cvt;".into());
+        if base == 0 {
+            body.push(format!("st.global.u16 [{ptr}], %uh0;"));
+        } else {
+            body.push(format!("st.global.u16 [{ptr} + {base}], %uh0;"));
+        }
+        body.push("shr.u32 %r_cvt, %r_cvt, 16;".into());
+        body.push("cvt.u16.u32 %uh0, %r_cvt;".into());
+        body.push(format!("st.global.u16 [{ptr} + {}], %uh0;", base + 2));
+    }
+    body.push(format!("L_V2SE_{tag}:"));
+}
+
 fn emit_recurrence_step_core(
     spec: RecurrenceStepSpec,
     facts: NvidiaTargetFacts,
@@ -395,9 +466,9 @@ fn emit_recurrence_step_core(
             body.push("@%p_cdone bra L_POOL_CP_NEXT;".into());
             body.push("mul.wide.u32 %rd_off, %r_cp, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_cp_in, %rd_off;".into());
-            body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "PCP_LD");
             body.push("add.u64 %rd_ptr, %rd_cp_out, %rd_off;".into());
-            body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h1, %f_h2, %f_h3};".into());
+            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "PCP_ST");
             body.push(format!("add.u32 %r_cp, %r_cp, {};", threads * 4));
             body.push("bra L_POOL_CP_EL;".into());
         } else {
@@ -573,12 +644,12 @@ fn emit_recurrence_step_core(
                 ReductionIoDType::F32 => {
                     body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
                     body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                    body.push("st.global.v4.f32 [%rd_ptr], {%f_y0, %f_y0, %f_y0, %f_y0};".into());
+                    emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_y0", "%f_y0", "%f_y0", "%f_y0"], "INACT_O");
                 }
                 ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
                     body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
                     body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                    body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk0};".into());
+                    emit_guarded_v2_store_16(&mut body, "%rd_ptr", "%r_pk0", "%r_pk0", "INACT_O16");
                 }
             }
             body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
@@ -613,12 +684,12 @@ fn emit_recurrence_step_core(
                 body.push("mul.wide.u32 %rd_off, %r_cp, 4;".into());
                 if req.has_state_in {
                     body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-                    body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+                    emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "INACT_SL");
                     body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-                    body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h1, %f_h2, %f_h3};".into());
+                    emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "INACT_SS");
                 } else {
                     body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-                    body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h0, %f_h0, %f_h0};".into());
+                    emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h0", "%f_h0", "%f_h0"], "INACT_SZ");
                 }
                 body.push(format!("add.u32 %r_cp, %r_cp, {};", threads * 4));
                 body.push("bra L_INACT_CP;".into());
@@ -654,7 +725,7 @@ fn emit_recurrence_step_core(
         if matches!(spec.io_dtype, ReductionIoDType::F32) {
             body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_vrow, %rd_off;".into());
-            body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ptr];".into());
+            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_v0", "%f_v1", "%f_v2", "%f_v3"], "ACT_V");
         } else {
             for lane in 0..4u32 {
                 body.push(format!("add.u32 %r_jc, %r_j, {lane};"));
@@ -680,7 +751,7 @@ fn emit_recurrence_step_core(
                 body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
                 body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
                 body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-                body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+                emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P1_H");
                 body.push("shl.b32 %r_soff, %r_i, 2;".into());
                 if matches!(req.decay, DecayKind::PerKeyDim) {
                     body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
@@ -733,7 +804,7 @@ fn emit_recurrence_step_core(
             }
             body.push("@!%p_has_src bra L_P2_LD_DONE;".into());
             body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-            body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2P_H");
             if matches!(req.decay, DecayKind::PerKeyDim) {
                 body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
                 body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
@@ -751,7 +822,7 @@ fn emit_recurrence_step_core(
             }
         } else if req.has_state_in {
             body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-            body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2S_H");
             if matches!(req.decay, DecayKind::PerKeyDim) {
                 body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
                 body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
@@ -774,11 +845,11 @@ fn emit_recurrence_step_core(
         if is_pool {
             body.push("@!%p_has_dst bra L_P2_ST_DONE;".into());
             body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-            body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h1, %f_h2, %f_h3};".into());
+            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2P_ST");
             body.push("L_P2_ST_DONE:".into());
         } else if req.has_state_out {
             body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-            body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h1, %f_h2, %f_h3};".into());
+            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2S_ST");
         }
         body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
         body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
@@ -798,21 +869,21 @@ fn emit_recurrence_step_core(
             ReductionIoDType::F32 => {
                 body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
                 body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                body.push("st.global.v4.f32 [%rd_ptr], {%f_y0, %f_y1, %f_y2, %f_y3};".into());
+                emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_y0", "%f_y1", "%f_y2", "%f_y3"], "ACT_OF");
             }
             ReductionIoDType::Bf16 => {
                 body.push("cvt.rn.bf16x2.f32 %r_pk0, %f_y1, %f_y0;".into());
                 body.push("cvt.rn.bf16x2.f32 %r_pk1, %f_y3, %f_y2;".into());
                 body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
                 body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
+                emit_guarded_v2_store_16(&mut body, "%rd_ptr", "%r_pk0", "%r_pk1", "ACT_OB");
             }
             ReductionIoDType::F16 => {
                 body.push("cvt.rn.f16x2.f32 %r_pk0, %f_y1, %f_y0;".into());
                 body.push("cvt.rn.f16x2.f32 %r_pk1, %f_y3, %f_y2;".into());
                 body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
                 body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
+                emit_guarded_v2_store_16(&mut body, "%rd_ptr", "%r_pk0", "%r_pk1", "ACT_OH");
             }
         }
         body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
@@ -951,7 +1022,7 @@ fn emit_recurrence_step_core(
             &[
                 "%p_oob", "%p_done", "%p_idone", "%p_sge0", "%p_slt", "%p_has_src", "%p_dge0",
                 "%p_dlt", "%p_has_dst", "%p_sdone", "%p_written", "%p_chk", "%p_eqs", "%p_cdone",
-                "%p_bdone", "%p_inact", "%p_alias",
+                "%p_bdone", "%p_inact", "%p_alias", "%p_al",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
@@ -974,7 +1045,7 @@ fn emit_recurrence_step_core(
                 "%rd_beta", "%rd_skip", "%rd_active", "%rd_out", "%rd_sout", "%rd_cp_in",
                 "%rd_cp_out", "%rd_smem", "%rd_qk_off",
                 "%rd_qrow", "%rd_krow", "%rd_grow", "%rd_s_off", "%rd_sin_h", "%rd_sout_h",
-                "%rd_v_off", "%rd_vrow", "%rd_orow", "%rd_off", "%rd_ptr",
+                "%rd_v_off", "%rd_vrow", "%rd_orow", "%rd_off", "%rd_al", "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(
@@ -1506,9 +1577,9 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
         body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-        body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+        emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "B1_H");
         body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-        body.push("ld.global.v4.f32 {%f_dh0, %f_dh1, %f_dh2, %f_dh3}, [%rd_ptr];".into());
+        emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B1_DH");
         for lane in 0..4u32 {
             body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
             body.push(format!("fma.rn.f32 %f_tmp, %f_kv, %f_vv{lane}, %f_h{lane};"));
@@ -1521,7 +1592,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
                 }
             }
         }
-        body.push("st.global.v4.f32 [%rd_ptr], {%f_dh0, %f_dh1, %f_dh2, %f_dh3};".into());
+        emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B1_ST");
         body.push("add.u32 %r_j, %r_j, 4;".into());
     } else {
         body.push("shl.b32 %r_joff, %r_j, 2;".into());
@@ -1691,9 +1762,9 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
             body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-            body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "B3_H");
             body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-            body.push("ld.global.v4.f32 {%f_dh0, %f_dh1, %f_dh2, %f_dh3}, [%rd_ptr];".into());
+            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B3_DH");
             for lane in 0..4u32 {
                 body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
                 body.push(format!("fma.rn.f32 %f_dk, %f_dh{lane}, %f_vv{lane}, %f_dk;"));
@@ -1705,7 +1776,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
                 }
                 body.push(format!("mul.f32 %f_dh{lane}, %f_dh{lane}, %f_dec;"));
             }
-            body.push("st.global.v4.f32 [%rd_ptr], {%f_dh0, %f_dh1, %f_dh2, %f_dh3};".into());
+            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B3_ST");
             body.push("add.u32 %r_j, %r_j, 4;".into());
         } else {
             body.push("shl.b32 %r_joff, %r_j, 2;".into());
@@ -1778,7 +1849,10 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     let reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
-            &["%p_oob", "%p_done", "%p_idone", "%p_jdone", "%p_t0", "%p_lane0", "%p_w0", "%p_inw"],
+            &[
+                "%p_oob", "%p_done", "%p_idone", "%p_jdone", "%p_t0", "%p_lane0", "%p_w0", "%p_inw",
+                "%p_al",
+            ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -1800,7 +1874,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
                 "%rd_dv", "%rd_dh", "%rd_smem", "%rd_dh_off", "%rd_dh_h", "%rd_bht", "%rd_qk_off",
                 "%rd_qrow", "%rd_krow", "%rd_dqrow", "%rd_dkrow", "%rd_v_off", "%rd_vrow",
                 "%rd_dorow", "%rd_dvrow", "%rd_h_off", "%rd_hrow", "%rd_grow", "%rd_dgrow",
-                "%rd_off", "%rd_ptr",
+                "%rd_off", "%rd_al", "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(
@@ -1886,6 +1960,12 @@ pub struct RecurrenceStagedStepSpec {
     pub io_dtype: ReductionIoDType,
     pub state_dtype: ReductionIoDType,
     pub hist_dtype: ReductionIoDType,
+    /// Element dtype of optional conv1d `taps` (`io_dtype` or `F32`; must match ABI operand).
+    pub taps_dtype: ReductionIoDType,
+    /// Element dtype of optional conv1d `cbias` (`io_dtype` or `F32`; must match ABI operand).
+    pub cbias_dtype: ReductionIoDType,
+    /// Element dtype of optional Gated RMSNorm `out_weight` (`io_dtype` or `F32`; must match ABI operand).
+    pub out_weight_dtype: ReductionIoDType,
     pub req: RecurrencePlanRequest,
     /// Number of key/query heads `Hk` dividing `Hv = req.num_heads` (for GQA conv sharing).
     pub key_heads: u32,
@@ -1894,13 +1974,13 @@ pub struct RecurrenceStagedStepSpec {
     pub has_active: bool,
     /// When `true`, applies L2 normalization (`eps = 1e-6`) to Q and K before the delta update.
     pub qk_l2norm: bool,
-    /// IEEE-754 F32 bits for optional query scale (`0` = `1.0`, else e.g. `(1.0 / sqrt(dk)).to_bits()`).
+    /// Exact IEEE-754 F32 bits for query scale (use `1.0f32.to_bits()` for unscaled; `0.0f32.to_bits()` scales by 0).
     pub q_scale_bits: u32,
     /// When `true`, applies fused Gated RMSNorm (`gate: [rows, S, Hv, Dv]`, `out_weight: [Dv]`).
     pub has_gated_rmsnorm: bool,
     /// `false` = `rmsnorm(y) * silu(gate)` (GDN), `true` = `rmsnorm(y * silu(gate))`.
     pub gate_first: bool,
-    /// IEEE-754 F32 bits for Gated RMSNorm epsilon (`0` defaults to `1e-6f32.to_bits()`).
+    /// Exact IEEE-754 F32 bits for Gated RMSNorm epsilon (use `1e-6f32.to_bits()` for default; `0.0f32.to_bits()` adds 0).
     pub norm_eps_bits: u32,
     /// When `true`, rounds pre-norm readout to `io_dtype` before Gated RMSNorm statistics.
     pub norm_round_in: bool,
@@ -2028,31 +2108,52 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     let state_eb = spec.state_dtype.element_bytes();
     let hist_eb = spec.hist_dtype.element_bytes();
     let io_eb = spec.io_dtype.element_bytes();
+    let taps_eb = spec.taps_dtype.element_bytes();
+    let cbias_eb = spec.cbias_dtype.element_bytes();
+    let ow_eb = spec.out_weight_dtype.element_bytes();
 
     let (plan, layout) = derive_staged_step_plan(req, state_eb, hist_eb, facts)?;
     let threads = plan.threads_per_block; // 128
     let warps = threads / 32; // 4
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-    let q_scale_f32 = if spec.q_scale_bits == 0 {
-        1.0f32
+    let q_scale_bits = spec.q_scale_bits;
+    let apply_q_scale = q_scale_bits != 1.0f32.to_bits();
+    let norm_eps_bits = spec.norm_eps_bits;
+
+    let hk_dk = hk.checked_mul(dk).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let two_hk_dk = hk_dk.checked_mul(2).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let hv_dv = hv.checked_mul(dv).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let total_conv_c = two_hk_dk.checked_add(hv_dv).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let total_conv_c_io_bytes =
+        total_conv_c.checked_mul(io_eb).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let state_elems = dk.checked_mul(dv).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let state_bytes_per_head =
+        state_elems.checked_mul(state_eb).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let dv_io_bytes = dv.checked_mul(io_eb).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let dk_io_bytes = dk.checked_mul(io_eb).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let dk_f32_bytes = dk.checked_mul(4).ok_or(RecurrencePlanError::InvalidDimensions)?;
+    let hist_row_stride_bytes = if has_conv {
+        let _ = total_conv_c
+            .checked_mul(req.conv_width)
+            .ok_or(RecurrencePlanError::InvalidDimensions)?;
+        let hist_total_c = hist_len
+            .checked_mul(total_conv_c)
+            .ok_or(RecurrencePlanError::InvalidDimensions)?;
+        hist_total_c
+            .checked_mul(hist_eb)
+            .ok_or(RecurrencePlanError::InvalidDimensions)?
     } else {
-        f32::from_bits(spec.q_scale_bits)
+        0u32
     };
-    let norm_eps_bits = if spec.norm_eps_bits == 0 {
-        1e-6f32.to_bits()
-    } else {
-        spec.norm_eps_bits
-    };
-    let total_conv_c = 2 * hk * dk + hv * dv;
     let (q_cbase_off, k_cbase_off, v_cbase_off) = match spec.conv_order {
-        ConvChannelOrder::Qkv => (0u32, hk * dk, 2 * hk * dk),
-        ConvChannelOrder::Vqk => (hv * dv, hv * dv + hk * dk, 0u32),
-        ConvChannelOrder::Kqv => (hk * dk, 0u32, 2 * hk * dk),
+        ConvChannelOrder::Qkv => (0u32, hk_dk, two_hk_dk),
+        ConvChannelOrder::Vqk => (hv_dv, hv_dv + hk_dk, 0u32),
+        ConvChannelOrder::Kqv => (hk_dk, 0u32, two_hk_dk),
     };
 
     let kernel_name = format!(
-        "rime_rec_staged_{}_st{}_{}_{}_hv{}_hk{}_dk{}_dv{}{}{}{}{}{}_{}",
+        "rime_rec_staged_{}_st{}_{}_{}_hv{}_hk{}_dk{}_dv{}{}{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         spec.state_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
@@ -2062,9 +2163,37 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         dk,
         dv,
         if has_conv { format!("_c{}_{}", req.conv_width, spec.conv_order.tag()) } else { String::new() },
+        if has_conv && spec.taps_dtype != spec.io_dtype {
+            format!("_tw{}", spec.taps_dtype.tag())
+        } else {
+            String::new()
+        },
+        if has_conv && req.has_bias && spec.cbias_dtype != spec.io_dtype {
+            format!("_cb{}", spec.cbias_dtype.tag())
+        } else {
+            String::new()
+        },
         if spec.has_active { "_act" } else { "" },
         if spec.qk_l2norm { "_l2" } else { "" },
-        if spec.has_gated_rmsnorm { if spec.gate_first { "_gfn" } else { "_gan" } } else { "" },
+        if apply_q_scale { format!("_qs{q_scale_bits:08x}") } else { String::new() },
+        if spec.has_gated_rmsnorm {
+            format!(
+                "{}{}",
+                if spec.gate_first { "_gfn" } else { "_gan" },
+                if spec.out_weight_dtype != spec.io_dtype {
+                    format!("_ow{}", spec.out_weight_dtype.tag())
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            String::new()
+        },
+        if spec.has_gated_rmsnorm && norm_eps_bits != 1e-6f32.to_bits() {
+            format!("_e{norm_eps_bits:08x}")
+        } else {
+            String::new()
+        },
         if spec.stochastic_bf16_state && matches!(spec.state_dtype, ReductionIoDType::Bf16) {
             "_sr"
         } else {
@@ -2076,6 +2205,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let st_mask = dtype_bit(io_to_buffer_dtype(spec.state_dtype));
     let hist_mask = dtype_bit(io_to_buffer_dtype(spec.hist_dtype));
+    let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
+    let cbias_mask = dtype_bit(io_to_buffer_dtype(spec.cbias_dtype));
+    let ow_mask = dtype_bit(io_to_buffer_dtype(spec.out_weight_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
@@ -2112,7 +2244,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         params.push(PtxParam { name: "p_taps".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask | f32_mask,
+            dtype_mask: taps_mask,
             rank: Some(2),
             dims: [DimConstraint::Fixed(total_conv_c), DimConstraint::Fixed(req.conv_width), d_any, d_any, d_any],
             same_dtype_as_arg: None,
@@ -2123,7 +2255,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             params.push(PtxParam { name: "p_cbias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: io_mask | f32_mask,
+                dtype_mask: cbias_mask,
                 rank: Some(1),
                 dims: [DimConstraint::Fixed(total_conv_c), d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
@@ -2246,7 +2378,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         params.push(PtxParam { name: "p_ow".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask | f32_mask,
+            dtype_mask: ow_mask,
             rank: Some(1),
             dims: [DimConstraint::Fixed(dv), d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
@@ -2378,8 +2510,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
     body.push("mov.u32 %r_bh, %ctaid.x;".into());
-    body.push(format!("mul.lo.u32 %r_BH, %r_B, {hv};"));
-    body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
+    body.push("cvt.u64.u32 %rd_bh, %r_bh;".into());
+    body.push(format!("mul.wide.u32 %rd_BH, %r_B, {hv};"));
+    body.push("setp.ge.u64 %p_oob, %rd_bh, %rd_BH;".into());
     body.push("@%p_oob bra L_EXIT;".into());
     body.push(format!("div.u32 %r_row, %r_bh, {hv};"));
     body.push(format!("rem.u32 %r_h, %r_bh, {hv};"));
@@ -2414,11 +2547,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
 
     // 1. ONE-TIME HBM -> SMEM load of initial state `[row, h, 0..Dk, 0..Dv]` and conv history.
-    let state_elems = dk * dv;
-    let state_bytes_per_head = state_elems * state_eb;
     body.push(format!("mul.wide.u32 %rd_s_off, %r_bh, {state_bytes_per_head};"));
     body.push("add.u64 %rd_sin_h, %rd_sin, %rd_s_off;".into());
-    body.push(format!("mul.wide.u32 %rd_s_step, %r_BH, {state_bytes_per_head};"));
+    body.push(format!("mul.lo.u64 %rd_s_step, %rd_BH, {state_bytes_per_head};"));
 
     body.push("mov.u32 %r_i, %r_tid;".into());
     body.push("L_INIT_ST:".into());
@@ -2440,7 +2571,6 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("L_INIT_STE:".into());
 
     if has_conv {
-        let hist_row_stride_bytes = hist_len * total_conv_c * hist_eb;
         body.push(format!("mul.wide.u32 %rd_h_row, %r_row, {hist_row_stride_bytes};"));
         body.push("add.u64 %rd_hin_r, %rd_hin, %rd_h_row;".into());
         body.push(format!("mul.wide.u32 %rd_h_step, %r_B, {hist_row_stride_bytes};"));
@@ -2484,15 +2614,18 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("setp.ge.u32 %p_sdone, %r_t, %r_S;".into());
     body.push("@%p_sdone bra L_EXIT;".into());
 
-    // Precompute `[t, row, h]` state_out and `[row, t, h]` out base pointers for step `t`.
+    // Precompute `[t, row, h]` state_out and `[row, t, h]` out base pointers for step `t` in u64.
     body.push("cvt.u64.u32 %rd_t, %r_t;".into());
     body.push("mul.lo.u64 %rd_off, %rd_t, %rd_s_step;".into());
     body.push("add.u64 %rd_sout_t, %rd_sout, %rd_off;".into());
     body.push("add.u64 %rd_sout_t, %rd_sout_t, %rd_s_off;".into());
 
-    body.push("mad.lo.u32 %r_rt, %r_row, %r_S, %r_t;".into());
-    body.push(format!("mad.lo.u32 %r_rth, %r_rt, {hv}, %r_h;"));
-    body.push(format!("mul.wide.u32 %rd_v_off, %r_rth, {};", dv * io_eb));
+    body.push("mul.wide.u32 %rd_rt, %r_row, %r_S;".into());
+    body.push("add.u64 %rd_rt, %rd_rt, %rd_t;".into());
+    body.push(format!("mul.lo.u64 %rd_rth, %rd_rt, {hv};"));
+    body.push("cvt.u64.u32 %rd_off, %r_h;".into());
+    body.push("add.u64 %rd_rth, %rd_rth, %rd_off;".into());
+    body.push(format!("mul.lo.u64 %rd_v_off, %rd_rth, {dv_io_bytes};"));
     body.push("add.u64 %rd_orow, %rd_out, %rd_v_off;".into());
     if has_conv {
         body.push("mul.lo.u64 %rd_off, %rd_t, %rd_h_step;".into());
@@ -2501,7 +2634,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
 
     if spec.has_active {
-        body.push("mul.wide.u32 %rd_off, %r_rt, 4;".into());
+        body.push("shl.b64 %rd_off, %rd_rt, 2;".into());
         body.push("add.u64 %rd_ptr, %rd_act, %rd_off;".into());
         body.push("ld.global.u32 %r_act, [%rd_ptr];".into());
         body.push("setp.ne.u32 %p_act, %r_act, 0;".into());
@@ -2510,7 +2643,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 
     // 2a. ACTIVE TOKEN: optional causal conv (updating rounded SMEM history & `held_out[t]`) or direct Q/K/V load.
     if has_conv {
-        body.push(format!("mul.wide.u32 %rd_tok_off, %r_rt, {};", total_conv_c * io_eb));
+        body.push(format!("mul.lo.u64 %rd_tok_off, %rd_rt, {total_conv_c_io_bytes};"));
         body.push("add.u64 %rd_tok_r, %rd_tok, %rd_tok_off;".into());
         for (tag, width, cbase_reg, held_smem_reg, dst_smem_reg, is_qk) in [
             ("V", dv, "%r_vc_off", "%r_hv_base", "%r_v_base", false),
@@ -2528,9 +2661,9 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 
             body.push("mov.f32 %f_acc, 0f00000000;".into());
             if req.has_bias {
-                body.push(format!("mul.wide.u32 %rd_off, %r_c, {io_eb};"));
+                body.push(format!("mul.wide.u32 %rd_off, %r_c, {cbias_eb};"));
                 body.push("add.u64 %rd_ptr, %rd_cbias, %rd_off;".into());
-                emit_scalar_load_to_f32(&mut body, "%f_acc", "%rd_ptr", spec.io_dtype);
+                emit_scalar_load_to_f32(&mut body, "%f_acc", "%rd_ptr", spec.cbias_dtype);
             }
             // Causal taps `[0..hist_len]` over SMEM history rounded to `io_dtype`, then tap `hist_len` over `%f_tok`.
             for j in 0..hist_len {
@@ -2545,16 +2678,16 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
                 if j > 0 {
                     body.push(format!("add.u32 %r_tc, %r_tc, {j};"));
                 }
-                body.push(format!("mul.wide.u32 %rd_off, %r_tc, {io_eb};"));
+                body.push(format!("mul.wide.u32 %rd_off, %r_tc, {taps_eb};"));
                 body.push("add.u64 %rd_ptr, %rd_taps, %rd_off;".into());
-                emit_scalar_load_to_f32(&mut body, "%f_tw", "%rd_ptr", spec.io_dtype);
+                emit_scalar_load_to_f32(&mut body, "%f_tw", "%rd_ptr", spec.taps_dtype);
                 body.push("fma.rn.f32 %f_acc, %f_hv, %f_tw, %f_acc;".into());
             }
             body.push(format!("mul.lo.u32 %r_tc, %r_c, {};", req.conv_width));
             body.push(format!("add.u32 %r_tc, %r_tc, {hist_len};"));
-            body.push(format!("mul.wide.u32 %rd_off, %r_tc, {io_eb};"));
+            body.push(format!("mul.wide.u32 %rd_off, %r_tc, {taps_eb};"));
             body.push("add.u64 %rd_ptr, %rd_taps, %rd_off;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_tw", "%rd_ptr", spec.io_dtype);
+            emit_scalar_load_to_f32(&mut body, "%f_tw", "%rd_ptr", spec.taps_dtype);
             body.push("fma.rn.f32 %f_acc, %f_tok, %f_tw, %f_acc;".into());
             if req.has_silu {
                 emit_gate_act_f32(&mut body, "%f_acc", "%f_acc", None, GateActivation::Silu, req.accurate);
@@ -2593,8 +2726,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("L_CVE_{tag}:"));
         }
     } else {
-        body.push(format!("mad.lo.u32 %r_rtk, %r_rt, {hk}, %r_kh;"));
-        body.push(format!("mul.wide.u32 %rd_qk_off, %r_rtk, {};", dk * io_eb));
+        body.push(format!("mul.lo.u64 %rd_rtk, %rd_rt, {hk};"));
+        body.push("cvt.u64.u32 %rd_off, %r_kh;".into());
+        body.push("add.u64 %rd_rtk, %rd_rtk, %rd_off;".into());
+        body.push(format!("mul.lo.u64 %rd_qk_off, %rd_rtk, {dk_io_bytes};"));
         body.push("add.u64 %rd_qrow, %rd_q, %rd_qk_off;".into());
         body.push("add.u64 %rd_krow, %rd_k, %rd_qk_off;".into());
         body.push("add.u64 %rd_vrow, %rd_v, %rd_v_off;".into());
@@ -2657,8 +2792,8 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             } else {
                 body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
             }
-            if apply_scale && spec.q_scale_bits != 0 && q_scale_f32 != 1.0 {
-                body.push(format!("mul.f32 %f_inv, %f_inv, 0f{:08x};", spec.q_scale_bits));
+            if apply_scale && apply_q_scale {
+                body.push(format!("mul.f32 %f_inv, %f_inv, 0f{q_scale_bits:08x};"));
             }
             body.push("mov.u32 %r_i, %r_tid;".into());
             body.push(format!("L_L2M_{tag}:"));
@@ -2674,7 +2809,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("L_L2ME_{tag}:"));
             body.push("bar.sync 0;".into());
         }
-    } else if spec.q_scale_bits != 0 && q_scale_f32 != 1.0 {
+    } else if apply_q_scale {
         body.push("mov.u32 %r_i, %r_tid;".into());
         body.push("L_QSC:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
@@ -2682,7 +2817,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-        body.push(format!("mul.f32 %f_tmp, %f_tmp, 0f{:08x};", spec.q_scale_bits));
+        body.push(format!("mul.f32 %f_tmp, %f_tmp, 0f{q_scale_bits:08x};"));
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
         body.push(format!("add.u32 %r_i, %r_i, {threads};"));
         body.push("bra L_QSC;".into());
@@ -2692,12 +2827,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 
     body.push("mov.f32 %f_g_head, 0f3f800000;".into());
     if matches!(req.decay, DecayKind::PerHead) {
-        body.push("mul.wide.u32 %rd_off, %r_rth, 4;".into());
+        body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
         body.push("add.u64 %rd_ptr, %rd_g, %rd_off;".into());
         body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
         body.push(format!("{ex2} %f_g_head, %f_tmp;"));
     } else if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push(format!("mul.wide.u32 %rd_grow, %r_rth, {};", dk * 4));
+        body.push(format!("mul.lo.u64 %rd_grow, %rd_rth, {dk_f32_bytes};"));
         body.push("add.u64 %rd_grow, %rd_g, %rd_grow;".into());
         body.push("mov.u32 %r_i, %r_tid;".into());
         body.push("L_STG_G:".into());
@@ -2717,7 +2852,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     }
     body.push("mov.f32 %f_beta, 0f3f800000;".into());
     if req.delta_rule {
-        body.push("mul.wide.u32 %rd_off, %r_rth, 4;".into());
+        body.push("shl.b64 %rd_off, %rd_rth, 2;".into());
         body.push("add.u64 %rd_ptr, %rd_beta, %rd_off;".into());
         body.push("ld.global.f32 %f_beta, [%rd_ptr];".into());
     }
@@ -2872,10 +3007,13 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         body.push("add.u32 %r_saddr, %r_o_base, %r_soff;".into());
         body.push("ld.shared.f32 %f_y0, [%r_saddr];".into());
         body.push("mul.f32 %f_y0, %f_y0, %f_inv;".into());
-        body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
+        body.push(format!("mul.wide.u32 %rd_off, %r_col, {ow_eb};"));
         body.push("add.u64 %rd_ptr, %rd_ow, %rd_off;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_ow", "%rd_ptr", spec.io_dtype);
+        emit_scalar_load_to_f32(&mut body, "%f_ow", "%rd_ptr", spec.out_weight_dtype);
         body.push("mul.f32 %f_y0, %f_y0, %f_ow;".into());
+        if ow_eb != io_eb {
+            body.push(format!("mul.wide.u32 %rd_off, %r_col, {io_eb};"));
+        }
         if !spec.gate_first {
             body.push("add.u64 %rd_ptr, %rd_zrow, %rd_off;".into());
             emit_scalar_load_to_f32(&mut body, "%f_zv", "%rd_ptr", spec.io_dtype);
@@ -2991,10 +3129,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_B", "%r_S", "%r_BH", "%r_tid", "%r_bh", "%r_row", "%r_h", "%r_kh", "%r_hmod",
+                "%r_B", "%r_S", "%r_tid", "%r_bh", "%r_row", "%r_h", "%r_kh", "%r_hmod",
                 "%r_smem_base", "%r_q_base", "%r_k_base", "%r_g_base", "%r_v_base", "%r_o_base",
                 "%r_st_base", "%r_hv_base", "%r_hq_base", "%r_hk_base", "%r_vc_off", "%r_qc_off",
-                "%r_kc_off", "%r_t", "%r_rt", "%r_rth", "%r_rtk", "%r_i", "%r_c", "%r_hc",
+                "%r_kc_off", "%r_t", "%r_i", "%r_c", "%r_hc",
                 "%r_tc", "%r_col", "%r_k", "%r_k4", "%r_se", "%r_soff", "%r_saddr", "%r_cvt",
                 "%r_sb0", "%r_sb1", "%r_sb2", "%r_warp", "%r_lane", "%r_act",
             ],
@@ -3002,6 +3140,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U64,
             &[
+                "%rd_BH", "%rd_bh", "%rd_rt", "%rd_rth", "%rd_rtk",
                 "%rd_tok", "%rd_tok_r", "%rd_tok_off", "%rd_hin", "%rd_hin_r", "%rd_hout",
                 "%rd_hout_t", "%rd_h_row", "%rd_h_step", "%rd_taps", "%rd_cbias", "%rd_q", "%rd_k",
                 "%rd_v", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_qk_off", "%rd_sin", "%rd_sin_h",
@@ -3103,6 +3242,9 @@ mod staged_tests {
             io_dtype: ReductionIoDType::Bf16,
             state_dtype: ReductionIoDType::Bf16,
             hist_dtype: ReductionIoDType::Bf16,
+            taps_dtype: ReductionIoDType::F32,
+            cbias_dtype: ReductionIoDType::F32,
+            out_weight_dtype: ReductionIoDType::F32,
             req,
             key_heads: hk as u32,
             conv_order: ConvChannelOrder::Vqk,
@@ -3171,14 +3313,14 @@ mod staged_tests {
             vec![
                 bf16_bytes(&tok),
                 bf16_bytes(&held_in),
-                bf16_bytes(&taps),
-                bf16_bytes(&cbias),
+                f32_bytes(&taps),
+                f32_bytes(&cbias),
                 bf16_bytes(&state_in),
                 f32_bytes(&log_g),
                 f32_bytes(&beta),
                 s32_bytes(&active),
                 bf16_bytes(&z_gate),
-                bf16_bytes(&out_w),
+                f32_bytes(&out_w),
                 vec![0xAAu8; rows * steps * hv * dv * 2],
                 vec![0xAAu8; steps * rows * hv * dk * dv * 2],
                 vec![0xAAu8; steps * rows * hist_len * total_c * 2],
@@ -3291,5 +3433,101 @@ mod staged_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn staged_step_preserves_zero_q_scale_and_norm_eps_and_rejects_u32_channel_overflow() {
+        // Exact zero `q_scale=0.0` (0x00000000) must scale readout to 0, NOT default to 1.0, and
+        // `norm_eps=0.0` must emit 0f00000000, NOT default to 1e-6.
+        let base_req = RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStepStaged,
+            dtype: MmaDType::F32,
+            decay: DecayKind::None,
+            delta_rule: false,
+            batch: 1,
+            seq_len: 1,
+            num_heads: 1,
+            key_dim: 4,
+            value_dim: 4,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu: false,
+            has_bias: false,
+            accurate: true,
+            uses_pdl: false,
+            requested_chunk_size: 1,
+            requested_value_block: 4,
+        };
+        let zspec = RecurrenceStagedStepSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            state_dtype: ReductionIoDType::F32,
+            hist_dtype: ReductionIoDType::F32,
+            taps_dtype: ReductionIoDType::F32,
+            cbias_dtype: ReductionIoDType::F32,
+            out_weight_dtype: ReductionIoDType::F32,
+            req: base_req,
+            key_heads: 1,
+            conv_order: ConvChannelOrder::Vqk,
+            has_active: false,
+            qk_l2norm: false,
+            q_scale_bits: 0.0f32.to_bits(),
+            has_gated_rmsnorm: true,
+            gate_first: false,
+            norm_eps_bits: 0.0f32.to_bits(),
+            norm_round_in: false,
+            stochastic_bf16_state: false,
+        };
+        let zkern = emit_recurrence_step_staged_ptx(zspec).unwrap();
+        assert!(zkern.ptx_text.contains("add.f32 %f_inv, %f_inv, 0f00000000;"));
+        let zspec_no_norm = RecurrenceStagedStepSpec { has_gated_rmsnorm: false, ..zspec };
+        let zkern_no_norm = emit_recurrence_step_staged_ptx(zspec_no_norm).unwrap();
+        let res = run_ptx_grid(
+            &zkern_no_norm.ptx_text,
+            [1, 1],
+            zkern_no_norm.threads_per_block,
+            zkern_no_norm.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_state_in", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_state_out", ParamVal::Buf(5)),
+                ("p_batch", ParamVal::U32(1)),
+                ("p_steps", ParamVal::U32(1)),
+            ],
+            vec![
+                f32_bytes(&[1.0, 2.0, 3.0, 4.0]),
+                f32_bytes(&[1.0, 1.0, 1.0, 1.0]),
+                f32_bytes(&[2.0, 3.0, 4.0, 5.0]),
+                f32_bytes(&[1.0; 16]),
+                vec![0xDEu8; 4 * 4],
+                vec![0u8; 16 * 4],
+            ],
+        );
+        let got = crate::codegen::rows::ptx_eval::read_f32s(&res.buffers[4]);
+        assert_eq!(got, vec![0.0, 0.0, 0.0, 0.0]);
+
+        // Unchecked u32 channel overflow (`2*Hk*Dk + Hv*Dv` wrapping 32 bits) must be rejected.
+        let ovf_req = RecurrencePlanRequest {
+            num_heads: 1_431_655_766,
+            key_dim: 1,
+            value_dim: 1,
+            conv_width: 2,
+            requested_value_block: 1,
+            ..base_req
+        };
+        let ovf_spec = RecurrenceStagedStepSpec {
+            req: ovf_req,
+            key_heads: 1_431_655_766,
+            ..zspec_no_norm
+        };
+        assert!(matches!(
+            emit_recurrence_step_staged_ptx(ovf_spec),
+            Err(EmitError::Plan(RecurrencePlanError::InvalidDimensions))
+        ));
     }
 }

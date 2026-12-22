@@ -3927,6 +3927,84 @@ mod tests {
             );
             assert_eq!(res.is_ok(), ok, "Blackwell TF32 recurrence stage {stage:?}");
         }
+
+        // Non-power-of-two block-scaled TGMM `requested_tile_k=96` (MXFP8) must align split
+        // boundaries by exact integer division (never `& !(tile_k - 1)`), and non-TMA block-scaled
+        // TGMM must synchronize both AUX warps (`bar.sync 3, 64`) before masking K bounds.
+        let mxfp8_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::F8E4M3,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            gather_mode: GemmGatherMode::None,
+            m: 1024,
+            n: 128,
+            k: 128,
+            groups: 2,
+            persistent: true,
+            accumulate: false,
+            tiled_scales: false,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 96,
+            requested_stages: 0,
+        };
+        let tgmm_k96 = grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: mxfp8_tgmm_req,
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap(),
+            true,
+            2,
+        )
+        .unwrap();
+        assert!(tgmm_k96.ptx_text.contains("div.u32 %r_glen, %r_gstart, 96;"));
+        let sm100_no_tma = NvidiaTargetFacts {
+            supports_tma: false,
+            ..NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap()
+        };
+        let tgmm_notma = grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: GemmPlanRequest { requested_tile_k: 64, ..mxfp8_tgmm_req },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm100_no_tma,
+            true,
+            1,
+        )
+        .unwrap();
+        assert!(tgmm_notma.ptx_text.contains("bar.sync 3, 64;"));
+
+        // Unscaled FP4 `GroupedTgmm` (`scale_mode=None`) must be refused cleanly.
+        assert!(
+            grouped::emit_grouped_tgmm_ptx(GroupedGemmSpec {
+                target_sm: TargetSm::Sm100a,
+                req: GemmPlanRequest {
+                    dtype: MmaDType::NvFp4,
+                    scale_mode: GemmScaleMode::None,
+                    requested_tile_k: 64,
+                    ..mxfp8_tgmm_req
+                },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .is_err()
+        );
         let decode_e2m1 = |nib: u8| -> f64 {
             const MAG: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
             let v = MAG[(nib & 0x7) as usize];
