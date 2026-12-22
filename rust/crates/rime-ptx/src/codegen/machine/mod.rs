@@ -3198,11 +3198,8 @@ impl<'a> Machine<'a> {
                     if let Some(ticket) = self.ctas[c].warps[w].copies_open[lane].take() {
                         let event = self.phase_event(index);
                         let ticket = &mut self.tickets[ticket as usize];
-                        ticket.copied = Some((comp, finished));
-                        match ticket.done.iter_mut().find(|(_, done)| *done == event) {
-                            Some((lanes, _)) => *lanes |= 1 << lane,
-                            None => ticket.done.push((1 << lane, event)),
-                        }
+                        add_lane(&mut ticket.copied, lane, (comp, finished));
+                        add_lane(&mut ticket.done, lane, event);
                     }
                     let mut clock = self.release(c, w, 1 << lane);
                     raise(&mut clock.sync, comp, finished);
