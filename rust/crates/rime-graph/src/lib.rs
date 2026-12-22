@@ -44,16 +44,28 @@ pub enum Memory {
     /// Outside the program and apart from all its other tensors.
     Elsewhere,
     /// Wherever the plan puts it. Its contents matter only between its first write and last use.
-    /// `least` is what a better plan could shrink it to: `bytes`, unless it is itself a workspace.
+    /// `least`, no more than `bytes`, is what a better plan could shrink it to: `bytes`, unless it is
+    /// itself a workspace.
     Workspace { bytes: u64, least: u64 },
 }
 
-/// What one operation does with one tensor. One that writes a tensor it does not read writes all of it.
+/// What one operation does with one tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access {
     pub tensor: usize,
+    /// Whether it uses what the tensor held before.
     pub reads: bool,
-    pub writes: bool,
+    pub writes: Writes,
+}
+
+/// How much of a tensor an operation writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writes {
+    Nothing,
+    /// Any part of it, or none: what it held before may still be there afterwards.
+    Some,
+    /// All of it.
+    All,
 }
 
 /// An order for a [`Program`]'s operations and a place for its workspace.
@@ -63,7 +75,7 @@ pub struct Plan {
     pub waits: Vec<Vec<usize>>,
     /// Where each workspace tensor starts in the workspace; 0 for other tensors.
     pub offsets: Vec<u64>,
-    /// The size of the workspace.
+    /// The size of the workspace, a multiple of [`ALIGN`].
     pub bytes: u64,
     pub bound: Bound,
 }

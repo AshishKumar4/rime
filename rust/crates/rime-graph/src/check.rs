@@ -1,5 +1,5 @@
 use crate::order::Order;
-use crate::{Access, Memory, Plan, Program, aligned};
+use crate::{Access, Memory, Plan, Program, Writes, aligned};
 
 /// What is wrong with a plan. Operations and tensors are named by their place in the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +15,9 @@ pub enum Violation {
     ExtraWait { first: usize, next: usize },
     /// `next` waits for `first`, which another of its waits implies.
     RedundantWait { first: usize, next: usize },
-    /// `op` reads a workspace tensor nothing has written.
+    /// A workspace tensor could shrink to more than its size.
+    Least { tensor: usize },
+    /// `op` reads a workspace tensor that not all of has surely been written.
     ReadBeforeWrite { op: usize, tensor: usize },
     /// A workspace tensor is not aligned, or not inside the workspace.
     Misplaced { tensor: usize },
@@ -111,13 +113,17 @@ fn same_bytes(tensors: &[Memory], a: usize, b: usize) -> bool {
     }
 }
 
+fn changes(access: Access) -> bool {
+    !matches!(access.writes, Writes::Nothing)
+}
+
 /// Whether two operations must keep their order: they touch the same bytes and one of them writes.
 fn conflict(tensors: &[Memory], first: &[Access], next: &[Access]) -> bool {
     let mut i = 0usize;
     while i < first.len() {
         let mut j = 0usize;
         while j < next.len() {
-            let writes = first[i].writes || next[j].writes;
+            let writes = changes(first[i]) || changes(next[j]);
             if writes && same_bytes(tensors, first[i].tensor, next[j].tensor) {
                 return true;
             }
@@ -180,7 +186,10 @@ fn users(program: &Program) -> Vec<Vec<usize>> {
     while op < program.ops.len() {
         let mut i = 0usize;
         while i < program.ops[op].len() {
-            found[program.ops[op][i].tensor].push(op);
+            let access = program.ops[op][i];
+            if access.reads || changes(access) {
+                found[access.tensor].push(op);
+            }
             i += 1;
         }
         op += 1;
@@ -188,7 +197,7 @@ fn users(program: &Program) -> Vec<Vec<usize>> {
     found
 }
 
-/// The first operation to touch each workspace tensor writes it without reading it.
+/// All of a workspace tensor is written by the time an operation reads it.
 fn check_first_uses(program: &Program) -> Result<(), Violation> {
     let mut written = vec![false; program.tensors.len()];
     let mut op = 0usize;
@@ -208,7 +217,9 @@ fn check_first_uses(program: &Program) -> Result<(), Violation> {
         let mut i = 0usize;
         while i < program.ops[op].len() {
             let access = program.ops[op][i];
-            written[access.tensor] = written[access.tensor] || access.writes;
+            if matches!(access.writes, Writes::All) {
+                written[access.tensor] = true;
+            }
             i += 1;
         }
         op += 1;
@@ -216,19 +227,24 @@ fn check_first_uses(program: &Program) -> Result<(), Violation> {
     Ok(())
 }
 
-/// Every workspace tensor in use is aligned and inside the workspace.
+/// Every workspace tensor in use is aligned and, rounded up to whole blocks, inside the workspace.
 fn check_places(program: &Program, plan: &Plan, users: &[Vec<usize>]) -> Result<(), Violation> {
     let mut tensor = 0usize;
     while tensor < program.tensors.len() {
-        if let Memory::Workspace { bytes, .. } = program.tensors[tensor]
-            && !users[tensor].is_empty()
-        {
+        if let Memory::Workspace { bytes, least } = program.tensors[tensor] {
+            if least > bytes {
+                return Err(Violation::Least { tensor });
+            }
             let offset = plan.offsets[tensor];
-            let inside = match offset.checked_add(bytes) {
+            let end = match aligned(bytes) {
+                Some(bytes) => offset.checked_add(bytes),
+                None => None,
+            };
+            let inside = match end {
                 Some(end) => end <= plan.bytes,
                 None => false,
             };
-            if !inside || aligned(offset) != Some(offset) {
+            if !users[tensor].is_empty() && (!inside || aligned(offset) != Some(offset)) {
                 return Err(Violation::Misplaced { tensor });
             }
         }

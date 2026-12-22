@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::{Memory, Plan, Program};
+use crate::{Memory, Plan, Program, Writes};
 
 /// `program` and `plan` as JSON: all that [`check`](crate::check()) reads, for a checker elsewhere.
 ///
@@ -11,7 +11,8 @@ use crate::{Memory, Plan, Program};
 /// ```
 ///
 /// A tensor has a `start` where its address was given, an `offset` where the plan placed it, and neither
-/// where it is elsewhere.
+/// where it is elsewhere. An operation reads (`r`) a tensor, writes all of it (`w`), or may write part of
+/// it (`p`).
 pub fn certificate(program: &Program, plan: &Plan) -> String {
     let tensors = program
         .tensors
@@ -30,13 +31,13 @@ pub fn certificate(program: &Program, plan: &Plan) -> String {
         .zip(&plan.waits)
         .map(|(accesses, waits)| {
             let accesses = accesses.iter().map(|access| {
-                let mode = match (access.reads, access.writes) {
-                    (true, true) => "rw",
-                    (false, true) => "w",
-                    (true, false) => "r",
-                    (false, false) => "",
+                let reads = if access.reads { "r" } else { "" };
+                let writes = match access.writes {
+                    Writes::Nothing => "",
+                    Writes::Some => "p",
+                    Writes::All => "w",
                 };
-                format!("[{}, \"{mode}\"]", access.tensor)
+                format!("[{}, \"{reads}{writes}\"]", access.tensor)
             });
             let waits = waits.iter().map(usize::to_string);
             format!(

@@ -1,14 +1,16 @@
 use crate::bound::heaviest_together;
 use crate::order::Order;
-use crate::{Bound, Memory, Plan, Program, aligned};
+use crate::{Bound, Memory, Plan, Program, Writes, aligned};
 
 /// Why a program has no plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
     /// `op` names a tensor the program does not have.
     NoTensor { op: usize, tensor: usize },
-    /// `op` reads a workspace tensor nothing has written.
+    /// `op` reads a workspace tensor that not all of has surely been written.
     ReadBeforeWrite { op: usize, tensor: usize },
+    /// A workspace tensor could shrink to more than its size.
+    Least { tensor: usize },
     /// The workspace takes more bytes than an address can count.
     TooLarge,
 }
@@ -23,7 +25,13 @@ impl std::fmt::Display for PlanError {
             Self::ReadBeforeWrite { op, tensor } => {
                 write!(
                     f,
-                    "operation {op} reads workspace tensor {tensor} before anything has written it"
+                    "operation {op} reads workspace tensor {tensor} before all of it is sure to be written"
+                )
+            }
+            Self::Least { tensor } => {
+                write!(
+                    f,
+                    "workspace tensor {tensor} could shrink to more than its size"
                 )
             }
             Self::TooLarge => write!(f, "the workspace is larger than an address can count"),
@@ -39,10 +47,13 @@ pub fn plan(program: &Program) -> Result<Plan, PlanError> {
     let (waits, order) = waits(program);
     let mut tensors = Vec::new();
     for (tensor, memory) in program.tensors.iter().enumerate() {
-        if let Memory::Workspace { bytes, least } = *memory
-            && bytes > 0
-            && !users[tensor].is_empty()
-        {
+        let Memory::Workspace { bytes, least } = *memory else {
+            continue;
+        };
+        if least > bytes {
+            return Err(PlanError::Least { tensor });
+        }
+        if bytes > 0 && !users[tensor].is_empty() {
             let sizes = aligned(bytes)
                 .zip(aligned(least))
                 .ok_or(PlanError::TooLarge)?;
@@ -72,19 +83,23 @@ pub fn plan(program: &Program) -> Result<Plan, PlanError> {
 /// The operations that touch each tensor, once each and in order.
 fn users(program: &Program) -> Result<Vec<Vec<usize>>, PlanError> {
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); program.tensors.len()];
+    let mut written = vec![false; program.tensors.len()];
     for (op, accesses) in program.ops.iter().enumerate() {
         for access in accesses {
             let tensor = access.tensor;
             let Some(memory) = program.tensors.get(tensor) else {
                 return Err(PlanError::NoTensor { op, tensor });
             };
-            let first = users[tensor].first().is_none_or(|&first| first == op);
-            if first && access.reads && matches!(memory, Memory::Workspace { .. }) {
+            if access.reads && !written[tensor] && matches!(memory, Memory::Workspace { .. }) {
                 return Err(PlanError::ReadBeforeWrite { op, tensor });
             }
-            if users[tensor].last() != Some(&op) {
+            let touches = access.reads || access.writes != Writes::Nothing;
+            if touches && users[tensor].last() != Some(&op) {
                 users[tensor].push(op);
             }
+        }
+        for access in accesses {
+            written[access.tensor] |= access.writes == Writes::All;
         }
     }
     Ok(users)
@@ -129,7 +144,7 @@ fn waits(program: &Program) -> (Vec<Vec<usize>>, Order) {
         for access in accesses {
             for &tensor in &overlapping[access.tensor] {
                 needed.extend(writer[tensor]);
-                if access.writes {
+                if access.writes != Writes::Nothing {
                     needed.extend_from_slice(&readers[tensor]);
                 }
             }
@@ -146,13 +161,13 @@ fn waits(program: &Program) -> (Vec<Vec<usize>>, Order) {
         waits.reverse();
         all_waits.push(waits);
         for access in accesses {
-            if access.writes {
+            if access.writes != Writes::Nothing {
                 writer[access.tensor] = Some(op);
                 readers[access.tensor].clear();
             }
         }
         for access in accesses {
-            if !access.writes && writer[access.tensor] != Some(op) {
+            if access.writes == Writes::Nothing && writer[access.tensor] != Some(op) {
                 readers[access.tensor].push(op);
             }
         }

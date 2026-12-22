@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use rime_graph::{ALIGN, Access, Memory, Plan, Program, Violation, check, plan};
+use rime_graph::{ALIGN, Access, Memory, Plan, PlanError, Program, Violation, Writes, check, plan};
 
 /// SplitMix64.
 struct Random(u64);
@@ -18,7 +18,7 @@ impl Random {
 }
 
 /// Up to six operations over up to seven tensors: given addresses that may overlap, outside tensors,
-/// and workspace of up to three blocks. No operation reads workspace before one has written it.
+/// and workspace of up to three blocks. No operation reads workspace before one has written all of it.
 fn program(random: &mut Random) -> Program {
     let tensors: Vec<Memory> = (0..1 + random.below(7))
         .map(|_| match random.below(6) {
@@ -48,8 +48,12 @@ fn program(random: &mut Random) -> Program {
                 .map(|tensor| {
                     let readable =
                         written[tensor] || !matches!(tensors[tensor], Memory::Workspace { .. });
-                    let writes = !readable || random.below(2) == 0;
-                    let reads = readable && (!writes || random.below(2) == 0);
+                    let writes = match random.below(4) {
+                        0 | 1 if readable => Writes::Nothing,
+                        2 => Writes::Some,
+                        _ => Writes::All,
+                    };
+                    let reads = readable && (writes == Writes::Nothing || random.below(2) == 0);
                     Access {
                         tensor,
                         reads,
@@ -58,7 +62,7 @@ fn program(random: &mut Random) -> Program {
                 })
                 .collect();
             for access in &accesses {
-                written[access.tensor] |= access.writes;
+                written[access.tensor] |= access.writes == Writes::All;
             }
             accesses
         })
@@ -102,7 +106,7 @@ fn needed(program: &Program) -> Vec<Vec<bool>> {
     };
     let meet = |a: &Access, b: &Access| {
         // A tensor of no bytes still conflicts with itself: it can stand for something else.
-        (a.writes || b.writes)
+        (a.writes != Writes::Nothing || b.writes != Writes::Nothing)
             && (a.tensor == b.tensor || !named(a.tensor).is_disjoint(&named(b.tensor)))
     };
     let mut before = vec![vec![false; ops]; ops];
@@ -140,9 +144,24 @@ fn seen(
                 .collect();
             reads.push((op, access.tensor, found));
         }
-        for access in program.ops[op].iter().filter(|access| access.writes) {
-            for piece in pieces_of(program, plan, access.tensor) {
-                memory.insert(piece, op);
+        for access in &program.ops[op] {
+            for (i, piece) in pieces_of(program, plan, access.tensor)
+                .into_iter()
+                .enumerate()
+            {
+                let writes = match access.writes {
+                    Writes::Nothing => false,
+                    // Now all, now every other piece, now none.
+                    Writes::Some => match (op + access.tensor) % 3 {
+                        0 => true,
+                        1 => i % 2 == 0,
+                        _ => false,
+                    },
+                    Writes::All => true,
+                };
+                if writes {
+                    memory.insert(piece, op);
+                }
             }
         }
     }
@@ -385,10 +404,10 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
         bytes,
         least: bytes,
     };
-    let access = |tensor, reads, writes| Access {
+    let access = |tensor, reads, writes: bool| Access {
         tensor,
         reads,
-        writes,
+        writes: if writes { Writes::All } else { Writes::Nothing },
     };
     // x -> a -> {b, c} -> y, with an operation apart from them all.
     let program = Program {
@@ -490,7 +509,45 @@ fn the_checker_finds_each_way_a_plan_can_be_wrong() {
         check(&unwritten, &good),
         Err(ReadBeforeWrite { op: 0, tensor: 1 })
     );
-    assert!(plan(&unwritten).is_err());
+    assert_eq!(
+        plan(&unwritten),
+        Err(PlanError::ReadBeforeWrite { op: 0, tensor: 1 })
+    );
+    // Some of it is not enough to read it all.
+    let mut partly = program.clone();
+    partly.ops[0][1].writes = Writes::Some;
+    assert_eq!(
+        check(&partly, &good),
+        Err(ReadBeforeWrite { op: 1, tensor: 1 })
+    );
+    assert_eq!(
+        plan(&partly),
+        Err(PlanError::ReadBeforeWrite { op: 1, tensor: 1 })
+    );
+
+    // Four bytes take a whole block, and cannot shrink to more.
+    let mut small = Program {
+        tensors: vec![workspace(4)],
+        ops: vec![vec![access(0, false, true)]],
+    };
+    let mut plan_of_small = plan(&small).unwrap();
+    assert_eq!(
+        (plan_of_small.bytes, plan_of_small.bound.bytes),
+        (ALIGN, ALIGN)
+    );
+    small.tensors[0] = Memory::Workspace {
+        bytes: 4,
+        least: 512,
+    };
+    assert_eq!(check(&small, &plan_of_small), Err(Least { tensor: 0 }));
+    assert_eq!(plan(&small), Err(PlanError::Least { tensor: 0 }));
+    small.tensors[0] = workspace(4);
+    plan_of_small.bytes = 4;
+    plan_of_small.bound = rime_graph::Bound {
+        tensors: Vec::new(),
+        bytes: 0,
+    };
+    assert_eq!(check(&small, &plan_of_small), Err(Misplaced { tensor: 0 }));
 }
 
 /// A program the size of a large step: blocks of a few branches that join, each reading weights.
@@ -521,12 +578,12 @@ fn a_large_step_is_planned_and_checked() {
             let read = |tensor| Access {
                 tensor,
                 reads: true,
-                writes: false,
+                writes: Writes::Nothing,
             };
             let write = |tensor| Access {
                 tensor,
                 reads: false,
-                writes: true,
+                writes: Writes::All,
             };
             program
                 .ops
@@ -541,7 +598,7 @@ fn a_large_step_is_planned_and_checked() {
         joined.push(Access {
             tensor: last,
             reads: false,
-            writes: true,
+            writes: Writes::All,
         });
         program.ops.push(joined);
     }
