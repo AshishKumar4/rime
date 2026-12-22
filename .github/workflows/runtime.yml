@@ -38,17 +38,18 @@ jobs:
           key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock') }}
 
       # The wheels share one directory, nvidia/cu13, laid out as a toolkit.
-      - name: Install CUDA 13.4 headers, ptxas and libclang
+      - name: Install CUDA 13.4 headers, ptxas, NCCL and libclang
         run: |
           python3 -m venv "$RUNNER_TEMP/cuda"
           "$RUNNER_TEMP/cuda/bin/pip" install --quiet --no-deps \
             nvidia-cuda-runtime==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-curand==10.4.4.72 \
-            nvidia-cuda-nvcc==13.4.92 libclang==18.1.1
+            nvidia-cuda-nvcc==13.4.92 nvidia-nccl-cu13==2.32.7 libclang==18.1.1
           site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           {
             echo "CUDA_TOOLKIT_PATH=$site/nvidia/cu13"
             echo "DEW_PTXAS=$site/nvidia/cu13/bin/ptxas"
             echo "LIBCLANG_PATH=$site/clang/native"
+            echo "NCCL_PATH=$site/nvidia/nccl"
           } >> "$GITHUB_ENV"
 
       - name: Clippy

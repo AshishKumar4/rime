@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rime_graph::{Access, AccessKind};
+use rime_graph::{Access, AccessKind, Kind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::tensor::contract;
-use crate::{Kernel, RuntimeError, Scalar, Tensor};
+use crate::{Communicator, Kernel, RuntimeError, Scalar, Tensor, nccl};
 
 /// Work to run as one CUDA graph, written down in an order that is correct one operation at a time.
 ///
@@ -34,6 +34,8 @@ use crate::{Kernel, RuntimeError, Scalar, Tensor};
 /// ```
 pub struct Step {
     pub(crate) slots: Vec<Slot>,
+    /// What every collective writes, which keeps them in order: see [`rime_graph::Schedule`]. No memory.
+    network: Option<usize>,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -102,9 +104,15 @@ pub(crate) enum Action {
     /// loop around this one.
     Loop {
         condition: usize,
+        until: Until,
         /// Where the workspace of one turn is.
         workspace: usize,
         body: Frame,
+    },
+    Collective {
+        among: Communicator,
+        kind: Kind,
+        pairs: Vec<Pair>,
     },
     /// Adds one to `counter`, and sets `condition` to whether it is still below `limit`.
     Count {
@@ -117,6 +125,23 @@ pub(crate) enum Action {
         condition: usize,
         flag: usize,
     },
+}
+
+/// How long a loop goes on.
+#[derive(Clone, Copy)]
+pub(crate) enum Until {
+    Turns(u32),
+    /// Until the word in this slot is zero.
+    Zero(usize),
+}
+
+/// The buffers of a collective, as slots, with the element type and count to ask NCCL for.
+#[derive(Clone, Copy)]
+pub(crate) struct Pair {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) element: i32,
+    pub(crate) count: u64,
 }
 
 fn read(tensor: usize) -> Access {
@@ -156,6 +181,7 @@ impl Step {
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),
+            network: None,
             frames: vec![Frame::new()],
         }
     }
@@ -258,6 +284,78 @@ impl Step {
         Ok(())
     }
 
+    /// Runs a collective among the ranks of `among`, from the first tensor of each pair to the second. All of
+    /// them must run it, on tensors of the same types and sizes. Several pairs are run as one, which costs
+    /// less than one after another.
+    ///
+    /// Of `n` ranks, an all-reduce keeps the number of elements, an all-gather makes `n` times as many, a
+    /// reduce-scatter leaves an `n`th, and an all-to-all keeps them, in `n` parts. Only an all-reduce can have
+    /// the same tensor as both.
+    ///
+    /// The collectives of a step run one at a time, in the order they are added, whichever ranks they are
+    /// among: NCCL can hang otherwise. Other operations run beside them where nothing makes them wait.
+    ///
+    /// In a loop, the ranks must be of one machine: see [`RuntimeError::Loop`].
+    pub fn collective(
+        &mut self,
+        among: &Communicator,
+        kind: Kind,
+        pairs: &[(Value, Value)],
+    ) -> Result<(), RuntimeError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let ranks = among.ranks().len() as u64;
+        let mut accesses = Vec::new();
+        let mut exchanged = Vec::new();
+        for &(from, to) in pairs {
+            let (contracts, slots) = self.operands(&[from, to])?;
+            let (from, to) = (slots[0], slots[1]);
+            let (element, count) = exchange(kind, ranks, contracts[0], contracts[1])?;
+            let in_place = from == to && matches!(kind, Kind::AllReduce(_));
+            let used = |slot| accesses.iter().any(|access: &Access| access.tensor == slot);
+            if used(from) || used(to) || (from == to && !in_place) {
+                let what = "its tensors must all be different, but for an all-reduce's own two";
+                return Err(RuntimeError::Collective(what.into()));
+            }
+            if in_place {
+                accesses.push(update(to));
+            } else {
+                accesses.extend([read(from), write(to)]);
+            }
+            exchanged.push(Pair {
+                from,
+                to,
+                element,
+                count,
+            });
+        }
+        let network = match self.network {
+            Some(network) => network,
+            None => {
+                self.slots.push(Slot {
+                    contract: None,
+                    bytes: 0,
+                    least: 0,
+                    tensor: None,
+                    frame: self.id(),
+                });
+                *self.network.insert(self.slots.len() - 1)
+            }
+        };
+        accesses.push(write(network));
+        let among = among.clone();
+        self.push(
+            accesses,
+            Action::Collective {
+                among,
+                kind,
+                pairs: exchanged,
+            },
+        );
+        Ok(())
+    }
+
     /// Runs what `body` adds `count` times over, without the host.
     pub fn repeat(
         &mut self,
@@ -286,7 +384,7 @@ impl Step {
             step.push(vec![write(counter)], action);
             advance(step);
         };
-        self.add_loop(condition, true, start, body, advance)
+        self.add_loop(condition, Until::Turns(count), start, body, advance)
     }
 
     /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
@@ -312,16 +410,15 @@ impl Step {
                 Action::Test { condition, flag },
             );
         };
-        self.add_loop(condition, false, test, body, test)
+        self.add_loop(condition, Until::Zero(flag), test, body, test)
     }
 
     /// Adds what `start` adds, then a loop of what `body` and `decide` add. `start` and `decide` set
-    /// `condition`. `runs` says the loop takes at least one turn. Where `body` fails or panics, nothing is
-    /// added.
+    /// `condition`. Where `body` fails or panics, nothing is added.
     fn add_loop(
         &mut self,
         condition: usize,
-        runs: bool,
+        until: Until,
         start: impl FnOnce(&mut Self),
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
         decide: impl FnOnce(&mut Self),
@@ -348,6 +445,8 @@ impl Step {
         drop(open);
         // Its size is one turn's plan, which `Graph::compile` makes.
         let workspace = self.place(None, 0);
+        // A counted loop takes at least one turn.
+        let runs = matches!(until, Until::Turns(_));
         let mut accesses = outside(&body, &self.slots, runs);
         accesses.push(write(workspace));
         start(self);
@@ -355,6 +454,7 @@ impl Step {
             accesses,
             Action::Loop {
                 condition,
+                until,
                 workspace,
                 body,
             },
@@ -362,13 +462,15 @@ impl Step {
         Ok(())
     }
 
-    /// The operations, once no loop is being written.
-    pub(crate) fn finish(self) -> Result<(Vec<Slot>, Frame), RuntimeError> {
+    /// The tensors, the one that stands for the network, and the operations, once no loop is being written.
+    pub(crate) fn finish(self) -> Result<(Vec<Slot>, Option<usize>, Frame), RuntimeError> {
         let Self {
-            slots, mut frames, ..
+            slots,
+            network,
+            mut frames,
         } = self;
         match (frames.pop(), frames.is_empty()) {
-            (Some(frame), true) => Ok((slots, frame)),
+            (Some(frame), true) => Ok((slots, network, frame)),
             _ => Err(RuntimeError::UnfinishedLoop),
         }
     }
@@ -470,4 +572,35 @@ fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
         }
     }
     found
+}
+
+/// The element type and count to ask NCCL for, to run `kind` among `ranks` ranks from one tensor to another.
+fn exchange(
+    kind: Kind,
+    ranks: u64,
+    from: BufferContract,
+    to: BufferContract,
+) -> Result<(i32, u64), RuntimeError> {
+    let size = |contract: BufferContract| -> u64 {
+        contract.dims[..contract.rank as usize].iter().product()
+    };
+    let (dtype, had, got) = (from.dtype, size(from), size(to));
+    let (fits, count) = match kind {
+        Kind::AllReduce(_) => (had == got, had),
+        Kind::AllGather => (had.checked_mul(ranks) == Some(got), had),
+        Kind::ReduceScatter(_) => (got.checked_mul(ranks) == Some(had), got),
+        Kind::AllToAll => (had == got && had.is_multiple_of(ranks), had / ranks),
+    };
+    if dtype != to.dtype || !fits {
+        let what = format!("{kind:?} among {ranks} ranks does not make {to:?} of {from:?}");
+        return Err(RuntimeError::Collective(what));
+    }
+    match (nccl::element(dtype), kind) {
+        (Some(element), _) => Ok((element, count)),
+        // What is only moved can be moved as bytes.
+        (None, Kind::AllGather | Kind::AllToAll) => Ok((nccl::BYTE, count * dtype.element_bytes())),
+        (None, _) => Err(RuntimeError::Collective(format!(
+            "NCCL cannot reduce {dtype:?}"
+        ))),
+    }
 }

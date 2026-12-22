@@ -1,7 +1,7 @@
 use cuda_core::{DriverError, sys};
 use rime_facts::TargetSm;
 use rime_ffi::FfiError;
-use rime_graph::{PlanError, Violation};
+use rime_graph::{Disagreement, PlanError, Violation};
 use rime_ptx::codegen::abi::AbiError;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -11,6 +11,40 @@ pub enum RuntimeError {
     Driver(#[from] DriverError),
     #[error("no thread to let go of dropped streams: {0}")]
     Thread(std::io::Error),
+    #[error("NCCL cannot be used: {0}")]
+    NoNccl(String),
+    #[error("{call} failed with {code}: {message}")]
+    Nccl {
+        call: &'static str,
+        code: i32,
+        message: String,
+    },
+    #[error("rank {rank} is not one of the communicator's")]
+    NotInGroup { rank: usize },
+    #[error("the communicator is among {expected} ranks, not {got}")]
+    Ranks { expected: usize, got: usize },
+    #[error("a collective: {0}")]
+    Collective(String),
+    #[error(
+        "a step with a collective must be compiled by all ranks together, with `Gpu::compile_among`"
+    )]
+    Alone,
+    #[error("the ranks could not reach each other: {0}")]
+    Exchange(std::io::Error),
+    #[error("rank {rank} could not compile its step")]
+    Peer { rank: usize },
+    #[error(transparent)]
+    Disagreement(#[from] Disagreement),
+    #[error(
+        "a loop with a collective in it goes on for as long as a word is not zero, and the ranks may not see the \
+         same word: an all-reduce must be the last to write it, before the loop and in each turn"
+    )]
+    OwnWord,
+    #[error(
+        "NCCL runs a collective of a loop with {0}, which CUDA allows in no loop. It needs one to reach another \
+         machine. A loop of a fixed number of turns can be written out, by adding what is in it that many times"
+    )]
+    Loop(&'static str),
     #[error(transparent)]
     Image(#[from] FfiError),
     #[error("kernel ABI: {0}")]

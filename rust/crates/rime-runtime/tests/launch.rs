@@ -2,6 +2,8 @@
 //! back what the driver was asked to do. Run it with `sh test.sh`.
 
 mod common;
+#[path = "launch/ranks.rs"]
+mod ranks;
 
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,7 @@ impl Driver {
         driver.set_capability(10, 3);
         driver.refuse_launches(false);
         driver.refuse_events(false);
+        driver.refuse(b"stand_in_reach_out", false);
         driver.journal();
         driver.seen.clear();
         driver

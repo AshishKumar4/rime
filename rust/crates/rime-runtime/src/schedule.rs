@@ -1,0 +1,129 @@
+use rime_graph::{Collective, Event, Group, Kind, Schedule, Turns, last_writer};
+
+use crate::graph::StepPlan;
+use crate::step::{Action, Frame, Slot, Until};
+use crate::{RuntimeError, Tensor};
+
+/// The collectives of a step in the order its plan keeps them in, and the loops they are in, for the ranks to
+/// compare. `network` is what every collective writes, and so every loop that has one.
+pub(crate) fn schedule(
+    plan: &StepPlan,
+    frame: &Frame,
+    slots: &[Slot],
+    network: Option<usize>,
+) -> Result<Schedule, RuntimeError> {
+    let mut writer = Writer {
+        slots,
+        network,
+        schedule: Schedule::default(),
+    };
+    writer.write(plan, frame)?;
+    Ok(writer.schedule)
+}
+
+struct Writer<'a> {
+    slots: &'a [Slot],
+    network: Option<usize>,
+    schedule: Schedule,
+}
+
+impl Writer<'_> {
+    /// Adds the events of `frame`, and returns the first event of each of its operations that is a collective.
+    fn write(
+        &mut self,
+        plan: &StepPlan,
+        frame: &Frame,
+    ) -> Result<Vec<Option<usize>>, RuntimeError> {
+        let mut firsts = vec![None; frame.nodes.len()];
+        let mut loops = plan.loops.iter();
+        for (op, node) in frame.nodes.iter().enumerate() {
+            match &node.action {
+                Action::Collective { among, kind, pairs } => {
+                    firsts[op] = Some(self.schedule.events.len());
+                    let group = self.group(among.group().clone());
+                    self.schedule
+                        .events
+                        .extend(pairs.iter().enumerate().map(|(i, pair)| {
+                            Event::Collective(Collective {
+                                group,
+                                kind: *kind,
+                                element: pair.element as u32,
+                                count: pair.count,
+                                joined: i > 0,
+                            })
+                        }));
+                }
+                Action::Loop { until, body, .. } => {
+                    let (_, turn) = loops.next().expect("every loop has a plan");
+                    if !node
+                        .accesses
+                        .iter()
+                        .any(|access| Some(access.tensor) == self.network)
+                    {
+                        continue;
+                    }
+                    let begin = self.schedule.events.len();
+                    // What it is turns out once its events are there.
+                    self.schedule.events.push(Event::End);
+                    let within = self.write(turn, body)?;
+                    let turns = match *until {
+                        Until::Turns(count) => Turns::Count(count),
+                        Until::Zero(flag) => Turns::While {
+                            first: self.all_reduce(plan, frame, &firsts, op, flag)?,
+                            again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
+                        },
+                    };
+                    self.schedule.events[begin] = Event::Begin(turns);
+                    self.schedule.events.push(Event::End);
+                }
+                _ => {}
+            }
+        }
+        Ok(firsts)
+    }
+
+    fn group(&mut self, group: Group) -> usize {
+        let groups = &mut self.schedule.groups;
+        groups
+            .iter()
+            .position(|known| *known == group)
+            .unwrap_or_else(|| {
+                groups.push(group);
+                groups.len() - 1
+            })
+    }
+
+    /// The event that wrote the word in `flag` last before operation `before`, if that is an all-reduce whose
+    /// result is that word.
+    fn all_reduce(
+        &self,
+        plan: &StepPlan,
+        frame: &Frame,
+        firsts: &[Option<usize>],
+        before: usize,
+        flag: usize,
+    ) -> Result<usize, RuntimeError> {
+        let place = |tensor: &Tensor| {
+            (
+                tensor.storage().cu_deviceptr(),
+                tensor.storage().len_bytes(),
+            )
+        };
+        let place = |slot: usize| self.slots[slot].tensor.as_ref().map(place);
+        let is_flag = |slot| slot == flag || (place(slot).is_some() && place(slot) == place(flag));
+        let tensor = plan.slots.iter().position(|&slot| slot == flag);
+        let op = tensor.and_then(|tensor| last_writer(&plan.program, before, tensor));
+        let event = op.and_then(|op| match &frame.nodes[op].action {
+            Action::Collective {
+                kind: Kind::AllReduce(_),
+                pairs,
+                ..
+            } => {
+                let pair = pairs.iter().position(|pair| is_flag(pair.to))?;
+                Some(firsts[op]? + pair)
+            }
+            _ => None,
+        });
+        event.ok_or(RuntimeError::OwnWord)
+    }
+}

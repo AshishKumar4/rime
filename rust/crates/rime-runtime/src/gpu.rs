@@ -7,11 +7,12 @@ use cuda_core::{
 };
 use rime_ptx::codegen::tma::BufferDType;
 
+use crate::communicator::Network;
 use crate::error::INVALID_CONTEXT;
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
-use crate::{Graph, RuntimeError, Step, Stream, Tensor};
+use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
 
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
 /// what was dropped before the device was done with it.
@@ -20,6 +21,7 @@ pub struct Gpu {
     context: Arc<Context>,
     pool: Arc<Owned<Arc<MemPool>>>,
     retirement: Retirement,
+    network: RawDeviceBuffer,
 }
 
 impl Gpu {
@@ -48,10 +50,12 @@ impl Gpu {
         // A pool returns its free memory to the driver at every synchronize unless told to keep it.
         pool.set_release_threshold(u64::MAX)?;
         let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
+        let network = Network::of(&context);
         Ok(Self {
             context,
             pool,
             retirement,
+            network,
         })
     }
 
@@ -88,10 +92,80 @@ impl Gpu {
         Stream::new(raw, &self.retirement)
     }
 
+    /// Joins the communicator `id` once every one of `ranks` has. `ranks` are its ranks in its own order, by
+    /// the numbers all ranks of the job know each other by, and `rank` is this process's.
+    ///
+    /// This waits for the others. A rank of its own thread and [`Gpu`] is needed for each device.
+    pub fn join(
+        &self,
+        id: &CommunicatorId,
+        ranks: &[usize],
+        rank: usize,
+    ) -> Result<Communicator, RuntimeError> {
+        self.context.bind_to_thread()?;
+        // SAFETY: the context was made current above.
+        unsafe { Communicator::join(&self.context, &self.network, id, ranks, rank) }
+    }
+
+    /// Another runtime's NCCL communicator, used in place. `name` tells it from others of the same `ranks`, to
+    /// all of them. `ranks` are as for [`join`](Self::join). `owner` is kept until nothing here needs it.
+    ///
+    /// # Safety
+    /// - `communicator` must be an `ncclComm_t` of this device, live while `owner` is.
+    /// - Nothing else may call NCCL with it during a call here.
+    /// - It must allow graphs (`graphUsageMode`), and what else runs on it must be done before a graph that
+    ///   uses it is replayed, and start after.
+    pub unsafe fn borrow_communicator(
+        &self,
+        communicator: *mut c_void,
+        name: u64,
+        ranks: &[usize],
+        owner: Arc<dyn ForeignOwner>,
+    ) -> Result<Communicator, RuntimeError> {
+        // SAFETY: the caller's promise covers this function's.
+        unsafe {
+            Communicator::borrow(
+                &self.context,
+                &self.network,
+                communicator,
+                name,
+                ranks,
+                owner,
+            )
+        }
+    }
+
+    /// What every submission with a collective leases.
+    pub(crate) fn network(&self) -> &RawDeviceBuffer {
+        &self.network
+    }
+
     /// Plans `step` and builds the graph that runs it. Its workspace is allocated on `stream`, and
     /// nothing of the step runs yet: see [`Stream::replay`].
+    ///
+    /// A step with a [`collective`](Step::collective) needs [`compile_among`](Self::compile_among).
     pub fn compile(&self, stream: &mut Stream, step: Step) -> Result<Graph, RuntimeError> {
-        Graph::compile(self, stream, step)
+        Graph::compile(self, stream, step, None)
+    }
+
+    /// As [`compile`](Self::compile), for a step that ranks run together, each with a step of its own. All
+    /// ranks of the job must call this, those whose step has no collective too.
+    ///
+    /// Every rank first learns what collectives the others will run, and
+    /// [`rime_graph::agree`] finds whether all of them would get to the end. Where they would not, or where any
+    /// rank fails, every rank gets an error, and none is left waiting.
+    ///
+    /// `exchange` gives some bytes to every other rank and returns what each rank gave, by its number, its own
+    /// included. It is called up to twice.
+    ///
+    /// Ranks that replay graphs they compiled together must replay them in the same order.
+    pub fn compile_among(
+        &self,
+        stream: &mut Stream,
+        step: Step,
+        mut exchange: impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>,
+    ) -> Result<Graph, RuntimeError> {
+        Graph::compile(self, stream, step, Some(&mut exchange))
     }
 
     /// A tensor of zeros, ready for work on `stream`.

@@ -1,0 +1,788 @@
+//! Steps that ranks run together. Each rank is a thread with a device of its own, and NCCL is the stand-in's
+//! (`stand_in_nccl.h`), which moves and reduces the bytes but only once every rank has come.
+
+use std::io;
+use std::sync::Condvar;
+
+use rime_graph::Disagreement::Stuck;
+use rime_runtime::{Collective, Communicator, CommunicatorId, Reduction};
+
+use super::*;
+
+/// How ranks give each other bytes, as a launcher's own channel would. Whoever is missing makes it fail.
+#[derive(Default)]
+struct Channel {
+    /// What each rank gave, by round and rank.
+    rounds: Mutex<Vec<Vec<Option<Vec<u8>>>>>,
+    given: Condvar,
+}
+
+struct Rank<'a> {
+    number: usize,
+    ranks: usize,
+    gpu: Gpu,
+    stream: Stream,
+    round: usize,
+    channel: &'a Channel,
+}
+
+/// Runs `rank` for each of `ranks` ranks at once, and returns what each made.
+fn on_ranks<T: Send>(ranks: usize, rank: impl Fn(Rank) -> T + Sync) -> Vec<T> {
+    let channel = Channel::default();
+    let start = |number| {
+        let gpu = Gpu::open(number).unwrap();
+        let stream = gpu.stream().unwrap();
+        rank(Rank {
+            number,
+            ranks,
+            gpu,
+            stream,
+            round: 0,
+            channel: &channel,
+        })
+    };
+    std::thread::scope(|scope| {
+        let start = &start;
+        let threads: Vec<_> = (0..ranks)
+            .map(|number| scope.spawn(move || start(number)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    })
+}
+
+impl Rank<'_> {
+    fn exchange(&mut self, mine: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let round = self.round;
+        self.round += 1;
+        let mut rounds = self.channel.rounds.lock().unwrap();
+        if rounds.len() <= round {
+            rounds.push(vec![None; self.ranks]);
+        }
+        rounds[round][self.number] = Some(mine.to_vec());
+        self.channel.given.notify_all();
+        let missing = |rounds: &mut Vec<Vec<Option<Vec<u8>>>>| rounds[round].contains(&None);
+        let patience = Duration::from_secs(15);
+        let (rounds, late) = self
+            .channel
+            .given
+            .wait_timeout_while(rounds, patience, missing)
+            .unwrap();
+        if late.timed_out() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(rounds[round].iter().flatten().cloned().collect())
+    }
+
+    /// Waits for every rank to come here.
+    fn meet(&mut self) {
+        self.exchange(b"here").unwrap();
+    }
+
+    /// The communicators among each of `groups`, where this rank is in it.
+    fn join(&mut self, groups: &[&[usize]]) -> Vec<Option<Communicator>> {
+        let mine: Vec<u8> = (groups.iter())
+            .flat_map(|ranks| match ranks[0] == self.number {
+                true => CommunicatorId::new().unwrap().0,
+                false => [0; 128],
+            })
+            .collect();
+        let ids = self.exchange(&mine).unwrap();
+        let join = |(i, ranks): (usize, &&[usize])| {
+            let id = CommunicatorId(ids[ranks[0]].as_chunks().0[i]);
+            let member = ranks.contains(&self.number);
+            member.then(|| self.gpu.join(&id, ranks, self.number).unwrap())
+        };
+        groups.iter().enumerate().map(join).collect()
+    }
+
+    fn world(&mut self) -> Communicator {
+        let ranks: Vec<usize> = (0..self.ranks).collect();
+        self.join(&[&ranks]).remove(0).unwrap()
+    }
+
+    fn compile(&mut self, step: Step) -> Result<Graph, RuntimeError> {
+        let (gpu, mut stream) = (self.gpu.clone(), self.gpu.stream().unwrap());
+        let graph = gpu.compile_among(&mut stream, step, |mine| self.exchange(mine));
+        // Its workspace is ready for work on any stream.
+        stream.synchronize().unwrap();
+        graph
+    }
+
+    fn replay(&mut self, graph: &mut Graph) {
+        self.stream.replay(graph).unwrap();
+        self.stream.synchronize().unwrap();
+    }
+
+    /// `U32` words.
+    fn words(&mut self, words: &[u32]) -> Tensor {
+        let dims = [words.len() as u64];
+        self.gpu
+            .from_host(&mut self.stream, BufferDType::U32, &dims, words)
+            .unwrap()
+    }
+
+    fn read(&mut self, tensor: &Tensor) -> Vec<u32> {
+        tensor.to_host(&mut self.stream).unwrap()
+    }
+}
+
+const SUM: Collective = Collective::AllReduce(Reduction::Sum);
+const MAX: Collective = Collective::AllReduce(Reduction::Max);
+
+/// What the real NCCL could hang on or crash of.
+fn assert_sound(driver: &mut Driver) {
+    driver.assert_no_misuse();
+    let faults = [
+        "overlapping-collectives",
+        "mismatched-collective",
+        "communicator-destroyed-early",
+        "stuck",
+    ];
+    for fault in faults {
+        assert_eq!(driver.position(fault), None, "{:#?}", driver.seen);
+    }
+}
+
+#[test]
+fn collectives_leave_each_rank_what_it_should_have() {
+    let mut driver = Driver::take();
+    for ranks in [2, 3, 8] {
+        on_ranks(ranks, |mut rank| {
+            let (n, own) = (ranks as u32, rank.number as u32);
+            let world = rank.world();
+            // Word `i` of rank `r`, in this turn.
+            let word = |turn: u32, r: u32, i: u32| 1000 * turn + 100 * r + i;
+            let words = |turn| (0..2 * n).map(|i| word(turn, own, i)).collect::<Vec<_>>();
+            let [mine, in_place] = [(); 2].map(|()| rank.words(&words(0)));
+            let [sum, swapped] = [(); 2].map(|()| rank.words(&vec![0; 2 * ranks]));
+            let part = rank.words(&[0; 2]);
+            let all = rank.words(&vec![0; 2 * ranks * ranks]);
+            // A type NCCL does not have.
+            let halves: Vec<u16> = (0..n).map(|i| word(0, own, i) as u16).collect();
+            let dims = [u64::from(n)];
+            let halves = rank
+                .gpu
+                .from_host(&mut rank.stream, BufferDType::U16, &dims, &halves);
+            let halves = halves.unwrap();
+            let halves_swapped = rank
+                .gpu
+                .zeros(&mut rank.stream, BufferDType::U16, &dims)
+                .unwrap();
+
+            let mut step = Step::new();
+            let tensors = [
+                &mine,
+                &in_place,
+                &sum,
+                &swapped,
+                &part,
+                &all,
+                &halves,
+                &halves_swapped,
+            ];
+            let [
+                mine_,
+                in_place_,
+                sum_,
+                swapped_,
+                part_,
+                all_,
+                halves_,
+                halves_swapped_,
+            ] = tensors.map(|tensor| step.tensor(tensor));
+            let copy = step
+                .workspace(BufferDType::U32, &[2 * u64::from(n)])
+                .unwrap();
+            step.copy(mine_, copy).unwrap();
+            // Two at once, one of them in place, and then one of what they left.
+            step.collective(&world, SUM, &[(copy, sum_), (in_place_, in_place_)])
+                .unwrap();
+            step.collective(&world, Collective::AllGather, &[(in_place_, all_)])
+                .unwrap();
+            let max = Collective::ReduceScatter(Reduction::Max);
+            step.collective(&world, max, &[(mine_, part_)]).unwrap();
+            step.collective(&world, Collective::AllToAll, &[(mine_, swapped_)])
+                .unwrap();
+            step.collective(&world, Collective::AllToAll, &[(halves_, halves_swapped_)])
+                .unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            drop(world);
+
+            for turn in 0..2 {
+                mine.write(&mut rank.stream, &words(turn)).unwrap();
+                in_place.write(&mut rank.stream, &words(turn + 1)).unwrap();
+                rank.replay(&mut graph);
+                let total = |turn, i| (0..n).map(|r| word(turn, r, i)).sum::<u32>();
+                let expected: Vec<u32> = (0..2 * n).map(|i| total(turn, i)).collect();
+                assert_eq!(rank.read(&sum), expected);
+                let expected: Vec<u32> = (0..2 * n).map(|i| total(turn + 1, i)).collect();
+                assert_eq!(rank.read(&in_place), expected);
+                assert_eq!(rank.read(&all), expected.repeat(ranks));
+                assert_eq!(
+                    rank.read(&part),
+                    [0, 1].map(|i| word(turn, n - 1, 2 * own + i))
+                );
+                let swapped_to: Vec<u32> = (0..n)
+                    .flat_map(|r| [0, 1].map(|i| word(turn, r, 2 * own + i)))
+                    .collect();
+                assert_eq!(rank.read(&swapped), swapped_to);
+                let halves = halves_swapped.to_host::<u16>(&mut rank.stream).unwrap();
+                assert_eq!(
+                    halves,
+                    (0..n).map(|r| word(0, r, own) as u16).collect::<Vec<_>>()
+                );
+            }
+        });
+    }
+    assert_sound(&mut driver);
+}
+
+/// Compute that needs nothing of a collective runs while other ranks are still to come to it. Collectives of
+/// one device wait for each other, though they are among other ranks and share no memory.
+#[test]
+fn compute_overlaps_collectives_and_they_take_turns() {
+    let mut driver = Driver::take();
+    on_ranks(4, |mut rank| {
+        // A grid of two by two.
+        let (row, column) = (rank.number / 2, rank.number % 2);
+        let groups: [&[usize]; 4] = [&[0, 1], &[2, 3], &[0, 2], &[1, 3]];
+        let mut joined = rank.join(&groups);
+        let rows = joined[row].take().unwrap();
+        let columns = joined[2 + column].take().unwrap();
+        let mine = rank.words(&[1 << (8 * rank.number)]);
+        let [by_row, by_column] = [(); 2].map(|()| rank.words(&[0]));
+        let kernel = load(&rank.gpu, &norm());
+        let buffers = norm_buffers(&rank.gpu, &mut rank.stream);
+
+        let mut step = Step::new();
+        let [mine, by_row_, by_column_] =
+            [&mine, &by_row, &by_column].map(|tensor| step.tensor(tensor));
+        let values = buffers.each_ref().map(|tensor| step.tensor(tensor));
+        step.collective(&rows, SUM, &[(mine, by_row_)]).unwrap();
+        step.collective(&columns, SUM, &[(mine, by_column_)])
+            .unwrap();
+        step.launch(&kernel, &values[..1], &values[1..], &[EPS])
+            .unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        assert_eq!(graph.plan().plan.waits, [vec![], vec![0], vec![]]);
+
+        if rank.number == 0 {
+            rank.stream.replay(&mut graph).unwrap();
+        }
+        rank.meet();
+        if rank.number != 0 {
+            rank.stream.replay(&mut graph).unwrap();
+        }
+        rank.stream.synchronize().unwrap();
+        let bits = |ranks: &[usize]| ranks.iter().map(|&rank| 1 << (8 * rank)).sum::<u32>();
+        assert_eq!(rank.read(&by_row), [bits(rows.ranks())]);
+        assert_eq!(rank.read(&by_column), [bits(columns.ranks())]);
+    });
+    let (launch, end) = (
+        driver.position("launch "),
+        driver.position("collective-ends "),
+    );
+    assert!(launch.is_some() && launch < end, "{:#?}", driver.seen);
+    assert_sound(&mut driver);
+}
+
+/// Adds what a rank does to its step, given its number, the communicator of all and three words of its own.
+type Add<'a> = &'a (dyn Fn(usize, &mut Step, &Communicator, [Value; 3]) + Sync);
+
+/// Whatever is wrong on one rank, all of them learn it, and before NCCL is asked for anything.
+#[test]
+fn ranks_that_do_not_fit_together_all_get_an_error() {
+    let mut driver = Driver::take();
+    let refused = |add: Add| {
+        on_ranks(3, |mut rank| {
+            let world = rank.world();
+            let tensors = [(); 3].map(|()| rank.words(&[1]));
+            let mut step = Step::new();
+            let values = tensors.each_ref().map(|tensor| step.tensor(tensor));
+            add(rank.number, &mut step, &world, values);
+            rank.compile(step).map(drop).unwrap_err()
+        })
+    };
+    let stuck = |errors: Vec<RuntimeError>, expected| {
+        for error in errors {
+            assert!(
+                matches!(error, RuntimeError::Disagreement(why) if why == expected),
+                "{error}"
+            );
+        }
+    };
+    // Two all-reduces the other way round on one rank, which differ in what they do.
+    let errors = refused(&|rank, step, world, [a, b, c]| {
+        let mut kinds = [SUM, MAX];
+        if rank == 1 {
+            kinds.reverse();
+        }
+        step.collective(world, kinds[0], &[(a, b)]).unwrap();
+        step.collective(world, kinds[1], &[(a, c)]).unwrap();
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 0,
+            other: 1,
+            at: 0,
+        },
+    );
+    // One rank has one fewer.
+    let errors = refused(&|rank, step, world, [a, b, c]| {
+        step.collective(world, SUM, &[(a, b)]).unwrap();
+        if rank != 2 {
+            step.collective(world, SUM, &[(a, c)]).unwrap();
+        }
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 1,
+            other: 2,
+            at: 1,
+        },
+    );
+    // One rank runs two at once that the others run one after another.
+    let errors = refused(&|rank, step, world, [a, b, c]| {
+        if rank == 0 {
+            step.collective(world, SUM, &[(a, b), (c, c)]).unwrap();
+        } else {
+            step.collective(world, SUM, &[(a, b)]).unwrap();
+            step.collective(world, SUM, &[(c, c)]).unwrap();
+        }
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 1,
+            other: 1,
+            at: 1,
+        },
+    );
+    // Two communicators of the same ranks, used the other way round on one.
+    let errors = on_ranks(2, |mut rank| {
+        let mut joined: Vec<Communicator> = rank
+            .join(&[&[0, 1], &[0, 1]])
+            .into_iter()
+            .flatten()
+            .collect();
+        if rank.number == 1 {
+            joined.reverse();
+        }
+        let word = rank.words(&[1]);
+        let mut step = Step::new();
+        let word = step.tensor(&word);
+        for among in &joined {
+            step.collective(among, SUM, &[(word, word)]).unwrap();
+        }
+        rank.compile(step).map(drop).unwrap_err()
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 0,
+            other: 1,
+            at: 0,
+        },
+    );
+    // One rank has a step it cannot plan. It gets its own error.
+    let errors = refused(&|rank, step, world, [a, b, _]| {
+        step.collective(world, SUM, &[(a, b)]).unwrap();
+        if rank == 1 {
+            let unwritten = step.workspace(BufferDType::U32, &[1]).unwrap();
+            step.copy(unwritten, a).unwrap();
+        }
+    });
+    assert!(
+        matches!(errors[0], RuntimeError::Peer { rank: 1 }),
+        "{}",
+        errors[0]
+    );
+    assert!(matches!(errors[1], RuntimeError::Plan(_)), "{}", errors[1]);
+    assert!(
+        matches!(errors[2], RuntimeError::Peer { rank: 1 }),
+        "{}",
+        errors[2]
+    );
+    assert_eq!(driver.position("create-graph"), None);
+
+    // One whose graph could not be built, after all others have theirs.
+    let errors = on_ranks(3, |mut rank| {
+        let world = rank.world();
+        let word = rank.words(&[1]);
+        let mut step = Step::new();
+        let word = step.tensor(&word);
+        step.collective(&world, SUM, &[(word, word)]).unwrap();
+        let (gpu, mut stream) = (rank.gpu.clone(), rank.gpu.stream().unwrap());
+        let graph = gpu.compile_among(&mut stream, step, |mine| {
+            let failed = rank.number == 2 && mine == b"built";
+            rank.exchange(if failed { b"" } else { mine })
+        });
+        graph.map(drop).unwrap_err()
+    });
+    assert!(
+        matches!(errors[0], RuntimeError::Peer { rank: 2 }),
+        "{}",
+        errors[0]
+    );
+    assert!(
+        matches!(errors[1], RuntimeError::Peer { rank: 2 }),
+        "{}",
+        errors[1]
+    );
+    assert_sound(&mut driver);
+}
+
+/// Loops with collectives in them, of a fixed number of turns and until all ranks are done.
+#[test]
+fn ranks_loop_together() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let sum = rank.words(&[1]);
+        // The turns each rank has work for: one, and three.
+        let left = [[1, 0, 0], [1, 1, 1]][rank.number];
+        let [a, b, c] = left.map(|word| rank.words(&[word]));
+        let [flag, zero, turns] = [7, 0, 1].map(|word| rank.words(&[word]));
+
+        let mut step = Step::new();
+        let tensors = [&sum, &a, &b, &c, &flag, &zero, &turns];
+        let [sum_, a, b, c, flag_, zero, turns_] = tensors.map(|tensor| step.tensor(tensor));
+        step.repeat(3, |step| {
+            step.repeat(2, |step| step.collective(&world, SUM, &[(sum_, sum_)]))
+        })
+        .unwrap();
+        // Whether any rank has work left.
+        step.collective(&world, MAX, &[(a, flag_)]).unwrap();
+        step.repeat_while(flag_, |step| {
+            step.collective(&world, SUM, &[(turns_, turns_)])?;
+            step.copy(b, a)?;
+            step.copy(c, b)?;
+            step.copy(zero, c)?;
+            step.collective(&world, MAX, &[(a, flag_)])
+        })
+        .unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&sum), [1 << 6]);
+        assert_eq!(rank.read(&turns), [1 << 3]);
+        assert_eq!(rank.read(&flag), [0]);
+    });
+    // In rows and columns, where no rank has a communicator with all that are in the loop with it.
+    on_ranks(4, |mut rank| {
+        let joined = rank.join(&[&[0, 1], &[2, 3], &[0, 2], &[1, 3]]);
+        let word = rank.words(&[1]);
+        let mut step = Step::new();
+        let word_ = step.tensor(&word);
+        step.repeat(2, |step| {
+            for among in joined.iter().flatten() {
+                step.collective(among, SUM, &[(word_, word_)])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&word), [4 * 4]);
+    });
+    assert_sound(&mut driver);
+}
+
+/// A loop goes on by a word all ranks have the same, or is refused. So is one whose collectives need the host,
+/// which only a graph outside any loop may call.
+#[test]
+fn loops_that_ranks_could_leave_apart_are_refused() {
+    let mut driver = Driver::take();
+    // What the loop looks at was last written by a copy: before the loop, or in it.
+    for in_loop in [false, true] {
+        on_ranks(2, |mut rank| {
+            let world = rank.world();
+            let [flag, own] = [(); 2].map(|()| rank.words(&[1]));
+            let mut step = Step::new();
+            let [flag, own] = [&flag, &own].map(|tensor| step.tensor(tensor));
+            step.collective(&world, MAX, &[(own, flag)]).unwrap();
+            if !in_loop {
+                step.copy(own, flag).unwrap();
+            }
+            step.repeat_while(flag, |step| {
+                step.collective(&world, MAX, &[(own, flag)])?;
+                if in_loop {
+                    step.copy(own, flag)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            let refused = rank.compile(step).map(drop);
+            assert!(matches!(refused, Err(RuntimeError::OwnWord)), "{refused:?}");
+        });
+    }
+    // The word is only a part of what an all-reduce leaves.
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let both = rank.words(&[1, 1]);
+        let second = both.storage().slice_bytes(4, 4).unwrap();
+        // SAFETY: this test's work is all on one stream, and any bytes are words.
+        let second = unsafe { Tensor::from_storage(BufferDType::U32, &[1], second) }.unwrap();
+        let mut step = Step::new();
+        let [both, second] = [&both, &second].map(|tensor| step.tensor(tensor));
+        step.collective(&world, MAX, &[(both, both)]).unwrap();
+        step.repeat_while(second, |step| step.collective(&world, MAX, &[(both, both)]))
+            .unwrap();
+        let refused = rank.compile(step).map(drop);
+        assert!(matches!(refused, Err(RuntimeError::OwnWord)), "{refused:?}");
+    });
+    driver.refuse(b"stand_in_reach_out", true);
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let word = rank.words(&[1]);
+        let mut outside = Step::new();
+        let value = outside.tensor(&word);
+        for _ in 0..3 {
+            outside.collective(&world, SUM, &[(value, value)]).unwrap();
+        }
+        let mut outside = rank.compile(outside).unwrap();
+        rank.replay(&mut outside);
+        assert_eq!(rank.read(&word), [8]);
+        let mut looped = Step::new();
+        let value = looped.tensor(&word);
+        looped
+            .repeat(3, |step| step.collective(&world, SUM, &[(value, value)]))
+            .unwrap();
+        let refused = rank.compile(looped).map(drop);
+        assert!(
+            matches!(refused, Err(RuntimeError::Loop("a call to the host"))),
+            "{refused:?}"
+        );
+    });
+    assert_sound(&mut driver);
+}
+
+/// A device has one collective under way at a time, whatever streams and communicators there are.
+#[test]
+fn two_streams_cannot_have_collectives_at_once() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        let joined = rank.join(&[&[0, 1], &[1, 0]]);
+        let words = [1, 2].map(|word| rank.words(&[word]));
+        let mut graphs: Vec<Graph> = (joined.iter().zip(&words))
+            .map(|(among, word)| {
+                let mut step = Step::new();
+                let word = step.tensor(word);
+                step.collective(among.as_ref().unwrap(), SUM, &[(word, word)])
+                    .unwrap();
+                rank.compile(step).unwrap()
+            })
+            .collect();
+        let mut other = rank.gpu.stream().unwrap();
+        if rank.number == 0 {
+            rank.stream.replay(&mut graphs[0]).unwrap();
+            let busy = other.replay(&mut graphs[1]);
+            assert_driver_error(busy, sys::cudaError_enum_CUDA_ERROR_NOT_READY);
+        }
+        rank.meet();
+        if rank.number == 1 {
+            rank.stream.replay(&mut graphs[0]).unwrap();
+        }
+        rank.stream.synchronize().unwrap();
+        other.replay(&mut graphs[1]).unwrap();
+        other.synchronize().unwrap();
+        assert_eq!(words.each_ref().map(|word| rank.read(word)), [[2], [4]]);
+    });
+    assert_sound(&mut driver);
+}
+
+/// A graph keeps its communicator, which is destroyed after it. Destroying one waits for the other ranks, and
+/// nothing else of the device waits for that.
+#[test]
+fn a_communicator_goes_after_its_graphs_and_holds_nothing_up() {
+    let mut driver = Driver::take();
+    let freed = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let word = rank.words(&[3]);
+        let mut step = Step::new();
+        let value = step.tensor(&word);
+        step.collective(&world, SUM, &[(value, value)]).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        world.status().unwrap();
+        drop(world);
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&word), [6]);
+        let address = address(&word);
+        if rank.number == 0 {
+            drop((graph, word));
+            rank.meet();
+            rank.meet();
+        } else {
+            rank.meet();
+            // The other rank's is waiting for this one, and has been for a while.
+            std::thread::sleep(Duration::from_millis(50));
+            rank.meet();
+            drop((graph, word));
+        }
+        address
+    });
+    for address in freed {
+        driver.wait_for(&format!("free {address}"));
+    }
+    driver.wait_for("destroy-communicator");
+    let (free, destroy) = (
+        driver.position("free "),
+        driver.position("destroy-communicator"),
+    );
+    assert!(free < destroy, "{:#?}", driver.seen);
+    assert_sound(&mut driver);
+}
+
+/// Another runtime's communicator, here of one rank, for which NCCL adds nothing to the graph. What comes
+/// before the collective still comes before what comes after.
+#[test]
+fn a_borrowed_communicator_of_one_rank_keeps_the_order() {
+    let mut driver = Driver::take();
+    let (owner, gone) = Owner::new(false);
+    let owner = Arc::new(owner);
+    on_ranks(1, |mut rank| {
+        rank.gpu.context().bind_to_thread().unwrap();
+        let handle = driver.handle(b"stand_in_host_communicator");
+        // SAFETY: the stand-in never destroys it.
+        let borrow = |ranks: &[usize]| unsafe {
+            rank.gpu
+                .borrow_communicator(handle, 1, ranks, owner.clone())
+        };
+        let refused = borrow(&[0, 1]).map(drop);
+        assert!(
+            matches!(
+                refused,
+                Err(RuntimeError::Ranks {
+                    expected: 1,
+                    got: 2
+                })
+            ),
+            "{refused:?}"
+        );
+        let alone = borrow(&[0]).unwrap();
+        let [from, between, to] = [5, 0, 0].map(|word| rank.words(&[word]));
+        let mut step = Step::new();
+        let values = [&from, &between, &to].map(|tensor| step.tensor(tensor));
+        step.copy(values[0], values[1]).unwrap();
+        step.collective(&alone, SUM, &[(values[1], values[1])])
+            .unwrap();
+        step.copy(values[1], values[2]).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&to), [5]);
+
+        type Break = unsafe extern "C" fn(*mut c_void);
+        // SAFETY: the stand-in defines this function, for a communicator of its own.
+        unsafe { driver.library.get::<Break>(b"stand_in_break").unwrap()(handle) };
+        let met = alone.status();
+        assert!(
+            matches!(met, Err(RuntimeError::Nccl { code: 6, .. })),
+            "{met:?}"
+        );
+    });
+    drop(owner);
+    wait_until("the communicator's owner is leaked", || {
+        gone.load(Ordering::SeqCst)
+    });
+    assert_sound(&mut driver);
+}
+
+#[test]
+fn collectives_that_make_no_sense_are_refused() {
+    let driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let two = rank.words(&[1, 2]);
+        let four = rank.words(&[1, 2, 3, 4]);
+        let [three, too] = [(); 2].map(|()| rank.words(&[1, 2, 3]));
+        let halves = rank
+            .gpu
+            .zeros(&mut rank.stream, BufferDType::U16, &[2])
+            .unwrap();
+        let more = rank
+            .gpu
+            .zeros(&mut rank.stream, BufferDType::U16, &[2])
+            .unwrap();
+        let mut step = Step::new();
+        let [two_, four_, halves, more] =
+            [&two, &four, &halves, &more].map(|tensor| step.tensor(tensor));
+        let [three, too] = [&three, &too].map(|tensor| step.tensor(tensor));
+        let scatter = Collective::ReduceScatter(Reduction::Sum);
+        for (kind, pairs) in [
+            (SUM, &[(two_, four_)][..]),
+            (Collective::AllGather, &[(four_, two_)]),
+            (scatter, &[(two_, four_)]),
+            (Collective::AllToAll, &[(two_, two_)]),
+            (Collective::AllToAll, &[(three, too)]),
+            (SUM, &[(halves, more)]),
+            (SUM, &[(two_, halves)]),
+            (SUM, &[(two_, two_), (two_, two_)]),
+        ] {
+            let refused = step.collective(&world, kind, pairs);
+            assert!(
+                matches!(refused, Err(RuntimeError::Collective(_))),
+                "{kind:?}: {refused:?}"
+            );
+        }
+        step.collective(&world, scatter, &[(four_, two_)]).unwrap();
+        // Alone, no rank can know what the others do.
+        let alone = rank.gpu.compile(&mut rank.stream, step).map(drop);
+        assert!(matches!(alone, Err(RuntimeError::Alone)), "{alone:?}");
+
+        // In place, it reads what nothing has written.
+        let mut unwritten = Step::new();
+        let word = unwritten.workspace(BufferDType::U32, &[1]).unwrap();
+        unwritten.collective(&world, SUM, &[(word, word)]).unwrap();
+        let refused = rank.compile(unwritten).map(drop);
+        let expected = PlanError::ReadBeforeWrite { op: 0, tensor: 0 };
+        assert!(
+            matches!(refused, Err(RuntimeError::Plan(error)) if error == expected),
+            "{refused:?}"
+        );
+
+        // Two tensors that share a word, which no one kind can write and read at once.
+        let bytes = four.storage().slice_bytes(4, 8).unwrap();
+        // SAFETY: this test's work is all on one stream, and any bytes are words.
+        let part = unsafe { Tensor::from_storage(BufferDType::U32, &[2], bytes) }.unwrap();
+        let mut shared = Step::new();
+        let [four_, part] = [&four, &part].map(|tensor| shared.tensor(tensor));
+        shared
+            .collective(&world, scatter, &[(four_, part)])
+            .unwrap();
+        let refused = rank.compile(shared).map(drop);
+        assert!(
+            matches!(refused, Err(RuntimeError::Aliasing(_))),
+            "{refused:?}"
+        );
+
+        // The communicator of another `Gpu`, which would not know of this one's collectives.
+        let again = Gpu::open(rank.number).unwrap();
+        let mut elsewhere = Step::new();
+        let word = elsewhere.tensor(&two);
+        elsewhere.collective(&world, SUM, &[(word, word)]).unwrap();
+        let mut stream = again.stream().unwrap();
+        let refused = again.compile_among(&mut stream, elsewhere, |mine| rank.exchange(mine));
+        assert_driver_error(
+            refused.map(drop),
+            sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT,
+        );
+        let outside = rank
+            .gpu
+            .join(&CommunicatorId([0; 128]), &[5, 6], rank.number)
+            .map(drop);
+        assert!(
+            matches!(outside, Err(RuntimeError::NotInGroup { .. })),
+            "{outside:?}"
+        );
+    });
+    drop(driver);
+}

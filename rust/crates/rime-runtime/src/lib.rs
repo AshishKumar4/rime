@@ -29,19 +29,23 @@
 //! Three promises cannot be checked, so the caller makes them:
 //!
 //! - [`Kernel::load`] and [`Kernel::load_ptx`]: the image's code does what the ABI it carries says.
-//! - [`Gpu::borrow`] and [`Gpu::borrow_stream`]: another runtime's handles are what they claim.
+//! - [`Gpu::borrow`], [`Gpu::borrow_stream`] and [`Gpu::borrow_communicator`]: another runtime's handles
+//!   are what they claim.
 //! - [`Tensor::from_storage`]: other users of the memory are ordered with this one and accept
 //!   whatever is written there, and its bytes are initialized.
 //!
 //! Every launch after that is safe. [`Kernel::launch`] checks each thing the ABI demands, and a
 //! [`Stream`] takes one submission at a time from whoever holds it mutably.
 
+mod communicator;
 mod error;
 mod gpu;
 mod graph;
 mod kernel;
+mod nccl;
 mod owned;
 mod retire;
+mod schedule;
 mod step;
 mod stream;
 mod tensor;
@@ -51,10 +55,14 @@ pub use cuda_core;
 pub use rime_graph;
 pub use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
+pub use rime_graph::{Kind as Collective, Reduction};
+
+pub use communicator::Communicator;
 pub use error::RuntimeError;
 pub use gpu::Gpu;
 pub use graph::{Graph, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
+pub use nccl::CommunicatorId;
 pub use step::{Step, Value};
 pub use stream::Stream;
 pub use tensor::Tensor;
