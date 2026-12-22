@@ -859,24 +859,20 @@ pub fn emit_gemm_hook_epilogue_ptx(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: 0,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(128);
     if spec.uses_pdl {
@@ -1129,24 +1125,20 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: 0,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(192);
     if spec.uses_pdl {

@@ -14,18 +14,18 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_kn_mma_fallback_plan,
+    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_store_f32, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tcgen05_unit_scale_panels,
     emit_thread_block_quantize_store, emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major,
-    gemm_kn_b_tma_swizzle, legalize_gemm_isa_request, tcgen05_sfb_panel_chunks,
+    legalize_gemm_isa_request, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmHardwareFacts, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan, derive_gemm_tma_box_mn,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_tma_box_mn,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxModule, PtxParam, PtxParamKind,
@@ -36,7 +36,23 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::rows::plan::GateActivation;
 use crate::codegen::rows::primitives::emit_gate_act_f32;
-use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{
+    BufferDType, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
+};
+
+/// Single source of truth for dense Split-K `red.global.add.f32` accumulation (which requires
+/// output buffer 0 to be zero-initialized before every launch).
+const fn uses_dense_split_k(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+) -> bool {
+    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && plan.splits > 1
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !req.accumulate
+}
 
 fn emit_gated_act_f32(
     body: &mut Vec<String>,
@@ -104,11 +120,7 @@ fn emit_tma_2d_atoms_stage4(
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
-    let tma_k_step = if dtype.is_block_scaled_fp4() {
-        tile_k / 2
-    } else {
-        tile_k
-    };
+    let tma_k_step = tma_physical_inner_elems(dtype, tile_k);
     let atom_elems = tma_k_step / num_atoms.max(1);
     let a_atom_bytes = rows_a * atom_bytes;
     let b_atom_bytes = rows_b * atom_bytes;
@@ -203,6 +215,7 @@ fn emit_tma_2d_atoms_stage4(
 fn build_stage4_gemm_abi_and_params(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
     uses_tma: bool,
     b_kn_swz: Option<SwizzleMode>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), GemmPlanError> {
@@ -534,12 +547,18 @@ fn build_stage4_gemm_abi_and_params(
         ]
     };
 
+    let zeroed_ret_indices = if uses_dense_split_k(req, plan, exec_family) {
+        vec![0]
+    } else {
+        Vec::new()
+    };
     let abi = FormalKernelAbi {
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
         allowed_aliases,
+        zeroed_ret_indices,
         required_block: [plan.threads_per_block, 1, 1],
         required_cluster: [plan.cluster_ctas, 1, 1],
         grid_rules,
@@ -717,10 +736,7 @@ fn build_stage4_blackwell_tcgen05(
     let batched_nvfp4_scales = per_subtile_scales
         && k_subtiles * sub_sf_cols <= single_tmem_cols.saturating_sub(plan.tile_n);
     let splits = plan.splits.max(1);
-    let dense_split_k = splits > 1
-        && matches!(req.output_dtype, GemmOutputDType::F32)
-        && matches!(req.epilogue, GemmEpilogue::Plain)
-        && !req.accumulate;
+    let dense_split_k = uses_dense_split_k(req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
 
     let mut body = Vec::with_capacity(512);
     body.push("// Stage 4 Blackwell tcgen05 persistent/CLC/double-TMEM GEMM".into());
@@ -3520,28 +3536,12 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    if spec.b_kn
-        && matches!(
-            spec.req.scale_mode,
-            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-        )
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     if spec.epilogue_scales.has_out_tensor_scale_buf
         && !matches!(spec.req.output_dtype, GemmOutputDType::NvFp4)
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let mut plan = derive_gemm_plan(spec.req, facts)?;
-    let b_kn_swz = if spec.b_kn {
-        gemm_kn_b_tma_swizzle(spec.req, plan)
-    } else {
-        None
-    };
-    if spec.b_kn && b_kn_swz.is_none() && plan.uses_tma {
-        plan = derive_kn_mma_fallback_plan(spec.req, facts)?;
-    }
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let uses_tma = if spec.b_kn {
         b_kn_swz.is_some()
@@ -3587,7 +3587,8 @@ pub fn emit_stage4_gemm_ptx_with_facts(
     };
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, uses_tma)?;
-    let (params, mut formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, uses_tma, b_kn_swz)?;
+    let (params, mut formal_abi) =
+        build_stage4_gemm_abi_and_params(spec, plan, exec_family, uses_tma, b_kn_swz)?;
 
     let kernel = if uses_tcgen05 {
         build_stage4_blackwell_tcgen05(spec, plan, uses_tma, b_kn_swz, kernel_name, params)

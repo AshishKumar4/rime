@@ -263,28 +263,24 @@ fn emit_recurrence_step_core(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: pool_idx, dim: 0 });
     }
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            if is_pool {
-                GridDimRule::EqArgDim { arg: 0, dim: 1 }
-            } else {
-                GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 1, mul: req.num_heads }
-            },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        if is_pool {
+            GridDimRule::EqArgDim { arg: 0, dim: 1 }
+        } else {
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 1, mul: req.num_heads }
+        },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 fused single-step recurrent decode (GDN/KDA/SSD/GLA, LDG.E.128, optional state-pool fork/checkpoint)".into());
@@ -1087,24 +1083,20 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         allowed_aliases.push(AliasRule { arg_index, ret_index: 3, required: false });
     }
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(416);
     body.push("// Stage 4 reverse state-carry recurrence backward (exact linear & delta-rule + dG + dBeta + dSkip + dH_final)".into());

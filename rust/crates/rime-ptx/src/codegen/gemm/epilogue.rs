@@ -276,27 +276,49 @@ pub fn gemm_kn_b_tma_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Opti
     Some(effective_local_swizzle(req.dtype, box_n, plan.swizzle))
 }
 
-/// Re-derives a certified `2×2` warp-grid `mma.sync` plan (`threads=128`, `cluster=1`, `tmem=0`,
-/// `uses_tma=false`) when `b_kn = true` cannot use native MN-major TMA on a TMA-capable family
-/// (e.g., Hopper FP8/TF32 where `wgmma` has no `trans_b=1`, SM120, or unaligned `N`).
-pub fn derive_kn_mma_fallback_plan(
+/// Single layout-aware GEMM schedule planner shared across dense `rime.gemm`, grouped
+/// `rime.grouped_gmm`, XLA planning, and Python `codegen_plan_gemm_launch`.
+///
+/// Validates `b_kn` against packed FP4/block-scaled layouts, preserves explicit `uses_clc=true`
+/// requirements (never silently downgrading CLC to non-CLC `mma.sync`), and when `b_kn=true`
+/// cannot use native MN-major TMA re-plans through the Lean-proved `derive_gemm_plan` with the
+/// real device's `facts` (`supports_tma = false`, `supports_cta_group_2 = false`) instead of
+/// fabricating another SM's hardware facts.
+pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: super::plan::GemmHardwareFacts,
-) -> Result<GemmLaunchPlan, GemmPlanError> {
-    let fallback_req = GemmPlanRequest {
-        uses_clc: false,
-        ..req
+    b_kn: bool,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    if b_kn
+        && (req.dtype.is_block_scaled_fp4()
+            || matches!(
+                req.scale_mode,
+                super::plan::GemmScaleMode::BlockScaledMxFp8
+                    | super::plan::GemmScaleMode::BlockScaledNvFp4
+            ))
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let plan = super::plan::derive_gemm_plan(req, facts)?;
+    if !b_kn {
+        return Ok((plan, None));
+    }
+    if let Some(b_swz) = gemm_kn_b_tma_swizzle(req, plan) {
+        return Ok((plan, Some(b_swz)));
+    }
+    if req.uses_clc {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    if !plan.uses_tma {
+        return Ok((plan, None));
+    }
+    let no_tma_facts = super::plan::GemmHardwareFacts {
+        supports_tma: false,
+        supports_cta_group_2: false,
+        ..facts
     };
-    let mut mma_facts = super::plan::GemmHardwareFacts::for_sm(TargetSm::Sm89)
-        .map_err(GemmPlanError::Legalize)?;
-    mma_facts.max_smem_bytes = mma_facts.max_smem_bytes.min(facts.max_smem_bytes);
-    mma_facts.multiprocessors = facts.multiprocessors;
-    mma_facts.supports_pdl = facts.supports_pdl;
-    mma_facts.supports_fp8 = facts.supports_fp8;
-    mma_facts.supports_fp4 = facts.supports_fp4;
-    let mut plan = super::plan::derive_gemm_plan(fallback_req, mma_facts)?;
-    plan.family = facts.family;
-    Ok(plan)
+    let fallback_plan = super::plan::derive_gemm_plan(req, no_tma_facts)?;
+    Ok((fallback_plan, None))
 }
 
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /

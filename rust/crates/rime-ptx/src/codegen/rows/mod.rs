@@ -2373,5 +2373,53 @@ mod tests {
                 assert_eq!(got_l[c], f32::NEG_INFINITY, "non-topk must be -inf at col {c}");
             }
         }
+
+        // 4. Frontier `top_k_mask` with `has_keep=true` shortage (`allowed=1 < K=2`),
+        //    `emit_indices=true`, `emit_values=true`, `mask_output=true`: forbidden entry `0`
+        //    (`100.0`) must never be selected or loaded; missing second slot writes `-1` and `-inf`.
+        let fr_short = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 2,
+            emit_indices: true,
+            emit_values: true,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        assert!(!fr_short.module.kernels[0].name.contains("radix"));
+        let fr_res = run_ptx_grid(
+            &fr_short.ptx_text,
+            [1, 1],
+            fr_short.threads_per_block,
+            fr_short.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_keep", ParamVal::Buf(1)),
+                ("p_masked", ParamVal::Buf(2)),
+                ("p_indices", ParamVal::Buf(3)),
+                ("p_values", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(2)),
+            ],
+            vec![
+                f32_bytes(&[100.0, 2.0]),
+                vec![0u8, 1u8],
+                vec![0xFFu8; 2],
+                vec![0u8; 8],
+                vec![0u8; 8],
+            ],
+        );
+        assert_eq!(fr_res.buffers[2], vec![0u8, 1u8]);
+        let got_idx: Vec<i32> = fr_res.buffers[3]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let got_val = read_f32s(&fr_res.buffers[4]);
+        assert_eq!(got_idx, vec![1, -1]);
+        assert_eq!(got_val[0], 2.0);
+        assert_eq!(got_val[1], f32::NEG_INFINITY);
     }
 }

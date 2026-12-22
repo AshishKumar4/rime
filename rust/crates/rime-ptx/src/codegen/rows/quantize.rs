@@ -283,20 +283,16 @@ pub fn emit_block_quantize_ptx_with_facts(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [grid0, grid1, grid2],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [grid0, grid1, grid2],
+    smem_bytes: 0,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let blk_shift = if is_fp4 { 4 } else { 5 };
     let blk_mask = block_sz - 1;
@@ -683,24 +679,20 @@ fn emit_block_quantize_dual_ptx(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
-            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
-            grid2,
-        ],
-        smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
+        grid2,
+    ],
+    smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 single-read dual-orientation [32x32] MXFP8 quantization (padded SMEM, 0 bank conflicts)".into());
@@ -954,20 +946,16 @@ pub fn emit_router_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let mut body = Vec::with_capacity(320);
@@ -1242,20 +1230,16 @@ pub fn emit_gather_row_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+    smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 zero-atomic routed gather kernel".into());

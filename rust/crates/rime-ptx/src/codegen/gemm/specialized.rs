@@ -317,24 +317,20 @@ pub fn emit_syrk_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: tile, mul: 1 },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: tile, mul: 1 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations,
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: tile, mul: 1 },
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: tile, mul: 1 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations,
+    ptx_blake3: [0u8; 32], };
 
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -1315,7 +1311,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: in_mask,
             rank: Some(2),
-            dims: [d_any, eq_k, d_any, d_any],
+            dims: [DimConstraint::Fixed(spec.n_dims[p]), eq_k, d_any, d_any],
             same_dtype_as_arg: Some(0),
         });
         if plan.uses_tma {
@@ -1372,24 +1368,20 @@ pub fn emit_chained_gemm_ptx_with_facts(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: (1 + p) as u8, dim: 0 });
     }
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations,
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations,
+    ptx_blake3: [0u8; 32], };
 
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -2505,24 +2497,20 @@ pub fn emit_batched_gemm_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 2 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 1, dim: 1, div: plan.tile_n, mul: 1 },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: plan.tile_m, mul: 1 },
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations,
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 1, div: plan.tile_n, mul: 1 },
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: plan.tile_m, mul: 1 },
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations,
+    ptx_blake3: [0u8; 32], };
 
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {

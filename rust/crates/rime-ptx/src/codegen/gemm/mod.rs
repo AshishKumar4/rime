@@ -28,7 +28,7 @@ pub use specialized::{
     emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx, emit_chained_gemm_ptx_with_facts,
     emit_syrk_ptx, emit_syrk_ptx_with_facts,
 };
-pub use epilogue::GemmEpilogueScales;
+pub use epilogue::{GemmEpilogueScales, derive_gemm_plan_for_layout};
 pub use grouped::{
     GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_with_facts,
@@ -436,77 +436,73 @@ fn build_gemm_formal_abi(
             Vec::new(),
         )
     };
-    Ok(FormalKernelAbi {
-        param_roles,
-        scalar_rules: vec![
-            ScalarParamRule::Any,
-            ScalarParamRule::Any,
-            ScalarParamRule::Any,
-            ScalarParamRule::EqArgLogicalDiv {
-                arg: 0,
-                dim: 1,
-                div: spec.tile_k,
-            },
-            ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
-        ],
-        tma_expectations,
-        arg_specs: vec![
-            FormalBufferSpec {
-                dtype_mask: in_mask,
-                rank: Some(2),
-                dims: [
-                    DimConstraint::MultipleOf(spec.tile_m),
-                    DimConstraint::LogicalMultipleOf(spec.tile_k),
-                    d_any,
-                    d_any,
-                ],
-                same_dtype_as_arg: None,
-            },
-            FormalBufferSpec {
-                dtype_mask: in_mask,
-                rank: Some(2),
-                dims: [
-                    DimConstraint::MultipleOf(spec.tile_n),
-                    DimConstraint::EqArgDim { arg: 0, dim: 1 },
-                    d_any,
-                    d_any,
-                ],
-                same_dtype_as_arg: Some(0),
-            },
-        ],
-        ret_specs: vec![FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::F32),
+    Ok(FormalKernelAbi { param_roles,
+    scalar_rules: vec![
+        ScalarParamRule::Any,
+        ScalarParamRule::Any,
+        ScalarParamRule::Any,
+        ScalarParamRule::EqArgLogicalDiv {
+            arg: 0,
+            dim: 1,
+            div: spec.tile_k,
+        },
+        ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
+    ],
+    tma_expectations,
+    arg_specs: vec![
+        FormalBufferSpec {
+            dtype_mask: in_mask,
             rank: Some(2),
             dims: [
-                DimConstraint::EqArgDim { arg: 0, dim: 0 },
-                DimConstraint::EqArgDim { arg: 1, dim: 0 },
+                DimConstraint::MultipleOf(spec.tile_m),
+                DimConstraint::LogicalMultipleOf(spec.tile_k),
                 d_any,
                 d_any,
             ],
             same_dtype_as_arg: None,
-        }],
-        allowed_aliases: Vec::new(),
-        required_block: [threads_per_block, 1, 1],
-        required_cluster: [spec.cluster_ctas.max(1), 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim {
-                arg: 1,
-                dim: 0,
-                div: spec.tile_n,
-                mul: plan.cta_group_size,
-            },
-            GridDimRule::CeilDivArgDim {
-                arg: 0,
-                dim: 0,
-                div: spec.tile_m,
-                mul: 1,
-            },
-            GridDimRule::Fixed(1),
+        },
+        FormalBufferSpec {
+            dtype_mask: in_mask,
+            rank: Some(2),
+            dims: [
+                DimConstraint::MultipleOf(spec.tile_n),
+                DimConstraint::EqArgDim { arg: 0, dim: 1 },
+                d_any,
+                d_any,
+            ],
+            same_dtype_as_arg: Some(0),
+        },
+    ],
+    ret_specs: vec![FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::F32),
+        rank: Some(2),
+        dims: [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::EqArgDim { arg: 1, dim: 0 },
+            d_any,
+            d_any,
         ],
-        smem_bytes,
-        subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-        ptx_blake3,
-    })
+        same_dtype_as_arg: None,
+    }], allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads_per_block, 1, 1],
+    required_cluster: [spec.cluster_ctas.max(1), 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim {
+            arg: 1,
+            dim: 0,
+            div: spec.tile_n,
+            mul: plan.cta_group_size,
+        },
+        GridDimRule::CeilDivArgDim {
+            arg: 0,
+            dim: 0,
+            div: spec.tile_m,
+            mul: 1,
+        },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes,
+    subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
+    ptx_blake3, })
 }
 
 /// Emits contiguous swizzle-atom 2D TMA loads for both A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
@@ -6530,6 +6526,208 @@ mod tests {
                     "Dense KN+Bias epilogue scales mismatch at ({r},{c}): got={got} want={want}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn r1_witness_fp4_kn_splitk_zeroed_kn_schedule_and_sw_e4m3_ue8m0_nan_parity() {
+        use crate::codegen::abi::{decode_formal_abi, encode_formal_abi};
+        use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
+        use crate::codegen::gemm::gemv::{SplitKGemvSpec, emit_splitk_gemv_ptx};
+        use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_stage4_gemm_ptx};
+        use crate::codegen::gemm::plan::{
+            GemmEpilogue, GemmHardwareFacts, GemmKernelKind, GemmOutputDType, GemmPlanError,
+            GemmPlanRequest, GemmScaleMode,
+        };
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, read_f32s, run_ptx_grid_3d,
+        };
+
+        let base = base_stage4_req();
+        let b300 = GemmHardwareFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. Packed FP4 KN (`scale_mode=None, b_kn=true`) rejected consistently on sm103a & sm120a.
+        for sm in [TargetSm::Sm103a, TargetSm::Sm120a] {
+            let facts = GemmHardwareFacts::for_sm(sm).unwrap();
+            let req = GemmPlanRequest {
+                dtype: MmaDType::NvFp4,
+                output_dtype: GemmOutputDType::F32,
+                scale_mode: GemmScaleMode::None,
+                m: 128,
+                n: 64,
+                k: 80,
+                uses_pdl: false,
+                ..base
+            };
+            assert_eq!(
+                derive_gemm_plan_for_layout(req, facts, true),
+                Err(GemmPlanError::TileUnsupportedOnFamily)
+            );
+            assert!(
+                emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req,
+                    b_kn: true,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                })
+                .is_err()
+            );
+        }
+
+        // 2. Dense Split-K F32 (`128x128x1024` on sm103a) encodes `zeroed_ret_indices == [0]` on
+        //    its FormalKernelAbi; non-Split-K BF16 output leaves `zeroed_ret_indices` empty.
+        let sk_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            m: 128,
+            n: 128,
+            k: 1024,
+            uses_pdl: false,
+            ..base
+        };
+        let sk_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: sk_req,
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+        })
+        .unwrap();
+        assert_eq!(sk_k.formal_abi.zeroed_ret_indices, vec![0]);
+        let wire = encode_formal_abi(&sk_k.formal_abi).unwrap();
+        assert_eq!(decode_formal_abi(&wire).unwrap().zeroed_ret_indices, vec![0]);
+
+        let bf_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest { output_dtype: GemmOutputDType::Bf16, ..sk_req },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
+        })
+        .unwrap();
+        assert!(bf_k.formal_abi.zeroed_ret_indices.is_empty());
+
+        // 3. Layout-aware KN schedule on unaligned `N=17, K=1024` on sm103a:
+        //    - `uses_clc=true` is rejected instead of silently dropping CLC.
+        //    - `uses_clc=false` derives non-TMA `mma.sync` overwrite (`splits=1, tmem=0, zeroed=[]`).
+        let kn17_clc = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            m: 128,
+            n: 17,
+            k: 1024,
+            uses_clc: true,
+            uses_pdl: false,
+            ..base
+        };
+        assert_eq!(
+            derive_gemm_plan_for_layout(kn17_clc, b300, true),
+            Err(GemmPlanError::TileUnsupportedOnFamily)
+        );
+        assert!(
+            emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: kn17_clc,
+                b_kn: true,
+                epilogue_scales: GemmEpilogueScales::default(),
+            })
+            .is_err()
+        );
+        let kn17_ok = GemmPlanRequest { uses_clc: false, ..kn17_clc };
+        let (kn17_plan, kn17_swz) = derive_gemm_plan_for_layout(kn17_ok, b300, true).unwrap();
+        assert!(kn17_swz.is_none() && !kn17_plan.uses_tma && kn17_plan.splits == 1);
+        assert_eq!(kn17_plan.tmem_columns, 0);
+        let kn17_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: kn17_ok,
+            b_kn: true,
+            epilogue_scales: GemmEpilogueScales::default(),
+        })
+        .unwrap();
+        assert!(!kn17_k.uses_tma && kn17_k.formal_abi.zeroed_ret_indices.is_empty());
+        assert_eq!(kn17_k.smem_bytes, kn17_plan.smem_bytes);
+
+        // 4. Software (`sm_80`) vs hardware (`sm_100a`) E4M3FN & UE8M0 NaN decode parity in SplitKGemv.
+        let (m_v, n_v, k_v) = (1usize, 16usize, 32usize);
+        let x_ones = vec![1.0f32; m_v * k_v];
+        let mut w_bytes = vec![0u8; n_v * k_v];
+        let mut sf_bytes = vec![0x7Fu8; n_v]; // 2^0 = 1.0
+        // Row 0: 0x38 (+1.0), scale 1.0 -> 1.0
+        w_bytes[0] = 0x38;
+        // Row 1: 0x00 (+0.0) and 0x80 (-0.0), scale 1.0 -> 0.0
+        w_bytes[k_v] = 0x00;
+        w_bytes[k_v + 1] = 0x80;
+        // Row 2: 0x7E (+448.0 max finite E4M3FN), scale 1.0 -> 448.0
+        w_bytes[2 * k_v] = 0x7E;
+        // Row 3: 0x7F (+NaN E4M3FN), scale 1.0 -> NaN
+        w_bytes[3 * k_v] = 0x7F;
+        // Row 4: 0xFF (-NaN E4M3FN), scale 1.0 -> NaN
+        w_bytes[4 * k_v] = 0xFF;
+        // Row 5: 0x38 (+1.0), scale 0xFF (UE8M0 NaN) -> NaN
+        w_bytes[5 * k_v] = 0x38;
+        sf_bytes[5] = 0xFF;
+        // Row 6: 0x38 (+1.0), scale 0x00 (UE8M0 2^-127) -> 2^-127
+        w_bytes[6 * k_v] = 0x38;
+        sf_bytes[6] = 0x00;
+        // Row 7: 0x38 (+1.0), scale 0xFE (UE8M0 2^127) -> 2^127
+        w_bytes[7 * k_v] = 0x38;
+        sf_bytes[7] = 0xFE;
+
+        for sm in [TargetSm::Sm80, TargetSm::Sm100a] {
+            let k_gemv = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::SplitKGemv,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                    m: m_v as u32,
+                    n: n_v as u32,
+                    k: k_v as u32,
+                    persistent: false,
+                    uses_pdl: false,
+                    ..base
+                },
+                round_pre_act: false,
+                requested_splits: 1,
+            })
+            .unwrap();
+            if sm == TargetSm::Sm80 {
+                assert!(!k_gemv.ptx_text.contains("cvt.rn.f16x2.e4m3x2"));
+            } else {
+                assert!(k_gemv.ptx_text.contains("cvt.rn.f16x2.e4m3x2"));
+            }
+            let res = run_ptx_grid_3d(
+                &k_gemv.ptx_text,
+                [1, 1, 1],
+                k_gemv.threads_per_block,
+                0,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_wsf", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_m_src", ParamVal::U32(1)),
+                    ("p_m_out", ParamVal::U32(1)),
+                    ("p_n", ParamVal::U32(n_v as u32)),
+                    ("p_k", ParamVal::U32(k_v as u32)),
+                    ("p_groups", ParamVal::U32(1)),
+                ],
+                vec![
+                    bf16_bytes(&x_ones),
+                    w_bytes.clone(),
+                    sf_bytes.clone(),
+                    vec![0u8; n_v * 4],
+                ],
+            );
+            let got = read_f32s(&res.buffers[3]);
+            assert_eq!(got[0], 1.0, "{sm:?} E4M3 0x38");
+            assert_eq!(got[1], 0.0, "{sm:?} E4M3 +/-0");
+            assert_eq!(got[2], 448.0, "{sm:?} E4M3 0x7E");
+            assert!(got[3].is_nan(), "{sm:?} E4M3 0x7F must decode to NaN, got {}", got[3]);
+            assert!(got[4].is_nan(), "{sm:?} E4M3 0xFF must decode to NaN, got {}", got[4]);
+            assert!(got[5].is_nan(), "{sm:?} UE8M0 0xFF must decode to NaN, got {}", got[5]);
+            assert_eq!(got[6], f32::from_bits(0x0040_0000), "{sm:?} UE8M0 0x00");
+            assert_eq!(got[7], f32::from_bits(0x7F00_0000), "{sm:?} UE8M0 0xFE");
         }
     }
 }

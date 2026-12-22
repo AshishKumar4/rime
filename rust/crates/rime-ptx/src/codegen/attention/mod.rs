@@ -778,20 +778,16 @@ fn build_attention_formal_abi(
         }
     }
 
-    Ok(FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        tma_expectations,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [threads_per_block, 1, 1],
-        required_cluster,
-        grid_rules,
-        smem_bytes,
-        subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-        ptx_blake3,
-    })
+    Ok(FormalKernelAbi { param_roles,
+    scalar_rules,
+    tma_expectations,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads_per_block, 1, 1],
+    required_cluster,
+    grid_rules,
+    smem_bytes,
+    subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
+    ptx_blake3, })
 }
 
 pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {

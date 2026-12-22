@@ -40,6 +40,10 @@ pub(crate) struct PlanCursor<'a> {
 }
 
 impl<'a> PlanCursor<'a> {
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     pub(crate) fn new(
         bytes: &'a [u8],
         expected_magic: &[u8; 4],
@@ -900,12 +904,18 @@ impl EmittedStage4Kernel {
             .map(|k| k.name.clone())
             .filter(|n| !n.is_empty())
             .ok_or_else(|| format!("{family_label} emitter returned empty PTX module"))?;
+        let zeroed_output_indices = generated
+            .formal_abi
+            .zeroed_ret_indices
+            .iter()
+            .map(|&i| u32::from(i))
+            .collect();
         Ok(Self {
             entry_symbol,
             ptx_version: generated.module.ptx_version,
             ptx_text: generated.ptx_text,
             formal_abi: generated.formal_abi,
-            zeroed_output_indices: Vec::new(),
+            zeroed_output_indices,
         })
     }
 }

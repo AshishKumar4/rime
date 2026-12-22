@@ -113,7 +113,8 @@ fn emit_v4_dot_acc(
 }
 
 /// Decodes one unsigned/signed E4M3FN byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`
-/// without branches or memory tables (portable across `sm_80`..`sm_120a`).
+/// without branches or memory tables (portable across `sm_80`..`sm_120a`), mapping `0x7F`/`0xFF`
+/// to canonical quiet NaN (`0x7FC0_0000`) to match hardware `cvt.rn.f16x2.e4m3x2`.
 fn emit_e4m3_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) {
     body.push(format!("and.b32 %r_nsgn, {byte_u32}, 0x80;"));
     body.push("shl.b32 %r_nsgn, %r_nsgn, 24;".into());
@@ -130,14 +131,20 @@ fn emit_e4m3_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) 
     body.push("setp.eq.u32 %p_n0, %r_nexp, 0;".into());
     body.push("selp.u32 %r_nbits, %r_tmp, %r_nbits, %p_n0;".into());
     body.push("or.b32 %r_nbits, %r_nbits, %r_nsgn;".into());
+    body.push(format!("and.b32 %r_tmp, {byte_u32}, 0x7f;"));
+    body.push("setp.eq.u32 %p_n0, %r_tmp, 0x7f;".into());
+    body.push("selp.u32 %r_nbits, 0x7fc00000, %r_nbits, %p_n0;".into());
     body.push(format!("mov.b32 {dst_f32}, %r_nbits;"));
 }
 
-/// Decodes one OCP MXFP8 UE8M0 scale byte in `byte_u32` (`0..=254`) into exact FP32 `dst_f32`.
+/// Decodes one OCP MXFP8 UE8M0 scale byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`,
+/// mapping `0xFF` to canonical quiet NaN (`0x7FC0_0000`) to match hardware UE8M0 semantics.
 fn emit_ue8m0_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) {
     body.push(format!("setp.eq.u32 %p_n0, {byte_u32}, 0;"));
     body.push(format!("shl.b32 %r_nbits, {byte_u32}, 23;"));
     body.push("selp.u32 %r_nbits, 0x00400000, %r_nbits, %p_n0;".into());
+    body.push(format!("setp.eq.u32 %p_n0, {byte_u32}, 255;"));
+    body.push("selp.u32 %r_nbits, 0x7fc00000, %r_nbits, %p_n0;".into());
     body.push(format!("mov.b32 {dst_f32}, %r_nbits;"));
 }
 
@@ -546,24 +553,20 @@ pub fn emit_splitk_gemv_ptx_with_facts(
     }
 
     let grid_n_div = if paired { block_n * 2 } else { block_n };
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 },
-            GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
-            GridDimRule::Fixed(splits),
-        ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: m_out_arg, dim: 0 },
+        GridDimRule::CeilDivArgDim { arg: 1, dim: w_n_dim, div: grid_n_div, mul: 1 },
+        GridDimRule::Fixed(splits),
+    ],
+    smem_bytes: 0,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(288);
     body.push("// Stage 4 Skinny-M / Routed-Vector Split-K GEMV (LDG.E.128, 2 warps, 0 SMEM, 0 spills)".into());
@@ -1296,24 +1299,20 @@ pub fn emit_splitk_gemv_merge_ptx_with_facts(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: b_arg, dim: 0 });
     }
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: out_n_dim_idx, div: threads, mul: 1 },
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: out_n_dim_idx, div: threads, mul: 1 },
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: 0,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(144);
     if req.uses_pdl {

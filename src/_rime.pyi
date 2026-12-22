@@ -2187,6 +2187,7 @@ class GeneratedKernelDict(TypedDict):
     uses_tma: bool
     param_signature: list[str]
     abi_spec: bytes
+    zeroed_ret_indices: list[int]
     required_block: tuple[int, int, int]
     required_cluster: tuple[int, int, int]
     ptx_text: str
@@ -2377,6 +2378,12 @@ def codegen_emit_block_quantize_ptx(
     format: str = "mxfp8",
     transpose: bool = False,
     tiled_scales: bool = False,
+    dual_orientation: bool = False,
+    tiled_scales_col: bool = False,
+    batched: bool = False,
+    has_live: bool = False,
+    rounded_to: str | None = None,
+    dynamic_tensor_scale: bool = False,
     fused_gated_swiglu: bool = False,
     keep_activation: bool = False,
     accurate: bool = False,
@@ -2402,6 +2409,7 @@ def codegen_emit_gather_row_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 128,
     row_width_hint: int = 2560,
+    out_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_plan_gemm_launch(
     target_sm: str,
@@ -2426,6 +2434,7 @@ def codegen_plan_gemm_launch(
     requested_tile_n: int = 0,
     requested_tile_k: int = 0,
     requested_stages: int = 0,
+    b_layout: str = "nk",
 ) -> dict[str, object]: ...
 def codegen_emit_stage4_gemm_ptx(
     target_sm: str,
@@ -2447,6 +2456,11 @@ def codegen_emit_stage4_gemm_ptx(
     requested_tile_n: int = 0,
     requested_tile_k: int = 0,
     requested_stages: int = 0,
+    b_layout: str = "nk",
+    has_a_tensor_scale: bool = False,
+    has_b_tensor_scale: bool = False,
+    has_b_column_scales: bool = False,
+    has_out_tensor_scale_buf: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_gmm_ptx(
     target_sm: str,
@@ -2462,6 +2476,10 @@ def codegen_emit_grouped_gmm_ptx(
     accumulate: bool = False,
     uses_pdl: bool = False,
     accurate: bool = False,
+    b_layout: str = "nk",
+    has_a_tensor_scale: bool = False,
+    has_b_tensor_scale: bool = False,
+    has_b_column_scales: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_grouped_tgmm_ptx(
     target_sm: str,
@@ -2486,6 +2504,7 @@ def codegen_emit_splitk_gemv_ptx(
     io_dtype: str = "bf16",
     output_dtype: str = "bf16",
     epilogue: str = "plain",
+    scale_mode: str = "none",
     groups: int = 1,
     routed: bool = False,
     merge: bool = False,
@@ -2506,6 +2525,7 @@ def codegen_emit_linear_ce_ptx(
     has_bias: bool = False,
     round_logits: bool = False,
     emit_best: bool = False,
+    keep_oob_logsumexp: bool = False,
     merge: bool = False,
     uses_pdl: bool = False,
     accurate: bool = False,
@@ -2563,6 +2583,7 @@ def codegen_emit_flash_decode_ptx(
     direct: bool = False,
     io_dtype: str = "bf16",
     page_size: int = 0,
+    kv_head_major_pages: bool = False,
     mask: str = "causal",
     window_size: int = 0,
     softcap: bool = False,
@@ -2693,6 +2714,8 @@ def codegen_emit_top_k_mask_ptx(
     io_dtype: str = "bf16",
     emit_indices: bool = False,
     emit_values: bool = False,
+    has_keep: bool = False,
+    mask_output: bool = False,
     uses_pdl: bool = False,
     threads_per_block: int = 0,
 ) -> GeneratedKernelDict: ...

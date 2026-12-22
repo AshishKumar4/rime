@@ -429,33 +429,29 @@ fn emit_flash_decode_core(
         ScalarParamRule::Any,
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim {
-                arg: 0,
-                dim: 0,
-                div: 1,
-                mul: req.num_kv_heads,
-            },
-            GridDimRule::Fixed(plan.kv_splits),
-            if plan.uses_tensor_core {
-                GridDimRule::Fixed(1)
-            } else {
-                GridDimRule::EqArgDim { arg: 0, dim: 1 }
-            },
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim {
+            arg: 0,
+            dim: 0,
+            div: 1,
+            mul: req.num_kv_heads,
+        },
+        GridDimRule::Fixed(plan.kv_splits),
+        if plan.uses_tensor_core {
+            GridDimRule::Fixed(1)
+        } else {
+            GridDimRule::EqArgDim { arg: 0, dim: 1 }
+        },
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let kernel = if plan.uses_tensor_core {
         build_tc_gqa_decode_kernel(spec, plan, kernel_name, params, is_direct)
@@ -2070,64 +2066,60 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         PtxParam { name: "p_bh".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         PtxParam { name: "p_seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
     ];
-    let mut formal_abi = FormalKernelAbi {
-        param_roles: vec![
-            FormalParamRole::DeviceArg(0),
-            FormalParamRole::DeviceArg(1),
-            FormalParamRole::DeviceRet(0),
-            FormalParamRole::DeviceRet(1),
-            FormalParamRole::ScalarU32,
-            FormalParamRole::ScalarU32,
-        ],
-        scalar_rules: vec![
-            ScalarParamRule::Any,
-            ScalarParamRule::Any,
-            ScalarParamRule::Any,
-            ScalarParamRule::Any,
-            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-            ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        ],
-        arg_specs: vec![
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(4),
-                dims: [d_any, d_any, DimConstraint::Fixed(splits), DimConstraint::Fixed(dv)],
-                same_dtype_as_arg: None,
-            },
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(3),
-                dims: [eq_bh, eq_sq, DimConstraint::Fixed(splits), d_any],
-                same_dtype_as_arg: None,
-            },
-        ],
-        ret_specs: vec![
-            FormalBufferSpec {
-                dtype_mask: io_mask,
-                rank: Some(3),
-                dims: [eq_bh, eq_sq, eq_dv, d_any],
-                same_dtype_as_arg: None,
-            },
-            FormalBufferSpec {
-                dtype_mask: f32_mask,
-                rank: Some(2),
-                dims: [eq_bh, eq_sq, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-        ],
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::EqArgDim { arg: 0, dim: 1 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles: vec![
+        FormalParamRole::DeviceArg(0),
+        FormalParamRole::DeviceArg(1),
+        FormalParamRole::DeviceRet(0),
+        FormalParamRole::DeviceRet(1),
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+    ],
+    scalar_rules: vec![
+        ScalarParamRule::Any,
+        ScalarParamRule::Any,
+        ScalarParamRule::Any,
+        ScalarParamRule::Any,
+        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+    ],
+    arg_specs: vec![
+        FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(4),
+            dims: [d_any, d_any, DimConstraint::Fixed(splits), DimConstraint::Fixed(dv)],
+            same_dtype_as_arg: None,
+        },
+        FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(3),
+            dims: [eq_bh, eq_sq, DimConstraint::Fixed(splits), d_any],
+            same_dtype_as_arg: None,
+        },
+    ],
+    ret_specs: vec![
+        FormalBufferSpec {
+            dtype_mask: io_mask,
+            rank: Some(3),
+            dims: [eq_bh, eq_sq, eq_dv, d_any],
+            same_dtype_as_arg: None,
+        },
+        FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(2),
+            dims: [eq_bh, eq_sq, d_any, d_any],
+            same_dtype_as_arg: None,
+        },
+    ], allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::EqArgDim { arg: 0, dim: 1 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 deterministic LDG.E.128 FlashDecoding Split-KV LSE merge".into());

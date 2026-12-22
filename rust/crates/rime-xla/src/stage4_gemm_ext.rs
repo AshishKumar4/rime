@@ -25,6 +25,10 @@ use crate::stage4_bridge::{
     mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype,
     wire_dtype_to_mma_dtype,
 };
+use crate::stage4_gemm::{
+    effective_gemm_facts, epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8,
+    output_dtype_to_u8,
+};
 use crate::wire::{CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -131,8 +135,14 @@ pub fn parse_hook_ops(raw: &str) -> Result<Vec<GemmHookOp>, String> {
     Ok(ops)
 }
 
-fn encode_hook_ops(out: &mut Vec<u8>, ops: &[GemmHookOp]) {
-    out.extend_from_slice(&(ops.len() as u16).to_le_bytes());
+fn encode_hook_ops(out: &mut Vec<u8>, ops: &[GemmHookOp]) -> Result<(), XlaError> {
+    let count = u16::try_from(ops.len()).map_err(|_| {
+        XlaError::Wire(format!(
+            "GemmHookOp count {} exceeds u16 wire limit",
+            ops.len()
+        ))
+    })?;
+    out.extend_from_slice(&count.to_le_bytes());
     for op in ops {
         match *op {
             GemmHookOp::ScaleConst { scale_bits } => {
@@ -181,6 +191,7 @@ fn encode_hook_ops(out: &mut Vec<u8>, ops: &[GemmHookOp]) {
             }
         }
     }
+    Ok(())
 }
 
 fn decode_hook_ops(cur: &mut PlanCursor<'_>) -> Result<Vec<GemmHookOp>, XlaError> {
@@ -236,58 +247,6 @@ fn decode_hook_ops(cur: &mut PlanCursor<'_>) -> Result<Vec<GemmHookOp>, XlaError
     Ok(ops)
 }
 
-fn output_dtype_to_u8(dt: GemmOutputDType) -> u8 {
-    match dt {
-        GemmOutputDType::F32 => 0,
-        GemmOutputDType::Bf16 => 1,
-        GemmOutputDType::F16 => 2,
-        GemmOutputDType::F8E4M3 => 3,
-        GemmOutputDType::MxFp8 => 4,
-        GemmOutputDType::NvFp4 => 5,
-    }
-}
-
-fn output_dtype_from_u8(v: u8) -> Result<GemmOutputDType, XlaError> {
-    match v {
-        0 => Ok(GemmOutputDType::F32),
-        1 => Ok(GemmOutputDType::Bf16),
-        2 => Ok(GemmOutputDType::F16),
-        3 => Ok(GemmOutputDType::F8E4M3),
-        4 => Ok(GemmOutputDType::MxFp8),
-        5 => Ok(GemmOutputDType::NvFp4),
-        other => Err(XlaError::Wire(format!("unknown GemmOutputDType tag {other}"))),
-    }
-}
-
-fn epilogue_to_u8(ep: GemmEpilogue) -> u8 {
-    match ep {
-        GemmEpilogue::Plain => 0,
-        GemmEpilogue::Bias => 1,
-        GemmEpilogue::ResidualAdd => 2,
-        GemmEpilogue::BiasResidualAdd => 3,
-        GemmEpilogue::Silu => 4,
-        GemmEpilogue::Gelu => 5,
-        GemmEpilogue::ReluSq => 6,
-        GemmEpilogue::SwigluPacked => 7,
-        GemmEpilogue::GegluPacked => 8,
-    }
-}
-
-fn epilogue_from_u8(v: u8) -> Result<GemmEpilogue, XlaError> {
-    match v {
-        0 => Ok(GemmEpilogue::Plain),
-        1 => Ok(GemmEpilogue::Bias),
-        2 => Ok(GemmEpilogue::ResidualAdd),
-        3 => Ok(GemmEpilogue::BiasResidualAdd),
-        4 => Ok(GemmEpilogue::Silu),
-        5 => Ok(GemmEpilogue::Gelu),
-        6 => Ok(GemmEpilogue::ReluSq),
-        7 => Ok(GemmEpilogue::SwigluPacked),
-        8 => Ok(GemmEpilogue::GegluPacked),
-        other => Err(XlaError::Wire(format!("unknown GemmEpilogue tag {other}"))),
-    }
-}
-
 fn wire_dtype_to_output_dtype(dt: Dtype) -> Option<GemmOutputDType> {
     match dt {
         Dtype::F32 => Some(GemmOutputDType::F32),
@@ -296,18 +255,6 @@ fn wire_dtype_to_output_dtype(dt: Dtype) -> Option<GemmOutputDType> {
         Dtype::F8E4M3Fn => Some(GemmOutputDType::F8E4M3),
         _ => None,
     }
-}
-
-fn effective_facts(target_sm: TargetSm, max_smem: u32, sm_count: u32) -> Result<GemmHardwareFacts, String> {
-    let mut facts = GemmHardwareFacts::for_sm(target_sm)
-        .map_err(|err| format!("unsupported GEMM target {target_sm}: {err:?}"))?;
-    if max_smem > 0 {
-        facts.max_smem_bytes = facts.max_smem_bytes.min(max_smem);
-    }
-    if sm_count > 0 {
-        facts.multiprocessors = sm_count.clamp(1, 4096);
-    }
-    Ok(facts)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,7 +324,7 @@ impl Stage4GemmExtPlan {
     }
 
     fn emit_kernel(&self) -> Result<EmittedStage4Kernel, String> {
-        let facts = effective_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
+        let facts = effective_gemm_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let generated = match &self.kind {
             Stage4GemmExtKind::HookEpilogue {
                 ops,
@@ -488,7 +435,8 @@ impl Stage4GemmExtPlan {
         EmittedStage4Kernel::from_generated(generated, self.composite_name())
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        self.validate().map_err(XlaError::Wire)?;
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(MAGIC_STAGE4_GEMM_EXT_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
@@ -509,7 +457,7 @@ impl Stage4GemmExtPlan {
                 out.push(io_dtype_to_u8(*cotangent_dtype));
                 out.push(*num_sides);
                 out.push(u8::from(*accurate));
-                encode_hook_ops(&mut out, ops);
+                encode_hook_ops(&mut out, ops)?;
             }
             Stage4GemmExtKind::HookEpilogueVjp {
                 ops,
@@ -523,7 +471,7 @@ impl Stage4GemmExtPlan {
                 out.push(io_dtype_to_u8(*cotangent_dtype));
                 out.push(*num_sides);
                 out.push(u8::from(*accurate));
-                encode_hook_ops(&mut out, ops);
+                encode_hook_ops(&mut out, ops)?;
             }
             Stage4GemmExtKind::Syrk {
                 dtype,
@@ -584,7 +532,7 @@ impl Stage4GemmExtPlan {
                 out.push(u8::from(*accurate));
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
@@ -720,6 +668,9 @@ impl Stage4GemmExtPlan {
                 }
                 if !(2..=3).contains(num_outputs) || *m == 0 || *k == 0 || n_dims[0] == 0 {
                     return Err("ChainedGemm dimensions or num_outputs invalid".into());
+                }
+                if *num_outputs == 2 && n_dims[2] != 0 {
+                    return Err("ChainedGemm unused n_dims[2] must be 0 when num_outputs == 2".into());
                 }
                 for &np in &n_dims[..usize::from(*num_outputs)] {
                     if np == 0 || np > n_dims[0] {
@@ -1079,7 +1030,7 @@ pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOut
     } else {
         Vec::new()
     };
-    let backend_config = plan.encode();
+    let backend_config = plan.encode()?;
     finalize_stage4_plan(
         req,
         target_sm,
@@ -1111,4 +1062,118 @@ pub fn compile_stage4_gemm_ext_kernel(
         plan.uses_pdl,
         plan.composite_name(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::compile_kernel;
+    use crate::plan::plan_region;
+    use crate::wire::{
+        CompileKernelRequest, Dtype, TargetInfo, TensorInfo,
+    };
+
+    fn b300_target() -> TargetInfo {
+        TargetInfo {
+            cc_major: 10,
+            cc_minor: 3,
+            is_arch_accelerated: true,
+            smem_per_block_optin: 232_448,
+            sm_count: 148,
+            max_cluster_size: 8,
+        }
+    }
+
+    fn tensor(dtype: Dtype, dims: &[u64], has_layout: bool) -> TensorInfo {
+        let minor_to_major = if has_layout {
+            (0..dims.len() as i64).rev().collect()
+        } else {
+            Vec::new()
+        };
+        TensorInfo {
+            dtype,
+            dims: dims.to_vec(),
+            minor_to_major,
+        }
+    }
+
+    #[test]
+    fn rxe4_chained_gemm_pins_per_weight_width_and_validates_unused_n_dim() {
+        let b300 = b300_target();
+        let req = RegionPlanRequest {
+            composite_name: COMPOSITE_CHAINED_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[64, 64], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[64, 64], false),
+            ],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(plan_res) = plan_region(&req).unwrap() else {
+            panic!("expected 2-output ChainedGemm accepted");
+        };
+        let dec = Stage4GemmExtPlan::decode(&plan_res.backend_config).unwrap();
+        assert_eq!(dec.encode().unwrap(), plan_res.backend_config);
+
+        // Compile with matching W1 [64, 64] succeeds.
+        let ok = compile_kernel(&CompileKernelRequest {
+            backend_config: plan_res.backend_config.clone(),
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        });
+        assert!(ok.is_ok(), "matching chained GEMM compile must succeed: {ok:?}");
+
+        // Compile with wider W1 [128, 64] / result1 [64, 128] MUST be rejected by FormalKernelAbi
+        // because W_p dim 0 is pinned to Fixed(n_dims[p]) (no silent truncation beyond W0's grid!).
+        let bad_w1 = compile_kernel(&CompileKernelRequest {
+            backend_config: plan_res.backend_config.clone(),
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[128, 64], true),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 128], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        });
+        assert!(
+            bad_w1.is_err(),
+            "ChainedGemm must reject W1 wider than planned n_dims[1]"
+        );
+
+        // Unused n_dims[2] != 0 for num_outputs == 2 is rejected symmetrically by encode() & decode().
+        let mut bad_n2 = dec;
+        if let Stage4GemmExtKind::ChainedGemm { ref mut n_dims, .. } = bad_n2.kind {
+            n_dims[2] = 64;
+        }
+        assert!(bad_n2.encode().is_err());
+        let mut raw = plan_res.backend_config;
+        // ChainedGemm tail layout: n_dims[2] (4 bytes) + has_bias (1 byte) -> offset len - 5.
+        let pos = raw.len() - 5;
+        raw[pos..pos + 4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(Stage4GemmExtPlan::decode(&raw).is_err());
+    }
 }

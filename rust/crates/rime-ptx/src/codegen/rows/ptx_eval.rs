@@ -159,6 +159,15 @@ pub enum ParamVal {
         box_cols: u32,
         elem_bytes: u32,
     },
+    Tma3d {
+        buf: usize,
+        batches: u32,
+        rows: u32,
+        cols: u32,
+        box_rows: u32,
+        box_cols: u32,
+        elem_bytes: u32,
+    },
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -223,6 +232,7 @@ pub struct EvalResult {
 #[derive(Debug, Clone, Copy)]
 struct Tma2dDesc {
     buf: usize,
+    batches: u32,
     rows: u32,
     cols: u32,
     box_rows: u32,
@@ -661,6 +671,31 @@ fn run_ptx_grid_3d_with_opts(
                     handle,
                     Tma2dDesc {
                         buf,
+                        batches: 1,
+                        rows,
+                        cols,
+                        box_rows,
+                        box_cols,
+                        elem_bytes,
+                    },
+                );
+                handle
+            }
+            ParamVal::Tma3d {
+                buf,
+                batches,
+                rows,
+                cols,
+                box_rows,
+                box_cols,
+                elem_bytes,
+            } => {
+                let handle = TMA_BASE + (idx as u64) * 64;
+                tma_maps.insert(
+                    handle,
+                    Tma2dDesc {
+                        buf,
+                        batches,
                         rows,
                         cols,
                         box_rows,
@@ -1325,7 +1360,10 @@ fn exec_scalar(
             mb.pending_arrivals -= 1;
             mb.maybe_complete(smem);
         }
-        _ if op.starts_with("cp.async.bulk.tensor.2d.") => {
+        _ if op.starts_with("cp.async.bulk.tensor.2d.")
+            || op.starts_with("cp.async.bulk.tensor.3d.") =>
+        {
+            let is_3d = op.starts_with("cp.async.bulk.tensor.3d.");
             let dst = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let inner = strip_brackets(&a[1]);
             let parts = split_top_level_args(inner);
@@ -1333,6 +1371,11 @@ fn exec_scalar(
             let coords = strip_braces(&parts[1]);
             let k_coord = st.get(&coords[0], t, cx, cy, nx) as u32;
             let row_coord = st.get(&coords[1], t, cx, cy, nx) as u32;
+            let batch_coord = if is_3d {
+                st.get(&coords[2], t, cx, cy, nx) as u32
+            } else {
+                0
+            };
             let bar = eval_mem_addr(&a[2], st, t, cx, cy, nx) as u32;
             let desc = *tma_maps
                 .get(&tmap_handle)
@@ -1342,15 +1385,18 @@ fn exec_scalar(
             let total_bytes = (desc.box_rows as usize) * box_row_bytes;
             let mut tile = vec![0u8; total_bytes];
             let g_base = gmem.addr_of(desc.buf);
-            for r in 0..(desc.box_rows as usize) {
-                let gr = (row_coord as usize) + r;
-                if gr < (desc.rows as usize) {
-                    for c in 0..(desc.box_cols as usize) {
-                        let gc = (k_coord as usize) + c;
-                        if gc < (desc.cols as usize) {
-                            let off = (gr * (desc.cols as usize) + gc) * eb;
-                            let bytes = gmem.read(g_base + off as u64, eb);
-                            tile[r * box_row_bytes + c * eb..][..eb].copy_from_slice(bytes);
+            if batch_coord < desc.batches {
+                let batch_off = (batch_coord as usize) * (desc.rows as usize) * (desc.cols as usize);
+                for r in 0..(desc.box_rows as usize) {
+                    let gr = (row_coord as usize) + r;
+                    if gr < (desc.rows as usize) {
+                        for c in 0..(desc.box_cols as usize) {
+                            let gc = (k_coord as usize) + c;
+                            if gc < (desc.cols as usize) {
+                                let off = (batch_off + gr * (desc.cols as usize) + gc) * eb;
+                                let bytes = gmem.read(g_base + off as u64, eb);
+                                tile[r * box_row_bytes + c * eb..][..eb].copy_from_slice(bytes);
+                            }
                         }
                     }
                 }
@@ -1407,6 +1453,8 @@ fn exec_scalar(
                 let decode_scale = |byte: u8| -> f32 {
                     if is_ue8m0 {
                         if byte == 0xFF { f32::NAN } else { f32::from_bits((byte as u32) << 23) }
+                    } else if (byte & 0x7F) == 0x7F {
+                        f32::NAN
                     } else {
                         let exp = (byte >> 3) & 0xF;
                         let man = byte & 0x7;

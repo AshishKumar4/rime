@@ -130,24 +130,20 @@ pub fn emit_top_k_mask_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 4 high-occupancy streaming Top-K logit mask kernel".into());
@@ -219,15 +215,12 @@ pub fn emit_top_k_mask_ptx_with_facts(
     if spec.has_keep {
         body.push("cvt.u64.u32 %rd_off, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_off;".into());
         body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
-        body.push("mov.u32 %r_key, 0; @!%p_keep bra L_KEY_RDY;".into());
+        body.push("@!%p_keep bra L_SCAN_NEXT;".into());
     }
     body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb};"));
     body.push("add.u64 %rd_ptr, %rd_in_row, %rd_off;".into());
     emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
     emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
-    if spec.has_keep {
-        body.push("L_KEY_RDY:".into());
-    }
     body.push("@!%p_has_prev bra L_ELIG_OK;".into());
     body.push("setp.lt.u32 %p_elig, %r_key, %r_prev_key;".into());
     body.push("setp.eq.u32 %p_eq, %r_key, %r_prev_key;".into());
@@ -285,9 +278,13 @@ pub fn emit_top_k_mask_ptx_with_facts(
         body.push("st.global.u32 [%rd_ptr], %r_best;".into());
     }
     if spec.emit_values {
+        body.push("mov.f32 %f_v, 0fff800000;".into());
+        body.push("setp.eq.u32 %p_gt, %r_best, 0xffffffff;".into());
+        body.push("@%p_gt bra L_VAL_PAD;".into());
         body.push(format!("mul.wide.u32 %rd_off, %r_best, {eb};"));
         body.push("add.u64 %rd_ptr, %rd_in_row, %rd_off;".into());
         emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+        body.push("L_VAL_PAD:".into());
         body.push(format!("mul.wide.u32 %rd_off, %r_row, {top_k};"));
         body.push("cvt.u64.u32 %rd_ptr, %r_k;".into());
         body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
@@ -324,6 +321,8 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push("setp.eq.u32 %p_eq, %r_key, %r_prev_key;".into());
     body.push("setp.le.u32 %p_lti, %r_c, %r_prev_idx;".into());
     body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
+    body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
+    body.push("setp.eq.u32 %p_eq, %r_prev_idx, 0xffffffff;".into());
     body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
     if spec.has_keep {
         body.push("and.pred %p_gt, %p_gt, %p_keep;".into());
@@ -466,24 +465,20 @@ fn emit_top_k_mask_radix_ptx(
         same_dtype_as_arg: if spec.mask_output { None } else { Some(0) },
     }];
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(420);
     body.push("// Stage 4 O(V) 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot tie cutoff".into());
@@ -887,30 +882,26 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDimClamped {
-                arg: 0,
-                dim: 1,
-                div: tile_elems,
-                mul: 1,
-                max: 65_535,
-            },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::CeilDivArgDimClamped {
+            arg: 0,
+            dim: 1,
+            div: tile_elems,
+            mul: 1,
+            max: 65_535,
+        },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());

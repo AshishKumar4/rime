@@ -9,7 +9,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
     GEMV_MAX_SPLITS, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmHardwareFacts,
     GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec,
-    SplitKGemvSpec, Stage4GemmSpec, derive_gemm_plan, emit_grouped_gmm_ptx_with_facts,
+    SplitKGemvSpec, Stage4GemmSpec, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx_with_facts,
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
     emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts,
@@ -79,7 +79,7 @@ fn kind_from_u8(v: u8) -> Result<GemmKernelKind, XlaError> {
     }
 }
 
-fn output_dtype_to_u8(dt: GemmOutputDType) -> u8 {
+pub(crate) fn output_dtype_to_u8(dt: GemmOutputDType) -> u8 {
     match dt {
         GemmOutputDType::F32 => 0,
         GemmOutputDType::Bf16 => 1,
@@ -90,7 +90,7 @@ fn output_dtype_to_u8(dt: GemmOutputDType) -> u8 {
     }
 }
 
-fn output_dtype_from_u8(v: u8) -> Result<GemmOutputDType, XlaError> {
+pub(crate) fn output_dtype_from_u8(v: u8) -> Result<GemmOutputDType, XlaError> {
     match v {
         0 => Ok(GemmOutputDType::F32),
         1 => Ok(GemmOutputDType::Bf16),
@@ -104,7 +104,7 @@ fn output_dtype_from_u8(v: u8) -> Result<GemmOutputDType, XlaError> {
     }
 }
 
-fn epilogue_to_u8(ep: GemmEpilogue) -> u8 {
+pub(crate) fn epilogue_to_u8(ep: GemmEpilogue) -> u8 {
     match ep {
         GemmEpilogue::Plain => 0,
         GemmEpilogue::Bias => 1,
@@ -118,7 +118,7 @@ fn epilogue_to_u8(ep: GemmEpilogue) -> u8 {
     }
 }
 
-fn epilogue_from_u8(v: u8) -> Result<GemmEpilogue, XlaError> {
+pub(crate) fn epilogue_from_u8(v: u8) -> Result<GemmEpilogue, XlaError> {
     match v {
         0 => Ok(GemmEpilogue::Plain),
         1 => Ok(GemmEpilogue::Bias),
@@ -268,7 +268,7 @@ fn validate_out_tensor_scale(
     }
 }
 
-fn effective_gemm_facts(
+pub(crate) fn effective_gemm_facts(
     target_sm: TargetSm,
     max_smem_bytes: u32,
     sm_count: u32,
@@ -328,13 +328,14 @@ impl Stage4GemmPlan {
                     return Err("dense GEMM requires groups == 1 and gather_mode == None".into());
                 }
                 if self.b_kn
-                    && matches!(
-                        self.req.scale_mode,
-                        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-                    )
+                    && (self.req.dtype.is_block_scaled_fp4()
+                        || matches!(
+                            self.req.scale_mode,
+                            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+                        ))
                 {
                     return Err(
-                        "b_layout=kn does not support block-scaled MXFP8/NVFP4 inputs (use K-minor B[N, K])"
+                        "b_layout=kn does not support packed FP4 or block-scaled MXFP8/NVFP4 inputs (use K-minor B[N, K])"
                             .into(),
                     );
                 }
@@ -366,6 +367,9 @@ impl Stage4GemmPlan {
                         "GroupedTgmm requires plain epilogue, default b_layout=nk, and no epilogue scales"
                             .into(),
                     );
+                }
+                if self.b_kn && self.req.dtype.is_block_scaled_fp4() {
+                    return Err("b_layout=kn does not support packed FP4 inputs".into());
                 }
                 if self.round_pre_act
                     || self.requested_splits != 0
@@ -584,20 +588,11 @@ impl Stage4GemmPlan {
             ),
         };
         let generated = res.map_err(|err| format!("{err:?}"))?;
-        let mut emitted = EmittedStage4Kernel::from_generated(generated, self.composite_name())?;
-        if matches!(self.req.kind, GemmKernelKind::Dense)
-            && let Ok(plan) = derive_gemm_plan(self.req, facts)
-            && plan.splits > 1
-            && matches!(self.req.output_dtype, GemmOutputDType::F32)
-            && matches!(self.req.epilogue, GemmEpilogue::Plain)
-            && !self.req.accumulate
-        {
-            emitted.zeroed_output_indices.push(0);
-        }
-        Ok(emitted)
+        EmittedStage4Kernel::from_generated(generated, self.composite_name())
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
+        self.validate_kind_fields().map_err(XlaError::Wire)?;
         let mut out = Vec::with_capacity(104);
         out.extend_from_slice(MAGIC_STAGE4_GEMM_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
@@ -631,8 +626,6 @@ impl Stage4GemmPlan {
         }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
-        out.push(u8::from(self.b_kn));
-        out.push(self.epilogue_scales.to_mask());
         match self.req.kind {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
                 out.push(io_dtype_to_u8(self.io_dtype));
@@ -642,11 +635,15 @@ impl Stage4GemmPlan {
             GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
                 out.push(u8::from(self.round_logits));
                 out.push(u8::from(self.emit_best));
-                out.push(u8::from(self.keep_oob_logsumexp));
             }
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {}
         }
-        out
+        if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp {
+            out.push(u8::from(self.b_kn));
+            out.push(self.epilogue_scales.to_mask());
+            out.push(u8::from(self.keep_oob_logsumexp));
+        }
+        Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
@@ -681,33 +678,43 @@ impl Stage4GemmPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
-        let b_kn = cur.read_bool()?;
-        let scale_mask = cur.read_u8()?;
-        let epilogue_scales = GemmEpilogueScales::from_mask(scale_mask).ok_or_else(|| {
-            XlaError::Wire(format!("unknown Stage4GemmPlan epilogue_scales mask {scale_mask:#x}"))
-        })?;
-        let (io_dtype, round_pre_act, requested_splits, round_logits, emit_best, keep_oob_logsumexp) =
-            match kind {
-                GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
-                    io_dtype_from_u8(cur.read_u8()?)?,
-                    cur.read_bool()?,
-                    cur.read_u32()?,
-                    false,
-                    false,
-                    false,
-                ),
-                GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
-                    ReductionIoDType::F32,
-                    false,
-                    0,
-                    cur.read_bool()?,
-                    cur.read_bool()?,
-                    cur.read_bool()?,
-                ),
-                GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
-                    (ReductionIoDType::F32, false, 0, false, false, false)
-                }
-            };
+        let (io_dtype, round_pre_act, requested_splits, round_logits, emit_best) = match kind {
+            GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
+                io_dtype_from_u8(cur.read_u8()?)?,
+                cur.read_bool()?,
+                cur.read_u32()?,
+                false,
+                false,
+            ),
+            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
+                ReductionIoDType::F32,
+                false,
+                0,
+                cur.read_bool()?,
+                cur.read_bool()?,
+            ),
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+                (ReductionIoDType::F32, false, 0, false, false)
+            }
+        };
+        let (b_kn, epilogue_scales, keep_oob_logsumexp) = if cur.remaining() > 0 {
+            let b_kn = cur.read_bool()?;
+            let scale_mask = cur.read_u8()?;
+            let epilogue_scales = GemmEpilogueScales::from_mask(scale_mask).ok_or_else(|| {
+                XlaError::Wire(format!(
+                    "unknown Stage4GemmPlan epilogue_scales mask {scale_mask:#x}"
+                ))
+            })?;
+            let keep_oob_logsumexp = cur.read_bool()?;
+            if !b_kn && !epilogue_scales.any() && !keep_oob_logsumexp {
+                return Err(XlaError::Wire(
+                    "non-canonical all-default Stage4GemmPlan extension trailer".into(),
+                ));
+            }
+            (b_kn, epilogue_scales, keep_oob_logsumexp)
+        } else {
+            (false, GemmEpilogueScales::default(), false)
+        };
         cur.finish()?;
         let plan = Self {
             target_sm,
@@ -1584,7 +1591,7 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    let backend_config = plan.encode();
+    let backend_config = plan.encode()?;
     finalize_stage4_plan(
         req,
         target_sm,
@@ -2016,7 +2023,8 @@ mod tests {
         assert_eq!(
             Stage4GemmPlan::decode(&gemv1_plan.backend_config)
                 .unwrap()
-                .encode(),
+                .encode()
+                .unwrap(),
             gemv1_plan.backend_config
         );
 
@@ -2051,7 +2059,8 @@ mod tests {
         assert_eq!(
             Stage4GemmPlan::decode(&merge_plan.backend_config)
                 .unwrap()
-                .encode(),
+                .encode()
+                .unwrap(),
             merge_plan.backend_config
         );
 
@@ -2084,7 +2093,8 @@ mod tests {
         assert_eq!(
             Stage4GemmPlan::decode(&lce_plan.backend_config)
                 .unwrap()
-                .encode(),
+                .encode()
+                .unwrap(),
             lce_plan.backend_config
         );
 
@@ -2118,7 +2128,8 @@ mod tests {
         assert_eq!(
             Stage4GemmPlan::decode(&lce_m_plan.backend_config)
                 .unwrap()
-                .encode(),
+                .encode()
+                .unwrap(),
             lce_m_plan.backend_config
         );
 
@@ -2296,7 +2307,7 @@ mod tests {
         assert_ne!(lce_acc_plan.backend_config, lce_plan.backend_config);
         let decoded_lce_acc = Stage4GemmPlan::decode(&lce_acc_plan.backend_config).unwrap();
         assert!(decoded_lce_acc.req.accurate);
-        assert_eq!(decoded_lce_acc.encode(), lce_acc_plan.backend_config);
+        assert_eq!(decoded_lce_acc.encode().unwrap(), lce_acc_plan.backend_config);
         let CompiledKernelPayload::Ptx(ref lce_acc_ptx) = lce_acc.payload else {
             panic!("expected PTX payload for accurate LinearCe");
         };
@@ -2329,7 +2340,7 @@ mod tests {
         assert!(lce_m_acc.entry_symbol.contains("_acc"));
         let decoded_lce_m_acc = Stage4GemmPlan::decode(&lce_m_acc_plan.backend_config).unwrap();
         assert!(decoded_lce_m_acc.req.accurate);
-        assert_eq!(decoded_lce_m_acc.encode(), lce_m_acc_plan.backend_config);
+        assert_eq!(decoded_lce_m_acc.encode().unwrap(), lce_m_acc_plan.backend_config);
         let CompiledKernelPayload::Ptx(ref lce_m_acc_ptx) = lce_m_acc.payload else {
             panic!("expected PTX payload for accurate LinearCeMerge");
         };
@@ -2341,17 +2352,17 @@ mod tests {
         let decoded_merge = Stage4GemmPlan::decode(&merge_plan.backend_config).unwrap();
         let mut bad_tm = decoded_merge.clone();
         bad_tm.req.requested_tile_m = 64;
-        assert!(Stage4GemmPlan::decode(&bad_tm.encode()).is_err());
+        assert!(bad_tm.encode().is_err());
 
         let mut bad_stages = decoded_merge;
         bad_stages.req.requested_stages = 3;
-        assert!(Stage4GemmPlan::decode(&bad_stages.encode()).is_err());
+        assert!(bad_stages.encode().is_err());
 
         let mut bad_lce_merge_bias = Stage4GemmPlan::decode(&lce_m_plan.backend_config).unwrap();
         bad_lce_merge_bias.req.epilogue = GemmEpilogue::Bias;
-        assert!(Stage4GemmPlan::decode(&bad_lce_merge_bias.encode()).is_err());
+        assert!(bad_lce_merge_bias.encode().is_err());
 
-        // `keep_oob_logsumexp=true` accepted on LinearCeMerge, rejected on LinearCe forward.
+        // `keep_oob_logsumexp=true` accepted on LinearCeMerge, rejected on LinearCe forward & Dense.
         let (lce_oob_plan, lce_oob) = plan_and_compile(
             COMPOSITE_LINEAR_CE_MERGE,
             b300,
@@ -2377,10 +2388,18 @@ mod tests {
         assert!(lce_oob.entry_symbol.contains("_oob_lse"));
         let dec_oob = Stage4GemmPlan::decode(&lce_oob_plan.backend_config).unwrap();
         assert!(dec_oob.keep_oob_logsumexp);
-        assert_eq!(dec_oob.encode(), lce_oob_plan.backend_config);
+        assert_eq!(dec_oob.encode().unwrap(), lce_oob_plan.backend_config);
         let mut bad_lce_fwd_oob = Stage4GemmPlan::decode(&lce_plan.backend_config).unwrap();
         bad_lce_fwd_oob.keep_oob_logsumexp = true;
-        assert!(Stage4GemmPlan::decode(&bad_lce_fwd_oob.encode()).is_err());
+        assert!(bad_lce_fwd_oob.encode().is_err());
+        // Raw-wire rejection: v0.1.4 dense blob with keep_oob_logsumexp=1 trailer fails decode.
+        let mut raw_lce_fwd_oob = lce_plan.backend_config.clone();
+        raw_lce_fwd_oob.extend_from_slice(&[0u8, 0u8, 1u8]);
+        assert!(Stage4GemmPlan::decode(&raw_lce_fwd_oob).is_err());
+        // Non-canonical all-zero 3-byte trailer fails decode.
+        let mut raw_zero_trailer = lce_plan.backend_config.clone();
+        raw_zero_trailer.extend_from_slice(&[0u8, 0u8, 0u8]);
+        assert!(Stage4GemmPlan::decode(&raw_zero_trailer).is_err());
 
         // `b_layout="kn"` (zero-copy N-minor `B[K, N]` / `W[G, K, N]`) on `rime.gemm` and
         // `rime.grouped_gmm`, including wire round-trip and negative rejections.
@@ -2399,7 +2418,93 @@ mod tests {
         assert_eq!(kn_comp.tma_descriptors.len(), 2);
         let dec_kn = Stage4GemmPlan::decode(&kn_plan.backend_config).unwrap();
         assert!(dec_kn.b_kn && dec_kn.req.n == 256 && dec_kn.req.k == 1024);
-        assert_eq!(dec_kn.encode(), kn_plan.backend_config);
+        assert_eq!(dec_kn.encode().unwrap(), kn_plan.backend_config);
+
+        // v0.1.4 wire compatibility: default `b_kn=false`, `epilogue_scales=0`, `keep_oob=false`
+        // omits the 3-byte trailer cleanly (exact v0.1.4 byte length).
+        let (dense_v4_plan, _) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[512, 1024], false),
+                tensor(Dtype::Bf16, &[256, 1024], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[512, 256], false)],
+            Vec::new(),
+            false,
+        );
+        assert_eq!(kn_plan.backend_config.len(), dense_v4_plan.backend_config.len() + 3);
+        let mut bad_dense_oob = Stage4GemmPlan::decode(&dense_v4_plan.backend_config).unwrap();
+        bad_dense_oob.keep_oob_logsumexp = true;
+        assert!(bad_dense_oob.encode().is_err());
+
+        // Dense Split-K F32 (`128x128x1024` on B300) populates `zeroed_output_indices == [0]`
+        // directly from `FormalKernelAbi::zeroed_ret_indices`.
+        let (_, splitk_comp) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 1024], false),
+            ],
+            vec![tensor(Dtype::F32, &[128, 128], false)],
+            Vec::new(),
+            false,
+        );
+        assert_eq!(splitk_comp.zeroed_output_indices, vec![0]);
+
+        // Unaligned KN (`N=17`, `K=1024` on B300): `uses_clc=true` MUST be declined (never silently
+        // downgraded), while `uses_clc=false` falls back to `mma.sync` overwrite with zeroed=[].
+        let bad_kn_clc = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[1024, 17], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[128, 17], false)],
+            attrs: vec![
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("uses_clc".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_kn_clc).unwrap(), PlanOutcome::Declined(_)));
+        let (_, kn17_comp) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[1024, 17], false),
+            ],
+            vec![tensor(Dtype::F32, &[128, 17], false)],
+            vec![("b_layout".into(), AttrValue::Str("kn".into()))],
+            false,
+        );
+        assert!(kn17_comp.tma_descriptors.is_empty());
+        assert!(kn17_comp.zeroed_output_indices.is_empty());
+
+        // Packed FP4 KN (`input_dtype="nvfp4", scale_mode="none", b_layout="kn"`) is declined.
+        let bad_fp4_kn = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::U8, &[128, 40], false),
+                tensor(Dtype::U8, &[40, 64], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[128, 64], false)],
+            attrs: vec![
+                ("input_dtype".into(), AttrValue::Str("nvfp4".into())),
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(plan_region(&bad_fp4_kn).unwrap(), PlanOutcome::Declined(_)));
+        let mut bad_fp4_kn_plan = dec_kn.clone();
+        bad_fp4_kn_plan.req.dtype = MmaDType::NvFp4;
+        assert!(bad_fp4_kn_plan.encode().is_err());
 
         let (gmm_kn_plan, gmm_kn_comp) = plan_and_compile(
             COMPOSITE_GROUPED_GMM,
@@ -2420,7 +2525,7 @@ mod tests {
         assert_eq!(gmm_kn_comp.tma_descriptors.len(), 2);
         let dec_gkn = Stage4GemmPlan::decode(&gmm_kn_plan.backend_config).unwrap();
         assert!(dec_gkn.b_kn && dec_gkn.req.n == 256 && dec_gkn.req.k == 512);
-        assert_eq!(dec_gkn.encode(), gmm_kn_plan.backend_config);
+        assert_eq!(dec_gkn.encode().unwrap(), gmm_kn_plan.backend_config);
 
         // Reject invalid `b_layout`, block-scaled `b_layout=kn`, and `b_kn` on non-GEMM/GMM wire.
         let bad_layout = build_gemm_plan(
@@ -2443,11 +2548,11 @@ mod tests {
 
         let mut bad_bs_kn = dec_kn.clone();
         bad_bs_kn.req.scale_mode = GemmScaleMode::BlockScaledMxFp8;
-        assert!(Stage4GemmPlan::decode(&bad_bs_kn.encode()).is_err());
+        assert!(bad_bs_kn.encode().is_err());
 
         let mut bad_lce_kn = Stage4GemmPlan::decode(&lce_plan.backend_config).unwrap();
         bad_lce_kn.b_kn = true;
-        assert!(Stage4GemmPlan::decode(&bad_lce_kn.encode()).is_err());
+        assert!(bad_lce_kn.encode().is_err());
 
         // Traced device-buffer epilogue scales (`has_a_tensor_scale`, `has_b_tensor_scale`,
         // `has_b_column_scales`, `has_out_tensor_scale_buf`) on NVFP4-output `rime.gemm` + `rime.grouped_gmm`.
@@ -2480,12 +2585,12 @@ mod tests {
         let dec_sc = Stage4GemmPlan::decode(&sc_plan.backend_config).unwrap();
         assert_eq!(dec_sc.epilogue_scales.to_mask(), 0x0F);
         assert!(dec_sc.out_tensor_scale_bits.is_none());
-        assert_eq!(dec_sc.encode(), sc_plan.backend_config);
+        assert_eq!(dec_sc.encode().unwrap(), sc_plan.backend_config);
 
         // Mutually exclusive `out_tensor_scale` static attr + `has_out_tensor_scale_buf=true` rejected.
         let mut bad_both = dec_sc.clone();
         bad_both.out_tensor_scale_bits = Some(0.5f32.to_bits());
-        assert!(Stage4GemmPlan::decode(&bad_both.encode()).is_err());
+        assert!(bad_both.encode().is_err());
 
         // Grouped `gmm` with `b_layout="kn"` + traced device scales `[1], [1], [G, N]`.
         let (gsc_plan, gsc_comp) = plan_and_compile(
@@ -2512,6 +2617,6 @@ mod tests {
         assert!(gsc_comp.entry_symbol.contains("_kn_sc7"));
         let dec_gsc = Stage4GemmPlan::decode(&gsc_plan.backend_config).unwrap();
         assert_eq!(dec_gsc.epilogue_scales.to_mask(), 0x07);
-        assert_eq!(dec_gsc.encode(), gsc_plan.backend_config);
+        assert_eq!(dec_gsc.encode().unwrap(), gsc_plan.backend_config);
     }
 }

@@ -315,7 +315,6 @@ impl Stage4AttentionPlan {
         out.extend_from_slice(&self.head_dim.to_le_bytes());
         out.extend_from_slice(&self.value_dim.to_le_bytes());
         out.extend_from_slice(&self.page_size.to_le_bytes());
-        out.push(u8::from(self.kv_head_major_pages));
         out.push(mask_tag);
         out.extend_from_slice(&window_size.to_le_bytes());
         out.push(u8::from(self.softcap));
@@ -335,6 +334,9 @@ impl Stage4AttentionPlan {
         }
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
+        if self.kv_head_major_pages {
+            out.push(1);
+        }
         Ok(out)
     }
 
@@ -353,7 +355,6 @@ impl Stage4AttentionPlan {
         let head_dim = cur.read_u32()?;
         let value_dim = cur.read_u32()?;
         let page_size = cur.read_u32()?;
-        let kv_head_major_pages = cur.read_bool()?;
         let mask_tag = cur.read_u8()?;
         let window_size = cur.read_u32()?;
         let mask = attention_mask_from_wire(mask_tag, window_size)?;
@@ -372,6 +373,17 @@ impl Stage4AttentionPlan {
         };
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
+        let kv_head_major_pages = if cur.remaining() > 0 {
+            let v = cur.read_bool()?;
+            if !v {
+                return Err(XlaError::Wire(
+                    "non-canonical Stage4AttentionPlan kv_head_major_pages=false trailer".into(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
         cur.finish()?;
         let plan = Self {
             target_sm,
@@ -1323,6 +1335,15 @@ mod tests {
         let dec_hm = Stage4AttentionPlan::decode(&hm_plan.backend_config).unwrap();
         assert!(dec_hm.kv_head_major_pages);
         assert_eq!(dec_hm.encode().unwrap(), hm_plan.backend_config);
+        // v0.1.4 wire compatibility: removing the trailing `1` decodes with kv_head_major_pages=false;
+        // appending a non-canonical trailing `0` byte fails decode.
+        let v4_bytes = &hm_plan.backend_config[..hm_plan.backend_config.len() - 1];
+        let dec_v4 = Stage4AttentionPlan::decode(v4_bytes).unwrap();
+        assert!(!dec_v4.kv_head_major_pages);
+        assert_eq!(dec_v4.encode().unwrap(), v4_bytes);
+        let mut bad_zero_tail = v4_bytes.to_vec();
+        bad_zero_tail.push(0);
+        assert!(Stage4AttentionPlan::decode(&bad_zero_tail).is_err());
         let mut bad_hm = dec_hm;
         bad_hm.page_size = 0;
         assert!(bad_hm.encode().is_err());

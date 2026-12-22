@@ -26,12 +26,12 @@ use crate::codegen::abi::{
     verify_ptx_header_matches_abi,
 };
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, TileRowSource, derive_kn_mma_fallback_plan,
+    GemmEpilogueScales, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_elem_f32, emit_epilogue_load_f32, emit_epilogue_store_f32,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_stage_kn_b_tile_to_smem,
     emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
-    format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, gemm_kn_b_tma_swizzle,
+    format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major,
     legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::hooks::emit_gelu_f32;
@@ -419,24 +419,20 @@ fn build_gmm_abi_and_params(
         ScalarParamRule::EqArgDim { arg: if has_gather { 3 } else { 0 }, dim: 0 },
     ]);
 
-    let abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [plan.cluster_ctas, 1, 1],
-        grid_rules: [
-            GridDimRule::Fixed(plan.active_ctas),
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations,
-        ptx_blake3: [0u8; 32],
-    };
+    let abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [plan.cluster_ctas, 1, 1],
+    grid_rules: [
+        GridDimRule::Fixed(plan.active_ctas),
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations,
+    ptx_blake3: [0u8; 32], };
     Ok((params, abi))
 }
 
@@ -2178,15 +2174,7 @@ pub fn emit_grouped_gmm_ptx_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let mut plan: GemmLaunchPlan = derive_gemm_plan(spec.req, facts)?;
-    let b_kn_swz = if spec.b_kn {
-        gemm_kn_b_tma_swizzle(spec.req, plan)
-    } else {
-        None
-    };
-    if spec.b_kn && b_kn_swz.is_none() && plan.uses_tma {
-        plan = derive_kn_mma_fallback_plan(spec.req, facts)?;
-    }
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
@@ -3479,24 +3467,20 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [plan.cluster_ctas, 1, 1],
-        grid_rules: [
-            GridDimRule::Fixed(plan.active_ctas),
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [plan.cluster_ctas, 1, 1],
+    grid_rules: [
+        GridDimRule::Fixed(plan.active_ctas),
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let kernel = match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {

@@ -788,6 +788,9 @@ pub fn count() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(not(miri))]
@@ -795,11 +798,7 @@ mod tests {
     #[cfg(not(miri))]
     use rime_facts::TargetSm;
     #[cfg(not(miri))]
-    use std::sync::{Barrier, Mutex};
-
-    /// Serializes tests that mutate the process-global persistent cache directory.
-    #[cfg(not(miri))]
-    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::Barrier;
 
     #[test]
     fn schedule_ref_roundtrips_and_detects_tamper() {

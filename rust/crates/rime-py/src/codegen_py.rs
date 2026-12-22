@@ -25,7 +25,7 @@ use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
     GemmHardwareFacts, GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    derive_gemm_plan, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
+    derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
     emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
     emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
@@ -109,6 +109,7 @@ fn kernel_to_py<'py>(py: Python<'py>, k: &GeneratedKernel) -> PyResult<Bound<'py
     d.set_item("uses_tma", k.uses_tma)?;
     d.set_item("param_signature", param_sig)?;
     d.set_item("abi_spec", PyBytes::new(py, &abi_bytes))?;
+    d.set_item("zeroed_ret_indices", k.formal_abi.zeroed_ret_indices.clone())?;
     d.set_item(
         "required_block",
         (
@@ -1357,6 +1358,7 @@ fn codegen_emit_router_ptx<'py>(
     uses_pdl=false,
     threads_per_block=128,
     row_width_hint=2560,
+    out_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_gather_row_ptx<'py>(
@@ -1370,6 +1372,7 @@ fn codegen_emit_gather_row_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    out_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let gk = match kind {
         "gather_sum" => GatherRowKind::GatherSum,
@@ -1377,10 +1380,17 @@ fn codegen_emit_gather_row_ptx<'py>(
         other => return Err(val_err(format!("unknown GatherRowKind {other:?}"))),
     };
     let io_dt = parse_io_dtype(io_dtype)?;
+    let out_dt = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => match gk {
+            GatherRowKind::GatherDot => ReductionIoDType::F32,
+            GatherRowKind::GatherSum => io_dt,
+        },
+    };
     let spec = GatherRowSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io_dt,
-        out_dtype: io_dt,
+        out_dtype: out_dt,
         kind: gk,
         routes,
         has_weights,
@@ -1486,6 +1496,7 @@ fn build_gemm_plan_request(
     requested_tile_n=0,
     requested_tile_k=0,
     requested_stages=0,
+    b_layout="nk",
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -1511,7 +1522,17 @@ fn codegen_plan_gemm_launch<'py>(
     requested_tile_n: u32,
     requested_tile_k: u32,
     requested_stages: u32,
+    b_layout: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let b_kn = match b_layout {
+        "nk" => false,
+        "kn" => true,
+        other => {
+            return Err(val_err(format!(
+                "unsupported b_layout {other:?} (expected 'nk' or 'kn')"
+            )));
+        }
+    };
     let sm = parse_target_sm(target_sm)?;
     let facts = GemmHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let req = build_gemm_plan_request(
@@ -1536,7 +1557,10 @@ fn codegen_plan_gemm_launch<'py>(
         requested_tile_k,
         requested_stages,
     )?;
-    let plan = derive_gemm_plan(req, facts)
+    if b_kn && !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
+        return Err(val_err("b_layout='kn' is only supported for dense and grouped_gmm"));
+    }
+    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
@@ -1823,6 +1847,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     io_dtype="bf16",
     output_dtype="bf16",
     epilogue="plain",
+    scale_mode="none",
     groups=1,
     routed=false,
     merge=false,
@@ -1843,6 +1868,7 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     io_dtype: &str,
     output_dtype: &str,
     epilogue: &str,
+    scale_mode: &str,
     groups: u32,
     routed: bool,
     merge: bool,
@@ -1854,16 +1880,17 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     requested_splits: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
+    let req_dtype = match io {
+        ReductionIoDType::Bf16 => "bf16",
+        ReductionIoDType::F16 => "f16",
+        ReductionIoDType::F32 => "tf32",
+    };
     let req = build_gemm_plan_request(
         if merge { "gemv_merge" } else { "gemv" },
-        match io {
-            ReductionIoDType::Bf16 => "bf16",
-            ReductionIoDType::F16 => "f16",
-            ReductionIoDType::F32 => "tf32",
-        },
+        req_dtype,
         output_dtype,
         epilogue,
-        "none",
+        scale_mode,
         if routed { "rows" } else { "none" },
         m,
         n,

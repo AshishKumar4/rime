@@ -1641,6 +1641,20 @@ pub(crate) fn emit_smem_ld_addr(
     body.push(format!("add.u32 {dst_reg}, {dst_reg}, {base_reg};"));
 }
 
+/// Physical TMA inner coordinate extent (in TMA tensor-map elements) for `logical_elems` of
+/// `dtype`: packed sub-byte FP4 (`Uint8` TMA) packs 2 nibbles per byte, halving physical coords.
+#[inline]
+pub const fn tma_physical_inner_elems(
+    dtype: crate::codegen::ir::MmaDType,
+    logical_elems: u32,
+) -> u32 {
+    if dtype.is_block_scaled_fp4() {
+        logical_elems / 2
+    } else {
+        logical_elems
+    }
+}
+
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor.3d` loads covering `inner_elems` elements
 /// across `rows` rows starting at optional runtime column register `col_base_reg`.
 #[allow(clippy::too_many_arguments)]
@@ -1661,7 +1675,7 @@ pub(crate) fn emit_tma_3d_atoms_offset(
     let row_bytes = dtype.checked_tile_bytes(inner_elems).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, inner_elems);
     let num_atoms = row_bytes.checked_div(atom_bytes).unwrap_or(1);
-    let atom_elems = inner_elems / num_atoms.max(1);
+    let atom_elems = tma_physical_inner_elems(dtype, inner_elems) / num_atoms.max(1);
     let atom_tile_bytes = rows * atom_bytes;
     let outer_box = crate::codegen::recurrence::plan::tma_outer_box_dim(rows).max(1);
     let outer_subtiles = rows.checked_div(outer_box).unwrap_or(1).max(1);
