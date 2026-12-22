@@ -994,6 +994,60 @@ fn a_step_runs_on_other_arguments_each_time() {
     driver.assert_no_misuse();
 }
 
+/// Loops in loops use what each run gives them, and a loop after them has a plan of its own.
+#[test]
+fn loops_run_on_other_arguments_each_time() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let floats = |stream: &mut Stream, value: f32| {
+        gpu.from_host(stream, BufferDType::F32, &[4], &[value; 4])
+            .unwrap()
+    };
+    let (kept, last) = (floats(&mut stream, 7.0), floats(&mut stream, 0.0));
+    let mut step = Step::new();
+    let [from, to] = [(); 2].map(|()| step.argument(BufferDType::F32, &[4]).unwrap());
+    let [own, end] = [&kept, &last].map(|tensor| step.tensor(tensor));
+    let through = |step: &mut Step, from, to, count: usize| {
+        let mut at = from;
+        for _ in 0..count {
+            let next = step.workspace(BufferDType::F32, &[4])?;
+            step.copy(at, next)?;
+            at = next;
+        }
+        step.copy(at, to)
+    };
+    step.repeat(3, |step| step.repeat(2, |step| through(step, from, to, 1)))
+        .unwrap();
+    step.repeat(2, |step| through(step, own, end, 3)).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+
+    let mut runs = Vec::new();
+    for value in [1.0, 2.0, 3.0] {
+        let (from, to) = (floats(&mut stream, value), floats(&mut stream, 0.0));
+        stream.replay_with(&mut graph, &[&from, &to]).unwrap();
+        runs.push((value, from, to));
+    }
+    for (value, from, to) in &runs {
+        for tensor in [from, to] {
+            assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [*value; 4]);
+        }
+    }
+    assert_eq!(last.to_host::<f32>(&mut stream).unwrap(), [7.0; 4]);
+    // The two copies in the innermost loop that use them, for each run that moved them.
+    let lines = driver.journal().iter();
+    assert_eq!(
+        lines.filter(|line| line.starts_with("set-node ")).count(),
+        4
+    );
+
+    // What a loop in a loop writes is written by the step.
+    let (_, from, _) = &runs[0];
+    let refused = stream.replay_with(&mut graph, &[from, from]);
+    assert!(matches!(refused, Err(RuntimeError::Buffers(_))));
+    driver.assert_no_misuse();
+}
+
 #[test]
 fn a_replay_refuses_arguments_that_do_not_fit() {
     let mut driver = Driver::take();
@@ -1087,13 +1141,10 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     let mut stream = gpu.stream().unwrap();
     let mut step = Step::new();
     let given = step.argument(BufferDType::U32, &[1]).unwrap();
-    let kept = step.workspace(BufferDType::U32, &[1]).unwrap();
-    let refused = step.repeat(2, |step| step.copy(given, kept));
-    assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
     let refused = step.repeat_while(given, |_| Ok(()));
     assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
     let refused = step.repeat(2, |step| step.argument(BufferDType::U32, &[1]).map(drop));
-    assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
+    assert!(matches!(refused, Err(RuntimeError::ArgumentOfLoop)));
     step.zero(given).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let one = gpu

@@ -208,8 +208,13 @@ pub(crate) fn copy_node(
 /// "The modifications only affect future launches of hGraphExec. Already enqueued or running launches of
 /// hGraphExec are not affected by this call."
 ///
+/// Of a node in the body of a loop, cuda.h does not say that this may be done: only that the node is one "from the
+/// graph from which graphExec was instantiated", and that `cuGraphExecUpdate` changes such nodes. XLA does it, with the
+/// executable of the outermost graph (`CudaCommandBuffer::graph_exec` in its `cuda_command_buffer.cc`), and
+/// `tests/numerics.rs` checks it on a device.
+///
 /// # Safety
-/// `executable` must have been made of a live graph that `node` is of, not in a loop, and no other thread may use
+/// `executable` must have been made of a live graph that `node` is of, in a loop or not, and no other thread may use
 /// either meanwhile. The graph's context must be current. `params` must be valid parameters of the node's type,
 /// which differ from what it was made with only in addresses of the same context, or for a kernel in anything but
 /// the kernel.
