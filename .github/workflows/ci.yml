@@ -24,7 +24,7 @@ on:
       job:
         description: "Run one job while iterating (a merge needs a run of all)"
         type: choice
-        options: ["all", "rust", "verus", "miri", "lean"]
+        options: ["all", "rust", "verus", "miri", "kani", "lean"]
         default: "all"
   workflow_call:
     inputs:
@@ -383,6 +383,37 @@ jobs:
           set -euo pipefail
           sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-ffi -p rime-xla --locked
           MIRIFLAGS="-Zmiri-disable-isolation" sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-fs --locked
+
+  kani:
+    name: Kani harnesses (${{ matrix.crate }})
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'kani' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        crate: [rime-facts, rime-canon, rime-algebra, rime-schedule, rime-ptx, rime-xla, rime-ffi]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Kani and Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/kani
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rime-kani-
+
+      - name: Run every harness of ${{ matrix.crate }}
+        run: sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} --locked -j --output-format=terse
 
   lean:
     name: Aeneas Lean 4 proofs & audit
