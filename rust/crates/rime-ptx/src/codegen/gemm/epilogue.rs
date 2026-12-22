@@ -506,53 +506,66 @@ pub(crate) fn emit_stage_block_scales_to_smem(
 
     // 2. B-scale 512 B panels at `[dst_smem + 512 * (1 + chunk) .. +512]`.
     let b_seg = local_n / 2;
-    for chunk in 0..sfb_chunks {
-        let panel_off = (1 + chunk) * 512;
-        for pass in 0..2u32 {
-            if pass == 0 {
-                body.push("mov.u32 %r_sf_q, %r_sf_wbit;".into());
-            } else {
-                body.push("add.u32 %r_sf_q, %r_sf_wbit, 2;".into());
-            }
-            // `col_panel = chunk * 4 + q`, logical column = `col_panel * 32 + %r_lane`.
-            body.push("shl.b32 %r_tmp, %r_sf_q, 5;".into());
-            body.push("add.u32 %r_tmp, %r_tmp, %r_lane;".into());
-            if chunk > 0 {
-                body.push(format!("add.u32 %r_tmp, %r_tmp, {};", chunk * 128));
-            }
-            if is_swiglu {
-                body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
-                body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_sf_col;"));
-                body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
-                body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
-                body.push("setp.ne.u32 %p_sfb_ok, %r_tmp, 0;".into());
-                body.push("add.u32 %r_tmp, %r_sf_col, %r_ldo;".into());
-                body.push("selp.u32 %r_sf_col, %r_tmp, %r_sf_col, %p_sfb_ok;".into());
-            } else {
-                body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_tmp;"));
-            }
-            body.push(format!("setp.lt.u32 %p_sfb_ok, %r_sf_col, {b_lim_reg};"));
-            emit_load_block_scale_word(
-                body,
-                sfb_ptr_reg,
-                "%r_sf_col",
-                "%p_sfb_ok",
-                kblk_reg,
-                kblks_reg,
-                kblk_bounds,
-                n_bytes,
-                fast_u32_scales,
-                input_tiled_scales,
-                unit_byte,
-                "%r_sfb0",
-                &format!("ssb_{tag}_{chunk}_{pass}"),
-            );
-            body.push("shl.b32 %r_sf_dst, %r_sf_q, 2;".into());
-            body.push("add.u32 %r_sf_dst, %r_sf_dst, %r_sf_r16;".into());
-            body.push(format!("add.u32 %r_sf_dst, %r_sf_dst, {panel_off};"));
-            body.push(format!("add.u32 %r_sf_dst, {dst_smem_reg}, %r_sf_dst;"));
-            body.push("st.shared.b32 [%r_sf_dst], %r_sfb0;".into());
+    if sfb_chunks > 1 {
+        body.push("mov.u32 %r_sf_ch, 0;".into());
+        body.push(format!("L_SFB_CH_{tag}:"));
+    }
+    for pass in 0..2u32 {
+        if pass == 0 {
+            body.push("mov.u32 %r_sf_q, %r_sf_wbit;".into());
+        } else {
+            body.push("add.u32 %r_sf_q, %r_sf_wbit, 2;".into());
         }
+        // `col_panel = chunk * 4 + q`, logical column = `col_panel * 32 + %r_lane`.
+        body.push("shl.b32 %r_tmp, %r_sf_q, 5;".into());
+        body.push("add.u32 %r_tmp, %r_tmp, %r_lane;".into());
+        if sfb_chunks > 1 {
+            body.push("shl.b32 %r_sf_row, %r_sf_ch, 7;".into());
+            body.push("add.u32 %r_tmp, %r_tmp, %r_sf_row;".into());
+        }
+        if is_swiglu {
+            body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
+            body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_sf_col;"));
+            body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
+            body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+            body.push("setp.ne.u32 %p_sfb_ok, %r_tmp, 0;".into());
+            body.push("add.u32 %r_tmp, %r_sf_col, %r_ldo;".into());
+            body.push("selp.u32 %r_sf_col, %r_tmp, %r_sf_col, %p_sfb_ok;".into());
+        } else {
+            body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_tmp;"));
+        }
+        body.push(format!("setp.lt.u32 %p_sfb_ok, %r_sf_col, {b_lim_reg};"));
+        emit_load_block_scale_word(
+            body,
+            sfb_ptr_reg,
+            "%r_sf_col",
+            "%p_sfb_ok",
+            kblk_reg,
+            kblks_reg,
+            kblk_bounds,
+            n_bytes,
+            fast_u32_scales,
+            input_tiled_scales,
+            unit_byte,
+            "%r_sfb0",
+            &format!("ssb_{tag}_{pass}"),
+        );
+        body.push("shl.b32 %r_sf_dst, %r_sf_q, 2;".into());
+        body.push("add.u32 %r_sf_dst, %r_sf_dst, %r_sf_r16;".into());
+        if sfb_chunks > 1 {
+            body.push("add.u32 %r_sf_row, %r_sf_ch, 1;".into());
+            body.push("shl.b32 %r_sf_row, %r_sf_row, 9;".into());
+            body.push("add.u32 %r_sf_dst, %r_sf_dst, %r_sf_row;".into());
+        } else {
+            body.push("add.u32 %r_sf_dst, %r_sf_dst, 512;".into());
+        }
+        body.push(format!("add.u32 %r_sf_dst, {dst_smem_reg}, %r_sf_dst;"));
+        body.push("st.shared.b32 [%r_sf_dst], %r_sfb0;".into());
+    }
+    if sfb_chunks > 1 {
+        body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
+        body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {sfb_chunks};"));
+        body.push(format!("@%p_v bra L_SFB_CH_{tag};"));
     }
 }
 

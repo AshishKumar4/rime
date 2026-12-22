@@ -1705,16 +1705,23 @@ fn build_ws_tcgen05_kernel(
     // Issue pipelined `tcgen05.cp` for every 512 B block-scale panel staged by warps 6..7.
     if is_block_scaled_in {
         let total_panels = sf_slots * (1 + sfb_chunks);
-        for p in 0..total_panels {
-            let smem_off = a_bytes + b_bytes + p * 512;
-            let tmem_off = plan.tile_n + p * 4;
-            body.push(format!("add.u32 %r_da, %r_sbase, {smem_off};"));
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
-            body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {tmem_off};"));
-            body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
+        body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
+        body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {};", plan.tile_n));
+        if total_panels > 1 {
+            body.push("mov.u32 %r_sf_ch, 0;".into());
+            body.push("L_MMA_CP:".into());
+        }
+        body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
+        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+        body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
+        body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
+        if total_panels > 1 {
+            body.push("add.u32 %r_sf_base, %r_sf_base, 512;".into());
+            body.push("add.u32 %r_tcol, %r_tcol, 4;".into());
+            body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
+            body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
+            body.push("@%p_v bra L_MMA_CP;".into());
         }
     }
 
@@ -2204,7 +2211,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_wbase", "%r_tcol", "%r_gcol", "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit",
                 "%r_sf_r16", "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot",
-                "%r_ch", "%r_ch_off", "%r_ps0", "%r_ps1",
+                "%r_sf_ch", "%r_ch", "%r_ch_off", "%r_ps0", "%r_ps1",
                 "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_qpeak", "%r_qabs", "%r_qbi",
                 "%r_qtmp", "%r_qib", "%r_qst", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
                 "%r_st2",
@@ -2933,16 +2940,23 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
         let total_panels = sf_slots * (1 + sfb_chunks);
-        for p in 0..total_panels {
-            let smem_off = a_bytes + b_bytes + p * 512;
-            let tmem_off = tile_n + p * 4;
-            body.push(format!("add.u32 %r_da, %r_sbase, {smem_off};"));
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
-            body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {tmem_off};"));
-            body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
+        body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
+        body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {tile_n};"));
+        if total_panels > 1 {
+            body.push("mov.u32 %r_sf_ch, 0;".into());
+            body.push("L_MMA_CP:".into());
+        }
+        body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
+        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+        body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
+        body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
+        if total_panels > 1 {
+            body.push("add.u32 %r_sf_base, %r_sf_base, 512;".into());
+            body.push("add.u32 %r_tcol, %r_tcol, 4;".into());
+            body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
+            body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
+            body.push("@%p_v bra L_MMA_CP;".into());
         }
     }
 
@@ -3349,8 +3363,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
                 "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks", "%r_kblk", "%r_kb_lo", "%r_kb_hi",
                 "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit", "%r_sf_r16",
-                "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_ch",
-                "%r_ch_off",
+                "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
+                "%r_ch", "%r_ch_off",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
