@@ -875,8 +875,8 @@ impl Audit<'_> {
             };
             looks[buffer] |= self.program.looks_at(&param.name);
         }
-        // The others need what the kernel moves at once. For these, the launches where it first and last moves more than
-        // an element.
+        // The others need what the kernel moves at once. For these, the launches where it first and last moves more
+        // than an element.
         let mut wide = vec![BTreeSet::new(); starts.len()];
         for (&(buffer, _), moves) in &self.coverage.moves {
             if !looks[buffer] {
@@ -922,8 +922,8 @@ impl Audit<'_> {
         plan
     }
 
-    /// Runs `moved`, and raises `starts` to what the kernel then needs, whose addresses it `looks` at or not. Whether that
-    /// is more.
+    /// Runs `moved`, and raises `starts` to what the kernel then needs. `looks` tells the buffers whose addresses it looks
+    /// at. Whether any needs more.
     fn raise(&self, starts: &mut [u32], looks: &[bool], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage)?;
@@ -1600,8 +1600,8 @@ mod tests {
         }
     }
 
-    /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first and
-    /// asks for as much.
+    /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first
+    /// and asks for as much.
     #[test]
     fn a_kernel_that_looks_at_addresses_needs_no_more_than_its_elements() {
         let starts = |looks: &str, mask: u32| {
