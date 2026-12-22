@@ -12,6 +12,7 @@ pub mod c_api;
 #[cfg(feature = "c-api")]
 mod c_api_abi;
 pub mod compile;
+pub mod loops;
 pub mod plan;
 pub(crate) mod stage4_bridge;
 pub mod stage4_families;
@@ -44,4 +45,6 @@ pub enum XlaError {
     Ptx(#[from] rime_ptx::PtxError),
     #[error("CUBIN verification failed: {0}")]
     Verification(String),
+    #[error("no one kernel computes these loops: {0:?}")]
+    UnsupportedLoops(rime_ptx::codegen::loops::LoopsError),
 }

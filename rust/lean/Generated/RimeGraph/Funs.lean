@@ -1453,7 +1453,7 @@ def check.check
       Unit (core.convert.FromSame check.Violation) residual
 
 /-- [rime_graph::ranks::{impl core::cmp::PartialEq<rime_graph::ranks::Reduction> for rime_graph::ranks::Reduction}::eq]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 57:29-57:38
+    Source: 'crates/rime-graph/src/ranks.rs', lines 63:29-63:38
     Visibility: public -/
 def ranks.Reduction.Insts.CoreCmpPartialEqReduction.eq
   (self : ranks.Reduction) (other : ranks.Reduction) : Result Bool := do
@@ -1462,7 +1462,7 @@ def ranks.Reduction.Insts.CoreCmpPartialEqReduction.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [rime_graph::ranks::{impl core::cmp::PartialEq<rime_graph::ranks::Reduction> for rime_graph::ranks::Reduction}]
-    Source: 'crates/rime-graph/src/ranks.rs', lines 57:29-57:38 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 63:29-63:38 -/
 @[reducible]
 def ranks.Reduction.Insts.CoreCmpPartialEqReduction : core.cmp.PartialEq
   ranks.Reduction ranks.Reduction := {
@@ -1470,7 +1470,7 @@ def ranks.Reduction.Insts.CoreCmpPartialEqReduction : core.cmp.PartialEq
 }
 
 /-- [rime_graph::ranks::{impl core::cmp::PartialEq<rime_graph::ranks::Kind> for rime_graph::ranks::Kind}::eq]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 45:29-45:38
+    Source: 'crates/rime-graph/src/ranks.rs', lines 48:29-48:38
     Visibility: public -/
 def ranks.Kind.Insts.CoreCmpPartialEqKind.eq
   (self : ranks.Kind) (other : ranks.Kind) : Result Bool := do
@@ -1486,6 +1486,7 @@ def ranks.Kind.Insts.CoreCmpPartialEqKind.eq
       | ranks.Kind.AllGather => ok true
       | ranks.Kind.ReduceScatter _ => ok true
       | ranks.Kind.AllToAll => ok true
+      | ranks.Kind.Permute _ => ok true
     | ranks.Kind.AllGather => ok true
     | ranks.Kind.ReduceScatter __self_0 =>
       match other with
@@ -1494,11 +1495,20 @@ def ranks.Kind.Insts.CoreCmpPartialEqKind.eq
       | ranks.Kind.ReduceScatter __arg1_0 =>
         ranks.Reduction.Insts.CoreCmpPartialEqReduction.eq __self_0 __arg1_0
       | ranks.Kind.AllToAll => ok true
+      | ranks.Kind.Permute _ => ok true
     | ranks.Kind.AllToAll => ok true
+    | ranks.Kind.Permute __self_0 =>
+      match other with
+      | ranks.Kind.AllReduce _ => ok true
+      | ranks.Kind.AllGather => ok true
+      | ranks.Kind.ReduceScatter _ => ok true
+      | ranks.Kind.AllToAll => ok true
+      | ranks.Kind.Permute __arg1_0 =>
+        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
   else ok false
 
 /-- [rime_graph::ranks::same_meeting]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 540:0-545:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 590:0-595:1 -/
 def ranks.same_meeting
   (state : ranks.State) (a : Std.Usize) (event_a : Std.Usize) (b : Std.Usize)
   (event_b : Std.Usize) :
@@ -1526,8 +1536,84 @@ def ranks.same_meeting
           v1 i2
       ok (i1 = i3)
 
+/-- [rime_graph::ranks::same_list]: loop body 0:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 602:4-609:1 -/
+@[rust_loop_body]
+def ranks.same_list_loop.body
+  (a : Slice Std.Usize) (b : Slice Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len a
+  if i < i1
+  then
+    let i2 ← Slice.index_usize a i
+    let i3 ← Slice.index_usize b i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [rime_graph::ranks::same_list]: loop 0:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 602:4-609:1 -/
+@[rust_loop]
+def ranks.same_list_loop
+  (a : Slice Std.Usize) (b : Slice Std.Usize) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => ranks.same_list_loop.body a b i1)
+    i
+
+/-- [rime_graph::ranks::same_list]:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 597:0-609:1 -/
+def ranks.same_list
+  (a : Slice Std.Usize) (b : Slice Std.Usize) : Result Bool := do
+  let i := Slice.len a
+  let i1 := Slice.len b
+  if i != i1
+  then ok false
+  else ranks.same_list_loop a b 0#usize
+
+/-- [rime_graph::ranks::same_kind]:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 580:0-587:1 -/
+def ranks.same_kind
+  (a : ranks.Schedule) (kind_a : ranks.Kind) (b : ranks.Schedule)
+  (kind_b : ranks.Kind) :
+  Result Bool
+  := do
+  match kind_a with
+  | ranks.Kind.AllReduce _ =>
+    ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+  | ranks.Kind.AllGather =>
+    ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+  | ranks.Kind.ReduceScatter _ =>
+    ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+  | ranks.Kind.AllToAll =>
+    ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+  | ranks.Kind.Permute from_a =>
+    match kind_b with
+    | ranks.Kind.AllReduce _ =>
+      ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+    | ranks.Kind.AllGather =>
+      ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+    | ranks.Kind.ReduceScatter _ =>
+      ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+    | ranks.Kind.AllToAll =>
+      ranks.Kind.Insts.CoreCmpPartialEqKind.eq kind_a kind_b
+    | ranks.Kind.Permute from_b =>
+      let v ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec Std.Usize)) a.permutations from_a
+      let s := alloc.vec.Vec.deref v
+      let v1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec Std.Usize)) b.permutations from_b
+      let s1 := alloc.vec.Vec.deref v1
+      ranks.same_list s s1
+
 /-- [rime_graph::ranks::same_event]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 502:0-537:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 542:0-577:1 -/
 def ranks.same_event
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
   (state : ranks.State) (a : Std.Usize) (b : Std.Usize) :
@@ -1584,8 +1670,7 @@ def ranks.same_event
               Std.Usize) v3 of_b.group
           if i1 = i2
           then
-            let b2 ←
-              ranks.Kind.Insts.CoreCmpPartialEqKind.eq of_a.kind of_b.kind
+            let b2 ← ranks.same_kind s of_a.kind s1 of_b.kind
             if b2
             then
               if of_a.element = of_b.element
@@ -1648,7 +1733,7 @@ def ranks.same_event
     else ok false
 
 /-- [rime_graph::ranks::one_sided]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 492:4-499:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 532:4-539:1 -/
 @[rust_loop_body]
 def ranks.one_sided_loop.body
   (found : Slice Std.Usize) (partners : Slice (alloc.vec.Vec Bool))
@@ -1677,7 +1762,7 @@ def ranks.one_sided_loop.body
   else ok (done none)
 
 /-- [rime_graph::ranks::one_sided]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 492:4-499:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 532:4-539:1 -/
 @[rust_loop]
 def ranks.one_sided_loop
   (found : Slice Std.Usize) (partners : Slice (alloc.vec.Vec Bool))
@@ -1689,7 +1774,7 @@ def ranks.one_sided_loop
     j
 
 /-- [rime_graph::ranks::one_sided]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 490:0-499:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 530:0-539:1 -/
 @[reducible]
 def ranks.one_sided
   (found : Slice Std.Usize) (partners : Slice (alloc.vec.Vec Bool))
@@ -1699,7 +1784,7 @@ def ranks.one_sided
   ranks.one_sided_loop found partners i 0#usize
 
 /-- [rime_graph::ranks::mark]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 430:4-433:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 470:4-473:5 -/
 @[rust_loop_body]
 def ranks.mark_loop.body
   (ranks1 : Slice Std.Usize) (marked : Slice Bool) (i : Std.Usize) :
@@ -1715,7 +1800,7 @@ def ranks.mark_loop.body
   else ok (done marked)
 
 /-- [rime_graph::ranks::mark]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 430:4-433:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 470:4-473:5 -/
 @[rust_loop]
 def ranks.mark_loop
   (ranks1 : Slice Std.Usize) (marked : Slice Bool) (i : Std.Usize) :
@@ -1726,14 +1811,14 @@ def ranks.mark_loop
     (marked, i)
 
 /-- [rime_graph::ranks::mark]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 428:0-434:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 468:0-474:1 -/
 @[reducible]
 def ranks.mark
   (ranks1 : Slice Std.Usize) (marked : Slice Bool) : Result (Slice Bool) := do
   ranks.mark_loop ranks1 marked 0#usize
 
 /-- [rime_graph::ranks::mark_group]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 422:0-426:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 462:0-466:1 -/
 def ranks.mark_group
   (schedule : ranks.Schedule) (event : Std.Usize) (marked : Slice Bool) :
   Result (Slice Bool)
@@ -1752,7 +1837,7 @@ def ranks.mark_group
   | ranks.Event.End => ok marked
 
 /-- [rime_graph::ranks::open_after]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 413:0-419:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 453:0-459:1 -/
 def ranks.open_after
   (event : ranks.Event) («open» : Std.Usize) : Result Std.Usize := do
   match event with
@@ -1764,7 +1849,7 @@ def ranks.open_after
     else ok «open»
 
 /-- [rime_graph::ranks::partners]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 401:4-410:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 441:4-450:1 -/
 @[rust_loop_body]
 def ranks.partners_loop.body
   (schedule : ranks.Schedule) (partners : alloc.vec.Vec Bool)
@@ -1790,7 +1875,7 @@ def ranks.partners_loop.body
   else ok (done partners)
 
 /-- [rime_graph::ranks::partners]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 401:4-410:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 441:4-450:1 -/
 @[rust_loop]
 def ranks.partners_loop
   (schedule : ranks.Schedule) (partners : alloc.vec.Vec Bool)
@@ -1803,7 +1888,7 @@ def ranks.partners_loop
     (partners, «open», event)
 
 /-- [rime_graph::ranks::partners]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 396:0-410:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 436:0-450:1 -/
 def ranks.partners
   (schedules : Slice ranks.Schedule) (state : ranks.State) (rank : Std.Usize) :
   Result (alloc.vec.Vec Bool)
@@ -1817,7 +1902,7 @@ def ranks.partners
   ranks.partners_loop schedule partners 0#usize event
 
 /-- [rime_graph::ranks::elsewhere]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 474:4-477:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 514:4-517:5 -/
 @[rust_loop_body]
 def ranks.elsewhere_loop0.body
   (schedules : Slice ranks.Schedule) (state : ranks.State)
@@ -1837,7 +1922,7 @@ def ranks.elsewhere_loop0.body
   else ok (done of)
 
 /-- [rime_graph::ranks::elsewhere]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 474:4-477:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 514:4-517:5 -/
 @[rust_loop]
 def ranks.elsewhere_loop0
   (schedules : Slice ranks.Schedule) (state : ranks.State)
@@ -1850,7 +1935,7 @@ def ranks.elsewhere_loop0
     (of, i)
 
 /-- [rime_graph::ranks::elsewhere]: loop body 1:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 479:4-487:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 519:4-527:1 -/
 @[rust_loop_body]
 def ranks.elsewhere_loop1.body
   (found : Slice Std.Usize) (of : alloc.vec.Vec (alloc.vec.Vec Bool))
@@ -1870,7 +1955,7 @@ def ranks.elsewhere_loop1.body
   else ok (done none)
 
 /-- [rime_graph::ranks::elsewhere]: loop 1:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 479:4-487:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 519:4-527:1 -/
 @[rust_loop]
 def ranks.elsewhere_loop1
   (found : Slice Std.Usize) (of : alloc.vec.Vec (alloc.vec.Vec Bool))
@@ -1882,7 +1967,7 @@ def ranks.elsewhere_loop1
     i
 
 /-- [rime_graph::ranks::elsewhere]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 471:0-487:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 511:0-527:1 -/
 def ranks.elsewhere
   (schedules : Slice ranks.Schedule) (state : ranks.State)
   (found : Slice Std.Usize) :
@@ -1894,7 +1979,7 @@ def ranks.elsewhere
   ranks.elsewhere_loop1 found of 0#usize
 
 /-- [rime_graph::ranks::missing]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 457:4-467:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 497:4-507:1 -/
 @[rust_loop_body]
 def ranks.missing_loop.body
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -1927,7 +2012,7 @@ def ranks.missing_loop.body
     | ranks.Event.End => ok (done none)
 
 /-- [rime_graph::ranks::missing]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 457:4-467:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 497:4-507:1 -/
 @[rust_loop]
 def ranks.missing_loop
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -1940,7 +2025,7 @@ def ranks.missing_loop
     i
 
 /-- [rime_graph::ranks::missing]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 449:0-467:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 489:0-507:1 -/
 @[reducible]
 def ranks.missing
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -1950,7 +2035,7 @@ def ranks.missing
   ranks.missing_loop schedules ranks1 state rank needed 0#usize
 
 /-- [rime_graph::ranks::add]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 439:4-445:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 479:4-485:5 -/
 @[rust_loop_body]
 def ranks.add_loop.body
   (marked : Slice Bool) (known : Slice Bool) (found : alloc.vec.Vec Std.Usize)
@@ -1978,7 +2063,7 @@ def ranks.add_loop.body
   else ok (done (known, found))
 
 /-- [rime_graph::ranks::add]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 439:4-445:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 479:4-485:5 -/
 @[rust_loop]
 def ranks.add_loop
   (marked : Slice Bool) (known : Slice Bool) (found : alloc.vec.Vec Std.Usize)
@@ -1991,7 +2076,7 @@ def ranks.add_loop
     (known, found, rank)
 
 /-- [rime_graph::ranks::add]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 437:0-446:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 477:0-486:1 -/
 @[reducible]
 def ranks.add
   (marked : Slice Bool) (known : Slice Bool) (found : alloc.vec.Vec Std.Usize)
@@ -2001,7 +2086,7 @@ def ranks.add
   ranks.add_loop marked known found 0#usize
 
 /-- [rime_graph::ranks::in_loop]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 387:4-391:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 427:4-431:5 -/
 @[rust_loop_body]
 def ranks.in_loop_loop.body
   (schedules : Slice ranks.Schedule) (state : ranks.State)
@@ -2026,7 +2111,7 @@ def ranks.in_loop_loop.body
   else ok (done found)
 
 /-- [rime_graph::ranks::in_loop]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 387:4-391:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 427:4-431:5 -/
 @[rust_loop]
 def ranks.in_loop_loop
   (schedules : Slice ranks.Schedule) (state : ranks.State)
@@ -2040,7 +2125,7 @@ def ranks.in_loop_loop
     (known, found, i)
 
 /-- [rime_graph::ranks::in_loop]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 382:0-393:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 422:0-433:1 -/
 def ranks.in_loop
   (schedules : Slice ranks.Schedule) (state : ranks.State) (rank : Std.Usize) :
   Result (alloc.vec.Vec Std.Usize)
@@ -2055,7 +2140,7 @@ def ranks.in_loop
   ranks.in_loop_loop schedules state known1 found 0#usize
 
 /-- [rime_graph::ranks::needed]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 366:0-378:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 406:0-418:1 -/
 def ranks.needed
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
   (state : ranks.State) (rank : Std.Usize) :
@@ -2096,7 +2181,7 @@ def ranks.needed
     alloc.vec.CloneVec.clone core.clone.CloneUsize v2
 
 /-- [rime_graph::ranks::finished]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 564:4-579:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 614:4-629:1 -/
 @[rust_loop_body]
 def ranks.finished_loop.body
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -2127,7 +2212,7 @@ def ranks.finished_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::ranks::finished]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 564:4-579:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 614:4-629:1 -/
 @[rust_loop]
 def ranks.finished_loop
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -2139,7 +2224,7 @@ def ranks.finished_loop
     rank
 
 /-- [rime_graph::ranks::finished]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 562:0-579:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 612:0-629:1 -/
 @[reducible]
 def ranks.finished
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -2149,7 +2234,7 @@ def ranks.finished
   ranks.finished_loop schedules ranks1 state 0#usize
 
 /-- [rime_graph::ranks::go_on]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 355:4-361:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 395:4-401:5 -/
 @[rust_loop_body]
 def ranks.go_on_loop.body
   (ranks1 : alloc.vec.Vec Std.Usize) (meeting : Std.Usize)
@@ -2186,7 +2271,7 @@ def ranks.go_on_loop.body
   else ok (done (v, v1))
 
 /-- [rime_graph::ranks::go_on]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 355:4-361:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 395:4-401:5 -/
 @[rust_loop]
 def ranks.go_on_loop
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec (alloc.vec.Vec Std.Usize))
@@ -2199,7 +2284,7 @@ def ranks.go_on_loop
     (v, v1, i)
 
 /-- [rime_graph::ranks::go_on]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 352:0-363:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 392:0-403:1 -/
 def ranks.go_on
   (state : ranks.State) (ranks1 : alloc.vec.Vec Std.Usize) :
   Result ranks.State
@@ -2211,7 +2296,7 @@ def ranks.go_on
   ok { «at» := v, met := v1, meetings := v2 }
 
 /-- [rime_graph::ranks::goes_on]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 339:0-349:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 379:0-389:1 -/
 def ranks.goes_on
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
   (state : ranks.State) (rank : Std.Usize) :
@@ -2235,7 +2320,7 @@ def ranks.goes_on
          ok (true, state1)
 
 /-- [rime_graph::ranks::pass]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 331:4-334:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 371:4-374:5 -/
 @[rust_loop_body]
 def ranks.pass_loop.body
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -2254,7 +2339,7 @@ def ranks.pass_loop.body
   else ok (done (moved, state))
 
 /-- [rime_graph::ranks::pass]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 331:4-334:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 371:4-374:5 -/
 @[rust_loop]
 def ranks.pass_loop
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -2267,7 +2352,7 @@ def ranks.pass_loop
     (state, moved, rank)
 
 /-- [rime_graph::ranks::pass]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 328:0-336:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 368:0-376:1 -/
 @[reducible]
 def ranks.pass
   (schedules : Slice ranks.Schedule) (ranks1 : ranks.Ranks)
@@ -2277,7 +2362,7 @@ def ranks.pass
   ranks.pass_loop schedules ranks1 state false 0#usize
 
 /-- [rime_graph::ranks::all_reduces]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 320:0-325:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 360:0-365:1 -/
 def ranks.all_reduces
   (schedule : ranks.Schedule) (event : Std.Usize) : Result Bool := do
   let e ←
@@ -2290,11 +2375,12 @@ def ranks.all_reduces
     | ranks.Kind.AllGather => ok false
     | ranks.Kind.ReduceScatter _ => ok false
     | ranks.Kind.AllToAll => ok false
+    | ranks.Kind.Permute _ => ok false
   | ranks.Event.Begin _ => ok false
   | ranks.Event.End => ok false
 
 /-- [rime_graph::ranks::joins]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 310:0-318:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 350:0-358:1 -/
 def ranks.joins
   (schedule : ranks.Schedule) (collective : ranks.Collective)
   (event : Std.Usize) :
@@ -2312,8 +2398,105 @@ def ranks.joins
     | ranks.Event.Begin _ => ok false
     | ranks.Event.End => ok false
 
+/-- [rime_graph::ranks::permutes]: loop body 0:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 337:4-347:1 -/
+@[rust_loop_body]
+def ranks.permutes_loop.body
+  («from» : Slice Std.Usize) (ranks1 : Std.Usize)
+  (gives : alloc.vec.Vec Bool) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len «from»
+  if i < i1
+  then
+    let i2 ← Slice.index_usize «from» i
+    if i2 > ranks1
+    then ok (done false)
+    else
+      if i2 < ranks1
+      then
+        let b ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Bool)
+            gives i2
+        if b
+        then ok (done false)
+        else
+          let gives1 ←
+            if i2 < ranks1
+            then
+              do
+              let (_, index_mut_back) ←
+                alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                  Bool) gives i2
+              ok (index_mut_back true)
+            else ok gives
+          let i3 ← i + 1#usize
+          ok (cont (gives1, i3))
+      else
+        let gives1 ←
+          if i2 < ranks1
+          then
+            do
+            let (_, index_mut_back) ←
+              alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                Bool) gives i2
+            ok (index_mut_back true)
+          else ok gives
+        let i3 ← i + 1#usize
+        ok (cont (gives1, i3))
+  else ok (done true)
+
+/-- [rime_graph::ranks::permutes]: loop 0:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 337:4-347:1 -/
+@[rust_loop]
+def ranks.permutes_loop
+  («from» : Slice Std.Usize) (ranks1 : Std.Usize)
+  (gives : alloc.vec.Vec Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (gives1, i1) => ranks.permutes_loop.body «from» ranks1 gives1 i1)
+    (gives, i)
+
+/-- [rime_graph::ranks::permutes]:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 331:0-347:1 -/
+def ranks.permutes
+  («from» : Slice Std.Usize) (ranks1 : Std.Usize) : Result Bool := do
+  let i := Slice.len «from»
+  if i != ranks1
+  then ok false
+  else
+    let gives ← alloc.vec.from_elem_global core.clone.CloneBool false ranks1
+    ranks.permutes_loop «from» ranks1 gives 0#usize
+
+/-- [rime_graph::ranks::kind_makes_sense]:
+    Source: 'crates/rime-graph/src/ranks.rs', lines 317:0-328:1 -/
+def ranks.kind_makes_sense
+  (schedule : ranks.Schedule) (collective : ranks.Collective) :
+  Result Bool
+  := do
+  match collective.kind with
+  | ranks.Kind.AllReduce _ => ok true
+  | ranks.Kind.AllGather => ok true
+  | ranks.Kind.ReduceScatter _ => ok true
+  | ranks.Kind.AllToAll => ok true
+  | ranks.Kind.Permute permutation =>
+    let i := alloc.vec.Vec.len schedule.permutations
+    if permutation < i
+    then
+      let v ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (alloc.vec.Vec Std.Usize)) schedule.permutations permutation
+      let s := alloc.vec.Vec.deref v
+      let g ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice ranks.Group)
+          schedule.groups collective.group
+      let i1 := alloc.vec.Vec.len g.ranks
+      ranks.permutes s i1
+    else ok false
+
 /-- [rime_graph::ranks::makes_sense]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 285:0-307:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 291:0-314:1 -/
 def ranks.makes_sense
   (schedule : ranks.Schedule) (inside : Slice Std.Usize) (event : Std.Usize) :
   Result Bool
@@ -2327,8 +2510,12 @@ def ranks.makes_sense
     if collective.group < i
     then
       if collective.joined
-      then ranks.joins schedule collective event
-      else ok true
+      then
+        let b ← ranks.joins schedule collective event
+        if b
+        then ranks.kind_makes_sense schedule collective
+        else ok false
+      else ranks.kind_makes_sense schedule collective
     else ok false
   | ranks.Event.Begin t =>
     match t with
@@ -2367,7 +2554,7 @@ def ranks.makes_sense
       | ranks.Event.End => ok true
 
 /-- [rime_graph::ranks::group_makes_sense]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 274:4-282:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 280:4-288:1 -/
 @[rust_loop_body]
 def ranks.group_makes_sense_loop.body
   (ranks1 : Std.Usize) (rank : Std.Usize) (group : Slice Std.Usize)
@@ -2403,7 +2590,7 @@ def ranks.group_makes_sense_loop.body
     else ok (done false)
 
 /-- [rime_graph::ranks::group_makes_sense]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 274:4-282:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 280:4-288:1 -/
 @[rust_loop]
 def ranks.group_makes_sense_loop
   (ranks1 : Std.Usize) (rank : Std.Usize) (group : Slice Std.Usize)
@@ -2416,7 +2603,7 @@ def ranks.group_makes_sense_loop
     (listed, i)
 
 /-- [rime_graph::ranks::group_makes_sense]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 271:0-282:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 277:0-288:1 -/
 def ranks.group_makes_sense
   (ranks1 : Std.Usize) (rank : Std.Usize) (group : Slice Std.Usize) :
   Result Bool
@@ -2425,7 +2612,7 @@ def ranks.group_makes_sense
   ranks.group_makes_sense_loop ranks1 rank group listed 0#usize
 
 /-- [rime_graph::ranks::groups_make_sense]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 261:4-268:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 267:4-274:1 -/
 @[rust_loop_body]
 def ranks.groups_make_sense_loop.body
   (ranks1 : Std.Usize) (rank : Std.Usize) (groups : Slice ranks.Group)
@@ -2445,7 +2632,7 @@ def ranks.groups_make_sense_loop.body
   else ok (done true)
 
 /-- [rime_graph::ranks::groups_make_sense]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 261:4-268:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 267:4-274:1 -/
 @[rust_loop]
 def ranks.groups_make_sense_loop
   (ranks1 : Std.Usize) (rank : Std.Usize) (groups : Slice ranks.Group)
@@ -2457,7 +2644,7 @@ def ranks.groups_make_sense_loop
     i
 
 /-- [rime_graph::ranks::groups_make_sense]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 259:0-268:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 265:0-274:1 -/
 @[reducible]
 def ranks.groups_make_sense
   (ranks1 : Std.Usize) (rank : Std.Usize) (groups : Slice ranks.Group) :
@@ -2466,26 +2653,29 @@ def ranks.groups_make_sense
   ranks.groups_make_sense_loop ranks1 rank groups 0#usize
 
 /-- [rime_graph::ranks::loops_of]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 236:4-257:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 242:4-263:1 -/
 @[rust_loop_body]
 def ranks.loops_of_loop.body
   (rank : Std.Usize) (v : alloc.vec.Vec ranks.Group)
-  (v1 : alloc.vec.Vec ranks.Event) (inside : alloc.vec.Vec Std.Usize)
+  (v1 : alloc.vec.Vec (alloc.vec.Vec Std.Usize))
+  (v2 : alloc.vec.Vec ranks.Event) (inside : alloc.vec.Vec Std.Usize)
   («open» : Std.Usize) (event : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize × Std.Usize)
     (core.result.Result (alloc.vec.Vec Std.Usize) ranks.Disagreement))
   := do
-  let i := alloc.vec.Vec.len v1
+  let i := alloc.vec.Vec.len v2
   if event < i
   then
     let inside1 ← alloc.vec.Vec.push inside «open»
     let s := alloc.vec.Vec.deref inside1
-    let b ← ranks.makes_sense { groups := v, events := v1 } s event
+    let b ←
+      ranks.makes_sense { groups := v, permutations := v1, events := v2 } s
+        event
     if b
     then
       let e ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice ranks.Event)
-          v1 event
+          v2 event
       let open1 ←
         match e with
         | ranks.Event.Collective _ => ok «open»
@@ -2508,21 +2698,22 @@ def ranks.loops_of_loop.body
       ok (done (core.result.Result.Err (ranks.Disagreement.Malformed rank i1)))
 
 /-- [rime_graph::ranks::loops_of]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 236:4-257:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 242:4-263:1 -/
 @[rust_loop]
 def ranks.loops_of_loop
   (rank : Std.Usize) (v : alloc.vec.Vec ranks.Group)
-  (v1 : alloc.vec.Vec ranks.Event) (inside : alloc.vec.Vec Std.Usize)
+  (v1 : alloc.vec.Vec (alloc.vec.Vec Std.Usize))
+  (v2 : alloc.vec.Vec ranks.Event) (inside : alloc.vec.Vec Std.Usize)
   («open» : Std.Usize) (event : Std.Usize) :
   Result (core.result.Result (alloc.vec.Vec Std.Usize) ranks.Disagreement)
   := do
   loop
-    (fun (inside1, open1, event1) => ranks.loops_of_loop.body rank v v1 inside1
-      open1 event1)
+    (fun (inside1, open1, event1) => ranks.loops_of_loop.body rank v v1 v2
+      inside1 open1 event1)
     (inside, «open», event)
 
 /-- [rime_graph::ranks::loops_of]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 228:0-257:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 234:0-263:1 -/
 def ranks.loops_of
   (schedules : Slice ranks.Schedule) (rank : Std.Usize) :
   Result (core.result.Result (alloc.vec.Vec Std.Usize) ranks.Disagreement)
@@ -2533,51 +2724,12 @@ def ranks.loops_of
   let b ← ranks.groups_make_sense i rank s
   if b
   then
-    ranks.loops_of_loop rank schedule.groups schedule.events (alloc.vec.Vec.new
-      Std.Usize) 0#usize 0#usize
+    ranks.loops_of_loop rank schedule.groups schedule.permutations
+      schedule.events (alloc.vec.Vec.new Std.Usize) 0#usize 0#usize
   else ok (core.result.Result.Err (ranks.Disagreement.Malformed rank 0#usize))
 
-/-- [rime_graph::ranks::same_list]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 552:4-559:1 -/
-@[rust_loop_body]
-def ranks.same_list_loop.body
-  (a : Slice Std.Usize) (b : Slice Std.Usize) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len a
-  if i < i1
-  then
-    let i2 ← Slice.index_usize a i
-    let i3 ← Slice.index_usize b i
-    if i2 != i3
-    then ok (done false)
-    else let i4 ← i + 1#usize
-         ok (cont i4)
-  else ok (done true)
-
-/-- [rime_graph::ranks::same_list]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 552:4-559:1 -/
-@[rust_loop]
-def ranks.same_list_loop
-  (a : Slice Std.Usize) (b : Slice Std.Usize) (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => ranks.same_list_loop.body a b i1)
-    i
-
-/-- [rime_graph::ranks::same_list]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 547:0-559:1 -/
-def ranks.same_list
-  (a : Slice Std.Usize) (b : Slice Std.Usize) : Result Bool := do
-  let i := Slice.len a
-  let i1 := Slice.len b
-  if i != i1
-  then ok false
-  else ranks.same_list_loop a b 0#usize
-
 /-- [rime_graph::ranks::same_group]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 222:0-224:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 228:0-230:1 -/
 def ranks.same_group (a : ranks.Group) (b : ranks.Group) : Result Bool := do
   if a.name = b.name
   then
@@ -2587,7 +2739,7 @@ def ranks.same_group (a : ranks.Group) (b : ranks.Group) : Result Bool := do
   else ok false
 
 /-- [rime_graph::ranks::number_of]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 213:4-220:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 219:4-226:1 -/
 @[rust_loop_body]
 def ranks.number_of_loop.body
   (schedules : Slice ranks.Schedule) (group : ranks.Group)
@@ -2610,7 +2762,7 @@ def ranks.number_of_loop.body
   else ok (done i)
 
 /-- [rime_graph::ranks::number_of]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 213:4-220:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 219:4-226:1 -/
 @[rust_loop]
 def ranks.number_of_loop
   (schedules : Slice ranks.Schedule) (group : ranks.Group)
@@ -2622,7 +2774,7 @@ def ranks.number_of_loop
     i
 
 /-- [rime_graph::ranks::number_of]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 211:0-220:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 217:0-226:1 -/
 @[reducible]
 def ranks.number_of
   (schedules : Slice ranks.Schedule) (group : ranks.Group)
@@ -2632,7 +2784,7 @@ def ranks.number_of
   ranks.number_of_loop schedules group known 0#usize
 
 /-- [rime_graph::ranks::number_in]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 201:0-208:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 207:0-214:1 -/
 def ranks.number_in
   (schedules : Slice ranks.Schedule) (place : ranks.Place)
   (known : alloc.vec.Vec ranks.Place) :
@@ -2651,7 +2803,7 @@ def ranks.number_in
        ok (number, known1)
 
 /-- [rime_graph::ranks::numbers_of]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 193:4-196:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 199:4-202:5 -/
 @[rust_loop_body]
 def ranks.numbers_of_loop.body
   (schedules : Slice ranks.Schedule) (rank : Std.Usize)
@@ -2671,7 +2823,7 @@ def ranks.numbers_of_loop.body
   else ok (done (numbers, known))
 
 /-- [rime_graph::ranks::numbers_of]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 193:4-196:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 199:4-202:5 -/
 @[rust_loop]
 def ranks.numbers_of_loop
   (schedules : Slice ranks.Schedule) (rank : Std.Usize)
@@ -2685,7 +2837,7 @@ def ranks.numbers_of_loop
     (known, numbers, group)
 
 /-- [rime_graph::ranks::numbers_of]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 190:0-198:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 196:0-204:1 -/
 @[reducible]
 def ranks.numbers_of
   (schedules : Slice ranks.Schedule) (rank : Std.Usize)
@@ -2696,7 +2848,7 @@ def ranks.numbers_of
     0#usize
 
 /-- [rime_graph::ranks::numbered]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 175:4-178:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 181:4-184:5 -/
 @[rust_loop_body]
 def ranks.numbered_loop.body
   (schedules : Slice ranks.Schedule) (known : alloc.vec.Vec ranks.Place)
@@ -2715,7 +2867,7 @@ def ranks.numbered_loop.body
   else ok (done numbers)
 
 /-- [rime_graph::ranks::numbered]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 175:4-178:5 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 181:4-184:5 -/
 @[rust_loop]
 def ranks.numbered_loop
   (schedules : Slice ranks.Schedule) (known : alloc.vec.Vec ranks.Place)
@@ -2728,7 +2880,7 @@ def ranks.numbered_loop
     (known, numbers, rank)
 
 /-- [rime_graph::ranks::numbered]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 171:0-180:1 -/
+    Source: 'crates/rime-graph/src/ranks.rs', lines 177:0-186:1 -/
 @[reducible]
 def ranks.numbered
   (schedules : Slice ranks.Schedule) :
@@ -2738,7 +2890,7 @@ def ranks.numbered
     (alloc.vec.Vec.new (alloc.vec.Vec Std.Usize)) 0#usize
 
 /-- [rime_graph::ranks::agree]: loop body 1:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 143:4-146:5
+    Source: 'crates/rime-graph/src/ranks.rs', lines 149:4-152:5
     Visibility: public -/
 @[rust_loop_body]
 def ranks.agree_loop0_loop0.body
@@ -2759,7 +2911,7 @@ def ranks.agree_loop0_loop0.body
   else ok (done v)
 
 /-- [rime_graph::ranks::agree]: loop 1:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 143:4-146:5
+    Source: 'crates/rime-graph/src/ranks.rs', lines 149:4-152:5
     Visibility: public -/
 @[rust_loop]
 def ranks.agree_loop0_loop0
@@ -2772,7 +2924,7 @@ def ranks.agree_loop0_loop0
     (v, rank)
 
 /-- [rime_graph::ranks::agree]: loop body 2:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 148:4-148:48
+    Source: 'crates/rime-graph/src/ranks.rs', lines 154:4-154:48
     Visibility: public -/
 @[rust_loop_body]
 def ranks.agree_loop0_loop1.body
@@ -2787,7 +2939,7 @@ def ranks.agree_loop0_loop1.body
   else ok (done state1)
 
 /-- [rime_graph::ranks::agree]: loop 2:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 148:4-148:48
+    Source: 'crates/rime-graph/src/ranks.rs', lines 154:4-154:48
     Visibility: public -/
 @[rust_loop]
 def ranks.agree_loop0_loop1
@@ -2801,7 +2953,7 @@ def ranks.agree_loop0_loop1
     state
 
 /-- [rime_graph::ranks::agree]: loop body 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 132:4-150:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 138:4-156:1
     Visibility: public -/
 @[rust_loop_body]
 def ranks.agree_loop0.body
@@ -2843,7 +2995,7 @@ def ranks.agree_loop0.body
     ok (done r)
 
 /-- [rime_graph::ranks::agree]: loop 0:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 132:4-150:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 138:4-156:1
     Visibility: public -/
 @[rust_loop]
 def ranks.agree_loop0
@@ -2856,7 +3008,7 @@ def ranks.agree_loop0
     (loops, rank)
 
 /-- [rime_graph::ranks::agree]:
-    Source: 'crates/rime-graph/src/ranks.rs', lines 129:0-150:1
+    Source: 'crates/rime-graph/src/ranks.rs', lines 135:0-156:1
     Visibility: public -/
 @[reducible]
 def ranks.agree

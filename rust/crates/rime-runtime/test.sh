@@ -18,3 +18,5 @@ LD_LIBRARY_PATH="$NCCL_PATH/lib" cargo test --locked --test real_nccl -- --ignor
 export LD_LIBRARY_PATH="$driver${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cargo test --locked --lib --test launch
 cargo test --locked --doc
+# The PJRT plugin on several devices. The stand-in runs no kernels, so its test is of programs that need none.
+cargo test --locked --manifest-path ../rime-pjrt-cuda/Cargo.toml --lib -- --ignored

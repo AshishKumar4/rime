@@ -1,0 +1,873 @@
+//! Writes loops out as statements.
+//!
+//! A thread is given one step, or a vector of them along one dimension, the part's *axis*: its innermost one, or that
+//! of its fold where a fold's elements lie side by side. A number that does not depend on the axis is worked out once
+//! for the vector, and one that a fold's counters do not change once for the fold.
+
+use std::collections::HashMap;
+
+use super::index::Atom;
+use super::math::{Bank, Writer};
+use super::{Fold, Index, Loops, LoopsError, Node, Part, Store, Ty};
+use crate::codegen::ir::PtxRegDecl;
+
+/// Bytes of the widest load and store.
+const VECTOR: u64 = 16;
+
+pub(super) struct Written {
+    pub(super) body: Vec<String>,
+    pub(super) registers: Vec<PtxRegDecl>,
+    /// The names of the parameters: a pointer to each input, then to each output.
+    pub(super) params: Vec<String>,
+    /// How many threads it takes. Each has a number below this.
+    pub(super) steps: u64,
+}
+
+/// How the steps of a part are shared out.
+struct Shares {
+    /// The counter that vectors go along, and whether it is of the fold.
+    axis: Option<usize>,
+    folds: bool,
+    /// Steps along it in one vector.
+    lanes: u64,
+    /// Threads the part takes.
+    threads: u64,
+}
+
+impl Shares {
+    /// Threads along the part's innermost dimension: one for each whole vector, and one for each step left over.
+    fn along(&self, part: &Part) -> u64 {
+        let extent = part.dims.last().copied().unwrap_or(1);
+        if self.folds || self.axis.is_none() { extent } else { extent / self.lanes + extent % self.lanes }
+    }
+}
+
+/// How far each step along `axis` moves `at`, if each moves it as far. `needs` is what the part's nodes depend on.
+fn factor(at: &Index, axis: usize, needs: &[Needs]) -> Option<i64> {
+    let moves = |atom: &Atom| matches!(atom, Atom::Start(node, _) if needs[*node].axis);
+    if at.depends(&moves) { None } else { at.factor(axis) }
+}
+
+/// Whether the element at `at` moves by one with counter `axis`, and is the first of a vector of `per` wherever that
+/// counter is a multiple of `per`.
+fn is_vector(at: &Index, axis: usize, per: u64, needs: &[Needs]) -> bool {
+    factor(at, axis, needs) == Some(1)
+        && at.constant % per as i64 == 0
+        && at.terms.iter().all(|(atom, by)| *atom == Atom::Dim(axis) || by % per as i64 == 0)
+}
+
+fn shares(part: &Part, loops: &Loops) -> Shares {
+    let kept = part.dims.len();
+    let loads = || {
+        part.nodes.iter().filter_map(|node| match node {
+            Node::Load { input, at } => Some((at, loops.inputs[*input].ty.bytes())),
+            _ => None,
+        })
+    };
+    let stores = || part.stores.iter().map(|store| (&store.at, loops.outputs[store.output].ty.bytes()));
+    // The smallest elements that lie side by side along it fill a vector with the most steps.
+    let lanes = |axis: usize, extent: u64, needs: &[Needs]| {
+        let side_by_side = loads().chain(stores()).filter(|(at, _)| factor(at, axis, needs) == Some(1));
+        let lanes = side_by_side.map(|(_, bytes)| VECTOR / bytes).max().unwrap_or(1);
+        if lanes <= extent { lanes } else { 1 }
+    };
+    let fold = part.fold.as_ref().and_then(|fold| fold.dims.last()).copied();
+    let along_fold = kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()).saturating_sub(1);
+    let along_it = fold.and_then(|extent| {
+        let needs = needs(part, Some(along_fold));
+        let whole = loads().any(|(at, bytes)| is_vector(at, along_fold, VECTOR / bytes, &needs));
+        Some(lanes(along_fold, extent, &needs)).filter(|lanes| *lanes > 1 && whole)
+    });
+    let (axis, lanes, folds) = if let Some(lanes) = along_it {
+        (Some(along_fold), lanes, true)
+    } else if let Some(extent) = part.dims.last() {
+        // A thread that stores several elements one by one keeps others from storing them as one.
+        let needs = needs(part, Some(kept - 1));
+        let whole = stores().all(|(at, bytes)| is_vector(at, kept - 1, VECTOR / bytes, &needs));
+        (Some(kept - 1), if whole { lanes(kept - 1, *extent, &needs) } else { 1 }, false)
+    } else {
+        (None, 1, false)
+    };
+    let mut found = Shares { axis, folds, lanes, threads: 0 };
+    let outer: u64 = part.dims.iter().rev().skip(1).product();
+    found.threads = outer.saturating_mul(found.along(part));
+    found
+}
+
+const fn is_half(ty: Ty) -> bool {
+    matches!(ty, Ty::Bf16 | Ty::F16)
+}
+
+/// What does not have to be worked out again.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Known {
+    /// A node, for a step of the vector.
+    Node(usize, u64),
+    /// The bits of one that is a float of 16.
+    Raw(usize, u64),
+    Atom(Atom, u64),
+    /// The address of the element that a node loads, or a store stores, in the first step of the vector.
+    Address(usize, bool),
+}
+
+/// What a node depends on.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Needs {
+    axis: bool,
+    /// The fold's counters, or what it holds.
+    pub(super) fold: bool,
+}
+
+struct Body<'a> {
+    out: Writer,
+    loops: &'a Loops,
+    /// The base address of each input and output.
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    /// Whether indices take 64 bits.
+    wide: bool,
+    part: &'a Part,
+    types: Vec<Ty>,
+    needs: Vec<Needs>,
+    axis: Option<usize>,
+    folds: bool,
+    /// The registers of the counters. The axis' is where the vector starts.
+    counters: Vec<String>,
+    /// Whether loads may be of whole vectors.
+    vectors: bool,
+    /// What is known here, and in what is around it.
+    known: Vec<HashMap<Known, String>>,
+    /// What the fold has come to, by what it holds and by step of the vector.
+    held: Vec<Vec<String>>,
+}
+
+pub(super) fn write(loops: &Loops) -> Result<Written, LoopsError> {
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops)).collect();
+    let steps = shares.iter().try_fold(0u64, |sum, part| sum.checked_add(part.threads));
+    let steps = steps.filter(|steps| *steps < u64::MAX).ok_or(LoopsError::TooLarge)?;
+    let mut out = Writer::default();
+    let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
+    let (inputs, outputs) = (named("in", loops.inputs.len()), named("out", loops.outputs.len()));
+    let params = [&inputs[..], &outputs[..]].concat();
+    let mut pointer = |name: &String| {
+        let at = out.reg(Bank::B64);
+        out.put(format!("ld.param.u64 {at}, [{name}];"));
+        out.op(Bank::B64, "cvta.to.global.u64", &[&at])
+    };
+    let inputs: Vec<String> = inputs.iter().map(&mut pointer).collect();
+    let outputs: Vec<String> = outputs.iter().map(&mut pointer).collect();
+
+    let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
+    let wide = largest > i128::from(i32::MAX);
+    let mut body = Body {
+        out,
+        loops,
+        inputs,
+        outputs,
+        wide,
+        part: &loops.parts[0],
+        types: Vec::new(),
+        needs: Vec::new(),
+        axis: None,
+        folds: false,
+        counters: Vec::new(),
+        vectors: false,
+        known: Vec::new(),
+        held: Vec::new(),
+    };
+    let threads = super::threads(steps);
+    let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
+    body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
+    body.out.put(format!("mov.u32 {thread}, %tid.x;"));
+    let step = if wide {
+        let first = body.out.op(Bank::B64, "mul.wide.u32", &[&block, &threads.to_string()]);
+        let thread = body.out.op(Bank::B64, "cvt.u64.u32", &[&thread]);
+        body.out.op(Bank::B64, "add.u64", &[&first, &thread])
+    } else {
+        body.out.op(Bank::B32, "mad.lo.u32", &[&block, &threads.to_string(), &thread])
+    };
+    let end = body.out.label();
+    body.leave_unless_below(&step, steps, &end);
+    // The buffers that vectors are moved to and from have to be aligned to them.
+    let unaligned = body.out.reg(Bank::Pred);
+    let bases = [&body.inputs[..], &body.outputs[..]].concat();
+    let all = bases[1..].to_vec().iter().fold(bases[0].clone(), |all, base| body.out.op(Bank::B64, "or.b64", &[&all, base]));
+    let low = body.out.op(Bank::B32, "cvt.u32.u64", &[&all]);
+    let low = body.out.op(Bank::B32, "and.b32", &[&low, &(VECTOR - 1).to_string()]);
+    body.out.put(format!("setp.ne.u32 {unaligned}, {low}, 0;"));
+
+    let mut first = 0;
+    for (part, shares) in loops.parts.iter().zip(&shares) {
+        let next = body.out.label();
+        let last = first + shares.threads == steps;
+        if !last {
+            body.leave_unless_below(&step, first + shares.threads, &next);
+        }
+        let own = if first == 0 { step.clone() } else { body.index_op("sub", &[&step, &first.to_string()]) };
+        body.part(part, shares, &own, &unaligned, &end)?;
+        body.out.put(format!("{next}:"));
+        first += shares.threads;
+    }
+    body.out.put(format!("{end}: ret;"));
+    let registers = body.out.registers();
+    Ok(Written { body: body.out.text, registers, params, steps })
+}
+
+/// The largest number that comes up in `part`'s indices.
+fn largest(part: &Part) -> i128 {
+    let extents = part.extents();
+    let nodes = part.nodes.iter().filter_map(|node| match node {
+        Node::Count(at) | Node::Load { at, .. } => Some(at),
+        _ => None,
+    });
+    let indices = nodes.chain(part.stores.iter().map(|store| &store.at));
+    let starts = part.nodes.iter().map(|node| if let Node::Start { most, .. } = node { i128::from(*most) } else { 0 });
+    indices.map(|at| at.largest(&extents)).chain(starts).max().unwrap_or(0)
+}
+
+impl<'a> Body<'a> {
+    /// The bank of indices.
+    const fn bank(&self) -> Bank {
+        if self.wide { Bank::B64 } else { Bank::B32 }
+    }
+
+    /// An operation on indices.
+    fn index_op(&mut self, op: &str, args: &[&str]) -> String {
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.op(self.bank(), &format!("{op}.u{bits}"), args)
+    }
+
+    fn below(&mut self, at: &str, limit: u64) -> String {
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.op(Bank::Pred, &format!("setp.lt.u{bits}"), &[at, &limit.to_string()])
+    }
+
+    fn leave_unless_below(&mut self, at: &str, limit: u64, to: &str) {
+        let inside = self.below(at, limit);
+        self.out.put(format!("@!{inside} bra {to};"));
+    }
+
+    /// Writes what thread number `step` of a part does, which goes on at `end`.
+    fn part(
+        &mut self,
+        part: &'a Part,
+        shares: &Shares,
+        step: &str,
+        unaligned: &str,
+        end: &str,
+    ) -> Result<(), LoopsError> {
+        let kept = part.dims.len();
+        self.part = part;
+        self.types = part.types(&self.loops.inputs)?;
+        (self.axis, self.folds) = (shares.axis, shares.folds);
+        self.needs = needs(part, shares.axis);
+        self.counters = vec![String::new(); part.extents().len()];
+        self.known = vec![HashMap::new()];
+        let along = shares.along(part);
+        let mut left = step.to_owned();
+        for dim in (0..kept).rev() {
+            let extent = if dim + 1 == kept { along } else { part.dims[dim] }.to_string();
+            self.counters[dim] = if dim == 0 { left.clone() } else { self.index_op("rem", &[&left, &extent]) };
+            if dim > 0 {
+                left = self.index_op("div", &[&left, &extent]);
+            }
+        }
+        let scalars = self.out.label();
+        let go_on = format!("bra {end};");
+        let lanes = shares.lanes;
+        if lanes == 1 || self.folds {
+            if self.folds {
+                self.out.put(format!("@{unaligned} bra {scalars};"));
+                self.vectors = true;
+                self.steps(1, lanes);
+                self.out.put(go_on.clone());
+                self.out.put(format!("{scalars}:"));
+                self.known = vec![HashMap::new()];
+            }
+            self.vectors = false;
+            self.steps(1, 1);
+            self.out.put(go_on);
+            return Ok(());
+        }
+        // The first threads take a whole vector each, and those after them one step each of what is left.
+        let (whole, rest) = (part.dims[kept - 1] / lanes, part.dims[kept - 1] % lanes);
+        let own = self.counters[kept - 1].clone();
+        let first = self.index_op("mul.lo", &[&own, &lanes.to_string()]);
+        let is_whole = (rest > 0).then(|| self.below(&own, whole));
+        if let Some(is_whole) = &is_whole {
+            self.out.put(format!("@!{is_whole} bra {scalars};"));
+        }
+        self.out.put(format!("@{unaligned} bra {scalars};"));
+        self.counters[kept - 1].clone_from(&first);
+        let outside = self.known.clone();
+        self.vectors = true;
+        self.steps(lanes, lanes);
+        self.out.put(go_on.clone());
+
+        self.out.put(format!("{scalars}:"));
+        self.known = outside;
+        self.vectors = false;
+        let (first, last) = match &is_whole {
+            None => (first.clone(), self.index_op("add", &[&first, &lanes.to_string()])),
+            Some(is_whole) => {
+                let select = if self.wide { "selp.b64" } else { "selp.b32" };
+                let single = self.index_op("add", &[&own, &(whole * (lanes - 1)).to_string()]);
+                let first = self.out.op(self.bank(), select, &[&first, &single, is_whole]);
+                let count = self.out.op(self.bank(), select, &[&lanes.to_string(), "1", is_whole]);
+                let last = self.index_op("add", &[&first, &count]);
+                (first, last)
+            }
+        };
+        let at = self.copy(self.bank(), &first);
+        let again = self.out.label();
+        self.out.put(format!("{again}:"));
+        self.counters[kept - 1].clone_from(&at);
+        self.steps(1, 1);
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("add.u{bits} {at}, {at}, 1;"));
+        let more = self.out.op(Bank::Pred, &format!("setp.lt.u{bits}"), &[&at, &last]);
+        self.out.put(format!("@{more} bra {again};"));
+        self.out.put(go_on);
+        Ok(())
+    }
+
+    /// A register of its own with what `from` holds.
+    fn copy(&mut self, bank: Bank, from: &str) -> String {
+        let to = self.out.reg(bank);
+        self.set(bank, &to, from);
+        to
+    }
+
+    fn set(&mut self, bank: Bank, to: &str, from: &str) {
+        let op = match bank {
+            Bank::Pred => "mov.pred",
+            Bank::B16 => "mov.b16",
+            Bank::B32 => "mov.b32",
+            Bank::B64 => "mov.b64",
+        };
+        self.out.put(format!("{op} {to}, {from};"));
+    }
+
+    /// Writes `count` steps along the part's own dimensions, with those of its fold in vectors of `lanes` where its
+    /// axis is there.
+    fn steps(&mut self, count: u64, lanes: u64) {
+        let part = self.part;
+        self.known.push(HashMap::new());
+        if let Some(fold) = &part.fold {
+            self.fold(fold, count, lanes);
+        }
+        // What it takes from memory that stores go to, before any of them.
+        let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
+        let old = part.nodes.iter().enumerate().filter(|(nth, node)| {
+            matches!(node, Node::Load { input, .. } if in_place(input)) && !self.needs[*nth].fold
+        });
+        for (nth, _) in old.collect::<Vec<_>>() {
+            let steps = if self.needs[nth].axis { count } else { 1 };
+            for step in 0..steps {
+                if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+            }
+        }
+        for (nth, store) in part.stores.iter().enumerate() {
+            self.store(nth, store, count);
+        }
+        self.known.pop();
+    }
+
+    // --- folds --------------------------------------------------------------------------------
+
+    fn fold(&mut self, fold: &'a Fold, count: u64, lanes: u64) {
+        let own = self.part.dims.len();
+        self.before_loop(&fold.next, count);
+        let banks: Vec<Bank> = fold.inits.iter().map(|init| Bank::of(self.types[*init])).collect();
+        let mut sums: Vec<Vec<String>> = Vec::with_capacity(banks.len());
+        for (init, bank) in fold.inits.iter().zip(&banks) {
+            let each = (0..count).map(|step| {
+                let init = self.node(*init, step);
+                self.copy(*bank, &init)
+            });
+            sums.push(each.collect());
+        }
+        self.held.clone_from(&sums);
+        let bits = if self.wide { 64 } else { 32 };
+        let mut open = Vec::new();
+        let (last, outer) = match fold.dims.split_last() {
+            Some((last, outer)) => (Some(*last), outer),
+            None => (None, &[][..]),
+        };
+        for (nth, extent) in outer.iter().enumerate() {
+            let at = self.copy(self.bank(), "0");
+            let again = self.out.label();
+            self.out.put(format!("{again}:"));
+            self.counters[own + nth].clone_from(&at);
+            open.push((at, again, *extent));
+        }
+        match last {
+            None => self.fold_once(fold, &banks, &sums, count),
+            Some(extent) => {
+                let at = self.copy(self.bank(), "0");
+                self.counters[own + outer.len()].clone_from(&at);
+                let by = if self.folds { lanes } else { 1 };
+                let (whole, rest) = (extent / by, extent % by);
+                let again = self.out.label();
+                self.out.put(format!("{again}:"));
+                self.fold_once(fold, &banks, &sums, if self.folds { by } else { count });
+                self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
+                let more = self.below(&at, whole * by);
+                self.out.put(format!("@{more} bra {again};"));
+                if rest > 0 {
+                    // The counter is where the last vector ended.
+                    self.vectors = false;
+                    self.fold_once(fold, &banks, &sums, rest);
+                    self.vectors = true;
+                }
+            }
+        }
+        for (at, again, extent) in open.into_iter().rev() {
+            self.out.put(format!("add.u{bits} {at}, {at}, 1;"));
+            let more = self.below(&at, extent);
+            self.out.put(format!("@{more} bra {again};"));
+        }
+        self.held = sums;
+    }
+
+    /// Folds what `count` steps of the axis find, all into one where it is the fold's, else each into its own. What
+    /// that comes to is in `sums` again.
+    fn fold_once(&mut self, fold: &'a Fold, banks: &[Bank], sums: &[Vec<String>], count: u64) {
+        self.known.push(HashMap::new());
+        let mut found: Vec<Vec<String>> = Vec::with_capacity(sums.len());
+        if self.folds {
+            for step in 0..count {
+                let next: Vec<String> = fold.next.iter().map(|next| self.node(*next, step)).collect();
+                self.held = next.into_iter().map(|next| vec![next]).collect();
+            }
+            found.append(&mut self.held);
+        } else {
+            for next in &fold.next {
+                found.push((0..count).map(|step| self.node(*next, step)).collect());
+            }
+        }
+        // One may have become what another was.
+        let moved = |register: &String| sums.iter().flatten().any(|sum| sum == register);
+        for ((found, sums), bank) in found.iter_mut().zip(sums).zip(banks) {
+            for (found, sum) in found.iter_mut().zip(sums) {
+                if found != sum && moved(found) {
+                    *found = self.copy(*bank, found);
+                }
+            }
+        }
+        for ((found, sums), bank) in found.iter().zip(sums).zip(banks) {
+            for (found, sum) in found.iter().zip(sums).filter(|(found, sum)| found != sum) {
+                self.set(*bank, sum, found);
+            }
+        }
+        self.held = sums.to_vec();
+        self.known.pop();
+    }
+
+    /// Works out what `next` needs that no turn of the fold changes.
+    fn before_loop(&mut self, next: &[usize], count: u64) {
+        let part = self.part;
+        let mut left = next.to_vec();
+        let mut seen = vec![false; part.nodes.len()];
+        while let Some(node) = left.pop() {
+            if std::mem::replace(&mut seen[node], true) {
+                continue;
+            }
+            if !self.needs[node].fold {
+                (0..if self.needs[node].axis { count } else { 1 }).for_each(|step| drop(self.node(node, step)));
+                continue;
+            }
+            left.extend(operands(&part.nodes[node]));
+        }
+    }
+
+    // --- memory -------------------------------------------------------------------------------
+
+    /// Where the element at `at` of the buffer at `base` is, in step `step` of the vector: a register, and how many
+    /// bytes from there.
+    fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
+        let by = self.axis.map_or(Some(0), |axis| factor(at, axis, &self.needs));
+        let known = by.is_some().then(|| self.find(&Known::Address(key.0, key.1))).flatten();
+        let address = known.unwrap_or_else(|| {
+            let index = self.index(at, if by.is_some() { 0 } else { step });
+            let size = bytes.to_string();
+            let offset = if self.wide {
+                self.out.op(Bank::B64, "mul.lo.u64", &[&index, &size])
+            } else {
+                self.out.op(Bank::B64, "mul.wide.u32", &[&index, &size])
+            };
+            let address = self.out.op(Bank::B64, "add.u64", &[base, &offset]);
+            if by.is_some() {
+                self.know(Known::Address(key.0, key.1), &address);
+            }
+            address
+        });
+        (address, by.unwrap_or(0) * step as i64 * bytes as i64)
+    }
+
+    /// The register with an element, or with its bits where it is a float of 16.
+    fn load(&mut self, node: usize, input: usize, at: &Index, step: u64) -> String {
+        let ty = self.types[node];
+        let base = self.inputs[input].clone();
+        let per = VECTOR / ty.bytes();
+        if !(self.vectors && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.needs))) {
+            let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
+            let from = place(&address, offset);
+            return match ty {
+                Ty::S64 | Ty::U64 | Ty::F64 => self.out.op(Bank::B64, "ld.global.b64", &[&from]),
+                Ty::S32 | Ty::U32 | Ty::F32 => self.out.op(Bank::B32, "ld.global.b32", &[&from]),
+                Ty::Bf16 | Ty::F16 => self.out.op(Bank::B16, "ld.global.b16", &[&from]),
+                Ty::S16 | Ty::U16 => {
+                    let word = self.out.op(Bank::B32, "ld.global.u16", &[&from]);
+                    self.element(ty, &word, 0)
+                }
+                Ty::Pred | Ty::S8 | Ty::U8 => {
+                    let word = self.out.op(Bank::B32, "ld.global.u8", &[&from]);
+                    self.element(ty, &word, 0)
+                }
+            };
+        }
+        let first = step / per * per;
+        let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
+        let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
+        let (bank, op, words) =
+            if ty.bytes() == 8 { (Bank::B64, "ld.global.v2.b64", 2) } else { (Bank::B32, "ld.global.v4.b32", 4) };
+        let words: Vec<String> = (0..words).map(|_| self.out.reg(bank)).collect();
+        self.out.put(format!("{op} {{{}}}, {};", words.join(", "), place(&address, offset)));
+        let in_word = per / words.len() as u64;
+        for (nth, word) in words.iter().enumerate() {
+            let elements: Vec<String> = if is_half(ty) {
+                let halves = [self.out.reg(Bank::B16), self.out.reg(Bank::B16)];
+                self.out.put(format!("mov.b32 {{{}, {}}}, {word};", halves[0], halves[1]));
+                halves.into()
+            } else {
+                (0..in_word).map(|at| self.element(ty, word, at)).collect()
+            };
+            for (at, element) in (first + nth as u64 * in_word..).zip(elements) {
+                self.know(known(at), &element);
+            }
+        }
+        self.find(&known(step)).unwrap_or_default()
+    }
+
+    /// Element `nth` of those that a word holds, which is not of floats of 16 bits.
+    fn element(&mut self, ty: Ty, word: &str, nth: u64) -> String {
+        let bits = 8 * ty.bytes();
+        if bits >= 32 {
+            return word.to_owned();
+        }
+        let above = 32 - bits * (nth + 1);
+        let high = if above > 0 { self.out.op(Bank::B32, "shl.b32", &[word, &above.to_string()]) } else { word.into() };
+        let op = if ty.is_signed() { "shr.s32" } else { "shr.u32" };
+        let own = self.out.op(Bank::B32, op, &[&high, &(32 - bits).to_string()]);
+        if ty == Ty::Pred { self.out.op(Bank::Pred, "setp.ne.u32", &[&own, "0"]) } else { own }
+    }
+
+    /// The bits of node `of`, an element of type `ty`, in the register it is stored from.
+    fn bits(&mut self, ty: Ty, of: usize, step: u64) -> String {
+        if is_half(ty) {
+            return self.raw(of, step);
+        }
+        let val = self.node(of, step);
+        if ty == Ty::Pred { self.out.op(Bank::B32, "selp.b32", &["1", "0", &val]) } else { val }
+    }
+
+    fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
+        let Store { output, at, of } = store;
+        let ty = self.loops.outputs[*output].ty;
+        let base = self.outputs[*output].clone();
+        let per = VECTOR / ty.bytes();
+        let vectors = self.vectors && !self.folds;
+        let mut step = 0;
+        while step < count {
+            let elements = if vectors { per } else { 1 };
+            let mut values = Vec::with_capacity(elements as usize);
+            for step in step..step + elements {
+                values.push(self.bits(ty, *of, step));
+            }
+            let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
+            let to = place(&address, offset);
+            let statement = if vectors {
+                let words = self.words(ty, &values);
+                let op = if ty.bytes() == 8 { "st.global.v2.b64" } else { "st.global.v4.b32" };
+                format!("{op} {to}, {{{}}};", words.join(", "))
+            } else {
+                let op = match ty {
+                    Ty::Bf16 | Ty::F16 => "b16",
+                    Ty::S16 | Ty::U16 => "u16",
+                    Ty::Pred | Ty::S8 | Ty::U8 => "u8",
+                    ty if ty.bytes() == 8 => "b64",
+                    _ => "b32",
+                };
+                format!("st.global.{op} {to}, {};", values[0])
+            };
+            self.out.put(statement);
+            step += elements;
+        }
+    }
+
+    /// The words that hold `values` side by side.
+    fn words(&mut self, ty: Ty, values: &[String]) -> Vec<String> {
+        if is_half(ty) {
+            let word = |halves: &[String]| self.out.op(Bank::B32, "mov.b32", &[&format!("{{{}}}", halves.join(", "))]);
+            return values.chunks(2).map(word).collect();
+        }
+        let bits = 8 * ty.bytes();
+        if bits >= 32 {
+            return values.to_vec();
+        }
+        let mask = format!("{:#x}", (1u32 << bits) - 1);
+        let word = |values: &[String]| {
+            let mut word = self.out.op(Bank::B32, "and.b32", &[&values[0], &mask]);
+            for (nth, val) in values.iter().enumerate().skip(1) {
+                let own = self.out.op(Bank::B32, "and.b32", &[val, &mask]);
+                let own = self.out.op(Bank::B32, "shl.b32", &[&own, &(bits * nth as u64).to_string()]);
+                word = self.out.op(Bank::B32, "or.b32", &[&word, &own]);
+            }
+            word
+        };
+        values.chunks((32 / bits) as usize).map(word).collect()
+    }
+
+    // --- numbers ------------------------------------------------------------------------------
+
+    fn find(&self, what: &Known) -> Option<String> {
+        self.known.iter().rev().find_map(|known| known.get(what)).cloned()
+    }
+
+    fn know(&mut self, what: Known, register: &str) {
+        if let Some(known) = self.known.last_mut() {
+            known.insert(what, register.to_owned());
+        }
+    }
+
+    /// The register that holds the bits of node `node`, a float of 16, in step `step` of the vector. Where it is only
+    /// moved they are what they were: to be a float of 32 on the way would change what is no number.
+    fn raw(&mut self, node: usize, step: u64) -> String {
+        let step = if self.needs[node].axis { step } else { 0 };
+        let known = Known::Raw(node, step);
+        if let Some(register) = self.find(&known) {
+            return register;
+        }
+        let ty = self.types[node];
+        let register = match &self.part.nodes[node] {
+            Node::Load { input, at } => self.load(node, *input, at, step),
+            Node::Const(_, bits) => {
+                let word = self.out.op(Bank::B32, "mov.b32", &[&(bits & 0xffff).to_string()]);
+                self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
+            }
+            Node::Select(pred, a, b) => {
+                let (pred, a, b) = (self.node(*pred, step), self.raw(*a, step), self.raw(*b, step));
+                self.out.op(Bank::B16, "selp.u16", &[&a, &b, &pred])
+            }
+            Node::Convert(_, a) if self.types[*a] == ty => self.raw(*a, step),
+            Node::Bitcast(_, a) if is_half(self.types[*a]) => self.raw(*a, step),
+            Node::Bitcast(_, a) => {
+                let word = self.node(*a, step);
+                self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
+            }
+            _ => {
+                let val = self.node(node, step);
+                self.out.narrow(ty, &val)
+            }
+        };
+        self.know(known, &register);
+        register
+    }
+
+    /// The register that holds node `node`, in step `step` of the vector.
+    fn node(&mut self, node: usize, step: u64) -> String {
+        let step = if self.needs[node].axis { step } else { 0 };
+        let known = Known::Node(node, step);
+        if let Some(register) = self.find(&known) {
+            return register;
+        }
+        let part = self.part;
+        let ty = self.types[node];
+        let register = match &part.nodes[node] {
+            Node::Const(ty, bits) => self.out.constant(*ty, *bits),
+            Node::Count(at) => {
+                let at = self.index(at, step);
+                if self.wide { at } else { self.out.op(Bank::B64, "cvt.u64.u32", &[&at]) }
+            }
+            Node::Start { of, most } => self.start(*of, *most, step),
+            Node::Load { .. } | Node::Bitcast(..) if is_half(ty) => {
+                let bits = self.raw(node, step);
+                self.out.widen(ty, &bits)
+            }
+            Node::Load { input, at } => self.load(node, *input, at, step),
+            // Where the axis is the fold's there is one, which each step takes from the step before it.
+            Node::Held(held) => self.held[*held][if self.folds { 0 } else { step as usize }].clone(),
+            Node::Unary(op, a) => {
+                let of = self.types[*a];
+                let a = self.node(*a, step);
+                self.out.unary(*op, of, &a)
+            }
+            Node::Binary(op, a, b) => {
+                let (a, b) = (self.node(*a, step), self.node(*b, step));
+                self.out.binary(*op, ty, &a, &b)
+            }
+            Node::Compare(op, a, b) => {
+                let of = self.types[*a];
+                let (a, b) = (self.node(*a, step), self.node(*b, step));
+                self.out.compare(*op, of, &a, &b)
+            }
+            Node::Select(pred, a, b) => {
+                let (pred, a, b) = (self.node(*pred, step), self.node(*a, step), self.node(*b, step));
+                self.out.select(ty, &pred, &a, &b)
+            }
+            Node::Fma(a, b, c) => {
+                let (a, b, c) = (self.node(*a, step), self.node(*b, step), self.node(*c, step));
+                self.out.fma(ty, &a, &b, &c)
+            }
+            Node::Convert(to, a) => {
+                let from = self.types[*a];
+                let a = self.node(*a, step);
+                self.out.convert(from, *to, &a)
+            }
+            Node::Bitcast(to, a) if is_half(self.types[*a]) => {
+                let bits = self.raw(*a, step);
+                self.out.unsigned(*to, &bits)
+            }
+            Node::Bitcast(to, a) => {
+                let from = self.types[*a];
+                let a = self.node(*a, step);
+                self.out.bitcast(from, *to, &a)
+            }
+        };
+        self.know(known, &register);
+        register
+    }
+
+    /// Integer node `of`, moved to between 0 and `most`, as an index.
+    fn start(&mut self, of: usize, most: u64, step: u64) -> String {
+        let ty = self.types[of];
+        let val = self.node(of, step);
+        let most = most.to_string();
+        if ty.bytes() < 8 {
+            // Of 32 bits or fewer, so `most` is too, or is more than any.
+            let val = if ty.is_signed() { self.out.op(Bank::B32, "max.s32", &[&val, "0"]) } else { val };
+            if self.wide {
+                let val = self.out.op(Bank::B64, "cvt.u64.u32", &[&val]);
+                return self.out.op(Bank::B64, "min.u64", &[&val, &most]);
+            }
+            return self.out.op(Bank::B32, "min.u32", &[&val, &most]);
+        }
+        let val = if ty.is_signed() { self.out.op(Bank::B64, "max.s64", &[&val, "0"]) } else { val };
+        let val = self.out.op(Bank::B64, "min.u64", &[&val, &most]);
+        if self.wide { val } else { self.out.op(Bank::B32, "cvt.u32.u64", &[&val]) }
+    }
+
+    /// A register with `at`, in step `step` of the vector.
+    fn index(&mut self, at: &Index, step: u64) -> String {
+        // What is taken away comes last, so that nothing on the way is below zero.
+        let mut sum = (at.constant > 0).then(|| at.constant.to_string());
+        let mut taken: Vec<(String, u64)> = at.constant.checked_neg().filter(|by| *by > 0)
+            .map(|by| (by.to_string(), 1)).into_iter().collect();
+        for (atom, by) in &at.terms {
+            let own = self.atom(atom, step);
+            if *by < 0 {
+                taken.push((own, by.unsigned_abs()));
+                continue;
+            }
+            sum = Some(match (sum, *by) {
+                (None, 1) => own,
+                (None, by) => self.index_op("mul.lo", &[&own, &by.to_string()]),
+                (Some(sum), 1) => self.index_op("add", &[&own, &sum]),
+                (Some(sum), by) => self.index_op("mad.lo", &[&own, &by.to_string(), &sum]),
+            });
+        }
+        let mut sum = match sum {
+            Some(sum) if sum.starts_with('%') => sum,
+            constant => self.copy(self.bank(), &constant.unwrap_or_else(|| "0".into())),
+        };
+        for (own, by) in taken {
+            let own = if by == 1 { own } else { self.index_op("mul.lo", &[&own, &by.to_string()]) };
+            sum = self.index_op("sub", &[&sum, &own]);
+        }
+        sum
+    }
+
+    fn atom(&mut self, atom: &Atom, step: u64) -> String {
+        let step = if atom_needs(atom, &self.needs, self.part.dims.len(), self.axis).axis { step } else { 0 };
+        let known = Known::Atom(atom.clone(), step);
+        if let Some(register) = self.find(&known) {
+            return register;
+        }
+        let register = match atom {
+            Atom::Dim(dim) if step == 0 => return self.counters[*dim].clone(),
+            Atom::Dim(dim) => {
+                let first = self.counters[*dim].clone();
+                self.index_op("add", &[&first, &step.to_string()])
+            }
+            Atom::Start(node, _) => return self.node(*node, step),
+            Atom::Div(of, n) | Atom::Mod(of, n) => {
+                let of = self.index(of, step);
+                self.index_op(if matches!(atom, Atom::Div(..)) { "div" } else { "rem" }, &[&of, &n.to_string()])
+            }
+        };
+        self.know(known, &register);
+        register
+    }
+}
+
+fn place(address: &str, offset: i64) -> String {
+    if offset == 0 { format!("[{address}]") } else { format!("[{address} + {offset}]") }
+}
+
+/// The nodes that `node` is worked out from, those in its index included.
+pub(super) fn operands(node: &Node) -> Vec<usize> {
+    fn starts(at: &Index, into: &mut Vec<usize>) {
+        for (atom, _) in &at.terms {
+            match atom {
+                Atom::Dim(_) => {}
+                Atom::Start(node, _) => into.push(*node),
+                Atom::Div(of, _) | Atom::Mod(of, _) => starts(of, into),
+            }
+        }
+    }
+    let mut found = Vec::new();
+    match node {
+        Node::Const(..) | Node::Held(_) => {}
+        Node::Count(at) | Node::Load { at, .. } => starts(at, &mut found),
+        Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => found.push(*a),
+        Node::Binary(_, a, b) | Node::Compare(_, a, b) => found.extend([*a, *b]),
+        Node::Select(a, b, c) | Node::Fma(a, b, c) => found.extend([*a, *b, *c]),
+    }
+    found
+}
+
+/// What each node of `part` depends on.
+pub(super) fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
+    let mut all: Vec<Needs> = Vec::with_capacity(part.nodes.len());
+    for node in &part.nodes {
+        let mut own = match node {
+            // Each step of the vector holds its own, or what the step before it left.
+            Node::Held(_) => Needs { axis: true, fold: true },
+            Node::Count(at) | Node::Load { at, .. } => index_needs(at, &all, part.dims.len(), axis),
+            _ => Needs::default(),
+        };
+        for operand in operands(node) {
+            own.axis |= all[operand].axis;
+            own.fold |= all[operand].fold;
+        }
+        all.push(own);
+    }
+    all
+}
+
+fn index_needs(at: &Index, nodes: &[Needs], kept: usize, axis: Option<usize>) -> Needs {
+    at.terms.iter().fold(Needs::default(), |all, (atom, _)| {
+        let own = atom_needs(atom, nodes, kept, axis);
+        Needs { axis: all.axis || own.axis, fold: all.fold || own.fold }
+    })
+}
+
+/// What `atom` depends on, in a part of `kept` dimensions of its own.
+fn atom_needs(atom: &Atom, nodes: &[Needs], kept: usize, axis: Option<usize>) -> Needs {
+    match atom {
+        Atom::Dim(dim) => Needs { axis: Some(*dim) == axis, fold: *dim >= kept },
+        Atom::Start(node, _) => nodes[*node],
+        Atom::Div(of, _) | Atom::Mod(of, _) => index_needs(of, nodes, kept, axis),
+    }
+}

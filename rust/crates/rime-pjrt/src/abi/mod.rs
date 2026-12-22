@@ -31,6 +31,7 @@ use types::*;
 
 use crate::client::{Backend, Buffer, Client, Event, Executable, strided};
 use crate::program::Shape;
+use crate::sharding::Split;
 use crate::{Code, Element, Error};
 
 /// What a plugin has to say about itself: how to make its backend.
@@ -308,8 +309,26 @@ struct BufferHandle {
 
 struct LoadedHandle {
     executable: Arc<Executable>,
-    device: [*mut PJRT_Device; 1],
-    memory: *mut PJRT_Memory,
+    /// Its devices in the order the program numbers them, with their memories and those numbers.
+    devices: Vec<*mut PJRT_Device>,
+    memories: Vec<*mut PJRT_Memory>,
+    numbers: Vec<PJRT_LogicalDeviceIds>,
+}
+
+/// Messages of `OpSharding`, as C takes a list of them.
+struct Shardings {
+    messages: Vec<Vec<u8>>,
+    starts: Vec<*const c_char>,
+    sizes: Vec<usize>,
+}
+
+impl Shardings {
+    fn new(splits: &[Option<Split>]) -> Self {
+        let messages: Vec<Vec<u8>> = splits.iter().map(|split| split.as_ref().map_or_else(Vec::new, sharding)).collect();
+        let starts = messages.iter().map(|message| message.as_ptr().cast()).collect();
+        let sizes = messages.iter().map(Vec::len).collect();
+        Self { messages, starts, sizes }
+    }
 }
 
 struct ExecutableHandle {
@@ -324,6 +343,8 @@ struct ExecutableHandle {
     kind_sizes: Vec<usize>,
     input_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
     output_layouts: Vec<*mut PJRT_Layouts_MemoryLayout>,
+    input_shardings: Shardings,
+    output_shardings: Shardings,
 }
 
 impl Drop for ExecutableHandle {
@@ -448,7 +469,7 @@ fn give_layout(rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
 impl ExecutableHandle {
     fn new(executable: Arc<Executable>) -> Self {
         let compiled = executable.compiled();
-        let outputs: Vec<&Shape> = executable.outputs().collect();
+        let outputs = executable.outputs();
         let layout = |shape: &Shape| give_layout(shape.dims.len());
         let count = compiled.inputs.len().max(outputs.len());
         Self {
@@ -459,7 +480,9 @@ impl ExecutableHandle {
             kinds: vec![MEMORY_KIND.as_ptr().cast(); count],
             kind_sizes: vec![MEMORY_KIND.len(); count],
             input_layouts: compiled.inputs.iter().map(|input| layout(&compiled.tensors[*input].shape)).collect(),
-            output_layouts: outputs.iter().map(|shape| layout(shape)).collect(),
+            output_layouts: outputs.iter().map(layout).collect(),
+            input_shardings: Shardings::new(&compiled.splits.0),
+            output_shardings: Shardings::new(&compiled.splits.1),
             executable,
         }
     }
@@ -626,8 +649,11 @@ functions! {
         let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
         let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
         let executable = Arc::new(client.client.compile(code, options)?);
-        let (device, memory) = client.place(executable.device())?;
-        (*args).executable = Box::into_raw(Box::new(LoadedHandle { executable, device: [device], memory })).cast();
+        let places = executable.devices().iter().map(|device| client.place(*device));
+        let (devices, memories) = places.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        let numbers = (0..executable.devices().len() as c_int).map(|partition| PJRT_LogicalDeviceIds { replica: 0, partition });
+        let numbers = numbers.collect();
+        (*args).executable = Box::into_raw(Box::new(LoadedHandle { executable, devices, memories, numbers })).cast();
     }
 
     fn client_buffer_from_host(args: PJRT_Client_BufferFromHostBuffer_Args) {
@@ -843,14 +869,13 @@ functions! {
 
     fn loaded_devices(args: PJRT_LoadedExecutable_AddressableDevices_Args) {
         let loaded: &LoadedHandle = behind((*args).executable)?;
-        ((*args).addressable_devices, (*args).num_addressable_devices) = (loaded.device.as_ptr(), loaded.device.len());
+        ((*args).addressable_devices, (*args).num_addressable_devices) = (loaded.devices.as_ptr(), loaded.devices.len());
     }
 
     fn loaded_logical_ids(args: PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args) {
-        // Programs have one replica of one partition.
-        static ONLY: PJRT_LogicalDeviceIds = PJRT_LogicalDeviceIds { replica: 0, partition: 0 };
-        (*args).addressable_device_logical_ids = (&raw const ONLY).cast_mut();
-        (*args).num_addressable_device_logical_ids = 1;
+        let numbers = &behind::<_, LoadedHandle>((*args).executable)?.numbers;
+        (*args).addressable_device_logical_ids = numbers.as_ptr().cast_mut();
+        (*args).num_addressable_device_logical_ids = numbers.len();
     }
 
     fn loaded_assignment(args: PJRT_LoadedExecutable_GetDeviceAssignment_Args) {
@@ -859,7 +884,7 @@ functions! {
             unsafe { drop_handle::<_, Vec<u8>>(assignment) };
         }
         let loaded: &LoadedHandle = behind((*args).executable)?;
-        let assignment = Box::new(assignment(loaded.executable.device()));
+        let assignment = Box::new(assignment(loaded.executable.devices()));
         ((*args).serialized_bytes, (*args).serialized_bytes_size) = (assignment.as_ptr().cast(), assignment.len());
         (*args).serialized_device_assignment = Box::into_raw(assignment).cast();
         (*args).serialized_device_assignment_deleter = Some(delete);
@@ -892,29 +917,36 @@ functions! {
         if option!(num_send_ops).unwrap_or(0) != 0 || option!(num_recv_ops).unwrap_or(0) != 0 {
             return Err(Error::unimplemented("programs that send to or receive from the host"));
         }
-        if (*args).num_devices != 1 {
-            return Err(Error::invalid(format!("a program for one device is run on {}", (*args).num_devices)));
+        let count = loaded.devices.len();
+        if (*args).num_devices != count {
+            return Err(Error::invalid(format!("a program for {count} devices is run on {}", (*args).num_devices)));
         }
-        if !(*args).execute_device.is_null() && (*args).execute_device != loaded.device[0] {
+        // It names one device where the program could run on any.
+        if !(*args).execute_device.is_null() && loaded.devices != [(*args).execute_device] {
             return Err(Error::invalid("a program is run on another device than it was compiled for"));
         }
-        let given = elements(*elements((*args).argument_lists, 1)?.as_ptr(), (*args).num_args)?;
-        let given: Vec<&BufferHandle> = given.iter().map(|arg| behind(*arg)).collect::<Result<_, _>>()?;
+        let mut given: Vec<&BufferHandle> = Vec::with_capacity(count * (*args).num_args);
+        for list in elements((*args).argument_lists, count)? {
+            for arg in elements(*list, (*args).num_args)? {
+                given.push(behind(*arg)?);
+            }
+        }
         let buffers: Vec<&Buffer> = given.iter().map(|arg| &arg.buffer).collect();
         let keep = option!(non_donatable_input_indices).zip(option!(num_non_donatable_input_indices));
         let keep = keep.map_or(Ok(&[][..]), |(first, count)| elements(first, count))?;
         // Before the program takes any argument over.
-        let into = elements((*args).output_lists, 1)?[0];
-        if loaded.executable.outputs().len() > 0 {
-            present(into)?;
+        let lists = elements((*args).output_lists, count)?;
+        if !loaded.executable.outputs().is_empty() {
+            lists.iter().try_for_each(|list| present(*list))?;
         }
-        let (results, done) = loaded.executable.execute(&buffers, keep)?;
-        for (nth, result) in results.into_iter().enumerate() {
-            let place = (loaded.device[0], loaded.memory);
-            into.add(nth).write(BufferHandle::give(result, place));
-        }
-        if !(*args).device_complete_events.is_null() {
-            (*args).device_complete_events.write(give_event(done));
+        let places = loaded.devices.iter().copied().zip(loaded.memories.iter().copied());
+        for (nth, ((results, done), place)) in loaded.executable.execute(&buffers, keep)?.into_iter().zip(places).enumerate() {
+            for (result, buffer) in results.into_iter().enumerate() {
+                lists[nth].add(result).write(BufferHandle::give(buffer, place));
+            }
+            if !(*args).device_complete_events.is_null() {
+                (*args).device_complete_events.add(nth).write(give_event(done));
+            }
         }
     }
 
@@ -932,7 +964,7 @@ functions! {
     }
 
     fn executable_partitions(args: PJRT_Executable_NumPartitions_Args) {
-        (*args).num_partitions = 1;
+        (*args).num_partitions = behind::<_, ExecutableHandle>((*args).executable)?.executable.devices().len();
     }
 
     fn executable_outputs(args: PJRT_Executable_NumOutputs_Args) {
@@ -1185,6 +1217,20 @@ functions! {
         let layouts = &behind::<_, ExecutableHandle>((*args).executable)?.input_layouts;
         ((*args).layouts, (*args).num_parameters) = (layouts.as_ptr().cast_mut(), layouts.len());
     }
+
+    // --- shardings ------------------------------------------------------------------------------
+
+    fn shardings_of_parameters(args: PJRT_Shardings_PJRT_Executable_ParameterShardings_Args) {
+        let shardings = &behind::<_, ExecutableHandle>((*args).executable)?.input_shardings;
+        (*args).num_parameters = shardings.messages.len();
+        ((*args).shardings, (*args).sharding_sizes) = (shardings.starts.as_ptr(), shardings.sizes.as_ptr());
+    }
+
+    fn shardings_of_outputs(args: PJRT_Shardings_PJRT_Executable_OutputShardings_Args) {
+        let shardings = &behind::<_, ExecutableHandle>((*args).executable)?.output_shardings;
+        (*args).num_outputs = shardings.messages.len();
+        ((*args).shardings, (*args).sharding_sizes) = (shardings.starts.as_ptr(), shardings.sizes.as_ptr());
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1208,18 +1254,54 @@ fn copy(
     Ok(BufferHandle::give(from.buffer.copy_to(device)?, place))
 }
 
-/// XLA's `DeviceAssignmentProto` for one replica of one partition on `device`.
-fn assignment(device: i64) -> Vec<u8> {
-    let mut id = Vec::new();
-    let mut left = device as u64;
+/// Adds `value` to a protocol buffer message, seven bits in each byte.
+fn varint(message: &mut Vec<u8>, value: u64) {
+    let mut left = value;
     while left >= 0x80 {
-        id.push(left as u8 | 0x80);
+        message.push(left as u8 | 0x80);
         left >>= 7;
     }
-    id.push(left as u8);
-    // Replicas and partitions, then the devices of the one partition.
-    let mut message = vec![0x08, 1, 0x10, 1, 0x1a, id.len() as u8 + 2, 0x0a, id.len() as u8];
-    message.append(&mut id);
+    message.push(left as u8);
+}
+
+/// Adds field `number` to a protocol buffer message: the integers in `values`, one after the other.
+fn packed(message: &mut Vec<u8>, number: u8, values: impl IntoIterator<Item = u64>) {
+    let mut all = Vec::new();
+    values.into_iter().for_each(|value| varint(&mut all, value));
+    message.push(number << 3 | 2);
+    varint(message, all.len() as u64);
+    message.append(&mut all);
+}
+
+/// XLA's `DeviceAssignmentProto` for one replica of a partition on each of `devices`.
+fn assignment(devices: &[i64]) -> Vec<u8> {
+    let mut message = vec![0x08, 1, 0x10];
+    varint(&mut message, devices.len() as u64);
+    for device in devices {
+        let mut one = Vec::new();
+        packed(&mut one, 1, [*device as u64]);
+        message.push(0x1a);
+        varint(&mut message, one.len() as u64);
+        message.append(&mut one);
+    }
+    message
+}
+
+/// XLA's `OpSharding` for `split`: for each part, by rows, the devices that have it. A message that says nothing is for
+/// a tensor of which each device has all.
+fn sharding(split: &Split) -> Vec<u8> {
+    let mut devices: Vec<usize> = (0..split.places.len()).collect();
+    devices.sort_by_key(|device| &split.places[*device]);
+    let parts: u64 = split.counts.iter().product();
+    let copies = split.places.len() as u64 / parts;
+    // Of the type `OTHER`, which the next two fields explain.
+    let mut message = vec![0x08, 3];
+    packed(&mut message, 3, split.counts.iter().copied().chain((copies > 1).then_some(copies)));
+    packed(&mut message, 4, devices.into_iter().map(|device| device as u64));
+    if copies > 1 {
+        // The last dimension counts copies.
+        message.extend([0x30, 1]);
+    }
     message
 }
 
@@ -1291,11 +1373,21 @@ fn extent(element: Element, dims: &[u64], strides: &[i64]) -> Result<usize, Erro
 // The table
 // ------------------------------------------------------------------------------------------------
 
+static SHARDINGS: Constant<PJRT_Shardings_Extension> = Constant(PJRT_Shardings_Extension {
+    base: PJRT_Extension_Base {
+        struct_size: size_of::<PJRT_Shardings_Extension>(),
+        type_: PJRT_Extension_Type_Shardings,
+        next: null_mut(),
+    },
+    PJRT_Shardings_PJRT_Executable_ParameterShardings: Some(shardings_of_parameters),
+    PJRT_Shardings_PJRT_Executable_OutputShardings: Some(shardings_of_outputs),
+});
+
 static LAYOUTS: Constant<PJRT_Layouts_Extension> = Constant(PJRT_Layouts_Extension {
     base: PJRT_Extension_Base {
         struct_size: size_of::<PJRT_Layouts_Extension>(),
         type_: PJRT_Extension_Type_Layouts,
-        next: null_mut(),
+        next: (&raw const SHARDINGS).cast_mut().cast(),
     },
     PJRT_Layouts_MemoryLayout_Destroy: Some(layout_destroy),
     PJRT_Layouts_MemoryLayout_Serialize: Some(layout_serialize),

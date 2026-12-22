@@ -85,13 +85,13 @@ impl Rank<'_> {
     fn join(&mut self, groups: &[&[usize]]) -> Vec<Option<Communicator>> {
         let mine: Vec<u8> = (groups.iter())
             .flat_map(|ranks| match ranks[0] == self.number {
-                true => CommunicatorId::new().unwrap().0,
-                false => [0; 128],
+                true => CommunicatorId::new().unwrap().to_bytes(),
+                false => [0; CommunicatorId::BYTES],
             })
             .collect();
         let ids = self.exchange(&mine).unwrap();
         let join = |(i, ranks): (usize, &&[usize])| {
-            let id = CommunicatorId(ids[ranks[0]].as_chunks().0[i]);
+            let id = CommunicatorId::from_bytes(&ids[ranks[0]].as_chunks().0[i]);
             let member = ranks.contains(&self.number);
             member.then(|| self.gpu.join(&id, ranks, self.number).unwrap())
         };
@@ -296,6 +296,77 @@ fn collectives_leave_each_rank_what_it_should_have() {
     assert_sound(&mut driver);
 }
 
+/// Every rank of a permutation takes its turn, though it neither gives nor gets, and one that gets nothing is left
+/// with zeros.
+#[test]
+fn ranks_get_from_whom_a_permutation_says() {
+    let mut driver = Driver::take();
+    let permutations: [[Option<usize>; 4]; 5] = [
+        [Some(3), Some(0), Some(1), Some(2)],
+        [Some(0), Some(2), Some(1), Some(3)],
+        [None, Some(0), None, None],
+        [Some(1), None, Some(2), None],
+        [None; 4],
+    ];
+    for delays in [false, true] {
+        driver.refuse(b"stand_in_delay", delays);
+        on_ranks(4, |mut rank| {
+            let own = rank.number;
+            let world = rank.world();
+            let mine = rank.words(&[10 + own as u32, 20 + own as u32]);
+            // A type NCCL does not have.
+            let halves = [30 + own as u16; 3];
+            let halves = (rank.gpu)
+                .from_host(&mut rank.stream, BufferDType::U16, &[3], &halves)
+                .unwrap();
+            let results: Vec<[Tensor; 3]> = permutations
+                .iter()
+                .map(|_| {
+                    let got = rank.words(&[9; 2]);
+                    let half = rank.gpu.zeros(&mut rank.stream, BufferDType::U16, &[3]);
+                    [got, half.unwrap(), rank.words(&[0; 2])]
+                })
+                .collect();
+            let mut step = Step::new();
+            let [mine_, halves_] = [&mine, &halves].map(|tensor| step.tensor(tensor));
+            for (from, results) in permutations.iter().zip(&results) {
+                let [got, half, sum] = results.each_ref().map(|tensor| step.tensor(tensor));
+                step.permute(&world, from, &[(mine_, got), (halves_, half)])
+                    .unwrap();
+                // What comes after is kept in its place.
+                step.collective(&world, SUM, &[(got, sum)]).unwrap();
+            }
+            // Around the ring in a loop, back to where it was.
+            let [around, next] = [(); 2].map(|()| step.workspace(BufferDType::U32, &[2]).unwrap());
+            step.copy(mine_, around).unwrap();
+            step.repeat(4, |step| {
+                step.permute(&world, &permutations[0], &[(around, next)])?;
+                step.copy(next, around)
+            })
+            .unwrap();
+            let back = rank.words(&[0; 2]);
+            let back_ = step.tensor(&back);
+            step.copy(around, back_).unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            for _ in 0..2 {
+                rank.replay(&mut graph);
+                for (from, [got, half, sum]) in permutations.iter().zip(&results) {
+                    let of = |rank: usize| {
+                        from[rank].map_or([0, 0], |giver| [10, 20].map(|word| word + giver as u32))
+                    };
+                    assert_eq!(rank.read(got), of(own), "{from:?}");
+                    let half = half.to_host::<u16>(&mut rank.stream).unwrap();
+                    assert_eq!(half, [from[own].map_or(0, |giver| 30 + giver as u16); 3]);
+                    let total = |i: usize| (0..4).map(|rank| of(rank)[i]).sum::<u32>();
+                    assert_eq!(rank.read(sum), [total(0), total(1)]);
+                }
+                assert_eq!(rank.read(&back), [10 + own as u32, 20 + own as u32]);
+            }
+        });
+    }
+    assert_sound(&mut driver);
+}
+
 /// Compute that needs nothing of a collective runs while other ranks are still to come to it. Collectives of
 /// one device wait for each other, though they are among other ranks and share no memory.
 #[test]
@@ -347,6 +418,30 @@ fn compute_overlaps_collectives_and_they_take_turns() {
 
 /// Adds what a rank does to its step, given its number, the communicator of all and three words of its own.
 type Add<'a> = &'a (dyn Fn(usize, &mut Step, &Communicator, [Value; 3]) + Sync);
+
+/// Devices that joined others before, as other ranks and not all as often, still know a new communicator as the same.
+#[test]
+fn a_communicator_is_known_by_its_id_whatever_was_joined_before() {
+    let mut driver = Driver::take();
+    let devices = on_ranks(3, |rank| rank.gpu);
+    let ids = [(); 2].map(|()| CommunicatorId::new().unwrap());
+    // The first two together, then the last two, each time as ranks 0 and 1.
+    for (id, first) in ids.iter().zip([0, 1]) {
+        on_ranks(2, |mut rank| {
+            rank.gpu = devices[first + rank.number].clone();
+            rank.stream = rank.gpu.stream().unwrap();
+            let world = rank.gpu.join(id, &[0, 1], rank.number).unwrap();
+            let sum = rank.words(&[3]);
+            let mut step = Step::new();
+            let word = step.tensor(&sum);
+            step.collective(&world, SUM, &[(word, word)]).unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            rank.replay(&mut graph);
+            assert_eq!(rank.read(&sum), [6]);
+        });
+    }
+    assert_sound(&mut driver);
+}
 
 /// Whatever is wrong on one rank, all of them learn it, and before NCCL is asked for anything.
 #[test]
@@ -422,15 +517,30 @@ fn ranks_that_do_not_fit_together_all_get_an_error() {
             at: 1,
         },
     );
+    // One rank that means to get from another than the rest have it do.
+    let errors = refused(&|rank, step, world, [a, b, _]| {
+        let from = [Some(2), Some(0), if rank == 2 { None } else { Some(1) }];
+        step.permute(world, &from, &[(a, b)]).unwrap();
+    });
+    stuck(
+        errors,
+        Stuck {
+            rank: 0,
+            event: 0,
+            other: 2,
+            at: 0,
+        },
+    );
     // Two communicators of the same ranks, used the other way round on one.
     let errors = on_ranks(2, |mut rank| {
-        // Of one id, as NCCL_COMM_ID has it.
-        let join = || {
-            rank.gpu
-                .join(&CommunicatorId([7; 128]), &[0, 1], rank.number)
-                .unwrap()
+        // Of one id of NCCL's, as NCCL_COMM_ID has it.
+        let join = |nth| {
+            let mut id = [7; CommunicatorId::BYTES];
+            id[128] = nth;
+            let id = CommunicatorId::from_bytes(&id);
+            rank.gpu.join(&id, &[0, 1], rank.number).unwrap()
         };
-        let mut joined = [join(), join()];
+        let mut joined = [join(0), join(1)];
         if rank.number == 1 {
             joined.reverse();
         }
@@ -903,7 +1013,7 @@ fn a_communicator_no_one_can_join_is_aborted() {
         on_ranks(2, |rank| {
             let refused = rank
                 .gpu
-                .join(&CommunicatorId([1; 128]), &[0, 1], rank.number)
+                .join(&CommunicatorId::from_bytes(&[1; _]), &[0, 1], rank.number)
                 .map(drop);
             assert!(
                 matches!(refused, Err(RuntimeError::Nccl { code: 2, .. })),
@@ -920,6 +1030,39 @@ fn a_communicator_no_one_can_join_is_aborted() {
                 .is_some()
         );
     }
+}
+
+/// Where one rank cannot start, the others are let go of, and find that nothing of theirs is of use.
+#[test]
+fn ranks_do_not_wait_for_one_that_was_given_up() {
+    let mut driver = Driver::take();
+    for exchanges in [false, true] {
+        let ready = std::sync::Barrier::new(2);
+        on_ranks(2, |mut rank| {
+            let world = rank.world();
+            let (mine, sum) = (rank.words(&[1]), rank.words(&[0]));
+            let mut step = Step::new();
+            let [mine, sum] = [&mine, &sum].map(|tensor| step.tensor(tensor));
+            if exchanges {
+                step.permute(&world, &[Some(1), Some(0)], &[(mine, sum)])
+                    .unwrap();
+            } else {
+                step.collective(&world, SUM, &[(mine, sum)]).unwrap();
+            }
+            let mut graph = rank.compile(step).unwrap();
+            graph.ready(&[]).unwrap();
+            if rank.number == 0 {
+                rank.stream.replay(&mut graph).unwrap();
+            }
+            ready.wait();
+            world.abort();
+            rank.stream.synchronize().unwrap();
+            let gone = |outcome| matches!(outcome, Err(RuntimeError::Nccl { code: 6, .. }));
+            assert!(gone(world.status()));
+            assert!(gone(graph.ready(&[])) && gone(rank.stream.replay(&mut graph)));
+        });
+    }
+    assert_sound(&mut driver);
 }
 
 #[test]
@@ -941,7 +1084,8 @@ fn collectives_that_make_no_sense_are_refused() {
         let mut step = Step::new();
         let [two_, four_, halves, more] =
             [&two, &four, &halves, &more].map(|tensor| step.tensor(tensor));
-        let [three, too] = [&three, &too].map(|tensor| step.tensor(tensor));
+        let [three, too, unlike] =
+            [&three, &too, &rank.words(&[7; 3])].map(|tensor| step.tensor(tensor));
         let [odd, odds] = [3, 6].map(|count| {
             let zeros = rank
                 .gpu
@@ -967,6 +1111,45 @@ fn collectives_that_make_no_sense_are_refused() {
                 "{kind:?}: {refused:?}"
             );
         }
+        // One that gives twice, a rank there is none of, one too few, and tensors that are not alike.
+        for (from, pair) in [
+            (&[Some(0), Some(0)][..], (two_, halves)),
+            (&[Some(2), None], (two_, two_)),
+            (&[Some(0)], (two_, two_)),
+            (&[Some(1), Some(0)], (two_, four_)),
+            (&[Some(1), Some(0)], (two_, two_)),
+        ] {
+            let refused = step.permute(&world, from, &[pair]);
+            assert!(
+                matches!(refused, Err(RuntimeError::Collective(_))),
+                "{from:?}: {refused:?}"
+            );
+        }
+        // What the first pair writes is read by the second, on whichever rank does either.
+        let chained = [(three, too), (too, unlike)];
+        let refused = step.permute(&world, &[None, Some(0)], &chained);
+        assert!(
+            matches!(refused, Err(RuntimeError::Collective(_))),
+            "{refused:?}"
+        );
+        let refused = step.collective(&world, Collective::Permute(0), &[(two_, three)]);
+        assert!(matches!(refused, Err(RuntimeError::Collective(_))));
+        // A step that goes on after what was refused has nothing of it.
+        let mut others = Step::new();
+        let kept = rank.words(&[5, 6]);
+        let kept_ = others.tensor(&kept);
+        let four_too = others.tensor(&four);
+        let refused = others.permute(&world, &[None, Some(0)], &[(four_too, kept_)]);
+        assert!(
+            matches!(refused, Err(RuntimeError::Collective(_))),
+            "{refused:?}"
+        );
+        let copy = others.tensor(&rank.words(&[0; 2]));
+        others.copy(kept_, copy).unwrap();
+        let mut graph = rank.compile(others).unwrap();
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&kept), [5, 6]);
+
         step.collective(&world, scatter, &[(four_, two_)]).unwrap();
         // Alone, no rank can know what the others do.
         let alone = rank.gpu.compile(&mut rank.stream, step).map(drop);
@@ -1013,7 +1196,7 @@ fn collectives_that_make_no_sense_are_refused() {
         for ranks in [[5, 6], [0, 0], [1, 1]] {
             let refused = rank
                 .gpu
-                .join(&CommunicatorId([0; 128]), &ranks, rank.number)
+                .join(&CommunicatorId::from_bytes(&[0; _]), &ranks, rank.number)
                 .map(drop);
             assert!(
                 matches!(refused, Err(RuntimeError::Ranks(_))),

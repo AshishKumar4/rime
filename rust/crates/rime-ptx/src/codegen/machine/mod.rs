@@ -30,6 +30,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
 pub(crate) use followers::{Run, Watch};
+#[cfg(test)]
+pub(crate) use values::eval_scalar;
 use followers::{Followers, Reach};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,

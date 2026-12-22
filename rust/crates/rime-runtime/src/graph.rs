@@ -307,6 +307,15 @@ impl Graph {
         self.gpu.context()
     }
 
+    /// Does all of a replay on `arguments` that can fail before anything is put on a stream, building the graph
+    /// where no replay has yet. Ranks that all see each other succeed at it can then start together: only CUDA
+    /// itself can still refuse one, and the others are then to be let go by
+    /// [`Communicator::abort`](crate::Communicator::abort).
+    pub fn ready(&mut self, arguments: &[&Tensor]) -> Result<(), RuntimeError> {
+        self.check_communicators()?;
+        self.give(arguments).map(drop)
+    }
+
     /// The error that a communicator of the step is known to have met.
     pub(crate) fn check_communicators(&self) -> Result<(), RuntimeError> {
         match &self.state {
@@ -694,7 +703,12 @@ fn bind_all(
 fn collectives(layout: &Layout, frame: &Frame, in_loop: bool, found: &mut Vec<Uncaptured>) {
     for node in &frame.nodes {
         match &node.action {
-            Action::Collective { among, kind, pairs } => {
+            Action::Collective {
+                among,
+                kind,
+                from,
+                pairs,
+            } => {
                 let part = |pair: &Pair| Part {
                     from: layout.addresses[pair.from],
                     to: layout.addresses[pair.to],
@@ -704,6 +718,7 @@ fn collectives(layout: &Layout, frame: &Frame, in_loop: bool, found: &mut Vec<Un
                 found.push(Uncaptured {
                     among: among.clone(),
                     kind: *kind,
+                    from: from.clone(),
                     parts: pairs.iter().map(part).collect(),
                     in_loop,
                 });

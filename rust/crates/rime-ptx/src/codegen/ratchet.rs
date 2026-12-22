@@ -51,6 +51,7 @@ pub enum Emitter {
     GatherRow,
     TopKMask,
     PrefixScan,
+    Loops,
 }
 
 /// Rules an emitter's kernels of one ISA family are known to break.

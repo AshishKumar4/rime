@@ -13,6 +13,8 @@ use crate::{Communicator, Gpu, RuntimeError, Stream};
 pub(crate) struct Uncaptured {
     pub(crate) among: Communicator,
     pub(crate) kind: Kind,
+    /// Whom each rank gets from, for a permutation.
+    pub(crate) from: Vec<usize>,
     pub(crate) parts: Vec<Part>,
     /// Whether the graph is to be part of a loop's.
     pub(crate) in_loop: bool,
@@ -115,14 +117,18 @@ impl Captured {
         stream: sys::CUstream,
     ) -> Result<Self, RuntimeError> {
         let Uncaptured {
-            among, kind, parts, ..
+            among,
+            kind,
+            from,
+            parts,
+            ..
         } = collective;
         // Relaxed, as NCCL may allocate and connect while it is captured, and other threads go on as ever.
         let mode = sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
         // SAFETY: the caller's promise.
         unsafe { sys::cuStreamBeginCapture_v2(stream, mode) }.result()?;
         // SAFETY: the caller's promise.
-        let started = unsafe { among.start(*kind, parts, stream) };
+        let started = unsafe { among.start(*kind, from, parts, stream) };
         let mut graph = null_mut();
         // SAFETY: this ends what began above, whatever became of it.
         let ended = unsafe { sys::cuStreamEndCapture(stream, &mut graph) }.result();
