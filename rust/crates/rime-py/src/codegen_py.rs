@@ -109,7 +109,10 @@ fn kernel_to_py<'py>(py: Python<'py>, k: &GeneratedKernel) -> PyResult<Bound<'py
     d.set_item("uses_tma", k.uses_tma)?;
     d.set_item("param_signature", param_sig)?;
     d.set_item("abi_spec", PyBytes::new(py, &abi_bytes))?;
-    d.set_item("zeroed_ret_indices", k.formal_abi.zeroed_ret_indices.clone())?;
+    d.set_item(
+        "zeroed_ret_indices",
+        PyList::new(py, k.formal_abi.zeroed_ret_indices.iter().copied())?,
+    )?;
     d.set_item(
         "required_block",
         (
