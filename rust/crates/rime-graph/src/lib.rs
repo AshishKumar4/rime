@@ -15,16 +15,23 @@
 //!
 //! [`check()`] decides whether a plan is right from the program alone, using nothing the planner worked
 //! out. It is what a caller should trust: run it on every plan before using it.
+//!
+//! Where a step runs on several devices, [`agree()`] decides from the [`Schedule`] of collectives of each
+//! whether all of them get to its end.
 
 mod bound;
 mod certificate;
 mod check;
 mod order;
 mod plan;
+mod ranks;
 
 pub use certificate::certificate;
 pub use check::{Violation, check};
 pub use plan::{PlanError, plan};
+pub use ranks::{
+    Collective, Disagreement, Event, Group, Kind, Reduction, Schedule, Turns, agree, last_writer,
+};
 
 /// Workspace tensors start and end on multiples of this many bytes, so no two share a cache line.
 pub const ALIGN: u64 = 256;
