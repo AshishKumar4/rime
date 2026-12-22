@@ -1,0 +1,374 @@
+"""The algebra engine through its Python boundary, on the wheel alone: what it refuses, what its extractions
+agree on, and what its derivation store reads back.
+
+Ported from Dew's `tests/test_rime_algebra.py`, which keeps the checks that read a traced program."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+
+import pytest
+import rime
+
+SCHEMA = rime.algebra_schema_ids()
+SM90 = rime.facts_catalog_targets()["sm90"]
+LEAST = -(1 << 63)
+"""The least 64-bit integer, whose halving and negation an unchecked engine would wrap."""
+
+
+class Term(tuple):
+    """A term of the engine's: its constructor's name (`SCHEMA["ctors"]`), then its arguments."""
+
+
+def term(name: str, *arguments) -> Term:
+    return Term((name, *arguments))
+
+
+def leaf(index: int) -> Term:
+    return term("TermLeaf", index)
+
+
+class Job:
+    """The nodes, seeds and roots a call reads, each distinct value one node after those it holds."""
+
+    def __init__(self, *outputs: Term) -> None:
+        self.nodes: list[tuple] = []
+        self.seeds: list[tuple] = []
+        self.roots: list[tuple[str, int]] = []
+        self._held: dict[tuple[type, object], int] = {}
+        if outputs:
+            self.root("main", term("TermBundle", outputs))
+
+    def bind(self, value) -> int:
+        """The node of a term, an integer, a string, or a tuple of terms or of integers."""
+        key = type(value), value
+        if key not in self._held:
+            tags = SCHEMA["node_tags"]
+            if isinstance(value, Term):
+                name, *arguments = value
+                entry = tags["Ctor"], SCHEMA["ctors"][name], [self.bind(each) for each in arguments]
+            elif isinstance(value, tuple):
+                terms = bool(value) and isinstance(value[0], Term)
+                entry = ((tags["TermVec"], [self.bind(each) for each in value]) if terms
+                         else (tags["IntVec"], list(value)))
+            else:
+                entry = tags["Str" if isinstance(value, str) else "Int"], value
+            self._held[key] = len(self.nodes)
+            self.nodes.append(entry)
+        return self._held[key]
+
+    def root(self, name: str, value: Term) -> None:
+        self.roots.append((name, self.bind(value)))
+
+    def sets(self, function: str, value: Term, held) -> None:
+        self.seeds.append((SCHEMA["seed_tags"]["Set"], SCHEMA["funcs"][function], [self.bind(value)],
+                           self.bind(held)))
+
+    def states(self, relation: str, value: Term) -> None:
+        self.seeds.append((SCHEMA["seed_tags"]["Fact"], SCHEMA["rels"][relation], [self.bind(value)]))
+
+    def unites(self, one: Term, other: Term) -> None:
+        self.seeds.append((SCHEMA["seed_tags"]["Union"], self.bind(one), self.bind(other)))
+
+
+def extracted(job: Job, leaves, params=(), *, rules=("identities",), schedule: str = "fused", **options):
+    """`native_algebra_saturate_and_extract` of `job` for an H100, its main root."""
+    return rime.native_algebra_saturate_and_extract(
+        job.nodes, job.seeds, job.roots, 4, 3, list(rules), SM90, schedule, leaves, list(params),
+        root_name="main", **options)
+
+
+def priced(job: Job, leaves, *, root: str = "main"):
+    """`native_algebra_price_traced_region` of `job` as it is, for an H100."""
+    return rime.native_algebra_price_traced_region(job.nodes, job.seeds, job.roots, SM90, "fused", leaves, [],
+                                                   root_name=root)
+
+
+def primitive(name: str, product: dict | None = None, **registered) -> dict:
+    """A primitive's parameters as a traced equation states them, with how it is `registered` where stated."""
+    return {"prim_name": name, "reduce_axes": [], "convert_new_dtype": None, "product": product, **registered}
+
+
+def two_ways(*chains) -> tuple[Job, dict]:
+    """One output with two leaves to compute it, the first the cheaper, each of its work's `chains`."""
+    job = Job(leaf(0))
+    job.unites(leaf(0), leaf(1))
+    return job, {index: {"shape": [64], "dtype": "float32", "outside_work": rime.Work(
+        operations=operations, device_bytes=moved, chains=chains)}
+        for index, (operations, moved) in enumerate(((1024.0, 4096.0), (8192.0, 16384.0)))}
+
+
+UNREADABLE = {
+    "a floor's logarithm outside its domain": [
+        (rime.algebra_floor_log2, bad) for bad in (0.0, -1.0, math.nan, math.inf, -math.inf)],
+    "a ceiling's logarithm outside its domain": [
+        (rime.algebra_log2_ceil, bad) for bad in (-1.0, math.nan, math.inf, -math.inf)],
+    "a primitive's operands short of its arity": [
+        (rime.algebra_extremes, "clamp", [rime.ALGEBRA_NOWHERE] * 2, [None, None]),
+        (rime.algebra_shared_sign, [rime.ALGEBRA_NOWHERE], [None, None]),
+        (rime.algebra_apart_bound, "div", [None], [rime.ALGEBRA_NOWHERE] * 2, "float32")],
+    "axes and extents that do not lay out": [
+        (rime.algebra_reshape_kept, [0], [2, 3], [6]),
+        (rime.algebra_broadcast_kept, [0], [2], [2, 3], [5]),
+        (rime.algebra_broadcast_kept, [0, 1], [2, 2], [2, 2], [0, 0]),
+        (rime.algebra_plan_contraction_sums, [5], [0], [], [], [16, 32], [32, 8]),
+        (rime.algebra_plan_contraction_sums, [0], [0], [0], [1], [16, 16], [16, 16]),
+        (rime.algebra_plan_contraction_sums, [1], [0], [], [], [16, 32], [64, 8])],
+    "tracks fed an axis their operand has not": [
+        (lambda: rime.NormTrack().record_reduce_sum(0, 1, 2, [5], -126),),
+        (lambda: rime.NormTrack().propagate_layout(0, 1, [-1], [1], None),),
+        (lambda: rime.SoftmaxTrack().record_reduce_max(0, 1, 2, [3]),),
+        *((lambda axes=axes: rime.algebra_axis_moves("reduce_sum", kind="reduction", reduce_axes=axes,
+                                                     layout=[2]),) for axes in ([0, 0], [5]))],
+    "a sign that is none": [
+        *((lambda sign=sign: rime.Apart(sign=sign),) for sign in (-128, -2, 2, 127)),
+        *((lambda sign=sign: rime.ALGEBRA_WHOLE._replace(sign=sign),) for sign in (-128, -2, 2, 127))],
+    "a lag graph of a negative bound, or that holds itself": [
+        (rime.algebra_lag_cancels, [], [], [], [], [], [], -1.0),
+        (rime.algebra_lag_cancels,
+         [{"op": "TermUnary", "children": [0], "text_arg": "neg", "int_arg": 0, "int_vec_arg": [],
+           "shape": [4], "dtype": "float32"}], [], [None], [0], [], [], 1.0)],
+    "a chain of no stages": [(lambda: rime.Chain(exposed=1.0, stages=0),)],
+    "a dtype no table holds": [
+        (lambda: rime.algebra_product_work(1, 1, 1, 1, "unknown_dtype", [], asks_default=True, dot_arith=None,
+                                           target=SM90),),
+        (lambda: priced(Job(leaf(0)), {0: {"shape": [4], "dtype": "unknown_dtype"}}),)],
+}
+"""Calls the engine cannot read, each by what is wrong with it."""
+
+
+@pytest.mark.parametrize("wrong", UNREADABLE)
+def test_a_call_the_engine_cannot_read_is_refused_by_value(wrong):
+    """An argument outside a function's domain, arity, rank or graph raises ValueError: no panic, no wrapped
+    arithmetic, no hang."""
+    for call, *arguments in UNREADABLE[wrong]:
+        with pytest.raises(ValueError):
+            call(*arguments)
+
+
+def test_a_bound_at_the_least_integer_halves_without_wrapping():
+    """The bounds of a square root and its reciprocal over a floor of the least 64-bit integer."""
+    positive = rime.Apart(floor=0, sign=1, number=True, finite=True)
+    assert rime.algebra_apart_bound("sqrt", [LEAST], [positive], "float32") == LEAST // 2
+    assert rime.algebra_transcendental_apart("rsqrt", positive, LEAST).floor == -(LEAST // 2) - 1
+
+
+def test_a_session_answers_for_what_it_holds_and_refuses_a_name_it_does_not():
+    """A session's relations and functions of the nodes a delta gave it, a relation that does not hold
+    answered false; an unknown relation, function or root, and a growth past what an integer counts, raise."""
+    job = Job(leaf(0))
+    job.sets("walked", leaf(0), 1)
+    job.sets("shape", leaf(0), (16, 32))
+    job.states("local", leaf(0))
+    held, functions, relations = job.bind(leaf(0)), SCHEMA["funcs"], SCHEMA["rels"]
+    with rime.RimeNativeSession() as session:
+        session.ingest_delta(job.nodes, job.seeds, job.roots)
+        assert session.node_count() > 0
+        assert session.check_rel(relations["local"], [held])
+        assert not session.check_rel(relations["positive"], [held])
+        assert session.has_func(functions["walked"], [held])
+        assert session.lookup_i64(functions["walked"], [held]) == 1
+        assert session.lookup_i64_vec(functions["shape"], [held]) == [16, 32]
+        for asked in (session.check_rel, session.lookup_i64):
+            with pytest.raises(ValueError):
+                asked(255, [held])
+    leaves = {0: {"shape": [4], "dtype": "float32"}}
+    with pytest.raises(ValueError):
+        priced(job, leaves, root="missing")
+    with pytest.raises(ValueError):
+        extracted(job, leaves, growth=(1 << 63) - 1)
+
+
+@pytest.mark.parametrize("schedule", ["fused", "carry"])
+def test_a_forced_solve_prices_a_choice_alike_beside_a_chain_no_walk_orders(schedule):
+    """An extraction whose every choice the integer program settles (no step of search left it) takes the
+    cheaper of two leaves, at the same price where their work holds a chain of negative exposed latency, which
+    no walk prices monotonically, as where it holds none."""
+    clean, chained = (extracted(*two_ways(*chains), schedule=schedule, exact=True, exact_step_budget=0)
+                      for chains in ((), (rime.Chain(exposed=-1.0),)))
+    assert clean["total_cost"] == chained["total_cost"] and clean["dag"] == chained["dag"]
+    assert clean["total_work"].operations == chained["total_work"].operations == 1024.0
+    assert sum(clean["total_cost"][2 if schedule == "carry" else 0]["summed"]) > 0.0
+
+
+PRODUCT = {"lhs_contracted": [2], "rhs_contracted": [0], "lhs_batch": [], "rhs_batch": [],
+           "lhs_dtype": "float32", "rhs_dtype": "float32", "made_dtype": "float32"}
+STACKED = {0: {"shape": [16, 8], "dtype": "float32"},
+           **{index: {"shape": [8, 6, 16], "dtype": "float32"} for index in (1, 2)}}
+
+
+def contracted() -> Job:
+    """`(b * c) @ a`: two rank-three leaves multiplied, contracted with a matrix."""
+    product = term("TermBinary", leaf(1), "mul", leaf(2), 0)
+    made = term("TermDot", product, leaf(0), 1)
+    job = Job(made)
+    for value, shape in ((leaf(0), (16, 8)), (leaf(1), (8, 6, 16)), (leaf(2), (8, 6, 16)),
+                         (product, (8, 6, 16)), (made, (8, 6, 8))):
+        job.sets("shape", value, shape)
+        job.sets("dtype", value, "float32")
+    return job
+
+
+def test_a_call_extracts_the_same_after_another_and_refuses_outputs_it_was_not_promised():
+    """A contraction extracts to the same graph before and after a job of other shapes, dtypes and rules; the
+    same job promised another shape or dtype of its output is refused."""
+    params = [primitive("mul"), primitive("dot_general", PRODUCT)]
+    rules = ("identities", "contracted", "summed")
+
+    def made(shape=(8, 6, 8), dtype="float32"):
+        return extracted(contracted(), STACKED, params, rules=rules, literals=[],
+                         expected_roots=[(list(shape), dtype)])["dag"]
+
+    first = made()
+    narrow = {index: {"shape": [16, 32], "dtype": "bfloat16"} for index in range(3)}
+    scaled = [term("TermBinary", leaf(index), "mul", leaf(2), 0) for index in range(2)]
+    other = extracted(Job(term("TermBinary", scaled[0], "add", scaled[1], 1)), narrow,
+                      [primitive("mul"), primitive("add")], rules=("identities", "linear"), literals=[],
+                      expected_roots=[([16, 32], "bfloat16")])["dag"]
+    assert made() == first != other
+    for promised in (((8, 6, 16), "float32"), ((8, 6, 8), "bfloat16")):
+        with pytest.raises(ValueError):
+            made(*promised)
+
+
+TYPED = {0: {"shape": [16, 8], "dtype": "float32"}, 1: {"shape": [16, 8], "dtype": "bool"},
+         2: {"shape": [16, 8], "dtype": "int32"}}
+VALUE, WHETHER, COUNT = (leaf(index) for index in TYPED)
+ADD = primitive("add", prim_kind="binary", prim_symbol="add")
+
+
+def selecting(predicate: Term) -> Term:
+    return term("TermSelect", predicate, VALUE, VALUE)
+
+
+@pytest.mark.parametrize("predicate", [WHETHER, COUNT], ids=["a bool", "an integer"])
+def test_a_select_reads_a_bool_or_an_integer(predicate):
+    """A select's predicate is a bool or an integer leaf."""
+    made = extracted(Job(selecting(predicate)), TYPED, [ADD], rules=(), literals=[],
+                     expected_roots=[([16, 8], "float32")])
+    assert made["dag"]["nodes"]
+
+
+@pytest.mark.parametrize(("made", "dtype"), [
+    (term("TermCompare", VALUE, "lt", VALUE, 0), "bool"),
+    (term("TermBinary", VALUE, "add", VALUE, 1), "float32"),
+    (selecting(VALUE), "float32"),
+    (term("TermSelect", WHETHER, term("TermState", 999, 7), VALUE), "float32"),
+    (term("TermDot", VALUE, VALUE, 2), "float32"),
+    (leaf(99), "float32"), (term("TermLiteral", 0), "float32"),
+], ids=["a comparison under an add's parameters", "an add no primitive was registered for", "a float predicate",
+        "a state no scope binds", "a contraction of mismatched ranks", "a leaf the call never described",
+        "a literal past the literals given"])
+def test_a_term_that_computes_nothing_the_call_described_is_refused(made, dtype):
+    """A term whose operands, parameters or places the call's leaves, parameters and literals do not hold is
+    refused at the boundary, before any graph returns."""
+    params = [ADD, primitive("add", prim_kind=None, prim_symbol=None), primitive("dot_general", PRODUCT)]
+    with pytest.raises(ValueError):
+        extracted(Job(made), TYPED, params, rules=(), literals=[], expected_roots=[([16, 8], dtype)])
+
+
+def flipped(raw: bytes, at: int) -> bytes:
+    changed = bytearray(raw)
+    changed[at] ^= 1
+    return bytes(changed)
+
+
+def test_a_stores_entry_reads_back_under_its_own_key_alone(tmp_path):
+    """An entry reads back whole under its key and is torn under another or with any bit changed; the first
+    directory that holds a name answers for it, one that does not passes to the next."""
+    key, other = rime.algebra_store_key_hex("entry"), rime.algebra_store_key_hex("other")
+    payload = b"derived\x00\xff\x10"
+    framed = rime.algebra_store_encode(key, payload)
+    assert framed.startswith(b"RIMEDER1") and rime.algebra_store_decode(key, framed) == payload
+    for held, raw in ((other, framed), *((key, flipped(framed, at)) for at in (0, 8, 12, 44, -1))):
+        with pytest.raises(rime.StoreTornError):
+            rime.algebra_store_decode(held, raw)
+    primary, shipped = tmp_path / "primary", tmp_path / "shipped"
+    rime.algebra_store_write_file(str(shipped / "entry.json"), key, payload)
+
+    def found():
+        return rime.algebra_store_read_from_dirs([str(primary), str(shipped)], "entry.json", key)[1]
+
+    assert found() == payload
+    assert rime.algebra_store_read_file(str(primary / "entry.json"), key) is None
+    rime.algebra_store_write_file(str(primary / "entry.json"), key, b"newer")
+    assert found() == b"newer"
+
+
+def solved(store) -> tuple[dict, list]:
+    """What a forced solve of one choice told of its verdicts, and those it wrote in `store`."""
+    told = extracted(*two_ways(), exact=True, exact_step_budget=0,
+                     verdict_writable_dir=str(store))["verdict_telemetry"]
+    return told, sorted((store / "verdicts").glob("*.bin"))
+
+
+def test_a_solve_writes_a_verdict_that_verifies_under_its_own_name(tmp_path):
+    """A forced solve writes each verdict it settles, which verifies under its own name and, changed or
+    renamed, does not."""
+    told, written = solved(tmp_path)
+    assert told["write_failed"] == 0 and len(written) == told["solved"] >= 1
+    assert all(rime.algebra_store_verify_verdict_file(path.stem, str(path)) for path in written)
+    name, raw = written[0].stem, written[0].read_bytes()
+    assert rime.algebra_store_verify_verdict_bytes(name, raw)
+    assert not rime.algebra_store_verify_verdict_bytes("0" * 64, raw)
+    assert not rime.algebra_store_verify_verdict_bytes(name, flipped(raw, -1))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a link a user makes is POSIX's")
+def test_no_verdict_is_written_or_verified_through_a_link(tmp_path):
+    """A store that is a link, whose `verdicts` directory is one, or whose entry is one is neither written
+    nor verified through, and what the link names is left as it was."""
+    held = tmp_path / "held"
+    _, (path, *_) = solved(held)
+    before = {each.name: each.read_bytes() for each in (held / "verdicts").iterdir()}
+    inner, outer, entry = tmp_path / "inner", tmp_path / "outer", tmp_path / "entry" / "verdicts" / path.name
+    inner.mkdir()
+    entry.parent.mkdir(parents=True)
+    (inner / "verdicts").symlink_to(held / "verdicts")
+    outer.symlink_to(held)
+    entry.symlink_to(path)
+    for store in (inner, outer):
+        told, _ = solved(store)
+        assert told["refused"] >= 1 and told["write_failed"] >= 1, told
+        assert not rime.algebra_store_verify_verdict_file(path.stem, str(store / "verdicts" / path.name))
+    assert not rime.algebra_store_verify_verdict_file(path.stem, str(entry))
+    assert {each.name: each.read_bytes() for each in (held / "verdicts").iterdir()} == before
+
+
+FORMAT = rime.ALGEBRA_VERDICT_FORMAT
+VERDICT = {"format": FORMAT, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25}
+
+
+def recorded(name: str, payload: bytes) -> bytes:
+    return rime.algebra_store_encode(rime.algebra_store_key_hex(name), payload)
+
+
+@pytest.mark.parametrize("changed", [
+    {"format": FORMAT + 1}, {"format": True}, {"format": float(FORMAT)}, {"optimum": True},
+    {"optimum": math.nan}, {"chosen": [math.inf]}, {"chosen": [False]}, {"chosen": "x"},
+    {"dual_bound": math.inf}, {"dual_bound": True}], ids=str)
+def test_a_recorded_verdict_of_another_format_or_no_number_does_not_verify(changed):
+    """A verdict recorded as JSON verifies whole, and with any field another format's, a bool, or no finite
+    number does not."""
+    name = "a" * 40
+    assert rime.algebra_store_verify_verdict_bytes(name, recorded(name, json.dumps(VERDICT).encode()))
+    assert not rime.algebra_store_verify_verdict_bytes(
+        name, recorded(name, json.dumps({**VERDICT, **changed}).encode()))
+
+
+def test_a_recorded_verdict_verifies_whole_under_its_own_name_and_store_version(tmp_path):
+    """A recorded verdict does not verify under another name, past the most bytes a verdict holds, or framed by
+    another version of the store."""
+    name = "b" * 40
+    raw, path = recorded(name, json.dumps(VERDICT).encode()), tmp_path / f"{name}.json"
+    path.write_bytes(raw)
+    assert rime.algebra_store_verify_verdict_file(name, str(path))
+    assert not rime.algebra_store_verify_verdict_bytes("c" * 40, raw)
+    padded = json.dumps(VERDICT).encode() + b" " * rime.ALGEBRA_MAX_VERDICT_BYTES
+    assert not rime.algebra_store_verify_verdict_bytes(name, recorded(name, padded))
+    # The store's own frame at another version, its checksum made anew over it.
+    path.write_bytes(raw[:8] + (99).to_bytes(4, "little") + raw[12:-32])
+    path.write_bytes(path.read_bytes() + bytes.fromhex(rime.blake3_file(str(path))))
+    assert not rime.algebra_store_verify_verdict_file(name, str(path))
