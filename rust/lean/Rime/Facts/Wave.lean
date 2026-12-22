@@ -275,9 +275,9 @@ theorem busiest_programs_spec (programs : Std.I64) (wave_size : NZ64) (multiproc
     exact i64_saturate_pos _ (mul_pos h2 h3)
 
 /-- The price `waved_spans` minimises: the waves `count` splits of `programs` take,
-`⌈programs · count / waveSize⌉`, times each split's blocks, `⌈blocks / count⌉`. -/
-def spansPrice (blocks programs waveSize count : ℕ) : ℕ :=
-  (programs * count + waveSize - 1) / waveSize * ((blocks + count - 1) / count)
+`⌈programs · count / waveSize⌉`, times each split's blocks, `⌈blocks / count⌉`, and the `each` it costs besides. -/
+def spansPrice (blocks each programs waveSize count : ℕ) : ℕ :=
+  (programs * count + waveSize - 1) / waveSize * ((blocks + count - 1) / count + each)
 
 /-- Rust's ceiling of a quotient, `x / d` plus one where a remainder is left, is `(x + d - 1) / d`. -/
 theorem ceil_quotient_eq (x d : ℕ) (hd : 0 < d) :
@@ -304,19 +304,19 @@ def wide (p : Std.U128 × Std.U64) : ℕ := p.1.val * 2 ^ 64 + p.2.val
 /-- The invariant of `waved_spans`'s loop at split `count`, its least split so far `best` priced
 `price`: every split from `lo` to `count` costs at least `best`'s, and every split below `best`
 costs more. -/
-def WavedInv (blocks programs w lo : ℕ) (count best price : ℕ) : Prop :=
+def WavedInv (blocks each programs w lo : ℕ) (count best price : ℕ) : Prop :=
   lo ≤ count ∧ count ≤ max lo blocks ∧ lo ≤ best ∧ best ≤ count ∧
-  price = spansPrice blocks programs w best ∧
-  (∀ c, lo ≤ c → c ≤ count → spansPrice blocks programs w best ≤ spansPrice blocks programs w c) ∧
-  (∀ c, lo ≤ c → c < best → spansPrice blocks programs w best < spansPrice blocks programs w c)
+  price = spansPrice blocks each programs w best ∧
+  (∀ c, lo ≤ c → c ≤ count → spansPrice blocks each programs w best ≤ spansPrice blocks each programs w c) ∧
+  (∀ c, lo ≤ c → c < best → spansPrice blocks each programs w best < spansPrice blocks each programs w c)
 
 /-- One more turn of `waved_spans`'s loop keeps its invariant, and brings its split closer to the
 last one. -/
-theorem wavedInv_advance {blocks programs w lo count best price fresh : ℕ}
-    (hinv : WavedInv blocks programs w lo count best price) (hc : count < blocks)
-    (hfresh : fresh = spansPrice blocks programs w (count + 1)) :
-    (fresh < price → WavedInv blocks programs w lo (count + 1) (count + 1) fresh) ∧
-    (¬ fresh < price → WavedInv blocks programs w lo (count + 1) best price) ∧
+theorem wavedInv_advance {blocks each programs w lo count best price fresh : ℕ}
+    (hinv : WavedInv blocks each programs w lo count best price) (hc : count < blocks)
+    (hfresh : fresh = spansPrice blocks each programs w (count + 1)) :
+    (fresh < price → WavedInv blocks each programs w lo (count + 1) (count + 1) fresh) ∧
+    (¬ fresh < price → WavedInv blocks each programs w lo (count + 1) best price) ∧
     max lo blocks - (count + 1) < max lo blocks - count := by
   obtain ⟨hl, hh, hbl, hbc, hp, hle, hlt⟩ := hinv
   refine ⟨fun hbetter => ⟨by omega, by omega, by omega, le_refl _, hfresh, ?_, ?_⟩,
@@ -333,9 +333,9 @@ theorem wavedInv_advance {blocks programs w lo count best price fresh : ℕ}
     · rw [show c = count + 1 by omega, ← hfresh, ← hp]; omega
 
 /-- The loop of `waved_spans` stops at its last split. -/
-theorem wavedInv_done {blocks programs w lo count best price : ℕ}
-    (hinv : WavedInv blocks programs w lo count best price) (hc : ¬ count < blocks) :
-    WavedInv blocks programs w lo (max lo blocks) best price := by
+theorem wavedInv_done {blocks each programs w lo count best price : ℕ}
+    (hinv : WavedInv blocks each programs w lo count best price) (hc : ¬ count < blocks) :
+    WavedInv blocks each programs w lo (max lo blocks) best price := by
   have hend : max lo blocks = count := by
     obtain ⟨hl, hh, -⟩ := hinv; omega
   rw [hend]; exact hinv
@@ -417,11 +417,22 @@ theorem cheaper_spec (a b : Std.U128 × Std.U64) :
     simp only [hv]
   · rw [eq_comm, decide_eq_false_iff_not]; simp only [wide]; scalar_tac
 
-/-- `spans_price(blocks, programs, wave_size, count)` is `spansPrice` exactly, and never fails. -/
+/-- `u64::saturating_add` is the sum where it fits. -/
+theorem u64_saturating_add_val (a b : Std.U64) (h : a.val + b.val ≤ U64.max) :
+    (core.num.U64.saturating_add a b).val = a.val + b.val := by
+  have hm : U64.max = 2 ^ 64 - 1 := by simp [U64.max_eq]
+  have hmin : min (UScalar.max .U64) (a.val + b.val) = a.val + b.val := min_eq_right h
+  simp only [core.num.U64.saturating_add, UScalar.saturating_add, hmin, UScalar.val, BitVec.toNat_ofNat]
+  apply Nat.mod_eq_of_lt
+  simp only [UScalar.val] at h
+  simp; omega
+
+/-- `spans_price(blocks, each, programs, wave_size, count)` is `spansPrice` exactly, and never fails. -/
 @[step]
-theorem spans_price_spec (blocks programs : Std.U64) (wave_size count : NZ64) :
-    work.spans_price blocks programs wave_size count
-      ⦃ r => wide r = spansPrice blocks.val programs.val wave_size.val.val count.val.val ⦄ := by
+theorem spans_price_spec (blocks each programs : Std.U64) (wave_size count : NZ64)
+    (hfit : blocks.val + each.val ≤ U64.max) :
+    work.spans_price blocks each programs wave_size count
+      ⦃ r => wide r = spansPrice blocks.val each.val programs.val wave_size.val.val count.val.val ⦄ := by
   have hw := wave_size.property
   have hc := count.property
   have hle := ceil_le_self blocks.val count.val.val (by omega)
@@ -435,22 +446,26 @@ theorem spans_price_spec (blocks programs : Std.U64) (wave_size count : NZ64) :
   step*
   have hi6 : i6.val < 2 ^ 64 := by
     simp only [i6_post, i5_post, split_post, U64.cast_U128_val_eq]; omega
-  rw [r_post, waves_post, i7_post, UScalar.cast_val_mod_pow_of_inBounds_eq .U64 i6 (by simpa using hi6),
+  have hi7 : i7.val = i6.val := by
+    rw [i7_post, UScalar.cast_val_mod_pow_of_inBounds_eq .U64 i6 (by simpa using hi6)]
+  have hi6' : i6.val ≤ blocks.val := by
+    simp only [i6_post, i5_post, split_post, U64.cast_U128_val_eq]; omega
+  rw [r_post, waves_post, i8_post, u64_saturating_add_val i7 each (by omega), hi7,
     i6_post, i2_post, i1_post, i5_post, split_post, i4_post]
   simp only [U64.cast_U128_val_eq, spansPrice]
 
-theorem waved_spans_loop_spec (blocks programs : Std.U64) (wave_size : NZ64) (lo : ℕ)
-    (count best : NZ64) (price : Std.U128 × Std.U64)
-    (hinv : WavedInv blocks.val programs.val wave_size.val.val lo count.val.val best.val.val (wide price)) :
-    work.waved_spans_loop blocks programs wave_size count best price ⦃ r =>
-      WavedInv blocks.val programs.val wave_size.val.val lo (max lo blocks.val) r.val.val
-        (spansPrice blocks.val programs.val wave_size.val.val r.val.val) ⦄ := by
+theorem waved_spans_loop_spec (blocks each programs : Std.U64) (wave_size : NZ64) (lo : ℕ)
+    (count best : NZ64) (price : Std.U128 × Std.U64) (hfit : blocks.val + each.val ≤ U64.max)
+    (hinv : WavedInv blocks.val each.val programs.val wave_size.val.val lo count.val.val best.val.val (wide price)) :
+    work.waved_spans_loop blocks each programs wave_size count best price ⦃ r =>
+      WavedInv blocks.val each.val programs.val wave_size.val.val lo (max lo blocks.val) r.val.val
+        (spansPrice blocks.val each.val programs.val wave_size.val.val r.val.val) ⦄ := by
   have hm64 : U64.max = 2 ^ 64 - 1 := by simp [U64.max_eq]
   have hb : blocks.val ≤ 2 ^ 64 - 1 := by have := blocks.hBounds; simp at this; omega
   unfold work.waved_spans_loop
   apply loop.spec_decr_nat
     (fun (s : NZ64 × NZ64 × (Std.U128 × Std.U64)) => max lo blocks.val - s.1.val.val)
-    (fun s => WavedInv blocks.val programs.val wave_size.val.val lo s.1.val.val s.2.1.val.val (wide s.2.2))
+    (fun s => WavedInv blocks.val each.val programs.val wave_size.val.val lo s.1.val.val s.2.1.val.val (wide s.2.2))
   · rintro ⟨count, best, old⟩ hinv
     simp only at hinv
     unfold work.waved_spans_loop.body
@@ -473,18 +488,19 @@ theorem waved_spans_loop_spec (blocks programs : Std.U64) (wave_size : NZ64) (lo
       rwa [hinv.2.2.2.2.1] at this
   · exact hinv
 
-/-- `waved_spans(blocks, programs, wave_size, fewest)` returns the fewest splits whose price is
+/-- `waved_spans(blocks, each, programs, wave_size, fewest)` returns the fewest splits whose price is
 least among the splits from `fewest` (and one) to `blocks`, and never fails: its loop tries one
 split more each turn, so it ends after at most `blocks` turns. -/
-theorem waved_spans_spec (blocks programs fewest : Std.U64) (wave_size : NZ64) :
-    work.waved_spans blocks programs wave_size fewest ⦃ r =>
+theorem waved_spans_spec (blocks each programs fewest : Std.U64) (wave_size : NZ64)
+    (hfit : blocks.val + each.val ≤ U64.max) :
+    work.waved_spans blocks each programs wave_size fewest ⦃ r =>
       max fewest.val 1 ≤ r.val.val ∧ r.val.val ≤ max (max fewest.val 1) blocks.val ∧
       (∀ c, max fewest.val 1 ≤ c → c ≤ max (max fewest.val 1) blocks.val →
-        spansPrice blocks.val programs.val wave_size.val.val r.val.val
-          ≤ spansPrice blocks.val programs.val wave_size.val.val c) ∧
+        spansPrice blocks.val each.val programs.val wave_size.val.val r.val.val
+          ≤ spansPrice blocks.val each.val programs.val wave_size.val.val c) ∧
       (∀ c, max fewest.val 1 ≤ c → c < r.val.val →
-        spansPrice blocks.val programs.val wave_size.val.val r.val.val
-          < spansPrice blocks.val programs.val wave_size.val.val c) ⦄ := by
+        spansPrice blocks.val each.val programs.val wave_size.val.val r.val.val
+          < spansPrice blocks.val each.val programs.val wave_size.val.val c) ⦄ := by
   have hm64 : U64.max = 2 ^ 64 - 1 := by simp [U64.max_eq]
   have hf : fewest.val ≤ 2 ^ 64 - 1 := by have := fewest.hBounds; simp at this; omega
   have hsub : (core.num.U64.saturating_sub fewest 1#u64).val = fewest.val - 1 := by
@@ -495,7 +511,7 @@ theorem waved_spans_spec (blocks programs fewest : Std.U64) (wave_size : NZ64) :
   simp only [lift]
   step*
   have hc1 : count.val.val = max fewest.val 1 := by rw [count_post, hsub, hm64]; omega
-  step with waved_spans_loop_spec blocks programs wave_size (max fewest.val 1) as ⟨best, hbest⟩
+  step with waved_spans_loop_spec blocks each programs wave_size (max fewest.val 1) as ⟨best, hbest⟩
   · refine ⟨by omega, by omega, by omega, le_refl _, best_price_post, ?_, ?_⟩
     · intro c hcl hcc
       rw [show c = count.val.val by omega]

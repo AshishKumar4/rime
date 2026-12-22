@@ -32,8 +32,7 @@
 --start-from=rime_ptx::codegen::gemm::plan::next_tmem_pow2
 --start-from=rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns
 --start-from=rime_ptx::codegen::gemm::plan::derive_planar_snake_band
---start-from=rime_ptx::codegen::gemm::plan::derive_tgmm_splits
---start-from=rime_ptx::codegen::gemm::plan::derive_gemv_splits
+--start-from=rime_ptx::codegen::splits::derive_splits
 --start-from=rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget
 --start-from=rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales
 --start-from=rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle
@@ -52,4 +51,8 @@
 --include=rime_facts::_::min_ptx_isa
 --include=rime_facts::_::compute_capability
 --include=rime_facts::_::supports_tma
+--include=rime_schedule::plan::snake_band
+--include=rime_schedule::plan::band_within
+--include=rime_schedule::plan::at_least_one
+--include=rime_schedule::plan::floor_pow2_u32
 --start-from=rime_ptx::codegen::abi::_::eval_launch
