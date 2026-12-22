@@ -3055,9 +3055,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push("cp.async.commit_group;".into());
             if tg_aux_prefetch == 0 {
                 body.push("cp.async.wait_group 0;".into());
-                // PTX 9.7.10.28.3.3: `cp.async.wait_group` is per-thread; sync both AUX warps
-                // (64 threads) before `emit_tgmm_smem_mask_k_bounds` modifies cross-warp SMEM bytes.
-                body.push("bar.sync 3, 64;".into());
             }
         }
         if tg_aux_prefetch == 0 {
@@ -3145,7 +3142,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push(format!("setp.lt.u32 %p_v, %r_tstep, {tg_aux_prefetch};"));
         body.push("@%p_v bra L_AUX_ARR_DONE;".into());
         body.push(format!("cp.async.wait_group {tg_aux_prefetch};"));
-        body.push("bar.sync 3, 64;".into());
         body.push(format!("mad.lo.u32 %r_asbase, %r_astage, {stage_stride}, %r_smem;"));
         body.push(format!("sub.u32 %r_at, %r_t, {};", tg_aux_prefetch * tile_k));
         emit_tgmm_smem_mask_k_bounds(
@@ -3202,7 +3198,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.eq.u32 %p_v, %r_rem, 0;".into());
         body.push("@%p_v bra L_AUX_NEXT;".into());
         body.push("cp.async.wait_group 0;".into());
-        body.push("bar.sync 3, 64;".into());
         body.push(format!("mul.lo.u32 %r_at, %r_rem, {tile_k};"));
         body.push("sub.u32 %r_at, %r_t, %r_at;".into());
         body.push("L_ATD_LOOP:".into());

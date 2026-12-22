@@ -809,8 +809,9 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
 
         // Guard 16-byte `st.global.v4.f32` against unaligned foreign subviews (`base % 16 != 0`).
         if w_len.is_multiple_of(4) {
-            body.push("and.b64 %rd_tmp, %rd_dwrow, 15;".into());
-            body.push("setp.ne.u64 %p_dw_v4, %rd_tmp, 0;".into());
+            body.push("cvt.u32.u64 %r_t, %rd_dwrow;".into());
+            body.push("and.b32 %r_t, %r_t, 15;".into());
+            body.push("setp.ne.u32 %p_dw_v4, %r_t, 0;".into());
             body.push("@%p_dw_v4 bra L_DW_SHORT_SCAL;".into());
             for k in (0..w_len).step_by(4) {
                 let taps: Vec<String> = (k..k + 4).map(|k| format!("%f_dw{k}")).collect();

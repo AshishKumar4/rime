@@ -322,8 +322,9 @@ pub(crate) fn emit_load_block_scale_word(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_u;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
-            body.push("and.b64 %rd_ep_off, %rd_ep_ptr, 3;".into());
-            body.push("setp.ne.u64 %p_kb_ok, %rd_ep_off, 0;".into());
+            body.push("cvt.u32.u64 %r_sb_u, %rd_ep_ptr;".into());
+            body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
+            body.push("setp.ne.u32 %p_kb_ok, %r_sb_u, 0;".into());
             body.push(format!("@%p_kb_ok bra L_BS_{tag}_SCAL;"));
             body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
             body.push(format!("bra L_BS_{tag}_END;"));
@@ -383,8 +384,9 @@ pub(crate) fn emit_load_block_scale_word(
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {kblk_reg};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
-        body.push("and.b64 %rd_ep_off, %rd_ep_ptr, 3;".into());
-        body.push("setp.ne.u64 %p_kb_ok, %rd_ep_off, 0;".into());
+        body.push("cvt.u32.u64 %r_sb_u, %rd_ep_ptr;".into());
+        body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
+        body.push("setp.ne.u32 %p_kb_ok, %r_sb_u, 0;".into());
         body.push(format!("@%p_kb_ok bra L_BS_{tag}_SCAL;"));
         body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
         body.push(format!("bra L_BS_{tag}_END;"));
@@ -822,7 +824,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 
     for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
         let total_bytes = rows * row_bytes;
-        body.push("mov.u32 %r_el, %r_tid;".into());
+        // When `!uses_tma`, each lane masks strictly the 16-byte vectors (`tid * 16 + v * threads * 16`)
+        // that it staged via `cp.async.cg`, so per-thread `cp.async.wait_group` suffices with zero
+        // inter-warp barrier (PTX 9.7.10.28.3.3).
+        if uses_tma {
+            body.push("mov.u32 %r_el, %r_tid;".into());
+        } else {
+            body.push("shl.b32 %r_el, %r_tid, 4;".into());
+        }
         body.push(format!("L_KM_{tag}_{pfx}:"));
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
         body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
@@ -895,7 +904,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             body.push("st.shared.u8 [%r_dst], %r_val;".into());
         }
         body.push(format!("L_KMN_{tag}_{pfx}:"));
-        body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        if uses_tma {
+            body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        } else {
+            body.push("add.u32 %r_el, %r_el, 1;".into());
+            body.push("and.b32 %r_tmp, %r_el, 15;".into());
+            body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+            body.push(format!("@%p_v add.u32 %r_el, %r_el, {};", (threads - 1) * 16));
+        }
         body.push(format!("bra L_KM_{tag}_{pfx};"));
         body.push(format!("L_KME_{tag}_{pfx}:"));
     }

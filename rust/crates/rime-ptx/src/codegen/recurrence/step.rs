@@ -106,8 +106,9 @@ pub fn emit_recurrence_step_pool_ptx_with_facts(
 /// Emits a 16-byte alignment-guarded `ld.global.v4.f32` (falling back to 4 scalar `ld.global.f32`
 /// loads when `ptr` is not 16-byte aligned, e.g. a foreign F32 subview at `base + 4`).
 fn emit_guarded_v4_load_f32(body: &mut Vec<String>, ptr: &str, regs: [&str; 4], tag: &str) {
-    body.push(format!("and.b64 %rd_al, {ptr}, 15;"));
-    body.push("setp.ne.u64 %p_al, %rd_al, 0;".into());
+    body.push(format!("cvt.u32.u64 %r_al, {ptr};"));
+    body.push("and.b32 %r_al, %r_al, 15;".into());
+    body.push("setp.ne.u32 %p_al, %r_al, 0;".into());
     body.push(format!("@%p_al bra L_V4LS_{tag};"));
     body.push(format!(
         "ld.global.v4.f32 {{{}, {}, {}, {}}}, [{ptr}];",
@@ -129,8 +130,9 @@ fn emit_guarded_v4_load_f32(body: &mut Vec<String>, ptr: &str, regs: [&str; 4], 
 /// Emits a 16-byte alignment-guarded `st.global.v4.f32` (falling back to 4 scalar `st.global.f32`
 /// stores when `ptr` is not 16-byte aligned).
 fn emit_guarded_v4_store_f32(body: &mut Vec<String>, ptr: &str, regs: [&str; 4], tag: &str) {
-    body.push(format!("and.b64 %rd_al, {ptr}, 15;"));
-    body.push("setp.ne.u64 %p_al, %rd_al, 0;".into());
+    body.push(format!("cvt.u32.u64 %r_al, {ptr};"));
+    body.push("and.b32 %r_al, %r_al, 15;".into());
+    body.push("setp.ne.u32 %p_al, %r_al, 0;".into());
     body.push(format!("@%p_al bra L_V4SS_{tag};"));
     body.push(format!(
         "st.global.v4.f32 [{ptr}], {{{}, {}, {}, {}}};",
@@ -152,8 +154,9 @@ fn emit_guarded_v4_store_f32(body: &mut Vec<String>, ptr: &str, regs: [&str; 4],
 /// Emits an 8-byte alignment-guarded `st.global.v2.b32` of two packed 16-bit pairs (falling back
 /// to 4 scalar `st.global.u16` stores when `ptr` is not 8-byte aligned).
 fn emit_guarded_v2_store_16(body: &mut Vec<String>, ptr: &str, pk0: &str, pk1: &str, tag: &str) {
-    body.push(format!("and.b64 %rd_al, {ptr}, 7;"));
-    body.push("setp.ne.u64 %p_al, %rd_al, 0;".into());
+    body.push(format!("cvt.u32.u64 %r_al, {ptr};"));
+    body.push("and.b32 %r_al, %r_al, 7;".into());
+    body.push("setp.ne.u32 %p_al, %r_al, 0;".into());
     body.push(format!("@%p_al bra L_V2SS_{tag};"));
     body.push(format!("st.global.v2.b32 [{ptr}], {{{pk0}, {pk1}}};"));
     body.push(format!("bra L_V2SE_{tag};"));
@@ -1035,7 +1038,7 @@ fn emit_recurrence_step_core(
                 "%r_BH", "%r_B", "%r_nslots", "%r_tid", "%r_bh", "%r_h", "%r_b", "%r_slot",
                 "%r_cb", "%r_cp", "%r_sh_cp", "%r_src_u", "%r_dst_u", "%r_sh", "%r_dh",
                 "%r_smem_base", "%r_q_base", "%r_k_base", "%r_g_base", "%r_i", "%r_j", "%r_jc",
-                "%r_soff", "%r_saddr", "%r_idx", "%r_cvt", "%r_act",
+                "%r_soff", "%r_saddr", "%r_idx", "%r_cvt", "%r_act", "%r_al",
             ],
         ),
         PtxRegDecl::named(
@@ -1045,7 +1048,7 @@ fn emit_recurrence_step_core(
                 "%rd_beta", "%rd_skip", "%rd_active", "%rd_out", "%rd_sout", "%rd_cp_in",
                 "%rd_cp_out", "%rd_smem", "%rd_qk_off",
                 "%rd_qrow", "%rd_krow", "%rd_grow", "%rd_s_off", "%rd_sin_h", "%rd_sout_h",
-                "%rd_v_off", "%rd_vrow", "%rd_orow", "%rd_off", "%rd_al", "%rd_ptr",
+                "%rd_v_off", "%rd_vrow", "%rd_orow", "%rd_off", "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(
@@ -1863,7 +1866,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
                 "%r_BH", "%r_T", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_h", "%r_smem_base",
                 "%r_q_base", "%r_k_base", "%r_g_base", "%r_do_base", "%r_v_base", "%r_u_base",
                 "%r_i", "%r_j", "%r_rem", "%r_t", "%r_soff", "%r_joff", "%r_saddr", "%r_idx",
-                "%r_cvt",
+                "%r_cvt", "%r_al",
             ],
         ),
         PtxRegDecl::named(
@@ -1874,7 +1877,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
                 "%rd_dv", "%rd_dh", "%rd_smem", "%rd_dh_off", "%rd_dh_h", "%rd_bht", "%rd_qk_off",
                 "%rd_qrow", "%rd_krow", "%rd_dqrow", "%rd_dkrow", "%rd_v_off", "%rd_vrow",
                 "%rd_dorow", "%rd_dvrow", "%rd_h_off", "%rd_hrow", "%rd_grow", "%rd_dgrow",
-                "%rd_off", "%rd_al", "%rd_ptr",
+                "%rd_off", "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(
@@ -2510,11 +2513,11 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     body.push("and.b32 %r_lane, %r_tid, 31;".into());
     body.push("mov.u32 %r_bh, %ctaid.x;".into());
-    body.push("cvt.u64.u32 %rd_bh, %r_bh;".into());
     body.push(format!("mul.wide.u32 %rd_BH, %r_B, {hv};"));
-    body.push("setp.ge.u64 %p_oob, %rd_bh, %rd_BH;".into());
-    body.push("@%p_oob bra L_EXIT;".into());
+    // Euclidean bounds check: `bh < B * hv` iff `bh / hv < B` (exact for all u32 B, hv >= 1; never wraps).
     body.push(format!("div.u32 %r_row, %r_bh, {hv};"));
+    body.push("setp.ge.u32 %p_oob, %r_row, %r_B;".into());
+    body.push("@%p_oob bra L_EXIT;".into());
     body.push(format!("rem.u32 %r_h, %r_bh, {hv};"));
     body.push(format!("div.u32 %r_kh, %r_h, {group};"));
     body.push(format!("rem.u32 %r_hmod, %r_h, {group};"));
@@ -3140,7 +3143,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_BH", "%rd_bh", "%rd_rt", "%rd_rth", "%rd_rtk",
+                "%rd_BH", "%rd_rt", "%rd_rth", "%rd_rtk",
                 "%rd_tok", "%rd_tok_r", "%rd_tok_off", "%rd_hin", "%rd_hin_r", "%rd_hout",
                 "%rd_hout_t", "%rd_h_row", "%rd_h_step", "%rd_taps", "%rd_cbias", "%rd_q", "%rd_k",
                 "%rd_v", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_qk_off", "%rd_sin", "%rd_sin_h",
