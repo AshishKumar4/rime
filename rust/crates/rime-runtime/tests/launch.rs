@@ -523,8 +523,11 @@ fn a_launch_the_driver_refuses_is_an_error_run_or_recorded() {
 
 #[test]
 fn an_earlier_failure_is_reported_before_more_work_goes_on() {
-    let _driver = Driver::take();
-    let gpu = Gpu::open(0).unwrap();
+    let driver = Driver::take();
+    // `Gpu::open` shares its context, whose errors cuda-core's worker thread may take first.
+    let context = driver.handle(b"stand_in_host_context");
+    // SAFETY: the stand-in never destroys its host context.
+    let gpu = unsafe { Gpu::borrow(context, 0, 0, Arc::new(())) }.unwrap();
     let mut stream = gpu.stream().unwrap();
     let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
     let lost = sys::cudaError_enum_CUDA_ERROR_ECC_UNCORRECTABLE;

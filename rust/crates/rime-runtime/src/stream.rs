@@ -141,9 +141,6 @@ impl Graph {
         for launch in &mut launches {
             buffers.append(&mut launch.buffers);
         }
-        if (buffers.iter()).any(|(storage, _)| storage.context() != context) {
-            return Err(RuntimeError::invalid_context());
-        }
         // CUDA records whatever reaches the stream meanwhile, so it is one nothing else can reach.
         let stream = context.new_stream()?;
         let record = with_context(move |context| {

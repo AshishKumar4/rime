@@ -29,8 +29,8 @@
 //!
 //! - [`Kernel::load`] and [`Kernel::load_ptx`]: the image's code does what the ABI it carries says.
 //! - [`Gpu::borrow`] and [`Gpu::borrow_stream`]: another runtime's handles are what they claim.
-//! - [`Tensor::from_storage`]: other users of the memory are ordered with this one, and accept
-//!   whatever is written there.
+//! - [`Tensor::from_storage`]: other users of the memory are ordered with this one and accept
+//!   whatever is written there, and its bytes are initialized.
 //!
 //! Every launch after that is safe. [`Kernel::launch`] checks each thing the ABI demands, and a
 //! [`Stream`] takes one submission at a time from whoever holds it mutably.

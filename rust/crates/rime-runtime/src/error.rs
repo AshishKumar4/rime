@@ -41,11 +41,8 @@ pub enum RuntimeError {
     },
 }
 
-impl RuntimeError {
-    pub(crate) fn invalid_context() -> Self {
-        DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into()
-    }
-}
+pub(crate) const INVALID_CONTEXT: DriverError =
+    DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT);
 
 impl From<DriverError> for RuntimeError {
     fn from(error: DriverError) -> Self {

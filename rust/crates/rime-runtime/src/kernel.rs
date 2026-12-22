@@ -3,7 +3,7 @@ use std::sync::Arc;
 use cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cuda_async::error::DeviceError;
 use cuda_async::launch::{AsyncKernelLaunch, AsyncKernelLaunchBuilder};
-use cuda_core::{Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async};
+use cuda_core::{Context, Function, LaunchConfig, Module, RawDeviceBuffer, memset_d8_async};
 use rime_facts::TargetSm;
 use rime_ffi::bundle::ImageEntry;
 use rime_ffi::tma_encode::encode_tma_tiled;
@@ -14,6 +14,7 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding, TmaTiledSpec};
 
+use crate::error::INVALID_CONTEXT;
 use crate::{Gpu, RuntimeError, Tensor};
 
 /// A Rime kernel loaded on one device, with the ABI its launches are checked against.
@@ -113,7 +114,7 @@ impl Kernel {
     ) -> Result<Launch, RuntimeError> {
         let context = self.function.context();
         if (args.iter().chain(rets)).any(|tensor| tensor.storage().context() != context) {
-            return Err(RuntimeError::invalid_context());
+            return Err(INVALID_CONTEXT.into());
         }
         let contracts = |tensors: &[&Tensor]| -> Vec<BufferContract> {
             tensors.iter().map(|tensor| tensor.contract()).collect()
@@ -178,6 +179,7 @@ impl Kernel {
         };
         let zeroed = self.abi.zeroed_ret_indices.iter();
         Ok(Launch {
+            context: context.clone(),
             buffers: [held(args, false), held(rets, true)].concat(),
             zeroed: zeroed
                 .map(|&index| rets[index as usize].storage().clone())
@@ -205,6 +207,8 @@ impl Kernel {
 #[must_use = "a launch does nothing until it is run or recorded"]
 #[derive(Debug)]
 pub struct Launch {
+    /// The kernel's, and every buffer's.
+    context: Arc<Context>,
     /// Every buffer, and whether the kernel writes it.
     pub(crate) buffers: Vec<(RawDeviceBuffer, bool)>,
     /// Results the kernel adds into, so they must start at zero.
@@ -216,12 +220,16 @@ impl Launch {
     /// Puts the launch on the stream of `context`, or records it if that stream is recording. The
     /// caller has taken `buffers` and holds them until that stream, or the graph, is done.
     pub(crate) fn enqueue(self, context: &ExecutionContext) -> Result<(), DeviceError> {
+        if &self.context != context.get_cuda_stream().context() {
+            return Err(INVALID_CONTEXT.into());
+        }
         for storage in self.zeroed {
             let (address, bytes) = (storage.cu_deviceptr(), storage.len_bytes());
             // SAFETY: the storage is `bytes` long, and is one of the buffers the caller holds.
             unsafe { memset_d8_async(address, 0, bytes, context.get_cuda_stream()) }?;
         }
-        // SAFETY: the caller holds every buffer the parameters point into.
+        // SAFETY: the stream is in the kernel's context, and the caller holds every buffer the
+        // parameters point into.
         unsafe { self.kernel.execute(context) }
     }
 }

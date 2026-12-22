@@ -6,6 +6,7 @@ use cuda_core::bytemuck::NoUninit;
 use cuda_core::{Context, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async};
 use rime_ptx::codegen::tma::BufferDType;
 
+use crate::error::INVALID_CONTEXT;
 use crate::tensor::contract;
 use crate::{Graph, Launch, RuntimeError, Stream, Tensor};
 
@@ -119,7 +120,7 @@ impl Gpu {
         let (contract, bytes) = contract(dtype, dims)?;
         let stream = stream.raw();
         if stream.context() != &self.context {
-            return Err(RuntimeError::invalid_context());
+            return Err(INVALID_CONTEXT.into());
         }
         // SAFETY: `stream` and the pool are live and belong to the same context.
         let address = unsafe { malloc_from_pool_async(bytes, &self.pool, stream) }?;

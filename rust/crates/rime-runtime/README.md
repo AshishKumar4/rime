@@ -13,12 +13,13 @@ pools, access tracking and graph replay; this crate adds the kernels and the che
 | `Gpu::borrow`, `Gpu::borrow_stream` | The other runtime's handles are live while `owner` is. A borrowed stream is one stream on every thread, is left alone while a call here uses it, and records no graph until `owner` is released. |
 | `Tensor::from_storage` | Other users of the memory are ordered with the streams that use the tensor, and accept any bytes written to it. Every byte is initialized when it is read. |
 
-Launching is safe. cuda-async asks for four things of a raw launch, and each has one owner here:
+Launching is safe. cuda-async asks for five things of a raw launch, and each has one owner here:
 
 | A raw launch needs | Where it comes from |
 | --- | --- |
 | Parameters that match the kernel's signature | `FormalKernelAbi::eval_launch`, from the buffers' types and shapes |
 | A legal grid, block, cluster and shared memory size | The same evaluation, and the ABI's own constants |
+| A stream in the kernel's context | `Launch::enqueue`, before it puts anything on the stream or in a graph |
 | Buffers that outlive the work | `Stream::submit` leases every buffer before any work, and holds the leases until an event shows the work is done |
 | No forbidden overlap or race | `validate_runtime_buffer_aliases` on the real addresses; cuda-core's leases between streams; `&mut Stream` within one |
 
