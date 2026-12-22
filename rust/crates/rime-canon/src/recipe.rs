@@ -42,18 +42,17 @@ pub(crate) struct ArtifactFields {
     pub assembler: [u8; 32],
 }
 
-/// A text and its place in the list it is of.
-#[derive(Clone, Copy)]
-struct TextKey<'a> {
-    text: &'a [u8],
+/// A text's bytes and its place in the list it is of.
+struct TextKey {
+    text: Vec<u8>,
     place: usize,
 }
 
 /// By bytes, then place: no two places tie.
-impl SortKey for TextKey<'_> {
+impl SortKey for TextKey {
     fn less(&self, other: &Self, sort_comparisons: &mut usize) -> bool {
         *sort_comparisons += 1;
-        let order = bytes_cmp(self.text, other.text);
+        let order = bytes_cmp(&self.text, &other.text);
         if order == 0 {
             self.place < other.place
         } else {
@@ -80,46 +79,64 @@ fn bytes_cmp(a: &[u8], b: &[u8]) -> i8 {
     }
 }
 
+// Each loop below over borrowed texts makes its step in a call: Aeneas joins no loop state that
+// holds a borrow read out of another.
+
+/// The sort key of `texts[place]`.
+fn text_key(texts: &[&str], place: usize) -> TextKey {
+    TextKey {
+        text: texts[place].as_bytes().to_vec(),
+        place,
+    }
+}
+
+/// The sort key of the name of `entries[place]`.
+fn name_key<V>(entries: &[(&str, V)], place: usize) -> TextKey {
+    TextKey {
+        text: entries[place].0.as_bytes().to_vec(),
+        place,
+    }
+}
+
 /// `keys` ascending.
-fn sorted(mut keys: Vec<TextKey<'_>>) -> Vec<TextKey<'_>> {
+fn sorted(mut keys: Vec<TextKey>) -> Vec<TextKey> {
     let mut comparisons = 0usize;
     heapsort(&mut keys, &mut comparisons);
     keys
 }
 
 /// The texts, ascending.
-fn sorted_texts<'a>(texts: &[&'a str]) -> Vec<TextKey<'a>> {
+fn sorted_texts(texts: &[&str]) -> Vec<TextKey> {
     let mut keys = Vec::with_capacity(texts.len());
     let mut i = 0usize;
     while i < texts.len() {
-        keys.push(TextKey {
-            text: texts[i].as_bytes(),
-            place: i,
-        });
+        keys.push(text_key(texts, i));
         i += 1;
     }
     sorted(keys)
 }
 
 /// The entries' names, ascending.
-fn sorted_names<'a, V>(entries: &[(&'a str, V)]) -> Vec<TextKey<'a>> {
+fn sorted_names<V>(entries: &[(&str, V)]) -> Vec<TextKey> {
     let mut keys = Vec::with_capacity(entries.len());
     let mut i = 0usize;
     while i < entries.len() {
-        keys.push(TextKey {
-            text: entries[i].0.as_bytes(),
-            place: i,
-        });
+        keys.push(name_key(entries, i));
         i += 1;
     }
     sorted(keys)
 }
 
-/// The place of a text equal to the one before it in `sorted`, if any two are equal.
-fn repeated(sorted: &[TextKey<'_>]) -> Option<usize> {
-    let mut i = 1usize;
+/// Whether `sorted[i]` is the text before it again.
+fn repeats(sorted: &[TextKey], i: usize) -> bool {
+    i > 0 && bytes_cmp(&sorted[i - 1].text, &sorted[i].text) == 0
+}
+
+/// The place of a text two of `sorted` are, if any.
+fn repeated(sorted: &[TextKey]) -> Option<usize> {
+    let mut i = 0usize;
     while i < sorted.len() {
-        if bytes_cmp(sorted[i - 1].text, sorted[i].text) == 0 {
+        if repeats(sorted, i) {
             return Some(sorted[i].place);
         }
         i += 1;
@@ -127,17 +144,21 @@ fn repeated(sorted: &[TextKey<'_>]) -> Option<usize> {
     None
 }
 
-/// `sorted` without the texts equal to the one before them.
-fn distinct<'a>(sorted: &[TextKey<'a>]) -> Vec<TextKey<'a>> {
-    let mut kept = Vec::with_capacity(sorted.len());
+/// How many different texts `sorted` holds.
+fn distinct(sorted: &[TextKey]) -> u64 {
+    let mut count = 0u64;
     let mut i = 0usize;
     while i < sorted.len() {
-        if i == 0 || bytes_cmp(sorted[i - 1].text, sorted[i].text) != 0 {
-            kept.push(sorted[i]);
+        if !repeats(sorted, i) {
+            count += 1;
         }
         i += 1;
     }
-    kept
+    count
+}
+
+fn write_text(w: &mut DigestWriter, texts: &[&str], i: usize) {
+    w.write_str(texts[i]);
 }
 
 /// Writes how many texts there are, then each in order.
@@ -145,20 +166,26 @@ fn write_texts(w: &mut DigestWriter, texts: &[&str]) {
     w.write_u64(texts.len() as u64);
     let mut i = 0usize;
     while i < texts.len() {
-        w.write_str(texts[i]);
+        write_text(w, texts, i);
         i += 1;
     }
 }
 
-/// Writes the set `texts` holds: how many distinct texts, then each, ascending.
+/// Writes the set `texts` holds: how many different texts, then each, ascending.
 fn write_text_set(w: &mut DigestWriter, texts: &[&str]) {
-    let kept = distinct(&sorted_texts(texts));
-    w.write_u64(kept.len() as u64);
+    let sorted = sorted_texts(texts);
+    w.write_u64(distinct(&sorted));
     let mut i = 0usize;
-    while i < kept.len() {
-        w.write_bytes(kept[i].text);
+    while i < sorted.len() {
+        if !repeats(&sorted, i) {
+            w.write_bytes(&sorted[i].text);
+        }
         i += 1;
     }
+}
+
+fn write_value(w: &mut DigestWriter, entries: &[(&str, &str)], place: usize) {
+    w.write_str(entries[place].1);
 }
 
 /// Writes how many entries there are, then each one's name and value, by name ascending. Where two
@@ -171,23 +198,32 @@ fn write_entries<'a>(w: &mut DigestWriter, entries: &[(&'a str, &str)]) -> Optio
     w.write_u64(names.len() as u64);
     let mut i = 0usize;
     while i < names.len() {
-        w.write_bytes(names[i].text);
-        w.write_str(entries[names[i].place].1);
+        w.write_bytes(&names[i].text);
+        write_value(w, entries, names[i].place);
         i += 1;
     }
     None
+}
+
+fn axis_size(mesh: &[(&str, u64)], i: usize) -> u64 {
+    mesh[i].1
 }
 
 /// The place of the first mesh axis of size zero.
 fn zero_axis(mesh: &[(&str, u64)]) -> Option<usize> {
     let mut i = 0usize;
     while i < mesh.len() {
-        if mesh[i].1 == 0 {
+        if axis_size(mesh, i) == 0 {
             return Some(i);
         }
         i += 1;
     }
     None
+}
+
+fn write_axis(w: &mut DigestWriter, mesh: &[(&str, u64)], i: usize) {
+    w.write_str(mesh[i].0);
+    w.write_u64(mesh[i].1);
 }
 
 /// Writes how many axes the mesh has, then each one's name and size in order (the order lays devices
@@ -208,11 +244,32 @@ fn write_mesh<'a>(
     w.write_u64(mesh.len() as u64);
     let mut i = 0usize;
     while i < mesh.len() {
-        w.write_str(mesh[i].0);
-        w.write_u64(mesh[i].1);
+        write_axis(w, mesh, i);
         i += 1;
     }
     Ok(())
+}
+
+/// Writes whether there is a digest, then it.
+fn write_optional_hash(w: &mut DigestWriter, digest: &Option<[u8; 32]>) {
+    match digest {
+        Some(digest) => {
+            w.write_u8(1);
+            w.write_hash32(digest);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+/// Writes whether there is a text, then it.
+fn write_optional_text(w: &mut DigestWriter, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            w.write_u8(1);
+            w.write_str(text);
+        }
+        None => w.write_u8(0),
+    }
 }
 
 /// Writes how many devices there are, then each one's id in order.
@@ -331,20 +388,8 @@ pub(crate) fn ahead_artifact<'a>(
     write_mesh(&mut w, recipe.mesh_shape)?;
     w.write_str(recipe.build_target_digest);
     w.write_hash32(&recipe.program.0);
-    match &recipe.kernel_bundle_digest {
-        Some(digest) => {
-            w.write_u8(1);
-            w.write_hash32(digest);
-        }
-        None => w.write_u8(0),
-    }
-    match recipe.topology_digest {
-        Some(topology) => {
-            w.write_u8(1);
-            w.write_str(topology);
-        }
-        None => w.write_u8(0),
-    }
+    write_optional_hash(&mut w, &recipe.kernel_bundle_digest);
+    write_optional_text(&mut w, recipe.topology_digest);
     write_texts(&mut w, recipe.xla_flags);
     Ok(w.finalize().0)
 }
@@ -500,7 +545,9 @@ mod tests {
             let texts: Vec<&str> = owned.iter().map(String::as_str).collect();
             let mut want: Vec<(&str, usize)> = texts.iter().copied().zip(0..).collect();
             want.sort_unstable();
-            let found: Vec<(&[u8], usize)> = sorted_texts(&texts).iter().map(|key| (key.text, key.place)).collect();
+            let sorted = sorted_texts(&texts);
+            let found: Vec<(&[u8], usize)> =
+                sorted.iter().map(|key| (key.text.as_slice(), key.place)).collect();
             let want: Vec<(&[u8], usize)> = want.iter().map(|(text, place)| (text.as_bytes(), *place)).collect();
             assert_eq!(found, want);
         }
