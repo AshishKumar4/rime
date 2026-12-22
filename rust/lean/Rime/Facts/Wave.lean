@@ -417,16 +417,6 @@ theorem cheaper_spec (a b : Std.U128 × Std.U64) :
     simp only [hv]
   · rw [eq_comm, decide_eq_false_iff_not]; simp only [wide]; scalar_tac
 
-/-- `u64::saturating_add` is the sum where it fits. -/
-theorem u64_saturating_add_val (a b : Std.U64) (h : a.val + b.val ≤ U64.max) :
-    (core.num.U64.saturating_add a b).val = a.val + b.val := by
-  have hm : U64.max = 2 ^ 64 - 1 := by simp [U64.max_eq]
-  have hmin : min (UScalar.max .U64) (a.val + b.val) = a.val + b.val := min_eq_right h
-  simp only [core.num.U64.saturating_add, UScalar.saturating_add, hmin, UScalar.val, BitVec.toNat_ofNat]
-  apply Nat.mod_eq_of_lt
-  simp only [UScalar.val] at h
-  simp; omega
-
 /-- `spans_price(blocks, each, programs, wave_size, count)` is `spansPrice` exactly, and never fails. -/
 @[step]
 theorem spans_price_spec (blocks each programs : Std.U64) (wave_size count : NZ64)
@@ -450,8 +440,12 @@ theorem spans_price_spec (blocks each programs : Std.U64) (wave_size count : NZ6
     rw [i7_post, UScalar.cast_val_mod_pow_of_inBounds_eq .U64 i6 (by simpa using hi6)]
   have hi6' : i6.val ≤ blocks.val := by
     simp only [i6_post, i5_post, split_post, U64.cast_U128_val_eq]; omega
-  rw [r_post, waves_post, i8_post, u64_saturating_add_val i7 each (by omega), hi7,
-    i6_post, i2_post, i1_post, i5_post, split_post, i4_post]
+  have hsum : (core.num.U64.saturating_add i7 each).val = i7.val + each.val := by
+    change (UScalar.saturating_add i7 each : Std.U64).val = _
+    rw [u64_saturating_add_val]; omega
+  simp only [lift, bind_ok]
+  step as ⟨r, hr⟩
+  rw [hr, waves_post, hsum, hi7, i6_post, i2_post, i1_post, i5_post, split_post, i4_post]
   simp only [U64.cast_U128_val_eq, spansPrice]
 
 theorem waved_spans_loop_spec (blocks each programs : Std.U64) (wave_size : NZ64) (lo : ℕ)
@@ -519,6 +513,83 @@ theorem waved_spans_spec (blocks each programs fewest : Std.U64) (wave_size : NZ
       omega
   · obtain ⟨-, -, hbl, hbc, -, hle, hlt⟩ := hbest
     exact ⟨hbl, hbc, hle, hlt⟩
+
+/-- `split_parts(outputs, steps, output_steps, wave)` never fails. It takes parts only where they are faster than whole
+outputs, whose own writing does not count, and then as many as take the least time of two to `steps`. It leaves
+outputs whole only where no parts are faster. -/
+@[step]
+theorem split_parts_spec (outputs : Std.U64) (steps output_steps wave : Std.U32) :
+    work.split_parts outputs steps output_steps wave ⦃ r =>
+      1 ≤ r.val ∧ r.val ≤ max 1 steps.val ∧
+      (r.val ≠ 1 →
+        spansPrice steps.val output_steps.val outputs.val wave.val r.val
+            < spansPrice steps.val 0 outputs.val wave.val 1 ∧
+          ∀ c, 2 ≤ c → c ≤ steps.val →
+            spansPrice steps.val output_steps.val outputs.val wave.val r.val
+              ≤ spansPrice steps.val output_steps.val outputs.val wave.val c) ∧
+      (r.val = 1 → wave.val ≠ 0 → ∀ c, 2 ≤ c → c ≤ steps.val →
+        spansPrice steps.val 0 outputs.val wave.val 1
+          ≤ spansPrice steps.val output_steps.val outputs.val wave.val c) ⦄ := by
+  have hm64 : U64.max = 2 ^ 64 - 1 := by simp [U64.max_eq]
+  have hs32 : steps.val < 2 ^ 32 := by scalar_tac
+  have he32 : output_steps.val < 2 ^ 32 := by scalar_tac
+  unfold work.split_parts
+  split
+  · rename_i h
+    have hw : wave.val = 0 := by simp [h]
+    simp only [WP.spec_ok]
+    exact ⟨by decide, by simp, fun h => absurd rfl h, fun _ h => absurd hw h⟩
+  rename_i hw
+  have hw1 : 1 ≤ wave.val := by scalar_tac
+  split
+  · rename_i h
+    have hs : steps.val < 2 := by scalar_tac
+    simp only [WP.spec_ok]
+    exact ⟨by decide, by simp, fun h => absurd rfl h, fun _ _ c h1 h2 => by omega⟩
+  rename_i hs
+  have hs2 : 2 ≤ steps.val := by scalar_tac
+  have hwave : ((UScalar.hcast .I64 wave : Std.I64) : ℤ) = wave.val := by
+    simpa [lift, WP.spec_ok] using UScalar.hcast_inBounds_spec .I64 wave (by scalar_tac)
+  have h1 : (UScalar.cast .U64 steps).val = steps.val := U32.cast_U64_val_eq steps
+  have h2 : (UScalar.cast .U64 output_steps).val = output_steps.val := U32.cast_U64_val_eq output_steps
+  have hfit : (UScalar.cast .U64 steps).val + (UScalar.cast .U64 output_steps).val ≤ U64.max := by
+    rw [h1, h2, hm64]; omega
+  have hfit0 : (UScalar.cast .U64 steps).val + (0#u64 : Std.U64).val ≤ U64.max := by
+    rw [h1, hm64]; simp; omega
+  unfold core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN
+  simp only [lift, bind_ok, nz64_get_eq]
+  step as ⟨wave_size, hwave_size⟩
+  have hws : wave_size.val.val = wave.val := by rw [hwave] at hwave_size; omega
+  apply WP.spec_bind (waved_spans_spec _ _ outputs 2#u64 wave_size hfit)
+  rintro parts ⟨hlo, hhi, hleast, _⟩
+  apply WP.spec_bind (spans_price_spec _ _ outputs wave_size parts hfit)
+  intro split hsplit
+  apply WP.spec_bind (spans_price_spec _ _ outputs wave_size _ hfit0)
+  intro whole hwhole
+  have h2u : (2#u64 : Std.U64).val = 2 := rfl
+  rw [h1, h2, hws] at hsplit hleast
+  rw [h1, hws] at hwhole
+  rw [h1] at hhi
+  rw [h2u] at hlo hhi hleast
+  replace hwhole : wide whole = spansPrice steps.val 0 outputs.val wave.val 1 := by simpa using hwhole
+  have hp2 : 2 ≤ parts.val.val := by omega
+  have hps : parts.val.val ≤ steps.val := by omega
+  step as ⟨b, hb⟩
+  cases b
+  · have hnot : ¬ wide split < wide whole := by simpa using hb
+    simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    refine ⟨by decide, by simp, fun h => absurd rfl h, fun _ _ c hc1 hc2 => ?_⟩
+    have := hleast c (by omega) (by omega)
+    omega
+  · have hless : wide split < wide whole := by simpa using hb
+    rw [ite_eq_left rfl]
+    refine (WP.spec_ok _).mpr ?_
+    have hcast : (UScalar.cast .U32 parts.val).val = parts.val.val := by
+      have : parts.val.val ≤ U32.max := by rw [U32.max_eq]; omega
+      scalar_tac
+    rw [hcast]
+    refine ⟨by omega, by omega, fun _ => ⟨by omega, fun c hc1 hc2 => hleast c (by omega) (by omega)⟩,
+      fun h => by omega⟩
 
 /-- `SETMAXNREG.below(registers)`: the multiple of 8 at or below `registers` (truncating toward zero),
 at most 256, and never fails. -/
