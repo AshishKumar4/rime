@@ -16,12 +16,13 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    GateActivation, RowCacheTier, RowChainReduce, RowChainSpec, RowSpecError,
+    GateActivation, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan, RowSpecError,
     validate_row_chain_spec,
 };
 use crate::codegen::rows::primitives::{
-    ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_row_kernel, io_to_buffer_dtype,
+    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
+    io_to_buffer_dtype, plan_row_kernel,
 };
 
 /// One pure elementwise instruction inside a composable `RowChainSpec` prologue or epilogue.
@@ -269,21 +270,15 @@ pub fn emit_row_chain_ptx(
     emit_row_chain_ptx_with_facts(spec, pre_ops, post_ops, facts)
 }
 
-/// Emits a composable fused pointwise + optional row-reduction chain kernel using caller facts.
-pub fn emit_row_chain_ptx_with_facts(
+fn plan_row_chain_inner(
     spec: RowChainSpec,
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_row_chain_spec(spec, facts)?;
     validate_row_chain_ops(pre_ops, post_ops, spec)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let in_eb = spec.io_dtype.element_bytes();
-    let out_eb = spec.out_dtype.element_bytes();
     let threads = plan.threads_per_block;
-    let warps = plan.warps_per_block;
-    let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let has_weight = matches!(
         spec.reduce,
@@ -291,26 +286,6 @@ pub fn emit_row_chain_ptx_with_facts(
             | RowChainReduce::LayerNorm { has_weight: true, .. }
     );
     let has_bias = matches!(spec.reduce, RowChainReduce::LayerNorm { has_bias: true, .. });
-    let weight_offset = matches!(
-        spec.reduce,
-        RowChainReduce::RmsNorm { weight_offset: true, .. }
-    );
-
-    let pre_tag: String = pre_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
-    let post_tag: String = post_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
-    let kernel_name = format!(
-        "rime_rows_chain_{}_{}_to_{}_s{}_a{}_{}_{}{}{}_{}",
-        spec.reduce.tag(),
-        spec.io_dtype.tag(),
-        spec.out_dtype.tag(),
-        spec.num_sides,
-        spec.num_aux_outs,
-        if pre_tag.is_empty() { "id" } else { &pre_tag },
-        if post_tag.is_empty() { "id" } else { &post_tag },
-        if spec.accurate { "_acc" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
 
     let in_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype));
@@ -371,20 +346,90 @@ pub fn emit_row_chain_ptx_with_facts(
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::Fixed(1),
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(1),
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: plan.total_smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        threads,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 composable row-chain kernel without emitting PTX or auditing.
+pub fn plan_row_chain_with_facts(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_row_chain_inner(spec, pre_ops, post_ops, facts).map(|(_, planned)| planned)
+}
+
+/// Emits a composable fused pointwise + optional row-reduction chain kernel using caller facts.
+pub fn emit_row_chain_ptx_with_facts(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_row_chain_inner(spec, pre_ops, post_ops, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let in_eb = spec.io_dtype.element_bytes();
+    let out_eb = spec.out_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let warps = plan.warps_per_block;
+    let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+
+    let has_weight = matches!(
+        spec.reduce,
+        RowChainReduce::RmsNorm { has_weight: true, .. }
+            | RowChainReduce::LayerNorm { has_weight: true, .. }
+    );
+    let has_bias = matches!(spec.reduce, RowChainReduce::LayerNorm { has_bias: true, .. });
+    let weight_offset = matches!(
+        spec.reduce,
+        RowChainReduce::RmsNorm { weight_offset: true, .. }
+    );
+
+    let pre_tag: String = pre_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
+    let post_tag: String = post_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
+    let kernel_name = format!(
+        "rime_rows_chain_{}_{}_to_{}_s{}_a{}_{}_{}{}{}_{}",
+        spec.reduce.tag(),
+        spec.io_dtype.tag(),
+        spec.out_dtype.tag(),
+        spec.num_sides,
+        spec.num_aux_outs,
+        if pre_tag.is_empty() { "id" } else { &pre_tag },
+        if post_tag.is_empty() { "id" } else { &post_tag },
+        if spec.accurate { "_acc" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 4 composable fused pointwise + row-reduction chain kernel".into());
@@ -724,19 +769,13 @@ pub fn emit_row_chain_ptx_with_facts(
         ),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::RowChain,
-        spec.target_sm,
-        spec.io_dtype,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         (plan.total_smem_bytes > 0).then(|| "smem_row".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }

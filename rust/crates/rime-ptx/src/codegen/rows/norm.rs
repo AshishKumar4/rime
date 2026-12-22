@@ -19,11 +19,11 @@ use crate::codegen::rows::plan::{
     RowSpecError, validate_row_norm_spec,
 };
 use crate::codegen::rows::primitives::{
-    ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
+    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32,
     emit_smem_scalar_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
-    emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32, finalize_row_kernel,
-    io_to_buffer_dtype,
+    emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32, finalize_planned_row_kernel,
+    io_to_buffer_dtype, plan_row_kernel,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -181,30 +181,16 @@ pub fn emit_row_norm_fwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, EmitE
     emit_row_norm_fwd_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_row_norm_fwd_ptx_with_facts(
+fn plan_row_norm_fwd_inner(
     spec: RowNormSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_row_norm_spec(spec, facts)?;
-    let kernel_name = norm_kernel_name(spec, false);
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let vlen = plan.vec_elems as usize;
-    let stride = plan.threads_per_block;
-    let vstride_bytes = stride * 16;
     let has_stream = !matches!(spec.residual, ResidualMode::None);
     let has_inject = matches!(spec.residual, ResidualMode::Injected);
     let is_gated = spec.gate_form.is_gated();
     let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
     let is_fp8 = matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3);
-    let stage_off = plan.reduce_scratch_bytes;
-    let stage_cap = plan.stage_smem_bytes;
-    // Gate-first stages unrounded FP32 (`x * act(gate)`) so staged and streaming passes agree bit-for-bit.
-    let stage_dtype = if spec.gate_form.is_gate_first() {
-        ReductionIoDType::F32
-    } else {
-        spec.io_dtype
-    };
-    let stage_elem_bytes = stage_dtype.element_bytes();
 
     // Build PTX parameters & formal ABI in lockstep.
     let mut params = vec![
@@ -241,6 +227,53 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
     params.push(PtxParam { name: "p_eps".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
 
     let formal_abi = build_norm_fwd_abi(spec, plan);
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 forward row-norm kernel (hardware plan + ISA legality + [`FormalKernelAbi`])
+/// without emitting PTX or running protocol audit.
+pub fn plan_row_norm_fwd_with_facts(
+    spec: RowNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_row_norm_fwd_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_row_norm_fwd_ptx_with_facts(
+    spec: RowNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_row_norm_fwd_inner(spec, facts)?;
+    let kernel_name = norm_kernel_name(spec, false);
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let vlen = plan.vec_elems as usize;
+    let stride = plan.threads_per_block;
+    let vstride_bytes = stride * 16;
+    let has_stream = !matches!(spec.residual, ResidualMode::None);
+    let has_inject = matches!(spec.residual, ResidualMode::Injected);
+    let is_gated = spec.gate_form.is_gated();
+    let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
+    let is_fp8 = matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3);
+    let stage_off = plan.reduce_scratch_bytes;
+    let stage_cap = plan.stage_smem_bytes;
+    // Gate-first stages unrounded FP32 (`x * act(gate)`) so staged and streaming passes agree bit-for-bit.
+    let stage_dtype = if spec.gate_form.is_gate_first() {
+        ReductionIoDType::F32
+    } else {
+        spec.io_dtype
+    };
+    let stage_elem_bytes = stage_dtype.element_bytes();
+
     let mut body = Vec::with_capacity(512);
     body.push("// Stage 4 vectorized SMEM-staged row normalization (forward)".into());
     if spec.uses_pdl {
@@ -706,20 +739,14 @@ pub fn emit_row_norm_fwd_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::RowNorm,
-        spec.target_sm,
-        spec.io_dtype,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_row".into()),
         common_norm_reg_decls(),
         body,
-        formal_abi,
     )
 }
 
@@ -842,12 +869,12 @@ pub fn emit_row_norm_bwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, EmitE
     emit_row_norm_bwd_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_row_norm_bwd_ptx_with_facts(
+fn plan_row_norm_bwd_inner(
     spec: RowNormSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
-        return Err(RowSpecError::InvalidBlockQuantConfig.into());
+        return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     // Backward SMEM staging holds fp32 `dw` (and `db` for LayerNorm) partials across the persistent walk!
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
@@ -861,15 +888,10 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
         facts,
     )?;
 
-    let kernel_name = norm_kernel_name(spec, true);
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let stride = bwd_plan.threads_per_block;
     let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
     let is_gated = spec.gate_form.is_gated();
     let has_inject = matches!(spec.residual, ResidualMode::Injected);
     let has_ds = spec.has_stream_cotangent;
-    let stage_off = bwd_plan.reduce_scratch_bytes;
-    let stage_cap = bwd_plan.stage_smem_bytes;
 
     let mut params = vec![
         PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -908,6 +930,43 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
 
     let formal_abi = build_norm_bwd_abi(spec, bwd_plan);
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        bwd_plan.threads_per_block,
+        bwd_plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((bwd_plan, planned))
+}
+
+/// Plans a Stage 4 backward row-norm kernel (hardware plan + ISA legality + [`FormalKernelAbi`])
+/// without emitting PTX or running protocol audit.
+pub fn plan_row_norm_bwd_with_facts(
+    spec: RowNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_row_norm_bwd_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_row_norm_bwd_ptx_with_facts(
+    spec: RowNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (bwd_plan, planned) = plan_row_norm_bwd_inner(spec, facts)?;
+    let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
+    let kernel_name = norm_kernel_name(spec, true);
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let stride = bwd_plan.threads_per_block;
+    let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
+    let is_gated = spec.gate_form.is_gated();
+    let has_inject = matches!(spec.residual, ResidualMode::Injected);
+    let has_ds = spec.has_stream_cotangent;
+    let stage_off = bwd_plan.reduce_scratch_bytes;
+    let stage_cap = bwd_plan.stage_smem_bytes;
     let mut body = Vec::with_capacity(512);
     body.push("// Stage 4 persistent row normalization backward (SMEM partial accumulation)".into());
     if spec.uses_pdl {
@@ -1317,20 +1376,14 @@ pub fn emit_row_norm_bwd_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::RowNormBackward,
-        spec.target_sm,
-        spec.io_dtype,
-        bwd_plan.total_smem_bytes,
-        bwd_plan.threads_per_block,
-        bwd_plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_row".into()),
         common_norm_reg_decls(),
         body,
-        formal_abi,
     )
 }
 

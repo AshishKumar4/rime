@@ -12,15 +12,16 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, GateActivation,
-    GatherRowKind, GatherRowSpec, RowSpecError, RouterSpec,
+    GatherRowKind, GatherRowSpec, RowLaunchPlan, RowSpecError, RouterSpec,
     validate_block_quant_spec, validate_gather_row_spec, validate_router_spec,
 };
 use crate::codegen::rows::primitives::{
-    RESULTS, ReduceOp, emit_block_reduce_f32, emit_f32_order_key_u32, emit_gate_act_f32,
-    emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
-    emit_results_store, emit_subwarp_max_u32, emit_warp_argmax_key_idx, emit_warp_reduce_f32,
-    finalize_row_kernel, io_to_buffer_dtype, results_per_store,
+    PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_f32_order_key_u32,
+    emit_gate_act_f32, emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak, emit_results_store,
+    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_scale_tile_byte_offset, emit_subwarp_max_u32, emit_warp_argmax_key_idx,
+    emit_warp_reduce_f32, finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel,
+    results_per_store,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -34,41 +35,15 @@ pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKerne
     emit_block_quantize_ptx_with_facts(spec, facts)
 }
 
-/// Like [`emit_block_quantize_ptx`], using caller-supplied target [`NvidiaTargetFacts`].
-pub fn emit_block_quantize_ptx_with_facts(
+fn plan_block_quantize_single_inner(
     spec: BlockQuantizeSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let threads = validate_block_quant_spec(spec, facts)?;
-    if spec.dual_orientation {
-        return emit_block_quantize_dual_ptx(spec, facts, threads);
-    }
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
-    let elem_bytes = spec.io_dtype.element_bytes();
+    threads: u32,
+) -> Result<PlannedRowKernel, RowSpecError> {
     let is_fp4 = matches!(spec.format, BlockQuantFormat::NvFp4);
     let block_sz: u32 = if is_fp4 { 16 } else { 32 };
     let pack: u32 = if is_fp4 { 2 } else { 1 };
     let elems_per_cta = threads;
-    let round_tag = match spec.rounded_to {
-        Some(rt) => format!("_r{}", rt.tag()),
-        None => String::new(),
-    };
-
-    let kernel_name = format!(
-        "rime_rows_bquant_{}_{}_{}{}{}{}{}{}{}{}{}_{}",
-        if is_fp4 { "nvfp4" } else { "mxfp8" },
-        spec.io_dtype.tag(),
-        if spec.transpose { "t" } else { "n" },
-        if spec.batched { "_b3" } else { "" },
-        if spec.has_live { "_live" } else { "" },
-        round_tag,
-        if spec.dynamic_tensor_scale { "_dts" } else { "" },
-        if spec.tiled_scales { "_tiled" } else { "" },
-        if spec.fused_gated_swiglu { "_gated" } else { "" },
-        if spec.keep_activation { "_kept" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let u8_mask = dtype_bit(BufferDType::U8);
@@ -257,16 +232,222 @@ pub fn emit_block_quantize_ptx_with_facts(
     } else {
         GridDimRule::Fixed(1)
     };
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [grid0, grid1, grid2],
-    smem_bytes: 0,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [grid0, grid1, grid2],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let min_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
+    plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        threads,
+        min_cta,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )
+}
+
+fn plan_block_quantize_dual_inner(
+    spec: BlockQuantizeSpec,
+    facts: NvidiaTargetFacts,
+    threads: u32,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let u8_mask = dtype_bit(BufferDType::U8);
+    let f8_mask = dtype_bit(BufferDType::F8E4M3Fn);
+    let s32_mask = dtype_bit(BufferDType::S32);
+    let d_any = DimConstraint::AnyPos;
+    let row_dim: u8 = if spec.batched { 1 } else { 0 };
+    let col_dim: u8 = if spec.batched { 2 } else { 1 };
+    let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: row_dim };
+    let eq_c = DimConstraint::EqArgDim { arg: 0, dim: col_dim };
+
+    let need_128 = spec.tiled_scales || spec.tiled_scales_col;
+    let x_dim0 = DimConstraint::MultipleOf(if need_128 { 128 } else { 32 });
+    let x_dim1 = DimConstraint::MultipleOf(if need_128 { 128 } else { 32 });
+
+    let mk_scale_spec = |across_dim: u8, along_dim: u8, tiled: bool| -> FormalBufferSpec {
+        let eq_a = DimConstraint::EqArgDim { arg: 0, dim: across_dim };
+        if tiled {
+            if spec.batched {
+                FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            } else {
+                FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            }
+        } else {
+            FormalBufferSpec {
+                dtype_mask: u8_mask,
+                rank: Some(if spec.batched { 3 } else { 2 }),
+                dims: if spec.batched {
+                    [eq_b, eq_a, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 32 }, d_any, d_any]
+                } else {
+                    [eq_a, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 32 }, d_any, d_any, d_any]
+                },
+                same_dtype_as_arg: None,
+            }
+        }
+    };
+
+    let mut params = vec![PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
+    let mut arg_specs = vec![FormalBufferSpec {
+        dtype_mask: io_mask,
+        rank: Some(if spec.batched { 3 } else { 2 }),
+        dims: if spec.batched {
+            [d_any, x_dim0, x_dim1, d_any, d_any]
+        } else {
+            [x_dim0, x_dim1, d_any, d_any, d_any]
+        },
+        same_dtype_as_arg: None,
+    }];
+    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
+    let mut scalar_rules = vec![ScalarParamRule::Any];
+
+    if spec.has_live {
+        params.push(PtxParam { name: "p_live".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(1));
+        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+
+    for (idx, name) in ["p_codes_r", "p_scales_r", "p_codes_c", "p_scales_c"].iter().enumerate() {
+        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    let ret_specs = vec![
+        FormalBufferSpec {
+            dtype_mask: f8_mask,
+            rank: Some(if spec.batched { 3 } else { 2 }),
+            dims: if spec.batched { [eq_b, eq_r, eq_c, d_any, d_any] } else { [eq_r, eq_c, d_any, d_any, d_any] },
+            same_dtype_as_arg: None,
+        },
+        mk_scale_spec(row_dim, col_dim, spec.tiled_scales),
+        FormalBufferSpec {
+            dtype_mask: f8_mask,
+            rank: Some(if spec.batched { 3 } else { 2 }),
+            dims: if spec.batched { [eq_b, eq_c, eq_r, d_any, d_any] } else { [eq_c, eq_r, d_any, d_any, d_any] },
+            same_dtype_as_arg: None,
+        },
+        mk_scale_spec(col_dim, row_dim, spec.tiled_scales_col),
+    ];
+
+    if spec.batched {
+        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    }
+    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+    scalar_rules.extend([
+        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
+        ScalarParamRule::EqArgDim { arg: 0, dim: col_dim },
+    ]);
+
+    let grid2 = if spec.batched {
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 }
+    } else {
+        GridDimRule::Fixed(1)
+    };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
+            grid2,
+        ],
+        smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let fits_two = BLOCK_QUANT_DUAL_SMEM_BYTES <= facts.max_smem_bytes / 2
+        && threads <= 512
+        && threads * 2 <= facts.resident_threads;
+    plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        threads,
+        if fits_two { 2 } else { 1 },
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )
+}
+
+/// Plans a Stage 4 block-scaled quantization kernel without emitting PTX or auditing.
+pub fn plan_block_quantize_with_facts(
+    spec: BlockQuantizeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let threads = validate_block_quant_spec(spec, facts)?;
+    if spec.dual_orientation {
+        plan_block_quantize_dual_inner(spec, facts, threads)
+    } else {
+        plan_block_quantize_single_inner(spec, facts, threads)
+    }
+}
+
+/// Like [`emit_block_quantize_ptx`], using caller-supplied target [`NvidiaTargetFacts`].
+pub fn emit_block_quantize_ptx_with_facts(
+    spec: BlockQuantizeSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let threads = validate_block_quant_spec(spec, facts)?;
+    if spec.dual_orientation {
+        let planned = plan_block_quantize_dual_inner(spec, facts, threads)?;
+        return emit_block_quantize_dual_ptx(spec, facts, planned);
+    }
+    let planned = plan_block_quantize_single_inner(spec, facts, threads)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let is_fp4 = matches!(spec.format, BlockQuantFormat::NvFp4);
+    let block_sz: u32 = if is_fp4 { 16 } else { 32 };
+    let elems_per_cta = threads;
+    let round_tag = match spec.rounded_to {
+        Some(rt) => format!("_r{}", rt.tag()),
+        None => String::new(),
+    };
+
+    let kernel_name = format!(
+        "rime_rows_bquant_{}_{}_{}{}{}{}{}{}{}{}{}_{}",
+        if is_fp4 { "nvfp4" } else { "mxfp8" },
+        spec.io_dtype.tag(),
+        if spec.transpose { "t" } else { "n" },
+        if spec.batched { "_b3" } else { "" },
+        if spec.has_live { "_live" } else { "" },
+        round_tag,
+        if spec.dynamic_tensor_scale { "_dts" } else { "" },
+        if spec.tiled_scales { "_tiled" } else { "" },
+        if spec.fused_gated_swiglu { "_gated" } else { "" },
+        if spec.keep_activation { "_kept" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let blk_shift = if is_fp4 { 4 } else { 5 };
     let blk_mask = block_sz - 1;
@@ -487,21 +668,14 @@ pub fn emit_block_quantize_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_bdone", "%p_in", "%p_live", "%p_ld", "%p_sig_zero", "%p_fin", "%p_gt8", "%p_i0", "%p_i1", "%p_inv", "%p_pos", "%p_even", "%p_l0"]),
     ];
 
-    let min_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::BlockQuantize,
-        spec.target_sm,
-        spec.io_dtype,
-        0,
-        threads,
-        min_cta,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         None,
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -511,7 +685,7 @@ pub fn emit_block_quantize_ptx_with_facts(
 fn emit_block_quantize_dual_ptx(
     spec: BlockQuantizeSpec,
     facts: NvidiaTargetFacts,
-    threads: u32,
+    planned: PlannedRowKernel,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
     let elem_bytes = spec.io_dtype.element_bytes();
@@ -530,119 +704,6 @@ fn emit_block_quantize_dual_ptx(
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
-
-    let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let u8_mask = dtype_bit(BufferDType::U8);
-    let f8_mask = dtype_bit(BufferDType::F8E4M3Fn);
-    let s32_mask = dtype_bit(BufferDType::S32);
-    let d_any = DimConstraint::AnyPos;
-    let row_dim: u8 = if spec.batched { 1 } else { 0 };
-    let col_dim: u8 = if spec.batched { 2 } else { 1 };
-    let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: row_dim };
-    let eq_c = DimConstraint::EqArgDim { arg: 0, dim: col_dim };
-
-    let need_128 = spec.tiled_scales || spec.tiled_scales_col;
-    let x_dim0 = DimConstraint::MultipleOf(if need_128 { 128 } else { 32 });
-    let x_dim1 = DimConstraint::MultipleOf(if need_128 { 128 } else { 32 });
-
-    let mk_scale_spec = |across_dim: u8, along_dim: u8, tiled: bool| -> FormalBufferSpec {
-        let eq_a = DimConstraint::EqArgDim { arg: 0, dim: across_dim };
-        if tiled {
-            if spec.batched {
-                FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
-            } else {
-                FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
-            }
-        } else {
-            FormalBufferSpec {
-                dtype_mask: u8_mask,
-                rank: Some(if spec.batched { 3 } else { 2 }),
-                dims: if spec.batched {
-                    [eq_b, eq_a, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 32 }, d_any, d_any]
-                } else {
-                    [eq_a, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 32 }, d_any, d_any, d_any]
-                },
-                same_dtype_as_arg: None,
-            }
-        }
-    };
-
-    let mut params = vec![PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
-    let mut arg_specs = vec![FormalBufferSpec {
-        dtype_mask: io_mask,
-        rank: Some(if spec.batched { 3 } else { 2 }),
-        dims: if spec.batched {
-            [d_any, x_dim0, x_dim1, d_any, d_any]
-        } else {
-            [x_dim0, x_dim1, d_any, d_any, d_any]
-        },
-        same_dtype_as_arg: None,
-    }];
-    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
-    let mut scalar_rules = vec![ScalarParamRule::Any];
-
-    if spec.has_live {
-        params.push(PtxParam { name: "p_live".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(1));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-
-    for (idx, name) in ["p_codes_r", "p_scales_r", "p_codes_c", "p_scales_c"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    let ret_specs = vec![
-        FormalBufferSpec {
-            dtype_mask: f8_mask,
-            rank: Some(if spec.batched { 3 } else { 2 }),
-            dims: if spec.batched { [eq_b, eq_r, eq_c, d_any, d_any] } else { [eq_r, eq_c, d_any, d_any, d_any] },
-            same_dtype_as_arg: None,
-        },
-        mk_scale_spec(row_dim, col_dim, spec.tiled_scales),
-        FormalBufferSpec {
-            dtype_mask: f8_mask,
-            rank: Some(if spec.batched { 3 } else { 2 }),
-            dims: if spec.batched { [eq_b, eq_c, eq_r, d_any, d_any] } else { [eq_c, eq_r, d_any, d_any, d_any] },
-            same_dtype_as_arg: None,
-        },
-        mk_scale_spec(col_dim, row_dim, spec.tiled_scales_col),
-    ];
-
-    if spec.batched {
-        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    }
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
-        ScalarParamRule::EqArgDim { arg: 0, dim: col_dim },
-    ]);
-
-    let grid2 = if spec.batched {
-        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 }
-    } else {
-        GridDimRule::Fixed(1)
-    };
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 32, mul: 1 },
-        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 32, mul: 1, max: 65_535 },
-        grid2,
-    ],
-    smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 single-read dual-orientation [32x32] MXFP8 quantization (padded SMEM, 0 bank conflicts)".into());
@@ -795,23 +856,14 @@ fn emit_block_quantize_dual_ptx(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_bdone", "%p_tcdone", "%p_live", "%p_fin", "%p_gt8", "%p_l0"]),
     ];
 
-    let fits_two = BLOCK_QUANT_DUAL_SMEM_BYTES <= facts.max_smem_bytes / 2
-        && threads <= 512
-        && threads * 2 <= facts.resident_threads;
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::BlockQuantize,
-        spec.target_sm,
-        spec.io_dtype,
-        BLOCK_QUANT_DUAL_SMEM_BYTES,
-        threads,
-        if fits_two { 2 } else { 1 },
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_bq".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -823,30 +875,12 @@ pub fn emit_router_ptx(spec: RouterSpec) -> Result<GeneratedKernel, EmitError<Ro
     emit_router_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_router_ptx_with_facts(
+fn plan_router_inner(
     spec: RouterSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_router_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let stride = plan.threads_per_block;
-    let warps = plan.warps_per_block;
     let top_k = spec.top_k;
-    let wkey_off = plan.reduce_scratch_bytes;
-    let widx_off = wkey_off + warps * 4;
-    let fr_off = widx_off + warps * 4;
-    let cval_off = fr_off + 8;
-
-    let kernel_name = format!(
-        "rime_rows_router_k{}_rn{}_cnt{}_{}{}_{}",
-        top_k,
-        u8::from(spec.renormalize),
-        u8::from(spec.emit_counts),
-        if spec.accurate { "acc" } else { "fast" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
-
     let f32_mask = dtype_bit(BufferDType::F32);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
@@ -892,16 +926,66 @@ pub fn emit_router_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: plan.total_smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        ReductionIoDType::F32,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 MoE router kernel without emitting PTX or auditing.
+pub fn plan_router_with_facts(
+    spec: RouterSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_router_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_router_ptx_with_facts(
+    spec: RouterSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_router_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let stride = plan.threads_per_block;
+    let warps = plan.warps_per_block;
+    let top_k = spec.top_k;
+    let wkey_off = plan.reduce_scratch_bytes;
+    let widx_off = wkey_off + warps * 4;
+    let fr_off = widx_off + warps * 4;
+    let cval_off = fr_off + 8;
+
+    let kernel_name = format!(
+        "rime_rows_router_k{}_rn{}_cnt{}_{}{}_{}",
+        top_k,
+        u8::from(spec.renormalize),
+        u8::from(spec.emit_counts),
+        if spec.accurate { "acc" } else { "fast" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let mut body = Vec::with_capacity(320);
@@ -1139,20 +1223,14 @@ pub fn emit_router_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d", "%p_pd", "%p_has_prev", "%p_elig", "%p_ok_nan", "%p_ok_sign", "%p_gt", "%p_eq", "%p_lti", "%p_lane0", "%p_w0", "%p_inw", "%p_t0", "%p_cached"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::Router,
-        spec.target_sm,
-        ReductionIoDType::F32,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_rt".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -1162,40 +1240,17 @@ pub fn emit_gather_row_ptx(spec: GatherRowSpec) -> Result<GeneratedKernel, EmitE
     emit_gather_row_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_gather_row_ptx_with_facts(
+fn plan_gather_row_inner(
     spec: GatherRowSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     if matches!(spec.kind, GatherRowKind::GatherDot) && spec.out_dtype != ReductionIoDType::F32 {
-        return Err(RowSpecError::InvalidBlockQuantConfig.into());
+        return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     let plan = validate_gather_row_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let out_elem_bytes = spec.out_dtype.element_bytes();
-    let stride = plan.threads_per_block;
     let is_dot = matches!(spec.kind, GatherRowKind::GatherDot);
     let routes = spec.routes;
-    let tbl_off = plan.reduce_scratch_bytes;
-    let wgt_off = tbl_off + align_up(routes * 4, 16);
     let smem_bytes = plan.total_smem_bytes;
-
-    let out_tag = if !is_dot && spec.out_dtype != spec.io_dtype {
-        format!("_to_{}", spec.out_dtype.tag())
-    } else {
-        String::new()
-    };
-    let kernel_name = format!(
-        "rime_rows_{}_{}{}_k{}_w{}_i{}{}_{}",
-        if is_dot { "gather_dot" } else { "gather_sum" },
-        spec.io_dtype.tag(),
-        out_tag,
-        routes,
-        u8::from(spec.has_weights),
-        u8::from(spec.has_initial),
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype));
@@ -1255,16 +1310,73 @@ pub fn emit_gather_row_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 routed gather kernel without emitting PTX or auditing.
+pub fn plan_gather_row_with_facts(
+    spec: GatherRowSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_gather_row_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_gather_row_ptx_with_facts(
+    spec: GatherRowSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_gather_row_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let out_elem_bytes = spec.out_dtype.element_bytes();
+    let stride = plan.threads_per_block;
+    let is_dot = matches!(spec.kind, GatherRowKind::GatherDot);
+    let routes = spec.routes;
+    let tbl_off = plan.reduce_scratch_bytes;
+    let wgt_off = tbl_off + align_up(routes * 4, 16);
+
+    let out_tag = if !is_dot && spec.out_dtype != spec.io_dtype {
+        format!("_to_{}", spec.out_dtype.tag())
+    } else {
+        String::new()
+    };
+    let kernel_name = format!(
+        "rime_rows_{}_{}{}_k{}_w{}_i{}{}_{}",
+        if is_dot { "gather_dot" } else { "gather_sum" },
+        spec.io_dtype.tag(),
+        out_tag,
+        routes,
+        u8::from(spec.has_weights),
+        u8::from(spec.has_initial),
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 zero-atomic routed gather kernel".into());
@@ -1471,19 +1583,13 @@ pub fn emit_gather_row_ptx_with_facts(
         reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_inv", routes));
     }
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::GatherRow,
-        spec.target_sm,
-        spec.io_dtype,
-        smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_g".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }

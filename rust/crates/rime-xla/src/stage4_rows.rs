@@ -18,23 +18,29 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
     GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec,
-    RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
-    RowNormSpec, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    MixedSourcesSpec, PlannedRowKernel, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
+    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError,
+    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx_with_facts, emit_chunked_prefix_scan_ptx_with_facts,
     emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_facts,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_facts,
     emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts, emit_row_norm_bwd_ptx_with_facts,
     emit_row_norm_fwd_ptx_with_facts, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
-    emit_top_k_mask_ptx_with_facts, validate_row_chain_ops, validate_row_chain_spec,
+    emit_top_k_mask_ptx_with_facts, plan_block_quantize_with_facts,
+    plan_chunked_prefix_scan_with_facts, plan_gather_row_with_facts,
+    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
+    plan_mixed_sources_with_facts, plan_router_with_facts, plan_row_chain_with_facts,
+    plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts, plan_sinkhorn_with_facts,
+    plan_swiglu_with_facts, plan_top_k_mask_with_facts, validate_row_chain_ops,
+    validate_row_chain_spec,
 };
 
 use crate::plan::PlanOutcome;
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
     AttrMap, PlanCursor, check_compile_target, check_plan_target,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
-    io_dtype_from_u8, io_dtype_to_u8, planned_emission, wire_dtype_to_io_dtype,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
+    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, wire_dtype_to_io_dtype,
 };
 use crate::wire::{CompileKernelRequest, RegionPlanRequest, TensorDesc};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -384,6 +390,39 @@ impl Stage4RowsPlan {
                 tensor_scale_bits, ..
             } => *tensor_scale_bits,
             _ => None,
+        }
+    }
+
+    fn plan_kernel_with_facts(
+        &self,
+        facts: NvidiaTargetFacts,
+    ) -> Result<PlannedRowKernel, RowSpecError> {
+        match self {
+            Self::RowNorm {
+                spec,
+                backward: false,
+                ..
+            } => plan_row_norm_fwd_with_facts(*spec, facts),
+            Self::RowNorm {
+                spec,
+                backward: true,
+                ..
+            } => plan_row_norm_bwd_with_facts(*spec, facts),
+            Self::Swiglu { spec } => plan_swiglu_with_facts(*spec, facts),
+            Self::MhcCollapsedNorm { spec, .. } => plan_mhc_collapsed_norm_with_facts(*spec, facts),
+            Self::MhcStreamMix { spec } => plan_mhc_stream_mix_with_facts(*spec, facts),
+            Self::Sinkhorn { spec, .. } => plan_sinkhorn_with_facts(*spec, facts),
+            Self::MixedSources { spec, .. } => plan_mixed_sources_with_facts(*spec, facts),
+            Self::BlockQuantize { spec, .. } => plan_block_quantize_with_facts(*spec, facts),
+            Self::Router { spec } => plan_router_with_facts(*spec, facts),
+            Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
+            Self::TopKMask { spec } => plan_top_k_mask_with_facts(*spec, facts),
+            Self::ChunkedPrefixScan { spec } => plan_chunked_prefix_scan_with_facts(*spec, facts),
+            Self::RowChain {
+                spec,
+                pre_ops,
+                post_ops,
+            } => plan_row_chain_with_facts(*spec, pre_ops, post_ops, facts),
         }
     }
 
@@ -1798,12 +1837,14 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         Ok(p) => p,
         Err(reason) => return Ok(PlanOutcome::Declined(reason)),
     };
-    let emission = plan
-        .emit_kernel_with_facts(facts)
-        .map_err(emit_reason);
-    let emitted = match planned_emission(emission, plan.composite_name())? {
-        Ok(kernel) => kernel,
-        Err(reason) => return Ok(PlanOutcome::Declined(reason)),
+    let planned = match plan.plan_kernel_with_facts(facts) {
+        Ok(planned) => planned,
+        Err(reason) => {
+            return Ok(PlanOutcome::Declined(format!(
+                "Stage 4 {} kernel rejected: {reason:?}",
+                plan.composite_name()
+            )));
+        }
     };
     let f32_bits = plan.scalar_f32_bits();
     let f32_slice: &[u32] = match f32_bits {
@@ -1811,10 +1852,11 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
         None => &[],
     };
     let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
-    finalize_stage4_plan(
+    finalize_stage4_plan_abi(
         req,
         target_sm,
-        &emitted,
+        &planned.formal_abi,
+        planned.isa_plan.ptx_version,
         Vec::new(),
         f32_slice,
         backend_config,
@@ -3018,5 +3060,328 @@ mod tests {
         bad_bq_ext[21] |= 1 << 6;
         bad_bq_ext.extend_from_slice(&[0u8, 0u8]);
         assert!(Stage4RowsPlan::decode(&bad_bq_ext).is_err());
+    }
+
+    #[test]
+    fn plan_kernel_matches_emit_kernel_abi_and_ptx_version() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let norm_spec = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::Add,
+            gate_form: GateForm::GateAfter,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        let plans = vec![
+            Stage4RowsPlan::RowNorm {
+                spec: norm_spec,
+                backward: false,
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::RowNorm {
+                spec: RowNormSpec {
+                    has_stream_cotangent: true,
+                    ..norm_spec
+                },
+                backward: true,
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::Swiglu {
+                spec: SwigluSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    layout: SwigluLayout::Apart,
+                    backward: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+            },
+            Stage4RowsPlan::Swiglu {
+                spec: SwigluSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    layout: SwigluLayout::Packed,
+                    backward: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+            },
+            Stage4RowsPlan::MhcCollapsedNorm {
+                spec: MhcCollapsedNormSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    streams: 4,
+                    has_weight: true,
+                    weight_offset: false,
+                    after_cast: false,
+                    backward: false,
+                    has_read_cotangent: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::MhcCollapsedNorm {
+                spec: MhcCollapsedNormSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    streams: 4,
+                    has_weight: true,
+                    weight_offset: false,
+                    after_cast: false,
+                    backward: true,
+                    has_read_cotangent: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::MhcStreamMix {
+                spec: MhcStreamMixSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kind: StreamMixKind::MemoryBlend,
+                    streams: 4,
+                    backward: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+            },
+            Stage4RowsPlan::MhcStreamMix {
+                spec: MhcStreamMixSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kind: StreamMixKind::MhcResidualMix,
+                    streams: 4,
+                    backward: true,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+            },
+            Stage4RowsPlan::Sinkhorn {
+                spec: SinkhornSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    dim: 4,
+                    iters: 10,
+                    backward: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::Sinkhorn {
+                spec: SinkhornSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    dim: 4,
+                    iters: 10,
+                    backward: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::MixedSources {
+                spec: MixedSourcesSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    kind: MixedSourcesKind::Anchored,
+                    sources: 4,
+                    scaled: true,
+                    has_known: true,
+                    has_valid: true,
+                    shifted: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+                eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::BlockQuantize {
+                spec: BlockQuantizeSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    format: BlockQuantFormat::MxFp8,
+                    transpose: false,
+                    tiled_scales: true,
+                    dual_orientation: false,
+                    tiled_scales_col: false,
+                    batched: false,
+                    has_live: false,
+                    rounded_to: None,
+                    dynamic_tensor_scale: false,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 128,
+                },
+                tensor_scale_bits: None,
+            },
+            Stage4RowsPlan::BlockQuantize {
+                spec: BlockQuantizeSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    format: BlockQuantFormat::MxFp8,
+                    transpose: false,
+                    tiled_scales: true,
+                    dual_orientation: true,
+                    tiled_scales_col: true,
+                    batched: true,
+                    has_live: true,
+                    rounded_to: Some(ReductionIoDType::Bf16),
+                    dynamic_tensor_scale: false,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 128,
+                },
+                tensor_scale_bits: None,
+            },
+            Stage4RowsPlan::Router {
+                spec: RouterSpec {
+                    target_sm: TargetSm::Sm103a,
+                    top_k: 8,
+                    renormalize: true,
+                    emit_counts: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+            },
+            Stage4RowsPlan::GatherRow {
+                spec: GatherRowSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    out_dtype: ReductionIoDType::Bf16,
+                    kind: GatherRowKind::GatherSum,
+                    routes: 4,
+                    has_weights: true,
+                    has_initial: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+            },
+            Stage4RowsPlan::GatherRow {
+                spec: GatherRowSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    out_dtype: ReductionIoDType::F32,
+                    kind: GatherRowKind::GatherDot,
+                    routes: 8,
+                    has_weights: false,
+                    has_initial: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+            },
+            Stage4RowsPlan::TopKMask {
+                spec: TopKMaskSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    top_k: 32,
+                    has_keep: true,
+                    mask_output: false,
+                    emit_indices: false,
+                    emit_values: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+            },
+            Stage4RowsPlan::TopKMask {
+                spec: TopKMaskSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::F32,
+                    top_k: 8,
+                    has_keep: false,
+                    mask_output: true,
+                    emit_indices: true,
+                    emit_values: true,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+            },
+            Stage4RowsPlan::ChunkedPrefixScan {
+                spec: ChunkedPrefixScanSpec {
+                    target_sm: TargetSm::Sm103a,
+                    op: PrefixScanOp::Affine,
+                    exclusive: false,
+                    reverse: false,
+                    emit_chunk_totals: true,
+                    has_carry_in: true,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+            },
+            Stage4RowsPlan::RowChain {
+                spec: RowChainSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    out_dtype: ReductionIoDType::Bf16,
+                    reduce: RowChainReduce::RmsNorm {
+                        has_weight: true,
+                        weight_offset: false,
+                    },
+                    num_sides: 1,
+                    num_aux_outs: 1,
+                    eps_bits: 1e-6_f32.to_bits(),
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 1024,
+                },
+                pre_ops: vec![RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)],
+                post_ops: vec![RowChainOp::Silu],
+            },
+        ];
+        for plan in plans {
+            let planned = plan.plan_kernel_with_facts(facts).unwrap();
+            let emitted = plan.emit_kernel_with_facts(facts).unwrap();
+            assert_eq!(planned.isa_plan.ptx_version, emitted.module.ptx_version);
+            assert_eq!(planned.formal_abi.param_roles, emitted.formal_abi.param_roles);
+            assert_eq!(planned.formal_abi.scalar_rules, emitted.formal_abi.scalar_rules);
+            assert_eq!(planned.formal_abi.arg_specs, emitted.formal_abi.arg_specs);
+            assert_eq!(planned.formal_abi.ret_specs, emitted.formal_abi.ret_specs);
+            assert_eq!(planned.formal_abi.allowed_aliases, emitted.formal_abi.allowed_aliases);
+            assert_eq!(planned.formal_abi.zeroed_ret_indices, emitted.formal_abi.zeroed_ret_indices);
+            assert_eq!(planned.formal_abi.required_block, emitted.formal_abi.required_block);
+            assert_eq!(planned.formal_abi.required_cluster, emitted.formal_abi.required_cluster);
+            assert_eq!(planned.formal_abi.grid_rules, emitted.formal_abi.grid_rules);
+            assert_eq!(planned.formal_abi.smem_bytes, emitted.formal_abi.smem_bytes);
+            assert_eq!(planned.formal_abi.subbyte_fp4, emitted.formal_abi.subbyte_fp4);
+            assert_eq!(planned.formal_abi.tma_expectations, emitted.formal_abi.tma_expectations);
+        }
     }
 }

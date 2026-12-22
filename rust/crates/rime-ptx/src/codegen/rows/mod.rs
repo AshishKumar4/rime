@@ -26,11 +26,12 @@ pub mod quantize;
 pub mod scan;
 
 pub use chain::{
-    RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, validate_row_chain_ops,
+    RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, plan_row_chain_with_facts,
+    validate_row_chain_ops,
 };
 pub use norm::{
     emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_facts, emit_row_norm_fwd_ptx,
-    emit_row_norm_fwd_ptx_with_facts,
+    emit_row_norm_fwd_ptx_with_facts, plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
@@ -51,14 +52,19 @@ pub use pointwise::{
     emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
     emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx, emit_swiglu_ptx_with_facts,
+    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
+    plan_mixed_sources_with_facts, plan_sinkhorn_with_facts, plan_swiglu_with_facts,
 };
+pub use primitives::PlannedRowKernel;
 pub use quantize::{
     emit_block_quantize_ptx, emit_block_quantize_ptx_with_facts, emit_gather_row_ptx,
     emit_gather_row_ptx_with_facts, emit_router_ptx, emit_router_ptx_with_facts,
+    plan_block_quantize_with_facts, plan_gather_row_with_facts, plan_router_with_facts,
 };
 pub use scan::{
     emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts, emit_top_k_mask_ptx,
-    emit_top_k_mask_ptx_with_facts,
+    emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
+    plan_top_k_mask_with_facts,
 };
 
 #[cfg(test)]
@@ -2424,5 +2430,66 @@ mod tests {
         assert_eq!(got_idx, vec![1, -1]);
         assert_eq!(got_val[0], 2.0);
         assert_eq!(got_val[1], f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn with_facts_rejects_mismatched_target_sm_and_preserves_narrowed_smem() {
+        let sm103_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let swiglu_sm80 = SwigluSpec {
+            target_sm: TargetSm::Sm80,
+            io_dtype: ReductionIoDType::Bf16,
+            layout: SwigluLayout::Apart,
+            backward: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        assert_eq!(
+            plan_swiglu_with_facts(swiglu_sm80, sm103_facts).unwrap_err(),
+            RowSpecError::Legalize(crate::codegen::legalize::IsaLegalityError::CatalogFactUnavailable)
+        );
+        assert_eq!(
+            emit_swiglu_ptx_with_facts(swiglu_sm80, sm103_facts).unwrap_err(),
+            crate::codegen::certify::EmitError::Plan(RowSpecError::Legalize(
+                crate::codegen::legalize::IsaLegalityError::CatalogFactUnavailable
+            ))
+        );
+
+        let mut narrowed_sm103 = sm103_facts;
+        narrowed_sm103.max_smem_bytes = 32 * 1024;
+        let norm_sm103 = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        let planned = plan_row_norm_fwd_with_facts(norm_sm103, narrowed_sm103).unwrap();
+        let emitted = emit_row_norm_fwd_ptx_with_facts(norm_sm103, narrowed_sm103).unwrap();
+        assert!(planned.formal_abi.smem_bytes <= narrowed_sm103.max_smem_bytes);
+        assert_eq!(planned.formal_abi.smem_bytes, emitted.formal_abi.smem_bytes);
+        assert_eq!(emitted.module.target_sm, TargetSm::Sm103a);
+        assert!(emitted.module.ptx_version >= (8, 8));
+
+        let mut tiny_sm103 = sm103_facts;
+        tiny_sm103.max_smem_bytes = 64;
+        assert!(plan_row_norm_fwd_with_facts(norm_sm103, tiny_sm103).is_err());
+        assert!(emit_row_norm_fwd_ptx_with_facts(norm_sm103, tiny_sm103).is_err());
     }
 }

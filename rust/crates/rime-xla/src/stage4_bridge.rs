@@ -895,13 +895,14 @@ pub(crate) fn check_plan_target(req: &RegionPlanRequest) -> Result<TargetSm, Str
     Ok(target_sm)
 }
 
-/// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,
-/// FormalKernelAbi + TMA certification, row-major layout assignment, and canonical plan digest.
+/// Shared Stage 4 plan finalizer operating directly on a planned [`FormalKernelAbi`] and PTX ISA
+/// version without requiring PTX text emission or protocol auditing at plan time.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_stage4_plan(
+pub(crate) fn finalize_stage4_plan_abi(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
-    emitted: &GeneratedKernel,
+    formal_abi: &FormalKernelAbi,
+    ptx_version: (u32, u32),
     output_aliases: Vec<OutputAlias>,
     scalar_f32_bits: &[u32],
     backend_config: Vec<u8>,
@@ -909,13 +910,13 @@ pub(crate) fn finalize_stage4_plan(
     composite_name: &str,
 ) -> Result<PlanOutcome, XlaError> {
     let smem_limit = req.target.smem_per_block_optin;
-    if smem_limit > 0 && emitted.formal_abi.smem_bytes > smem_limit {
+    if smem_limit > 0 && formal_abi.smem_bytes > smem_limit {
         return Ok(PlanOutcome::Declined(format!(
             "Stage 4 {composite_name} SMEM {} B exceeds target smem_per_block_optin {} B",
-            emitted.formal_abi.smem_bytes, smem_limit
+            formal_abi.smem_bytes, smem_limit
         )));
     }
-    let (ptx_maj, ptx_min) = emitted.module.ptx_version;
+    let (ptx_maj, ptx_min) = ptx_version;
     if !driver_ptx_supports_version(
         req.target.driver_ptx_major,
         req.target.driver_ptx_minor,
@@ -928,7 +929,7 @@ pub(crate) fn finalize_stage4_plan(
         )));
     }
     if let Err(err) = certify_xla_launch(
-        &emitted.formal_abi,
+        formal_abi,
         target_sm,
         &req.operands,
         &req.results,
@@ -985,6 +986,32 @@ pub(crate) fn finalize_stage4_plan(
         output_aliases,
         backend_config,
     }))
+}
+
+/// Shared Stage 4 plan finalizer: enforces runtime SMEM ceiling, emitted PTX ISA version ceiling,
+/// FormalKernelAbi + TMA certification, row-major layout assignment, and canonical plan digest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_stage4_plan(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    emitted: &GeneratedKernel,
+    output_aliases: Vec<OutputAlias>,
+    scalar_f32_bits: &[u32],
+    backend_config: Vec<u8>,
+    digest_domain: &[u8],
+    composite_name: &str,
+) -> Result<PlanOutcome, XlaError> {
+    finalize_stage4_plan_abi(
+        req,
+        target_sm,
+        &emitted.formal_abi,
+        emitted.module.ptx_version,
+        output_aliases,
+        scalar_f32_bits,
+        backend_config,
+        digest_domain,
+        composite_name,
+    )
 }
 
 /// Validates target SM mapping, plan/request SM agreement, and driver minimum PTX ISA at compile time.

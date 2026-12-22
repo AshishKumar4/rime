@@ -13,12 +13,13 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    ChunkedPrefixScanSpec, PrefixScanOp, RowSpecError, TopKMaskSpec,
+    ChunkedPrefixScanSpec, PrefixScanOp, RowLaunchPlan, RowSpecError, TopKMaskSpec,
     validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
-    emit_branch_unless_vector_aligned, emit_f32_order_key_u32, emit_scalar_load_to_f32,
-    emit_scalar_store_from_f32, emit_warp_argmax_key_idx, finalize_row_kernel, io_to_buffer_dtype,
+    PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_warp_argmax_key_idx,
+    finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -35,35 +36,13 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
     emit_top_k_mask_ptx_with_facts(spec, facts)
 }
 
-/// Emits high-occupancy Top-K logit/mask kernel using caller-supplied hardware facts.
-pub fn emit_top_k_mask_ptx_with_facts(
+fn plan_top_k_mask_inner(
     spec: TopKMaskSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_top_k_mask_spec(spec, facts)?;
-    if !spec.emit_indices && !spec.emit_values {
-        return emit_top_k_mask_radix_ptx(spec, plan);
-    }
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
-    let warps = plan.warps_per_block;
     let top_k = spec.top_k;
-    let warp_key_off = plan.reduce_scratch_bytes;
-    let warp_idx_off = warp_key_off + warps * 4;
-    let frontier_off = warp_idx_off + warps * 4;
-
-    let kernel_name = format!(
-        "rime_rows_topk_mask_k{top_k}_{}{}{}{}{}{}_{}",
-        spec.io_dtype.tag(),
-        if spec.has_keep { "_keep" } else { "" },
-        if spec.mask_output { "_u8" } else { "" },
-        if spec.emit_indices { "_idx" } else { "" },
-        if spec.emit_values { "_val" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
-
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let u8_mask = dtype_bit(BufferDType::U8);
     let s32_mask = dtype_bit(BufferDType::S32);
@@ -118,20 +97,75 @@ pub fn emit_top_k_mask_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::Fixed(1),
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(1),
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: plan.total_smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        threads,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 Top-K logit/mask kernel without emitting PTX or auditing.
+pub fn plan_top_k_mask_with_facts(
+    spec: TopKMaskSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_top_k_mask_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+/// Emits high-occupancy Top-K logit/mask kernel using caller-supplied hardware facts.
+pub fn emit_top_k_mask_ptx_with_facts(
+    spec: TopKMaskSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_top_k_mask_inner(spec, facts)?;
+    if !spec.emit_indices && !spec.emit_values {
+        return emit_top_k_mask_radix_ptx(spec, facts, plan, planned);
+    }
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let eb = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let warps = plan.warps_per_block;
+    let top_k = spec.top_k;
+    let warp_key_off = plan.reduce_scratch_bytes;
+    let warp_idx_off = warp_key_off + warps * 4;
+    let frontier_off = warp_idx_off + warps * 4;
+
+    let kernel_name = format!(
+        "rime_rows_topk_mask_k{top_k}_{}{}{}{}{}{}_{}",
+        spec.io_dtype.tag(),
+        if spec.has_keep { "_keep" } else { "" },
+        if spec.mask_output { "_u8" } else { "" },
+        if spec.emit_indices { "_idx" } else { "" },
+        if spec.emit_values { "_val" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 4 high-occupancy streaming Top-K logit mask kernel".into());
@@ -456,20 +490,14 @@ pub fn emit_top_k_mask_ptx_with_facts(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_c", REG_CACHE));
     }
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::TopKMask,
-        spec.target_sm,
-        spec.io_dtype,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_row".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -477,7 +505,9 @@ pub fn emit_top_k_mask_ptx_with_facts(
 /// (4 streaming passes for ANY `K` from `1` to `V`, including `K = 2048` at `V = 131072`).
 fn emit_top_k_mask_radix_ptx(
     spec: TopKMaskSpec,
-    plan: crate::codegen::rows::plan::RowLaunchPlan,
+    facts: NvidiaTargetFacts,
+    plan: RowLaunchPlan,
+    planned: PlannedRowKernel,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let eb = spec.io_dtype.element_bytes();
@@ -496,64 +526,6 @@ fn emit_top_k_mask_radix_ptx(
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
-
-    let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let u8_mask = dtype_bit(BufferDType::U8);
-    let d_any = DimConstraint::AnyPos;
-    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_v = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-
-    let mut params = vec![PtxParam { name: "p_logits".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
-    let mut arg_specs = vec![FormalBufferSpec {
-        dtype_mask: io_mask,
-        rank: Some(2),
-        dims: [d_any, DimConstraint::AtLeast(top_k), d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    }];
-    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
-    let mut scalar_rules = vec![ScalarParamRule::Any];
-
-    if spec.has_keep {
-        params.push(PtxParam { name: "p_keep".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(1));
-        arg_specs.push(FormalBufferSpec { dtype_mask: u8_mask, rank: Some(2), dims: [eq_r, eq_v, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-
-    params.push(PtxParam { name: "p_masked".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ]);
-    scalar_rules.extend([
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-    ]);
-    let ret_specs = vec![FormalBufferSpec {
-        dtype_mask: if spec.mask_output { u8_mask } else { io_mask },
-        rank: Some(2),
-        dims: [eq_r, eq_v, d_any, d_any, d_any],
-        same_dtype_as_arg: if spec.mask_output { None } else { Some(0) },
-    }];
-
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::Fixed(1),
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(420);
     body.push("// Stage 4 O(V) 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot tie cutoff".into());
@@ -779,20 +751,14 @@ fn emit_top_k_mask_radix_ptx(
         PtxRegDecl::named(PtxType::F32, &["%f_v", "%f_out", "%f_ok_c"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::TopKMask,
-        spec.target_sm,
-        spec.io_dtype,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_row".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -852,38 +818,14 @@ pub fn emit_chunked_prefix_scan_ptx(
     emit_chunked_prefix_scan_ptx_with_facts(spec, facts)
 }
 
-/// Emits hierarchical chunked prefix scan kernel using caller-supplied hardware facts.
-pub fn emit_chunked_prefix_scan_ptx_with_facts(
+fn plan_chunked_prefix_scan_inner(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_chunked_prefix_scan_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
-    let warps = plan.warps_per_block;
     let tile_elems = threads * 4;
     let is_affine = matches!(spec.op, PrefixScanOp::Affine);
-    let wa_off = plan.reduce_scratch_bytes;
-    let wb_off = wa_off + warps * 4;
-
-    let (id_a, id_b) = match spec.op {
-        PrefixScanOp::Add => ("0f3f800000", "0f00000000"),
-        PrefixScanOp::Mul => ("0f3f800000", "0f3f800000"),
-        PrefixScanOp::LogSumExp => ("0f3f800000", "0fff800000"),
-        PrefixScanOp::Affine => ("0f3f800000", "0f00000000"),
-    };
-
-    let kernel_name = format!(
-        "rime_rows_scan_{}_{}_{}_t{}{}{}{}_{}",
-        spec.op.tag(),
-        if spec.exclusive { "excl" } else { "incl" },
-        if spec.reverse { "rev" } else { "fwd" },
-        tile_elems,
-        if spec.emit_chunk_totals { "_tot" } else { "" },
-        if spec.has_carry_in { "_cin" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
 
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
@@ -958,26 +900,85 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::CeilDivArgDimClamped {
-            arg: 0,
-            dim: 1,
-            div: tile_elems,
-            mul: 1,
-            max: 65_535,
-        },
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::CeilDivArgDimClamped {
+                arg: 0,
+                dim: 1,
+                div: tile_elems,
+                mul: 1,
+                max: 65_535,
+            },
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: plan.total_smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        ReductionIoDType::F32,
+        threads,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 chunked prefix scan kernel without emitting PTX or auditing.
+pub fn plan_chunked_prefix_scan_with_facts(
+    spec: ChunkedPrefixScanSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_chunked_prefix_scan_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+/// Emits hierarchical chunked prefix scan kernel using caller-supplied hardware facts.
+pub fn emit_chunked_prefix_scan_ptx_with_facts(
+    spec: ChunkedPrefixScanSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let threads = plan.threads_per_block;
+    let warps = plan.warps_per_block;
+    let tile_elems = threads * 4;
+    let is_affine = matches!(spec.op, PrefixScanOp::Affine);
+    let wa_off = plan.reduce_scratch_bytes;
+    let wb_off = wa_off + warps * 4;
+
+    let (id_a, id_b) = match spec.op {
+        PrefixScanOp::Add => ("0f3f800000", "0f00000000"),
+        PrefixScanOp::Mul => ("0f3f800000", "0f3f800000"),
+        PrefixScanOp::LogSumExp => ("0f3f800000", "0fff800000"),
+        PrefixScanOp::Affine => ("0f3f800000", "0f00000000"),
+    };
+
+    let kernel_name = format!(
+        "rime_rows_scan_{}_{}_{}_t{}{}{}{}_{}",
+        spec.op.tag(),
+        if spec.exclusive { "excl" } else { "incl" },
+        if spec.reverse { "rev" } else { "fwd" },
+        tile_elems,
+        if spec.emit_chunk_totals { "_tot" } else { "" },
+        if spec.has_carry_in { "_cin" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());
@@ -1326,19 +1327,13 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         ),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::PrefixScan,
-        spec.target_sm,
-        ReductionIoDType::F32,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_row".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }

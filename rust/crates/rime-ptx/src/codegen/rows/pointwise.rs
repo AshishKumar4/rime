@@ -11,15 +11,16 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::rows::plan::{
     GateActivation, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec,
-    RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
-    validate_sinkhorn_spec, validate_swiglu_spec,
+    RowLaunchPlan, RowSpecError, SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout,
+    SwigluSpec, validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
+    validate_mixed_sources_spec, validate_sinkhorn_spec, validate_swiglu_spec,
 };
 use crate::codegen::rows::primitives::{
-    RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_results_store, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32,
-    emit_smem_scalar_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
-    finalize_row_kernel, io_to_buffer_dtype, results_per_store,
+    PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32,
+    emit_results_store, emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v4_global_load_to_f32,
+    emit_v4_global_store_from_f32, finalize_planned_row_kernel, io_to_buffer_dtype,
+    plan_row_kernel, results_per_store,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -64,28 +65,12 @@ pub fn emit_swiglu_ptx(spec: SwigluSpec) -> Result<GeneratedKernel, EmitError<Ro
     emit_swiglu_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_swiglu_ptx_with_facts(
+fn plan_swiglu_inner(
     spec: SwigluSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_swiglu_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let packed = matches!(spec.layout, SwigluLayout::Packed);
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let vlen = plan.vec_elems as usize;
-    let stride = plan.threads_per_block;
-    let vstride_bytes = stride * 16;
-
-    let kernel_name = format!(
-        "rime_rows_swiglu_{}_{}_{}_{}{}_{}",
-        if packed { "packed" } else { "apart" },
-        if spec.backward { "bwd" } else { "fwd" },
-        spec.io_dtype.tag(),
-        if spec.accurate { "acc" } else { "fast" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
-
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let d_any = DimConstraint::AnyPos;
     let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
@@ -175,16 +160,64 @@ pub fn emit_swiglu_ptx_with_facts(
         ),
     };
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes: 0,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 SwiGLU kernel without emitting PTX or auditing.
+pub fn plan_swiglu_with_facts(
+    spec: SwigluSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_swiglu_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_swiglu_ptx_with_facts(
+    spec: SwigluSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_swiglu_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let packed = matches!(spec.layout, SwigluLayout::Packed);
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let vlen = plan.vec_elems as usize;
+    let stride = plan.threads_per_block;
+    let vstride_bytes = stride * 16;
+
+    let kernel_name = format!(
+        "rime_rows_swiglu_{}_{}_{}_{}{}_{}",
+        if packed { "packed" } else { "apart" },
+        if spec.backward { "bwd" } else { "fwd" },
+        spec.io_dtype.tag(),
+        if spec.accurate { "acc" } else { "fast" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(256);
     body.push("// Stage 4 vectorized SwiGLU kernel (128-bit v4 bulk + non-power-of-2 tail)".into());
@@ -355,20 +388,14 @@ pub fn emit_swiglu_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_vec", "%p_sig_zero", "%p_swap"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::Swiglu,
-        spec.target_sm,
-        spec.io_dtype,
-        0,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         None,
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -383,14 +410,11 @@ pub fn emit_mhc_collapsed_norm_ptx(
     emit_mhc_collapsed_norm_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_mhc_collapsed_norm_ptx_with_facts(
+fn plan_mhc_collapsed_norm_inner(
     spec: MhcCollapsedNormSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, u32, u32, u32, PlannedRowKernel), RowSpecError> {
     let plan = validate_mhc_collapsed_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let stride = plan.threads_per_block;
     let s_cnt = spec.streams;
     let pre_smem_off = plan.reduce_scratch_bytes;
     let pre_smem_bytes = align_up(s_cnt * 4, 128);
@@ -401,22 +425,8 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
         (pre_smem_off + pre_smem_bytes, 0, plan.reduce_scratch_bytes + pre_smem_bytes)
     };
     if final_smem > facts.max_smem_bytes {
-        return Err(RowSpecError::SmemBudgetInsufficient.into());
+        return Err(RowSpecError::SmemBudgetInsufficient);
     }
-
-    let kernel_name = format!(
-        "rime_rows_mhc_collapsed_{}_{}_s{}_w{}_off{}_ac{}_dr{}_{}{}_{}",
-        if spec.backward { "bwd" } else { "fwd" },
-        spec.io_dtype.tag(),
-        s_cnt,
-        u8::from(spec.has_weight),
-        u8::from(spec.weight_offset),
-        u8::from(spec.after_cast),
-        u8::from(spec.backward && spec.has_read_cotangent),
-        if spec.accurate { "acc" } else { "fast" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
@@ -523,16 +533,67 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
     } else {
         GridDimRule::EqArgDim { arg: 0, dim: 0 }
     };
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes: final_smem,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: final_smem,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, pre_smem_off, stage_off, stage_cap, planned))
+}
+
+/// Plans a Stage 4 collapsed-stream RMSNorm kernel without emitting PTX or auditing.
+pub fn plan_mhc_collapsed_norm_with_facts(
+    spec: MhcCollapsedNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_mhc_collapsed_norm_inner(spec, facts).map(|(_, _, _, _, planned)| planned)
+}
+
+pub fn emit_mhc_collapsed_norm_ptx_with_facts(
+    spec: MhcCollapsedNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, pre_smem_off, stage_off, stage_cap, planned) =
+        plan_mhc_collapsed_norm_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let stride = plan.threads_per_block;
+    let s_cnt = spec.streams;
+
+    let kernel_name = format!(
+        "rime_rows_mhc_collapsed_{}_{}_s{}_w{}_off{}_ac{}_dr{}_{}{}_{}",
+        if spec.backward { "bwd" } else { "fwd" },
+        spec.io_dtype.tag(),
+        s_cnt,
+        u8::from(spec.has_weight),
+        u8::from(spec.weight_offset),
+        u8::from(spec.after_cast),
+        u8::from(spec.backward && spec.has_read_cotangent),
+        if spec.accurate { "acc" } else { "fast" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 LoopRes+/mHC collapsed-stream RMSNorm".into());
@@ -842,20 +903,14 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_sdone", "%p_smem", "%p_lane0", "%p_w0", "%p_inw", "%p_t0"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::MhcCollapsedNorm,
-        spec.target_sm,
-        spec.io_dtype,
-        final_smem,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_row".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -867,31 +922,17 @@ pub fn emit_mhc_stream_mix_ptx(spec: MhcStreamMixSpec) -> Result<GeneratedKernel
     emit_mhc_stream_mix_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_mhc_stream_mix_ptx_with_facts(
+fn plan_mhc_stream_mix_inner(
     spec: MhcStreamMixSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_mhc_stream_mix_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let stride = plan.threads_per_block;
     let s_cnt = spec.streams;
     let ss = s_cnt * s_cnt;
     let smem_bytes = align_up((ss + s_cnt) * 4, 128);
     if smem_bytes > facts.max_smem_bytes {
-        return Err(RowSpecError::SmemBudgetInsufficient.into());
+        return Err(RowSpecError::SmemBudgetInsufficient);
     }
-    let is_blend = matches!(spec.kind, StreamMixKind::MemoryBlend);
-    let kernel_name = format!(
-        "rime_rows_{}_{}_{}_s{}{}_{}",
-        if is_blend { "memblend" } else { "mhcmix" },
-        if spec.backward { "bwd" } else { "fwd" },
-        spec.io_dtype.tag(),
-        s_cnt,
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
-
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
@@ -959,16 +1000,63 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
         )
     };
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 multi-stream mix / memory blend kernel without emitting PTX or auditing.
+pub fn plan_mhc_stream_mix_with_facts(
+    spec: MhcStreamMixSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_mhc_stream_mix_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_mhc_stream_mix_ptx_with_facts(
+    spec: MhcStreamMixSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_mhc_stream_mix_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let stride = plan.threads_per_block;
+    let s_cnt = spec.streams;
+    let ss = s_cnt * s_cnt;
+    let is_blend = matches!(spec.kind, StreamMixKind::MemoryBlend);
+    let kernel_name = format!(
+        "rime_rows_{}_{}_{}_s{}{}_{}",
+        if is_blend { "memblend" } else { "mhcmix" },
+        if spec.backward { "bwd" } else { "fwd" },
+        spec.io_dtype.tag(),
+        s_cnt,
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(256);
     body.push("// Stage 4 fused multi-stream mixing / memory blend".into());
@@ -1094,20 +1182,14 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_id", "%p_jd"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::MhcStreamMix,
-        spec.target_sm,
-        spec.io_dtype,
-        smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_mix".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -1120,33 +1202,14 @@ pub fn emit_sinkhorn_ptx(spec: SinkhornSpec) -> Result<GeneratedKernel, EmitErro
     emit_sinkhorn_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_sinkhorn_ptx_with_facts(
+fn plan_sinkhorn_inner(
     spec: SinkhornSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(SinkhornPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_sinkhorn_spec(spec, facts)?;
     let threads = plan.threads_per_block;
-    let kept = plan.kept_checkpoints;
-    let every = plan.checkpoint_every;
-    let per_thread_floats = plan.per_thread_floats;
     let smem_bytes = plan.smem_bytes;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let h = spec.dim;
-    let hh = h * h;
-
-    let kernel_name = format!(
-        "rime_rows_sinkhorn_{}_{}_h{}_i{}_c{}_{}{}_{}",
-        if spec.backward { "bwd" } else { "fwd" },
-        spec.io_dtype.tag(),
-        h,
-        spec.iters,
-        every,
-        if spec.accurate { "acc" } else { "fast" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
-
+    let hh = spec.dim * spec.dim;
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let d_any = DimConstraint::AnyPos;
     let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
@@ -1184,20 +1247,72 @@ pub fn emit_sinkhorn_ptx_with_facts(
         )
     };
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: threads, mul: 1 },
-        GridDimRule::Fixed(1),
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: threads, mul: 1 },
+            GridDimRule::Fixed(1),
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        threads,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 Sinkhorn kernel without emitting PTX or auditing.
+pub fn plan_sinkhorn_with_facts(
+    spec: SinkhornSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_sinkhorn_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_sinkhorn_ptx_with_facts(
+    spec: SinkhornSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_sinkhorn_inner(spec, facts)?;
+    let threads = plan.threads_per_block;
+    let kept = plan.kept_checkpoints;
+    let every = plan.checkpoint_every;
+    let per_thread_floats = plan.per_thread_floats;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let h = spec.dim;
+    let hh = h * h;
+
+    let kernel_name = format!(
+        "rime_rows_sinkhorn_{}_{}_h{}_i{}_c{}_{}{}_{}",
+        if spec.backward { "bwd" } else { "fwd" },
+        spec.io_dtype.tag(),
+        h,
+        spec.iters,
+        every,
+        if spec.accurate { "acc" } else { "fast" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 fused softmax + Sinkhorn (1 matrix/thread, SMEM-backed zero-spill)".into());
@@ -1495,20 +1610,14 @@ pub fn emit_sinkhorn_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_d0", "%p_d1"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::Sinkhorn,
-        spec.target_sm,
-        spec.io_dtype,
-        smem_bytes,
-        threads,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_sk".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }
 
@@ -1520,32 +1629,13 @@ pub fn emit_mixed_sources_ptx(spec: MixedSourcesSpec) -> Result<GeneratedKernel,
     emit_mixed_sources_ptx_with_facts(spec, facts)
 }
 
-pub fn emit_mixed_sources_ptx_with_facts(
+fn plan_mixed_sources_inner(
     spec: MixedSourcesSpec,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
     let plan = validate_mixed_sources_spec(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let elem_bytes = spec.io_dtype.element_bytes();
-    let stride = plan.threads_per_block;
     let n_src = spec.sources;
     let is_anchored = matches!(spec.kind, MixedSourcesKind::Anchored);
-    let shares_smem_off = plan.reduce_scratch_bytes;
-
-    let kernel_name = format!(
-        "rime_rows_mixed_sources_{}_{}_n{}_sc{}_k{}_v{}_sh{}_{}{}_{}",
-        if is_anchored { "anchored" } else { "mixture" },
-        spec.io_dtype.tag(),
-        n_src,
-        u8::from(spec.scaled),
-        u8::from(spec.has_known),
-        u8::from(spec.has_valid),
-        u8::from(spec.shifted),
-        if spec.accurate { "acc" } else { "fast" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
-
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);
     let d_any = DimConstraint::AnyPos;
@@ -1615,16 +1705,68 @@ pub fn emit_mixed_sources_ptx_with_facts(
         ScalarParamRule::Any,
     ]);
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-    smem_bytes: plan.total_smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        smem_bytes: plan.total_smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+    let planned = plan_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )?;
+    Ok((plan, planned))
+}
+
+/// Plans a Stage 4 LoopRes+ multi-source depth read kernel without emitting PTX or auditing.
+pub fn plan_mixed_sources_with_facts(
+    spec: MixedSourcesSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_mixed_sources_inner(spec, facts).map(|(_, planned)| planned)
+}
+
+pub fn emit_mixed_sources_ptx_with_facts(
+    spec: MixedSourcesSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_mixed_sources_inner(spec, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let stride = plan.threads_per_block;
+    let n_src = spec.sources;
+    let is_anchored = matches!(spec.kind, MixedSourcesKind::Anchored);
+    let shares_smem_off = plan.reduce_scratch_bytes;
+
+    let kernel_name = format!(
+        "rime_rows_mixed_sources_{}_{}_n{}_sc{}_k{}_v{}_sh{}_{}{}_{}",
+        if is_anchored { "anchored" } else { "mixture" },
+        spec.io_dtype.tag(),
+        n_src,
+        u8::from(spec.scaled),
+        u8::from(spec.has_known),
+        u8::from(spec.has_valid),
+        u8::from(spec.shifted),
+        if spec.accurate { "acc" } else { "fast" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 LoopRes+ fused multi-source depth read".into());
@@ -1802,19 +1944,13 @@ pub fn emit_mixed_sources_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_sd", "%p_done", "%p_lane0", "%p_w0", "%p_inw", "%p_t0", "%p_vld"]),
     ];
 
-    finalize_row_kernel(
+    finalize_planned_row_kernel(
         Emitter::MixedSources,
-        spec.target_sm,
-        spec.io_dtype,
-        plan.total_smem_bytes,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
+        facts,
+        planned,
         kernel_name,
-        params,
         Some("smem_ms".into()),
         reg_decls,
         body,
-        formal_abi,
     )
 }

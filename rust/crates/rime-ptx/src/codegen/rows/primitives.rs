@@ -10,7 +10,10 @@ use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
-use crate::codegen::legalize::{IsaRequest, NvidiaTargetFacts, legalize_nvidia_request};
+use crate::codegen::legalize::{
+    IsaLegalityError, IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts,
+    legalize_nvidia_request_with_facts,
+};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{GateActivation, RowSpecError};
 use crate::codegen::tma::BufferDType;
@@ -681,24 +684,30 @@ pub fn emit_warp_argmax_key_idx(
     }
 }
 
-/// Shared finalizer for every Stage 4 `rows` kernel: legalizes the ISA request against `rime-facts`
-/// and certifies the assembled kernel (`certify_kernel`).
-#[allow(clippy::too_many_arguments)]
-pub fn finalize_row_kernel(
-    emitter: Emitter,
+/// Emission-free ISA plan, launch shape, PTX parameter signature, and formal launch ABI shared
+/// by Stage 4 `rows` plan-only admission and compile-time PTX emission.
+#[derive(Debug, Clone)]
+pub struct PlannedRowKernel {
+    pub target_sm: TargetSm,
+    pub isa_plan: LegalizedIsaPlan,
+    pub threads_per_block: u32,
+    pub min_cta_per_sm: u32,
+    pub params: Vec<PtxParam>,
+    pub formal_abi: FormalKernelAbi,
+}
+
+/// Legalizes a Stage 4 `rows` ISA request against caller-supplied `facts` without emitting PTX.
+pub fn legalize_row_request(
     target_sm: TargetSm,
     io_dtype: ReductionIoDType,
     smem_bytes: u32,
     threads_per_block: u32,
-    min_cta_per_sm: u32,
     uses_pdl: bool,
-    kernel_name: String,
-    params: Vec<PtxParam>,
-    extern_shared_sym: Option<String>,
-    reg_decls: Vec<PtxRegDecl>,
-    body: Vec<String>,
-    formal_abi: FormalKernelAbi,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    facts: NvidiaTargetFacts,
+) -> Result<LegalizedIsaPlan, RowSpecError> {
+    if facts.target_sm != target_sm {
+        return Err(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable));
+    }
     let legalize_req = IsaRequest {
         target_sm,
         mma_dtype: io_dtype.to_mma_dtype(),
@@ -717,20 +726,68 @@ pub fn finalize_row_kernel(
         uses_clc: false,
         uses_pdl,
     };
-    let plan = legalize_nvidia_request(legalize_req).map_err(RowSpecError::Legalize)?;
+    legalize_nvidia_request_with_facts(legalize_req, facts).map_err(RowSpecError::Legalize)
+}
+
+/// Builds a [`PlannedRowKernel`] from a validated launch geometry and its lockstep PTX params
+/// and [`FormalKernelAbi`], running ISA legalization against `facts` without generating PTX text
+/// or auditing.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_row_kernel(
+    target_sm: TargetSm,
+    io_dtype: ReductionIoDType,
+    threads_per_block: u32,
+    min_cta_per_sm: u32,
+    uses_pdl: bool,
+    facts: NvidiaTargetFacts,
+    params: Vec<PtxParam>,
+    formal_abi: FormalKernelAbi,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let isa_plan = legalize_row_request(
+        target_sm,
+        io_dtype,
+        formal_abi.smem_bytes,
+        threads_per_block,
+        uses_pdl,
+        facts,
+    )?;
+    Ok(PlannedRowKernel {
+        target_sm,
+        isa_plan,
+        threads_per_block,
+        min_cta_per_sm,
+        params,
+        formal_abi,
+    })
+}
+
+/// Certifies an assembled `rows` kernel body using the [`PlannedRowKernel`] built by its
+/// corresponding `plan_*_with_facts` planner.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_planned_row_kernel(
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+    planned: PlannedRowKernel,
+    kernel_name: String,
+    extern_shared_sym: Option<String>,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    if facts.target_sm != planned.target_sm {
+        return Err(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable).into());
+    }
     let kernel = PtxKernel {
         name: kernel_name,
-        params,
+        params: planned.params,
         directives: KernelDirectives {
-            reqntid: Some([threads_per_block, 1, 1]),
+            reqntid: Some([planned.threads_per_block, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(min_cta_per_sm),
+            minnctapersm: Some(planned.min_cta_per_sm),
             reqnctapercluster: None,
         },
         extern_shared_sym,
         reg_decls,
         body: body.into(),
     };
-    let facts = NvidiaTargetFacts::for_sm(target_sm).map_err(RowSpecError::Legalize)?;
-    certify_kernel(emitter, facts, plan, 0, kernel, formal_abi)
+    certify_kernel(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
 }
