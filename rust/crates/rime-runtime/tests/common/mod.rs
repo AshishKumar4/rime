@@ -52,7 +52,7 @@ pub fn rmsnorm(target_sm: TargetSm, io_dtype: ReductionIoDType, cols: u32) -> Ge
 
 /// `y = a @ b.T` for BF16 `a[M, K]` and `b[N, K]` and F32 `y[M, N]`.
 pub fn gemm(target_sm: TargetSm, shape: [u64; 3]) -> GeneratedKernel {
-    gemm_of(target_sm, MmaDType::Bf16, shape)
+    gemm_of(target_sm, dense(MmaDType::Bf16, shape))
 }
 
 /// The product of `a[M, K]` and `b[N, K]` of `dtype` in F32, with everything about its kernel left to the planner.
@@ -82,10 +82,10 @@ pub fn dense(dtype: MmaDType, [m, n, k]: [u64; 3]) -> GemmPlanRequest {
     }
 }
 
-pub fn gemm_of(target_sm: TargetSm, dtype: MmaDType, shape: [u64; 3]) -> GeneratedKernel {
+pub fn gemm_of(target_sm: TargetSm, req: GemmPlanRequest) -> GeneratedKernel {
     emit_stage4_gemm_ptx(Stage4GemmSpec {
         target_sm,
-        req: dense(dtype, shape),
+        req,
         b_kn: false,
         epilogue_scales: GemmEpilogueScales::default(),
         input_tiled_scales: false,
