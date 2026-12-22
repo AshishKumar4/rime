@@ -821,9 +821,21 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
     assert!(exchanges > 600 && looped > 40, "{exchanges} {looped}");
 }
 
-/// Two devices of each row meet once in a loop, in its first turn, and one takes more turns than the other: by a limit
-/// or by a step of its own, or as many as the other where they agree on the limit.
-fn meeting(agreed: bool, own_step: bool) -> Program {
+/// How often a loop turns, by the number that a device has in its row.
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    /// Once more than its number.
+    Own,
+    /// As often as the one of the row that turns most.
+    Agreed,
+    /// Twice, but for a step that is one more than its number.
+    Step,
+    /// Once, which takes floats to work out.
+    Float,
+}
+
+/// Two devices of each row meet once in a loop, in its first turn.
+fn meeting(limit_by: Limit) -> Program {
     let mut maker = Maker::new(1);
     maker.program.partitions = 4;
     let scalar = (Element::S32, &[][..]);
@@ -835,12 +847,19 @@ fn meeting(agreed: bool, own_step: bool) -> Program {
     let device = maker.op(body, Op::Convert, &[device], scalar);
     let [none, one, two] = [0, 1, 2].map(|val| maker.splat(body, Element::S32, &[], val));
     let row = maker.op(body, Op::Binary(Binary::And), &[device, one], scalar);
-    // One turn and two, or two and one.
-    let mut limit = if own_step { two } else { maker.op(body, Op::Binary(Binary::Add), &[row, one], scalar) };
-    let step = if own_step { maker.op(body, Op::Binary(Binary::Add), &[row, one], scalar) } else { one };
-    if agreed {
-        limit = maker.op(body, pairs(Binary::Maximum), &[limit], scalar);
-    }
+    let next = maker.op(body, Op::Binary(Binary::Add), &[row, one], scalar);
+    let (limit, step) = match limit_by {
+        Limit::Own => (next, one),
+        Limit::Agreed => (maker.op(body, pairs(Binary::Maximum), &[next], scalar), one),
+        Limit::Step => (two, next),
+        Limit::Float => {
+            let floats = (Element::F32, &[][..]);
+            let (row, none) = (maker.op(body, Op::Convert, &[row], floats), maker.splat(body, Element::F32, &[], 0));
+            let none = maker.op(body, Op::Binary(Binary::Multiply), &[row, none], floats);
+            let none = maker.op(body, Op::Convert, &[none], scalar);
+            (maker.op(body, Op::Binary(Binary::Add), &[none, one], scalar), one)
+        }
+    };
     let state = [none, first];
     let (condition, turn) = (maker.body(&state), maker.body(&state));
     let at = maker.program.bodies[condition].args[0];
@@ -876,19 +895,19 @@ fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
     let on = Target { device: Some(B200), devices: (0..4).collect() };
     let inputs = vec![vec![21i32.to_le_bytes().to_vec()]; 4];
     let val = |held: Held| held.iter().map(|own| i32::from_le_bytes(own[0][..].try_into().expect("a word"))).collect::<Vec<_>>();
-    for (agreed, own_step, want) in [
-        (false, false, [42, 43, 42, 43]),
-        (true, false, [43, 43, 43, 43]),
-        (false, true, [43, 42, 43, 42]),
-        (true, true, [43, 42, 43, 42]),
+    for (limit, want) in [
+        (Limit::Own, [42, 43, 42, 43]),
+        (Limit::Agreed, [43, 43, 43, 43]),
+        (Limit::Step, [43, 42, 43, 42]),
+        (Limit::Float, [42, 42, 42, 42]),
     ] {
-        let program = meeting(agreed, own_step);
+        let program = meeting(limit);
         let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
         assert_eq!(val(run(&defined, &inputs)), want);
         match compile(program, &options, &on) {
-            Ok(compiled) if agreed && !own_step => assert_eq!(val(run(&compiled, &inputs)), want),
-            Err(why) if !agreed || own_step => assert!(why.message.contains("lax.pmax"), "{why}"),
-            other => panic!("{agreed} {own_step}: {:?}", other.err()),
+            Ok(compiled) if matches!(limit, Limit::Agreed) => assert_eq!(val(run(&compiled, &inputs)), want),
+            Err(why) if !matches!(limit, Limit::Agreed) => assert!(why.message.contains("lax.pmax"), "{why}"),
+            other => panic!("{limit:?}: {:?}", other.err()),
         }
     }
 }
