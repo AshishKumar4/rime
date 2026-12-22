@@ -3011,7 +3011,7 @@ private theorem decode_splits_spec (req : codegen.attention.plan.AttentionPlanRe
       (req.kind = .DecodeMerge → v.val = 4 * splits.val) ∧ (req.kind ≠ .DecodeMerge → v = tile_bytes))
     · cases is_merge
       · rw [ite_eq_right Bool.false_ne_true]
-        exact (WP.spec_ok _).mpr ⟨fun h => by have := hmerge.mpr h; cases this, fun _ => rfl⟩
+        exact (WP.spec_ok _).mpr ⟨(fun h => by have := hmerge.mpr h; cases this), fun _ => rfl⟩
       · rw [ite_eq_left rfl]
         have hfit4 : splits.val * (4#u32 : Std.U32).val ≤ U32.max := by
           have h4 : (4#u32 : Std.U32).val = 4 := rfl
