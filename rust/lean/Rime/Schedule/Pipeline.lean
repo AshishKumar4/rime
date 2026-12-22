@@ -13,21 +13,22 @@ import Mathlib.Tactic.Ring
 A kernel's operations start once what they wait for is over: an engine that has taken the operation
 before them, or an earlier operation's result (`Wait`). Two questions, answered for all durations:
 
-* **One run.** The least start times any schedule can give (`asap_least`). A kernel whose waits are
-  exactly the ones correctness needs, each implied by them and they by it, starts every operation as
-  early as any correct kernel of that order (`no_extra_waits_optimal`); any other wait delays it for
-  some durations (`extra_wait_costs`), so a serialized pipeline is one with a wait to spare.
+* **One run.** The least start times any schedule of the waits can give (`asap_least`). Of kernels of
+  one order of operations, one whose waits correctness needs, each implied by the needed ones and they
+  by it, starts every operation as early as any correct one (`no_extra_waits_optimal`); and only such
+  a one does for all durations, any other wait delaying its operation for some (`extra_wait_costs`).
+  The order itself, and the waits it needs, are given: a chain correctness needs stays a chain.
 * **The steady state.** Operations repeated turn after turn, one waiting `lag` turns back. The least
   period any schedule keeps is the largest ratio of cycles to turns around a loop of waits
   (`period_eq_max_cycle_ratio`). For a ring of `S` slots between a loader and a matrix engine that is
   `max (T_load, T_mma, (L_load + L_mma) / S)` (`step_period`), reached with the fewest slots at
-  `⌈(L_load + L_mma) / max (T_load, T_mma)⌉` (`stages_least`), and strictly below what the same
-  operations take one after the other (`overlap_faster`).
+  `⌈(L_load + L_mma) / max (T_load, T_mma)⌉` (`stages_least`). Two slots or more are strictly faster
+  than one where a load and its multiply take longer than either engine is held (`overlap_faster`).
 
 A tile of `K` steps whose accumulator one of `U` buffers holds until it is drained takes at least the
 largest of its engines', slots' and buffers' ratios (`tile_period_ge`), and exactly that where the
-matrix engine is the slowest and has slots enough (`tile_period`). Without that a loop through slots
-and buffers both is slower than any of them (`tile_bound_not_reached`).
+matrix engine is the slowest and has slots enough (`tile_period`). Elsewhere a loop through slots and
+buffers both can be slower than any of the three (`tile_bound_not_reached`).
 -/
 
 namespace Rime.Schedule.Pipeline
@@ -437,7 +438,7 @@ structure Step where
 /-- The slower engine's cycles a step. -/
 def Step.busy (p : Step) : ℕ := max p.loadBusy p.mmaBusy
 
-/-- The cycles a slot is held: from its load until the multiply that reads it is over. -/
+/-- The cycles a slot is held at least: from its load until the multiply that reads it is over. -/
 def Step.held (p : Step) : ℕ := p.loadDone + p.mmaDone
 
 /-- What a step waits for with `S` slots: each engine for its step before, a multiply for its load,
@@ -532,7 +533,7 @@ def Tile.loops (p : Tile) (S U : ℕ) : List (Loop Op) :=
   [⟨.mma (p.steps - 1), .drain, p.mmaDone, 0⟩, ⟨.drain, .drain, p.drain + p.store, 1⟩,
     ⟨.drain, .mma 0, p.drain, U⟩]
 
-/-- The cycles an accumulator buffer is held: from a tile's first multiply until it is drained. -/
+/-- The cycles an accumulator buffer is held at least: from a tile's first multiply until it is drained. -/
 def Tile.heldBuffer (p : Tile) : ℕ := (p.steps - 1) * p.mmaBusy + p.mmaDone + p.drain
 
 theorem Tile.mem_loops {p : Tile} {S U : ℕ} {e : Loop Op} : e ∈ p.loops S U ↔
@@ -737,15 +738,26 @@ theorem tile_period (p : Tile) {S U : ℕ} (hK : 0 < p.steps) (hS : 0 < S) (hU :
     exact h
 
 /-- **The three ratios are not the whole story.** Two steps, one slot and one buffer: the ratios give
-22 cycles a tile, but its second multiply waits for the slot of its first, its accumulator for both,
-and no schedule keeps fewer than 27. -/
+22 cycles a tile, but its second multiply waits for the slot of its first and its accumulator for
+both, and the least period is 27. -/
 theorem tile_bound_not_reached :
     let p : Tile := ⟨⟨1, 10, 1, 1⟩, 2, 15, 0⟩
     max (p.steps * p.interval 1) (max ((p.drain + p.store : ℕ) : ℚ) ((p.heldBuffer : ℚ) / (1 : ℕ)))
-      = 22 ∧ ∀ Q ∈ periods (p.loops 1 1), 27 ≤ Q := by
+      = 22 ∧ IsLeast (periods (p.loops 1 1)) 27 := by
   intro p
-  constructor
-  · norm_num [p, Step.interval, Step.busy, Step.held, Tile.heldBuffer]
+  refine ⟨by norm_num [p, Step.interval, Step.busy, Step.held, Tile.heldBuffer], ?_, ?_⟩
+  · let off : Op → ℚ := fun v => match v with
+      | .load k => 11 * k
+      | .mma k => 10 + 11 * k
+      | .drain => 22
+    refine ⟨fun v k => off v + 27 * k, fun e he k => ?_, off, fun _ _ => le_refl _⟩
+    rcases Tile.mem_loops.mp he with ⟨j, hj, h⟩ | rfl | rfl | rfl
+    · have hj' : j = 0 ∨ j = 1 := by
+        have : j < 2 := hj
+        omega
+      rcases hj' with rfl | rfl <;> rcases h with rfl | rfl | rfl | rfl <;> norm_num [off, p] <;>
+        linarith
+    all_goals (norm_num [off, p]; linarith)
   · intro Q hQ
     have h1 : Path (p.loops 1 1) (.mma 0) (.load 1) 1 0 :=
       .edge (e := (⟨.mma 0, .load 1, 1, 0⟩ : Loop Op)) (by simp [p, Tile.loops, List.range_succ])
