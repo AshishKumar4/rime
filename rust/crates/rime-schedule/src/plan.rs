@@ -1304,27 +1304,28 @@ pub const fn staged_address(
 /// Shared-memory 32-bank conflict wavefront count for a warp access of `width` bytes per lane
 /// across `addresses` (`swizzling.wavefronts`). Stack-only (zero heap allocations) so Aeneas can
 /// extract it cleanly and `fragment_swizzle` runs without per-slab allocations.
+///
+/// Lanes take turns by phases of 128 bytes, and of 32 lanes at most. In a phase each bank gives one word a pass, to
+/// all lanes that touch it.
 pub fn wavefronts(addresses: &[u64], width: u64) -> Result<u32, &'static str> {
     const BANKS: u64 = 32;
-    if width == 0 || !width.is_multiple_of(4) || width > BANKS * 4 {
-        return Err("wavefronts width must be a 4-byte multiple in 4..=128");
+    if width == 0 || width > BANKS * 4 {
+        return Err("wavefronts width must be 1..=128 bytes");
     }
-    let phase = ((BANKS * 4) / width) as usize;
-    let words_per_lane = width / 4;
+    let phase = ((BANKS * 4) / width).min(BANKS) as usize;
     let mut passes = 0u32;
     let mut start = 0usize;
     while start < addresses.len() {
         let end = (start + phase).min(addresses.len());
-        // Each phase touches at most `phase * words_per_lane <= 32` distinct 4-byte words.
-        let mut seen_words = [0u64; 32];
+        // A lane touches (width + 2) / 4 + 1 words at most, where it starts at the last byte of one: a phase 64.
+        let mut seen_words = [0u64; 64];
         let mut seen_len = 0usize;
         let mut bank_counts = [0u32; 32];
         let mut i = start;
         while i < end {
-            let first_word = addresses[i] / 4;
-            let mut w_off = 0u64;
-            while w_off < words_per_lane {
-                let word = first_word.saturating_add(w_off);
+            let mut word = addresses[i] / 4;
+            let last_word = addresses[i].saturating_add(width - 1) / 4;
+            while word <= last_word {
                 let mut dup = false;
                 let mut s = 0usize;
                 while !dup && s < seen_len {
@@ -1333,13 +1334,13 @@ pub fn wavefronts(addresses: &[u64], width: u64) -> Result<u32, &'static str> {
                     }
                     s += 1;
                 }
-                if !dup && seen_len < 32 {
+                if !dup && seen_len < 64 {
                     seen_words[seen_len] = word;
                     seen_len += 1;
                     let bank = (word % BANKS) as usize;
                     bank_counts[bank] += 1;
                 }
-                w_off += 1;
+                word += 1;
             }
             i += 1;
         }
@@ -1363,8 +1364,8 @@ pub fn wavefronts(addresses: &[u64], width: u64) -> Result<u32, &'static str> {
 /// swizzle breaking ties (`swizzling.fragment_swizzle`).
 pub fn fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> Result<u32, &'static str> {
     let width = (itemsize as u64).saturating_mul(2);
-    if width == 0 || !width.is_multiple_of(4) || width > 128 {
-        return Err("fragment_swizzle requires 2 * itemsize to be a 4-byte multiple in 4..=128");
+    if width == 0 || width > 128 {
+        return Err("fragment_swizzle itemsize must be 1..=64 bytes");
     }
     if rows == 0 || columns == 0 {
         return Ok(0);
@@ -1434,15 +1435,37 @@ mod tests {
     }
 
     #[test]
-    fn one_address_read_by_every_lane_takes_a_pass_a_phase() {
-        // The count depends on an address only through its first word's bank: 128 bytes hold each once.
-        for width in (4..=128).step_by(4) {
-            let phase = (128 / width) as usize;
-            for address in 0..128 {
-                let passes = wavefronts(&[address; 4], width).unwrap();
-                assert_eq!(passes, 4usize.div_ceil(phase) as u32, "width {width} at {address}");
+    fn a_pass_reads_one_word_of_each_bank() {
+        // What the definition says, for lanes whose addresses lie `stride` bytes apart.
+        let count = |addresses: &[u64], width: u64| -> u32 {
+            let phases = addresses.chunks((128 / width).min(32) as usize);
+            let passes = phases.map(|phase| {
+                let words: std::collections::BTreeSet<u64> =
+                    phase.iter().flat_map(|at| (0..width).map(move |byte| (at + byte) / 4)).collect();
+                (0..32).map(|bank| words.iter().filter(|word| *word % 32 == bank).count()).max().unwrap()
+            });
+            passes.sum::<usize>() as u32
+        };
+        for width in 1..=128 {
+            for stride in [0, 1, 2, 3, 4, 8, 16, 60, 128, 132] {
+                for first in 0..4 {
+                    let addresses: Vec<u64> = (0..32).map(|lane| first + lane * stride).collect();
+                    let passes = wavefronts(&addresses, width).unwrap();
+                    assert_eq!(passes, count(&addresses, width), "width {width}, stride {stride} from {first}");
+                }
             }
         }
+        assert!(wavefronts(&[0], 0).is_err() && wavefronts(&[0], 129).is_err());
+    }
+
+    #[test]
+    fn bytes_are_staged_in_the_widest_swizzle_without_conflicts() {
+        // 64 bytes a row: every other row starts in the same bank unless a swizzle moves it.
+        assert_eq!(fragment_swizzle(64, 64, 1), Ok(64));
+        assert_eq!(fragment_swizzle(64, 128, 1), Ok(128));
+        // A swizzle needs whole tiles of 8 rows.
+        assert_eq!(fragment_swizzle(4, 64, 1), Ok(0));
+        assert!(fragment_swizzle(64, 64, 0).is_err() && fragment_swizzle(64, 64, 65).is_err());
     }
 
     #[test]
@@ -1520,10 +1543,6 @@ mod tests {
         // 64x64 bf16/f32 accumulator fragments eliminate 8-way/4-way plain conflicts via swizzling.
         assert_ne!(fragment_swizzle(64, 64, 2).unwrap(), 0);
         assert_eq!(fragment_swizzle(64, 64, 4).unwrap(), 32);
-        assert_eq!(
-            fragment_swizzle(64, 64, 1).unwrap_err(),
-            "fragment_swizzle requires 2 * itemsize to be a 4-byte multiple in 4..=128"
-        );
     }
 }
 
