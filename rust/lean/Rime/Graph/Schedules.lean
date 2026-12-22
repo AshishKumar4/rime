@@ -15,9 +15,10 @@ open Rime.Canon Rime.Algebra
 
 /-! ## The schedules, as the model has them -/
 
-/-- All that tells one collective from another. -/
+/-- All that tells one collective from another. `gets` is whom each of the group gets from, of a permutation. -/
 structure What where
   kind : rime_graph.ranks.Kind
+  gets : List ℕ
   group : ℕ
   ranks : List ℕ
   element : ℕ
@@ -37,8 +38,14 @@ def groupOf (s : rime_graph.ranks.Schedule) (g : ℕ) : ℕ × List ℕ :=
   | some g => (g.name.val, g.ranks.val.map (·.val))
   | none => (0, [])
 
+/-- The kind of a collective and, of a permutation, whom each gets from: its number is the rank's own. -/
+def kindOf (s : rime_graph.ranks.Schedule) : rime_graph.ranks.Kind → rime_graph.ranks.Kind × List ℕ
+  | .Permute p => (.Permute 0#usize, (s.permutations.val[p.val]?.map fun v => v.val.map (·.val)).getD [])
+  | k => (k, [])
+
 def whatOf (s : rime_graph.ranks.Schedule) (c : rime_graph.ranks.Collective) : What :=
-  ⟨c.kind, (groupOf s c.group.val).1, (groupOf s c.group.val).2, c.element.val, c.count.val, c.joined⟩
+  ⟨(kindOf s c.kind).1, (kindOf s c.kind).2, (groupOf s c.group.val).1, (groupOf s c.group.val).2,
+    c.element.val, c.count.val, c.joined⟩
 
 def eventOf (s : rime_graph.ranks.Schedule) : rime_graph.ranks.Event → Event What
   | .Collective c => .collective (whatOf s c)
@@ -300,10 +307,14 @@ def placeOf : ℕ → Option ℕ
   | 0 => none
   | x + 1 => some x
 
+/-- The permutation that a kind names is there. -/
+def KindKnown (s : rime_graph.ranks.Schedule) (k : rime_graph.ranks.Kind) : Prop :=
+  ∀ p, k = .Permute p → p.val < s.permutations.val.length
+
 /-- What is asked of event `e`, where `I` gives the loop each event is in. -/
 def Sense (s : rime_graph.ranks.Schedule) (I : ℕ → ℕ) (e : ℕ) : Prop :=
   match s.events.val[e]? with
-  | some (.Collective c) => c.group.val < s.groups.val.length
+  | some (.Collective c) => c.group.val < s.groups.val.length ∧ KindKnown s c.kind
   | some (.Begin (.While first _)) => first.val < e ∧ I first.val = I e ∧
       ∃ c, s.events.val[first.val]? = some (.Collective c) ∧ AllReduces (whatOf s c)
   | some (.Begin (.Count _)) => True
@@ -324,7 +335,7 @@ theorem all_reduces_spec (s : rime_graph.ranks.Schedule) (e : Std.Usize) (he : e
     cases hk : c.kind with
     | AllReduce r =>
       simp only [WP.spec_ok]
-      exact fun _ => ⟨c, hat, r, hk⟩
+      exact fun _ => ⟨c, hat, r, by show (kindOf s c.kind).1 = _; rw [hk]; rfl⟩
     | _ => simp [WP.spec_ok]
   | _ => simp [WP.spec_ok]
 
@@ -339,6 +350,83 @@ theorem joins_spec (s : rime_graph.ranks.Schedule) (c : rime_graph.ranks.Collect
     have hil : i.val < s.events.val.length := by omega
     refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ i hil) fun v _ => ?_
     cases v <;> simp [WP.spec_ok]
+
+/-- `permutes` ends, whatever it is given. -/
+theorem permutes_spec (g : Slice Std.Usize) (n : Std.Usize) :
+    rime_graph.ranks.permutes g n ⦃ _ => True ⦄ := by
+  unfold rime_graph.ranks.permutes
+  by_cases h : (Slice.len g != n) = true
+  · rw [if_pos' h, WP.spec_ok]
+    trivial
+  rw [if_neg' h]
+  refine WP.spec_bind (alloc.vec.from_elem_global_spec core.clone.CloneBool false _ rfl) ?_
+  rintro l0 ⟨hl0, -⟩
+  unfold rime_graph.ranks.permutes_loop
+  apply loop.spec_decr_nat (fun (s : alloc.vec.Vec Bool × Std.Usize) => g.val.length - s.2.val)
+    (fun (s : alloc.vec.Vec Bool × Std.Usize) => s.1.val.length = n.val)
+  · rintro ⟨l, i⟩ h1
+    simp only at h1
+    unfold rime_graph.ranks.permutes_loop.body
+    simp only
+    by_cases hi : i.val < g.val.length
+    swap
+    · rw [if_neg' (fun h => hi (len_lt.mp h)), WP.spec_ok]
+      trivial
+    rw [if_pos' (len_lt.mpr hi)]
+    refine WP.spec_bind (Slice.index_usize_spec _ _ hi) fun q _ => ?_
+    by_cases hmany : n.val < q.val
+    · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hmany), WP.spec_ok]
+      trivial
+    rw [if_neg' (fun h => hmany ((UScalar.lt_equiv _ _).mp h))]
+    by_cases hq : q.val < n.val
+    · have hql : q.val < l.val.length := by omega
+      rw [if_pos' ((UScalar.lt_equiv _ _).mpr hq)]
+      refine WP.spec_bind (alloc.vec.Vec.index_usize_spec l q hql) fun b _ => ?_
+      cases b with
+      | true =>
+        simp only [↓reduceIte, WP.spec_ok]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        refine WP.spec_bind (Pₘ := fun m : alloc.vec.Vec Bool => m.val.length = n.val) ?_ fun m hm => ?_
+        · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hq)]
+          step with alloc.vec.Vec.index_mut_usize_spec l q hql as ⟨old, back, hold, hback⟩
+          show (back true).val.length = _
+          rw [hback, alloc.vec.Vec.set_val_eq, List.length_set]
+          exact h1
+        · refine WP.spec_bind (succ_spec _ (by scalar_tac)) fun j hj => ?_
+          rw [WP.spec_ok]
+          have hdecr : g.val.length - j.val < g.val.length - i.val := by omega
+          exact ⟨hm, hdecr⟩
+    · rw [if_neg' (fun h => hq ((UScalar.lt_equiv _ _).mp h))]
+      refine WP.spec_bind (Pₘ := fun m : alloc.vec.Vec Bool => m.val.length = n.val) ?_ fun m hm => ?_
+      · rw [if_neg' (fun h => hq ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
+        exact h1
+      · refine WP.spec_bind (succ_spec _ (by scalar_tac)) fun j hj => ?_
+        rw [WP.spec_ok]
+        have hdecr : g.val.length - j.val < g.val.length - i.val := by omega
+        exact ⟨hm, hdecr⟩
+  · show l0.val.length = _
+    rw [hl0, List.length_replicate]
+
+theorem kind_makes_sense_spec (s : rime_graph.ranks.Schedule) (c : rime_graph.ranks.Collective)
+    (hc : c.group.val < s.groups.val.length) :
+    rime_graph.ranks.kind_makes_sense s c ⦃ b => b = true → KindKnown s c.kind ⦄ := by
+  unfold rime_graph.ranks.kind_makes_sense
+  cases c.kind with
+  | Permute p =>
+    simp only
+    by_cases hp : p.val < s.permutations.val.length
+    · rw [if_pos' (vec_len_lt.mpr hp)]
+      refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hp) fun v _ => ?_
+      refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hc) fun g _ => ?_
+      refine WP.spec_mono (permutes_spec _ _) fun _ _ _ p' h => ?_
+      cases h
+      exact hp
+    · rw [if_neg' (fun h => hp (vec_len_lt.mp h)), WP.spec_ok]
+      simp
+  | _ =>
+    simp only [WP.spec_ok]
+    exact fun _ _ h => by cases h
 
 theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (e : Std.Usize)
     (he : e.val < s.events.val.length) (hI : I.val.length = e.val + 1) (hle : at! I e.val ≤ e.val) :
@@ -357,10 +445,15 @@ theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (
       cases c.joined with
       | true =>
         simp only [↓reduceIte]
-        exact WP.spec_mono (joins_spec s c e he) fun _ _ _ => h
+        refine WP.spec_bind (joins_spec s c e he) fun b _ => ?_
+        cases b with
+        | true =>
+          simp only [↓reduceIte]
+          exact WP.spec_mono (kind_makes_sense_spec s c h) fun _ hb hbt => ⟨h, hb hbt⟩
+        | false => simp [WP.spec_ok]
       | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        exact fun _ => h
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        exact WP.spec_mono (kind_makes_sense_spec s c h) fun _ hb hbt => ⟨h, hb hbt⟩
     · rw [if_neg' (fun h1 => h (vec_len_lt.mp h1)), WP.spec_ok]
       simp
   | Begin t =>
@@ -631,8 +724,8 @@ theorem loops_of_spec (S : Slice rime_graph.ranks.Schedule) (r : Std.Usize) (hr 
         rw [at!, deref_val, getElem!_pos v1.val k h4, loopAt, List.getElem?_eq_getElem h4]
         rfl
       have hoe : loopAt v o.val e.val = o.val := loopAt_len v o.val (by omega)
-      have hsv : (⟨s.groups, s.events⟩ : rime_graph.ranks.Schedule) = s := rfl
-      refine WP.spec_bind (makes_sense_spec ⟨s.groups, s.events⟩ (alloc.vec.Vec.deref v1) e he
+      have hsv : (⟨s.groups, s.permutations, s.events⟩ : rime_graph.ranks.Schedule) = s := rfl
+      refine WP.spec_bind (makes_sense_spec ⟨s.groups, s.permutations, s.events⟩ (alloc.vec.Vec.deref v1) e he
         (by rw [deref_val]; exact hlen1) (by rw [hI _ (le_refl _)]; exact h3.le _ (le_refl _)))
         fun b hb => ?_
       rw [hsv] at hb
