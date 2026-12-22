@@ -319,8 +319,12 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
         stages=2,
         swizzle="b32",
     )
-    tma_ok_a = rime.codegen_derive_tma_2d(128, 128, True, 128, 64, "nvfp4", "sm_100a", "b32")
-    tma_ok_b = rime.codegen_derive_tma_2d(64, 128, True, 64, 64, "nvfp4", "sm_100a", "b32")
+    # Sub-byte U4x16Align8B TMA derivation still computes exact 64B row stride, while Stage 4 FP4
+    # GEMMs use byte-addressed `u8` TMA descriptors with halved inner extents for XLA compatibility.
+    tma_u4_a = rime.codegen_derive_tma_2d(128, 128, True, 128, 64, "nvfp4", "sm_100a", "b32")
+    assert tma_u4_a["global_stride_bytes"][0] == 64
+    tma_ok_a = rime.codegen_derive_tma_2d(128, 64, True, 128, 32, "u8", "sm_100a", "b32")
+    tma_ok_b = rime.codegen_derive_tma_2d(64, 64, True, 64, 32, "u8", "sm_100a", "b32")
     assert tma_ok_a["global_stride_bytes"][0] == 64
     assert tma_ok_b["global_stride_bytes"][0] == 64
     rime.codegen_validate_stage4_launch(
@@ -342,8 +346,8 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
         [],
     )
     # F1/F2 TMA box mismatch: changing ONLY A's tile_rows from 128 to 64 while keeping global
-    # shape (128, 128), stride 64 B, B, buffers, and scalars identical MUST fail!
-    tma_bad_box_a = rime.codegen_derive_tma_2d(128, 128, True, 64, 64, "nvfp4", "sm_100a", "b32")
+    # shape (128, 64), stride 64 B, B, buffers, and scalars identical MUST fail!
+    tma_bad_box_a = rime.codegen_derive_tma_2d(128, 64, True, 64, 32, "u8", "sm_100a", "b32")
     assert tma_bad_box_a["global_stride_bytes"][0] == 64
     with pytest.raises(ValueError):
         rime.codegen_validate_stage4_launch(
@@ -365,7 +369,7 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
             [],
         )
 
-    tma_bad = rime.codegen_derive_tma_2d(128, 64, True, 128, 64, "nvfp4", "sm_100a", "b32")
+    tma_bad = rime.codegen_derive_tma_2d(128, 32, True, 128, 32, "u8", "sm_100a", "b32")
     assert tma_bad["global_stride_bytes"][0] == 32
     with pytest.raises(ValueError):
         rime.codegen_validate_stage4_launch(
@@ -824,10 +828,10 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     nv_grid = (plan_nv["active_ctas"], 1, 1)
     tma_a = rime.codegen_derive_tma_2d(
-        512, 256, True, plan_nv["tma_box_m"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+        512, 128, True, plan_nv["tma_box_m"], plan_nv["tile_k"] // 2, "u8", "sm_100a", plan_nv["swizzle"]
     )
     tma_b = rime.codegen_derive_tma_2d(
-        256, 256, True, plan_nv["tma_box_n"], plan_nv["tile_k"], "nvfp4", "sm_100a", plan_nv["swizzle"]
+        256, 128, True, plan_nv["tma_box_n"], plan_nv["tile_k"] // 2, "u8", "sm_100a", plan_nv["swizzle"]
     )
     nv_bindings = [
         {"kind": "tma_input", "index": 0, "spec": tma_a},
@@ -912,11 +916,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
             [],
         )
 
-    # CLC dynamic work-stealing requires the full 2D tile grid `(2, 4, 1)` and SwiGLU `tma_box_n`.
+    # CLC dynamic work-stealing requires the full 2D tile grid and SwiGLU `tma_box_n`.
     plan_clc = rime.codegen_plan_gemm_launch(
         "sm_103a", 512, 256, 256, epilogue="swiglu", uses_clc=True, uses_pdl=True
     )
-    assert plan_clc["tma_box_n"] == plan_clc["tile_n"] // 2
+    clc_cta_div = 2 if plan_clc["uses_cta_group_2"] else 1
+    assert plan_clc["tma_box_n"] == (plan_clc["tile_n"] // clc_cta_div) // 2
     clc_tma_a = rime.codegen_derive_tma_2d(
         512, 256, True, plan_clc["tma_box_m"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
     )
@@ -933,13 +938,18 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     ]
     clc_args = [{"dtype": "bf16", "dims": [512, 256]}, {"dtype": "bf16", "dims": [256, 256]}]
     clc_rets = [{"dtype": "bf16", "dims": [512, 128]}]
+    clc_grid = (
+        ((256 + plan_clc["tile_n"] - 1) // plan_clc["tile_n"]) * clc_cta_div,
+        (512 + plan_clc["tile_m"] - 1) // plan_clc["tile_m"],
+        1,
+    )
     rime.codegen_validate_stage4_launch(
         clc_k["abi_spec"],
         clc_bindings,
         "sm_103a",
         clc_args,
         clc_rets,
-        (2, 4, 1),
+        clc_grid,
         clc_k["required_block"],
         clc_k["required_cluster"],
         clc_k["smem_bytes"],
@@ -964,6 +974,59 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_emit_grouped_gmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
     with pytest.raises(ValueError):
         rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
+
+    # Raw FFI default (`allow_split_k=False`) selects overwrite schedule (`splits == 1`,
+    # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]`.
+    ow_plan = rime.codegen_plan_gemm_launch("sm_103a", 128, 128, 1024, output_dtype="f32")
+    ow_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 1024, output_dtype="f32")
+    assert ow_plan["splits"] == 1 and ow_k["zeroed_ret_indices"] == []
+    sk_plan = rime.codegen_plan_gemm_launch(
+        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+    )
+    sk_k = rime.codegen_emit_stage4_gemm_ptx(
+        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+    )
+    assert sk_plan["splits"] > 1 and sk_k["zeroed_ret_indices"] == [0]
+
+    # Layout-aware `b_layout="kn"` planner matches emitter (unaligned N=17 drops TMA & Split-K,
+    # rejects `uses_clc=True`).
+    kn17_plan = rime.codegen_plan_gemm_launch(
+        "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn"
+    )
+    kn17_k = rime.codegen_emit_stage4_gemm_ptx(
+        "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn"
+    )
+    assert kn17_plan["uses_tma"] is False and kn17_plan["splits"] == 1
+    assert kn17_k["uses_tma"] is False and kn17_k["zeroed_ret_indices"] == []
+    assert kn17_k["smem_bytes"] == kn17_plan["smem_bytes"]
+    with pytest.raises(ValueError):
+        rime.codegen_plan_gemm_launch(
+            "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn", uses_clc=True
+        )
+    with pytest.raises(ValueError):
+        rime.codegen_emit_stage4_gemm_ptx(
+            "sm_103a", 128, 64, 80, dtype="nvfp4", output_dtype="f32", b_layout="kn"
+        )
+
+    # Python binding parity: `gather_dot` defaults `out_dtype="f32"` and rejects non-f32 `out_dtype`,
+    # `gather_sum` accepts `out_dtype="f32"`, and `splitk_gemv` exposes `scale_mode="mxfp8"` / `"nvfp4"`.
+    gdot_k = rime.codegen_emit_gather_row_ptx(
+        "sm_103a", io_dtype="bf16", kind="gather_dot", has_weights=False
+    )
+    with pytest.raises(ValueError):
+        rime.codegen_emit_gather_row_ptx(
+            "sm_103a", io_dtype="bf16", kind="gather_dot", has_weights=False, out_dtype="bf16"
+        )
+    gsum_k = rime.codegen_emit_gather_row_ptx(
+        "sm_103a", io_dtype="bf16", kind="gather_sum", out_dtype="f32"
+    )
+    gemv_mx = rime.codegen_emit_splitk_gemv_ptx("sm_103a", 1, 256, 256, scale_mode="mxfp8")
+    gemv_nv = rime.codegen_emit_splitk_gemv_ptx("sm_103a", 1, 256, 256, scale_mode="nvfp4")
+    for gen in (ow_k, sk_k, kn17_k, gdot_k, gsum_k, gemv_mx, gemv_nv):
+        assert (
+            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
+            == gen["ptx_blake3"]
+        )
 
 
 def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:

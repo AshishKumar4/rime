@@ -435,8 +435,12 @@ impl Stage4RowsPlan {
                 spec,
                 tensor_scale_bits,
             } => {
-                if tensor_scale_bits.is_some() != matches!(spec.format, BlockQuantFormat::NvFp4) {
-                    return Err("BlockQuantize tensor_scale presence disagrees with format".into());
+                let needs_scalar =
+                    matches!(spec.format, BlockQuantFormat::NvFp4) && !spec.dynamic_tensor_scale;
+                if tensor_scale_bits.is_some() != needs_scalar {
+                    return Err(
+                        "BlockQuantize tensor_scale presence disagrees with format/dynamic_tensor_scale".into(),
+                    );
                 }
                 if let Some(bits) = tensor_scale_bits
                     && !f32::from_bits(*bits).is_finite()
@@ -482,9 +486,15 @@ impl Stage4RowsPlan {
                 validate_row_chain_ops(pre_ops, post_ops, *spec)
                     .map_err(|err| format!("RowChain op validation failed: {err:?}"))?;
             }
+            Self::GatherRow { spec } => {
+                if matches!(spec.kind, GatherRowKind::GatherDot)
+                    && spec.out_dtype != ReductionIoDType::F32
+                {
+                    return Err("GatherDot requires f32 out_dtype".into());
+                }
+            }
             Self::Swiglu { .. }
             | Self::MhcStreamMix { .. }
-            | Self::GatherRow { .. }
             | Self::ChunkedPrefixScan { .. } => {}
         }
         Ok(())
@@ -639,13 +649,22 @@ impl Stage4RowsPlan {
                     GatherRowKind::GatherSum => 0,
                     GatherRowKind::GatherDot => 1,
                 });
+                let default_out_dtype = match spec.kind {
+                    GatherRowKind::GatherDot => ReductionIoDType::F32,
+                    GatherRowKind::GatherSum => spec.io_dtype,
+                };
+                let has_explicit_out = spec.out_dtype != default_out_dtype;
                 let flags: u8 = u8::from(spec.has_weights)
                     | (u8::from(spec.has_initial) << 1)
-                    | (u8::from(spec.uses_pdl) << 2);
+                    | (u8::from(spec.uses_pdl) << 2)
+                    | (u8::from(has_explicit_out) << 3);
                 out.push(flags);
                 push_u32(&mut out, spec.routes);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+                if has_explicit_out {
+                    out.push(io_dtype_to_u8(spec.out_dtype));
+                }
             }
             Self::BlockQuantize {
                 spec,
@@ -657,12 +676,19 @@ impl Stage4RowsPlan {
                     BlockQuantFormat::MxFp8 => 0,
                     BlockQuantFormat::NvFp4 => 1,
                 });
+                let ext_flags: u8 = u8::from(spec.dual_orientation)
+                    | (u8::from(spec.tiled_scales_col) << 1)
+                    | (u8::from(spec.batched) << 2)
+                    | (u8::from(spec.has_live) << 3)
+                    | (u8::from(spec.dynamic_tensor_scale) << 4);
+                let has_ext = ext_flags != 0 || spec.rounded_to.is_some();
                 let flags: u8 = u8::from(spec.transpose)
                     | (u8::from(spec.tiled_scales) << 1)
                     | (u8::from(spec.fused_gated_swiglu) << 2)
                     | (u8::from(spec.keep_activation) << 3)
                     | (u8::from(spec.accurate) << 4)
-                    | (u8::from(spec.uses_pdl) << 5);
+                    | (u8::from(spec.uses_pdl) << 5)
+                    | (u8::from(has_ext) << 6);
                 out.push(flags);
                 push_u32(&mut out, spec.threads_per_block);
                 match tensor_scale_bits {
@@ -672,13 +698,22 @@ impl Stage4RowsPlan {
                     }
                     None => out.push(0),
                 }
+                if has_ext {
+                    out.push(ext_flags);
+                    out.push(match spec.rounded_to {
+                        None => 0,
+                        Some(rt) => io_dtype_to_u8(rt) + 1,
+                    });
+                }
             }
             Self::TopKMask { spec } => {
                 out.push(10);
                 out.push(io_dtype_to_u8(spec.io_dtype));
                 let flags: u8 = u8::from(spec.emit_indices)
                     | (u8::from(spec.emit_values) << 1)
-                    | (u8::from(spec.uses_pdl) << 2);
+                    | (u8::from(spec.uses_pdl) << 2)
+                    | (u8::from(spec.has_keep) << 3)
+                    | (u8::from(spec.mask_output) << 4);
                 out.push(flags);
                 push_u32(&mut out, spec.top_k);
                 push_u32(&mut out, spec.threads_per_block);
@@ -980,16 +1015,32 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown GatherRowKind {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 3) != 0 {
+                if (flags >> 4) != 0 {
                     return Err(XlaError::Wire(format!("unknown GatherRow flags {flags:#x}")));
                 }
                 let routes = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
+                let default_out_dtype = match kind {
+                    GatherRowKind::GatherDot => ReductionIoDType::F32,
+                    GatherRowKind::GatherSum => io_dtype,
+                };
+                let out_dtype = if (flags & (1 << 3)) != 0 {
+                    let dt = io_dtype_from_u8(cur.read_u8()?)?;
+                    if dt == default_out_dtype {
+                        return Err(XlaError::Wire(
+                            "non-canonical GatherRow explicit out_dtype == default".into(),
+                        ));
+                    }
+                    dt
+                } else {
+                    default_out_dtype
+                };
                 Self::GatherRow {
                     spec: GatherRowSpec {
                         target_sm,
                         io_dtype,
+                        out_dtype,
                         kind,
                         routes,
                         has_weights: (flags & 1) != 0,
@@ -1008,16 +1059,11 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown BlockQuantFormat {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 6) != 0 {
+                if (flags >> 7) != 0 {
                     return Err(XlaError::Wire(format!("unknown BlockQuantize flags {flags:#x}")));
                 }
                 let threads_per_block = cur.read_u32()?;
                 let has_tscale = cur.read_bool()?;
-                if has_tscale != matches!(format, BlockQuantFormat::NvFp4) {
-                    return Err(XlaError::Wire(
-                        "BlockQuantize tensor_scale presence disagrees with format".into(),
-                    ));
-                }
                 let tensor_scale_bits = if has_tscale {
                     let bits = cur.read_u32()?;
                     if !f32::from_bits(bits).is_finite() {
@@ -1029,6 +1075,33 @@ impl Stage4RowsPlan {
                 } else {
                     None
                 };
+                let (ext_flags, rounded_to) = if (flags & (1 << 6)) != 0 {
+                    let ef = cur.read_u8()?;
+                    if (ef >> 5) != 0 {
+                        return Err(XlaError::Wire(format!(
+                            "unknown BlockQuantize ext_flags {ef:#x}"
+                        )));
+                    }
+                    let rt = match cur.read_u8()? {
+                        0 => None,
+                        v => Some(io_dtype_from_u8(v - 1)?),
+                    };
+                    if ef == 0 && rt.is_none() {
+                        return Err(XlaError::Wire(
+                            "non-canonical empty BlockQuantize extension".into(),
+                        ));
+                    }
+                    (ef, rt)
+                } else {
+                    (0u8, None)
+                };
+                let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
+                let needs_scalar = matches!(format, BlockQuantFormat::NvFp4) && !dynamic_tensor_scale;
+                if has_tscale != needs_scalar {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize tensor_scale presence disagrees with format/dynamic_tensor_scale".into(),
+                    ));
+                }
                 Self::BlockQuantize {
                     spec: BlockQuantizeSpec {
                         target_sm,
@@ -1036,6 +1109,12 @@ impl Stage4RowsPlan {
                         format,
                         transpose: (flags & 1) != 0,
                         tiled_scales: (flags & (1 << 1)) != 0,
+                        dual_orientation: (ext_flags & 1) != 0,
+                        tiled_scales_col: (ext_flags & (1 << 1)) != 0,
+                        batched: (ext_flags & (1 << 2)) != 0,
+                        has_live: (ext_flags & (1 << 3)) != 0,
+                        rounded_to,
+                        dynamic_tensor_scale,
                         fused_gated_swiglu: (flags & (1 << 2)) != 0,
                         keep_activation: (flags & (1 << 3)) != 0,
                         accurate: (flags & (1 << 4)) != 0,
@@ -1048,7 +1127,7 @@ impl Stage4RowsPlan {
             10 => {
                 let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let flags = cur.read_u8()?;
-                if (flags >> 3) != 0 {
+                if (flags >> 5) != 0 {
                     return Err(XlaError::Wire(format!("unknown TopKMask flags {flags:#x}")));
                 }
                 let top_k = cur.read_u32()?;
@@ -1060,6 +1139,8 @@ impl Stage4RowsPlan {
                         top_k,
                         emit_indices: (flags & 1) != 0,
                         emit_values: (flags & (1 << 1)) != 0,
+                        has_keep: (flags & (1 << 3)) != 0,
+                        mask_output: (flags & (1 << 4)) != 0,
                         uses_pdl: (flags & (1 << 2)) != 0,
                         threads_per_block,
                     },
@@ -1438,9 +1519,25 @@ fn build_rows_plan(
                 "nvfp4" => BlockQuantFormat::NvFp4,
                 other => return Ok(Err(format!("unsupported block_quantize format {other:?}"))),
             };
-            let tensor_scale_bits = match format {
-                BlockQuantFormat::MxFp8 => None,
-                BlockQuantFormat::NvFp4 => Some(attrs.take_req_f32("tensor_scale")?.to_bits()),
+            let inferred_batched = req.operands.first().is_some_and(|t| t.dims.len() == 3);
+            let batched = attrs.take_bool("batched", inferred_batched)?;
+            let dual_orientation = attrs.take_bool("dual_orientation", false)?;
+            let tiled_scales = attrs.take_bool("tiled_scales", false)?;
+            let tiled_scales_col = attrs.take_bool("tiled_scales_col", false)?;
+            let has_live = attrs.take_bool("has_live", false)?;
+            let rounded_to = match attrs.take_str("rounded_to")? {
+                Some(s) => match parse_io_dtype_attr(s) {
+                    Ok(dt) => Some(dt),
+                    Err(msg) => return Ok(Err(msg)),
+                },
+                None => None,
+            };
+            let dynamic_tensor_scale = attrs.take_bool("dynamic_tensor_scale", false)?;
+            let tensor_scale_bits = match (format, dynamic_tensor_scale) {
+                (BlockQuantFormat::NvFp4, false) => {
+                    Some(attrs.take_req_f32("tensor_scale")?.to_bits())
+                }
+                _ => None,
             };
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
@@ -1448,7 +1545,13 @@ fn build_rows_plan(
                     io_dtype,
                     format,
                     transpose: attrs.take_bool("transpose", false)?,
-                    tiled_scales: attrs.take_bool("tiled_scales", false)?,
+                    tiled_scales,
+                    dual_orientation,
+                    tiled_scales_col,
+                    batched,
+                    has_live,
+                    rounded_to,
+                    dynamic_tensor_scale,
                     fused_gated_swiglu: attrs.take_bool("fused_gated_swiglu", false)?,
                     keep_activation: attrs.take_bool("keep_activation", false)?,
                     accurate: attrs.take_bool("accurate", false)?,
@@ -1478,12 +1581,32 @@ fn build_rows_plan(
                 "gather_dot" => GatherRowKind::GatherDot,
                 other => return Ok(Err(format!("unsupported gather_row kind {other:?}"))),
             };
+            let out_dtype = match attrs.take_str("output_dtype")? {
+                Some(s) => match parse_io_dtype_attr(s) {
+                    Ok(dt) => dt,
+                    Err(msg) => return Ok(Err(msg)),
+                },
+                None => {
+                    if matches!(kind, GatherRowKind::GatherSum) {
+                        req.results
+                            .first()
+                            .and_then(|r| wire_dtype_to_io_dtype(r.dtype))
+                            .unwrap_or(io_dtype)
+                    } else {
+                        ReductionIoDType::F32
+                    }
+                }
+            };
+            if matches!(kind, GatherRowKind::GatherDot) && out_dtype != ReductionIoDType::F32 {
+                return Ok(Err("gather_dot requires f32 output_dtype".into()));
+            }
             let routes = attrs.take_req_u32("routes")?;
             let hint = width_hint_from(&req.operands, 1, attrs.take_u32("row_width_hint", 0)?);
             Stage4RowsPlan::GatherRow {
                 spec: GatherRowSpec {
                     target_sm,
                     io_dtype,
+                    out_dtype,
                     kind,
                     routes,
                     has_weights: attrs.take_bool("has_weights", true)?,
@@ -1498,6 +1621,13 @@ fn build_rows_plan(
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for top_k_mask".into()));
             };
+            let has_keep = attrs.take_bool("has_keep", req.operands.len() == 2)?;
+            let mask_output = attrs.take_bool(
+                "mask_output",
+                req.results
+                    .first()
+                    .is_some_and(|r| r.dtype == crate::wire::Dtype::U8),
+            )?;
             Stage4RowsPlan::TopKMask {
                 spec: TopKMaskSpec {
                     target_sm,
@@ -1505,6 +1635,8 @@ fn build_rows_plan(
                     top_k: attrs.take_req_u32("top_k")?,
                     emit_indices: attrs.take_bool("emit_indices", false)?,
                     emit_values: attrs.take_bool("emit_values", false)?,
+                    has_keep,
+                    mask_output,
                     uses_pdl,
                     threads_per_block: threads,
                 },
@@ -2510,6 +2642,8 @@ mod tests {
                 top_k: 0,
                 emit_indices: false,
                 emit_values: false,
+                has_keep: false,
+                mask_output: false,
                 uses_pdl: false,
                 threads_per_block: 0,
             },
@@ -2576,6 +2710,8 @@ mod tests {
                 top_k: 16,
                 emit_indices: false,
                 emit_values: false,
+                has_keep: false,
+                mask_output: false,
                 uses_pdl: false,
                 threads_per_block: 0,
             },
@@ -2760,5 +2896,136 @@ mod tests {
         .unwrap()
         .ptx_text;
         assert_eq!(div_compiled.payload, CompiledKernelPayload::Ptx(expected_d_ptx));
+
+        // 5. Dual-orientation MXFP8 batched+live+rounded+tiled & radix Top-K keep+u8 wire round-trips.
+        let dual_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[4, 128, 128], false),
+                tensor(Dtype::S32, &[1], false),
+            ],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[4, 128, 128], false),
+                tensor(Dtype::U8, &[4, 1, 1, 512], false),
+                tensor(Dtype::F8E4M3Fn, &[4, 128, 128], false),
+                tensor(Dtype::U8, &[4, 1, 1, 512], false),
+            ],
+            attrs: vec![
+                ("format".into(), AttrValue::Str("mxfp8".into())),
+                ("dual_orientation".into(), AttrValue::Bool(true)),
+                ("tiled_scales".into(), AttrValue::Bool(true)),
+                ("tiled_scales_col".into(), AttrValue::Bool(true)),
+                ("has_live".into(), AttrValue::Bool(true)),
+                ("rounded_to".into(), AttrValue::Str("bf16".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(dual_plan) = plan_region(&dual_req).unwrap() else {
+            panic!("expected dual-orientation MXFP8 plan accepted");
+        };
+        let (dec_dual, smem_du, sms_du) = Stage4RowsPlan::decode(&dual_plan.backend_config).unwrap();
+        assert_eq!(dec_dual.encode(smem_du, sms_du).unwrap(), dual_plan.backend_config);
+
+        let radix_req = RegionPlanRequest {
+            composite_name: COMPOSITE_TOP_K_MASK.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F32, &[2, 2048], false),
+                tensor(Dtype::U8, &[2, 2048], false),
+            ],
+            results: vec![tensor(Dtype::U8, &[2, 2048], false)],
+            attrs: vec![
+                ("top_k".into(), AttrValue::I64(256)),
+                ("has_keep".into(), AttrValue::Bool(true)),
+                ("mask_output".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(radix_plan) = plan_region(&radix_req).unwrap() else {
+            panic!("expected radix top_k_mask plan accepted");
+        };
+        let (dec_rad, smem_rd, sms_rd) = Stage4RowsPlan::decode(&radix_plan.backend_config).unwrap();
+        assert_eq!(dec_rad.encode(smem_rd, sms_rd).unwrap(), radix_plan.backend_config);
+
+        // 6. v0.1.4 wire compatibility: GatherDot BF16 omits bit-3 trailer (implicit F32 out),
+        //    GatherSum BF16->F32 sets bit 3 + out_dtype trailer, BlockQuantize default omits ext.
+        let gdot_bytes = Stage4RowsPlan::GatherRow {
+            spec: GatherRowSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::F32,
+                kind: GatherRowKind::GatherDot,
+                routes: 8,
+                has_weights: false,
+                has_initial: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+                row_width_hint: 256,
+            },
+        }
+        .encode(232_448, 148)
+        .unwrap();
+        // Header (18) + tag(1) + io_dtype(1) + kind(1) + flags(1) + 3*u32(12) = 34 bytes (v0.1.4 exact).
+        assert_eq!(gdot_bytes.len(), 34);
+        assert_eq!(gdot_bytes[21] & (1 << 3), 0);
+        let (dec_gdot, _, _) = Stage4RowsPlan::decode(&gdot_bytes).unwrap();
+        assert_eq!(dec_gdot.encode(232_448, 148).unwrap(), gdot_bytes);
+
+        let gsum_f32_bytes = Stage4RowsPlan::GatherRow {
+            spec: GatherRowSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::F32,
+                kind: GatherRowKind::GatherSum,
+                routes: 8,
+                has_weights: true,
+                has_initial: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+                row_width_hint: 256,
+            },
+        }
+        .encode(232_448, 148)
+        .unwrap();
+        assert_eq!(gsum_f32_bytes.len(), 35);
+        let (dec_gsum_f32, _, _) = Stage4RowsPlan::decode(&gsum_f32_bytes).unwrap();
+        assert_eq!(dec_gsum_f32.encode(232_448, 148).unwrap(), gsum_f32_bytes);
+
+        let bq_v4_bytes = Stage4RowsPlan::BlockQuantize {
+            spec: BlockQuantizeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::MxFp8,
+                transpose: false,
+                tiled_scales: true,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+            },
+            tensor_scale_bits: None,
+        }
+        .encode(232_448, 148)
+        .unwrap();
+        // Header (18) + tag(1) + io_dtype(1) + fmt(1) + flags(1) + threads(4) + has_tscale(1) = 27 (v0.1.4 exact).
+        assert_eq!(bq_v4_bytes.len(), 27);
+        assert_eq!(bq_v4_bytes[21] & (1 << 6), 0);
+        let (dec_bq_v4, _, _) = Stage4RowsPlan::decode(&bq_v4_bytes).unwrap();
+        assert_eq!(dec_bq_v4.encode(232_448, 148).unwrap(), bq_v4_bytes);
+        // Non-canonical empty BlockQuantize extension trailer (bit 6 set with ext_flags=0, rounded=0) rejected.
+        let mut bad_bq_ext = bq_v4_bytes;
+        bad_bq_ext[21] |= 1 << 6;
+        bad_bq_ext.extend_from_slice(&[0u8, 0u8]);
+        assert!(Stage4RowsPlan::decode(&bad_bq_ext).is_err());
     }
 }

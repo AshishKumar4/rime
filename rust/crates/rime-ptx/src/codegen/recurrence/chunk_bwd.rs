@@ -640,24 +640,20 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         allowed_aliases.push(AliasRule { arg_index, ret_index: 1, required: false });
     }
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases,
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(dv / bv),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(dv / bv),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     // SMEM layout derived directly from the single Lean-proved `derive_chunk_bwd_smem_layout`.
     let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
@@ -1578,24 +1574,20 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: c, mul: 1 },
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: c, mul: 1 },
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     // SMEM layout derived directly from the single Lean-proved `derive_chunk_bwd_smem_layout`.
     let layout = derive_chunk_bwd_smem_layout(true, req.decay, req.delta_rule, c, dk, vq)?;

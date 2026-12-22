@@ -159,6 +159,15 @@ pub enum ParamVal {
         box_cols: u32,
         elem_bytes: u32,
     },
+    Tma3d {
+        buf: usize,
+        batches: u32,
+        rows: u32,
+        cols: u32,
+        box_rows: u32,
+        box_cols: u32,
+        elem_bytes: u32,
+    },
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -223,6 +232,7 @@ pub struct EvalResult {
 #[derive(Debug, Clone, Copy)]
 struct Tma2dDesc {
     buf: usize,
+    batches: u32,
     rows: u32,
     cols: u32,
     box_rows: u32,
@@ -550,6 +560,19 @@ impl Smem {
         }
     }
 
+    fn atomic_add_u32(&mut self, addr: u32, delta: u32) -> u32 {
+        let off = self.check_off(addr, 4);
+        let cur = u32::from_le_bytes([
+            self.bytes[off],
+            self.bytes[off + 1],
+            self.bytes[off + 2],
+            self.bytes[off + 3],
+        ]);
+        let next = cur.wrapping_add(delta);
+        self.bytes[off..off + 4].copy_from_slice(&next.to_le_bytes());
+        cur
+    }
+
     fn warp_barrier(&mut self, warp: usize) {
         for (w, rs) in self.writer.iter_mut().zip(self.readers.iter_mut()) {
             if let Some(writer_tid) = *w
@@ -648,6 +671,31 @@ fn run_ptx_grid_3d_with_opts(
                     handle,
                     Tma2dDesc {
                         buf,
+                        batches: 1,
+                        rows,
+                        cols,
+                        box_rows,
+                        box_cols,
+                        elem_bytes,
+                    },
+                );
+                handle
+            }
+            ParamVal::Tma3d {
+                buf,
+                batches,
+                rows,
+                cols,
+                box_rows,
+                box_cols,
+                elem_bytes,
+            } => {
+                let handle = TMA_BASE + (idx as u64) * 64;
+                tma_maps.insert(
+                    handle,
+                    Tma2dDesc {
+                        buf,
+                        batches,
                         rows,
                         cols,
                         box_rows,
@@ -715,6 +763,7 @@ fn run_ptx_grid_3d_with_opts(
                         if inst.op == "bar.sync"
                             || inst.op == "bar.warp.sync"
                             || inst.op.starts_with("shfl.sync.")
+                            || inst.op == "vote.sync.ballot.b32"
                             || inst.op.starts_with("ldmatrix.sync.")
                             || inst.op.starts_with("mma.sync.")
                             || inst.op.starts_with("setmaxnreg.")
@@ -956,6 +1005,25 @@ fn run_ptx_grid_3d_with_opts(
                                     states[lo + lane].pc += 1;
                                 }
                                 warp_resolved = true;
+                            } else if inst.op == "vote.sync.ballot.b32" {
+                                let mut mask = 0u32;
+                                for lane in 0..32 {
+                                    let p = states[lo + lane].get(
+                                        &inst.args[1],
+                                        (lo + lane) as u32,
+                                        cx,
+                                        cy,
+                                        grid[0],
+                                    ) != 0;
+                                    if p {
+                                        mask |= 1u32 << lane;
+                                    }
+                                }
+                                for lane in 0..32 {
+                                    states[lo + lane].set(&inst.args[0], mask as u64);
+                                    states[lo + lane].pc += 1;
+                                }
+                                warp_resolved = true;
                             } else if inst.op == "shfl.sync.bfly.b32"
                                 || inst.op == "shfl.sync.up.b32"
                                 || inst.op == "shfl.sync.down.b32"
@@ -1189,10 +1257,14 @@ fn read_smem_mma_tile(
     let sbo = (((desc >> 32) & 0x3FFF) << 4) as usize;
     let swiz = (desc >> 62) & 0x3;
     let use_core_matrix = tma_maps.is_empty() && swiz == 0 && lbo > 0 && sbo > 0;
-    let row_stride = tma_maps
-        .values()
-        .next()
-        .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize);
+    let row_stride = if swiz != 0 && sbo >= 128 {
+        sbo / 8
+    } else {
+        tma_maps
+            .values()
+            .next()
+            .map_or(128usize, |d| (d.box_cols * d.elem_bytes) as usize)
+    };
     for r in 0..rows {
         for k in 0..16 {
             let addr = if use_core_matrix {
@@ -1201,6 +1273,12 @@ fn read_smem_mma_tile(
                 } else {
                     base + (r / 8) * sbo + (k / 8) * lbo + (r % 8) * 16 + (k % 8) * 2
                 }
+            } else if mn_major {
+                let atom_bytes = (sbo / 8).max(16);
+                let byte_c = r * 2;
+                let atom_idx = byte_c / atom_bytes;
+                let in_atom = byte_c % atom_bytes;
+                base + atom_idx * lbo + k * atom_bytes + in_atom
             } else {
                 base + r * row_stride + k * 2
             };
@@ -1282,7 +1360,10 @@ fn exec_scalar(
             mb.pending_arrivals -= 1;
             mb.maybe_complete(smem);
         }
-        _ if op.starts_with("cp.async.bulk.tensor.2d.") => {
+        _ if op.starts_with("cp.async.bulk.tensor.2d.")
+            || op.starts_with("cp.async.bulk.tensor.3d.") =>
+        {
+            let is_3d = op.starts_with("cp.async.bulk.tensor.3d.");
             let dst = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
             let inner = strip_brackets(&a[1]);
             let parts = split_top_level_args(inner);
@@ -1290,6 +1371,11 @@ fn exec_scalar(
             let coords = strip_braces(&parts[1]);
             let k_coord = st.get(&coords[0], t, cx, cy, nx) as u32;
             let row_coord = st.get(&coords[1], t, cx, cy, nx) as u32;
+            let batch_coord = if is_3d {
+                st.get(&coords[2], t, cx, cy, nx) as u32
+            } else {
+                0
+            };
             let bar = eval_mem_addr(&a[2], st, t, cx, cy, nx) as u32;
             let desc = *tma_maps
                 .get(&tmap_handle)
@@ -1299,15 +1385,18 @@ fn exec_scalar(
             let total_bytes = (desc.box_rows as usize) * box_row_bytes;
             let mut tile = vec![0u8; total_bytes];
             let g_base = gmem.addr_of(desc.buf);
-            for r in 0..(desc.box_rows as usize) {
-                let gr = (row_coord as usize) + r;
-                if gr < (desc.rows as usize) {
-                    for c in 0..(desc.box_cols as usize) {
-                        let gc = (k_coord as usize) + c;
-                        if gc < (desc.cols as usize) {
-                            let off = (gr * (desc.cols as usize) + gc) * eb;
-                            let bytes = gmem.read(g_base + off as u64, eb);
-                            tile[r * box_row_bytes + c * eb..][..eb].copy_from_slice(bytes);
+            if batch_coord < desc.batches {
+                let batch_off = (batch_coord as usize) * (desc.rows as usize) * (desc.cols as usize);
+                for r in 0..(desc.box_rows as usize) {
+                    let gr = (row_coord as usize) + r;
+                    if gr < (desc.rows as usize) {
+                        for c in 0..(desc.box_cols as usize) {
+                            let gc = (k_coord as usize) + c;
+                            if gc < (desc.cols as usize) {
+                                let off = (batch_off + gr * (desc.cols as usize) + gc) * eb;
+                                let bytes = gmem.read(g_base + off as u64, eb);
+                                tile[r * box_row_bytes + c * eb..][..eb].copy_from_slice(bytes);
+                            }
                         }
                     }
                 }
@@ -1364,6 +1453,8 @@ fn exec_scalar(
                 let decode_scale = |byte: u8| -> f32 {
                     if is_ue8m0 {
                         if byte == 0xFF { f32::NAN } else { f32::from_bits((byte as u32) << 23) }
+                    } else if (byte & 0x7F) == 0x7F {
+                        f32::NAN
                     } else {
                         let exp = (byte >> 3) & 0xF;
                         let man = byte & 0x7;
@@ -1762,6 +1853,21 @@ fn exec_scalar(
         "rcp.approx.ftz.f32" => st.set_f32(&a[0], 1.0f32 / st.get_f32(&a[1], t, cx, cy, nx)),
         "ex2.approx.f32" | "ex2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).exp2()),
         "lg2.approx.f32" | "lg2.approx.ftz.f32" => st.set_f32(&a[0], st.get_f32(&a[1], t, cx, cy, nx).log2()),
+        "atom.shared.add.u32" => {
+            let addr = eval_mem_addr(&a[1], st, t, cx, cy, nx) as u32;
+            let delta = st.get(&a[2], t, cx, cy, nx) as u32;
+            let old = smem.atomic_add_u32(addr, delta);
+            st.set(&a[0], old as u64);
+        }
+        "popc.b32" => {
+            let x = st.get(&a[1], t, cx, cy, nx) as u32;
+            st.set(&a[0], x.count_ones() as u64);
+        }
+        "shr.u64" => {
+            let x = st.get(&a[1], t, cx, cy, nx);
+            let y = st.get(&a[2], t, cx, cy, nx) as u32;
+            st.set(&a[0], x.wrapping_shr(y));
+        }
         "red.global.add.f32" => {
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let delta = st.get_f32(&a[1], t, cx, cy, nx);

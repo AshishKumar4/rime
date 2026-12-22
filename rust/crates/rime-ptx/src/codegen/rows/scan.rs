@@ -19,23 +19,28 @@ use crate::codegen::rows::primitives::{
 };
 use crate::codegen::tma::BufferDType;
 
-/// Emits high-occupancy streaming Top-K logit masking kernel (`[R, V] -> masked[R, V]` with
-/// non-top-K set to `-inf`, plus optional `indices[R, K]` and `values[R, K]`).
+/// Emits high-occupancy Top-K selection kernel (`[R, V] -> masked[R, V]`):
+/// - Mask-only (`!emit_indices && !emit_values`): `O(V)` 3-pass 11/11/10-bit SMEM radix-select
+///   histogram + warp-ballot lowest-index tie cutoff (4 streaming passes for ANY `K`, including
+///   `K = 2048` at `V = 131072`).
+/// - Sorted outputs (`emit_indices || emit_values`): deterministic descending `O(V * K)` frontier.
 ///
-/// Uses deterministic lowest-index tie breaking across warp/block argmax extraction and a single
-/// scalar threshold pre-filter on Pass 2 (`x >= min_top_k_val`) so 99.99% of vocabulary entries
-/// skip the `K`-element membership check completely while ties remain 100% exact.
+/// Supports optional `U8 [R, V]` eligibility mask (`has_keep`) and direct `U8 [R, V]` 0/1 mask
+/// output (`mask_output`).
 pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, RowSpecError> {
     let facts = RowHardwareFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
     emit_top_k_mask_ptx_with_facts(spec, facts)
 }
 
-/// Emits high-occupancy streaming Top-K logit masking kernel using caller-supplied hardware facts.
+/// Emits high-occupancy Top-K logit/mask kernel using caller-supplied hardware facts.
 pub fn emit_top_k_mask_ptx_with_facts(
     spec: TopKMaskSpec,
     facts: RowHardwareFacts,
 ) -> Result<GeneratedKernel, RowSpecError> {
     let plan = validate_top_k_mask_spec(spec, facts)?;
+    if !spec.emit_indices && !spec.emit_values {
+        return emit_top_k_mask_radix_ptx(spec, plan);
+    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
@@ -46,8 +51,10 @@ pub fn emit_top_k_mask_ptx_with_facts(
     let frontier_off = warp_idx_off + warps * 4;
 
     let kernel_name = format!(
-        "rime_rows_topk_mask_k{top_k}_{}{}{}{}_{}",
+        "rime_rows_topk_mask_k{top_k}_{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
+        if spec.has_keep { "_keep" } else { "" },
+        if spec.mask_output { "_u8" } else { "" },
         if spec.emit_indices { "_idx" } else { "" },
         if spec.emit_values { "_val" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
@@ -55,29 +62,43 @@ pub fn emit_top_k_mask_ptx_with_facts(
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let u8_mask = dtype_bit(BufferDType::U8);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
     let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_v = DimConstraint::EqArgDim { arg: 0, dim: 1 };
 
-    let mut params = vec![
-        PtxParam { name: "p_logits".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_masked".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ];
-    let arg_specs = vec![FormalBufferSpec {
+    let mut params = vec![PtxParam { name: "p_logits".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
+    let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: io_mask,
         rank: Some(2),
         dims: [d_any, DimConstraint::AtLeast(top_k), d_any, d_any],
         same_dtype_as_arg: None,
     }];
+    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
+    let mut scalar_rules = vec![ScalarParamRule::Any];
+
+    if spec.has_keep {
+        params.push(PtxParam { name: "p_keep".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(1));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: u8_mask,
+            rank: Some(2),
+            dims: [eq_r, eq_v, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+
+    params.push(PtxParam { name: "p_masked".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    param_roles.push(FormalParamRole::DeviceRet(0));
+    scalar_rules.push(ScalarParamRule::Any);
     let mut ret_specs = vec![FormalBufferSpec {
-        dtype_mask: io_mask,
+        dtype_mask: if spec.mask_output { u8_mask } else { io_mask },
         rank: Some(2),
         dims: [eq_r, eq_v, d_any, d_any],
-        same_dtype_as_arg: Some(0),
+        same_dtype_as_arg: if spec.mask_output { None } else { Some(0) },
     }];
-    let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)];
-    let mut scalar_rules = vec![ScalarParamRule::Any, ScalarParamRule::Any];
 
     if spec.emit_indices {
         params.push(PtxParam { name: "p_indices".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -109,24 +130,20 @@ pub fn emit_top_k_mask_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 4 high-occupancy streaming Top-K logit mask kernel".into());
@@ -135,6 +152,10 @@ pub fn emit_top_k_mask_ptx_with_facts(
     }
     body.push("ld.param.u64 %rd_in, [p_logits];".into());
     body.push("cvta.to.global.u64 %rd_in, %rd_in;".into());
+    if spec.has_keep {
+        body.push("ld.param.u64 %rd_keep, [p_keep];".into());
+        body.push("cvta.to.global.u64 %rd_keep, %rd_keep;".into());
+    }
     body.push("ld.param.u64 %rd_out, [p_masked];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
     if spec.emit_indices {
@@ -161,7 +182,14 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
     body.push(format!("mul.lo.u64 %rd_row_b, %rd_row_el, {eb};"));
     body.push("add.u64 %rd_in_row, %rd_in, %rd_row_b;".into());
-    body.push("add.u64 %rd_out_row, %rd_out, %rd_row_b;".into());
+    if spec.has_keep {
+        body.push("add.u64 %rd_keep_row, %rd_keep, %rd_row_el;".into());
+    }
+    if spec.mask_output {
+        body.push("add.u64 %rd_out_row, %rd_out, %rd_row_el;".into());
+    } else {
+        body.push("add.u64 %rd_out_row, %rd_out, %rd_row_b;".into());
+    }
 
     body.push("mov.u64 %rd_smem, smem_row;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -170,8 +198,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push(format!("add.u32 %r_fr_base, %r_smem_base, {frontier_off};"));
 
     // Pass 1: O(V*K) exact streaming top-K using deterministic IEEE-754 order-preserving `u32`
-    // keys (NaN > +inf > finite > -inf, -0.0 == +0.0, lowest-index tie break) + previous-winner
-    // `(prev_key, prev_idx)` frontier (zero O(K) inner rescan, zero K-sized SMEM table).
+    // keys (NaN > +inf > finite > -inf > forbidden(0), -0.0 == +0.0, lowest-index tie break).
     body.push("mov.u32 %r_prev_key, 0xffffffff;".into());
     body.push("mov.u32 %r_prev_idx, 0xffffffff;".into());
     body.push("mov.u32 %r_k, 0;".into());
@@ -185,12 +212,15 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push("L_SCAN:".into());
     body.push("setp.ge.u32 %p_cdone, %r_c, %r_cols;".into());
     body.push("@%p_cdone bra L_SCAN_END;".into());
+    if spec.has_keep {
+        body.push("cvt.u64.u32 %rd_off, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_off;".into());
+        body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
+        body.push("@!%p_keep bra L_SCAN_NEXT;".into());
+    }
     body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb};"));
     body.push("add.u64 %rd_ptr, %rd_in_row, %rd_off;".into());
     emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
     emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
-    // When `k > 0`, retain only elements strictly after `(prev_key, prev_idx)` in descending order:
-    // `(key < prev_key) || (key == prev_key && c > prev_idx)`.
     body.push("@!%p_has_prev bra L_ELIG_OK;".into());
     body.push("setp.lt.u32 %p_elig, %r_key, %r_prev_key;".into());
     body.push("setp.eq.u32 %p_eq, %r_key, %r_prev_key;".into());
@@ -248,10 +278,13 @@ pub fn emit_top_k_mask_ptx_with_facts(
         body.push("st.global.u32 [%rd_ptr], %r_best;".into());
     }
     if spec.emit_values {
-        // Reload original value from `p_logits[row, best]` so `NaN`/`-0.0` bits stay verbatim.
+        body.push("mov.f32 %f_v, 0fff800000;".into());
+        body.push("setp.eq.u32 %p_gt, %r_best, 0xffffffff;".into());
+        body.push("@%p_gt bra L_VAL_PAD;".into());
         body.push(format!("mul.wide.u32 %rd_off, %r_best, {eb};"));
         body.push("add.u64 %rd_ptr, %rd_in_row, %rd_off;".into());
         emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+        body.push("L_VAL_PAD:".into());
         body.push(format!("mul.wide.u32 %rd_off, %r_row, {top_k};"));
         body.push("cvt.u64.u32 %rd_ptr, %r_k;".into());
         body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
@@ -266,8 +299,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push("add.u32 %r_k, %r_k, 1;".into());
     body.push("bra L_K;".into());
 
-    // Pass 2: O(V) exact total-order mask using the K-th winner `(prev_key, prev_idx)`:
-    // element `(key, c)` is in Top-K iff `(key > prev_key) || (key == prev_key && c <= prev_idx)`.
+    // Pass 2: O(V) exact total-order mask using the K-th winner `(prev_key, prev_idx)`.
     body.push("L_K_DONE:".into());
     body.push("mov.u32 %r_c, %r_tid;".into());
     body.push("L_MASK:".into());
@@ -276,15 +308,34 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb};"));
     body.push("add.u64 %rd_ptr, %rd_in_row, %rd_off;".into());
     emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-    emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+    if spec.has_keep {
+        body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_koff;".into());
+        body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
+        body.push("mov.u32 %r_key, 0; @!%p_keep bra L_MKEY_RDY;".into());
+        emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+        body.push("L_MKEY_RDY:".into());
+    } else {
+        emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+    }
     body.push("setp.gt.u32 %p_gt, %r_key, %r_prev_key;".into());
     body.push("setp.eq.u32 %p_eq, %r_key, %r_prev_key;".into());
     body.push("setp.le.u32 %p_lti, %r_c, %r_prev_idx;".into());
     body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
     body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
-    body.push("selp.f32 %f_out, %f_v, 0fff800000, %p_gt;".into());
-    body.push("add.u64 %rd_ptr, %rd_out_row, %rd_off;".into());
-    emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_out", spec.io_dtype);
+    body.push("setp.eq.u32 %p_eq, %r_prev_idx, 0xffffffff;".into());
+    body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
+    if spec.has_keep {
+        body.push("and.pred %p_gt, %p_gt, %p_keep;".into());
+    }
+    if spec.mask_output {
+        body.push("selp.u32 %r_mbyte, 1, 0, %p_gt;".into());
+        body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_out_row, %rd_koff;".into());
+        body.push("st.global.u8 [%rd_ptr], %r_mbyte;".into());
+    } else {
+        body.push("selp.f32 %f_out, %f_v, 0fff800000, %p_gt;".into());
+        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_off;".into());
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_out", spec.io_dtype);
+    }
     body.push(format!("add.u32 %r_c, %r_c, {threads};"));
     body.push("bra L_MASK;".into());
 
@@ -300,7 +351,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_lane0", "%p_t0", "%p_kdone", "%p_has_prev", "%p_cdone", "%p_elig",
-                "%p_gt", "%p_eq", "%p_lti", "%p_ok_nan", "%p_ok_sign",
+                "%p_gt", "%p_eq", "%p_lti", "%p_ok_nan", "%p_ok_sign", "%p_keep",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
@@ -312,14 +363,342 @@ pub fn emit_top_k_mask_ptx_with_facts(
                 "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base",
                 "%r_wkey_base", "%r_widx_base", "%r_fr_base", "%r_k", "%r_prev_key", "%r_prev_idx",
                 "%r_key", "%r_best_key", "%r_best", "%r_peer_key", "%r_peer", "%r_c", "%r_soff",
-                "%r_saddr", "%r_cvt", "%r_ok_pos", "%r_ok_neg",
+                "%r_saddr", "%r_cvt", "%r_ok_pos", "%r_ok_neg", "%r_kv", "%r_mbyte",
             ],
         ),
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_in", "%rd_out", "%rd_idx", "%rd_val", "%rd_smem", "%rd_row_el", "%rd_row_b",
-                "%rd_in_row", "%rd_out_row", "%rd_off", "%rd_ptr",
+                "%rd_in", "%rd_keep", "%rd_out", "%rd_idx", "%rd_val", "%rd_smem", "%rd_row_el",
+                "%rd_row_b", "%rd_in_row", "%rd_keep_row", "%rd_out_row", "%rd_off", "%rd_koff",
+                "%rd_ptr",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::F32, &["%f_v", "%f_out", "%f_ok_c"]),
+    ];
+
+    finalize_row_kernel(
+        spec.target_sm,
+        spec.io_dtype,
+        plan.total_smem_bytes,
+        plan.threads_per_block,
+        plan.min_cta_per_sm,
+        spec.uses_pdl,
+        kernel_name,
+        params,
+        Some("smem_row".into()),
+        reg_decls,
+        body,
+        formal_abi,
+    )
+}
+
+/// Emits `O(V)` 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot lowest-index tie cutoff
+/// (4 streaming passes for ANY `K` from `1` to `V`, including `K = 2048` at `V = 131072`).
+fn emit_top_k_mask_radix_ptx(
+    spec: TopKMaskSpec,
+    plan: crate::codegen::rows::plan::RowLaunchPlan,
+) -> Result<GeneratedKernel, RowSpecError> {
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let eb = spec.io_dtype.element_bytes();
+    let threads = plan.threads_per_block;
+    let warps = plan.warps_per_block;
+    let top_k = spec.top_k;
+    let hist_off = plan.reduce_scratch_bytes;
+    let warp_off = hist_off + 8192;
+    let state_off = warp_off + 128;
+
+    let kernel_name = format!(
+        "rime_rows_topk_radix_k{top_k}_{}{}{}{}_{}",
+        spec.io_dtype.tag(),
+        if spec.has_keep { "_keep" } else { "" },
+        if spec.mask_output { "_u8" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
+
+    let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let u8_mask = dtype_bit(BufferDType::U8);
+    let d_any = DimConstraint::AnyPos;
+    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let eq_v = DimConstraint::EqArgDim { arg: 0, dim: 1 };
+
+    let mut params = vec![PtxParam { name: "p_logits".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
+    let mut arg_specs = vec![FormalBufferSpec {
+        dtype_mask: io_mask,
+        rank: Some(2),
+        dims: [d_any, DimConstraint::AtLeast(top_k), d_any, d_any],
+        same_dtype_as_arg: None,
+    }];
+    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
+    let mut scalar_rules = vec![ScalarParamRule::Any];
+
+    if spec.has_keep {
+        params.push(PtxParam { name: "p_keep".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(1));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: u8_mask,
+            rank: Some(2),
+            dims: [eq_r, eq_v, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+
+    params.push(PtxParam { name: "p_masked".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    param_roles.extend([
+        FormalParamRole::DeviceRet(0),
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+    ]);
+    scalar_rules.extend([
+        ScalarParamRule::Any,
+        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+    ]);
+    let ret_specs = vec![FormalBufferSpec {
+        dtype_mask: if spec.mask_output { u8_mask } else { io_mask },
+        rank: Some(2),
+        dims: [eq_r, eq_v, d_any, d_any],
+        same_dtype_as_arg: if spec.mask_output { None } else { Some(0) },
+    }];
+
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
+
+    let mut body = Vec::with_capacity(420);
+    body.push("// Stage 4 O(V) 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot tie cutoff".into());
+    if spec.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    body.push("ld.param.u64 %rd_in, [p_logits]; cvta.to.global.u64 %rd_in, %rd_in;".into());
+    if spec.has_keep {
+        body.push("ld.param.u64 %rd_keep, [p_keep]; cvta.to.global.u64 %rd_keep, %rd_keep;".into());
+    }
+    body.push("ld.param.u64 %rd_out, [p_masked]; cvta.to.global.u64 %rd_out, %rd_out;".into());
+    body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
+    body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
+    body.push(format!("setp.lt.u32 %p_oob, %r_cols, {top_k}; @%p_oob bra L_exit;"));
+    body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+    body.push("setp.eq.u32 %p_w0, %r_warp, 0; setp.eq.u32 %p_lane0, %r_lane, 0; setp.eq.u32 %p_t0, %r_tid, 0;".into());
+
+    body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
+    body.push(format!("mul.lo.u64 %rd_row_b, %rd_row_el, {eb};"));
+    body.push("add.u64 %rd_in_row, %rd_in, %rd_row_b;".into());
+    if spec.has_keep {
+        body.push("add.u64 %rd_keep_row, %rd_keep, %rd_row_el;".into());
+    }
+    if spec.mask_output {
+        body.push("add.u64 %rd_out_row, %rd_out, %rd_row_el;".into());
+    } else {
+        body.push("add.u64 %rd_out_row, %rd_out, %rd_row_b;".into());
+    }
+
+    body.push("mov.u64 %rd_smem, smem_row; cvt.u32.u64 %r_smem_base, %rd_smem;".into());
+    body.push(format!("add.u32 %r_hist_base, %r_smem_base, {hist_off};"));
+    body.push(format!("add.u32 %r_warp_base, %r_smem_base, {warp_off};"));
+    body.push(format!("add.u32 %r_state_base, %r_smem_base, {state_off};"));
+
+    body.push("mov.u32 %r_prefix, 0;".into());
+    body.push(format!("mov.u32 %r_rem_k, {top_k};"));
+
+    // Passes 0, 1, 2: 11-bit (bits 31..21), 11-bit (bits 20..10), 10-bit (bits 9..0).
+    let passes: [(u32, u32, u32, u32); 3] = [
+        (21, 2048, 0x7FF, 0x0000_0000),
+        (10, 2048, 0x7FF, 0xFFE0_0000),
+        (0, 1024, 0x3FF, 0xFFFF_FC00),
+    ];
+    for (p, (shift, nbins, bin_mask, prefix_mask)) in passes.into_iter().enumerate() {
+        let per_lane = nbins / 32;
+        // Zero histogram bins in SMEM.
+        body.push("mov.u32 %r_i, %r_tid;".into());
+        body.push(format!("L_Z{p}: setp.ge.u32 %p_done, %r_i, {nbins}; @%p_done bra L_ZE{p};"));
+        body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+        body.push("st.shared.u32 [%r_saddr], 0;".into());
+        body.push(format!("add.u32 %r_i, %r_i, {threads}; bra L_Z{p}; L_ZE{p}: bar.sync 0;"));
+
+        // Stream row once and atomically bin matching keys.
+        body.push("mov.u32 %r_c, %r_tid;".into());
+        body.push(format!("L_H{p}: setp.ge.u32 %p_done, %r_c, %r_cols; @%p_done bra L_HE{p};"));
+        if spec.has_keep {
+            body.push("cvt.u64.u32 %rd_off, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_off;".into());
+            body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
+            body.push(format!("mov.u32 %r_key, 0; @!%p_keep bra L_HK{p};"));
+        }
+        body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb}; add.u64 %rd_ptr, %rd_in_row, %rd_off;"));
+        emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+        emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+        if spec.has_keep {
+            body.push(format!("L_HK{p}:"));
+        }
+        if p > 0 {
+            body.push(format!("and.b32 %r_tmp, %r_key, 0x{prefix_mask:08x};"));
+            body.push(format!("setp.eq.u32 %p_match, %r_tmp, %r_prefix; @!%p_match bra L_HN{p};"));
+        }
+        if shift > 0 {
+            body.push(format!("shr.u32 %r_bin, %r_key, {shift};"));
+        } else {
+            body.push("mov.u32 %r_bin, %r_key;".into());
+        }
+        if p > 0 {
+            body.push(format!("and.b32 %r_bin, %r_bin, 0x{bin_mask:x};"));
+        }
+        body.push("shl.b32 %r_soff, %r_bin, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+        body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], 1;".into());
+        body.push(format!("L_HN{p}: add.u32 %r_c, %r_c, {threads}; bra L_H{p}; L_HE{p}: bar.sync 0;"));
+
+        // Warp 0 parallel descending suffix scan across 32 lanes (64 or 32 bins/lane).
+        body.push(format!("@!%p_w0 bra L_S{p}_DONE;"));
+        body.push(format!("mul.lo.u32 %r_seg_hi, %r_lane, {per_lane};"));
+        body.push(format!("sub.u32 %r_seg_hi, {}, %r_seg_hi;", nbins - 1));
+        body.push("mov.u32 %r_cnt, 0; mov.u32 %r_j, 0;".into());
+        body.push(format!("L_SC{p}: setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_SCE{p};"));
+        body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+        body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+        body.push(format!("add.u32 %r_j, %r_j, 1; bra L_SC{p}; L_SCE{p}:"));
+
+        // Warp inclusive prefix sum of `%r_cnt` via `shfl.sync.up.b32`.
+        body.push("mov.u32 %r_incl, %r_cnt;".into());
+        for delta in [1u32, 2, 4, 8, 16] {
+            body.push("mov.b32 %b_shfl_in, %r_incl;".into());
+            body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
+            body.push("mov.b32 %r_peer, %b_shfl_out;".into());
+            body.push(format!("setp.ge.u32 %p_up, %r_lane, {delta};"));
+            body.push("add.u32 %r_tmp, %r_incl, %r_peer; selp.u32 %r_incl, %r_tmp, %r_incl, %p_up;".into());
+        }
+        body.push("sub.u32 %r_excl, %r_incl, %r_cnt;".into());
+        // Unique winning lane satisfies `excl < rem_k && rem_k <= incl`.
+        body.push("setp.lt.u32 %p_lo, %r_excl, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_incl;".into());
+        body.push(format!("and.pred %p_win, %p_lo, %p_hi; @!%p_win bra L_S{p}_DONE;"));
+        body.push("mov.u32 %r_acc, %r_excl; mov.u32 %r_j, 0;".into());
+        body.push(format!("L_SW{p}: setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_S{p}_DONE;"));
+        body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+        body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_next_acc, %r_acc, %r_hv;".into());
+        body.push(format!("setp.ge.u32 %p_hit, %r_next_acc, %r_rem_k; @!%p_hit bra L_SWN{p};"));
+        body.push("sub.u32 %r_new_rem, %r_rem_k, %r_acc;".into());
+        if shift > 0 {
+            body.push(format!("shl.b32 %r_b, %r_b, {shift};"));
+        }
+        body.push("or.b32 %r_new_pre, %r_prefix, %r_b;".into());
+        body.push("st.shared.u32 [%r_state_base], %r_new_pre; st.shared.u32 [%r_state_base + 4], %r_new_rem;".into());
+        body.push(format!("bra L_S{p}_DONE;"));
+        body.push(format!("L_SWN{p}: mov.u32 %r_acc, %r_next_acc; add.u32 %r_j, %r_j, 1; bra L_SW{p};"));
+        body.push(format!("L_S{p}_DONE: bar.sync 0;"));
+        body.push("ld.shared.u32 %r_prefix, [%r_state_base]; ld.shared.u32 %r_rem_k, [%r_state_base + 4];".into());
+    }
+
+    // Pass 4: Contiguous CTA chunks + warp-ballot tie prefix for exact lowest-index tie cutoff.
+    body.push("mov.u32 %r_run_ties, 0; mov.u32 %r_cbase, 0;".into());
+    body.push("L_P4:".into());
+    body.push("setp.ge.u32 %p_done, %r_cbase, %r_cols; @%p_done bra L_exit;".into());
+    body.push("add.u32 %r_c, %r_cbase, %r_tid; setp.lt.u32 %p_in, %r_c, %r_cols;".into());
+    body.push("setp.ne.u32 %p_keep, %r_tid, %r_tid;".into()); // false
+    body.push("setp.ne.u32 %p_above, %r_tid, %r_tid;".into()); // false
+    body.push("setp.ne.u32 %p_tie, %r_tid, %r_tid;".into()); // false
+    body.push("@!%p_in bra L_P4_BALLOT;".into());
+    body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb}; add.u64 %rd_ptr, %rd_in_row, %rd_off;"));
+    emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+    if spec.has_keep {
+        body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_koff;".into());
+        body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
+        body.push("@!%p_keep bra L_P4_BALLOT;".into());
+    } else {
+        body.push("setp.eq.u32 %p_keep, %r_tid, %r_tid;".into()); // true
+    }
+    emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+    body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
+    body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
+
+    body.push("L_P4_BALLOT:".into());
+    body.push("vote.sync.ballot.b32 %r_bmask, %p_tie, 0xffffffff;".into());
+    body.push("popc.b32 %r_wcnt, %r_bmask;".into());
+    body.push("shl.b32 %r_lmask, 1, %r_lane; sub.u32 %r_lmask, %r_lmask, 1;".into());
+    body.push("and.b32 %r_lmask, %r_bmask, %r_lmask; popc.b32 %r_lrank, %r_lmask;".into());
+    body.push("@!%p_lane0 bra L_P4_WSTORE;".into());
+    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_warp_base, %r_soff;".into());
+    body.push("st.shared.u32 [%r_saddr], %r_wcnt;".into());
+    body.push("L_P4_WSTORE: bar.sync 0;".into());
+    body.push("@!%p_t0 bra L_P4_WSCAN;".into());
+    body.push("mov.u32 %r_acc, 0;".into());
+    for w in 0..warps {
+        let woff = w * 4;
+        body.push(format!("ld.shared.u32 %r_hv, [%r_warp_base + {woff}];"));
+        body.push(format!("st.shared.u32 [%r_warp_base + {woff}], %r_acc;"));
+        body.push("add.u32 %r_acc, %r_acc, %r_hv;".into());
+    }
+    body.push("st.shared.u32 [%r_state_base + 8], %r_acc;".into());
+    body.push("L_P4_WSCAN: bar.sync 0;".into());
+    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_warp_base, %r_soff;".into());
+    body.push("ld.shared.u32 %r_wpre, [%r_saddr]; ld.shared.u32 %r_cties, [%r_state_base + 8];".into());
+
+    body.push("add.u32 %r_trank, %r_run_ties, %r_wpre; add.u32 %r_trank, %r_trank, %r_lrank;".into());
+    body.push("setp.lt.u32 %p_tok, %r_trank, %r_rem_k;".into());
+    body.push("and.pred %p_twin, %p_tie, %p_tok; or.pred %p_sel, %p_above, %p_twin; and.pred %p_sel, %p_sel, %p_keep;".into());
+    body.push("@!%p_in bra L_P4_NEXT;".into());
+    if spec.mask_output {
+        body.push("selp.u32 %r_mbyte, 1, 0, %p_sel;".into());
+        body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_out_row, %rd_koff;".into());
+        body.push("st.global.u8 [%rd_ptr], %r_mbyte;".into());
+    } else {
+        body.push("selp.f32 %f_out, %f_v, 0fff800000, %p_sel;".into());
+        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_off;".into());
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_out", spec.io_dtype);
+    }
+    body.push("L_P4_NEXT:".into());
+    body.push("add.u32 %r_run_ties, %r_run_ties, %r_cties;".into());
+    body.push(format!("add.u32 %r_cbase, %r_cbase, {threads};"));
+    body.push("bar.sync 0; bra L_P4;".into());
+
+    body.push("L_exit:".into());
+    if spec.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+
+    let reg_decls = vec![
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &[
+                "%p_oob", "%p_w0", "%p_lane0", "%p_t0", "%p_done", "%p_keep", "%p_match", "%p_up",
+                "%p_lo", "%p_hi", "%p_win", "%p_hit", "%p_in", "%p_above", "%p_tie", "%p_tok",
+                "%p_twin", "%p_sel", "%p_ok_nan", "%p_ok_sign",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base",
+                "%r_hist_base", "%r_warp_base", "%r_state_base", "%r_prefix", "%r_rem_k", "%r_i",
+                "%r_c", "%r_soff", "%r_saddr", "%r_kv", "%r_key", "%r_tmp", "%r_bin", "%r_seg_hi",
+                "%r_cnt", "%r_j", "%r_b", "%r_hv", "%r_incl", "%r_peer", "%r_excl", "%r_acc",
+                "%r_next_acc", "%r_new_rem", "%r_new_pre", "%r_run_ties", "%r_cbase", "%r_bmask",
+                "%r_wcnt", "%r_lmask", "%r_lrank", "%r_wpre", "%r_cties", "%r_trank", "%r_mbyte",
+                "%r_cvt", "%r_ok_pos", "%r_ok_neg",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_in", "%rd_keep", "%rd_out", "%rd_smem", "%rd_row_el", "%rd_row_b",
+                "%rd_in_row", "%rd_keep_row", "%rd_out_row", "%rd_off", "%rd_koff", "%rd_ptr",
             ],
         ),
         PtxRegDecl::named(PtxType::F32, &["%f_v", "%f_out", "%f_ok_c"]),
@@ -503,30 +882,26 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDimClamped {
-                arg: 0,
-                dim: 1,
-                div: tile_elems,
-                mul: 1,
-                max: 65_535,
-            },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::CeilDivArgDimClamped {
+            arg: 0,
+            dim: 1,
+            div: tile_elems,
+            mul: 1,
+            max: 65_535,
+        },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.total_smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());

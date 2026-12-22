@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "rime-algebra"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "rime-canon",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "rime-canon"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "rime-facts",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "rime-facts"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "thiserror",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "rime-ffi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "rime-canon",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "rime-fs"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "thiserror",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "rime-highs"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cc",
  "cmake",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "rime-ptx"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "rime-facts",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "rime-py"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "pyo3",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "rime-schedule"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rime-facts",
  "thiserror",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "rime-xla"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rime-canon",
  "rime-facts",

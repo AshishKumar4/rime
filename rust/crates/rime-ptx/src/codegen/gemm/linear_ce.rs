@@ -50,6 +50,9 @@ pub struct LinearCeSpec {
     /// When true, emits `out_b[col_tiles, M]` (`S32`) in forward and `out_best[M]` (`S32`) in
     /// merge with exact NaN-first / smallest-index tie-breaking.
     pub emit_best: bool,
+    /// Merge only: when `false` (default), out-of-range targets (`< 0 || >= V`) emit `loss = 0.0`;
+    /// when `true`, out-of-range targets emit `loss = peak + log(mass)` (matching `label_logit = 0`).
+    pub keep_oob_logsumexp: bool,
 }
 
 fn mma_to_round_io(dtype: MmaDType) -> ReductionIoDType {
@@ -296,24 +299,20 @@ fn build_linear_ce_fwd_abi(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: plan.smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations,
-        ptx_blake3: [0u8; 32],
-    };
+    let abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: plan.smem_bytes,
+    subbyte_fp4: false,
+    tma_expectations,
+    ptx_blake3: [0u8; 32], };
     Ok((params, abi))
 }
 
@@ -1641,7 +1640,10 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
     spec: LinearCeSpec,
     facts: GemmHardwareFacts,
 ) -> Result<GeneratedKernel, GemmPlanError> {
-    if !matches!(spec.req.kind, GemmKernelKind::LinearCe) || facts.target_sm != spec.target_sm {
+    if !matches!(spec.req.kind, GemmKernelKind::LinearCe)
+        || facts.target_sm != spec.target_sm
+        || spec.keep_oob_logsumexp
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let plan = derive_gemm_plan(spec.req, facts)?;
@@ -1756,8 +1758,9 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     );
 
     let kernel_name = format!(
-        "rime_lce_merge{}{}{}_{}",
+        "rime_lce_merge{}{}{}{}_{}",
         if spec.emit_best { "_best" } else { "" },
+        if spec.keep_oob_logsumexp { "_oob_lse" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
@@ -1847,24 +1850,20 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
         ScalarParamRule::Fixed(req.n),
     ]);
 
-    let mut formal_abi = FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        ptx_blake3: [0u8; 32],
-    };
+    let mut formal_abi = FormalKernelAbi { param_roles,
+    scalar_rules,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: 0,
+    subbyte_fp4: false,
+    tma_expectations: Vec::new(),
+    ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(140);
     body.push("// Stage 4 deterministic LinearCe vocab-tile summary merge".into());
@@ -1960,11 +1959,9 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     body.push("bra L_P2;".into());
     body.push("L_P2_END:".into());
 
-    // Compute per-row cross-entropy loss (`0.0` for out-of-range/padded targets `< 0` or `>= V`).
+    // Compute per-row cross-entropy loss (`0.0` for out-of-range targets when `!keep_oob_logsumexp`,
+    // else `peak + log(mass)` since `tsum == 0.0` for out-of-range targets).
     body.push("mul.wide.u32 %rd_off, %r_row, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_tgt, %rd_off;".into());
-    body.push("ld.global.u32 %r_tgt, [%rd_ptr];".into());
-    body.push("setp.lt.u32 %p_tok_ok, %r_tgt, %r_V;".into());
     let lg2 = if req.accurate {
         "lg2.approx.f32"
     } else {
@@ -1974,7 +1971,12 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     body.push("mul.f32 %f_logl, %f_logl, 0f3F317218;".into()); // ln(2)
     body.push("sub.f32 %f_loss, %f_peak, %f_tsum;".into());
     body.push("add.f32 %f_loss, %f_loss, %f_logl;".into());
-    body.push("selp.f32 %f_loss, %f_loss, 0f00000000, %p_tok_ok;".into());
+    if !spec.keep_oob_logsumexp {
+        body.push("add.u64 %rd_ptr, %rd_tgt, %rd_off;".into());
+        body.push("ld.global.u32 %r_tgt, [%rd_ptr];".into());
+        body.push("setp.lt.u32 %p_tok_ok, %r_tgt, %r_V;".into());
+        body.push("selp.f32 %f_loss, %f_loss, 0f00000000, %p_tok_ok;".into());
+    }
 
     body.push("add.u64 %rd_ptr, %rd_loss, %rd_off;".into());
     body.push("st.global.f32 [%rd_ptr], %f_loss;".into());

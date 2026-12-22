@@ -905,24 +905,20 @@ fn build_reduction_formal_abi(
         ScalarParamRule::Any,
     ]);
 
-    FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        tma_expectations: Vec::new(),
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [layout.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes: layout.smem_bytes,
-        subbyte_fp4: false,
-        ptx_blake3,
-    }
+    FormalKernelAbi { param_roles,
+    scalar_rules,
+    tma_expectations: Vec::new(),
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [layout.threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes: layout.smem_bytes,
+    subbyte_fp4: false,
+    ptx_blake3, }
 }
 
 fn emit_epilogue_and_store(

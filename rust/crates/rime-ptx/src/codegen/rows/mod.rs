@@ -33,13 +33,15 @@ pub use norm::{
     emit_row_norm_fwd_ptx_with_facts,
 };
 pub use plan::{
-    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MAX_FUSED_STREAMS, MAX_SINKHORN_DIM, MhcCollapsedNormSpec,
-    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp, ROW_CHAIN_MAX_ABI_PARAMS,
-    ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode, RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowHardwareFacts, RowLaunchPlan, RowNormEpilogue,
-    RowNormKind, RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornPlan, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
-    derive_row_launch_plan, derive_row_warps, derive_sinkhorn_plan, validate_block_quant_spec,
+    BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_FUSED_STREAMS, MAX_SINKHORN_DIM,
+    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
+    ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
+    RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowHardwareFacts, RowLaunchPlan,
+    RowNormEpilogue, RowNormKind, RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES,
+    SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
+    TOPK_RADIX_WORKSPACE_BYTES, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
+    derive_row_warps, derive_sinkhorn_plan, validate_block_quant_spec,
     validate_chunked_prefix_scan_spec, validate_gather_row_spec, validate_mhc_collapsed_spec,
     validate_mhc_stream_mix_spec, validate_mixed_sources_spec, validate_router_spec,
     validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec, validate_swiglu_spec,
@@ -184,6 +186,7 @@ mod tests {
             GatherRowSpec {
                 target_sm: TargetSm::Sm100a,
                 io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
                 kind: GatherRowKind::GatherSum,
                 routes: 64,
                 has_weights: true,
@@ -405,6 +408,7 @@ mod tests {
         let gs = emit_gather_row_ptx(GatherRowSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
             kind: GatherRowKind::GatherSum,
             routes: 4,
             has_weights: true,
@@ -446,6 +450,7 @@ mod tests {
         let gd = emit_gather_row_ptx(GatherRowSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
             kind: GatherRowKind::GatherDot,
             routes: 4,
             has_weights: false,
@@ -489,6 +494,12 @@ mod tests {
             format: BlockQuantFormat::NvFp4,
             transpose: false,
             tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
             fused_gated_swiglu: false,
             keep_activation: false,
             accurate: false,
@@ -1088,6 +1099,7 @@ mod tests {
             let g64 = emit_gather_row_ptx(GatherRowSpec {
                 target_sm: TargetSm::Sm100a,
                 io_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::F32,
                 kind: GatherRowKind::GatherSum,
                 routes: 64,
                 has_weights: true,
@@ -1190,6 +1202,12 @@ mod tests {
             format: BlockQuantFormat::MxFp8,
             transpose: false,
             tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
             fused_gated_swiglu: true,
             keep_activation: true,
             accurate: false,
@@ -1206,6 +1224,12 @@ mod tests {
                 format: BlockQuantFormat::NvFp4,
                 transpose: false,
                 tiled_scales: false,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
                 fused_gated_swiglu: false,
                 keep_activation: false,
                 accurate: false,
@@ -1310,6 +1334,8 @@ mod tests {
             top_k: top_k as u32,
             emit_indices: true,
             emit_values: true,
+            has_keep: false,
+            mask_output: false,
             uses_pdl: false,
             threads_per_block: 64,
         })
@@ -1733,6 +1759,8 @@ mod tests {
             top_k: 2,
             emit_indices: true,
             emit_values: true,
+            has_keep: false,
+            mask_output: false,
             uses_pdl: false,
             threads_per_block: 32,
         })
@@ -1883,6 +1911,8 @@ mod tests {
             top_k: 100,
             emit_indices: true,
             emit_values: true,
+            has_keep: false,
+            mask_output: false,
             uses_pdl: false,
             threads_per_block: 64,
         })
@@ -1975,6 +2005,8 @@ mod tests {
             top_k: 8,
             emit_indices: false,
             emit_values: false,
+            has_keep: false,
+            mask_output: false,
             uses_pdl: false,
             threads_per_block: 1024,
         })
@@ -1998,5 +2030,398 @@ mod tests {
             );
             assert!(k.ptx_text.contains(".minnctapersm 1"));
         }
+    }
+
+    #[test]
+    fn behavioral_witness_dual_mxfp8_batched_live_rounded_nvfp4_dyn_and_radix_topk() {
+        use ptx_eval::{ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes};
+
+        // 1. Single-read dual-orientation MXFP8 `[B=2, R=128, D=128]` F32 with `rounded_to=Bf16`,
+        //    `has_live=true` (`live=[97]`), `tiled_scales=true`, `tiled_scales_col=true`:
+        //    must match single-orientation row + single-orientation transposed BIT-FOR-BIT!
+        let (b, r, d) = (2usize, 128usize, 128usize);
+        let x: Vec<f32> = (0..b * r * d)
+            .map(|i| {
+                let s = ((i * 37 + 11) % 97) as f32 - 48.0;
+                s * 0.03125 + if i % 257 == 0 { 0.000123 } else { 0.0 }
+            })
+            .collect();
+        let live_val = 97i32;
+
+        let dual = emit_block_quantize_ptx(BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: true,
+            tiled_scales_col: true,
+            batched: true,
+            has_live: true,
+            rounded_to: Some(ReductionIoDType::Bf16),
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let dual_res = run_ptx_grid_3d(
+            &dual.ptx_text,
+            [(r / 32) as u32, (d / 32) as u32, b as u32],
+            dual.threads_per_block,
+            dual.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_live", ParamVal::Buf(1)),
+                ("p_codes_r", ParamVal::Buf(2)),
+                ("p_scales_r", ParamVal::Buf(3)),
+                ("p_codes_c", ParamVal::Buf(4)),
+                ("p_scales_c", ParamVal::Buf(5)),
+                ("p_batch", ParamVal::U32(b as u32)),
+                ("p_rows", ParamVal::U32(r as u32)),
+                ("p_cols", ParamVal::U32(d as u32)),
+            ],
+            vec![
+                f32_bytes(&x),
+                s32_bytes(&[live_val]),
+                vec![0u8; b * r * d],
+                vec![0u8; b * r * (d / 32)],
+                vec![0u8; b * d * r],
+                vec![0u8; b * d * (r / 32)],
+            ],
+        );
+
+        let single_r = emit_block_quantize_ptx(BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: true,
+            has_live: true,
+            rounded_to: Some(ReductionIoDType::Bf16),
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let sr_res = run_ptx_grid_3d(
+            &single_r.ptx_text,
+            [r as u32, (d / 128) as u32, b as u32],
+            single_r.threads_per_block,
+            single_r.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_live", ParamVal::Buf(1)),
+                ("p_codes", ParamVal::Buf(2)),
+                ("p_scales", ParamVal::Buf(3)),
+                ("p_batch", ParamVal::U32(b as u32)),
+                ("p_rows", ParamVal::U32(r as u32)),
+                ("p_cols", ParamVal::U32(d as u32)),
+            ],
+            vec![
+                f32_bytes(&x),
+                s32_bytes(&[live_val]),
+                vec![0u8; b * r * d],
+                vec![0u8; b * r * (d / 32)],
+            ],
+        );
+
+        let single_c = emit_block_quantize_ptx(BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            format: BlockQuantFormat::MxFp8,
+            transpose: true,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: true,
+            has_live: true,
+            rounded_to: Some(ReductionIoDType::Bf16),
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let sc_res = run_ptx_grid_3d(
+            &single_c.ptx_text,
+            [d as u32, (r / 128) as u32, b as u32],
+            single_c.threads_per_block,
+            single_c.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_live", ParamVal::Buf(1)),
+                ("p_codes", ParamVal::Buf(2)),
+                ("p_scales", ParamVal::Buf(3)),
+                ("p_batch", ParamVal::U32(b as u32)),
+                ("p_rows", ParamVal::U32(r as u32)),
+                ("p_cols", ParamVal::U32(d as u32)),
+            ],
+            vec![
+                f32_bytes(&x),
+                s32_bytes(&[live_val]),
+                vec![0u8; b * d * r],
+                vec![0u8; b * d * (r / 32)],
+            ],
+        );
+
+        assert_eq!(dual_res.buffers[2], sr_res.buffers[2], "dual codes_r must be bitwise identical to single_r");
+        assert_eq!(dual_res.buffers[3], sr_res.buffers[3], "dual scales_r must be bitwise identical to single_r");
+        assert_eq!(dual_res.buffers[4], sc_res.buffers[2], "dual codes_c must be bitwise identical to single_c");
+        assert_eq!(dual_res.buffers[5], sc_res.buffers[3], "dual scales_c must be bitwise identical to single_c");
+        // Verify dead rows >= 97 are zeroed in codes_r across both batches.
+        for bi in 0..b {
+            for ri in 97..r {
+                for ci in 0..d {
+                    assert_eq!(dual_res.buffers[2][(bi * r + ri) * d + ci], 0);
+                }
+            }
+        }
+
+        // 2. Dynamic NVFP4 tensor_scale (`F32 [1]`) + `has_live` + `batched` (`[2, 4, 16]`):
+        //    bitwise identical to static scalar `p_tensor_scale` on live rows and 0 on dead rows.
+        let nv_dyn = emit_block_quantize_ptx(BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::NvFp4,
+            transpose: false,
+            tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: true,
+            has_live: true,
+            rounded_to: None,
+            dynamic_tensor_scale: true,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 32,
+        })
+        .unwrap();
+        let mut x4 = vec![0.0f32; 2 * 4 * 16];
+        for bi in 0..2 {
+            x4[(bi * 4) * 16] = 1.875;
+            x4[(bi * 4) * 16 + 1] = 1.125;
+            x4[(bi * 4 + 3) * 16] = 5.0; // dead row (live = 2)
+        }
+        let nv_res = run_ptx_grid_3d(
+            &nv_dyn.ptx_text,
+            [4, 1, 2],
+            nv_dyn.threads_per_block,
+            nv_dyn.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_live", ParamVal::Buf(1)),
+                ("p_tscale_buf", ParamVal::Buf(2)),
+                ("p_codes", ParamVal::Buf(3)),
+                ("p_scales", ParamVal::Buf(4)),
+                ("p_batch", ParamVal::U32(2)),
+                ("p_rows", ParamVal::U32(4)),
+                ("p_cols", ParamVal::U32(16)),
+            ],
+            vec![
+                bf16_bytes(&x4),
+                s32_bytes(&[2]),
+                f32_bytes(&[0.2]),
+                vec![0u8; 2 * 4 * 8],
+                vec![0u8; 2 * 4],
+            ],
+        );
+        for bi in 0..2 {
+            assert_eq!(nv_res.buffers[4][bi * 4], 0x3d);
+            assert_eq!(nv_res.buffers[4][bi * 4 + 3], 0);
+            assert_eq!(nv_res.buffers[3][(bi * 4 + 3) * 8], 0);
+        }
+
+        // 3. O(V) 3-pass SMEM radix-select `top_k_mask` (`V = 530`, `K = 19`, `has_keep = true`,
+        //    `mask_output = true`): tests ties at threshold, `-0.0` == `+0.0`, `NaN > +inf`, `-inf`,
+        //    forbidden entries, AND row 1 having fewer allowed entries (`7 < 19`) than `top_k`!
+        let (rows_k, cols_k, k_val) = (2usize, 530usize, 19usize);
+        let mut sc = vec![0.0f32; rows_k * cols_k];
+        let mut keep = vec![1u8; rows_k * cols_k];
+        for (c, slot) in sc.iter_mut().enumerate().take(cols_k) {
+            *slot = (((c * 17 + 3) % 41) as f32 - 20.0) * 0.5;
+        }
+        sc[5] = f32::NAN;
+        sc[11] = f32::INFINITY;
+        sc[12] = -0.0;
+        sc[13] = 0.0;
+        sc[20] = f32::NEG_INFINITY;
+        // Force a 30-way tie right at the top-19 cutoff (`9.5`) with some forbidden entries mixed in.
+        for j in 0..30 {
+            let idx = 100 + j * 11;
+            sc[idx] = 9.5;
+            if j % 3 == 0 {
+                keep[idx] = 0;
+            }
+        }
+        keep[5] = 0; // forbidden NaN must NOT be selected!
+        // Row 1: only 7 allowed entries (< K=19), including -inf and NaN.
+        for c in 0..cols_k {
+            sc[cols_k + c] = (c as f32) * 0.1;
+            keep[cols_k + c] = 0;
+        }
+        for &c in &[3usize, 17, 64, 129, 256, 400, 529] {
+            keep[cols_k + c] = 1;
+        }
+        sc[cols_k + 17] = f32::NEG_INFINITY;
+        sc[cols_k + 400] = f32::NAN;
+
+        let radix_u8 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: k_val as u32,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        assert!(radix_u8.module.kernels[0].name.contains("topk_radix"));
+        let r_res = run_ptx_grid(
+            &radix_u8.ptx_text,
+            [rows_k as u32, 1],
+            radix_u8.threads_per_block,
+            radix_u8.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_keep", ParamVal::Buf(1)),
+                ("p_masked", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(rows_k as u32)),
+                ("p_cols", ParamVal::U32(cols_k as u32)),
+            ],
+            vec![f32_bytes(&sc), keep.clone(), vec![0u8; rows_k * cols_k]],
+        );
+
+        let order_key = |v: f32| -> u32 {
+            let c = v + 0.0f32;
+            if c.is_nan() {
+                u32::MAX
+            } else {
+                let b = c.to_bits();
+                if b >= 0x8000_0000 { !b } else { b ^ 0x8000_0000 }
+            }
+        };
+        for ri in 0..rows_k {
+            let mut pairs: Vec<(u32, usize)> = (0..cols_k)
+                .filter(|&c| keep[ri * cols_k + c] != 0)
+                .map(|c| (order_key(sc[ri * cols_k + c]), c))
+                .collect();
+            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut expected = vec![0u8; cols_k];
+            for &(_, c) in pairs.iter().take(k_val) {
+                expected[c] = 1;
+            }
+            let got = &r_res.buffers[2][ri * cols_k..(ri + 1) * cols_k];
+            assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
+        }
+
+        // Also test radix logit-mask mode (`mask_output=false, has_keep=false`) on row 0.
+        let radix_logit = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: k_val as u32,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: false,
+            mask_output: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let rl_res = run_ptx_grid(
+            &radix_logit.ptx_text,
+            [1, 1],
+            radix_logit.threads_per_block,
+            radix_logit.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_masked", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols_k as u32)),
+            ],
+            vec![f32_bytes(&sc[..cols_k]), vec![0u8; cols_k * 4]],
+        );
+        let got_l = read_f32s(&rl_res.buffers[1]);
+        let mut pairs0: Vec<(u32, usize)> = (0..cols_k).map(|c| (order_key(sc[c]), c)).collect();
+        pairs0.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut sel0 = vec![false; cols_k];
+        for &(_, c) in pairs0.iter().take(k_val) {
+            sel0[c] = true;
+        }
+        for c in 0..cols_k {
+            if sel0[c] {
+                if sc[c].is_nan() {
+                    assert!(got_l[c].is_nan(), "NaN must survive verbatim at col {c}");
+                } else {
+                    assert_eq!(got_l[c].to_bits(), sc[c].to_bits(), "val mismatch at col {c}");
+                }
+            } else {
+                assert_eq!(got_l[c], f32::NEG_INFINITY, "non-topk must be -inf at col {c}");
+            }
+        }
+
+        // 4. Frontier `top_k_mask` with `has_keep=true` shortage (`allowed=1 < K=2`),
+        //    `emit_indices=true`, `emit_values=true`, `mask_output=true`: forbidden entry `0`
+        //    (`100.0`) must never be selected or loaded; missing second slot writes `-1` and `-inf`.
+        let fr_short = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 2,
+            emit_indices: true,
+            emit_values: true,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        assert!(!fr_short.module.kernels[0].name.contains("radix"));
+        let fr_res = run_ptx_grid(
+            &fr_short.ptx_text,
+            [1, 1],
+            fr_short.threads_per_block,
+            fr_short.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_keep", ParamVal::Buf(1)),
+                ("p_masked", ParamVal::Buf(2)),
+                ("p_indices", ParamVal::Buf(3)),
+                ("p_values", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(2)),
+            ],
+            vec![
+                f32_bytes(&[100.0, 2.0]),
+                vec![0u8, 1u8],
+                vec![0xFFu8; 2],
+                vec![0u8; 8],
+                vec![0u8; 8],
+            ],
+        );
+        assert_eq!(fr_res.buffers[2], vec![0u8, 1u8]);
+        let got_idx: Vec<i32> = fr_res.buffers[3]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let got_val = read_f32s(&fr_res.buffers[4]);
+        assert_eq!(got_idx, vec![1, -1]);
+        assert_eq!(got_val[0], 2.0);
+        assert_eq!(got_val[1], f32::NEG_INFINITY);
     }
 }

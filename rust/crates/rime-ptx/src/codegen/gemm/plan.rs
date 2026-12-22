@@ -684,7 +684,7 @@ fn check_gemm_epilogue_and_acc(req: GemmPlanRequest) -> Result<(), GemmPlanError
     }
     if matches!(req.kind, GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge)
         && (!matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
-            || !matches!(req.scale_mode, GemmScaleMode::None)
+            || matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
             || req.output_dtype.is_block_quant()
             || req.uses_clc)
     {
@@ -738,6 +738,30 @@ fn check_gemm_scale_mode(
     req: GemmPlanRequest,
     family: NvidiaIsaFamily,
 ) -> Result<(), GemmPlanError> {
+    if matches!(req.kind, GemmKernelKind::SplitKGemvMerge) {
+        if !matches!(req.scale_mode, GemmScaleMode::None) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        return Ok(());
+    }
+    if matches!(req.kind, GemmKernelKind::SplitKGemv) {
+        return match req.scale_mode {
+            GemmScaleMode::None => Ok(()),
+            GemmScaleMode::BlockScaledMxFp8 => {
+                if !req.k.is_multiple_of(32) {
+                    return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
+                }
+                Ok(())
+            }
+            GemmScaleMode::BlockScaledNvFp4 => {
+                if !req.k.is_multiple_of(16) {
+                    return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
+                }
+                Ok(())
+            }
+            GemmScaleMode::StepScales1x128 => Err(GemmPlanError::StepScalesRequiresFp8K128),
+        };
+    }
     match req.scale_mode {
         GemmScaleMode::None => Ok(()),
         GemmScaleMode::StepScales1x128 => {
@@ -985,7 +1009,13 @@ fn derive_gemm_tile_k(
     } else if has_step_scales {
         128
     } else if is_fp4 {
-        if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && red_k >= 128 {
+        if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && matches!(req.kind, GemmKernelKind::Dense)
+            && matches!(req.dtype, MmaDType::NvFp4)
+            && red_k >= 256
+        {
+            256
+        } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && red_k >= 128 {
             128
         } else {
             64
@@ -995,6 +1025,19 @@ fn derive_gemm_tile_k(
             128
         } else {
             64
+        }
+    } else if matches!(
+        req.kind,
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+    {
+        if red_k >= 64 {
+            64
+        } else if red_k > 16 {
+            32
+        } else {
+            16
         }
     } else if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         if matches!(
@@ -1036,8 +1079,138 @@ fn derive_gemm_tile_k(
     Ok(tile_k)
 }
 
-fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u32) -> bool {
+fn is_block_scaled_dense_pairable(req: GemmPlanRequest) -> bool {
     if !matches!(req.kind, GemmKernelKind::Dense) {
+        return false;
+    }
+    if req.epilogue.is_gated_packed() {
+        return false;
+    }
+    if matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    ) {
+        return true;
+    }
+    req.dtype.is_block_scaled_fp4()
+}
+
+fn is_odd_64_dense_m(req: GemmPlanRequest) -> bool {
+    if !matches!(req.kind, GemmKernelKind::Dense) {
+        return false;
+    }
+    if !matches!(req.scale_mode, GemmScaleMode::None) {
+        return false;
+    }
+    if req.dtype.is_block_scaled_fp4() {
+        return false;
+    }
+    if req.m < 256 {
+        return false;
+    }
+    if req.m >= 512 {
+        return false;
+    }
+    if !req.m.is_multiple_of(64) {
+        return false;
+    }
+    !req.m.is_multiple_of(128)
+}
+
+fn is_dense_odd_half_n(req: GemmPlanRequest, eff_n: u32, min_1cta_tn: u32) -> bool {
+    if !matches!(req.kind, GemmKernelKind::Dense) {
+        return false;
+    }
+    if !matches!(req.scale_mode, GemmScaleMode::None) {
+        return false;
+    }
+    if req.dtype.is_block_scaled_fp4() {
+        return false;
+    }
+    if req.epilogue.is_gated_packed() || min_1cta_tn != 0 {
+        return false;
+    }
+    if eff_n <= 128 {
+        return false;
+    }
+    if eff_n > 512 {
+        return false;
+    }
+    if eff_n.is_multiple_of(128) || !eff_n.is_multiple_of(2) {
+        return false;
+    }
+    (eff_n / 2).is_multiple_of(16)
+}
+
+fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
+    if !matches!(
+        req.kind,
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) {
+        return false;
+    }
+    if !matches!(req.scale_mode, GemmScaleMode::None) {
+        return false;
+    }
+    if req.epilogue.is_gated_packed() {
+        return false;
+    }
+    min_1cta_tn == 0
+}
+
+fn is_dense_2cta_256n(
+    req: GemmPlanRequest,
+    facts: GemmHardwareFacts,
+    eff_m: u32,
+    eff_n: u32,
+    min_1cta_tn: u32,
+) -> bool {
+    let is_dense = matches!(req.kind, GemmKernelKind::Dense);
+    if !is_dense {
+        return false;
+    }
+    if !facts.supports_cta_group_2 {
+        return false;
+    }
+    let is_step = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    if is_step {
+        return false;
+    }
+    if req.epilogue.is_gated_packed() {
+        return false;
+    }
+    if min_1cta_tn != 0 {
+        return false;
+    }
+    if eff_m < 256 {
+        return false;
+    }
+    if eff_n < 256 {
+        return false;
+    }
+    if is_block_scaled_dense_pairable(req) {
+        return true;
+    }
+    if eff_n < 512 {
+        return false;
+    }
+    if is_odd_64_dense_m(req) {
+        return false;
+    }
+    let tm = ((eff_m - 1) / 256 + 1) as u64;
+    let tn = ((eff_n - 1) / 256 + 1) as u64;
+    let clusters = (facts.multiprocessors / 2) as u64;
+    if clusters == 0 {
+        return false;
+    }
+    tm * tn >= clusters
+}
+
+fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u32) -> bool {
+    if !matches!(
+        req.kind,
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) {
         return false;
     }
     if !facts.supports_cta_group_2 {
@@ -1046,13 +1219,20 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
     if matches!(req.gather_mode, GemmGatherMode::GatheredRows) {
         return false;
     }
-    if req.uses_clc {
+    let clc_blocked = req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense);
+    if clc_blocked {
         return false;
     }
-    if !matches!(req.scale_mode, GemmScaleMode::None) {
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
         return false;
     }
-    if req.dtype.is_block_scaled_fp4() {
+    if !matches!(req.scale_mode, GemmScaleMode::None) && !is_block_scaled_dense_pairable(req) {
+        return false;
+    }
+    if req.dtype.is_block_scaled_fp4() && !is_block_scaled_dense_pairable(req) {
+        return false;
+    }
+    if is_odd_64_dense_m(req) {
         return false;
     }
     if tile_n < 16 || !tile_n.is_multiple_of(16) {
@@ -1062,7 +1242,13 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: GemmHardwareFacts, tile_n: u3
     if min_2cta_tn > 0 && !tile_n.is_multiple_of(min_2cta_tn) {
         return false;
     }
-    req.m >= 256
+    if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+        req.n >= 256
+    } else if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+        req.groups > 0 && (req.m / req.groups) >= 256
+    } else {
+        req.m >= 256
+    }
 }
 
 fn blackwell_select_raw_tile(
@@ -1071,7 +1257,8 @@ fn blackwell_select_raw_tile(
 ) -> (u32, u32, u32) {
     let needs_m128 = req.dtype.is_block_scaled_fp4()
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
-    let is_scaled = !matches!(req.scale_mode, GemmScaleMode::None);
+    let bs_pairable = is_block_scaled_dense_pairable(req);
+    let is_step_scaled = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let gathered_rows = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let min_1cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, false);
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
@@ -1080,7 +1267,9 @@ fn blackwell_select_raw_tile(
     } else {
         min_1cta_tn
     };
-    let tn_def = if req.n >= 128 {
+    let tn_def = if bs_pairable && req.requested_tile_m == 256 && req.n >= 256 {
+        256
+    } else if req.n >= 128 {
         128
     } else if min_def_tn > 64 {
         min_def_tn
@@ -1093,12 +1282,16 @@ fn blackwell_select_raw_tile(
         tn_def
     };
     if req.requested_tile_m > 0 {
-        let cg_req = if matches!(req.kind, GemmKernelKind::Dense)
+        let clc_ok = !req.uses_clc || matches!(req.kind, GemmKernelKind::Dense);
+        let cg_req = if matches!(
+            req.kind,
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+        )
             && req.requested_tile_m == 256
             && !gathered_rows
-            && !req.uses_clc
-            && !needs_m128
-            && !is_scaled
+            && clc_ok
+            && !is_step_scaled
+            && (!needs_m128 || bs_pairable)
             && tn >= 16
             && tn.is_multiple_of(16)
             && (min_2cta_tn == 0 || tn.is_multiple_of(min_2cta_tn))
@@ -1119,10 +1312,19 @@ fn blackwell_select_raw_tile(
     } else {
         req.n
     };
+    let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
+    } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) {
+        256
+    } else if is_dense_odd_half_n(req, eff_n, min_1cta_tn) {
+        eff_n / 2
     } else if eff_n >= 128 {
         128
+    } else if grp_plain && eff_n <= 16 {
+        16
+    } else if grp_plain && eff_n <= 32 {
+        32
     } else if min_1cta_tn > 64 {
         min_1cta_tn
     } else {
@@ -1130,7 +1332,9 @@ fn blackwell_select_raw_tile(
     };
     if blackwell_can_pair(req, facts, eff_tn) {
         (256, eff_tn, 2)
-    } else if eff_m >= 128 || needs_m128 {
+    } else if is_odd_64_dense_m(req) {
+        (64, eff_tn, 1)
+    } else if eff_m >= 128 || needs_m128 || (grp_plain && (eff_tn < 64 || req.k < 64)) {
         (128, eff_tn, 1)
     } else if req.requested_tile_n > 0 {
         (64, eff_tn, 1)
@@ -1487,6 +1691,9 @@ fn plan_splitk_gemv(
     if !block_k.is_multiple_of(16) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8) && !block_k.is_multiple_of(32) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     if block_n != 16 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -1565,6 +1772,70 @@ fn linear_ce_summary_scratch_bytes(
     } else {
         Ok(0)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_plan_splits_and_ctas(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: GemmHardwareFacts,
+    cluster_ctas: u32,
+    effective_persistent: bool,
+    has_step_scales: bool,
+    tiles_m: u32,
+    tiles_n: u32,
+    k_tiles: u32,
+) -> (u32, u32) {
+    let base_active_ctas = derive_gemm_active_ctas(
+        effective_persistent,
+        facts.multiprocessors,
+        cluster_ctas,
+        tiles_m,
+        tiles_n,
+    );
+    if matches!(req.kind, GemmKernelKind::GroupedTgmm) && !has_step_scales {
+        let splits = derive_tgmm_splits(
+            req.groups,
+            tiles_m,
+            tiles_n,
+            k_tiles,
+            base_active_ctas / cluster_ctas,
+        );
+        return (splits, base_active_ctas);
+    }
+    let can_dense_split_k = matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.output_dtype, GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !req.accumulate
+        && !has_step_scales
+        && !req.uses_clc
+        && k_tiles >= 8;
+    if !can_dense_split_k {
+        return (1, base_active_ctas);
+    }
+    let splits = derive_tgmm_splits(
+        1,
+        tiles_m,
+        tiles_n,
+        k_tiles,
+        facts.multiprocessors / cluster_ctas,
+    );
+    if splits <= 1 {
+        return (1, base_active_ctas);
+    }
+    let split_m = match tiles_m.checked_mul(splits) {
+        Some(v) => v,
+        None => tiles_m,
+    };
+    let active_ctas = derive_gemm_active_ctas(
+        effective_persistent,
+        facts.multiprocessors,
+        cluster_ctas,
+        split_m,
+        tiles_n,
+    );
+    (splits, active_ctas)
 }
 
 #[allow(clippy::question_mark)]
@@ -1698,22 +1969,21 @@ fn plan_gemm_for_tma(
     let tiles_m = (out_m - 1) / tile_m + 1;
     let tiles_n = (out_n - 1) / tile_n + 1;
     let k_tiles = (red_k - 1) / tile_k + 1;
-    let active_ctas = derive_gemm_active_ctas(
-        effective_persistent,
-        facts.multiprocessors,
+    let (splits, active_ctas) = derive_plan_splits_and_ctas(
+        req,
+        exec_family,
+        facts,
         cluster_ctas,
+        effective_persistent,
+        has_step_scales,
         tiles_m,
         tiles_n,
+        k_tiles,
     );
     let grid_block_n = if is_tgmm || matches!(req.kind, GemmKernelKind::LinearCe) {
         1
     } else {
         derive_planar_snake_band(tiles_m, tiles_n, active_ctas, req.gather_mode)
-    };
-    let splits = if is_tgmm && !has_step_scales {
-        derive_tgmm_splits(req.groups, tiles_m, tiles_n, k_tiles, active_ctas)
-    } else {
-        1
     };
 
     Ok(Some(GemmLaunchPlan {

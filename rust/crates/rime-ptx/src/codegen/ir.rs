@@ -694,6 +694,40 @@ pub const fn is_valid_ptx_symbol(name: &str) -> bool {
     ok
 }
 
+/// Caps TMA swizzle mode to the largest span `<= swizzle` that evenly divides `local_elems` inner
+/// bytes (used on `P`/`dS` tiles, 2-CTA `V` column splits, and MN-major `B[K, N]` GEMM tiles).
+pub fn effective_local_swizzle(
+    dtype: MmaDType,
+    local_elems: u32,
+    swizzle: SwizzleMode,
+) -> SwizzleMode {
+    let local_bytes = dtype.checked_tile_bytes(local_elems).unwrap_or(0);
+    let mut candidate = swizzle;
+    loop {
+        match candidate {
+            SwizzleMode::B128 => {
+                if local_bytes >= 128 && local_bytes.is_multiple_of(128) {
+                    return SwizzleMode::B128;
+                }
+                candidate = SwizzleMode::B64;
+            }
+            SwizzleMode::B64 => {
+                if local_bytes >= 64 && local_bytes.is_multiple_of(64) {
+                    return SwizzleMode::B64;
+                }
+                candidate = SwizzleMode::B32;
+            }
+            SwizzleMode::B32 => {
+                if local_bytes >= 32 && local_bytes.is_multiple_of(32) {
+                    return SwizzleMode::B32;
+                }
+                return SwizzleMode::None;
+            }
+            SwizzleMode::None => return SwizzleMode::None,
+        }
+    }
+}
+
 /// Pure-safe static PTX structural audit: verifies valid kernel entry symbol, every referenced
 /// `%reg` in `kernel.body` is declared in `kernel.reg_decls` (or is an architectural special
 /// register), forbids invalid 32-bit `cvta.shared.u32` / `cvta.to.shared` on `.shared` symbols in

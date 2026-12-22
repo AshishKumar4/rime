@@ -483,24 +483,20 @@ fn build_recurrence_formal_abi(
         Vec::new()
     };
 
-    Ok(FormalKernelAbi {
-        param_roles,
-        scalar_rules,
-        tma_expectations,
-        arg_specs,
-        ret_specs,
-        allowed_aliases: Vec::new(),
-        required_block: [threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
-            GridDimRule::Fixed(1),
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-        ],
-        smem_bytes,
-        subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-        ptx_blake3,
-    })
+    Ok(FormalKernelAbi { param_roles,
+    scalar_rules,
+    tma_expectations,
+    arg_specs,
+    ret_specs, allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads_per_block, 1, 1],
+    required_cluster: [1, 1, 1],
+    grid_rules: [
+        GridDimRule::Fixed(1),
+        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        GridDimRule::Fixed(1),
+    ],
+    smem_bytes,
+    subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
+    ptx_blake3, })
 }
 
 fn recurrence_params(spec: &RecurrenceCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {
@@ -5342,6 +5338,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn behavioral_witness_fp4_3d_tma_physical_byte_step_in_upper_half() {
+        use crate::codegen::rows::ptx_eval::{ParamVal, read_f32s, run_ptx_grid};
+
+        // sm_103a IntraChunkSolve NvFp4 C=128, Dk=512 (256 packed bytes/row), value_block=128,
+        // B128 swizzle (128 bytes/atom -> 2 atoms across the row: byte 0 and byte 128, NOT 256!).
+        let spec = RecurrenceCodegenSpec {
+            symbol: "test_intra_fp4_dk512".into(),
+            target_sm: TargetSm::Sm103a,
+            stage: RecurrenceStage::IntraChunkSolve,
+            decay: DecayKind::None,
+            delta_rule: false,
+            dtype: MmaDType::NvFp4,
+            chunk_size: 128,
+            key_dim: 512,
+            value_block: 128,
+            stages: 2,
+            uses_pdl: false,
+            swizzle: SwizzleMode::B128,
+        };
+        let kern = emit_recurrence_ptx(&spec).unwrap();
+        assert_eq!(kern.formal_abi.tma_expectations[0].box_dim[0], 128);
+        assert!(
+            kern.ptx_text.contains("{128, %r_chunk_row, %r_bh}"),
+            "3D FP4 TMA atom 1 must step by 128 physical bytes"
+        );
+        assert!(
+            !kern.ptx_text.contains("{256, %r_chunk_row, %r_bh}"),
+            "3D FP4 TMA atom 1 must NOT step by 256 logical elements"
+        );
+
+        // Place nonzero FP4 value 1.0 (nibble 0x2) ONLY in the second 128-byte atom (byte 128,
+        // logical k=256) at rows 3 and 5: strict-lower Gram A[5, 3] = 1.0 -> (I + A)^-1 [5, 3] = -1.0.
+        let mut k_packed = vec![0u8; 128 * 256];
+        k_packed[3 * 256 + 128] = 0x02;
+        k_packed[5 * 256 + 128] = 0x02;
+        let res = run_ptx_grid(
+            &kern.ptx_text,
+            [1, 1],
+            kern.threads_per_block,
+            kern.smem_bytes,
+            &[
+                (
+                    "tmap_k",
+                    ParamVal::Tma3d {
+                        buf: 0,
+                        batches: 1,
+                        rows: 128,
+                        cols: 256,
+                        box_rows: 128,
+                        box_cols: 128,
+                        elem_bytes: 1,
+                    },
+                ),
+                ("tmap_v", ParamVal::U32(0)),
+                ("ptr_g", ParamVal::Buf(1)),
+                ("ptr_out", ParamVal::Buf(2)),
+                ("num_chunks", ParamVal::U32(1)),
+            ],
+            vec![k_packed, vec![0u8; 128 * 4], vec![0u8; 128 * 128 * 4]],
+        );
+        let out = read_f32s(&res.buffers[2]);
+        assert!(
+            (out[5 * 128 + 3] - (-1.0)).abs() < 1e-4,
+            "upper-half FP4 3D TMA Gram term missing: got L[5,3]={}",
+            out[5 * 128 + 3]
+        );
     }
 }
 

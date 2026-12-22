@@ -557,6 +557,13 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         ) {
             return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
         }
+        if !abi.zeroed_ret_indices.is_empty() {
+            let msg = format!(
+                "Stage 4 raw FFI handler cannot pre-zero output buffers {:?}; select an overwrite kernel or use the native XLA thunk emitter",
+                abi.zeroed_ret_indices
+            );
+            return unsafe { make_error(api, XLA_FFI_ERR_UNIMPLEMENTED, &msg) };
+        }
         Some(abi)
     } else {
         if desc.entry_symbol != GEMM_BF16_LEAF_SYMBOL {
@@ -2011,8 +2018,8 @@ mod tests {
         let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0] };
         let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0] };
         let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0] };
-        let tma_a_buggy = derive_tma_2d_plan(128, 64, true, 128, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
-        let tma_b_buggy = derive_tma_2d_plan(64, 64, true, 64, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let tma_a_buggy = derive_tma_2d_plan(128, 32, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
+        let tma_b_buggy = derive_tma_2d_plan(64, 32, true, 64, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         let buggy_bindings = [
             KernelParamBinding::TmaInput { arg_index: 0, spec: tma_a_buggy },
             KernelParamBinding::TmaInput { arg_index: 1, spec: tma_b_buggy },
@@ -2025,8 +2032,8 @@ mod tests {
             &[a_packed, b_packed], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_err());
-        let tma_a_ok = derive_tma_2d_plan(128, 128, true, 128, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
-        let tma_b_ok = derive_tma_2d_plan(64, 128, true, 64, 64, TmaDataType::U4x16Align8B, TargetSm::Sm100a).unwrap().spec;
+        let tma_a_ok = derive_tma_2d_plan(128, 64, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
+        let tma_b_ok = derive_tma_2d_plan(64, 64, true, 64, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         assert_eq!(tma_a_ok.global_stride_bytes[0], 64);
         assert_eq!(tma_b_ok.global_stride_bytes[0], 64);
         let ok_bindings = [
@@ -2411,5 +2418,193 @@ mod tests {
         assert!(unsafe { rime_cpu_abi_handler(&mut frame) }.is_null());
         let got_acc: Vec<f32> = c_init.iter().copied().map(bf16_to_f32).collect();
         assert_eq!(got_acc, vec![20.0, 24.0, 46.0, 54.0]);
+    }
+
+    #[test]
+    fn instantiate_rejects_stage4_zeroed_ret_indices_with_unimplemented() {
+        use std::sync::atomic::AtomicI32;
+        use rime_ptx::codegen::abi::{
+            DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule,
+            dtype_bit, encode_formal_abi,
+        };
+        use rime_ptx::codegen::tma::{encode_buffer_contracts, encode_param_bindings};
+
+        static LAST_ERRC: AtomicI32 = AtomicI32::new(0);
+        unsafe extern "C" fn capture_error_create(
+            args: *mut XLA_FFI_Error_Create_Args,
+        ) -> *mut XLA_FFI_Error {
+            LAST_ERRC.store(unsafe { (*args).errc }, Ordering::SeqCst);
+            ptr::without_provenance_mut(1)
+        }
+
+        let d_any = DimConstraint::AnyPos;
+        let f32_mask = dtype_bit(BufferDType::F32);
+        let abi = FormalKernelAbi {
+            param_roles: vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
+            scalar_rules: vec![ScalarParamRule::Any; 2],
+            arg_specs: vec![FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(1),
+                dims: [d_any, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            }],
+            ret_specs: vec![FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(1),
+                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            }],
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: vec![0],
+            required_block: [32, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [GridDimRule::Fixed(1), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+            smem_bytes: 0,
+            subbyte_fp4: false,
+            tma_expectations: Vec::new(),
+            ptx_blake3: [0xAB; 32],
+        };
+        let abi_spec = encode_formal_abi(&abi).unwrap();
+        let sym = "rime_test_splitk_zeroed";
+        let cubin = minimal_elf_cubin_for_symbol(sym);
+        let entry = ImageEntry::new_with_abi(
+            cubin,
+            [0x42; 32],
+            TargetSm::Sm103a,
+            sym.into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+            abi_spec,
+        );
+        let _lock = registry::TEST_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_loc = registry::persistent_cache_location();
+        registry::set_persistent_cache_location(None, None);
+        let digest = registry::install_entry(entry).unwrap();
+        let desc = LaunchDescriptor {
+            abi_version: crate::bundle::LAUNCH_ABI_VERSION,
+            image_digest: digest,
+            recipe_key: [0x42; 32],
+            target_sm: TargetSm::Sm103a,
+            entry_symbol: sym.into(),
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            cluster: [0, 0, 0],
+            smem_bytes: 0,
+            flags: 0,
+            expected_args: 1,
+            expected_rets: 1,
+        };
+        let desc_bytes = desc.encode_bytes();
+        let bindings_bytes = encode_param_bindings(&[
+            KernelParamBinding::DeviceArg(0),
+            KernelParamBinding::DeviceRet(0),
+        ])
+        .unwrap();
+        let contracts_bytes = encode_buffer_contracts(
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
+        )
+        .unwrap();
+
+        let make_name = |s: &'static [u8]| XLA_FFI_ByteSpan {
+            ptr: s.as_ptr().cast::<c_char>(),
+            len: s.len(),
+        };
+        let make_arr = |v: &[u8]| XLA_FFI_Array {
+            dtype: XLA_FFI_DTYPE_U8,
+            size: v.len(),
+            data: v.as_ptr().cast::<c_void>().cast_mut(),
+        };
+        let mut n0 = make_name(b"rime_launch_desc");
+        let mut n1 = make_name(b"rime_param_bindings");
+        let mut n2 = make_name(b"rime_buffer_contracts");
+        let mut a0 = make_arr(&desc_bytes);
+        let mut a1 = make_arr(&bindings_bytes);
+        let mut a2 = make_arr(&contracts_bytes);
+        let mut names = [
+            &mut n0 as *mut XLA_FFI_ByteSpan,
+            &mut n1 as *mut XLA_FFI_ByteSpan,
+            &mut n2 as *mut XLA_FFI_ByteSpan,
+        ];
+        let mut types = [XLA_FFI_ATTR_ARRAY; 3];
+        let mut vals = [
+            (&mut a0 as *mut XLA_FFI_Array).cast::<c_void>(),
+            (&mut a1 as *mut XLA_FFI_Array).cast::<c_void>(),
+            (&mut a2 as *mut XLA_FFI_Array).cast::<c_void>(),
+        ];
+        let api = XLA_FFI_Api {
+            struct_size: std::mem::size_of::<XLA_FFI_Api>(),
+            extension_start: ptr::null_mut(),
+            api_version: XLA_FFI_Api_Version {
+                struct_size: std::mem::size_of::<XLA_FFI_Api_Version>(),
+                extension_start: ptr::null_mut(),
+                major_version: XLA_FFI_API_MAJOR,
+                minor_version: XLA_FFI_API_MINOR,
+            },
+            internal_api: ptr::null(),
+            error_create: Some(capture_error_create),
+            error_get_details: None,
+            error_destroy: None,
+            handler_register: None,
+            stream_get: None,
+            type_register: None,
+            invoke_context_get: None,
+            state_set: None,
+            state_get: None,
+            device_memory_allocate: None,
+            device_memory_free: None,
+            thread_pool_schedule: None,
+            thread_pool_num_threads: None,
+            future_create: None,
+            future_set_available: None,
+            future_set_error: None,
+            run_id_get: None,
+            device_ordinal_get: None,
+            invoke_context_find_extension: None,
+            custom_options_get: None,
+        };
+        let mut frame = XLA_FFI_CallFrame {
+            struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+            extension_start: ptr::null_mut(),
+            api: &api,
+            ctx: ptr::null_mut(),
+            stage: XLA_FFI_STAGE_INSTANTIATE,
+            args: XLA_FFI_Args {
+                struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                args: ptr::null_mut(),
+            },
+            rets: XLA_FFI_Rets {
+                struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                rets: ptr::null_mut(),
+            },
+            attrs: XLA_FFI_Attrs {
+                struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                extension_start: ptr::null_mut(),
+                size: 3,
+                types: types.as_mut_ptr(),
+                names: names.as_mut_ptr(),
+                attrs: vals.as_mut_ptr(),
+            },
+            future: ptr::null_mut(),
+        };
+        LAST_ERRC.store(0, Ordering::SeqCst);
+        let err = unsafe { rime_cuda_handler(&mut frame) };
+        match prev_loc {
+            Some((r, s)) => registry::set_persistent_cache_location(Some(r), s),
+            None => registry::set_persistent_cache_location(None, None),
+        }
+        assert!(!err.is_null(), "INSTANTIATE must reject non-empty zeroed_ret_indices");
+        assert_eq!(LAST_ERRC.load(Ordering::SeqCst), XLA_FFI_ERR_UNIMPLEMENTED);
     }
 }

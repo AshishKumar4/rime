@@ -276,6 +276,7 @@ impl Stage4FamilyPlan {
                     ptx_version: g.module.ptx_version,
                     ptx_text: g.ptx_text,
                     formal_abi: g.formal_abi,
+                    zeroed_output_indices: Vec::new(),
                 })
             }
             Self::Recurrence {
@@ -312,6 +313,7 @@ impl Stage4FamilyPlan {
                     ptx_version: g.module.ptx_version,
                     ptx_text: g.ptx_text,
                     formal_abi: g.formal_abi,
+                    zeroed_output_indices: Vec::new(),
                 })
             }
         }

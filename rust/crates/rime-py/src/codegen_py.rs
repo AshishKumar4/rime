@@ -22,13 +22,13 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHardwareFacts,
-    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, derive_gemm_plan,
-    derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx,
-    emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_stage4_gemm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
+    GemmHardwareFacts, GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    derive_gemm_plan_for_layout_and_split, derive_gemm_tma_box_mn, emit_gemm_hook_epilogue_ptx,
+    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
+    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_overwrite,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{IsaRequest, legalize_nvidia_request};
@@ -109,6 +109,10 @@ fn kernel_to_py<'py>(py: Python<'py>, k: &GeneratedKernel) -> PyResult<Bound<'py
     d.set_item("uses_tma", k.uses_tma)?;
     d.set_item("param_signature", param_sig)?;
     d.set_item("abi_spec", PyBytes::new(py, &abi_bytes))?;
+    d.set_item(
+        "zeroed_ret_indices",
+        PyList::new(py, k.formal_abi.zeroed_ret_indices.iter().copied())?,
+    )?;
     d.set_item(
         "required_block",
         (
@@ -1247,6 +1251,12 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     format="mxfp8",
     transpose=false,
     tiled_scales=false,
+    dual_orientation=false,
+    tiled_scales_col=false,
+    batched=false,
+    has_live=false,
+    rounded_to=None,
+    dynamic_tensor_scale=false,
     fused_gated_swiglu=false,
     keep_activation=false,
     accurate=false,
@@ -1261,6 +1271,12 @@ fn codegen_emit_block_quantize_ptx<'py>(
     format: &str,
     transpose: bool,
     tiled_scales: bool,
+    dual_orientation: bool,
+    tiled_scales_col: bool,
+    batched: bool,
+    has_live: bool,
+    rounded_to: Option<&str>,
+    dynamic_tensor_scale: bool,
     fused_gated_swiglu: bool,
     keep_activation: bool,
     accurate: bool,
@@ -1272,12 +1288,22 @@ fn codegen_emit_block_quantize_ptx<'py>(
         "nvfp4" => BlockQuantFormat::NvFp4,
         other => return Err(val_err(format!("unknown BlockQuantFormat {other:?}"))),
     };
+    let rt = match rounded_to {
+        Some(s) => Some(parse_io_dtype(s)?),
+        None => None,
+    };
     let spec = BlockQuantizeSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: parse_io_dtype(io_dtype)?,
         format: fmt,
         transpose,
         tiled_scales,
+        dual_orientation,
+        tiled_scales_col,
+        batched,
+        has_live,
+        rounded_to: rt,
+        dynamic_tensor_scale,
         fused_gated_swiglu,
         keep_activation,
         accurate,
@@ -1335,6 +1361,7 @@ fn codegen_emit_router_ptx<'py>(
     uses_pdl=false,
     threads_per_block=128,
     row_width_hint=2560,
+    out_dtype=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_gather_row_ptx<'py>(
@@ -1348,15 +1375,25 @@ fn codegen_emit_gather_row_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    out_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let gk = match kind {
         "gather_sum" => GatherRowKind::GatherSum,
         "gather_dot" => GatherRowKind::GatherDot,
         other => return Err(val_err(format!("unknown GatherRowKind {other:?}"))),
     };
+    let io_dt = parse_io_dtype(io_dtype)?;
+    let out_dt = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => match gk {
+            GatherRowKind::GatherDot => ReductionIoDType::F32,
+            GatherRowKind::GatherSum => io_dt,
+        },
+    };
     let spec = GatherRowSpec {
         target_sm: parse_target_sm(target_sm)?,
-        io_dtype: parse_io_dtype(io_dtype)?,
+        io_dtype: io_dt,
+        out_dtype: out_dt,
         kind: gk,
         routes,
         has_weights,
@@ -1462,6 +1499,8 @@ fn build_gemm_plan_request(
     requested_tile_n=0,
     requested_tile_k=0,
     requested_stages=0,
+    b_layout="nk",
+    allow_split_k=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -1487,7 +1526,18 @@ fn codegen_plan_gemm_launch<'py>(
     requested_tile_n: u32,
     requested_tile_k: u32,
     requested_stages: u32,
+    b_layout: &str,
+    allow_split_k: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let b_kn = match b_layout {
+        "nk" => false,
+        "kn" => true,
+        other => {
+            return Err(val_err(format!(
+                "unsupported b_layout {other:?} (expected 'nk' or 'kn')"
+            )));
+        }
+    };
     let sm = parse_target_sm(target_sm)?;
     let facts = GemmHardwareFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let req = build_gemm_plan_request(
@@ -1512,7 +1562,10 @@ fn codegen_plan_gemm_launch<'py>(
         requested_tile_k,
         requested_stages,
     )?;
-    let plan = derive_gemm_plan(req, facts)
+    if b_kn && !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
+        return Err(val_err("b_layout='kn' is only supported for dense and grouped_gmm"));
+    }
+    let (plan, _) = derive_gemm_plan_for_layout_and_split(req, facts, b_kn, allow_split_k)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
@@ -1564,6 +1617,12 @@ fn codegen_plan_gemm_launch<'py>(
     requested_tile_n=0,
     requested_tile_k=0,
     requested_stages=0,
+    b_layout="nk",
+    has_a_tensor_scale=false,
+    has_b_tensor_scale=false,
+    has_b_column_scales=false,
+    has_out_tensor_scale_buf=false,
+    allow_split_k=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_stage4_gemm_ptx<'py>(
@@ -1586,7 +1645,18 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     requested_tile_n: u32,
     requested_tile_k: u32,
     requested_stages: u32,
+    b_layout: &str,
+    has_a_tensor_scale: bool,
+    has_b_tensor_scale: bool,
+    has_b_column_scales: bool,
+    has_out_tensor_scale_buf: bool,
+    allow_split_k: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let b_kn = match b_layout {
+        "nk" => false,
+        "kn" => true,
+        other => return Err(val_err(format!("unsupported b_layout {other:?} (expected 'nk' or 'kn')"))),
+    };
     let req = build_gemm_plan_request(
         "dense",
         dtype,
@@ -1609,9 +1679,21 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
         requested_tile_k,
         requested_stages,
     )?;
-    let generated = emit_stage4_gemm_ptx(Stage4GemmSpec {
+    let spec = Stage4GemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
+        b_kn,
+        epilogue_scales: GemmEpilogueScales {
+            has_a_tensor_scale,
+            has_b_tensor_scale,
+            has_b_column_scales,
+            has_out_tensor_scale_buf,
+        },
+    };
+    let generated = (if allow_split_k {
+        emit_stage4_gemm_ptx(spec)
+    } else {
+        emit_stage4_gemm_ptx_overwrite(spec)
     })
     .map_err(|err| val_err(format!("stage4 gemm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1633,6 +1715,10 @@ fn codegen_emit_stage4_gemm_ptx<'py>(
     accumulate=false,
     uses_pdl=false,
     accurate=false,
+    b_layout="nk",
+    has_a_tensor_scale=false,
+    has_b_tensor_scale=false,
+    has_b_column_scales=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_grouped_gmm_ptx<'py>(
@@ -1649,7 +1735,16 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     accumulate: bool,
     uses_pdl: bool,
     accurate: bool,
+    b_layout: &str,
+    has_a_tensor_scale: bool,
+    has_b_tensor_scale: bool,
+    has_b_column_scales: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let b_kn = match b_layout {
+        "nk" => false,
+        "kn" => true,
+        other => return Err(val_err(format!("unsupported b_layout {other:?} (expected 'nk' or 'kn')"))),
+    };
     let req = build_gemm_plan_request(
         "gmm",
         dtype,
@@ -1675,6 +1770,13 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     let generated = emit_grouped_gmm_ptx(GroupedGemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
+        b_kn,
+        epilogue_scales: GemmEpilogueScales {
+            has_a_tensor_scale,
+            has_b_tensor_scale,
+            has_b_column_scales,
+            has_out_tensor_scale_buf: false,
+        },
     })
     .map_err(|err| val_err(format!("grouped gmm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1736,6 +1838,8 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     let generated = emit_grouped_tgmm_ptx(GroupedGemmSpec {
         target_sm: parse_target_sm(target_sm)?,
         req,
+        b_kn: false,
+        epilogue_scales: GemmEpilogueScales::default(),
     })
     .map_err(|err| val_err(format!("grouped tgmm codegen rejected: {err:?}")))?;
     kernel_to_py(py, &generated)
@@ -1755,6 +1859,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     io_dtype="bf16",
     output_dtype="bf16",
     epilogue="plain",
+    scale_mode="none",
     groups=1,
     routed=false,
     merge=false,
@@ -1775,6 +1880,7 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     io_dtype: &str,
     output_dtype: &str,
     epilogue: &str,
+    scale_mode: &str,
     groups: u32,
     routed: bool,
     merge: bool,
@@ -1786,16 +1892,17 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     requested_splits: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
+    let req_dtype = match io {
+        ReductionIoDType::Bf16 => "bf16",
+        ReductionIoDType::F16 => "f16",
+        ReductionIoDType::F32 => "tf32",
+    };
     let req = build_gemm_plan_request(
         if merge { "gemv_merge" } else { "gemv" },
-        match io {
-            ReductionIoDType::Bf16 => "bf16",
-            ReductionIoDType::F16 => "f16",
-            ReductionIoDType::F32 => "tf32",
-        },
+        req_dtype,
         output_dtype,
         epilogue,
-        "none",
+        scale_mode,
         if routed { "rows" } else { "none" },
         m,
         n,
@@ -1841,6 +1948,7 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
     has_bias=false,
     round_logits=false,
     emit_best=false,
+    keep_oob_logsumexp=false,
     merge=false,
     uses_pdl=false,
     accurate=false,
@@ -1859,6 +1967,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
     has_bias: bool,
     round_logits: bool,
     emit_best: bool,
+    keep_oob_logsumexp: bool,
     merge: bool,
     uses_pdl: bool,
     accurate: bool,
@@ -1869,6 +1978,11 @@ fn codegen_emit_linear_ce_ptx<'py>(
     if merge && (has_bias || round_logits) {
         return Err(val_err(
             "linear_ce merge=True does not accept has_bias or round_logits",
+        ));
+    }
+    if !merge && keep_oob_logsumexp {
+        return Err(val_err(
+            "linear_ce keep_oob_logsumexp=True is only supported for merge=True",
         ));
     }
     let req = build_gemm_plan_request(
@@ -1898,6 +2012,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
         req,
         round_logits,
         emit_best,
+        keep_oob_logsumexp,
     };
     let generated = if merge {
         emit_linear_ce_merge_ptx(spec)
@@ -2176,6 +2291,7 @@ fn codegen_plan_attention_launch<'py>(
     direct=false,
     io_dtype="bf16",
     page_size=0,
+    kv_head_major_pages=false,
     mask="causal",
     window_size=0,
     softcap=false,
@@ -2200,6 +2316,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
     direct: bool,
     io_dtype: &str,
     page_size: u32,
+    kv_head_major_pages: bool,
     mask: &str,
     window_size: u32,
     softcap: bool,
@@ -2244,6 +2361,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_stages: 0,
             requested_splits,
         },
+        kv_head_major_pages,
     };
     let generated = if merge {
         emit_flash_decode_merge_ptx(spec)
@@ -2980,6 +3098,8 @@ fn codegen_emit_row_chain_ptx<'py>(
     io_dtype="bf16",
     emit_indices=false,
     emit_values=false,
+    has_keep=false,
+    mask_output=false,
     uses_pdl=false,
     threads_per_block=0,
 ))]
@@ -2991,6 +3111,8 @@ fn codegen_emit_top_k_mask_ptx<'py>(
     io_dtype: &str,
     emit_indices: bool,
     emit_values: bool,
+    has_keep: bool,
+    mask_output: bool,
     uses_pdl: bool,
     threads_per_block: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -3000,6 +3122,8 @@ fn codegen_emit_top_k_mask_ptx<'py>(
         top_k,
         emit_indices,
         emit_values,
+        has_keep,
+        mask_output,
         uses_pdl,
         threads_per_block,
     };

@@ -34,14 +34,18 @@ pub fn compute_ptx_blake3(ptx_text: &str) -> [u8; 32] {
 }
 
 /// Maps an MMA operand dtype to its hardware TMA tensor-map data encoding.
+/// Packed sub-byte FP4 (`NvFp4` / `MxFp4`, 2 contiguous nibbles per byte) uses byte-addressed
+/// `Uint8` TMA with halved inner box/global extents so TMA swizzle atoms match `U4x16Align8B`
+/// byte-for-byte while staying natively representable in XLA `se::gpu::TmaDescriptor`.
 #[inline]
 pub const fn mma_dtype_to_tma_dtype(dt: MmaDType) -> TmaDataType {
     match dt {
         MmaDType::Bf16 => TmaDataType::BFloat16,
         MmaDType::F16 => TmaDataType::Float16,
         MmaDType::Tf32 => TmaDataType::TFloat32,
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => TmaDataType::Uint8,
-        MmaDType::NvFp4 | MmaDType::MxFp4 => TmaDataType::U4x16Align8B,
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => {
+            TmaDataType::Uint8
+        }
     }
 }
 
@@ -85,8 +89,18 @@ pub fn derive_expected_tma_spec(
     }
     let data_type = mma_dtype_to_tma_dtype(mma_dtype);
     let swz = swizzle_mode_to_tma_swizzle(swizzle);
+    let req_inner_box = if mma_dtype.is_block_scaled_fp4() {
+        if !inner_box.is_multiple_of(2) {
+            return Err(format!(
+                "sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"
+            ));
+        }
+        crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box)
+    } else {
+        crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box)
+    };
     let (eff_inner_box, _subtiles, eff_swz) =
-        select_inner_box_swizzle_with_override(inner_box, data_type, Some(swz))
+        select_inner_box_swizzle_with_override(req_inner_box, data_type, Some(swz))
             .map_err(|e| format!("failed to derive FormalTmaExpectation for param #{param_index}: {e:?}"))?;
     Ok(FormalTmaExpectation {
         param_index,
@@ -254,6 +268,9 @@ pub struct FormalKernelAbi {
     pub arg_specs: Vec<FormalBufferSpec>,
     pub ret_specs: Vec<FormalBufferSpec>,
     pub allowed_aliases: Vec<AliasRule>,
+    /// Output buffer indices that MUST be zero-initialized before every launch (e.g. Split-K
+    /// `red.global.add.f32` accumulators).
+    pub zeroed_ret_indices: Vec<u8>,
     pub required_block: [u32; 3],
     pub required_cluster: [u32; 3],
     pub grid_rules: [GridDimRule; 3],
@@ -283,8 +300,20 @@ impl FormalKernelAbi {
             || self.arg_specs.len() > u8::MAX as usize
             || self.ret_specs.len() > u8::MAX as usize
             || self.allowed_aliases.len() > u8::MAX as usize
+            || self.zeroed_ret_indices.len() > u8::MAX as usize
         {
             return Err("FormalKernelAbi table length out of range".into());
+        }
+        for (i, &ret_idx) in self.zeroed_ret_indices.iter().enumerate() {
+            if usize::from(ret_idx) >= self.ret_specs.len() {
+                return Err(format!(
+                    "FormalKernelAbi zeroed_ret_indices[{i}]={ret_idx} >= ret_specs.len()={}",
+                    self.ret_specs.len()
+                ));
+            }
+            if i > 0 && ret_idx <= self.zeroed_ret_indices[i - 1] {
+                return Err("FormalKernelAbi zeroed_ret_indices must be strictly ascending".into());
+            }
         }
         if self.ptx_blake3 == [0u8; 32] {
             return Err("FormalKernelAbi ptx_blake3 must be bound to emitted PTX".into());
@@ -734,6 +763,11 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&(exp.interleave as u32).to_le_bytes());
         out.extend_from_slice(&(exp.oob_fill as u32).to_le_bytes());
     }
+    if !abi.zeroed_ret_indices.is_empty() {
+        out.push(1);
+        out.push(abi.zeroed_ret_indices.len() as u8);
+        out.extend_from_slice(&abi.zeroed_ret_indices);
+    }
     Ok(out)
 }
 
@@ -1044,6 +1078,21 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             oob_fill,
         });
     }
+    let mut zeroed_ret_indices = Vec::new();
+    if cur.pos < bytes.len() {
+        let ext_tag = cur.read_u8()?;
+        if ext_tag != 1 {
+            return Err(format!("unknown FormalKernelAbi extension tag {ext_tag}"));
+        }
+        let n_zero = usize::from(cur.read_u8()?);
+        if n_zero == 0 {
+            return Err("non-canonical empty zeroed_ret_indices extension in FormalKernelAbi".into());
+        }
+        zeroed_ret_indices.reserve(n_zero);
+        for _ in 0..n_zero {
+            zeroed_ret_indices.push(cur.read_u8()?);
+        }
+    }
     if cur.pos != bytes.len() {
         return Err("trailing bytes in FormalKernelAbi".into());
     }
@@ -1054,6 +1103,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
         arg_specs,
         ret_specs,
         allowed_aliases,
+        zeroed_ret_indices,
         required_block,
         required_cluster,
         grid_rules,
@@ -1862,6 +1912,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 2,
             },
+            kv_head_major_pages: false,
         };
         let emitted = emit_flash_decode_split_kv_ptx(spec).expect("non-paged decode");
         assert_eq!(emitted.formal_abi.scalar_rules[9], ScalarParamRule::Fixed(0));
@@ -1946,5 +1997,24 @@ mod tests {
             None,
         )
         .is_err());
+
+        // 4. FormalKernelAbi zeroed_ret_indices round-trip, canonicality, and bounds checks.
+        let mut with_zero = emitted.formal_abi.clone();
+        with_zero.zeroed_ret_indices = vec![0];
+        let wz_wire = encode_formal_abi(&with_zero).expect("encode zeroed_ret_indices");
+        assert_eq!(wz_wire.len(), wire.len() + 3);
+        assert_eq!(decode_formal_abi(&wz_wire).unwrap(), with_zero);
+
+        // Non-canonical empty extension (`tag=0x01, len=0`) is rejected by decoder.
+        let mut bad_empty_ext = wire;
+        bad_empty_ext.extend_from_slice(&[0x01, 0x00]);
+        assert!(decode_formal_abi(&bad_empty_ext).is_err());
+
+        // Duplicate, unsorted, or out-of-range zeroed_ret_indices rejected by validate_self.
+        for bad_z in [vec![0, 0], vec![1, 0], vec![2]] {
+            let mut bad_abi = emitted.formal_abi.clone();
+            bad_abi.zeroed_ret_indices = bad_z;
+            assert!(bad_abi.validate_self().is_err());
+        }
     }
 }

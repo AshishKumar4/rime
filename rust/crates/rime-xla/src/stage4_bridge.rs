@@ -40,6 +40,10 @@ pub(crate) struct PlanCursor<'a> {
 }
 
 impl<'a> PlanCursor<'a> {
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     pub(crate) fn new(
         bytes: &'a [u8],
         expected_magic: &[u8; 4],
@@ -488,9 +492,22 @@ fn derive_tma_spec_for_expectation(
             exp.param_index, exp.rank, contract.rank
         )));
     }
+    let rank = contract.rank as usize;
+    let tma_inner = contract
+        .dtype
+        .tma_inner_extent(contract.dims[rank - 1], exp.data_type)
+        .ok_or_else(|| {
+            XlaError::Verification(format!(
+                "TMA param #{} dtype {:?} (inner={}) incompatible with {:?}",
+                exp.param_index,
+                contract.dtype,
+                contract.dims[rank - 1],
+                exp.data_type
+            ))
+        })?;
     let plan = match exp.rank {
         2 => derive_tma_2d_plan_with_swizzle(
-            [contract.dims[0], contract.dims[1]],
+            [contract.dims[0], tma_inner],
             true,
             [exp.box_dim[1], exp.box_dim[0]],
             exp.data_type,
@@ -498,7 +515,7 @@ fn derive_tma_spec_for_expectation(
             Some(exp.swizzle),
         ),
         3 => derive_tma_3d_plan_with_swizzle(
-            [contract.dims[0], contract.dims[1], contract.dims[2]],
+            [contract.dims[0], contract.dims[1], tma_inner],
             [exp.box_dim[1], exp.box_dim[0]],
             exp.data_type,
             target_sm,
@@ -605,11 +622,6 @@ pub(crate) fn evaluate_formal_abi_launch(
     require_finalized_layout: bool,
     family_label: &str,
 ) -> Result<EvaluatedAbiLaunch, XlaError> {
-    if abi.subbyte_fp4 {
-        return Err(XlaError::Verification(format!(
-            "{family_label} subbyte FP4 TMA layout is not yet supported by XLA TmaDescriptor"
-        )));
-    }
     let arg_contracts = operands
         .iter()
         .map(|t| tensor_to_buffer_contract(t, require_finalized_layout, family_label))
@@ -877,6 +889,7 @@ pub(crate) struct EmittedStage4Kernel {
     pub(crate) ptx_version: (u32, u32),
     pub(crate) ptx_text: String,
     pub(crate) formal_abi: FormalKernelAbi,
+    pub(crate) zeroed_output_indices: Vec<u32>,
 }
 
 impl EmittedStage4Kernel {
@@ -891,11 +904,18 @@ impl EmittedStage4Kernel {
             .map(|k| k.name.clone())
             .filter(|n| !n.is_empty())
             .ok_or_else(|| format!("{family_label} emitter returned empty PTX module"))?;
+        let zeroed_output_indices = generated
+            .formal_abi
+            .zeroed_ret_indices
+            .iter()
+            .map(|&i| u32::from(i))
+            .collect();
         Ok(Self {
             entry_symbol,
             ptx_version: generated.module.ptx_version,
             ptx_text: generated.ptx_text,
             formal_abi: generated.formal_abi,
+            zeroed_output_indices,
         })
     }
 }
@@ -1302,7 +1322,7 @@ pub(crate) fn finalize_stage4_compile(
         raw_cluster
     };
     let shared_memory_bytes = emitted.formal_abi.smem_bytes;
-    let zeroed_output_indices = Vec::new();
+    let zeroed_output_indices = emitted.zeroed_output_indices;
     let kernel_digest = compute_kernel_digest(
         target_sm,
         &emitted.entry_symbol,

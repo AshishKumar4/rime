@@ -15,12 +15,12 @@ use rime_ptx::codegen::attention::{
     emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    GemmCodegenSpec, GemmEpilogue, GemmGateActivation, GemmGatherMode, GemmHookKernelSpec,
-    GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec,
-    LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_gemm_hook_epilogue_ptx,
-    emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
-    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
-    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
+    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGateActivation, GemmGatherMode,
+    GemmHookKernelSpec, GemmHookOp, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+    GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
+    emit_gemm_hook_epilogue_ptx, emit_gemm_hook_epilogue_vjp_ptx, emit_gemm_ptx,
+    emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
+    emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{MmaDType, SwizzleMode};
 use rime_ptx::codegen::recurrence::{
@@ -943,6 +943,11 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
             let g = emit_gather_row_ptx(GatherRowSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                out_dtype: if matches!(kind, GatherRowKind::GatherDot) {
+                    ReductionIoDType::F32
+                } else {
+                    ReductionIoDType::Bf16
+                },
                 kind,
                 routes,
                 has_weights: hw,
@@ -971,6 +976,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
                 format: BlockQuantFormat::MxFp8,
                 transpose: false,
                 tiled_scales: true,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
                 fused_gated_swiglu: true,
                 keep_activation: true,
                 accurate: false,
@@ -995,6 +1006,12 @@ fn ptxas_certifies_rows_family_across_all_nvidia_sms_zero_spills() {
                 format: BlockQuantFormat::NvFp4,
                 transpose: true,
                 tiled_scales: true,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
                 fused_gated_swiglu: false,
                 keep_activation: false,
                 accurate: false,
@@ -1066,6 +1083,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
         let dense = emit_stage4_gemm_ptx(Stage4GemmSpec {
             target_sm: sm,
             req: base_req,
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         check_clean_cubin(
@@ -1084,6 +1103,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 epilogue: GemmEpilogue::SwigluPacked,
                 ..base_req
             },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         check_clean_cubin(
@@ -1104,6 +1125,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     epilogue: GemmEpilogue::Gelu,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1126,6 +1149,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     tiled_scales: true,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1147,6 +1172,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     epilogue: GemmEpilogue::Plain,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1168,6 +1195,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     epilogue: GemmEpilogue::Plain,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1190,6 +1219,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     m: 64,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1223,6 +1254,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                         persistent: false,
                         ..base_req
                     },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
                 })
                 .unwrap();
                 check_clean_cubin(
@@ -1249,6 +1282,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_n: 192,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1274,6 +1309,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_n: 192,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1324,6 +1361,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_n: 192,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1347,6 +1386,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_n: 24,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1367,6 +1408,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     tiled_scales: true,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1390,6 +1433,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     epilogue: GemmEpilogue::Plain,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1411,6 +1456,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     epilogue: GemmEpilogue::Plain,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1436,6 +1483,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     persistent: false,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1458,6 +1507,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_m: 128,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1481,6 +1532,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     epilogue: GemmEpilogue::Plain,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1506,6 +1559,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     uses_pdl: false,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             assert!(!unaligned_k65.uses_tma);
@@ -1532,6 +1587,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     uses_pdl: false,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1554,6 +1611,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     accumulate: true,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1574,6 +1633,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     tiled_scales: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a),
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1596,6 +1657,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 groups: 8,
                 ..base_req
             },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         check_clean_cubin(
@@ -1617,6 +1680,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 groups: 8,
                 ..base_req
             },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         check_clean_cubin(
@@ -1643,6 +1708,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 groups: 4,
                 ..base_req
             },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         check_clean_cubin(
@@ -1663,6 +1730,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 groups: 8,
                 ..base_req
             },
+            b_kn: false,
+            epilogue_scales: GemmEpilogueScales::default(),
         })
         .unwrap();
         check_clean_cubin(
@@ -1803,6 +1872,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             },
             round_logits: true,
             emit_best: true,
+            keep_oob_logsumexp: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -1829,6 +1899,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
             },
             round_logits: false,
             emit_best: true,
+            keep_oob_logsumexp: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -1897,6 +1968,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                             groups: 4,
                             ..base_req
                         },
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
                     })
                     .unwrap(),
                 ),
@@ -1915,6 +1988,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                             groups: 4,
                             ..base_req
                         },
+                        b_kn: false,
+                        epilogue_scales: GemmEpilogueScales::default(),
                     })
                     .unwrap(),
                 ),
@@ -1935,6 +2010,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                         },
                         round_logits: false,
                         emit_best: true,
+                        keep_oob_logsumexp: false,
                     })
                     .unwrap(),
                 ),
@@ -1964,6 +2040,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_k: 128,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -1986,6 +2064,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     groups: 4,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             check_clean_cubin(
@@ -2011,6 +2091,7 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 },
                 round_logits: false,
                 emit_best: false,
+                keep_oob_logsumexp: false,
             })
             .unwrap();
             check_clean_cubin(
@@ -2035,6 +2116,8 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                     requested_tile_k: 64,
                     ..base_req
                 },
+                b_kn: false,
+                epilogue_scales: GemmEpilogueScales::default(),
             })
             .unwrap();
             assert!(!m64_n48.uses_tma && m64_n48.formal_abi.tma_expectations.is_empty());
@@ -2043,6 +2126,130 @@ fn ptxas_certifies_stage4_gemm_and_moe_grouped_across_all_nvidia_sms_zero_spills
                 &m64_n48.ptx_text,
                 sm,
                 &m64_n48.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+            // Zero-copy N-minor `b_kn = true` (`B[K, N]` / `W[G, K, N]`): dense BF16, SwiGLU,
+            // FP8, unaligned-N (`N=260`), and grouped `gmm` (`W[8, K, N]`, `SwigluPacked` + gather).
+            for (tag, ep, dt, n_dim) in [
+                ("gemm_kn_bf16", GemmEpilogue::Plain, MmaDType::Bf16, 4096u32),
+                ("gemm_kn_swiglu", GemmEpilogue::SwigluPacked, MmaDType::Bf16, 4096u32),
+                ("gemm_kn_fp8", GemmEpilogue::Plain, MmaDType::F8E4M3, 512u32),
+                ("gemm_kn_unaligned_n260", GemmEpilogue::Plain, MmaDType::Bf16, 260u32),
+            ] {
+                let kn_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        dtype: dt,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: ep,
+                        m: 512,
+                        n: n_dim,
+                        k: 512,
+                        ..base_req
+                    },
+                    b_kn: true,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                })
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &kn_k.ptx_text,
+                    sm,
+                    &kn_k.module.kernels[0].name,
+                    &ptxas,
+                    &scratch,
+                    &mut failures,
+                );
+            }
+            let gmm_kn = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    gather_mode: GemmGatherMode::GatheredRows,
+                    m: 512,
+                    n: 512,
+                    k: 256,
+                    groups: 8,
+                    ..base_req
+                },
+                b_kn: true,
+                epilogue_scales: GemmEpilogueScales::default(),
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gmm_kn_swiglu_gath",
+                &gmm_kn.ptx_text,
+                sm,
+                &gmm_kn.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+            // Traced device-buffer tensor/column scales (+ NVFP4 output tensor scale buffer on Blackwell).
+            let dev_scales = GemmEpilogueScales {
+                has_a_tensor_scale: true,
+                has_b_tensor_scale: true,
+                has_b_column_scales: true,
+                has_out_tensor_scale_buf: matches!(
+                    sm,
+                    TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
+                ),
+            };
+            let sc_dense = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    output_dtype: if dev_scales.has_out_tensor_scale_buf {
+                        GemmOutputDType::NvFp4
+                    } else {
+                        GemmOutputDType::Bf16
+                    },
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    m: 256,
+                    n: 256,
+                    k: 128,
+                    ..base_req
+                },
+                b_kn: false,
+                epilogue_scales: dev_scales,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_traced_dev_scales_swiglu",
+                &sc_dense.ptx_text,
+                sm,
+                &sc_dense.module.kernels[0].name,
+                &ptxas,
+                &scratch,
+                &mut failures,
+            );
+            let sc_gmm = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    epilogue: GemmEpilogue::SwigluPacked,
+                    m: 256,
+                    n: 256,
+                    k: 128,
+                    groups: 4,
+                    ..base_req
+                },
+                b_kn: true,
+                epilogue_scales: GemmEpilogueScales {
+                    has_a_tensor_scale: true,
+                    has_b_tensor_scale: true,
+                    has_b_column_scales: true,
+                    has_out_tensor_scale_buf: false,
+                },
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gmm_kn_traced_dev_scales_swiglu",
+                &sc_gmm.ptx_text,
+                sm,
+                &sc_gmm.module.kernels[0].name,
                 &ptxas,
                 &scratch,
                 &mut failures,
@@ -2103,6 +2310,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2122,6 +2330,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
                 kind: AttentionScheduleKind::DecodeMerge,
                 ..base_req
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2209,6 +2418,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: mla576_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2341,6 +2551,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: tc_dec_req,
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2359,6 +2570,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
                 kind: AttentionScheduleKind::DecodeSplitKv,
                 ..tc_dec_req
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2452,6 +2664,7 @@ fn ptxas_certifies_stage4_flash_decode_and_qsa_attention_across_all_nvidia_sms_z
                 requested_stages: 0,
                 requested_splits: 0,
             },
+            kv_head_major_pages: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2776,6 +2989,8 @@ fn ptxas_certifies_stage4_recurrence_step_bwd_and_conv1d_across_all_nvidia_sms_z
             top_k: 100,
             emit_indices: true,
             emit_values: true,
+            has_keep: false,
+            mask_output: false,
             uses_pdl: pdl,
             threads_per_block: 0,
         })
