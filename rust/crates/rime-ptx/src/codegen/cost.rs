@@ -13,7 +13,7 @@ use rime_facts::work::{
 };
 
 use crate::codegen::gemm::plan::{
-    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
+    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, derive_gemm_plan,
 };
 use crate::codegen::ir::MmaDType;
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -124,12 +124,43 @@ pub fn gemm_plan_seconds(
     Ok(Some(launch_seconds(&work, programs, &target, resident, warps, None)))
 }
 
+/// `req` with the tile whose plan has the lowest price, of those the planner allows. Sides that `req` states stay, and at
+/// the same price so does the planner's own tile, which is also the answer for kinds that have no price.
+pub fn cheapest_gemm_request(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Result<GemmPlanRequest, GemmPlanError> {
+    let own = derive_gemm_plan(req, *facts)?;
+    let Some(mut least) = gemm_plan_seconds(&req, &own, facts)? else {
+        return Ok(req);
+    };
+    // The planner takes no longer side, and no other multiple.
+    let sides = |asked: u32, step: u32| if asked > 0 { vec![asked] } else { (step..=256).step_by(step as usize).collect() };
+    let mut best = req;
+    for tile_m in sides(req.requested_tile_m, 32) {
+        for tile_n in sides(req.requested_tile_n, 8) {
+            for tile_k in sides(req.requested_tile_k, 16) {
+                let asked = GemmPlanRequest {
+                    requested_tile_m: tile_m,
+                    requested_tile_n: tile_n,
+                    requested_tile_k: tile_k,
+                    ..req
+                };
+                let Ok(plan) = derive_gemm_plan(asked, *facts) else { continue };
+                let price = gemm_plan_seconds(&asked, &plan, facts)?;
+                if let Some(price) = price.filter(|price| *price < least) {
+                    (least, best) = (price, asked);
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::gemm::plan::{
-        GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode, derive_gemm_plan,
-    };
+    use crate::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode};
     use rime_facts::TargetSm;
 
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
@@ -171,6 +202,36 @@ mod tests {
             let large = price(4096, 4096, 4096);
             assert!(small.is_finite() && small > 0.0, "{sm:?}: {small}");
             assert!(large.is_finite() && large > small, "{sm:?}: {small} {large}");
+        }
+    }
+
+    #[test]
+    fn no_legal_tile_is_cheaper_than_the_cheapest() {
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let price = |req| {
+                let plan = derive_gemm_plan(req, facts).ok()?;
+                gemm_plan_seconds(&req, &plan, &facts).unwrap()
+            };
+            for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {
+                let least = price(cheapest_gemm_request(request(m, n, k), &facts).unwrap()).unwrap();
+                for requested_tile_m in [0, 64, 128, 256] {
+                    for requested_tile_n in [0, 64, 128, 192, 256] {
+                        for requested_tile_k in [0, 32, 64, 128] {
+                            let req = GemmPlanRequest {
+                                requested_tile_m,
+                                requested_tile_n,
+                                requested_tile_k,
+                                ..request(m, n, k)
+                            };
+                            assert!(price(req).is_none_or(|other| other >= least), "{sm:?} {req:?}");
+                        }
+                    }
+                }
+            }
+            // What is asked for stays.
+            let asked = GemmPlanRequest { requested_tile_n: 64, ..request(1024, 1024, 256) };
+            assert_eq!(cheapest_gemm_request(asked, &facts).unwrap().requested_tile_n, 64);
         }
     }
 
