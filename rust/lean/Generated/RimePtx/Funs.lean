@@ -5620,7 +5620,7 @@ def codegen.attention.plan.blackwell_prefill_lookahead
   (stages : Std.U32) (max_tmem_columns : Std.U32) :
   Result Std.U32
   := do
-  if stages < 2#u32
+  if stages < 3#u32
   then ok 1#u32
   else
     let o ← lift (U32.checked_mul block_kv 2#u32)
