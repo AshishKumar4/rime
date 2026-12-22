@@ -48,6 +48,9 @@ pub trait Loaded: Send + Sync {
     /// Starts the program on memory for each of its arguments and results. An argument whose memory a result takes
     /// over has the same as that result. Arguments may still be computed: they are there when all of `after` is over.
     /// The event returned is over when all results are written.
+    ///
+    /// Of programs that use the same memory, each finds it as those started before it leave it, and changes it only when
+    /// they are done with it, whether or not they are over when this returns.
     fn run(&self, inputs: &[Arc<dyn Memory>], outputs: &[Arc<dyn Memory>], after: &[Event]) -> Result<Event, Error>;
 
     /// Bytes of machine code it is.

@@ -1,0 +1,25 @@
+# Its own workspace, as rime-runtime's: building it needs CUDA 13 headers.
+[workspace]
+
+[package]
+name = "rime-pjrt-cuda"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The PJRT plugin that runs programs on CUDA devices with Rime's kernels"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rime-pjrt = { path = "../rime-pjrt" }
+rime-runtime = { path = "../rime-runtime" }
+rime-xla = { path = "../rime-xla" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "warn"
