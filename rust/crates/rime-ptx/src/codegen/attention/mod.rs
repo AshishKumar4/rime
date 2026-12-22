@@ -811,20 +811,12 @@ fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
-/// Shared full-tile 2-row online softmax + O rescale + register-resident `P` packing for both
-/// Hopper RS-mode `wgmma.m64nNk16` and Ampere/Ada/SM120 `mma.sync.m16n8k16` (identical Table-139
-/// 4-lane per-row fragment layout: each thread holds `row0 = %r_q_tok` and `row1 = %r_q_tok1`).
-fn emit_two_row_online_softmax_and_pack_p(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    s_groups: u32,
-    o_groups: u32,
-    pv_steps: u32,
-) {
-    let pack_op = match spec.dtype {
-        MmaDType::F16 => "cvt.rn.f16x2.f32",
-        _ => "cvt.rn.bf16x2.f32",
-    };
+/// The first part of the full-tile 2-row online softmax that Hopper RS-mode `wgmma.m64nNk16` and Ampere/Ada/SM120
+/// `mma.sync.m16n8k16` share (identical Table-139 4-lane per-row fragment layout: each thread holds `row0 = %r_q_tok` and
+/// `row1 = %r_q_tok1`). It scales and masks the scores, finds each row's new maximum and the factor `%f_alpha{0,1}` its
+/// output takes, turns the scores into probabilities in place and adds them into `%f_l{0,1}`. It touches neither the
+/// output nor `P`, which a product of the tile before may still be using.
+fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_groups: u32) {
     body.extend([
         "// Full-tile 2-row online softmax (row0 = %r_q_tok, row1 = %r_q_tok1).".into(),
         "shl.b32 %r_kv_col, %r_col_lane, 1;".into(),
@@ -891,39 +883,21 @@ fn emit_two_row_online_softmax_and_pack_p(
         body.push(format!("ex2.approx.f32 {alpha_reg}, {alpha_reg};"));
         body.push(format!("mov.f32 {m_reg}, {m_new};"));
     }
-    for g in 0..o_groups {
-        let r0 = g * 4;
-        body.push(format!("mul.f32 %f_o{r0}, %f_o{r0}, %f_alpha0;"));
-        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha0;", r0 + 1, r0 + 1));
-        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 2, r0 + 2));
-        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 3, r0 + 3));
-    }
     body.extend([
         "mov.f32 %f_row_sum0, 0f00000000;".into(),
         "mov.f32 %f_row_sum1, 0f00000000;".into(),
     ]);
-    for step in 0..pv_steps {
-        let g0 = step * 2;
-        let g1 = g0 + 1;
-        let p_base = step * 4;
-        for (pair_idx, g) in [g0, g1].into_iter().enumerate() {
-            let r0 = g * 4;
-            for (is_bot, r_even, r_odd) in [(false, r0, r0 + 1), (true, r0 + 2, r0 + 3)] {
-                let (m_reg, sum_reg, all_masked_p) = if is_bot {
-                    ("%f_m1", "%f_row_sum1", "%p_all_masked1")
-                } else {
-                    ("%f_m0", "%f_row_sum0", "%p_all_masked0")
-                };
-                for r in [r_even, r_odd] {
-                    body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_reg};"));
-                    body.push(format!(
-                        "selp.f32 %f_s{r}, 0fFF800000, %f_s{r}, {all_masked_p};"
-                    ));
-                    body.push(format!("ex2.approx.f32 %f_s{r}, %f_s{r};"));
-                    body.push(format!("add.f32 {sum_reg}, {sum_reg}, %f_s{r};"));
-                }
-                let p_idx = p_base + (pair_idx as u32) * 2 + u32::from(is_bot);
-                body.push(format!("{pack_op} %r_p{p_idx}, %f_s{r_odd}, %f_s{r_even};"));
+    for g in 0..s_groups {
+        let r0 = g * 4;
+        for (m_reg, sum_reg, all_masked_p, regs) in [
+            ("%f_m0", "%f_row_sum0", "%p_all_masked0", [r0, r0 + 1]),
+            ("%f_m1", "%f_row_sum1", "%p_all_masked1", [r0 + 2, r0 + 3]),
+        ] {
+            for r in regs {
+                body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_reg};"));
+                body.push(format!("selp.f32 %f_s{r}, 0fFF800000, %f_s{r}, {all_masked_p};"));
+                body.push(format!("ex2.approx.f32 %f_s{r}, %f_s{r};"));
+                body.push(format!("add.f32 {sum_reg}, {sum_reg}, %f_s{r};"));
             }
         }
     }
@@ -940,6 +914,30 @@ fn emit_two_row_online_softmax_and_pack_p(
             body.push(format!("add.f32 {row_sum}, {row_sum}, %f_shfl;"));
         }
         body.push(format!("fma.rn.f32 {l_reg}, {l_reg}, {alpha_reg}, {row_sum};"));
+    }
+}
+
+/// The second part: the output takes the rows' new maxima, and the probabilities are packed into register-resident `P`.
+fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_groups: u32, pv_steps: u32) {
+    let pack_op = match spec.dtype {
+        MmaDType::F16 => "cvt.rn.f16x2.f32",
+        _ => "cvt.rn.bf16x2.f32",
+    };
+    for g in 0..o_groups {
+        let r0 = g * 4;
+        body.push(format!("mul.f32 %f_o{r0}, %f_o{r0}, %f_alpha0;"));
+        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha0;", r0 + 1, r0 + 1));
+        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 2, r0 + 2));
+        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 3, r0 + 3));
+    }
+    for step in 0..pv_steps {
+        for (pair_idx, g) in [step * 2, step * 2 + 1].into_iter().enumerate() {
+            let r0 = g * 4;
+            for (is_bot, r_even, r_odd) in [(false, r0, r0 + 1), (true, r0 + 2, r0 + 3)] {
+                let p_idx = step * 4 + (pair_idx as u32) * 2 + u32::from(is_bot);
+                body.push(format!("{pack_op} %r_p{p_idx}, %f_s{r_odd}, %f_s{r_even};"));
+            }
+        }
     }
 }
 
@@ -2245,13 +2243,19 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("mad.lo.u32 %r_q_addr, %r_local_q, {}, %r_q_addr;", 64 * d_atom_bytes),
         ]);
     }
+    // With two stages or more, a tile's scores multiply while the tile before multiplies its values, and its softmax runs
+    // while those values multiply (FlashAttention 3's overlap within a warpgroup): a stage is free once the values of its
+    // tile are multiplied, a tile later. With one stage the next tile could not load before then, so each tile multiplies
+    // its values before the next scores.
+    let overlapped = spec.stages >= 2;
     body.extend([
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
+        "setp.eq.u32 %p_first_kv, %r_tid, %r_tid;".into(),
         "L_H_KV_LOOP:".into(),
         "setp.ge.u32 %p_done, %r_kv, %r_kv_end;".into(),
-        "@%p_done bra L_H_EXIT;".into(),
+        format!("@%p_done bra {};", if overlapped { "L_H_TAIL" } else { "L_H_EXIT" }),
         format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
         format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
         format!("add.u32 %r_v_addr, %r_k_addr, {kv_tile_bytes};"),
@@ -2279,37 +2283,79 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "wgmma.mma_async.sync.aligned.m64n{wgmma_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{s_reg_list}}}, %rd_dq, %rd_dk, {tail}"
         ));
     }
-    body.extend([
-        "wgmma.commit_group.sync.aligned;".into(),
-        "wgmma.wait_group.sync.aligned 0;".into(),
-    ]);
-    emit_two_row_online_softmax_and_pack_p(&mut body, spec, s_groups, o_groups, pv_steps);
-    // Register-resident RS-mode `PV` WGMMA with MN-major `V` (`imm-trans-b = 1`).
-    body.push("wgmma.fence.sync.aligned;".into());
-    for step in 0..pv_steps {
-        let p_base = step * 4;
-        let v_step_off = step * v_wk_bytes;
-        body.push(format!("add.u32 %r_step_b, %r_v_addr, {v_step_off};"));
-        emit_smem_desc_addr(&mut body, "%rd_dk", &format!("{desc_v_base}"), "%r_step_b", "%rd_tmp");
-        body.push(format!(
-            "wgmma.mma_async.sync.aligned.m64n{o_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{o_reg_list}}}, {{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}, %rd_dk, 1, 1, 1, 1;",
-            p_base,
-            p_base + 1,
-            p_base + 2,
-            p_base + 3,
-        ));
+    body.push("wgmma.commit_group.sync.aligned;".into());
+    // Register-resident RS-mode `PV` WGMMA with MN-major `V` (`imm-trans-b = 1`) of the values at `v`.
+    let multiply_values = |body: &mut Vec<String>, v: &str| {
+        for step in 0..pv_steps {
+            let p_base = step * 4;
+            let v_step_off = step * v_wk_bytes;
+            body.push(format!("add.u32 %r_step_b, {v}, {v_step_off};"));
+            emit_smem_desc_addr(body, "%rd_dk", &format!("{desc_v_base}"), "%r_step_b", "%rd_tmp");
+            body.push(format!(
+                "wgmma.mma_async.sync.aligned.m64n{o_n}k{wk}.f32.{dtype_ptx}.{dtype_ptx} {{{o_reg_list}}}, {{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}, %rd_dk, 1, 1, 1, 1;",
+                p_base,
+                p_base + 1,
+                p_base + 2,
+                p_base + 3,
+            ));
+        }
+        body.push("wgmma.commit_group.sync.aligned;".into());
+    };
+    if overlapped {
+        // The values of the tile before multiply behind these scores; the softmax needs only the scores.
+        body.push("@%p_first_kv bra L_H_SCORES_ONLY;".into());
+        multiply_values(&mut body, "%r_v_prev");
+        body.extend([
+            "wgmma.wait_group.sync.aligned 1;".into(),
+            "bra L_H_SCORED;".into(),
+            "L_H_SCORES_ONLY:".into(),
+            "wgmma.wait_group.sync.aligned 0;".into(),
+            "L_H_SCORED:".into(),
+        ]);
+        emit_two_row_softmax(&mut body, spec, s_groups);
+        // The output and `P` are free, and the stage before with them, once its values are multiplied.
+        body.extend([
+            "@%p_first_kv bra L_H_PACK;".into(),
+            "wgmma.wait_group.sync.aligned 0;".into(),
+            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
+            "L_H_PACK:".into(),
+        ]);
+        emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
+        body.extend([
+            "mov.u32 %r_v_prev, %r_v_addr;".into(),
+            "mov.u32 %r_empty_prev, %r_empty_bar;".into(),
+        ]);
+    } else {
+        body.push("wgmma.wait_group.sync.aligned 0;".into());
+        emit_two_row_softmax(&mut body, spec, s_groups);
+        emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
+        body.push("wgmma.fence.sync.aligned;".into());
+        multiply_values(&mut body, "%r_v_addr");
+        body.extend([
+            "wgmma.wait_group.sync.aligned 0;".into(),
+            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
+        ]);
     }
     body.extend([
-        "wgmma.commit_group.sync.aligned;".into(),
-        "wgmma.wait_group.sync.aligned 0;".into(),
-        "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
+        "setp.ne.u32 %p_first_kv, %r_tid, %r_tid;".into(),
         format!("add.u32 %r_kv, %r_kv, {};", spec.block_kv),
     ]);
     emit_ring_advance(&mut body, spec.stages, "H");
-    body.extend([
-        "bra L_H_KV_LOOP;".into(),
-        "L_H_EXIT:".into(),
-    ]);
+    body.push("bra L_H_KV_LOOP;".into());
+    if overlapped {
+        // The last tile's values.
+        body.extend([
+            "L_H_TAIL:".into(),
+            "@%p_first_kv bra L_H_EXIT;".into(),
+            "wgmma.fence.sync.aligned;".into(),
+        ]);
+        multiply_values(&mut body, "%r_v_prev");
+        body.extend([
+            "wgmma.wait_group.sync.aligned 0;".into(),
+            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
+        ]);
+    }
+    body.push("L_H_EXIT:".into());
     emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
     body.push("L_H_DONE:".into());
     if spec.uses_pdl {
@@ -2347,6 +2393,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                     "%p_zero_l",
                     "%p_lse_w",
                     "%p_in_q",
+                    "%p_first_kv",
                 ],
             ),
             PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
@@ -2361,6 +2408,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                     "%r_q_row_base",
                     "%r_q_last",
                     "%r_win_hi",
+                    "%r_v_prev",
+                    "%r_empty_prev",
                     "%r_cons_tid",
                     "%r_cons_warp",
                     "%r_group",
@@ -2768,7 +2817,8 @@ fn build_mma_sync_attn_kernel(
             }
         }
         // Shared full-tile 2-row online softmax packing `P` directly into `%r_p[0..p_regs]` (zero SMEM P!).
-        emit_two_row_online_softmax_and_pack_p(body, spec, s_groups, o_n_tiles, pv_steps);
+        emit_two_row_softmax(body, spec, s_groups);
+        emit_two_row_rescale_and_pack_p(body, spec, o_n_tiles, pv_steps);
         // Register-resident `P @ V` across `pv_steps = block_kv / 16` and `o_n_tiles = head_dim / 8`.
         for step in 0..pv_steps {
             let p_base = step * 4;
