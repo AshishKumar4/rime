@@ -79,6 +79,9 @@ struct Clock {
     sync: Vec<u32>,
     proxy: Vec<u32>,
     tmem: Vec<u32>,
+    /// What had happened before, observed or not: an operation that proves nothing of what came before it still came
+    /// after that. It says when an arrival can happen, and orders no access.
+    over: Vec<u32>,
 }
 
 fn at(view: &[u32], comp: u32) -> u32 {
@@ -107,6 +110,7 @@ impl Clock {
     fn acquire(&mut self, from: &Self) {
         join(&mut self.sync, &from.sync);
         join(&mut self.proxy, &from.proxy);
+        join(&mut self.over, &from.over);
     }
 
     fn view(&self, view: View) -> &[u32] {
@@ -162,6 +166,17 @@ impl Ticket {
         }
         shown
     }
+}
+
+/// Arrivals at an mbarrier, or bytes it waits for.
+struct Arrival<'k> {
+    count: u32,
+    /// Bytes the phase is to wait for besides; negative for those that came.
+    tx: i64,
+    /// What is over once it happens, which whoever has observed knows that it did.
+    by: Completion,
+    /// What it proves to whoever waits for the phase, and what is over by then.
+    shows: &'k Clock,
 }
 
 /// Who performs an access.
@@ -991,8 +1006,9 @@ struct Barrier {
     phases: u32,
     /// What waiting on this phase will prove: the joined clocks that its arrivals publish.
     arriving: Clock,
-    /// What was over by the time of this phase's arrivals, whether or not they prove it.
-    reached: Knowledge,
+    /// The last arrivals of each who arrived in this phase, and in the phase before.
+    arrivals: Vec<Completion>,
+    before: Vec<Completion>,
     /// What waiting on the completed phases proves.
     published: Clock,
     /// `(warp component, time)` of every wait that saw the current phase.
@@ -1796,9 +1812,9 @@ impl<'a> Machine<'a> {
 
     /// The clock lanes `mask` publish when they release, after which the warp's time moves on.
     fn release(&mut self, c: usize, w: usize, mask: u32) -> Clock {
-        let comp = self.warp_comp(c, w);
+        let (comp, over) = (self.warp_comp(c, w), self.over_by_now((c, w), mask));
         let warp = &mut self.ctas[c].warps[w];
-        let mut clock = Clock { sync: warp.known(mask), proxy: warp.clock.proxy.clone(), tmem: Vec::new() };
+        let mut clock = Clock { sync: warp.known(mask), proxy: warp.clock.proxy.clone(), tmem: Vec::new(), over };
         for (_, partial) in warp.partial.iter().filter(|(lanes, _)| lanes & mask != 0) {
             join(&mut clock.proxy, &partial.proxy);
         }
@@ -2200,22 +2216,34 @@ impl<'a> Machine<'a> {
         Ok(index)
     }
 
-    /// `arrivals` arrivals and `tx` more expected bytes, by a participant that observed `clock`.
-    fn arrive(
-        &mut self,
-        index: usize,
-        (arrivals, tx): (u32, i64),
-        shows: &Clock,
-        after: &Knowledge,
-    ) -> Step<()> {
+    /// Counts `arrival` in the barrier's current phase, which may end it.
+    fn arrive(&mut self, index: usize, arrival: &Arrival<'_>) -> Step<()> {
+        let &Arrival { count, tx, by, shows } = arrival;
         let comp = self.barrier_comp(index);
         let barrier = &mut self.barriers[index];
-        barrier.left = barrier.left.checked_sub(arrivals).ok_or_else(|| {
+        // One that may happen before the last phase has all of its own would be counted there.
+        if barrier.before.iter().any(|(who, time)| at(&shows.over, *who) < *time) {
+            return Err(format!(
+                "the mbarrier at shared byte {} can count an arrival or bytes of phase {} in phase {}, which may \
+                 not have ended by then",
+                barrier.at,
+                barrier.phases + 1,
+                barrier.phases
+            ));
+        }
+        barrier.left = barrier.left.checked_sub(count).ok_or_else(|| {
             format!(
                 "the mbarrier at shared byte {} gets more than its {} arrivals in one phase",
                 barrier.at, barrier.count
             )
         })?;
+        if count > 0 {
+            // Whatever comes after someone's last arrival comes after the others.
+            match barrier.arrivals.iter_mut().rev().find(|(who, _)| *who == by.0) {
+                Some((_, last)) => *last = by.1.max(*last),
+                None => barrier.arrivals.push(by),
+            }
+        }
         barrier.tx += tx;
         if barrier.tx.unsigned_abs() > MBARRIER_MOST {
             return Err(format!(
@@ -2224,12 +2252,11 @@ impl<'a> Machine<'a> {
             ));
         }
         barrier.arriving.acquire(shows);
-        join(&mut barrier.reached, after);
         if barrier.left != 0 || barrier.tx != 0 {
             return Ok(());
         }
         for &(warp, time) in &barrier.waiters {
-            if at(&barrier.reached, warp) < time {
+            if at(&barrier.arriving.over, warp) < time {
                 return Err(format!(
                     "the mbarrier at shared byte {} can complete phase {} before a waiter of phase {} polls it",
                     barrier.at,
@@ -2242,7 +2269,7 @@ impl<'a> Machine<'a> {
         barrier.phases += 1;
         barrier.expected_by = None;
         barrier.left = barrier.count;
-        barrier.reached.clear();
+        barrier.before = std::mem::take(&mut barrier.arrivals);
         let arriving = std::mem::take(&mut barrier.arriving);
         barrier.published.acquire(&arriving);
         raise(&mut barrier.published.sync, comp, barrier.phases);
@@ -2251,11 +2278,15 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// What is over once an asynchronous operation issued by this lane now arrives at a barrier: the operation starts
-    /// after everything before it in its thread. The barrier proves of that only what the operation says it does.
-    fn over_by_now(&self, (c, w, lane): (usize, usize, usize)) -> Knowledge {
+    /// What has happened before whatever the lanes `mask` start now, their own warp's part included.
+    fn over_by_now(&self, (c, w): (usize, usize), mask: u32) -> Knowledge {
         let warp = &self.ctas[c].warps[w];
-        let mut over = warp.known(1 << lane);
+        let partial = warp.partial.iter().filter(|(lanes, _)| lanes & mask != 0);
+        let mut over = Knowledge::new();
+        for clock in partial.map(|(_, clock)| clock).chain([&warp.clock]) {
+            join(&mut over, &clock.over);
+            join(&mut over, &clock.sync);
+        }
         raise(&mut over, self.warp_comp(c, w), warp.now);
         over
     }
@@ -2264,11 +2295,12 @@ impl<'a> Machine<'a> {
     /// PTX ISA 8.9.1.1 of the complete-tx operation: it "is ordered only with respect to the memory operations performed
     /// by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect
     /// to prior instructions from the issuing thread."
-    fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
-        let index = self.visible_barrier(c, by, at)?;
+    fn deliver(&mut self, c: usize, by_whom: Agent, at: u32, bytes: u32) -> Step<Access> {
+        let index = self.visible_barrier(c, by_whom, at)?;
         let access = self.phase_access(index);
-        let after = self.over_by_now((by.cta, by.warp, by.lane as usize));
-        self.arrive(index, (0, -i64::from(bytes)), &Clock::default(), &after)?;
+        let by = (self.barrier_comp(index), self.barriers[index].phases + 1);
+        let shows = Clock { over: self.over_by_now((by_whom.cta, by_whom.warp), 1 << by_whom.lane), ..Clock::default() };
+        self.arrive(index, &Arrival { count: 0, tx: -i64::from(bytes), by, shows: &shows })?;
         Ok(access)
     }
 
@@ -3018,7 +3050,8 @@ impl<'a> Machine<'a> {
                         tx: 0,
                         phases: 0,
                         arriving: Clock::default(),
-                        reached: Knowledge::new(),
+                        arrivals: Vec::new(),
+                        before: Vec::new(),
                         published: Clock::default(),
                         waiters: Vec::new(),
                         cluster_visible: None,
@@ -3047,8 +3080,9 @@ impl<'a> Machine<'a> {
                     if expect_tx.is_some() {
                         self.note_expected(cta, index, pc);
                     }
+                    let by = (self.warp_comp(c, w), self.ctas[c].warps[w].now);
                     let clock = self.release(c, w, 1 << lane);
-                    self.arrive(index, (1, tx as i64), &clock, &clock.sync)?;
+                    self.arrive(index, &Arrival { count: 1, tx: tx as i64, by, shows: &clock })?;
                 }
                 Ok(Next::Advance)
             }
@@ -4186,10 +4220,11 @@ impl<'a> Machine<'a> {
                 self.ctas.len()
             ));
         }
-        let by = self.agent(c, w, lane, Proxy::Async);
+        // "This instruction accesses its mbarrier operand using generic-proxy."
+        let by = self.agent(c, w, lane, Proxy::Generic);
         let mut shows = self.ctas[c].warps[w].observed(1 << lane);
         shows.tmem.clear();
-        let after = self.release(c, w, 1 << lane).sync;
+        shows.over = self.release(c, w, 1 << lane).over;
         let comp = self.product_comp(c, w);
         let warp = &mut self.ctas[c].warps[w];
         if let Some(products) = warp.products.take() {
@@ -4202,10 +4237,13 @@ impl<'a> Machine<'a> {
                 pipelines.note_break(OverlapRule::NeededWaits, products.pc, because);
             }
         }
-        raise(&mut shows.sync, comp, self.ctas[c].warps[w].commits);
+        // The products of earlier commits are done before those of this one.
+        let by = (comp, self.ctas[c].warps[w].commits);
+        raise(&mut shows.sync, by.0, by.1);
+        raise(&mut shows.over, by.0, by.1);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
-            self.arrive(index, (1, 0), &shows, &after)?;
+            self.arrive(index, &Arrival { count: 1, tx: 0, by, shows: &shows })?;
         }
         Ok(())
     }
