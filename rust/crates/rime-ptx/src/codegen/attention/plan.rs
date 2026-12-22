@@ -1408,20 +1408,26 @@ fn pick_prefill_for_stages(
     }
 }
 
-/// The tile of a prefill kernel, as `(stages, block_q, block_kv, resources)`, with as many stages as overlap its loads,
-/// or the most that fit.
+/// The tile of a prefill kernel, as `(stages, block_q, block_kv, resources)`, with the stages that are asked for, as many
+/// as overlap its loads, or the most that fit.
 fn pick_prefill(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
     is_bwd: bool,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
-    let mut stages = overlapped_stages(facts.family, is_bwd);
+    let asked = req.requested_stages > 0;
+    let mut stages =
+        if asked { req.requested_stages } else { overlapped_stages(facts.family, is_bwd) };
     loop {
         match pick_prefill_for_stages(req, facts, is_bwd, stages) {
             Ok((block_q, block_kv, res)) => return Ok((stages, block_q, block_kv, res)),
-            Err(why) if stages <= 1 => return Err(why),
-            Err(_) => stages -= 1,
+            Err(why) => {
+                if asked || stages <= 1 {
+                    return Err(why);
+                }
+            }
         }
+        stages -= 1;
     }
 }
 
@@ -1467,12 +1473,7 @@ fn plan_attention_prefill(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let is_bwd = matches!(req.kind, AttentionScheduleKind::PrefillBackward);
     check_prefill_caps(req, is_bwd)?;
-    let (stages, block_q, block_kv, res) = if req.requested_stages > 0 {
-        let (bq, bkv, r) = pick_prefill_for_stages(req, facts, is_bwd, req.requested_stages)?;
-        (req.requested_stages, bq, bkv, r)
-    } else {
-        pick_prefill(req, facts, is_bwd)?
-    };
+    let (stages, block_q, block_kv, res) = pick_prefill(req, facts, is_bwd)?;
     let swizzle = derive_gemm_swizzle(facts.family, req.dtype, req.head_dim);
     Ok(AttentionLaunchPlan {
         family: facts.family,

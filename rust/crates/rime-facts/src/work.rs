@@ -1712,13 +1712,10 @@ pub fn waved_spans(
 /// programs run at once, or one if no split is faster. A part takes `output_steps` steps' time besides, to write its
 /// output. Bringing the parts together is taken to cost what writing whole outputs does, so those count as free.
 pub fn split_parts(outputs: u64, steps: u32, output_steps: u32, wave: u32) -> u32 {
-    let wave_size = match NonZeroU64::new(wave as u64) {
-        Some(v) => v,
-        None => return 1,
-    };
-    if steps < 2 {
+    if wave == 0 || steps < 2 {
         return 1;
     }
+    let wave_size = at_least_one(wave as i64);
     let (steps, each) = (steps as u64, output_steps as u64);
     let parts = waved_spans(steps, each, outputs, wave_size, 2);
     let split = spans_price(steps, each, outputs, wave_size, parts);
