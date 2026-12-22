@@ -11,6 +11,7 @@ use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest,
 };
+use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
@@ -1074,10 +1075,10 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     core_matrix_layout: bool,
     tag: &str,
 ) {
-    let elem_bytes = match dtype {
-        MmaDType::Tf32 => 4u32,
-        MmaDType::Bf16 | MmaDType::F16 => 2u32,
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => 1u32,
+    let (elem_bytes, ty, elem, zero) = match dtype {
+        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
+        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
     };
     let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let total_bytes = tile_rows * row_bytes;
@@ -1090,114 +1091,71 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
     body.push(format!("@%p_v bra L_SCAL_{tag};"));
 
-    for v in 0..n_vecs {
-        let off_bytes = v * vec_stride;
-        if off_bytes == 0 {
-            body.push("mov.u32 %r_off, %r_t16;".into());
-        } else {
-            body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
+    for whole in [true, false] {
+        let path = if whole { "CP" } else { "EL" };
+        if !whole {
+            body.push(format!("bra L_STG_DONE_{tag};"));
+            body.push(format!("L_SCAL_{tag}:"));
         }
-        body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
-        body.push(format!("@!%p_v bra L_CP_{tag}_{v};"));
-        body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
-        body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
-        if core_matrix_layout {
-            // Core matrix (8 rows x 16B = 128B, LBO = 128, SBO = 8 * row_bytes).
-            body.push("shr.u32 %r_dst, %r_lr, 3;".into());
-            body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
-            body.push("shr.u32 %r_remk, %r_lc, 4;".into());
-            body.push("shl.b32 %r_remk, %r_remk, 7;".into());
-            body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
-            body.push("and.b32 %r_remk, %r_lr, 7;".into());
-            body.push("shl.b32 %r_remk, %r_remk, 4;".into());
-            body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
-            body.push("and.b32 %r_remk, %r_lc, 15;".into());
-            body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
-            body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-            if smem_off > 0 {
-                body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
-            }
-        }
-        body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
-        body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_CPR_{tag}_{v}"));
-        if !core_matrix_layout {
-            if smem_off == 0 {
-                body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+        for v in 0..n_vecs {
+            let off_bytes = v * vec_stride;
+            if off_bytes == 0 {
+                body.push("mov.u32 %r_off, %r_t16;".into());
             } else {
-                body.push(format!("add.u32 %r_dst, {sbase}, {smem_off};"));
-                body.push("add.u32 %r_dst, %r_dst, %r_off;".into());
+                body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
             }
+            body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+            body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+            body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
+            body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
+            if core_matrix_layout {
+                // Core matrix (8 rows x 16B = 128B, LBO = 128, SBO = 8 * row_bytes).
+                body.push("shr.u32 %r_dst, %r_lr, 3;".into());
+                body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
+                body.push("shr.u32 %r_remk, %r_lc, 4;".into());
+                body.push("shl.b32 %r_remk, %r_remk, 7;".into());
+                body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
+                body.push("and.b32 %r_remk, %r_lr, 7;".into());
+                body.push("shl.b32 %r_remk, %r_remk, 4;".into());
+                body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
+                body.push("and.b32 %r_remk, %r_lc, 15;".into());
+                body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
+                body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+                if smem_off > 0 {
+                    body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
+                }
+            }
+            body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
+            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_{path}R_{tag}_{v}"));
+            if !core_matrix_layout {
+                if smem_off == 0 {
+                    body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+                } else {
+                    body.push(format!("add.u32 %r_dst, {sbase}, {smem_off};"));
+                    body.push("add.u32 %r_dst, %r_dst, %r_off;".into());
+                }
+            }
+            body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
+            body.push("min.u32 %r_remk, %r_remk, 16;".into());
+            body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
+            body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+            if whole {
+                body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
+            } else {
+                for byte in (0..16).step_by(elem_bytes as usize) {
+                    body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+                    body.push(format!("mov.{zero} {elem}, 0;"));
+                    body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
+                    body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
+                }
+            }
+            body.push(format!("L_{path}_{tag}_{v}:"));
         }
-        body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
-        body.push("min.u32 %r_remk, %r_remk, 16;".into());
-        body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
-        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-        body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
-        body.push(format!("L_CP_{tag}_{v}:"));
     }
-    body.push(format!("bra L_STG_DONE_{tag};"));
-
-    body.push(format!("L_SCAL_{tag}:"));
-    body.push("mov.u32 %r_off, %r_t16;".into());
-    body.push(format!("L_SCL_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_v, %r_off, {total_bytes};"));
-    body.push(format!("@%p_v bra L_STG_DONE_{tag};"));
-    body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
-    body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
-    if core_matrix_layout {
-        body.push("shr.u32 %r_dst, %r_lr, 3;".into());
-        body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
-        body.push("shr.u32 %r_remk, %r_lc, 4;".into());
-        body.push("shl.b32 %r_remk, %r_remk, 7;".into());
-        body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
-        body.push("and.b32 %r_remk, %r_lr, 7;".into());
-        body.push("shl.b32 %r_remk, %r_remk, 4;".into());
-        body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
-        body.push("and.b32 %r_remk, %r_lc, 15;".into());
-        body.push("add.u32 %r_dst, %r_dst, %r_remk;".into());
-        body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-        if smem_off > 0 {
-            body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
-        }
-    }
-    body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
-    body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-    emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_SCR_{tag}"));
-    if !core_matrix_layout {
-        if smem_off == 0 {
-            body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
-        } else {
-            body.push(format!("add.u32 %r_dst, {sbase}, {smem_off};"));
-            body.push("add.u32 %r_dst, %r_dst, %r_off;".into());
-        }
-    }
-    body.push("mov.u32 %r_cvt, 0;".into());
-    body.push("mov.u16 %uh0, 0;".into());
-    body.push(format!("@!%p_r_in bra L_SCST_{tag};"));
-    body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
-    body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
-    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-    body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-    match elem_bytes {
-        4 => body.push("ld.global.u32 %r_cvt, [%rd_ep_ptr];".into()),
-        2 => body.push("ld.global.u16 %uh0, [%rd_ep_ptr];".into()),
-        _ => body.push("ld.global.u8 %r_cvt, [%rd_ep_ptr];".into()),
-    }
-    body.push(format!("L_SCST_{tag}:"));
-    match elem_bytes {
-        4 => body.push("st.shared.u32 [%r_dst], %r_cvt;".into()),
-        2 => body.push("st.shared.u16 [%r_dst], %uh0;".into()),
-        _ => body.push("st.shared.u8 [%r_dst], %r_cvt;".into()),
-    }
-    body.push(format!("add.u32 %r_off, %r_off, {elem_bytes};"));
-    body.push("and.b32 %r_remk, %r_off, 15;".into());
-    body.push("setp.eq.u32 %p_v, %r_remk, 0;".into());
-    body.push(format!("@%p_v add.u32 %r_off, %r_off, {};", (threads - 1) * 16));
-    body.push(format!("bra L_SCL_{tag};"));
     body.push(format!("L_STG_DONE_{tag}:"));
 }
 

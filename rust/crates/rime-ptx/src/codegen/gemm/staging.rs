@@ -108,7 +108,8 @@ fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
     kernels
 }
 
-fn at(register: &str, offset: u32) -> String {
+/// The address `offset` bytes from that in `register`.
+pub(crate) fn at(register: &str, offset: u32) -> String {
     if offset == 0 { format!("[{register}]") } else { format!("[{register} + {offset}]") }
 }
 
