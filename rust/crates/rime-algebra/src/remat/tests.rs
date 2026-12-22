@@ -1221,6 +1221,23 @@ fn slacked_oracle_18_disjoint_20_cascaded_and_large_fixed_buffer_sweep_are_exact
     assert!(plan_big.certified_optimal);
 }
 
+/// A replayed schedule whose recomputed values take more than `u64::MAX` bytes at once is refused,
+/// not priced modulo `2^64` (which would fit any budget).
+#[test]
+fn replayed_peak_past_u64_is_refused() {
+    // Dropping tensor 2 re-runs its producer, whose other output (3) is live again beside the kept
+    // copy: 1 + 2 * (u64::MAX - 1) bytes.
+    let ops = [
+        DagOp { inputs: vec![0], outputs: vec![2, 3], is_backward: false },
+        DagOp { inputs: vec![2, 3], outputs: vec![1], is_backward: true },
+    ];
+    let bytes = [0, 0, 1, u64::MAX - 1];
+    let kept = replay_dag_remat_peak(&ops, &bytes, &[], &BTreeSet::new(), &BTreeMap::new());
+    assert_eq!(kept, Ok(u64::MAX));
+    let dropped = replay_dag_remat_peak(&ops, &bytes, &[], &BTreeSet::from([2]), &BTreeMap::new());
+    assert!(matches!(dropped, Err(RematError::InvalidInput(_))), "{dropped:?}");
+}
+
 #[test]
 fn heterogeneous_chain_dp_beats_uniform_and_scales_cleanly_at_o_s_l3() {
     let costs = [1.0, 1.0, 10.0, 1.0, 1.0, 1.0, 1.0, 1.0];

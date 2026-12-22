@@ -1,10 +1,11 @@
-//! Exact `O(N log N)` sweep-line peak-memory evaluation and incremental violated-window cover-cut
+//! Exact `O(N log N)` peak-memory evaluation of a drop assignment and incremental violated-window cover-cut
 //! extraction (zero rescanning of fixed non-remat buffers) (`rime_algebra::remat::sweep`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rime_facts::exact::ExactSum;
 
+use super::live::{Interval, live_profile};
 use super::{
     RematError, RematProblem, RematUnit, StackEligibility, compute_stack_eligibility,
     unbuilt_stacks, validate_problem,
@@ -72,115 +73,69 @@ enum SlotKey {
     Scratch(usize),
 }
 
+/// The intervals each storage group's and each dropped unit's scratch buffers are live in under
+/// `drop_units`, one list a group (whose buffers share its memory) and one a scratch buffer.
+fn live_intervals(
+    problem: &RematProblem,
+    eligibility: &StackEligibility,
+    drop_units: &[bool],
+) -> Vec<Vec<Interval>> {
+    let unbuilt = unbuilt_stacks(eligibility, drop_units);
+    let mut slots: BTreeMap<SlotKey, Vec<Interval>> = BTreeMap::new();
+    let mut hold = |slot: SlotKey, start: u32, end: u32, bytes: u64| {
+        if bytes > 0 && start < end {
+            slots.entry(slot).or_default().push(Interval {
+                start: u64::from(start),
+                end: u64::from(end),
+                bytes,
+            });
+        }
+    };
+
+    for span in &problem.spans {
+        if span.stack_group.is_some_and(|stack| unbuilt.contains(&stack)) {
+            continue;
+        }
+        let slot = SlotKey::Storage(span.storage_group);
+        if span.remat_unit.is_some_and(|u| drop_units[u as usize]) {
+            hold(slot, span.start, span.forward_end, span.bytes);
+            hold(slot, span.recompute_start, span.end, span.bytes);
+        } else {
+            hold(slot, span.start, span.end, span.bytes);
+        }
+    }
+    for (u, unit) in problem.units.iter().enumerate() {
+        if !drop_units[u] {
+            continue;
+        }
+        if let Some((start, end, bytes)) = unit.recompute_scratch {
+            hold(SlotKey::Scratch(u), start, end, bytes);
+        }
+        for &(group, start, end, bytes) in &unit.required_when_dropped {
+            hold(SlotKey::Storage(group), start, end, bytes);
+        }
+    }
+    slots.into_values().collect()
+}
+
+/// The verified profile ([`live_profile`]) of `problem`'s buffers under `drop_units`, and the times
+/// more than `budget_for_violations` is live. `problem` is validated: its times are `u32`s and the
+/// bytes live at once fit a `u64`.
 pub(crate) fn sweep_live_profile(
     problem: &RematProblem,
     eligibility: &StackEligibility,
     drop_units: &[bool],
     budget_for_violations: Option<u64>,
 ) -> (PeakEvaluation, Vec<u32>) {
-    let unbuilt = unbuilt_stacks(eligibility, drop_units);
-    let mut events: Vec<(u32, bool, SlotKey, u64)> =
-        Vec::with_capacity(problem.spans.len() * 4 + problem.units.len() * 4);
-
-    for span in &problem.spans {
-        if span.bytes == 0 {
-            continue;
-        }
-        if let Some(stack) = span.stack_group
-            && unbuilt.contains(&stack)
-        {
-            continue;
-        }
-        let slot = SlotKey::Storage(span.storage_group);
-        match span.remat_unit {
-            Some(u) if drop_units[u as usize] => {
-                if span.start < span.forward_end {
-                    events.push((span.start, true, slot, span.bytes));
-                    events.push((span.forward_end, false, slot, span.bytes));
-                }
-                if span.recompute_start < span.end {
-                    events.push((span.recompute_start, true, slot, span.bytes));
-                    events.push((span.end, false, slot, span.bytes));
-                }
-            }
-            _ => {
-                events.push((span.start, true, slot, span.bytes));
-                events.push((span.end, false, slot, span.bytes));
-            }
-        }
-    }
-
-    for (u, unit) in problem.units.iter().enumerate() {
-        if !drop_units[u] {
-            continue;
-        }
-        if let Some((s_start, s_end, s_bytes)) = unit.recompute_scratch
-            && s_bytes > 0
-            && s_start < s_end
-        {
-            let slot = SlotKey::Scratch(u);
-            events.push((s_start, true, slot, s_bytes));
-            events.push((s_end, false, slot, s_bytes));
-        }
-        for &(sg, e_start, e_end, e_bytes) in &unit.required_when_dropped {
-            if e_bytes > 0 && e_start < e_end {
-                let slot = SlotKey::Storage(sg);
-                events.push((e_start, true, slot, e_bytes));
-                events.push((e_end, false, slot, e_bytes));
-            }
-        }
-    }
-
-    events.sort_unstable();
-
-    let mut active: BTreeMap<SlotKey, BTreeMap<u64, u32>> = BTreeMap::new();
-    let mut live: u128 = 0;
-    let mut peak: u128 = 0;
-    let mut peak_time: u32 = 0;
-    let mut violated_times: Vec<u32> = Vec::new();
-
-    let mut i = 0;
-    while i < events.len() {
-        let t = events[i].0;
-        while i < events.len() && events[i].0 == t {
-            let (_, is_start, slot, bytes) = events[i];
-            let sizes = active.entry(slot).or_default();
-            let before = sizes.keys().next_back().copied().unwrap_or(0);
-            if is_start {
-                *sizes.entry(bytes).or_insert(0) += 1;
-            } else if let Some(cnt) = sizes.get_mut(&bytes) {
-                if *cnt <= 1 {
-                    sizes.remove(&bytes);
-                } else {
-                    *cnt -= 1;
-                }
-            }
-            let after = sizes.keys().next_back().copied().unwrap_or(0);
-            if after >= before {
-                live += u128::from(after - before);
-            } else {
-                live -= u128::from(before - after);
-            }
-            i += 1;
-        }
-        if live > peak {
-            peak = live;
-            peak_time = t;
-        }
-        if let Some(budget) = budget_for_violations
-            && live > u128::from(budget)
-        {
-            violated_times.push(t);
-        }
-    }
-
+    let slots = live_intervals(problem, eligibility, drop_units);
+    let profile = live_profile(&slots, budget_for_violations);
     (
         PeakEvaluation {
-            peak_bytes: peak as u64,
-            peak_time,
+            peak_bytes: profile.peak_bytes as u64,
+            peak_time: profile.peak_time as u32,
             recompute_cost: exact_recompute_cost(&problem.units, drop_units),
         },
-        violated_times,
+        profile.over_budget.iter().map(|&t| t as u32).collect(),
     )
 }
 

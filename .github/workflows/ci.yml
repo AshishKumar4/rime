@@ -21,6 +21,11 @@ on:
         description: "Run all 4 OSes (linux-x86_64, linux-aarch64, macos-arm64, windows-amd64)"
         type: boolean
         default: false
+      job:
+        description: "Run one job while iterating (a merge needs a run of all)"
+        type: choice
+        options: ["all", "rust", "verus", "miri", "lean"]
+        default: "all"
   workflow_call:
     inputs:
       upload_artifacts:
@@ -37,12 +42,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.job || 'all' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   matrix:
     name: Select platform matrix
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -99,6 +105,7 @@ jobs:
 
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }})
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
     needs: matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -325,6 +332,7 @@ jobs:
 
   verus:
     name: Verus SMT verification
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'verus' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -348,6 +356,7 @@ jobs:
 
   miri:
     name: Miri UB checks
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'miri' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -377,6 +386,7 @@ jobs:
 
   lean:
     name: Aeneas Lean 4 proofs & audit
+    if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'lean' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

@@ -8,6 +8,8 @@
 //!   rematerialization `[recompute_start, end)` (plus optional unit `recompute_scratch` and
 //!   `required_when_dropped` producer-input lifetime extensions), freeing strictly the cross-layer
 //!   retention gap `[forward_end, recompute_start)`.
+//! - Peak live memory has one evaluator, `live::live_profile`, proved in Verus to be the maximum over
+//!   every time of the bytes live (`rust/verus/rime_remat_live.rs`).
 //! - Every MILP proposal returned by an untrusted oracle is checked for exact integer feasibility
 //!   via [`evaluate_peak`], strict relative objective agreement, and independent optimality
 //!   certification (sound outward-rounded LP weak duality via `MilpOracle::solve_lp` with zero
@@ -18,6 +20,7 @@
 mod cert;
 mod chain;
 mod dag_plan;
+mod live;
 mod liveness;
 mod milp;
 mod sweep;

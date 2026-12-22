@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::live::{Interval, live_profile};
 use super::{LiveSpan, RematError, RematProblem, RematUnit, evaluate_peak, validate_problem};
 
 /// One topological op in a forward-backward DAG for exact tensor liveness extraction.
@@ -660,51 +661,36 @@ pub(crate) fn replay_dag_remat_peak_analyzed(
         }
     }
 
-    let mut events: Vec<(usize, bool, u64)> =
-        Vec::with_capacity(val_bytes.len() * 2 + expanded.len() * 2);
-    for (v, &b) in val_bytes.iter().enumerate() {
-        if b == 0 {
-            continue;
+    // Each value and each op's scratch in memory of its own.
+    let mut slots: Vec<Vec<Interval>> = Vec::with_capacity(val_bytes.len());
+    let mut hold = |start: usize, end: usize, bytes: u64| {
+        if bytes > 0 {
+            slots.push(vec![Interval {
+                start: start as u64,
+                end: end as u64,
+                bytes,
+            }]);
         }
+    };
+    for (v, &bytes) in val_bytes.iter().enumerate() {
         let end = if val_pinned[v] {
             n_steps
         } else {
             val_last_use[v] + 1
         };
-        events.push((val_def_step[v], true, b));
-        events.push((end, false, b));
+        hold(val_def_step[v], end, bytes);
     }
     for (step, op) in expanded.iter().enumerate() {
-        if op.scratch > 0 {
-            events.push((step, true, op.scratch));
-            events.push((step + 1, false, op.scratch));
-        }
+        hold(step, step + 1, op.scratch);
     }
-    events.sort_unstable();
-
-    let mut live: u128 = 0;
-    let mut peak: u128 = 0;
-    let mut peak_exp_step: usize = 0;
-    let mut i = 0;
-    while i < events.len() {
-        let step = events[i].0;
-        while i < events.len() && events[i].0 == step {
-            let (_, is_start, b) = events[i];
-            if is_start {
-                live += u128::from(b);
-            } else {
-                live -= u128::from(b);
-            }
-            i += 1;
-        }
-        if live > peak {
-            peak = live;
-            peak_exp_step = step;
-        }
-    }
-
-    let peak_orig_step = expanded.get(peak_exp_step).map_or(0, |op| op.orig_step);
-    Ok((peak as u64, peak_orig_step))
+    let profile = live_profile(&slots, None);
+    let peak_bytes = u64::try_from(profile.peak_bytes).map_err(|_| {
+        RematError::InvalidInput("rematerialized schedule holds more than u64::MAX bytes".into())
+    })?;
+    let peak_orig_step = expanded
+        .get(profile.peak_time as usize)
+        .map_or(0, |op| op.orig_step);
+    Ok((peak_bytes, peak_orig_step))
 }
 
 /// Independently materializes the concrete rematerialized op schedule and computes its exact peak
