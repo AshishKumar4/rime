@@ -61,6 +61,7 @@ const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
 const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103_u32 as i32;
+const STATUS_FILE_DELETED: i32 = 0xC000_0123_u32 as i32;
 const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
 const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = 0xC000_050B_u32 as i32;
@@ -263,22 +264,29 @@ fn nt_open_relative(
         information: 0,
     };
     let mut handle: *mut c_void = null_mut();
-    // SAFETY: `dir` is a live directory handle, `ustr` borrows `name_utf16` through the call,
-    // and `oa`/`iosb`/`handle` are aligned stack structs; on success `handle` is owned by `File`.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            spec.desired_access,
-            &mut oa,
-            &mut iosb,
-            null_mut(),
-            spec.file_attributes,
-            spec.share_access,
-            spec.create_disposition,
-            spec.create_options,
-            null_mut(),
-            0,
-        )
+    let status = loop {
+        // SAFETY: `dir` is a live directory handle, `ustr` borrows `name_utf16` through the call,
+        // and `oa`/`iosb`/`handle` are aligned stack structs; on success `handle` is owned by `File`.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                spec.desired_access,
+                &mut oa,
+                &mut iosb,
+                null_mut(),
+                spec.file_attributes,
+                spec.share_access,
+                spec.create_disposition,
+                spec.create_options,
+                null_mut(),
+                0,
+            )
+        };
+        // The file this name led to was replaced or removed before it was open. Looked up again, the
+        // name leads to the file in its place, or to none; each turn is another publisher's work done.
+        if status != STATUS_FILE_DELETED {
+            break status;
+        }
     };
     if status < 0 || handle.is_null() {
         return Err(if status < 0 {
