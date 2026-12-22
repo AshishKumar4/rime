@@ -82,8 +82,9 @@ What this does not cover, and the caller has to:
   and the others wait for it: synchronize the other stream, and replay the graph after all. To avoid it, synchronize the
   stream a graph was compiled on before replaying it on another.
 - **Endless work.** `agree` takes for granted that what a rank does by itself ends, and that loops do.
-- **Failures of NCCL.** If it fails on one rank while the others are in it, or a rank is lost, the others may wait in it.
-  `Communicator::status` tells of an error it has met. Nothing here ends the wait but ending the process.
+- **Failures once the ranks have agreed.** They then wait for each other in NCCL. If CUDA or NCCL fails on one of them, or
+  one is lost, the others may wait there for good. `Communicator::status` tells of an error NCCL has met. Nothing here ends
+  such a wait but ending the process.
 
 In a loop, NCCL can run collectives only where it needs no help from the host. CUDA allows no calls to the host in a loop,
 and NCCL makes some to reach another machine. Such a loop is refused, with an error that says so. Outside loops there is no

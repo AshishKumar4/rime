@@ -175,7 +175,7 @@ impl Nccl {
         Ok(nccl)
     }
 
-    fn check(&self, call: &'static str, code: c_int) -> Result<(), RuntimeError> {
+    pub(crate) fn check(&self, call: &'static str, code: c_int) -> Result<(), RuntimeError> {
         if code == 0 {
             return Ok(());
         }
@@ -274,16 +274,23 @@ impl Nccl {
         }
     }
 
-    /// Waits for every graph that uses the communicator to be gone, then frees it.
+    /// Waits for every graph that uses the communicator to be gone, then frees it. One that has failed cannot
+    /// wait for its other ranks.
     ///
     /// # Safety
     /// `handle` must be live, and is not after this.
-    pub(crate) unsafe fn destroy(&self, handle: Handle) -> Result<(), RuntimeError> {
+    pub(crate) unsafe fn destroy(&self, handle: Handle, failed: bool) -> Result<(), RuntimeError> {
         // SAFETY: the caller's promise.
-        match unsafe { (self.comm_destroy)(handle) } {
-            // NCCL goes on to destroy it, and the handle can no longer be asked about it.
+        let failed = failed || unsafe { self.status(handle) }.is_err();
+        let (call, end) = match failed {
+            true => ("ncclCommAbort", self.comm_abort),
+            false => ("ncclCommDestroy", self.comm_destroy),
+        };
+        // SAFETY: the caller's promise.
+        match unsafe { end(handle) } {
+            // NCCL goes on to free it, and the handle can no longer be asked about it.
             IN_PROGRESS => Ok(()),
-            code => self.check("ncclCommDestroy", code),
+            code => self.check(call, code),
         }
     }
 
@@ -344,6 +351,20 @@ impl Nccl {
         let ended = unsafe { self.finish("ncclGroupEnd", handle, (self.group_end)()) };
         started.and(ended)
     }
+}
+
+/// Makes `call` on a thread of its own. Within a group (`ncclGroupStart`) NCCL puts off what a thread asks of
+/// it until the group ends, and the caller's thread may be in one.
+pub(crate) fn apart<T: Send>(call: impl FnOnce() -> T + Send) -> Result<T, RuntimeError> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().name("rime-nccl".into());
+        let thread = thread
+            .spawn_scoped(scope, call)
+            .map_err(RuntimeError::Thread)?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
 }
 
 /// NCCL's `ncclRedOp_t`.
