@@ -1,0 +1,74 @@
+name: Runtime
+
+on:
+  push:
+    branches: ["main", "work/rime-runtime"]
+    paths: &paths
+      - "rust/**"
+      - "rust-toolchain.toml"
+      - "tools/rust_toolchain.sh"
+      - ".github/workflows/runtime.yml"
+  pull_request:
+    branches: ["main"]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  runtime:
+    name: Build and test rime-runtime against CUDA 13.4
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
+            ~/.cache/dew/rust/cargo/registry
+            ~/.cache/dew/rust/cargo/git
+          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock') }}
+
+      # The wheels share one directory, nvidia/cu13, laid out as a toolkit.
+      - name: Install CUDA 13.4 headers, ptxas and libclang
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cuda"
+          "$RUNNER_TEMP/cuda/bin/pip" install --quiet --no-deps \
+            nvidia-cuda-runtime==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-curand==10.4.4.72 \
+            nvidia-cuda-nvcc==13.4.92 libclang==18.1.1
+          site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          {
+            echo "CUDA_TOOLKIT_PATH=$site/nvidia/cu13"
+            echo "DEW_PTXAS=$site/nvidia/cu13/bin/ptxas"
+            echo "LIBCLANG_PATH=$site/clang/native"
+          } >> "$GITHUB_ENV"
+
+      - name: Clippy
+        run: |
+          sh tools/rust_toolchain.sh rustup component add clippy
+          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-runtime/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
+
+      - name: Check the kernels' numbers on an emulated B200
+        env:
+          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-98b529faba73/nvgpu-lean-bundle.tar.gz
+          SHA256: 0d5f5628e3aba378a844c13c0e877d1871b7bb7623133a9244f8e35f5df59888
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"
+          echo "$SHA256  bundle.tar.gz" | sha256sum -c -
+          tar xzf bundle.tar.gz
+          export NVGPU_LEAN_GPU=b200
+          . nvgpu-lean/env.sh
+          cd "$GITHUB_WORKSPACE"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --locked --test numerics

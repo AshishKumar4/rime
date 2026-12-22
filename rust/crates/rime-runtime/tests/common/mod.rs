@@ -1,0 +1,107 @@
+//! Kernels `rime-ptx` emits, for both test programs.
+
+use std::path::PathBuf;
+
+use rime_facts::TargetSm;
+use rime_ffi::bundle::ImageEntry;
+use rime_ptx::codegen::abi::encode_formal_abi;
+use rime_ptx::codegen::gemm::{
+    GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
+    GemmPlanRequest, GemmScaleMode, Stage4GemmSpec, emit_stage4_gemm_ptx,
+};
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
+use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::rows::{
+    GateActivation, GateForm, ResidualMode, RowNormEpilogue, RowNormKind, RowNormSpec,
+    emit_row_norm_fwd_ptx,
+};
+use rime_ptx::ptxas::assemble_ptx;
+use rime_runtime::{Gpu, Kernel};
+
+/// A GEMM long enough in `K` that its blocks each add part of the sum into a zeroed result.
+pub const SPLIT_K: [u64; 3] = [128, 128, 1024];
+/// A GEMM tall enough that its blocks launch in clusters of two.
+pub const CLUSTERED: [u64; 3] = [256, 128, 64];
+
+/// `y, mean_square = rmsnorm(x)` over rows of `dtype`, `mean_square` including the epsilon.
+pub fn rmsnorm(target_sm: TargetSm, io_dtype: ReductionIoDType, cols: u32) -> GeneratedKernel {
+    emit_row_norm_fwd_ptx(RowNormSpec {
+        target_sm,
+        kind: RowNormKind::RmsNorm,
+        io_dtype,
+        residual: ResidualMode::None,
+        gate_form: GateForm::None,
+        gate_activation: GateActivation::Silu,
+        epilogue: RowNormEpilogue::Plain,
+        has_weight: false,
+        has_bias: false,
+        weight_offset: false,
+        after_cast: false,
+        inverse_rounded: false,
+        weight_first: false,
+        weight_period: 1,
+        inject_group_size: 1,
+        has_stream_cotangent: false,
+        accurate: false,
+        uses_pdl: false,
+        threads_per_block: 0,
+        row_width_hint: cols,
+    })
+    .unwrap()
+}
+
+/// `y = a @ b.T` for BF16 `a[M, K]` and `b[N, K]` and F32 `y[M, N]`.
+pub fn gemm(target_sm: TargetSm, [m, n, k]: [u64; 3]) -> GeneratedKernel {
+    emit_stage4_gemm_ptx(Stage4GemmSpec {
+        target_sm,
+        req: GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+        },
+        b_kn: false,
+        epilogue_scales: GemmEpilogueScales::default(),
+    })
+    .unwrap()
+}
+
+pub fn load(gpu: &Gpu, kernel: &GeneratedKernel) -> Kernel {
+    // SAFETY: rime-ptx emitted the PTX and its ABI together.
+    unsafe { Kernel::load_ptx(gpu, kernel) }.unwrap()
+}
+
+/// `kernel` compiled by the ptxas `DEW_PTXAS` names, as a bundle holds it.
+pub fn image(kernel: &GeneratedKernel) -> ImageEntry {
+    let target = kernel.module.target_sm;
+    let ptxas = PathBuf::from(std::env::var_os("DEW_PTXAS").expect("DEW_PTXAS names a ptxas"));
+    let built = assemble_ptx(&kernel.ptx_text, target, &ptxas, &std::env::temp_dir(), &[]).unwrap();
+    ImageEntry::new_with_abi(
+        built.cubin,
+        [0; 32],
+        target,
+        kernel.symbol.clone(),
+        kernel.smem_bytes,
+        false,
+        0,
+        0,
+        0,
+        encode_formal_abi(&kernel.formal_abi).unwrap(),
+    )
+}
