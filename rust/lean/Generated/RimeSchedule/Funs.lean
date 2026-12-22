@@ -1639,15 +1639,15 @@ def plan.staged_address
             "row_bytes must be a positive multiple of swizzle"))
 
 /-- [rime_schedule::plan::wavefronts::BANKS]
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1308:4-1308:26 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1311:4-1311:26 -/
 @[global_simps, irreducible] def plan.wavefronts.BANKS : Std.U64 := 32#u64
 
 /-- [rime_schedule::plan::wavefronts]: loop body 3:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1330:16-1335:17
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1331:16-1336:17
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0_loop0_loop0_loop0.body
-  (seen_words : Array Std.U64 32#usize) (seen_len : Std.Usize) (word : Std.U64)
+  (seen_words : Array Std.U64 64#usize) (seen_len : Std.Usize) (word : Std.U64)
   (dup : Bool) (s : Std.Usize) :
   Result (ControlFlow (Bool × Std.Usize) Bool)
   := do
@@ -1665,11 +1665,11 @@ def plan.wavefronts_loop0_loop0_loop0_loop0.body
     else ok (done dup)
 
 /-- [rime_schedule::plan::wavefronts]: loop 3:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1330:16-1335:17
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1331:16-1336:17
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0_loop0_loop0_loop0
-  (seen_words : Array Std.U64 32#usize) (seen_len : Std.Usize) (word : Std.U64)
+  (seen_words : Array Std.U64 64#usize) (seen_len : Std.Usize) (word : Std.U64)
   (dup : Bool) (s : Std.Usize) :
   Result Bool
   := do
@@ -1679,20 +1679,19 @@ def plan.wavefronts_loop0_loop0_loop0_loop0
     (dup, s)
 
 /-- [rime_schedule::plan::wavefronts]: loop body 2:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1326:12-1343:13
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1328:12-1344:13
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0_loop0_loop0.body
-  (words_per_lane : Std.U64) (first_word : Std.U64)
-  (seen_words : Array Std.U64 32#usize) (seen_len : Std.Usize)
-  (bank_counts : Array Std.U32 32#usize) (w_off : Std.U64) :
-  Result (ControlFlow ((Array Std.U64 32#usize) × Std.Usize × (Array Std.U32
-    32#usize) × Std.U64) ((Array Std.U64 32#usize) × Std.Usize × (Array
+  (last_word : Std.U64) (seen_words : Array Std.U64 64#usize)
+  (seen_len : Std.Usize) (bank_counts : Array Std.U32 32#usize)
+  (word : Std.U64) :
+  Result (ControlFlow ((Array Std.U64 64#usize) × Std.Usize × (Array Std.U32
+    32#usize) × Std.U64) ((Array Std.U64 64#usize) × Std.Usize × (Array
     Std.U32 32#usize)))
   := do
-  if w_off < words_per_lane
+  if word <= last_word
   then
-    let word ← lift (core.num.U64.saturating_add first_word w_off)
     let dup ←
       plan.wavefronts_loop0_loop0_loop0_loop0 seen_words seen_len word false
         0#usize
@@ -1700,7 +1699,7 @@ def plan.wavefronts_loop0_loop0_loop0.body
       if dup
       then ok (seen_words, seen_len, bank_counts)
       else
-        if seen_len < 32#usize
+        if seen_len < 64#usize
         then
           do
           let a ← Array.update seen_words seen_len word
@@ -1712,66 +1711,69 @@ def plan.wavefronts_loop0_loop0_loop0.body
           let a1 ← Array.update bank_counts bank i2
           ok (a, seen_len2, a1)
         else ok (seen_words, seen_len, bank_counts)
-    let w_off1 ← w_off + 1#u64
-    ok (cont (seen_words1, seen_len1, bank_counts1, w_off1))
+    let word1 ← word + 1#u64
+    ok (cont (seen_words1, seen_len1, bank_counts1, word1))
   else ok (done (seen_words, seen_len, bank_counts))
 
 /-- [rime_schedule::plan::wavefronts]: loop 2:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1326:12-1343:13
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1328:12-1344:13
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0_loop0_loop0
-  (words_per_lane : Std.U64) (seen_words : Array Std.U64 32#usize)
-  (seen_len : Std.Usize) (bank_counts : Array Std.U32 32#usize)
-  (first_word : Std.U64) (w_off : Std.U64) :
-  Result ((Array Std.U64 32#usize) × Std.Usize × (Array Std.U32 32#usize))
+  (seen_words : Array Std.U64 64#usize) (seen_len : Std.Usize)
+  (bank_counts : Array Std.U32 32#usize) (word : Std.U64) (last_word : Std.U64)
+  :
+  Result ((Array Std.U64 64#usize) × Std.Usize × (Array Std.U32 32#usize))
   := do
   loop
-    (fun (seen_words1, seen_len1, bank_counts1, w_off1) =>
-      plan.wavefronts_loop0_loop0_loop0.body words_per_lane first_word
-      seen_words1 seen_len1 bank_counts1 w_off1)
-    (seen_words, seen_len, bank_counts, w_off)
+    (fun (seen_words1, seen_len1, bank_counts1, word1) =>
+      plan.wavefronts_loop0_loop0_loop0.body last_word seen_words1 seen_len1
+      bank_counts1 word1)
+    (seen_words, seen_len, bank_counts, word)
 
 /-- [rime_schedule::plan::wavefronts]: loop body 1:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1323:8-1345:9
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1325:8-1346:9
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0_loop0.body
-  (addresses : Slice Std.U64) (words_per_lane : Std.U64) («end» : Std.Usize)
-  (seen_words : Array Std.U64 32#usize) (seen_len : Std.Usize)
+  (addresses : Slice Std.U64) (width : Std.U64) («end» : Std.Usize)
+  (seen_words : Array Std.U64 64#usize) (seen_len : Std.Usize)
   (bank_counts : Array Std.U32 32#usize) (i : Std.Usize) :
-  Result (ControlFlow ((Array Std.U64 32#usize) × Std.Usize × (Array Std.U32
+  Result (ControlFlow ((Array Std.U64 64#usize) × Std.Usize × (Array Std.U32
     32#usize) × Std.Usize) (Array Std.U32 32#usize))
   := do
   if i < «end»
   then
     let i1 ← Slice.index_usize addresses i
-    let first_word ← i1 / 4#u64
+    let word ← i1 / 4#u64
+    let i2 ← width - 1#u64
+    let i3 ← lift (core.num.U64.saturating_add i1 i2)
+    let last_word ← i3 / 4#u64
     let (seen_words1, seen_len1, bank_counts1) ←
-      plan.wavefronts_loop0_loop0_loop0 words_per_lane seen_words seen_len
-        bank_counts first_word 0#u64
-    let i2 ← i + 1#usize
-    ok (cont (seen_words1, seen_len1, bank_counts1, i2))
+      plan.wavefronts_loop0_loop0_loop0 seen_words seen_len bank_counts word
+        last_word
+    let i4 ← i + 1#usize
+    ok (cont (seen_words1, seen_len1, bank_counts1, i4))
   else ok (done bank_counts)
 
 /-- [rime_schedule::plan::wavefronts]: loop 1:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1323:8-1345:9
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1325:8-1346:9
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0_loop0
-  (addresses : Slice Std.U64) (words_per_lane : Std.U64) («end» : Std.Usize)
-  (seen_words : Array Std.U64 32#usize) (seen_len : Std.Usize)
+  (addresses : Slice Std.U64) (width : Std.U64) («end» : Std.Usize)
+  (seen_words : Array Std.U64 64#usize) (seen_len : Std.Usize)
   (bank_counts : Array Std.U32 32#usize) (i : Std.Usize) :
   Result (Array Std.U32 32#usize)
   := do
   loop
     (fun (seen_words1, seen_len1, bank_counts1, i1) =>
-      plan.wavefronts_loop0_loop0.body addresses words_per_lane «end»
-      seen_words1 seen_len1 bank_counts1 i1)
+      plan.wavefronts_loop0_loop0.body addresses width «end» seen_words1
+      seen_len1 bank_counts1 i1)
     (seen_words, seen_len, bank_counts, i)
 
 /-- [rime_schedule::plan::wavefronts]: loop body 4:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1348:8-1353:9
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1349:8-1354:9
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0_loop1.body
@@ -1789,7 +1791,7 @@ def plan.wavefronts_loop0_loop1.body
   else ok (done max_bank)
 
 /-- [rime_schedule::plan::wavefronts]: loop 4:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1348:8-1353:9
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1349:8-1354:9
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0_loop1
@@ -1802,11 +1804,11 @@ def plan.wavefronts_loop0_loop1
     (max_bank, b)
 
 /-- [rime_schedule::plan::wavefronts]: loop body 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1316:4-1356:5
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1318:4-1357:5
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0.body
-  (addresses : Slice Std.U64) (phase : Std.Usize) (words_per_lane : Std.U64)
+  (addresses : Slice Std.U64) (width : Std.U64) (phase : Std.Usize)
   (passes : Std.U32) (start : Std.Usize) :
   Result (ControlFlow (Std.U32 × Std.Usize) Std.U32)
   := do
@@ -1816,32 +1818,32 @@ def plan.wavefronts_loop0.body
     let i1 ← start + phase
     let i2 := Slice.len addresses
     let «end» ← lift (core.cmp.impls.OrdUsize.min i1 i2)
-    let seen_words := Array.repeat 32#usize 0#u64
+    let seen_words := Array.repeat 64#usize 0#u64
     let bank_counts := Array.repeat 32#usize 0#u32
     let bank_counts1 ←
-      plan.wavefronts_loop0_loop0 addresses words_per_lane «end» seen_words
-        0#usize bank_counts start
+      plan.wavefronts_loop0_loop0 addresses width «end» seen_words 0#usize
+        bank_counts start
     let max_bank ← plan.wavefronts_loop0_loop1 bank_counts1 0#u32 0#usize
     let passes1 ← lift (core.num.U32.saturating_add passes max_bank)
     ok (cont (passes1, «end»))
   else ok (done passes)
 
 /-- [rime_schedule::plan::wavefronts]: loop 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1316:4-1356:5
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1318:4-1357:5
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0
-  (addresses : Slice Std.U64) (phase : Std.Usize) (words_per_lane : Std.U64)
+  (addresses : Slice Std.U64) (width : Std.U64) (phase : Std.Usize)
   (passes : Std.U32) (start : Std.Usize) :
   Result Std.U32
   := do
   loop
-    (fun (passes1, start1) => plan.wavefronts_loop0.body addresses phase
-      words_per_lane passes1 start1)
+    (fun (passes1, start1) => plan.wavefronts_loop0.body addresses width phase
+      passes1 start1)
     (passes, start)
 
 /-- [rime_schedule::plan::wavefronts]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1307:0-1358:1
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1310:0-1359:1
     Visibility: public -/
 def plan.wavefronts
   (addresses : Slice Std.U64) (width : Std.U64) :
@@ -1850,26 +1852,19 @@ def plan.wavefronts
   if width = 0#u64
   then
     ok (core.result.Result.Err (toStr
-      "wavefronts width must be a 4-byte multiple in 4..=128"))
+      "wavefronts width must be 1..=128 bytes"))
   else
-    let b ← core.num.U64.is_multiple_of width 4#u64
-    if b
+    let i ← plan.wavefronts.BANKS * 4#u64
+    if width > i
     then
-      let i ← plan.wavefronts.BANKS * 4#u64
-      if width > i
-      then
-        ok (core.result.Result.Err (toStr
-          "wavefronts width must be a 4-byte multiple in 4..=128"))
-      else
-        let i1 ← i / width
-        let phase ← lift (UScalar.cast .Usize i1)
-        let words_per_lane ← width / 4#u64
-        let passes ←
-          plan.wavefronts_loop0 addresses phase words_per_lane 0#u32 0#usize
-        ok (core.result.Result.Ok passes)
-    else
       ok (core.result.Result.Err (toStr
-        "wavefronts width must be a 4-byte multiple in 4..=128"))
+        "wavefronts width must be 1..=128 bytes"))
+    else
+      let i1 ← i / width
+      let i2 ← lift (core.cmp.impls.OrdU64.min i1 plan.wavefronts.BANKS)
+      let phase ← lift (UScalar.cast .Usize i2)
+      let passes ← plan.wavefronts_loop0 addresses width phase 0#u32 0#usize
+      ok (core.result.Result.Ok passes)
 
 /-- [rime_schedule::protocol::hardware_phase_bit]:
     Source: 'crates/rime-schedule/src/protocol.rs', lines 30:0-32:1
