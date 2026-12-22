@@ -342,14 +342,14 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
         };
         let last = rank_of(spec_of(abi, DimRef { side: at.0, buffer: at.1, dim: 0 })) - 1;
         let inner = DimRef { side: at.0, buffer: at.1, dim: last };
-        // A tensor map strides rows in multiples of 16 bytes.
         let bits = match dtype_of(abi, spec_of(abi, inner)) {
             Some(BufferDType::F4E2M1Fn) => 4,
             Some(dtype) => 8 * dtype.element_bytes(),
             None => continue,
         };
         let copied = exp.data_type.inner_box_bytes(exp.box_dim[0]).unwrap_or(0);
-        refine(inner, 128 / bits, Some(copied * 8 / bits), false);
+        // A tensor map strides rows in multiples of what its address has to be one of.
+        refine(inner, 8 * exp.interleave.required_addr_alignment() / bits, Some(copied * 8 / bits), false);
         if last > 0 {
             refine(DimRef { dim: last - 1, ..inner }, 1, Some(exp.box_dim[1].into()), false);
         }
@@ -891,13 +891,13 @@ impl Audit<'_> {
         let element = |spec| dtype_of(self.abi, spec).map_or(1, |dtype| dtype.element_bytes() as u32);
         let elements: Vec<u32> = specs.map(element).collect();
         let mut starts = elements.clone();
-        for role in &self.abi.param_roles {
-            // A tensor map starts at a multiple of 16 bytes.
-            match *role {
-                FormalParamRole::TmaInput(arg) => starts[usize::from(arg)] = 16,
-                FormalParamRole::TmaOutput(ret) => starts[self.storage(ret.into())] = 16,
-                _ => {}
-            }
+        for map in &self.abi.tma_expectations {
+            let buffer = match self.abi.param_roles.get(usize::from(map.param_index)) {
+                Some(FormalParamRole::TmaInput(arg)) => usize::from(*arg),
+                Some(FormalParamRole::TmaOutput(ret)) => self.storage(usize::from(*ret)),
+                _ => continue,
+            };
+            starts[buffer] = starts[buffer].max(map.interleave.required_addr_alignment() as u32);
         }
         // Where the kernel does not look at the address, the buffer needs what it moves at once. Where it does: the
         // launches in which it first and last moves more than an element.
@@ -1176,12 +1176,17 @@ mod tests {
         GeneratedKernel, KernelDirectives, MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode,
         encode_smem_matrix_desc, swizzle_lbo_sbo,
     };
+    use crate::codegen::tma::TmaInterleave;
 
     fn facts(target: TargetSm) -> NvidiaTargetFacts {
         NvidiaTargetFacts::for_sm(target).expect("a catalogued target")
     }
 
     fn gemm(target_sm: TargetSm, cluster_ctas: u32) -> GeneratedKernel {
+        gemm_of(target_sm, cluster_ctas, 64, SwizzleMode::B128)
+    }
+
+    fn gemm_of(target_sm: TargetSm, cluster_ctas: u32, tile_k: u32, swizzle: SwizzleMode) -> GeneratedKernel {
         let paired = cluster_ctas == 2;
         emit_gemm_ptx(&GemmCodegenSpec {
             symbol: "audited".into(),
@@ -1189,13 +1194,13 @@ mod tests {
             dtype: MmaDType::Bf16,
             tile_m: if paired { 256 } else { 128 },
             tile_n: if paired { 128 } else { 64 },
-            tile_k: 64,
+            tile_k,
             stages: 2,
             cluster_ctas,
             allow_nonportable_cluster: false,
             uses_cta_group_2: paired,
             uses_pdl: false,
-            swizzle: SwizzleMode::B128,
+            swizzle,
         })
         .expect("legal GEMM")
     }
@@ -1674,6 +1679,18 @@ mod tests {
         // Where it only looks at one, an odd place of that one hides what the other needs.
         assert_eq!(starts(&reads, 15), (4, 16));
         assert_eq!(starts(&writes, 15), (16, 4));
+    }
+
+    /// What TMA reads starts where its tensor map needs it to.
+    #[test]
+    fn a_tensor_map_that_interleaves_32_bytes_needs_a_multiple_of_them() {
+        let GeneratedKernel { module, mut formal_abi, .. } = gemm_of(TargetSm::Sm100a, 1, 16, SwizzleMode::B32);
+        let starts = |abi: &FormalKernelAbi| {
+            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a)).expect("a synchronized kernel").starts.args
+        };
+        assert_eq!(starts(&formal_abi), [16, 16]);
+        formal_abi.tma_expectations.iter_mut().for_each(|map| map.interleave = TmaInterleave::B32);
+        assert_eq!(starts(&formal_abi), [32, 32]);
     }
 
     /// A kernel may look at an address and still not heed it, for small operands or for large ones.
