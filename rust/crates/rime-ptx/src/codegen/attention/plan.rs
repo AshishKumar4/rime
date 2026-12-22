@@ -516,6 +516,47 @@ fn pick_decode_tc(
     None
 }
 
+/// The splits of a decode kernel, and the shared memory of its blocks: `tile_bytes`, or for a merge the FP32 weight of
+/// each split.
+#[allow(clippy::question_mark)]
+fn decode_splits(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    block_kv: u32,
+    tile_bytes: u32,
+) -> Result<(u32, u32), AttentionPlanError> {
+    let found = if matches!(req.kind, AttentionScheduleKind::DecodeDirect) {
+        Ok(1)
+    } else {
+        derive_decode_kv_splits(
+            req.batch,
+            req.num_kv_heads,
+            req.seq_kv,
+            block_kv,
+            facts.multiprocessors,
+            req.requested_splits,
+        )
+    };
+    let splits = found?;
+    // They lie along one axis of a launch.
+    if splits > CUDA_MAX_GRID_YZ {
+        return Err(AttentionPlanError::InvalidSplitCount);
+    }
+    // The kernels multiply the FP32 bytes of a row in all its splits in 32 bits.
+    if (splits as u64 * 4).saturating_mul(req.value_dim as u64) > u32::MAX as u64 {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    let bytes = if matches!(req.kind, AttentionScheduleKind::DecodeMerge) {
+        splits * 4
+    } else {
+        tile_bytes
+    };
+    if bytes > facts.max_smem_bytes {
+        return Err(AttentionPlanError::SmemBudgetExceeded);
+    }
+    Ok((splits, bytes))
+}
+
 fn plan_attention_decode(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -523,7 +564,6 @@ fn plan_attention_decode(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     check_decode_caps(req)?;
     let is_merge = matches!(req.kind, AttentionScheduleKind::DecodeMerge);
-    let is_direct = matches!(req.kind, AttentionScheduleKind::DecodeDirect);
     let is_bw_or_hop = matches!(
         facts.family,
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
@@ -564,35 +604,7 @@ fn plan_attention_decode(
         )?;
         (1u32, default_block_kv, false, g_blk, sc_smem, 0u32)
     };
-    let kv_splits = if is_direct {
-        1
-    } else {
-        derive_decode_kv_splits(
-            req.batch,
-            req.num_kv_heads,
-            req.seq_kv,
-            block_kv,
-            facts.multiprocessors,
-            req.requested_splits,
-        )?
-    };
-    // Splits lie along one axis of a launch.
-    if kv_splits > CUDA_MAX_GRID_YZ {
-        return Err(AttentionPlanError::InvalidSplitCount);
-    }
-    // A merge keeps the FP32 weight of each.
-    let smem_bytes = if is_merge { kv_splits * 4 } else { tile_bytes };
-    if smem_bytes > facts.max_smem_bytes {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
-    }
-    // Check `splits * value_dim * 4` so global partial row strides never overflow `u32`.
-    let dv_bytes = match req.value_dim.checked_mul(4) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    if kv_splits.checked_mul(dv_bytes).is_none() {
-        return Err(AttentionPlanError::SmemBudgetExceeded);
-    }
+    let (kv_splits, smem_bytes) = decode_splits(req, facts, block_kv, tile_bytes)?;
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q: req.seq_q,

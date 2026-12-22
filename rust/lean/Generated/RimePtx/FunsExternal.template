@@ -67,10 +67,10 @@ axiom core.num.U64.isqrt : Std.U64 → Result Std.U64
 axiom core.str.Str.as_bytes : Str → Result (Slice Std.U8)
 
 /-- [rime_facts::work::split_parts]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1714:0-1714:81
+    Source: 'crates/rime-facts/src/work.rs', lines 1720:0-1720:94
     Name pattern: [rime_facts::work::split_parts]
     Visibility: public -/
 @[rust_fun "rime_facts::work::split_parts"]
 axiom rime_facts.work.split_parts
-  : Std.U64 → Std.U32 → Std.U32 → Std.U32 → Result Std.U32
+  : Std.U64 → Std.U32 → Std.U32 → Std.U32 → Std.U32 → Result Std.U32
 
