@@ -1064,36 +1064,39 @@ pub fn compile_stage4_gemm_ext_kernel(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
+    use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
-        CompileKernelRequest, Dtype, TargetInfo, TensorInfo,
+        ArchSuffix, CompileKernelRequest, DeviceTarget, Dtype, TensorDesc,
     };
 
-    fn b300_target() -> TargetInfo {
-        TargetInfo {
-            cc_major: 10,
-            cc_minor: 3,
-            is_arch_accelerated: true,
-            smem_per_block_optin: 232_448,
+    fn b300_target() -> DeviceTarget {
+        DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
             sm_count: 148,
-            max_cluster_size: 8,
+            clock_mhz: 1980,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 64 * 1024 * 1024,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 8,
         }
     }
 
-    fn tensor(dtype: Dtype, dims: &[u64], has_layout: bool) -> TensorInfo {
-        let minor_to_major = if has_layout {
-            (0..dims.len() as i64).rev().collect()
-        } else {
-            Vec::new()
-        };
-        TensorInfo {
+    fn tensor(dtype: Dtype, dims: &[u64], has_layout: bool) -> TensorDesc {
+        TensorDesc {
             dtype,
             dims: dims.to_vec(),
-            minor_to_major,
+            minor_to_major: if has_layout {
+                row_major_layout(dims.len())
+            } else {
+                Vec::new()
+            },
         }
     }
 

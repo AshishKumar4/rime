@@ -2506,8 +2506,8 @@ mod tests {
         ])
         .unwrap();
         let contracts_bytes = encode_buffer_contracts(
-            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 1, 1, 1] }],
-            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 1, 1, 1] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
         )
         .unwrap();
 
