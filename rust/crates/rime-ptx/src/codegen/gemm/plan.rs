@@ -1661,18 +1661,20 @@ fn derive_gemm_active_ctas(
     }
 }
 
-/// Whether a vector's block may take `block_k` steps: at most 256, in whole runs of 16, or of the 32 that share an
-/// MX FP8 scale.
-fn gemv_takes_steps(scale_mode: GemmScaleMode, block_k: u32) -> bool {
-    let run = if matches!(scale_mode, GemmScaleMode::BlockScaledMxFp8) {
+/// Whether a vector's block may take `block_k` steps of 16 columns: at most 256, in whole runs of 16, or of the 32 that
+/// share an MX FP8 scale. No other width is written.
+fn gemv_takes_tile(req: GemmPlanRequest, block_k: u32) -> bool {
+    if block_k > 256 {
+        return false;
+    }
+    let run = if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8) {
         32
     } else {
         16
     };
-    if block_k > 256 {
-        return false;
-    }
-    block_k >= 16 && block_k.is_multiple_of(run)
+    (req.requested_tile_n == 0 || req.requested_tile_n == 16)
+        && block_k >= 16
+        && block_k.is_multiple_of(run)
 }
 
 /// Blocks a vector product starts: one for each split of each tile, and one for each 128 columns of a row to merge them.
@@ -1703,10 +1705,7 @@ fn plan_splitk_gemv(
     } else {
         128
     };
-    if !gemv_takes_steps(req.scale_mode, block_k) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if req.requested_tile_n > 0 && req.requested_tile_n != 16 {
+    if !gemv_takes_tile(req, block_k) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let threads_per_block: u32 = if req.kind.is_gemv_merge() { 128 } else { 64 };
