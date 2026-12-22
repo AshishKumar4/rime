@@ -640,7 +640,7 @@ fn build_attention_formal_abi(
     grid_rules,
     smem_bytes,
     subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-    ptx_blake3: [0u8; 32], })
+    starts: Default::default(), ptx_blake3: [0u8; 32], })
 }
 
 pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {
@@ -4174,7 +4174,7 @@ mod tests {
             .unwrap();
             if !accurate {
                 // Verify QSA backward rejects non-aliased dK/dV and accepts exact in-place aliases.
-                use crate::codegen::abi::validate_runtime_buffer_aliases;
+                use crate::codegen::abi::validate_runtime_buffers;
                 use crate::codegen::tma::{BufferContract, BufferDType};
                 let mk_c = |dims: [u64; 4], rank: u8| BufferContract {
                     dtype: BufferDType::F32,
@@ -4189,11 +4189,11 @@ mod tests {
                 let arg_addrs = vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000];
                 let bad_ret_addrs = vec![0x9000, 0xA000, 0xB000];
                 assert!(
-                    validate_runtime_buffer_aliases(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &bad_ret_addrs, &ret_cs).is_err(),
+                    validate_runtime_buffers(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &bad_ret_addrs, &ret_cs).is_err(),
                     "QSA backward must reject unaliased dK/dV"
                 );
                 let ok_ret_addrs = vec![0x9000, 0x7000, 0x8000];
-                validate_runtime_buffer_aliases(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &ok_ret_addrs, &ret_cs).unwrap();
+                validate_runtime_buffers(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &ok_ret_addrs, &ret_cs).unwrap();
             }
             let sw_q: Vec<f32> = vec![
                 -5.0, -5.0, -5.0, -5.0,

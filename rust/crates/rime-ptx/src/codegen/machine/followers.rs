@@ -52,6 +52,7 @@ impl Run<'_> {
             && ours.params.len() == theirs.params.len()
             && params.all(|((_, a), (_, b))| match (a, b) {
                 (ParamValue::Word(_), ParamValue::Word(_)) => true,
+                (ParamValue::Buffer(a), ParamValue::Buffer(b)) => a == b,
                 (ParamValue::TensorMap { box_bytes: a }, ParamValue::TensorMap { box_bytes: b }) => a == b,
                 _ => false,
             })
@@ -224,10 +225,7 @@ impl<'a> Followers<'a> {
 
     /// The lanes of `mask` loaded parameter `index` into `reg`.
     pub(super) fn load_param(&mut self, warp: usize, reg: u32, mask: u32, index: usize) {
-        let word = |run: &Run<'_>| match run.launch.params.get(index) {
-            Some((_, ParamValue::Word(word))) => *word,
-            _ => 0,
-        };
+        let word = |run: &Run<'_>| run.launch.param(index).unwrap_or(0);
         let ours = word(&self.lead);
         for (new, run) in self.new.iter_mut().zip(&self.runs) {
             *new = word(run).wrapping_sub(ours);

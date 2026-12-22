@@ -628,6 +628,8 @@ impl<'a> Program<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct Buffer {
     pub(crate) bytes: u64,
+    /// How far past a multiple of 16 bytes it starts.
+    pub(crate) first: u64,
     /// Integer contents that steer the kernel (offsets, lengths, ids); `None` is tensor data.
     pub(crate) words: Option<Vec<u32>>,
     /// Bytes per element of `words`.
@@ -639,8 +641,10 @@ pub(crate) struct Buffer {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ParamValue {
-    /// A scalar or a buffer address, as the 8 bytes `ld.param` reads.
+    /// A scalar, as the 8 bytes `ld.param` reads.
     Word(u64),
+    /// The address of the buffer with this number.
+    Buffer(usize),
     /// A tensor map copying boxes of `box_bytes` out of (or into) `buffer`.
     TensorMap { box_bytes: u32 },
 }
@@ -664,19 +668,30 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
-    /// The buffer and byte offset of `bytes` at `at`, where they are inside one.
+    /// What `ld.param` reads of parameter `index`.
+    fn param(&self, index: usize) -> Option<u64> {
+        match self.params.get(index)?.1 {
+            ParamValue::Word(word) => Some(word),
+            ParamValue::Buffer(buffer) => Some(buffer_address(buffer) + self.buffers[buffer].first),
+            ParamValue::TensorMap { .. } => None,
+        }
+    }
+
+    /// The buffer that `bytes` at `at` are inside of, and where: at which byte from the multiple of 16 that
+    /// [`Buffer::first`] counts from.
     fn place(&self, at: u64, bytes: u32) -> Option<(usize, usize)> {
         let offset = at & ((1 << BUFFER_SHIFT) - 1);
         let index = usize::try_from((at >> BUFFER_SHIFT).checked_sub(1)?).ok()?;
         let buffer = self.buffers.get(index)?;
-        (offset + u64::from(bytes) <= buffer.bytes).then_some((index, offset as usize))
+        let within = offset.checked_sub(buffer.first)?;
+        (within + u64::from(bytes) <= buffer.bytes).then_some((index, offset as usize))
     }
 
     /// The `i`th integer of those `bytes` wide from `at`; `None` where the buffer holds tensor data.
     fn word(&self, at: u64, i: usize, bytes: u32) -> Option<u32> {
         let (buffer, offset) = self.place(at, 0)?;
         let buffer = &self.buffers[buffer];
-        let element = (offset + i * bytes as usize) / buffer.word_bytes as usize;
+        let element = (offset - buffer.first as usize + i * bytes as usize) / buffer.word_bytes as usize;
         buffer.words.as_ref()?.get(element).copied()
     }
 }
@@ -691,6 +706,13 @@ struct Bytes {
 impl Bytes {
     fn none_of(len: usize) -> Self {
         Self { words: vec![0; len.div_ceil(64)], len }
+    }
+
+    /// None of `buffer`'s, counted as [`Launch::place`] does. What comes before it nobody has to write.
+    fn none_in(buffer: &Buffer) -> Self {
+        let mut bytes = Self::none_of((buffer.first + buffer.bytes) as usize);
+        bytes.insert(0..buffer.first as usize);
+        bytes
     }
 
     fn insert(&mut self, span: Range<usize>) {
@@ -738,8 +760,14 @@ pub(crate) struct Coverage {
     pub(crate) longest_trip: usize,
     /// How all launches overlapped their asynchronous work.
     pub(crate) pipelines: Pipelines,
-    /// The launches being run.
+    /// For each buffer and each statement that moves some of it: how many bytes a lane moves at once, and the number of
+    /// the first launch where it does. A statement whose address is unknown may move some of any buffer.
+    pub(crate) moves: BTreeMap<(usize, usize), (u32, usize)>,
+    /// Per program index, the buffer it last moved some of.
+    moved: Vec<Option<usize>>,
+    /// The launches being run, and how many there were before.
     launches: Vec<LaunchCoverage>,
+    before: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -760,17 +788,21 @@ impl Coverage {
             phases: 0,
             longest_trip: 0,
             pipelines: Pipelines::new(smem_bytes),
+            moves: BTreeMap::new(),
+            moved: vec![None; program.len()],
             launches: Vec::new(),
+            before: 0,
         }
     }
 
     /// Starts `launches`, whose clusters may run in any order from here on.
     pub(crate) fn begin<'l>(&mut self, launches: impl IntoIterator<Item = &'l Launch>) {
         let written = |launch: &Launch| {
-            let bytes = |b: &Buffer| Bytes::none_of(if b.writable { b.bytes as usize } else { 0 });
+            let bytes = |b: &Buffer| if b.writable { Bytes::none_in(b) } else { Bytes::none_of(0) };
             launch.buffers.iter().map(bytes).collect()
         };
         let launches = launches.into_iter();
+        self.before += self.launches.len();
         self.launches = launches
             .map(|launch| LaunchCoverage { written: written(launch), ..LaunchCoverage::default() })
             .collect();
@@ -787,6 +819,9 @@ impl Coverage {
             phases: 0,
             longest_trip: 0,
             pipelines: self.pipelines.apart(),
+            moves: BTreeMap::new(),
+            moved: vec![None; self.moved.len()],
+            before: self.before,
             launches: launches.map(|l| LaunchCoverage { written: written(l), ..LaunchCoverage::default() }).collect(),
         }
     }
@@ -794,6 +829,10 @@ impl Coverage {
     /// Adds what `other` saw, which [`Self::apart`] made.
     pub(crate) fn add(&mut self, other: Self) {
         self.executed.iter_mut().zip(other.executed).for_each(|(ran, other)| *ran |= other);
+        for (what, (bytes, launch)) in other.moves {
+            let first = self.moves.entry(what).or_insert((bytes, launch));
+            first.1 = first.1.min(launch);
+        }
         let sets = self.pipelines.add(other.pipelines);
         for (launch, other) in self.launches.iter_mut().zip(other.launches) {
             launch.phases = launch.phases.max(other.phases);
@@ -822,6 +861,13 @@ impl Coverage {
     /// The lanes of `mask` wrote `bytes` each at `at` in `buffer` of launch `index`.
     fn mark(&mut self, index: usize, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32) {
         self.launches[index].written[buffer].insert_lanes(mask, at, bytes);
+    }
+
+    /// In launch `index`, statement `pc` moves `bytes` of `buffer` at once.
+    fn note_move(&mut self, index: usize, pc: usize, buffer: usize, bytes: u32) {
+        if self.moved[pc].replace(buffer) != Some(buffer) {
+            self.moves.entry((buffer, pc)).or_insert((bytes, self.before + index));
+        }
     }
 
     /// The lanes of `mask` store at `at` in launch `index`: `store`, if a vector could have held more of it.
@@ -1341,7 +1387,7 @@ impl<'a> Machine<'a> {
         let groups = ctas.len() * warps.div_ceil(GROUP_WARPS);
         let unzeroed = launch.buffers.iter().map(|buffer| {
             let checked = program.reduces && buffer.writable && !buffer.initialized;
-            checked.then(|| Bytes::none_of(buffer.bytes as usize))
+            checked.then(|| Bytes::none_in(buffer))
         });
         let unzeroed = unzeroed.collect();
         let mut machine = Machine {
@@ -3258,10 +3304,8 @@ impl<'a> Machine<'a> {
                     let group = if same { left } else { 1 << lane };
                     let at = self.known_operand((c, w, lane), &addr.base, "a parameter address")?;
                     let index = ((at ^ PARAM_BASE) >> PARAM_SHIFT) as usize;
-                    let val = match self.launch.params.get(index) {
-                        Some((_, ParamValue::Word(word))) if addr.offset == 0 => *word,
-                        _ => return Err("reads a parameter that is not a scalar".into()),
-                    };
+                    let val = self.launch.param(index).filter(|_| addr.offset == 0);
+                    let val = val.ok_or("reads a parameter that is not a scalar")?;
                     self.ctas[c].warps[w].regs.fill(dst[0], group, Val::known(val));
                     if self.followers.on != 0 {
                         self.followers.load_param(warp, dst[0], group, index);
@@ -4069,7 +4113,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Where the lanes of `mask` touch `bytes` each of global memory, if they plainly may: all at known
-    /// addresses, multiples of `align`, inside one buffer.
+    /// addresses, multiples of `align` from the start of the one buffer they are inside of.
     fn reach(
         &self,
         (c, w): (usize, usize),
@@ -4079,14 +4123,16 @@ impl<'a> Machine<'a> {
     ) -> Option<Reach> {
         let base = self.ctas[c].warps[w].regs.known_row(reg_of(&addr.base), mask)?;
         let at = base.map(|at| at.wrapping_add(addr.offset as u64));
-        let (mut low, mut high, mut bits) = (u64::MAX, 0, 0);
+        let (mut low, mut high, mut apart) = (u64::MAX, 0, 0);
+        let one = at[mask.trailing_zeros() as usize];
         for lane in lanes(mask) {
-            (low, high, bits) = (low.min(at[lane]), high.max(at[lane]), bits | at[lane]);
+            (low, high, apart) = (low.min(at[lane]), high.max(at[lane]), apart | at[lane].wrapping_sub(one));
         }
-        let aligned = align.is_power_of_two() && bits & u64::from(align - 1) == 0;
-        let (first, _) = self.launch.place(low, bytes).filter(|_| aligned)?;
+        let (first, _) = self.launch.place(low, bytes)?;
         let (last, _) = self.launch.place(high, bytes)?;
-        (first == last).then_some(Reach { at, low, high, buffer: first })
+        let off = apart | one.wrapping_sub(self.launch.buffers[first].first);
+        let aligned = align.is_power_of_two() && off & u64::from(align - 1) == 0;
+        (first == last && aligned).then_some(Reach { at, low, high, buffer: first })
     }
 
     /// Followers cannot tell from the leader's accesses at `addr` whether theirs are allowed, so they leave,
@@ -4097,10 +4143,22 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Checks that a global address, where known, is a multiple of the `bytes` one instruction moves there.
-    fn check_global_aligned(at: Val, bytes: u32) -> Step<()> {
-        if at.is_known() && !at.bits.is_multiple_of(bytes.into()) {
-            return Err(format!("moves {bytes} bytes at the unaligned address {:#x}", at.bits));
+    /// Checks that a lane that moves `bytes` at once does so at a multiple of them from the start of a buffer, and notes
+    /// that it needs a buffer that starts at one.
+    fn check_global_aligned(&mut self, at: Val, bytes: u32) -> Step<()> {
+        let (index, pc, buffers) = (self.index, self.pc as usize, &self.launch.buffers);
+        if !at.is_known() {
+            (0..buffers.len()).for_each(|buffer| self.coverage.note_move(index, pc, buffer, bytes));
+            return Ok(());
+        }
+        let buffer = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
+        let known = buffers.get(buffer);
+        let from = at.bits.wrapping_sub(known.map_or(0, |buffer| buffer.first));
+        if !from.is_multiple_of(bytes.into()) {
+            return Err(format!("moves {bytes} bytes at the unaligned address {from:#x}"));
+        }
+        if known.is_some() {
+            self.coverage.note_move(index, pc, buffer, bytes);
         }
         Ok(())
     }
@@ -4168,6 +4226,7 @@ impl<'a> Machine<'a> {
         let mut at = [None; LANES];
         let mut words = true;
         if let Some(reach) = self.reach((c, w), mask, addr, (total, total)) {
+            self.coverage.note_move(self.index, self.pc as usize, reach.buffer, total);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             words = self.launch.buffers[reach.buffer].words.is_some();
@@ -4183,7 +4242,7 @@ impl<'a> Machine<'a> {
             self.part_ways((c, w), mask, addr);
             for lane in lanes(mask) {
                 let from = self.global_addr((c, w, lane), addr);
-                Self::check_global_aligned(from, total)?;
+                self.check_global_aligned(from, total)?;
                 at[lane] = self.global_place(from, total)?.map(|_| from.bits);
             }
         }
@@ -4222,6 +4281,7 @@ impl<'a> Machine<'a> {
             written && writable && !(adds && self.unzeroed[reach.buffer].is_some())
         });
         if let Some(reach) = reach {
+            self.coverage.note_move(self.index, self.pc as usize, reach.buffer, total);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             self.mark(reach.buffer, mask, &reach.at, total);
@@ -4239,7 +4299,7 @@ impl<'a> Machine<'a> {
                 }
             }
             let at = self.global_addr(place, addr);
-            Self::check_global_aligned(at, total)?;
+            self.check_global_aligned(at, total)?;
             if adds {
                 for (i, value) in src.iter().enumerate() {
                     self.check_written(self.operand(place, value))?;
@@ -4374,6 +4434,7 @@ impl<'a> Machine<'a> {
         let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
         let reach = size.and_then(|size| self.reach((c, w), mask, src, size));
         if let (Some(reach), Some(size)) = (&reach, size) {
+            self.coverage.note_move(self.index, self.pc as usize, reach.buffer, 16);
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
         } else {
             self.part_ways((c, w), mask, src);
@@ -4385,7 +4446,7 @@ impl<'a> Machine<'a> {
                 let from = self.global_addr(place, src);
                 let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
                 if bytes.is_known() && bytes.bits > 0 {
-                    Self::check_global_aligned(from, 16)?;
+                    self.check_global_aligned(from, 16)?;
                     self.global_place(from, bytes.bits as u32)?;
                 }
             }

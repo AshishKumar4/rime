@@ -225,7 +225,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 causal depthwise conv1d forward (optional SiLU + streaming state carry)".into());
@@ -634,7 +634,7 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(288);
     body.push("// Stage 4 causal depthwise conv1d backward (zero-atomic + exact d_state_in + d_final_state)".into());

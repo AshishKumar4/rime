@@ -994,7 +994,7 @@ fn collectives_that_make_no_sense_are_refused() {
             .unwrap();
         let refused = rank.compile(shared).map(drop);
         assert!(
-            matches!(refused, Err(RuntimeError::Aliasing(_))),
+            matches!(refused, Err(RuntimeError::Buffers(_))),
             "{refused:?}"
         );
 

@@ -5,7 +5,7 @@ use rime_facts::TargetSm;
 use rime_ffi::bundle::ImageEntry;
 use rime_ffi::tma_encode::encode_tma_tiled;
 use rime_ptx::codegen::abi::{
-    CertifiedLaunch, FormalKernelAbi, decode_formal_abi, validate_runtime_buffer_aliases,
+    CertifiedLaunch, FormalKernelAbi, decode_formal_abi, validate_runtime_buffers,
     verify_ptx_header_matches_abi,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
@@ -183,14 +183,14 @@ impl Kernel {
         };
         let ((arg_addresses, arg_contracts), (ret_addresses, ret_contracts)) =
             (split(args), split(rets));
-        validate_runtime_buffer_aliases(
+        validate_runtime_buffers(
             &self.abi,
             &arg_addresses,
             &arg_contracts,
             &ret_addresses,
             &ret_contracts,
         )
-        .map_err(RuntimeError::Aliasing)?;
+        .map_err(RuntimeError::Buffers)?;
         let params = certified.bindings().iter().map(|binding| {
             Ok(match *binding {
                 KernelParamBinding::DeviceArg(index) => Param::U64(args[index as usize].address),

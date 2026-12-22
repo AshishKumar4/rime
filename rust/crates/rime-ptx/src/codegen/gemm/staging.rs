@@ -1038,6 +1038,9 @@ mod tests {
                             (param.name.as_str(), arg)
                         })
                         .collect();
+                    // TMA needs 16 bytes; threads look at the address.
+                    let needs = starts.map(|first| if first == 0 { 16 } else { 2 });
+                    assert_eq!(kernel.formal_abi.starts.args[..2], needs, "{what}");
                     let result = run_ptx_grid(
                         &kernel.ptx_text,
                         [plan.active_ctas, 1],

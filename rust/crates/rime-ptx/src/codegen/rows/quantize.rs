@@ -266,7 +266,7 @@ pub fn emit_block_quantize_ptx_with_facts(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let blk_shift = if is_fp4 { 4 } else { 5 };
     let blk_mask = block_sz - 1;
@@ -642,7 +642,7 @@ fn emit_block_quantize_dual_ptx(
     smem_bytes: BLOCK_QUANT_DUAL_SMEM_BYTES,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 single-read dual-orientation [32x32] MXFP8 quantization (padded SMEM, 0 bank conflicts)".into());
@@ -901,7 +901,7 @@ pub fn emit_router_ptx_with_facts(
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let mut body = Vec::with_capacity(320);
@@ -1264,7 +1264,7 @@ pub fn emit_gather_row_ptx_with_facts(
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(224);
     body.push("// Stage 4 zero-atomic routed gather kernel".into());

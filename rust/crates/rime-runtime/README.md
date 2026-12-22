@@ -25,7 +25,7 @@ Launching is safe, alone or in a graph:
 | A legal grid, block, cluster and shared memory size | The same evaluation, and the ABI's own constants |
 | A stream or graph in the kernel's context | `Stream::run`, `Stream::replay` and `Gpu::compile`, before anything runs |
 | Buffers that outlive the work | `Stream::submit` leases every buffer before any work, and holds the leases until an event shows the work is done |
-| No forbidden overlap or race | `validate_runtime_buffer_aliases` on the real addresses; cuda-core's leases between streams; `&mut Stream` within one; the plan's waits within a graph |
+| No forbidden overlap or race | `validate_runtime_buffers` on the real addresses; cuda-core's leases between streams; `&mut Stream` within one; the plan's waits within a graph |
 
 A `Stream` never gives out its CUDA handle, and every submission borrows it mutably, so two launches that each zero
 a result and then add into it cannot interleave.

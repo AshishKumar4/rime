@@ -77,7 +77,7 @@ pub enum RuntimeError {
         to: BufferContract,
     },
     #[error("launch buffers: {0}")]
-    Aliasing(String),
+    Buffers(String),
     #[error("a {target} kernel cannot run on a device of compute capability {}.{}", .device.0, .device.1)]
     Target {
         target: TargetSm,

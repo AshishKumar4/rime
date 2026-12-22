@@ -831,7 +831,7 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], }
+    starts: Default::default(), ptx_blake3: [0u8; 32], }
 }
 
 /// Emits one complete certified Stage 4 persistent backward row-norm kernel (RMSNorm / LayerNorm /
@@ -1471,5 +1471,5 @@ fn build_norm_bwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], }
+    starts: Default::default(), ptx_blake3: [0u8; 32], }
 }

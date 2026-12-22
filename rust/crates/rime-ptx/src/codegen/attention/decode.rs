@@ -464,7 +464,7 @@ fn emit_flash_decode_core(
     smem_bytes: plan.smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let kernel = if plan.uses_tensor_core {
         build_tc_gqa_decode_kernel(spec, plan, kernel_name, params, is_direct)
@@ -2203,6 +2203,7 @@ pub fn emit_flash_decode_merge_ptx_with_facts(
         smem_bytes: plan.smem_bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
+        starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
 

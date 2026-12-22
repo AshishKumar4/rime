@@ -63,7 +63,7 @@ pub struct LaunchRecord {
     pub required_features: u32,
     pub reg_count: u32,
     pub frame_bytes: u32,
-    /// Optional canonical `FormalKernelAbi` wire bytes (`RABI` v1) bound to Stage 4 kernels
+    /// Optional canonical `FormalKernelAbi` wire bytes (`RABI`) bound to Stage 4 kernels
     /// (empty for legacy Stage 1 BF16 leaf records). Authenticated into `image_digest`.
     pub abi_spec: Vec<u8>,
 }

@@ -131,7 +131,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 4 high-occupancy streaming Top-K logit mask kernel".into());
@@ -553,7 +553,7 @@ fn emit_top_k_mask_radix_ptx(
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(420);
     body.push("// Stage 4 O(V) 3-pass 11/11/10-bit SMEM radix-select Top-K + warp-ballot tie cutoff".into());
@@ -977,7 +977,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());

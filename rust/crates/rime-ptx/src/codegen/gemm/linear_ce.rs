@@ -300,7 +300,7 @@ fn build_linear_ce_fwd_abi(
     smem_bytes: plan.smem_bytes,
     subbyte_fp4: false,
     tma_expectations,
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
     Ok((params, abi))
 }
 
@@ -1685,7 +1685,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(140);
     body.push("// Stage 4 deterministic LinearCe vocab-tile summary merge".into());

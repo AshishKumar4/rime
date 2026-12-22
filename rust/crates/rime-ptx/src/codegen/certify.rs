@@ -12,12 +12,13 @@ use std::sync::{Mutex, PoisonError};
 
 #[cfg(not(miri))]
 use crate::codegen::abi::encode_formal_abi;
-use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
+use crate::codegen::abi::{BufferStarts, FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
 use crate::codegen::legalize::{LegalizedIsaPlan, NvidiaTargetFacts};
 use crate::codegen::pipeline::Defect;
 #[cfg(not(miri))]
 use crate::codegen::protocol::audit_protocol;
+use crate::codegen::protocol::Audited;
 use crate::codegen::ratchet::{Emitter, is_known};
 
 /// Why an emitter returned no kernel. `P` is the family's own `Copy`, Aeneas-extractable planning
@@ -49,9 +50,7 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
 /// shared memory it was planned for. Emission is deterministic and a compiler emits one kernel for every
 /// plan, compile and repeated layer, so each is executed once.
 #[cfg(not(miri))]
-static AUDITED: Mutex<Audited> = Mutex::new(BTreeMap::new());
-#[cfg(not(miri))]
-type Audited = BTreeMap<([u8; 32], u32), Vec<Defect>>;
+static AUDITED: Mutex<BTreeMap<([u8; 32], u32), Audited>> = Mutex::new(BTreeMap::new());
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
@@ -60,34 +59,34 @@ fn audit_once(
     kernel: &PtxKernel,
     formal_abi: &FormalKernelAbi,
     facts: NvidiaTargetFacts,
-) -> Result<Vec<Defect>, String> {
+) -> Result<Audited, String> {
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
     let kernel_on_device = (digest, facts.max_smem_bytes);
     let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(defects) = audited().get(&kernel_on_device) {
-        return Ok(defects.clone());
+    if let Some(found) = audited().get(&kernel_on_device) {
+        return Ok(found.clone());
     }
-    let defects = audit_protocol(kernel, formal_abi, facts)?;
-    audited().insert(kernel_on_device, defects.clone());
-    Ok(defects)
+    let found = audit_protocol(kernel, formal_abi, facts)?;
+    audited().insert(kernel_on_device, found.clone());
+    Ok(found)
 }
 
 #[cfg(miri)]
 fn audit_once(
     _kernel: &PtxKernel,
-    _formal_abi: &FormalKernelAbi,
+    formal_abi: &FormalKernelAbi,
     _facts: NvidiaTargetFacts,
-) -> Result<Vec<Defect>, String> {
+) -> Result<Audited, String> {
     // `rime-ptx` is `#![forbid(unsafe_code)]`; Miri checks unsafe FFI/C-ABI framing while
     // `audit_protocol` executes on every non-Miri build and test.
-    Ok(Vec::new())
+    Ok(Audited { defects: Vec::new(), starts: formal_abi.starts.clone() })
 }
 
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
 /// `formal_abi`. A kernel that breaks an overlap rule is a defect unless `emitter` is known to (`ratchet`).
 ///
-/// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, whatever the emitter
-/// left in it; shared memory, block and TMA use are the ABI's, so the artifact cannot disagree
+/// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, and `formal_abi.starts` is what the audit
+/// finds, whatever the emitter left in them; shared memory, block and TMA use are the ABI's, so the artifact cannot disagree
 /// with the launch rules it ships with.
 pub fn certify_kernel<P>(
     emitter: Emitter,
@@ -107,8 +106,13 @@ pub fn certify_kernel<P>(
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
-    let known_defects = audit_once(&module.kernels[0], &formal_abi, facts)
-        .map_err(EmitError::<P>::Internal)?;
+    // As much as any instruction moves, until the audit says what is enough.
+    let anywhere = |buffers: usize| vec![16; buffers];
+    formal_abi.starts =
+        BufferStarts { args: anywhere(formal_abi.arg_specs.len()), rets: anywhere(formal_abi.ret_specs.len()) };
+    let Audited { defects: known_defects, starts } =
+        audit_once(&module.kernels[0], &formal_abi, facts).map_err(EmitError::<P>::Internal)?;
+    formal_abi.starts = starts;
     let new = known_defects.iter().find(|defect| !is_known(emitter, plan.family, defect.rule));
     if let Some(Defect { rule, what }) = new {
         return Err(EmitError::Internal(format!("kernel {symbol} breaks {rule}: {what}")));

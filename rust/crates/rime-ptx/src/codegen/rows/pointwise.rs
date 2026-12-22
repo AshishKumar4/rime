@@ -184,7 +184,7 @@ pub fn emit_swiglu_ptx_with_facts(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(256);
     body.push("// Stage 4 vectorized SwiGLU kernel (128-bit v4 bulk + non-power-of-2 tail)".into());
@@ -532,7 +532,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_facts(
     smem_bytes: final_smem,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 LoopRes+/mHC collapsed-stream RMSNorm".into());
@@ -968,7 +968,7 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(256);
     body.push("// Stage 4 fused multi-stream mixing / memory blend".into());
@@ -1197,7 +1197,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(384);
     body.push("// Stage 4 fused softmax + Sinkhorn (1 matrix/thread, SMEM-backed zero-spill)".into());
@@ -1624,7 +1624,7 @@ pub fn emit_mixed_sources_ptx_with_facts(
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 LoopRes+ fused multi-source depth read".into());

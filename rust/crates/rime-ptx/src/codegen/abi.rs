@@ -24,7 +24,7 @@ pub const CUDA_MAX_GRID_Y: u32 = 65_535;
 pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
-const ABI_VERSION: u8 = 3;
+const ABI_VERSION: u8 = 4;
 
 /// Canonical length-delimited BLAKE3 fingerprint of emitted PTX source text, matching
 /// `rime_canon::framing::blake3_domain(b"dew.ptx.source.v1", ptx_text.as_bytes())`.
@@ -268,6 +268,14 @@ pub struct AliasRule {
     pub required: bool,
 }
 
+/// Bytes that the address of each buffer has to be a multiple of, for each argument and each result: what a kernel moves
+/// there at once without looking at the address first, and at least one element. `certify_kernel` finds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct BufferStarts {
+    pub args: Vec<u8>,
+    pub rets: Vec<u8>,
+}
+
 /// Complete formal ABI bound to a compiled Stage 4 kernel image and persisted in `KernelBundle` v4.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FormalKernelAbi {
@@ -285,6 +293,7 @@ pub struct FormalKernelAbi {
     pub grid_rules: [GridDimRule; 3],
     pub smem_bytes: u32,
     pub subbyte_fp4: bool,
+    pub starts: BufferStarts,
     pub ptx_blake3: [u8; 32],
 }
 
@@ -323,6 +332,13 @@ impl FormalKernelAbi {
             if i > 0 && ret_idx <= self.zeroed_ret_indices[i - 1] {
                 return Err("FormalKernelAbi zeroed_ret_indices must be strictly ascending".into());
             }
+        }
+        let starts = &self.starts;
+        if starts.args.len() != self.arg_specs.len() || starts.rets.len() != self.ret_specs.len() {
+            return Err("FormalKernelAbi starts must cover every buffer".into());
+        }
+        if !starts.args.iter().chain(&starts.rets).all(|bytes| bytes.is_power_of_two()) {
+            return Err("FormalKernelAbi starts must be powers of two".into());
         }
         if self.ptx_blake3 == [0u8; 32] {
             return Err("FormalKernelAbi ptx_blake3 must be bound to emitted PTX".into());
@@ -657,7 +673,7 @@ fn encode_buffer_spec(out: &mut Vec<u8>, spec: &FormalBufferSpec) {
     }
 }
 
-/// Encodes `abi` into canonical little-endian wire bytes (magic `RABI`, version 1).
+/// Encodes `abi` into canonical little-endian wire bytes (magic `RABI`).
 pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
     abi.validate_self()?;
     let mut out = Vec::with_capacity(128);
@@ -789,6 +805,8 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&(exp.interleave as u32).to_le_bytes());
         out.extend_from_slice(&(exp.oob_fill as u32).to_le_bytes());
     }
+    out.extend_from_slice(&abi.starts.args);
+    out.extend_from_slice(&abi.starts.rets);
     if !abi.zeroed_ret_indices.is_empty() {
         out.push(1);
         out.push(abi.zeroed_ret_indices.len() as u8);
@@ -1110,6 +1128,9 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             oob_fill,
         });
     }
+    let args = arg_specs.iter().map(|_| cur.read_u8()).collect::<Result<_, _>>()?;
+    let rets = ret_specs.iter().map(|_| cur.read_u8()).collect::<Result<_, _>>()?;
+    let starts = BufferStarts { args, rets };
     let mut zeroed_ret_indices = Vec::new();
     if cur.pos < bytes.len() {
         let ext_tag = cur.read_u8()?;
@@ -1141,6 +1162,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
         grid_rules,
         smem_bytes,
         subbyte_fp4,
+        starts,
         ptx_blake3,
     };
     abi.validate_self()?;
@@ -1906,7 +1928,7 @@ impl FormalKernelAbi {
     ///
     /// `free_scalars` are the caller's values for the parameters the ABI leaves open, in parameter
     /// order. `aliases` are `(operand, result)` pairs, or `None` where the caller learns them only
-    /// from runtime addresses (`validate_runtime_buffer_aliases` checks those).
+    /// from runtime addresses (`validate_runtime_buffers` checks those).
     pub fn eval_launch(
         &self,
         target: TargetSm,
@@ -2014,11 +2036,12 @@ pub fn validate_stage4_launch_against_abi(
     Ok(())
 }
 
-/// Validates runtime device buffer addresses against `abi.allowed_aliases` at `EXECUTE`/`RECORD`:
+/// Validates runtime device buffer addresses against `abi` at `EXECUTE`/`RECORD`:
+/// - Each must be a multiple of what `abi.starts` says.
 /// - Required aliases must point to the exact same non-null address.
 /// - Non-permitted `(arg_i, ret_j)` pairs must not overlap in byte address space.
 /// - Distinct result buffers `(ret_j1, ret_j2)` must not overlap.
-pub fn validate_runtime_buffer_aliases(
+pub fn validate_runtime_buffers(
     abi: &FormalKernelAbi,
     arg_addrs: &[usize],
     arg_contracts: &[BufferContract],
@@ -2027,6 +2050,17 @@ pub fn validate_runtime_buffer_aliases(
 ) -> Result<(), String> {
     if arg_addrs.len() != arg_contracts.len() || ret_addrs.len() != ret_contracts.len() {
         return Err("runtime buffer address/contract arity mismatch".into());
+    }
+    let sides = [("arg", arg_addrs, &abi.starts.args), ("ret", ret_addrs, &abi.starts.rets)];
+    for (side, addrs, starts) in sides {
+        if addrs.len() != starts.len() {
+            return Err(format!("{} {side} buffers, not {}", addrs.len(), starts.len()));
+        }
+        for (i, (&addr, &start)) in addrs.iter().zip(starts).enumerate() {
+            if !addr.is_multiple_of(start.into()) {
+                return Err(format!("{side}[{i}] at {addr:#x} has to start at a multiple of {start} bytes"));
+            }
+        }
     }
     let ranges_overlap = |a_start: usize, a_len: u64, b_start: usize, b_len: u64| -> bool {
         if a_len == 0 || b_len == 0 {

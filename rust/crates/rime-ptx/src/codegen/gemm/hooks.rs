@@ -855,7 +855,7 @@ pub fn emit_gemm_hook_epilogue_ptx(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(128);
     if spec.uses_pdl {
@@ -1087,7 +1087,7 @@ pub fn emit_gemm_hook_epilogue_vjp_ptx(
     smem_bytes: 0,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(192);
     if spec.uses_pdl {

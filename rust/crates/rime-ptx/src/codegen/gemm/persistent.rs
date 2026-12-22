@@ -538,6 +538,7 @@ fn build_stage4_gemm_abi_and_params(
         smem_bytes: plan.smem_bytes,
         subbyte_fp4: req.dtype.is_block_scaled_fp4(),
         tma_expectations,
+        starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
     Ok((params, abi))

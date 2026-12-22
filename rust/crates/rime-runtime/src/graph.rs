@@ -129,7 +129,7 @@ impl Layout {
 /// Checks that two ranges of memory, one of which is written, share none of it.
 fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), RuntimeError> {
     if a < b + b_bytes && b < a + a_bytes {
-        return Err(RuntimeError::Aliasing(format!(
+        return Err(RuntimeError::Buffers(format!(
             "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
         )));
     }

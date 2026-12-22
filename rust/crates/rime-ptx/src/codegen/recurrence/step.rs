@@ -299,7 +299,7 @@ fn emit_recurrence_step_core(
     smem_bytes: plan.smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 fused single-step recurrent decode (GDN/KDA/SSD/GLA, LDG.E.128, optional state-pool fork/checkpoint)".into());
@@ -1230,7 +1230,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(416);
     body.push("// Stage 4 reverse state-carry recurrence backward (exact linear & delta-rule + dG + dBeta + dSkip + dH_final)".into());
@@ -2314,6 +2314,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         smem_bytes: layout.total_bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
+        starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
 

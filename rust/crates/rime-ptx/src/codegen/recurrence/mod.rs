@@ -378,7 +378,7 @@ fn build_recurrence_formal_abi(
     ],
     smem_bytes,
     subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-    ptx_blake3: [0u8; 32], })
+    starts: Default::default(), ptx_blake3: [0u8; 32], })
 }
 
 fn recurrence_params(spec: &RecurrenceCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {

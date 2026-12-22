@@ -1024,7 +1024,7 @@ fn a_replay_refuses_arguments_that_do_not_fit() {
         ));
         assert!(matches!(
             stream.replay_with(&mut graph, &[&a, &b, &y, &y]),
-            Err(RuntimeError::Aliasing(_))
+            Err(RuntimeError::Buffers(_))
         ));
         // Two that are only read may be one.
         stream
@@ -1227,7 +1227,7 @@ fn a_step_refuses_what_could_not_run() {
     let [low, high] = halves.each_ref().map(|half| overlapping.tensor(half));
     overlapping.copy(low, high).unwrap();
     let refused = gpu.compile(&mut stream, overlapping).map(drop);
-    assert!(matches!(refused, Err(RuntimeError::Aliasing(_))));
+    assert!(matches!(refused, Err(RuntimeError::Buffers(_))));
 
     // A loop that puts another step in its own step's place, whose tensors are not the same.
     let mut swapped = Step::new();
@@ -1278,7 +1278,7 @@ fn a_step_refuses_what_could_not_run() {
     assert!(matches!(refused, Err(RuntimeError::Launch(_))));
     step.launch(&kernel, &[x], &[x, sum], &[EPS]).unwrap();
     let refused = gpu.compile(&mut stream, step).map(drop);
-    assert!(matches!(refused, Err(RuntimeError::Aliasing(_))));
+    assert!(matches!(refused, Err(RuntimeError::Buffers(_))));
     drop(driver);
 }
 
@@ -1566,7 +1566,7 @@ fn a_launch_its_abi_forbids_is_refused_before_the_driver_sees_it() {
     // epsilon missing, and the epsilon as an integer.
     assert!(matches!(
         refused(&[&x], &[&x, &sum], &[EPS]),
-        RuntimeError::Aliasing(_)
+        RuntimeError::Buffers(_)
     ));
     for error in [
         refused(&[&x], &[&short, &sum], &[EPS]),
@@ -1575,6 +1575,18 @@ fn a_launch_its_abi_forbids_is_refused_before_the_driver_sees_it() {
     ] {
         assert!(matches!(error, RuntimeError::Launch(_)), "{error:?}");
     }
+
+    // An operand for TMA that starts in the middle of 16 bytes.
+    let product = load(&gpu, &gemm(TARGET, CLUSTERED));
+    let [m, n, k] = CLUSTERED;
+    let more = gpu.zeros(&mut stream, BufferDType::Bf16, &[m * k + 1]).unwrap();
+    let odd = more.storage().slice_bytes(2, (2 * m * k) as usize).unwrap();
+    // SAFETY: nothing else uses the memory.
+    let odd = unsafe { Tensor::from_storage(BufferDType::Bf16, &[m, k], odd) }.unwrap();
+    let other = gpu.zeros(&mut stream, BufferDType::Bf16, &[n, k]).unwrap();
+    let result = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+    let refused = product.launch(&[&odd, &other], &[&result], &[]).map(drop);
+    assert!(matches!(refused, Err(RuntimeError::Buffers(_))));
     assert_eq!(driver.launches().len(), 0);
 
     driver.set_capability(10, 0);

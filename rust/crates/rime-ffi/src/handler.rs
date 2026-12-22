@@ -25,7 +25,7 @@ use crate::tma_encode::EncodedKernelArgs;
 use crate::xla_c_api::*;
 use rime_ptx::codegen::abi::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, FormalKernelAbi, decode_formal_abi,
-    validate_runtime_buffer_aliases, validate_stage4_launch_against_abi,
+    validate_runtime_buffers, validate_stage4_launch_against_abi,
 };
 
 pub(crate) const GEMM_BF16_LEAF_SYMBOL: &str = "rime_gemm_bf16_leaf_v2";
@@ -1057,7 +1057,7 @@ impl OwnedLaunchArgs {
             if let Some(ref abi) = state.formal_abi {
                 let arg_addrs: Vec<usize> = arg_ptrs.iter().map(|&p| p as usize).collect();
                 let ret_addrs: Vec<usize> = ret_ptrs.iter().map(|&p| p as usize).collect();
-                validate_runtime_buffer_aliases(
+                validate_runtime_buffers(
                     abi,
                     &arg_addrs,
                     arg_contracts,
@@ -2000,8 +2000,10 @@ mod tests {
             &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_c], &[x_c],
             [32, 1, 1], [128, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
         ).is_err());
-        assert!(validate_runtime_buffer_aliases(&abi, &[0x10000, 0x20000], &[x_c, w_c], &[0x10000], &[x_c]).is_err());
-        assert!(validate_runtime_buffer_aliases(&abi, &[0x10000, 0x20000], &[x_c, w_c], &[0x30000], &[x_c]).is_ok());
+        assert!(validate_runtime_buffers(&abi, &[0x10000, 0x20000], &[x_c, w_c], &[0x10000], &[x_c]).is_err());
+        assert!(validate_runtime_buffers(&abi, &[0x10000, 0x20000], &[x_c, w_c], &[0x30000], &[x_c]).is_ok());
+        // Not at a multiple of its elements.
+        assert!(validate_runtime_buffers(&abi, &[0x10001, 0x20000], &[x_c, w_c], &[0x30000], &[x_c]).is_err());
 
         // Packed FP4 U8[128, 64] represents 128 logical K values (64 B row stride, k_tiles=2):
         // partial 32 B stride (`global_dim=[64,128]`) MUST be rejected; 64 B stride accepted.
@@ -2429,7 +2431,7 @@ mod tests {
     fn instantiate_rejects_stage4_zeroed_ret_indices_with_unimplemented() {
         use std::sync::atomic::AtomicI32;
         use rime_ptx::codegen::abi::{
-            DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule,
+            BufferStarts, DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule,
             dtype_bit, encode_formal_abi,
         };
         use rime_ptx::codegen::tma::{encode_buffer_contracts, encode_param_bindings};
@@ -2467,6 +2469,7 @@ mod tests {
             smem_bytes: 0,
             subbyte_fp4: false,
             tma_expectations: Vec::new(),
+            starts: BufferStarts { args: vec![4], rets: vec![4] },
             ptx_blake3: [0xAB; 32],
         };
         let abi_spec = encode_formal_abi(&abi).unwrap();

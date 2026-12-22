@@ -539,6 +539,7 @@ fn build_gmm_abi_and_params(
         smem_bytes: plan.smem_bytes,
         subbyte_fp4: req.dtype.is_block_scaled_fp4(),
         tma_expectations,
+        starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
     Ok((params, abi))
@@ -3815,6 +3816,7 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
         smem_bytes: plan.smem_bytes,
         subbyte_fp4: req.dtype.is_block_scaled_fp4(),
         tma_expectations,
+        starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
 

@@ -461,7 +461,7 @@ fn build_gemm_formal_abi(
     ],
     smem_bytes,
     subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
-    ptx_blake3: [0u8; 32], })
+    starts: Default::default(), ptx_blake3: [0u8; 32], })
 }
 
 /// Emits contiguous swizzle-atom 2D TMA loads for both A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
@@ -3367,7 +3367,7 @@ mod tests {
 
     #[test]
     fn scheduling_and_planner_parity_witness_hopper_sm120_and_mxfp8() {
-        use crate::codegen::abi::{validate_runtime_buffer_aliases, validate_stage4_launch_against_abi};
+        use crate::codegen::abi::{validate_runtime_buffers, validate_stage4_launch_against_abi};
         use crate::codegen::rows::ptx_eval::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
             run_ptx_grid_with_opts,
@@ -3527,7 +3527,7 @@ mod tests {
         let acc_args = [buf2(Bt::Bf16, 128, 64), buf2(Bt::Bf16, 256, 64), buf2(Bt::F32, 128, 256)];
         let acc_rets = [buf2(Bt::F32, 128, 256)];
         assert!(
-            validate_runtime_buffer_aliases(
+            validate_runtime_buffers(
                 &acc_k.formal_abi,
                 &[0x1000_0000, 0x2000_0000, 0x3000_0000],
                 &acc_args,
@@ -3537,7 +3537,7 @@ mod tests {
             .is_err(),
             "partial shifted overlap on optional accumulator alias must be rejected"
         );
-        validate_runtime_buffer_aliases(
+        validate_runtime_buffers(
             &acc_k.formal_abi,
             &[0x1000_0000, 0x2000_0000, 0x3000_0000],
             &acc_args,
@@ -3545,7 +3545,7 @@ mod tests {
             &acc_rets,
         )
         .unwrap();
-        validate_runtime_buffer_aliases(
+        validate_runtime_buffers(
             &acc_k.formal_abi,
             &[0x1000_0000, 0x2000_0000, 0x3000_0000],
             &acc_args,

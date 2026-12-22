@@ -8,10 +8,14 @@
 //! each candidate, so nothing outside the ABI is ever run. Integer operands steer a kernel (group
 //! offsets, document ids, routes), so they are swept over ordinary and hostile contents.
 //!
+//! A kernel that moves several elements at once needs buffers that start at a multiple of so many bytes, unless it looks
+//! at their addresses first. The audit finds out which: it runs the kernel again with buffers that start elsewhere.
+//!
 //! The audit passes only if every synchronizing instruction ran in some launch, and every launch
 //! with ordinary operands wrote each byte of its results. What it does not show: that the results
 //! are right (the families' execution tests do that), or anything about extents whose control flow
-//! no audited launch reaches.
+//! no audited launch reaches. Nor does it see that a kernel does something else where two buffers start at one odd place
+//! together: it moves each alone, and then all of them.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -21,14 +25,14 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope};
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
+    BufferStarts, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, logical_pack_factor,
 };
 use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, Watch, buffer_address,
+    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, Watch,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -51,13 +55,21 @@ const CLUSTERS_PER_AXIS: u32 = 4;
 /// The same while sweeping the contents of integer operands: the first cluster and the last.
 const SWEPT_CLUSTERS_PER_AXIS: u32 = 2;
 
-/// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step; a kernel
-/// without one comes with the overlap rules it breaks.
+/// What an audit finds in a kernel it accepts.
+#[derive(Debug, Clone)]
+pub struct Audited {
+    /// The overlap rules it breaks.
+    pub defects: Vec<Defect>,
+    /// Where its buffers have to start.
+    pub starts: BufferStarts,
+}
+
+/// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step.
 pub fn audit_protocol(
     kernel: &PtxKernel,
     abi: &FormalKernelAbi,
     facts: NvidiaTargetFacts,
-) -> Result<Vec<Defect>, String> {
+) -> Result<Audited, String> {
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
     let mut audit = Audit {
@@ -72,9 +84,11 @@ pub fn audit_protocol(
         launches: 0,
         clusters: 0,
         seen: HashSet::new(),
+        audited: Vec::new(),
         program: &program,
     };
-    audit.sweep().map_err(|why| format!("kernel {}: {why}", kernel.name))
+    let audited = audit.sweep().and_then(|defects| Ok(Audited { defects, starts: audit.starts()? }));
+    audited.map_err(|why| format!("kernel {}: {why}", kernel.name))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -448,6 +462,7 @@ const fn is_integer(dtype: BufferDType) -> bool {
 }
 
 /// A launch the ABI allows.
+#[derive(Clone)]
 struct Planned {
     launch: Launch,
     /// The first CTA of each cluster to run.
@@ -653,6 +668,8 @@ struct Audit<'a> {
     clusters: usize,
     /// Launches tried so far: buffer extents, integer contents and scalar bits.
     seen: HashSet<(Vec<[u64; 5]>, Integers, u32)>,
+    /// Those that ran, in the order of [`Coverage::moves`].
+    audited: Vec<Planned>,
 }
 
 impl Audit<'_> {
@@ -781,19 +798,26 @@ impl Audit<'_> {
     fn run_shapes(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
         let mut planned = Vec::new();
         let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
-        self.run(&planned)?;
+        self.clusters += Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage)?;
+        self.audited.extend(planned);
         plans
     }
 
-    /// Runs the clusters of `planned`: those that do the same as one, and those that differ at the same time.
-    fn run(&mut self, planned: &[Planned]) -> Result<(), String> {
-        self.coverage.begin(planned.iter().map(|plan| &plan.launch));
+    /// Runs the clusters of `planned`, before which there were `before`: those that do the same as one, and those that
+    /// differ at the same time. How many they are.
+    fn run(
+        (program, steals_tiles): (&Program<'_>, bool),
+        planned: &[Planned],
+        before: usize,
+        coverage: &mut Coverage,
+    ) -> Result<usize, String> {
+        coverage.begin(planned.iter().map(|plan| &plan.launch));
         // Stealing CTAs also run with tiles left to take, which none of the others has.
         let stealing: Vec<Option<Launch>> = planned
             .iter()
             .map(|Planned { launch, origins, .. }| {
                 let pending_tiles = origins.iter().skip(1).copied().take(3).collect();
-                (self.steals_tiles && !origins.is_empty()).then(|| Launch { pending_tiles, ..launch.clone() })
+                (steals_tiles && !origins.is_empty()).then(|| Launch { pending_tiles, ..launch.clone() })
             })
             .collect();
         let mut runs: Vec<Run<'_>> = Vec::new();
@@ -802,22 +826,100 @@ impl Audit<'_> {
             let mut clusters = origins.iter().map(|&origin| Run { launch, index, origin });
             runs.extend(clusters.next().into_iter().chain(steals).chain(clusters));
         }
-        let failed = Queue::run(self.program, &runs, self.clusters, &mut self.coverage);
-        self.clusters += runs.len();
+        let failed = Queue::run(program, &runs, before, coverage);
         // Launches are judged in their order, whichever ended first.
         for (index, plan) in planned.iter().enumerate() {
             let describe = |why: String| format!("{}: {why}", plan.about);
             if let Some((_, why)) = failed.as_ref().filter(|(run, _)| runs[*run].index == index) {
                 return Err(describe(why.clone()));
             }
-            self.coverage.end(index);
+            coverage.end(index);
             for (ret, buffer) in &plan.owes {
-                if let Some(byte) = self.coverage.unwritten(index, *buffer) {
+                if let Some(byte) = coverage.unwritten(index, *buffer) {
                     return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
                 }
             }
         }
-        Ok(())
+        Ok(runs.len())
+    }
+
+    /// The buffer that holds result `ret`: one that the ABI requires in place shares its operand's.
+    fn storage(&self, ret: usize) -> usize {
+        self.abi
+            .allowed_aliases
+            .iter()
+            .find(|rule| rule.required && usize::from(rule.ret_index) == ret)
+            .map_or(self.abi.arg_specs.len() + ret, |rule| rule.arg_index.into())
+    }
+
+    /// The least bytes that each buffer has to start at a multiple of for the kernel to run.
+    fn starts(&self) -> Result<BufferStarts, String> {
+        let elements: Vec<u32> = self.audited[0].launch.buffers.iter().map(|buffer| buffer.word_bytes).collect();
+        let mut starts = elements.clone();
+        for role in &self.abi.param_roles {
+            // A tensor map starts at a multiple of 16 bytes.
+            match *role {
+                FormalParamRole::TmaInput(arg) => starts[usize::from(arg)] = 16,
+                FormalParamRole::TmaOutput(ret) => starts[self.storage(ret.into())] = 16,
+                _ => {}
+            }
+        }
+        let moves = |buffer: usize| self.coverage.moves.range((buffer, 0)..(buffer + 1, 0));
+        let most = |buffer: usize| moves(buffer).map(|(_, (bytes, _))| *bytes).max().unwrap_or(0);
+        for buffer in 0..starts.len() {
+            let wide = moves(buffer).filter(|(_, (bytes, _))| *bytes > elements[buffer]);
+            let launches: BTreeSet<usize> = wide.map(|(_, (_, launch))| *launch).collect();
+            let mut first = most(buffer) / 2;
+            while first >= starts[buffer] {
+                let mut firsts = vec![0; starts.len()];
+                firsts[buffer] = first;
+                let needs = self.run_from(launches.iter().map(|launch| &self.audited[*launch]), &firsts)?;
+                starts[buffer] = starts[buffer].max(needs[buffer]);
+                first /= 2;
+            }
+        }
+        // Those that may start anywhere all do, in every launch.
+        while (0..starts.len()).any(|buffer| starts[buffer] < most(buffer)) {
+            let firsts: Vec<u32> = starts.iter().map(|start| start % 16).collect();
+            let needs = self.run_from(self.audited.iter(), &firsts)?;
+            if starts.iter().zip(&needs).all(|(start, need)| start >= need) {
+                break;
+            }
+            starts.iter_mut().zip(needs).for_each(|(start, need)| *start = need.max(*start));
+        }
+        let start = |buffer: usize| starts[buffer] as u8;
+        Ok(BufferStarts {
+            args: (0..self.abi.arg_specs.len()).map(start).collect(),
+            rets: (0..self.abi.ret_specs.len()).map(|ret| start(self.storage(ret))).collect(),
+        })
+    }
+
+    /// Runs `planned` with buffers that start `firsts` bytes past a multiple of 16. The most bytes that the kernel then
+    /// moves at once at another place than a multiple of them, for each buffer.
+    fn run_from<'p>(
+        &self,
+        planned: impl Iterator<Item = &'p Planned>,
+        firsts: &[u32],
+    ) -> Result<Vec<u32>, String> {
+        let moved: Vec<Planned> = planned
+            .cloned()
+            .map(|mut plan| {
+                for (buffer, first) in plan.launch.buffers.iter_mut().zip(firsts) {
+                    buffer.first = u64::from(*first);
+                }
+                let about = format!("{}, buffers {firsts:?} bytes past a multiple of 16", plan.about);
+                Planned { about, ..plan }
+            })
+            .collect();
+        let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
+        Self::run((self.program, self.steals_tiles), &moved, 0, &mut coverage)?;
+        let mut needs = vec![0; firsts.len()];
+        for ((buffer, _), (bytes, _)) in &coverage.moves {
+            if !firsts[*buffer].is_multiple_of(*bytes) {
+                needs[*buffer] = needs[*buffer].max(*bytes);
+            }
+        }
+        Ok(needs)
     }
 
     /// Adds the launches of one shape to `planned`.
@@ -935,23 +1037,17 @@ impl Audit<'_> {
             return Ok(None);
         };
         let steered = args.iter().any(|arg| is_integer(arg.dtype));
-        // A result the ABI requires in place shares its operand's storage.
-        let storage = |ret: usize| {
-            abi.allowed_aliases
-                .iter()
-                .find(|rule| rule.required && usize::from(rule.ret_index) == ret)
-                .map_or(args.len() + ret, |rule| rule.arg_index.into())
-        };
         let mut buffers = Vec::with_capacity(args.len() + rets.len());
         for (i, contract) in args.iter().chain(rets).enumerate() {
             let is_arg = i < args.len();
             let count = contract.checked_numel().unwrap_or(0);
             buffers.push(Buffer {
                 bytes: contract.checked_byte_len().unwrap_or(0),
+                first: 0,
                 words: (is_arg && is_integer(contract.dtype))
                     .then(|| (0..count).map(|e| integers.at(e, count)).collect()),
                 word_bytes: contract.dtype.element_bytes() as u32,
-                writable: !is_arg || (0..rets.len()).any(|ret| storage(ret) == i),
+                writable: !is_arg || (0..rets.len()).any(|ret| self.storage(ret) == i),
                 initialized: is_arg
                     || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
             });
@@ -959,12 +1055,8 @@ impl Audit<'_> {
         let mut params = Vec::with_capacity(abi.param_roles.len());
         for (param, binding) in self.kernel.params.iter().zip(certified.bindings()) {
             let value = match *binding {
-                KernelParamBinding::DeviceArg(arg) => {
-                    ParamValue::Word(buffer_address(arg.into()))
-                }
-                KernelParamBinding::DeviceRet(ret) => {
-                    ParamValue::Word(buffer_address(storage(ret.into())))
-                }
+                KernelParamBinding::DeviceArg(arg) => ParamValue::Buffer(arg.into()),
+                KernelParamBinding::DeviceRet(ret) => ParamValue::Buffer(self.storage(ret.into())),
                 KernelParamBinding::ScalarU32(v) | KernelParamBinding::ScalarF32Bits(v) => {
                     ParamValue::Word(v.into())
                 }
@@ -1015,7 +1107,7 @@ impl Audit<'_> {
             pending_tiles: Vec::new(),
         };
         self.launches += 1;
-        let owed = (0..rets.len()).filter(|_| every && !steered).map(|ret| (ret, storage(ret)));
+        let owed = (0..rets.len()).filter(|_| every && !steered).map(|ret| (ret, self.storage(ret)));
         let owes = owed.filter(|(_, buffer)| !launch.buffers[*buffer].initialized).collect();
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
@@ -1137,7 +1229,7 @@ mod tests {
         let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
         edit(&mut stmts);
         kernel.body = stmts.into();
-        audit_protocol(&kernel, &generated.formal_abi, facts(target))
+        audit_protocol(&kernel, &generated.formal_abi, facts(target)).map(|audited| audited.defects)
     }
 
     fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
@@ -1442,6 +1534,10 @@ mod tests {
     /// A row of `ctas` blocks of 128 threads that run `body`, which has each thread write its float of those at
     /// `[out]`, maybe from as many at `[in]`.
     fn handwritten(ctas: u32, body: String) -> Result<(), String> {
+        audited(ctas, body).map(|_| ())
+    }
+
+    fn audited(ctas: u32, body: String) -> Result<Audited, String> {
         let pointer = |name: &str| PtxParam {
             name: name.into(),
             kind: PtxParamKind::Scalar(PtxType::U64),
@@ -1479,9 +1575,54 @@ mod tests {
             grid_rules: [GridDimRule::Fixed(ctas), GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
             smem_bytes: 8192,
             subbyte_fp4: false,
+            starts: Default::default(),
             ptx_blake3: [0; 32],
         };
-        audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a)).map(|_| ())
+        audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a))
+    }
+
+    /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first and
+    /// asks for as much.
+    #[test]
+    fn a_kernel_that_looks_at_addresses_needs_no_more_than_its_elements() {
+        let starts = |looks: &str, mask: u32| {
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 {looks}
+                 and.b32 %r1, %r1, {mask};
+                 setp.ne.u32 %p0, %r1, 0;
+                 @%p0 bra L_ONE;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p1 bra L_END;
+                 mul.wide.u32 %rd2, %r0, 16;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd3];
+                 st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+                 bra L_END;
+                 L_ONE: mul.wide.u32 %rd2, %r0, 4;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 ld.global.f32 %f0, [%rd3];
+                 st.global.f32 [%rd4], %f0;
+                 L_END: ret;"
+            );
+            let BufferStarts { args, rets } = audited(1, body).expect("a kernel without defects").starts;
+            (args[0], rets[0])
+        };
+        let look = |at: &str| format!("cvt.u32.u64 %r2, {at}; or.b32 %r1, %r1, %r2;");
+        let (reads, writes) = (look("%rd0"), look("%rd1"));
+        let both = format!("{reads} {writes}");
+        assert_eq!(starts("", 15), (16, 16));
+        assert_eq!(starts(&both, 15), (4, 4));
+        // It moves 16 bytes where both start 8 past a multiple of them.
+        assert_eq!(starts(&both, 7), (16, 16));
+        // Where it only looks at one, an odd place of that one hides what the other needs.
+        assert_eq!(starts(&reads, 15), (4, 16));
+        assert_eq!(starts(&writes, 15), (16, 4));
     }
 
     /// A narrow read after a barrier is not forgotten for a wide one before it, whatever is stored next to it.
@@ -2059,8 +2200,8 @@ mod tests {
                 change(&mut stmts, &mut abi);
             }
             kernel.body = stmts.into();
-            let defects = audit_protocol(&kernel, &abi, facts(target)).expect("a synchronized kernel");
-            defects.into_iter().map(|defect| defect.rule).collect()
+            let audited = audit_protocol(&kernel, &abi, facts(target)).expect("a synchronized kernel");
+            audited.defects.into_iter().map(|defect| defect.rule).collect()
         };
         let before = rules(false);
         rules(true).into_iter().filter(|rule| !before.contains(rule)).collect()

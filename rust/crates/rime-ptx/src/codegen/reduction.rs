@@ -876,7 +876,7 @@ fn build_reduction_formal_abi(
     ],
     smem_bytes: layout.smem_bytes,
     subbyte_fp4: false,
-    ptx_blake3: [0u8; 32], }
+    starts: Default::default(), ptx_blake3: [0u8; 32], }
 }
 
 fn emit_epilogue_and_store(

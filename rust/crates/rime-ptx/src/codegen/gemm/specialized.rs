@@ -332,7 +332,7 @@ pub fn emit_syrk_ptx_with_facts(
     smem_bytes: plan.smem_bytes,
     subbyte_fp4: false,
     tma_expectations,
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -1337,7 +1337,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
     smem_bytes: plan.smem_bytes,
     subbyte_fp4: false,
     tma_expectations,
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -2415,7 +2415,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
     smem_bytes: plan.smem_bytes,
     subbyte_fp4: false,
     tma_expectations,
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let kernel = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {

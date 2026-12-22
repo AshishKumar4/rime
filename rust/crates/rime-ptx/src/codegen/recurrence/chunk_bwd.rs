@@ -727,7 +727,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     // SMEM layout derived directly from the single Lean-proved `derive_chunk_bwd_smem_layout`.
     let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
@@ -1659,7 +1659,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     // SMEM layout derived directly from the single Lean-proved `derive_chunk_bwd_smem_layout`.
     let layout = derive_chunk_bwd_smem_layout(true, req.decay, req.delta_rule, c, dk, vq)?;

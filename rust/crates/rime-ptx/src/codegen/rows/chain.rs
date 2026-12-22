@@ -384,7 +384,7 @@ pub fn emit_row_chain_ptx_with_facts(
     smem_bytes: plan.total_smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
-    ptx_blake3: [0u8; 32], };
+    starts: Default::default(), ptx_blake3: [0u8; 32], };
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 4 composable fused pointwise + row-reduction chain kernel".into());
