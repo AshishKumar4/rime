@@ -42,7 +42,7 @@ impl_def core.option.Option.Insts.CoreCmpPartialEqOption {T : Type _}
 }
 
 /-- [rime_schedule::ir::{impl core::cmp::PartialEq<rime_schedule::ir::MemorySpace> for rime_schedule::ir::MemorySpace}::eq]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 21:29-21:38
+    Source: 'crates/rime-schedule/src/ir.rs', lines 19:29-19:38
     Visibility: public -/
 def ir.MemorySpace.Insts.CoreCmpPartialEqMemorySpace.eq
   (self : ir.MemorySpace) (other : ir.MemorySpace) : Result Bool := do
@@ -51,7 +51,7 @@ def ir.MemorySpace.Insts.CoreCmpPartialEqMemorySpace.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [rime_schedule::ir::{impl core::cmp::PartialEq<rime_schedule::ir::MemorySpace> for rime_schedule::ir::MemorySpace}]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 21:29-21:38 -/
+    Source: 'crates/rime-schedule/src/ir.rs', lines 19:29-19:38 -/
 @[reducible]
 impl_def ir.MemorySpace.Insts.CoreCmpPartialEqMemorySpace : core.cmp.PartialEq
   ir.MemorySpace ir.MemorySpace := {
@@ -61,7 +61,7 @@ impl_def ir.MemorySpace.Insts.CoreCmpPartialEqMemorySpace : core.cmp.PartialEq
 }
 
 /-- [rime_schedule::ir::{rime_schedule::ir::ScalarDType}::bits]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 46:4-54:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 44:4-52:5
     Visibility: public -/
 def ir.ScalarDType.bits (self : ir.ScalarDType) : Result Std.U32 := do
   match self with
@@ -77,7 +77,7 @@ def ir.ScalarDType.bits (self : ir.ScalarDType) : Result Std.U32 := do
   | ir.ScalarDType.Bool => ok 8#u32
 
 /-- [rime_schedule::ir::{rime_schedule::ir::ScalarDType}::checked_byte_size_of]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 56:4-61:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 54:4-59:5
     Visibility: public -/
 def ir.ScalarDType.checked_byte_size_of
   (self : ir.ScalarDType) (elements : Std.U64) : Result (Option Std.U64) := do
@@ -91,7 +91,7 @@ def ir.ScalarDType.checked_byte_size_of
     ok (some i2)
 
 /-- [rime_schedule::ir::{impl core::cmp::PartialEq<rime_schedule::ir::Scope> for rime_schedule::ir::Scope}::eq]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 69:29-69:38
+    Source: 'crates/rime-schedule/src/ir.rs', lines 67:29-67:38
     Visibility: public -/
 def ir.Scope.Insts.CoreCmpPartialEqScope.eq
   (self : ir.Scope) (other : ir.Scope) : Result Bool := do
@@ -100,7 +100,7 @@ def ir.Scope.Insts.CoreCmpPartialEqScope.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [rime_schedule::ir::{impl core::cmp::PartialEq<rime_schedule::ir::Scope> for rime_schedule::ir::Scope}]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 69:29-69:38 -/
+    Source: 'crates/rime-schedule/src/ir.rs', lines 67:29-67:38 -/
 @[reducible]
 impl_def ir.Scope.Insts.CoreCmpPartialEqScope : core.cmp.PartialEq ir.Scope
   ir.Scope := {
@@ -110,7 +110,7 @@ impl_def ir.Scope.Insts.CoreCmpPartialEqScope : core.cmp.PartialEq ir.Scope
 }
 
 /-- [rime_schedule::ir::{impl core::cmp::PartialEq<rime_schedule::ir::PrecisionMode> for rime_schedule::ir::PrecisionMode}::eq]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 98:29-98:38
+    Source: 'crates/rime-schedule/src/ir.rs', lines 96:29-96:38
     Visibility: public -/
 def ir.PrecisionMode.Insts.CoreCmpPartialEqPrecisionMode.eq
   (self : ir.PrecisionMode) (other : ir.PrecisionMode) : Result Bool := do
@@ -119,13 +119,13 @@ def ir.PrecisionMode.Insts.CoreCmpPartialEqPrecisionMode.eq
   ok (self1 = other1)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::rank]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 151:4-153:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 149:4-151:5
     Visibility: public -/
 def ir.TensorView.rank (self : ir.TensorView) : Result Std.Usize := do
   ok (alloc.vec.Vec.len self.shape)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_elements]: loop body 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 158:8-164:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 156:8-162:9
     Visibility: public -/
 @[rust_loop_body]
 def ir.TensorView.checked_elements_loop.body
@@ -153,7 +153,7 @@ def ir.TensorView.checked_elements_loop.body
   else ok (done prod)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_elements]: loop 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 158:8-164:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 156:8-162:9
     Visibility: public -/
 @[rust_loop]
 def ir.TensorView.checked_elements_loop
@@ -165,7 +165,7 @@ def ir.TensorView.checked_elements_loop
     (prod, i)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_elements]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 155:4-166:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 153:4-164:5
     Visibility: public -/
 @[reducible]
 def ir.TensorView.checked_elements
@@ -173,7 +173,7 @@ def ir.TensorView.checked_elements
   ir.TensorView.checked_elements_loop self (some 1#u64) 0#usize
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_bytes]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 178:4-180:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 176:4-178:5
     Visibility: public -/
 def ir.TensorView.checked_bytes
   (self : ir.TensorView) : Result (Option Std.U64) := do
@@ -187,7 +187,7 @@ def ir.TensorView.checked_bytes
       Std.U64 residual
 
 /-- [rime_schedule::ir::{rime_schedule::ir::ScheduleOp}::role]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 369:4-392:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 367:4-390:5
     Visibility: public -/
 def ir.ScheduleOp.role (self : ir.ScheduleOp) : Result Std.U32 := do
   match self with
@@ -213,7 +213,7 @@ def ir.ScheduleOp.role (self : ir.ScheduleOp) : Result Std.U32 := do
   | ir.ScheduleOp.LoopEnd role => ok role
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop body 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 450:8-461:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 448:8-459:9
     Visibility: public -/
 @[rust_loop_body]
 def ir.KernelSchedule.checked_total_smem_bytes_loop0.body
@@ -252,7 +252,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop0.body
   else ok (done (self, total))
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 450:8-461:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 448:8-459:9
     Visibility: public -/
 @[rust_loop]
 def ir.KernelSchedule.checked_total_smem_bytes_loop0
@@ -265,7 +265,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop0
     (total, ri)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop body 1:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 463:8-472:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 461:8-470:9
     Visibility: public -/
 @[rust_loop_body]
 def ir.KernelSchedule.checked_total_smem_bytes_loop1.body
@@ -302,7 +302,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop1.body
   else ok (done total)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop 1:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 463:8-472:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 461:8-470:9
     Visibility: public -/
 @[rust_loop]
 def ir.KernelSchedule.checked_total_smem_bytes_loop1
@@ -315,7 +315,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop1
     (total, vi)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 447:4-474:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 445:4-472:5
     Visibility: public -/
 def ir.KernelSchedule.checked_total_smem_bytes
   (self : ir.KernelSchedule) : Result (Option Std.U64) := do
@@ -1872,14 +1872,14 @@ def plan.wavefronts
         "wavefronts width must be a 4-byte multiple in 4..=128"))
 
 /-- [rime_schedule::protocol::hardware_phase_bit]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 29:0-31:1
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 30:0-32:1
     Visibility: public -/
 def protocol.hardware_phase_bit (epoch : Std.U64) : Result Std.U8 := do
   let i ← lift (epoch &&& 1#u64)
   ok (UScalar.cast .U8 i)
 
 /-- [rime_schedule::protocol::is_invalid_multicast_mask]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 97:0-101:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 98:0-102:1 -/
 def protocol.is_invalid_multicast_mask
   (multicast_mask : Std.U16) (cluster_ctas : Std.U32) : Result Bool := do
   if multicast_mask != 0#u16
@@ -1896,7 +1896,7 @@ def protocol.is_invalid_multicast_mask
   else ok false
 
 /-- [rime_schedule::protocol::is_invalid_cta_group_2_cluster]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 103:0-105:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 104:0-106:1 -/
 def protocol.is_invalid_cta_group_2_cluster
   (cluster_ctas : Std.U32) : Result Bool := do
   if cluster_ctas < 2#u32
@@ -1905,7 +1905,7 @@ def protocol.is_invalid_cta_group_2_cluster
        ok (¬ b)
 
 /-- [rime_schedule::protocol::is_invalid_tmem_columns]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 107:0-109:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 108:0-110:1 -/
 def protocol.is_invalid_tmem_columns (columns : Std.U32) : Result Bool := do
   if columns < 32#u32
   then ok true
@@ -1915,7 +1915,7 @@ def protocol.is_invalid_tmem_columns (columns : Std.U32) : Result Bool := do
     ok (i1 != 0#u32)
 
 /-- [rime_schedule::protocol::consumer_release_eligible]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 111:0-113:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 112:0-114:1 -/
 def protocol.consumer_release_eligible
   (held : Std.U64) (in_flight : Std.U32) (acq : Std.U64)
   (total_tiles : Std.U64) :
@@ -1929,7 +1929,7 @@ def protocol.consumer_release_eligible
        else ok false
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::RingLtsConfig}::validate]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 117:4-140:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 118:4-141:5
     Visibility: public -/
 def protocol.RingLtsConfig.validate
   (self : protocol.RingLtsConfig) :
@@ -2014,7 +2014,7 @@ def protocol.RingLtsConfig.validate
                       else ok (core.result.Result.Ok ())
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::SlotLtsState}::empty]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 171:4-184:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 172:4-185:5
     Visibility: public -/
 def protocol.SlotLtsState.empty : Result protocol.SlotLtsState := do
   ok
@@ -2032,7 +2032,7 @@ def protocol.SlotLtsState.empty : Result protocol.SlotLtsState := do
     }
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::ConsumerLtsState}::initial]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 198:4-205:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 199:4-206:5
     Visibility: public -/
 def protocol.ConsumerLtsState.initial : Result protocol.ConsumerLtsState := do
   ok
@@ -2044,7 +2044,7 @@ def protocol.ConsumerLtsState.initial : Result protocol.ConsumerLtsState := do
     }
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::TmemLtsState}::initial]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 220:4-228:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 221:4-229:5
     Visibility: public -/
 def protocol.TmemLtsState.initial : Result protocol.TmemLtsState := do
   ok
@@ -2057,7 +2057,7 @@ def protocol.TmemLtsState.initial : Result protocol.TmemLtsState := do
     }
 
 /-- [rime_schedule::protocol::any_slot_dirty]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 285:4-290:5 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 276:4-281:5 -/
 @[rust_loop_body]
 def protocol.any_slot_dirty_loop.body
   (slots : Slice protocol.SlotLtsState) (i : Std.Usize) (dirty : Bool) :
@@ -2075,7 +2075,7 @@ def protocol.any_slot_dirty_loop.body
   else ok (done dirty)
 
 /-- [rime_schedule::protocol::any_slot_dirty]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 285:4-290:5 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 276:4-281:5 -/
 @[rust_loop]
 def protocol.any_slot_dirty_loop
   (slots : Slice protocol.SlotLtsState) (i : Std.Usize) (dirty : Bool) :
@@ -2086,14 +2086,14 @@ def protocol.any_slot_dirty_loop
     (i, dirty)
 
 /-- [rime_schedule::protocol::any_slot_dirty]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 282:0-292:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 273:0-283:1 -/
 @[reducible]
 def protocol.any_slot_dirty
   (slots : Slice protocol.SlotLtsState) : Result Bool := do
   protocol.any_slot_dirty_loop slots 0#usize false
 
 /-- [rime_schedule::protocol::all_consumers_released_at]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 297:4-305:5 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 288:4-296:5 -/
 @[rust_loop_body]
 def protocol.all_consumers_released_at_loop.body
   (consumers : Slice protocol.ConsumerLtsState) (target : Std.U64)
@@ -2118,7 +2118,7 @@ def protocol.all_consumers_released_at_loop.body
   else ok (done ok1)
 
 /-- [rime_schedule::protocol::all_consumers_released_at]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 297:4-305:5 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 288:4-296:5 -/
 @[rust_loop]
 def protocol.all_consumers_released_at_loop
   (consumers : Slice protocol.ConsumerLtsState) (target : Std.U64)
@@ -2131,7 +2131,7 @@ def protocol.all_consumers_released_at_loop
     (i, ok1)
 
 /-- [rime_schedule::protocol::all_consumers_released_at]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 294:0-307:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 285:0-298:1 -/
 @[reducible]
 def protocol.all_consumers_released_at
   (consumers : Slice protocol.ConsumerLtsState) (target : Std.U64) :
@@ -2140,7 +2140,7 @@ def protocol.all_consumers_released_at
   protocol.all_consumers_released_at_loop consumers target 0#usize true
 
 /-- [rime_schedule::protocol::consumer_holds_slot]: loop body 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 327:8-332:9 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 318:8-323:9 -/
 @[rust_loop_body]
 def protocol.consumer_holds_slot_loop0_loop0.body
   (stages : Std.U64) (slot_u64 : Std.U64) (rel : Std.U64) (acq : Std.U64)
@@ -2162,7 +2162,7 @@ def protocol.consumer_holds_slot_loop0_loop0.body
   else ok (done conflict)
 
 /-- [rime_schedule::protocol::consumer_holds_slot]: loop 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 327:8-332:9 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 318:8-323:9 -/
 @[rust_loop]
 def protocol.consumer_holds_slot_loop0_loop0
   (stages : Std.U64) (slot_u64 : Std.U64) (conflict : Bool) (rel : Std.U64)
@@ -2175,7 +2175,7 @@ def protocol.consumer_holds_slot_loop0_loop0
     (conflict, t)
 
 /-- [rime_schedule::protocol::consumer_holds_slot]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 317:4-334:5 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 308:4-325:5 -/
 @[rust_loop_body]
 def protocol.consumer_holds_slot_loop0.body
   (consumers : Slice protocol.ConsumerLtsState) (stages : Std.U64)
@@ -2213,7 +2213,7 @@ def protocol.consumer_holds_slot_loop0.body
   else ok (done conflict)
 
 /-- [rime_schedule::protocol::consumer_holds_slot]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 317:4-334:5 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 308:4-325:5 -/
 @[rust_loop]
 def protocol.consumer_holds_slot_loop0
   (consumers : Slice protocol.ConsumerLtsState) (stages : Std.U64)
@@ -2227,7 +2227,7 @@ def protocol.consumer_holds_slot_loop0
     (i, conflict)
 
 /-- [rime_schedule::protocol::consumer_holds_slot]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 309:0-336:1 -/
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 300:0-327:1 -/
 @[reducible]
 def protocol.consumer_holds_slot
   (consumers : Slice protocol.ConsumerLtsState) (stages : Std.U64)
@@ -2238,7 +2238,7 @@ def protocol.consumer_holds_slot
     0#usize false
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::RingLtsState}::initial]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 346:8-349:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 337:8-340:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.RingLtsState.initial_loop0.body
@@ -2256,7 +2256,7 @@ def protocol.RingLtsState.initial_loop0.body
   else ok (done slots)
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::RingLtsState}::initial]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 346:8-349:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 337:8-340:9
     Visibility: public -/
 @[rust_loop]
 def protocol.RingLtsState.initial_loop0
@@ -2270,7 +2270,7 @@ def protocol.RingLtsState.initial_loop0
     (slots, si)
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::RingLtsState}::initial]: loop body 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 352:8-355:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 343:8-346:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.RingLtsState.initial_loop1.body
@@ -2288,7 +2288,7 @@ def protocol.RingLtsState.initial_loop1.body
   else ok (done consumers)
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::RingLtsState}::initial]: loop 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 352:8-355:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 343:8-346:9
     Visibility: public -/
 @[rust_loop]
 def protocol.RingLtsState.initial_loop1
@@ -2302,7 +2302,7 @@ def protocol.RingLtsState.initial_loop1
     (consumers, ci)
 
 /-- [rime_schedule::protocol::{rime_schedule::protocol::RingLtsState}::initial]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 340:4-365:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 331:4-356:5
     Visibility: public -/
 def protocol.RingLtsState.initial
   (cfg : protocol.RingLtsConfig) :
@@ -2338,7 +2338,7 @@ def protocol.RingLtsState.initial
       residual
 
 /-- [rime_schedule::protocol::is_terminal]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 369:0-384:1
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 360:0-375:1
     Visibility: public -/
 def protocol.is_terminal (state : protocol.RingLtsState) : Result Bool := do
   let tmem_done ←
@@ -2379,7 +2379,7 @@ def protocol.is_terminal (state : protocol.RingLtsState) : Result Bool := do
   else ok false
 
 /-- [rime_schedule::protocol::step_ring_lts]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 434:12-437:13
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 425:12-428:13
     Visibility: public -/
 @[rust_loop_body]
 def protocol.step_ring_lts_loop0.body
@@ -2399,7 +2399,7 @@ def protocol.step_ring_lts_loop0.body
   else ok (done v)
 
 /-- [rime_schedule::protocol::step_ring_lts]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 434:12-437:13
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 425:12-428:13
     Visibility: public -/
 @[rust_loop]
 def protocol.step_ring_lts_loop0
@@ -2411,7 +2411,7 @@ def protocol.step_ring_lts_loop0
     (v, i)
 
 /-- [rime_schedule::protocol::step_ring_lts]: loop body 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 434:12-437:13
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 425:12-428:13
     Visibility: public -/
 @[rust_loop_body]
 def protocol.step_ring_lts_loop1.body
@@ -2431,7 +2431,7 @@ def protocol.step_ring_lts_loop1.body
   else ok (done v)
 
 /-- [rime_schedule::protocol::step_ring_lts]: loop 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 434:12-437:13
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 425:12-428:13
     Visibility: public -/
 @[rust_loop]
 def protocol.step_ring_lts_loop1
@@ -2443,7 +2443,7 @@ def protocol.step_ring_lts_loop1
     (v, i)
 
 /-- [rime_schedule::protocol::step_ring_lts]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 391:0-710:1
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 382:0-701:1
     Visibility: public -/
 def protocol.step_ring_lts
   (state : protocol.RingLtsState) (action : protocol.ProtocolAction) :
@@ -3316,7 +3316,7 @@ def protocol.step_ring_lts
         else ok (core.result.Result.Err protocol.ProtocolError.TmemNotReady)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop0.body
@@ -3394,7 +3394,7 @@ def protocol.next_enabled_action_loop0.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop0
@@ -3409,7 +3409,7 @@ def protocol.next_enabled_action_loop0
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop1.body
@@ -3487,7 +3487,7 @@ def protocol.next_enabled_action_loop1.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 1:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop1
@@ -3502,7 +3502,7 @@ def protocol.next_enabled_action_loop1
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 2:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop2.body
@@ -3580,7 +3580,7 @@ def protocol.next_enabled_action_loop2.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 2:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop2
@@ -3595,7 +3595,7 @@ def protocol.next_enabled_action_loop2
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 3:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop3.body
@@ -3673,7 +3673,7 @@ def protocol.next_enabled_action_loop3.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 3:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop3
@@ -3688,7 +3688,7 @@ def protocol.next_enabled_action_loop3
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 4:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop4.body
@@ -3766,7 +3766,7 @@ def protocol.next_enabled_action_loop4.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 4:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop4
@@ -3781,7 +3781,7 @@ def protocol.next_enabled_action_loop4
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 5:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop5.body
@@ -3859,7 +3859,7 @@ def protocol.next_enabled_action_loop5.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 5:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop5
@@ -3874,7 +3874,7 @@ def protocol.next_enabled_action_loop5
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 6:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop6.body
@@ -3952,7 +3952,7 @@ def protocol.next_enabled_action_loop6.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 6:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop6
@@ -3967,7 +3967,7 @@ def protocol.next_enabled_action_loop6
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 7:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop7.body
@@ -4045,7 +4045,7 @@ def protocol.next_enabled_action_loop7.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 7:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop7
@@ -4060,7 +4060,7 @@ def protocol.next_enabled_action_loop7
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 8:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop8.body
@@ -4138,7 +4138,7 @@ def protocol.next_enabled_action_loop8.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 8:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop8
@@ -4153,7 +4153,7 @@ def protocol.next_enabled_action_loop8
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 9:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop9.body
@@ -4231,7 +4231,7 @@ def protocol.next_enabled_action_loop9.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 9:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop9
@@ -4246,7 +4246,7 @@ def protocol.next_enabled_action_loop9
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 10:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop10.body
@@ -4324,7 +4324,7 @@ def protocol.next_enabled_action_loop10.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 10:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop10
@@ -4339,7 +4339,7 @@ def protocol.next_enabled_action_loop10
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop body 11:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop_body]
 def protocol.next_enabled_action_loop11.body
@@ -4417,7 +4417,7 @@ def protocol.next_enabled_action_loop11.body
   else ok (done chosen)
 
 /-- [rime_schedule::protocol::next_enabled_action]: loop 11:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 737:8-759:9
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 728:8-750:9
     Visibility: public -/
 @[rust_loop]
 def protocol.next_enabled_action_loop11
@@ -4432,7 +4432,7 @@ def protocol.next_enabled_action_loop11
     (chosen, ci)
 
 /-- [rime_schedule::protocol::next_enabled_action]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 714:0-776:1
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 705:0-767:1
     Visibility: public -/
 def protocol.next_enabled_action
   (state : protocol.RingLtsState) (next_masked : Bool) :
@@ -5130,7 +5130,7 @@ def protocol.next_enabled_action
       else ok (some protocol.ProtocolAction.ProxyFence)
 
 /-- [rime_schedule::protocol::verify_protocol_trace]: loop body 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 786:4-792:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 777:4-783:5
     Visibility: public -/
 @[rust_loop_body]
 def protocol.verify_protocol_trace_loop.body
@@ -5156,7 +5156,7 @@ def protocol.verify_protocol_trace_loop.body
   else ok (done res)
 
 /-- [rime_schedule::protocol::verify_protocol_trace]: loop 0:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 786:4-792:5
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 777:4-783:5
     Visibility: public -/
 @[rust_loop]
 def protocol.verify_protocol_trace_loop
@@ -5171,7 +5171,7 @@ def protocol.verify_protocol_trace_loop
     (res, i)
 
 /-- [rime_schedule::protocol::verify_protocol_trace]:
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 780:0-798:1
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 771:0-789:1
     Visibility: public -/
 def protocol.verify_protocol_trace
   (cfg : protocol.RingLtsConfig) (actions : Slice protocol.ProtocolAction) :

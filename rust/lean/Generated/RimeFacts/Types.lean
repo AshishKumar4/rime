@@ -208,7 +208,7 @@ structure catalog.Clocked where
   tmem_load : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 321:0-334:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 345:0-358:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive UnitKind where
@@ -226,7 +226,7 @@ inductive UnitKind where
 | Ratio : UnitKind
 
 /-- [rime_facts::ProvenanceKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 274:0-281:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 298:0-305:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ProvenanceKind where
@@ -238,7 +238,7 @@ inductive ProvenanceKind where
 | Simulator : ProvenanceKind
 
 /-- [rime_facts::Provenance]
-    Source: 'crates/rime-facts/src/lib.rs', lines 378:0-384:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 402:0-408:1
     Visibility: public -/
 structure Provenance where
   kind : ProvenanceKind

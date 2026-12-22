@@ -1653,8 +1653,9 @@ fn tensor_map_extents(
         let extent = buffer.dims[rank - 1 - d];
         extents[d] = extent;
         strides[d - 1] = stride;
-        fits = extent == 0 || stride <= u64::MAX / extent;
-        if fits {
+        if extent != 0 && stride > u64::MAX / extent {
+            fits = false;
+        } else {
             stride *= extent;
         }
         d += 1;
