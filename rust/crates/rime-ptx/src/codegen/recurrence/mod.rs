@@ -66,7 +66,7 @@ use crate::codegen::legalize::{
     legalize_nvidia_request,
 };
 use crate::codegen::tma::{
-    check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms, target_supports_tma,
+    check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_3d_atoms, emit_tma_swizzle, target_supports_tma,
     tma_atom_bytes, tma_atom_subtile_offset,
 };
 
@@ -473,7 +473,6 @@ fn emit_smem_k_pair_addr(
     let pair_bytes = spec.dtype.checked_tile_bytes(2).unwrap_or(4);
     let row_bytes = spec.dtype.checked_tile_bytes(spec.key_dim).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.key_dim);
-    let swiz_mask = if uses_tma { spec.swizzle.tma_xor_mask() } else { 0 };
     if !uses_tma {
         body.push(format!("mad.lo.u32 %r_pkd_off, {row_reg}, {pairs_per_row}, {pc_reg};"));
         body.push(format!("mul.lo.u32 %r_pkd_off, %r_pkd_off, {pair_bytes};"));
@@ -490,22 +489,14 @@ fn emit_smem_k_pair_addr(
                 body.push(format!("rem.u32 %r_pkd_in, %r_pkd_cb, {atom_bytes};"));
             }
             body.push(format!("mad.lo.u32 %r_pkd_off, {row_reg}, {atom_bytes}, %r_pkd_in;"));
-            if swiz_mask != 0 {
-                body.push("shr.u32 %r_pkd_swz, %r_pkd_off, 3;".into());
-                body.push(format!("and.b32 %r_pkd_swz, %r_pkd_swz, {swiz_mask};"));
-                body.push("xor.b32 %r_pkd_off, %r_pkd_off, %r_pkd_swz;".into());
-            }
+            emit_tma_swizzle(body, "%r_pkd_off", "%r_pkd_swz", spec.swizzle);
             body.push(format!(
                 "mad.lo.u32 %r_pkd_off, %r_pkd_atom, {}, %r_pkd_off;",
                 spec.chunk_size * atom_bytes
             ));
         } else {
             body.push(format!("mad.lo.u32 %r_pkd_off, {row_reg}, {atom_bytes}, %r_pkd_cb;"));
-            if swiz_mask != 0 {
-                body.push("shr.u32 %r_pkd_swz, %r_pkd_off, 3;".into());
-                body.push(format!("and.b32 %r_pkd_swz, %r_pkd_swz, {swiz_mask};"));
-                body.push("xor.b32 %r_pkd_off, %r_pkd_off, %r_pkd_swz;".into());
-            }
+            emit_tma_swizzle(body, "%r_pkd_off", "%r_pkd_swz", spec.swizzle);
         }
     }
     body.push(format!("add.u32 {dst_addr_reg}, %r_k_addr, %r_pkd_off;"));

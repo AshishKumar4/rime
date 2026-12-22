@@ -34,7 +34,7 @@ use crate::codegen::prefetch::{
     Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    emit_smem_ld_addr, emit_tma_3d_atoms as emit_tma_3d_tile_atoms, tma_atom_bytes,
+    emit_smem_ld_addr, emit_tma_3d_atoms as emit_tma_3d_tile_atoms, emit_tma_swizzle, tma_atom_bytes,
     tma_atom_subtile_offset,
 };
 
@@ -269,7 +269,6 @@ fn emit_store_8_elems_swizzled(
 ) {
     let pfx = pred.map_or_else(String::new, |p| format!("@{p} "));
     let p_atom_bytes = tma_atom_bytes(dtype, p_swizzle, block_kv).max(16);
-    let p_swz_mask = p_swizzle.tma_xor_mask();
     let elem_bytes = (dtype.element_bits() / 8).max(1);
     let col_bytes = col_base * elem_bytes;
     let atom_idx = col_bytes / p_atom_bytes;
@@ -278,11 +277,7 @@ fn emit_store_8_elems_swizzled(
     body.push(format!(
         "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom_bytes};"
     ));
-    if p_swz_mask != 0 {
-        body.push("shr.u32 %r_swz, %r_p_off, 3;".into());
-        body.push(format!("and.b32 %r_swz, %r_swz, {p_swz_mask};"));
-        body.push("xor.b32 %r_p_off, %r_p_off, %r_swz;".into());
-    }
+    emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
     if atom_base_off > 0 {
         body.push(format!("add.u32 %r_p_off, %r_p_off, {atom_base_off};"));
     }
@@ -329,11 +324,7 @@ fn emit_store_8_elems_swizzled(
             body.push(format!(
                 "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom4_bytes};"
             ));
-            if p_swz_mask != 0 {
-                body.push("shr.u32 %r_swz, %r_p_off, 3;".into());
-                body.push(format!("and.b32 %r_swz, %r_swz, {p_swz_mask};"));
-                body.push("xor.b32 %r_p_off, %r_p_off, %r_swz;".into());
-            }
+            emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
             if atom4_base > 0 {
                 body.push(format!("add.u32 %r_p_off, %r_p_off, {atom4_base};"));
             }
@@ -363,7 +354,6 @@ fn emit_load_8_elems_swizzled(
 ) {
     let pfx = pred.map_or_else(String::new, |p| format!("@{p} "));
     let p_atom_bytes = tma_atom_bytes(dtype, p_swizzle, block_kv).max(16);
-    let p_swz_mask = p_swizzle.tma_xor_mask();
     let elem_bytes = (dtype.element_bits() / 8).max(1);
     let col_bytes = col_base * elem_bytes;
     let atom_idx = col_bytes / p_atom_bytes;
@@ -372,11 +362,7 @@ fn emit_load_8_elems_swizzled(
     body.push(format!(
         "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom_bytes};"
     ));
-    if p_swz_mask != 0 {
-        body.push("shr.u32 %r_swz, %r_p_off, 3;".into());
-        body.push(format!("and.b32 %r_swz, %r_swz, {p_swz_mask};"));
-        body.push("xor.b32 %r_p_off, %r_p_off, %r_swz;".into());
-    }
+    emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
     if atom_base_off > 0 {
         body.push(format!("add.u32 %r_p_off, %r_p_off, {atom_base_off};"));
     }
@@ -436,11 +422,7 @@ fn emit_load_8_elems_swizzled(
             body.push(format!(
                 "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom4_bytes};"
             ));
-            if p_swz_mask != 0 {
-                body.push("shr.u32 %r_swz, %r_p_off, 3;".into());
-                body.push(format!("and.b32 %r_swz, %r_swz, {p_swz_mask};"));
-                body.push("xor.b32 %r_p_off, %r_p_off, %r_swz;".into());
-            }
+            emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
             if atom4_base > 0 {
                 body.push(format!("add.u32 %r_p_off, %r_p_off, {atom4_base};"));
             }
