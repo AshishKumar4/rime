@@ -28,6 +28,7 @@ mod values;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 pub(crate) use followers::{Run, Watch};
 #[cfg(test)]
@@ -657,7 +658,7 @@ pub(crate) struct Buffer {
     /// How far past a multiple of 16 bytes it starts.
     pub(crate) first: u64,
     /// Integer contents that steer the kernel (offsets, lengths, ids); `None` is tensor data.
-    pub(crate) words: Option<Vec<u32>>,
+    pub(crate) words: Option<Arc<[u32]>>,
     /// Bytes per element of `words`.
     pub(crate) word_bytes: u32,
     pub(crate) writable: bool,
@@ -829,8 +830,8 @@ pub(crate) struct Moves {
 #[derive(Debug, Clone, Default)]
 struct LaunchCoverage {
     rounds: Rounds,
-    /// Bytes written per buffer.
-    written: Vec<Bytes>,
+    /// Bytes written, for each buffer that it has to write all of.
+    written: Vec<Option<Bytes>>,
     /// A store happened only for data-dependent lanes, so `written` is a lower bound.
     conditional_store: bool,
     stores: LaunchStores,
@@ -850,23 +851,21 @@ impl Coverage {
         }
     }
 
-    /// Starts `launches`, whose clusters may run in any order from here on.
-    pub(crate) fn begin<'l>(&mut self, launches: impl IntoIterator<Item = &'l Launch>) {
-        let written = |launch: &Launch| {
-            let bytes = |b: &Buffer| if b.writable { Bytes::none_in(b) } else { Bytes::none_of(0) };
-            launch.buffers.iter().map(bytes).collect()
-        };
-        let launches = launches.into_iter();
+    /// Starts `launches`, each with the buffers it has to write all of. Their clusters may run in any order from here on.
+    pub(crate) fn begin<'l>(&mut self, launches: impl IntoIterator<Item = (&'l Launch, Vec<usize>)>) {
         self.before += self.launches.len();
-        self.launches = launches
-            .map(|launch| LaunchCoverage { written: written(launch), ..LaunchCoverage::default() })
-            .collect();
+        let launches = launches.into_iter().map(|(launch, owed)| {
+            let buffers = launch.buffers.iter().enumerate();
+            let written = buffers.map(|(i, buffer)| owed.contains(&i).then(|| Bytes::none_in(buffer))).collect();
+            LaunchCoverage { written, ..LaunchCoverage::default() }
+        });
+        self.launches = launches.collect();
     }
 
     /// One to note other clusters of the same launches in, at the same time.
     pub(crate) fn apart(&self) -> Self {
-        let written = |launch: &LaunchCoverage| -> Vec<Bytes> {
-            launch.written.iter().map(|bytes| Bytes::none_of(bytes.len)).collect()
+        let written = |launch: &LaunchCoverage| -> Vec<Option<Bytes>> {
+            launch.written.iter().map(|bytes| bytes.as_ref().map(|bytes| Bytes::none_of(bytes.len))).collect()
         };
         let launches = self.launches.iter();
         Self {
@@ -890,7 +889,7 @@ impl Coverage {
         for (launch, other) in self.launches.iter_mut().zip(other.launches) {
             launch.rounds = launch.rounds.most(other.rounds);
             launch.conditional_store |= other.conditional_store;
-            for (written, other) in launch.written.iter_mut().zip(other.written) {
+            for (written, other) in launch.written.iter_mut().flatten().zip(other.written.into_iter().flatten()) {
                 written.words.iter_mut().zip(other.words).for_each(|(words, other)| *words |= other);
             }
             launch.stores.add(other.stores, &sets);
@@ -907,12 +906,14 @@ impl Coverage {
     /// The first byte of `buffer` that nothing in launch `index` wrote, unless what it wrote depends on data.
     pub(crate) fn unwritten(&self, index: usize, buffer: usize) -> Option<usize> {
         let launch = &self.launches[index];
-        launch.written[buffer].first_missing().filter(|_| !launch.conditional_store)
+        launch.written[buffer].as_ref()?.first_missing().filter(|_| !launch.conditional_store)
     }
 
     /// The lanes of `mask` wrote `bytes` each at `at` in `buffer` of launch `index`.
     fn mark(&mut self, index: usize, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32) {
-        self.launches[index].written[buffer].insert_lanes(mask, at, bytes);
+        if let Some(written) = &mut self.launches[index].written[buffer] {
+            written.insert_lanes(mask, at, bytes);
+        }
     }
 
     fn note_need(&mut self, buffer: usize, bytes: u32) {

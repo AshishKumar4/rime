@@ -85,9 +85,11 @@ pub fn audit_protocol(
         launches: 0,
         clusters: 0,
         seen: HashSet::new(),
+        looks: Vec::new(),
         audited: Vec::new(),
         program: &program,
     };
+    audit.looks = audit.looked_at();
     let audited = audit.sweep().and_then(|defects| Ok(Audited { defects, starts: audit.starts()? }));
     audited.map_err(|why| format!("kernel {}: {why}", kernel.name))
 }
@@ -669,7 +671,9 @@ struct Audit<'a> {
     clusters: usize,
     /// Launches tried so far: buffer extents, integer contents and scalar bits.
     seen: HashSet<(Vec<[u64; 5]>, Integers, u32)>,
-    /// Those that ran, in the order of [`Coverage::moves`].
+    /// For each buffer, whether the kernel does anything with its address but read and write there.
+    looks: Vec<bool>,
+    /// Those that ran, in the order of [`Coverage::moves`], if the kernel looks at an address: some run again.
     audited: Vec<Planned>,
 }
 
@@ -811,7 +815,9 @@ impl Audit<'_> {
         let mut planned = Vec::new();
         let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
         self.clusters += Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage)?;
-        self.audited.extend(planned);
+        if self.looks.contains(&true) {
+            self.audited.extend(planned);
+        }
         plans
     }
 
@@ -823,7 +829,8 @@ impl Audit<'_> {
         before: usize,
         coverage: &mut Coverage,
     ) -> Result<usize, String> {
-        coverage.begin(planned.iter().map(|plan| &plan.launch));
+        let owed = |plan: &Planned| plan.owes.iter().map(|(_, buffer)| *buffer).collect();
+        coverage.begin(planned.iter().map(|plan| (&plan.launch, owed(plan))));
         // Stealing CTAs also run with tiles left to take, which none of the others has.
         let stealing: Vec<Option<Launch>> = planned
             .iter()
@@ -864,9 +871,25 @@ impl Audit<'_> {
             .map_or(self.abi.arg_specs.len() + ret, |rule| rule.arg_index.into())
     }
 
+    /// For each buffer, whether the kernel does anything with its address but read and write there.
+    fn looked_at(&self) -> Vec<bool> {
+        let mut looks = vec![false; self.abi.arg_specs.len() + self.abi.ret_specs.len()];
+        for (param, role) in self.kernel.params.iter().zip(&self.abi.param_roles) {
+            let buffer = match *role {
+                FormalParamRole::DeviceArg(arg) => usize::from(arg),
+                FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
+                _ => continue,
+            };
+            looks[buffer] |= self.program.looks_at(&param.name);
+        }
+        looks
+    }
+
     /// The least bytes that each buffer has to start at a multiple of for the kernel to run.
     fn starts(&self) -> Result<BufferStarts, String> {
-        let elements: Vec<u32> = self.audited[0].launch.buffers.iter().map(|buffer| buffer.word_bytes).collect();
+        let specs = self.abi.arg_specs.iter().chain(&self.abi.ret_specs);
+        let element = |spec| dtype_of(self.abi, spec).map_or(1, |dtype| dtype.element_bytes() as u32);
+        let elements: Vec<u32> = specs.map(element).collect();
         let mut starts = elements.clone();
         for role in &self.abi.param_roles {
             // A tensor map starts at a multiple of 16 bytes.
@@ -876,21 +899,11 @@ impl Audit<'_> {
                 _ => {}
             }
         }
-        // The buffers whose addresses the kernel does something with, but read and write there.
-        let mut looks = vec![false; starts.len()];
-        for (param, role) in self.kernel.params.iter().zip(&self.abi.param_roles) {
-            let buffer = match *role {
-                FormalParamRole::DeviceArg(arg) => usize::from(arg),
-                FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
-                _ => continue,
-            };
-            looks[buffer] |= self.program.looks_at(&param.name);
-        }
-        // The others need what the kernel moves at once. For these, the launches where it first and last moves more
-        // than an element.
+        // Where the kernel does not look at the address, the buffer needs what it moves at once. Where it does: the
+        // launches in which it first and last moves more than an element.
         let mut wide = vec![BTreeSet::new(); starts.len()];
         for (&(buffer, _), moves) in &self.coverage.moves {
-            if !looks[buffer] {
+            if !self.looks[buffer] {
                 starts[buffer] = starts[buffer].max(moves.bytes);
             } else if moves.bytes > elements[buffer] {
                 wide[buffer].extend(moves.launches);
@@ -905,14 +918,14 @@ impl Audit<'_> {
                 moved.extend(wide[buffer].iter().map(|launch| self.moved(*launch, &firsts)));
             }
         }
-        self.raise(&mut starts, &looks, &moved)?;
+        self.raise(&mut starts, &moved)?;
         // Then all together.
         let launches: BTreeSet<usize> = wide.into_iter().flatten().collect();
-        let anywhere = |starts: &[u32]| (0..starts.len()).filter(|i| looks[*i] && starts[*i] < 16).count();
+        let anywhere = |starts: &[u32]| (0..starts.len()).filter(|i| self.looks[*i] && starts[*i] < 16).count();
         while anywhere(&starts) > 1 {
             let firsts: Vec<u32> = starts.iter().map(|start| start % 16).collect();
             let moved: Vec<Planned> = launches.iter().map(|launch| self.moved(*launch, &firsts)).collect();
-            if !self.raise(&mut starts, &looks, &moved)? {
+            if !self.raise(&mut starts, &moved)? {
                 break;
             }
         }
@@ -933,13 +946,12 @@ impl Audit<'_> {
         plan
     }
 
-    /// Runs `moved`, and raises `starts` to what the kernel then needs. `looks` tells the buffers whose addresses it looks
-    /// at. Whether any needs more.
-    fn raise(&self, starts: &mut [u32], looks: &[bool], moved: &[Planned]) -> Result<bool, String> {
+    /// Runs `moved`, and raises `starts` to what the kernel then needs. Whether any needs more.
+    fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage)?;
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
-        let needs = moves.filter(|(buffer, _)| !looks[*buffer]).chain(coverage.needs);
+        let needs = moves.filter(|(buffer, _)| !self.looks[*buffer]).chain(coverage.needs);
         let mut raised = false;
         for (buffer, need) in needs {
             raised |= need > starts[buffer];
