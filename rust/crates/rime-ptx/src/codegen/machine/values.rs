@@ -139,6 +139,10 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::SetpEqU64 => (a == b).into(),
         ScalarOp::ShlB32 => a32.checked_shl(b32).unwrap_or(0).into(),
         ScalarOp::ShlB64 => a.checked_shl(b32).unwrap_or(0),
+        ScalarOp::ShfRB32 => {
+            let pair = u64::from(b32) << 32 | u64::from(a32);
+            ((pair >> c32.min(32)) as u32).into()
+        }
         ScalarOp::ShrU32 => a32.checked_shr(b32).unwrap_or(0).into(),
         ScalarOp::ShrU64 => a.checked_shr(b32).unwrap_or(0),
         ScalarOp::SqrtF32 => f(fa.sqrt()),

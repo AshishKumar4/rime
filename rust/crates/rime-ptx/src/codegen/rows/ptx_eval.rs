@@ -1306,7 +1306,7 @@ fn read_smem_mma_tile(
     let lbo = (((desc >> 16) & 0x3FFF) << 4) as usize;
     let sbo = (((desc >> 32) & 0x3FFF) << 4) as usize;
     let swiz = (desc >> 62) & 0x3;
-    let use_core_matrix = tma_maps.is_empty() && swiz == 0 && lbo > 0 && sbo > 0;
+    let use_core_matrix = swiz == 0 && lbo > 0 && sbo > 0;
     let row_stride = if swiz != 0 && sbo >= 128 {
         sbo / 8
     } else {

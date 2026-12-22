@@ -563,3 +563,394 @@ impl<'a> Staging<'a> {
         body.push("fence.proxy.async.shared::cta;".into());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::ir::{KernelDirectives, PtxKernel, PtxModule, PtxParam, PtxParamKind};
+    use crate::codegen::gemm::{
+        GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+        GemmScaleMode, GroupedGemmSpec, Stage4GemmSpec, derive_gemm_plan_for_layout, emit_grouped_gmm_ptx,
+        emit_stage4_gemm_ptx,
+    };
+    use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+    use crate::codegen::rows::ptx_eval::{
+        ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
+    };
+    use rime_facts::TargetSm;
+
+    /// Where TMA puts byte `column` of row `row` of an operand at byte `at` of a stage.
+    fn tma_place(place: Place, at: u32, row: u32, column: u32) -> usize {
+        let atom = place.atom_bytes;
+        let flat = at + column / atom * place.rows * atom + row * atom + column % atom;
+        (flat ^ ((flat >> 3) & place.swizzle.tma_xor_mask())) as usize
+    }
+
+    /// Fetches and settles step `step` of what `staging` has, from `operand`, on 128 threads, and returns the first
+    /// `bytes` of the stage. The tile starts at row 32 of A, column 8 of B; `half` is where a gated B's other half is.
+    fn stage(staging: &Staging<'_>, step: u32, half: u32, bytes: u32, operand: &[u8], rows: &[i32]) -> Vec<u8> {
+        let mut body: Vec<String> = Vec::new();
+        for (register, name) in [("%rd_op", "p_op"), ("%rd_rows", "p_rows"), ("%rd_out", "p_out")] {
+            body.push(format!("ld.param.u64 {register}, [{name}];"));
+            body.push(format!("cvta.to.global.u64 {register}, {register};"));
+        }
+        for (register, name) in [("%r_M", "p_m"), ("%r_N", "p_n"), ("%r_K", "p_k")] {
+            body.push(format!("ld.param.u32 {register}, [{name}];"));
+        }
+        body.push(format!("mov.u32 %r_step, {step};"));
+        body.push(format!("mov.u32 %r_half, {half};"));
+        body.push("mov.u32 %r_first, 32;".into());
+        body.push("mov.u32 %r_col, 8;".into());
+        body.push("mov.u32 %r_tid, %tid.x;".into());
+        body.push("mov.u64 %rd_smem, smem_pool;".into());
+        body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
+        staging.emit_setup(&mut body);
+        staging.emit_bars(&mut body, "%r_smem", staging.raw);
+        body.push("setp.eq.u32 %p_on, %r_tid, 0;".into());
+        body.push("@!%p_on bra L_INIT;".into());
+        staging.emit_bar_init(&mut body, 0);
+        body.push("L_INIT:".into());
+        body.push("bar.sync 0;".into());
+        body.push("setp.ge.u32 %p_on, %r_tid, 64;".into());
+        body.push("@%p_on bra L_MOVE;".into());
+        body.push(format!("setp.ge.u32 %p_on, %r_tid, {FETCH_LANES};"));
+        body.push("@%p_on bra L_DONE;".into());
+        staging.emit_fetch(&mut body, "%r_step", ("%r_col", "%r_half"), "%r_smem", "%r_tid", "%r_raw_bars");
+        body.push("bra L_DONE;".into());
+        body.push("L_MOVE:".into());
+        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_on, [%r_raw_bars], 0;".into());
+        body.push("@!%p_on bra L_MOVE;".into());
+        body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
+        staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid");
+        body.push("L_DONE:".into());
+        body.push("bar.sync 0;".into());
+        body.push("mov.u32 %r_at, %r_tid;".into());
+        body.push("L_COPY:".into());
+        body.push(format!("setp.ge.u32 %p_on, %r_at, {bytes};"));
+        body.push("@%p_on bra L_END;".into());
+        body.push("add.u32 %r_from, %r_smem, %r_at;".into());
+        body.push("ld.shared.u8 %r_byte, [%r_from];".into());
+        body.push("cvt.u64.u32 %rd_to, %r_at;".into());
+        body.push("add.u64 %rd_to, %rd_out, %rd_to;".into());
+        body.push("st.global.u8 [%rd_to], %r_byte;".into());
+        body.push("add.u32 %r_at, %r_at, 128;".into());
+        body.push("bra L_COPY;".into());
+        body.push("L_END:".into());
+        body.push("ret;".into());
+        let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+        let count = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) };
+        let registers = vec![
+            PtxRegDecl::named(PtxType::Pred, &["%p_on"]),
+            PtxRegDecl::named(
+                PtxType::U32,
+                &[
+                    "%r_M", "%r_N", "%r_K", "%r_step", "%r_half", "%r_first", "%r_col", "%r_tid", "%r_smem",
+                    "%r_at", "%r_from", "%r_byte",
+                ],
+            ),
+            PtxRegDecl::named(PtxType::U64, &["%rd_op", "%rd_rows", "%rd_out", "%rd_smem", "%rd_to"]),
+        ];
+        let kernel = PtxKernel {
+            name: "stage_rows".into(),
+            params: vec![
+                pointer("p_op"), pointer("p_rows"), pointer("p_out"), count("p_m"), count("p_n"), count("p_k"),
+            ],
+            directives: KernelDirectives { reqntid: Some([128, 1, 1]), ..KernelDirectives::default() },
+            extern_shared_sym: Some("smem_pool".into()),
+            reg_decls: staging.with_registers(registers),
+            body: body.into(),
+        };
+        let module = PtxModule { ptx_version: (8, 6), target_sm: TargetSm::Sm90a, kernels: vec![kernel] };
+        let gathered: Vec<u8> = rows.iter().flat_map(|row| row.to_le_bytes()).collect();
+        let result = run_ptx_grid(
+            &module.emit_text().unwrap(),
+            [1, 1],
+            128,
+            staging.raw + 64,
+            &[
+                ("p_op", ParamVal::Buf(0)),
+                ("p_rows", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(M)),
+                ("p_n", ParamVal::U32(N)),
+                ("p_k", ParamVal::U32(K)),
+            ],
+            vec![operand.to_vec(), gathered, vec![0xAA; bytes as usize]],
+        );
+        result.buffers[2].clone()
+    }
+
+    /// Extents no element type has whole pieces of 16 bytes in, but for 4 bits.
+    const M: u32 = 90;
+    const N: u32 = 74;
+    const K: u32 = 82;
+
+    /// `bytes` bytes, none of them 0, as 0 is what lies outside of an operand.
+    fn operand(bytes: u32) -> Vec<u8> {
+        (0..bytes).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8 | 1).collect()
+    }
+
+    /// Rows that TMA cannot load end up where it would have put them, with zeros past the operand's ends.
+    #[test]
+    fn rows_lie_as_tma_puts_them() {
+        let gathered: Vec<i32> = (0..M as i32).map(|i| [i * 7 % 90, -1, 90, 89 - i][(i % 4) as usize]).collect();
+        let direct = TileRowSource::Direct { base_row: "%r_first", row_lim: "%r_M" };
+        let gather = TileRowSource::Gathered {
+            base_row: "%r_first",
+            row_lim: "%r_M",
+            gather_ptr: "%rd_rows",
+            m_src: "%r_M",
+        };
+        // The gate is rows 0..45 and the values 45..90.
+        let halves = TileRowSource::SwigluHalves { base_out_col: "%r_first", ldo: "45", warp_n: 32 };
+        let row_of = |source: usize, row: u32| -> Option<u32> {
+            let row = match source {
+                0 => (32 + row < M).then_some(32 + row),
+                1 => (32 + row < M).then(|| u32::try_from(gathered[32 + row as usize]).ok()).flatten(),
+                _ => {
+                    let out = 32 + row / 32 * 16 + row % 16;
+                    (out < 45).then_some(out + if row % 32 < 16 { 0 } else { 45 })
+                }
+            };
+            row.filter(|&row| row < M)
+        };
+        for (dtype, tile_k, swizzle) in [
+            (MmaDType::Bf16, 64, SwizzleMode::B128),
+            (MmaDType::Bf16, 64, SwizzleMode::B64),
+            (MmaDType::Bf16, 16, SwizzleMode::B32),
+            (MmaDType::Bf16, 64, SwizzleMode::None),
+            (MmaDType::F8E4M3, 64, SwizzleMode::B64),
+            (MmaDType::Tf32, 64, SwizzleMode::B128),
+            (MmaDType::NvFp4, 64, SwizzleMode::B32),
+        ] {
+            let stride = dtype.checked_tile_bytes(K).unwrap();
+            let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap();
+            let bytes = operand(M * stride);
+            for (i, source) in [direct, gather, halves].into_iter().enumerate() {
+                for (rows, step) in [(64, 0), (64, K / tile_k), (128, 0), (48, 0)] {
+                    let at = 1024;
+                    let size = at + rows * row_bytes;
+                    let mut staging = Staging::new(dtype, tile_k, "%r_K", None, size);
+                    staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A");
+                    let got = stage(&staging, step, 0, size, &bytes, &gathered);
+                    let atom_bytes = stage_atom_bytes(dtype, swizzle, tile_k);
+                    let place = Place { rows, atom_bytes, swizzle };
+                    for row in 0..rows {
+                        for column in 0..row_bytes {
+                            let from = step * row_bytes + column;
+                            let want = row_of(i, row)
+                                .filter(|_| from < stride)
+                                .map_or(0, |row| bytes[(row * stride + from) as usize]);
+                            assert_eq!(
+                                got[tma_place(place, at, row, column)],
+                                want,
+                                "{dtype:?} {swizzle:?} source {i} rows {rows} step {step}: ({row}, {column})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An N-minor B lies as TMA puts its box, or K-minor where the tensor cores cannot read it so; both halves of a
+    /// gated one too.
+    #[test]
+    fn n_minor_columns_lie_as_the_tensor_cores_read_them() {
+        for (dtype, tile_k, n_minor) in [
+            (MmaDType::Bf16, 64, Some(SwizzleMode::B64)),
+            (MmaDType::Bf16, 32, Some(SwizzleMode::None)),
+            (MmaDType::Bf16, 64, None),
+            (MmaDType::F8E4M3, 64, None),
+            (MmaDType::Tf32, 32, None),
+        ] {
+            let elem = dtype.checked_tile_bytes(1).unwrap();
+            let k_minor = SwizzleMode::B64;
+            let bytes = operand(K * N * elem);
+            for (columns, gated, step) in [(64, false, 0), (64, false, K / tile_k), (64, true, 0), (64, true, 1)] {
+                let halves = if gated { 2 } else { 1 };
+                let (width, half) = (columns / halves, N / 2);
+                let at = 1024;
+                let size = at + columns * tile_k * elem;
+                let mut staging = Staging::new(dtype, tile_k, "%r_K", Some("%r_N"), size);
+                staging.add_n_minor("%rd_op", columns, gated, at, n_minor, k_minor);
+                let got = stage(&staging, step, half, size, &bytes, &[0]);
+                for column in 0..columns {
+                    for k in 0..tile_k {
+                        let from_k = step * tile_k + k;
+                        let from_n = 8 + column % width + column / width * half;
+                        let inside = from_k < K && from_n < N;
+                        for byte in 0..elem {
+                            let want = if inside {
+                                bytes[((from_k * N + from_n) * elem + byte) as usize]
+                            } else {
+                                0
+                            };
+                            let to = if let Some(swizzle) = n_minor {
+                                let atom_bytes = stage_atom_bytes(dtype, swizzle, width);
+                                let place = Place { rows: tile_k, atom_bytes, swizzle };
+                                let first = at + column / width * tile_k * width * elem;
+                                tma_place(place, first, k, column % width * elem + byte)
+                            } else {
+                                let atom_bytes = stage_atom_bytes(dtype, k_minor, tile_k);
+                                let place = Place { rows: columns, atom_bytes, swizzle: k_minor };
+                                tma_place(place, at, column, k * elem + byte)
+                            };
+                            assert_eq!(
+                                got[to], want,
+                                "{dtype:?} {n_minor:?} gated {gated} step {step}: ({column}, {k})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dense and grouped products of rows TMA cannot load, on the tensor cores of Hopper and Blackwell, are those in f64.
+    #[test]
+    fn tensor_cores_multiply_rows_tma_cannot_load() {
+        let value = |i: usize, of: usize| bf16_to_f32(f32_to_bf16(((i * 7 + 3) % of) as f32 * 0.125 - 0.75));
+        let (families, n_out) = ([NvidiaIsaFamily::HopperWgmmaTma, NvidiaIsaFamily::BlackwellTcgen05Tmem], 26usize);
+        for (target_sm, family) in [TargetSm::Sm90a, TargetSm::Sm100a].into_iter().zip(families) {
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            for (b_kn, gated, k) in
+                [(false, false, 65usize), (true, false, 64), (true, false, 65), (false, true, 65), (true, true, 65)]
+            {
+                for (kind, persistent, m) in [
+                    (GemmKernelKind::Dense, false, 50usize),
+                    (GemmKernelKind::Dense, true, 70),
+                    (GemmKernelKind::GroupedGmm, true, 70),
+                ] {
+                    let what = format!("{target_sm} {kind:?} m {m} k {k} b_kn {b_kn} gated {gated}");
+                    let grouped = kind == GemmKernelKind::GroupedGmm;
+                    let groups = if grouped { 2 } else { 1 };
+                    let gathered = grouped && k == 65;
+                    let n = if gated { 2 * n_out } else { n_out };
+                    let req = GemmPlanRequest {
+                        kind,
+                        dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: if gated { GemmEpilogue::SwigluPacked } else { GemmEpilogue::Plain },
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode: if gathered { GemmGatherMode::GatheredRows } else { GemmGatherMode::None },
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        groups,
+                        accumulate: false,
+                        tiled_scales: false,
+                        persistent,
+                        uses_pdl: false,
+                        uses_clc: false,
+                        accurate: false,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k: 0,
+                        requested_stages: 0,
+                    };
+                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn).unwrap();
+                    assert_eq!(plan.exec_family(), family, "{what}");
+                    assert!(!plan.b_uses_tma && plan.uses_tma == (k == 64), "{what}");
+                    let epilogue_scales = GemmEpilogueScales::default();
+                    let kernel = if grouped {
+                        emit_grouped_gmm_ptx(GroupedGemmSpec {
+                            target_sm,
+                            req,
+                            b_kn,
+                            epilogue_scales,
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        })
+                    } else {
+                        emit_stage4_gemm_ptx(Stage4GemmSpec {
+                            target_sm,
+                            req,
+                            b_kn,
+                            epilogue_scales,
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        })
+                    }
+                    .unwrap();
+                    let a_rows = if gathered { 40 } else { m };
+                    let gather: Vec<i32> = (0..m).map(|row| (row * 11 % 40) as i32).collect();
+                    let offsets = [0, 29, m];
+                    let a: Vec<f32> = (0..a_rows * k).map(|i| value(i, 13)).collect();
+                    let b: Vec<f32> = (0..groups as usize * n * k).map(|i| value(i, 11)).collect();
+                    let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
+                        .params
+                        .iter()
+                        .map(|param| {
+                            let arg = match param.name.as_str() {
+                                "tmap_a" => {
+                                    let map = &kernel.formal_abi.tma_expectations[0];
+                                    ParamVal::Tma2d {
+                                        buf: 0,
+                                        rows: a_rows as u32,
+                                        cols: k as u32,
+                                        box_rows: map.box_dim[1],
+                                        box_cols: map.box_dim[0],
+                                        elem_bytes: 2,
+                                    }
+                                }
+                                "p_a" => ParamVal::Buf(0),
+                                "p_b" | "p_w" => ParamVal::Buf(1),
+                                "p_out" => ParamVal::Buf(2),
+                                "p_offsets" => ParamVal::Buf(3),
+                                "p_gather" => ParamVal::Buf(4),
+                                "p_m" | "p_m_out" => ParamVal::U32(m as u32),
+                                "p_m_src" => ParamVal::U32(a_rows as u32),
+                                "p_n" => ParamVal::U32(n as u32),
+                                "p_k" => ParamVal::U32(k as u32),
+                                "p_groups" => ParamVal::U32(groups),
+                                other => panic!("{what} asks for {other}"),
+                            };
+                            (param.name.as_str(), arg)
+                        })
+                        .collect();
+                    let result = run_ptx_grid(
+                        &kernel.ptx_text,
+                        [plan.active_ctas, 1],
+                        kernel.threads_per_block,
+                        kernel.smem_bytes,
+                        &params,
+                        vec![
+                            bf16_bytes(&a),
+                            bf16_bytes(&b),
+                            vec![0; m * n_out * 4],
+                            s32_bytes(&offsets.map(|row| row as i32)),
+                            s32_bytes(&gather),
+                        ],
+                    );
+                    let out = read_f32s(&result.buffers[2]);
+                    for row in 0..m {
+                        let from = if gathered { gather[row] as usize } else { row };
+                        let group = usize::from(grouped && row >= offsets[1]);
+                        let product = |column: usize| -> f64 {
+                            (0..k)
+                                .map(|i| {
+                                    let at = if b_kn { i * n + column } else { column * k + i };
+                                    f64::from(a[from * k + i]) * f64::from(b[group * n * k + at])
+                                })
+                                .sum()
+                        };
+                        for column in 0..n_out {
+                            let first = product(column);
+                            let (want, within) = if gated {
+                                (first / (1.0 + (-first).exp()) * product(n_out + column), 0.03)
+                            } else {
+                                (first, 1e-3)
+                            };
+                            let got = f64::from(out[row * n_out + column]);
+                            assert!(
+                                (got - want).abs() <= within * want.abs().max(1.0),
+                                "{what}: ({row}, {column}) is {got} and should be {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

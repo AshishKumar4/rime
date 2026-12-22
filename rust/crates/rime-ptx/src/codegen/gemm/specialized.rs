@@ -3560,8 +3560,15 @@ mod tests {
 
     #[test]
     fn behavioral_witness_syrk_chained_qkv_and_batched_gemm() {
-        // `cp.async` with `ldmatrix`, TMA with `tcgen05`, and TMA with `ldmatrix`, which reads swizzled tiles.
-        let targets = [TargetSm::Sm80, TargetSm::Sm100a, TargetSm::Sm120a];
+        // TMA loads rows of 64 elements and not of 65.
+        syrk_chained_qkv_and_batched_match(64);
+        syrk_chained_qkv_and_batched_match(65);
+    }
+
+    fn syrk_chained_qkv_and_batched_match(k: usize) {
+        // `cp.async` with `ldmatrix`, TMA with `wgmma`, TMA with `tcgen05`, and TMA with `ldmatrix`, which reads
+        // swizzled tiles.
+        let targets = [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a];
         // Matrix `buf` of `[batches, rows, cols]` through the tensor map parameter `arg` of `gk` expects.
         let tensor_map = |gk: &GeneratedKernel, arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
             let tma = &gk.formal_abi.tma_expectations[arg];
@@ -3576,7 +3583,7 @@ mod tests {
         };
 
         // 1. SYRK `C[64,64] = A[64,64] @ A^T + C_in`.
-        let (m, k) = (64usize, 64usize);
+        let m = 64usize;
         let a_f32: Vec<f32> = (0..m * k)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 7) % 17) as f32 - 8.0) * 0.125)))
             .collect();
@@ -3622,7 +3629,7 @@ mod tests {
             let res = run_ptx_grid(
                 &gk.ptx_text,
                 [1, 1],
-                128,
+                gk.threads_per_block,
                 gk.smem_bytes,
                 &params,
                 vec![a_bytes.clone(), c_in_bytes.clone(), vec![0u8; m * m * 4]],
@@ -3711,7 +3718,7 @@ mod tests {
             let res = run_ptx_grid(
                 &gk.ptx_text,
                 [1, 1],
-                128,
+                gk.threads_per_block,
                 gk.smem_bytes,
                 &params,
                 vec![
@@ -3795,7 +3802,7 @@ mod tests {
                 vec![0u8; batch * m * m * 4],
             ];
             let grid = [1, 1, batch as u32];
-            let res = run_ptx_grid_3d(&gk.ptx_text, grid, 128, gk.smem_bytes, &params, buffers);
+            let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
             let got = read_f32s(&res.buffers[4]);
             for b in 0..batch {
                 for r in 0..m {

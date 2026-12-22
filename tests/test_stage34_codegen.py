@@ -1016,21 +1016,19 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert sk_plan["splits"] > 1 and sk_k["zeroed_ret_indices"] == [0]
 
-    # Layout-aware `b_layout="kn"` planner matches emitter (unaligned N=17 drops TMA & Split-K,
-    # rejects `uses_clc=True`).
-    kn17_plan = rime.codegen_plan_gemm_launch(
-        "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn"
-    )
-    kn17_k = rime.codegen_emit_stage4_gemm_ptx(
-        "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn"
-    )
-    assert kn17_plan["uses_tma"] is False and kn17_plan["splits"] == 1
-    assert kn17_k["uses_tma"] is False and kn17_k["zeroed_ret_indices"] == []
-    assert kn17_k["smem_bytes"] == kn17_plan["smem_bytes"]
-    with pytest.raises(ValueError):
-        rime.codegen_plan_gemm_launch(
-            "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn", uses_clc=True
+    # The planner and the emitter agree on an N-minor B that TMA cannot load (N=17): it is staged beside an A that TMA
+    # loads, on the tensor cores, with CLC and without.
+    for uses_clc in (False, True):
+        kn17_plan = rime.codegen_plan_gemm_launch(
+            "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn", uses_clc=uses_clc
         )
+        kn17_k = rime.codegen_emit_stage4_gemm_ptx(
+            "sm_103a", 128, 17, 1024, output_dtype="f32", b_layout="kn", uses_clc=uses_clc
+        )
+        assert kn17_plan["uses_tma"] is True and kn17_plan["b_uses_tma"] is False
+        assert kn17_plan["uses_clc"] is uses_clc and kn17_plan["splits"] == 1
+        assert kn17_k["tmem_columns"] == kn17_plan["tmem_columns"] > 0
+        assert kn17_k["smem_bytes"] == kn17_plan["smem_bytes"]
     with pytest.raises(ValueError):
         rime.codegen_emit_stage4_gemm_ptx(
             "sm_103a", 128, 64, 80, dtype="nvfp4", output_dtype="f32", b_layout="kn"
