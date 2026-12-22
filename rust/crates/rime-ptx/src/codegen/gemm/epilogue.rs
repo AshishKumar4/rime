@@ -22,7 +22,7 @@ use crate::codegen::rows::primitives::{
     emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_scale_tile_byte_offset,
 };
-use crate::codegen::tma::{check_tma_swizzle_row, tma_atom_bytes};
+use crate::codegen::tma::{check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
 
 /// Optional device-buffer epilogue scale operands (for traced delayed-scaling NVFP4/MXFP8
 /// training and joined per-column banks).
@@ -748,12 +748,6 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     let is_fp4 = dtype.is_block_scaled_fp4();
     let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
-    let swz_mask: u32 = match swizzle {
-        SwizzleMode::None => 0,
-        SwizzleMode::B32 => 1,
-        SwizzleMode::B64 => 3,
-        SwizzleMode::B128 => 7,
-    };
 
     body.push(format!("setp.lt.u32 %p_k_in, {t_reg}, {gstart_reg};"));
     body.push(format!("add.u32 %r_tmp, {t_reg}, {tile_k};"));
@@ -804,12 +798,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
                 body.push(format!("add.u32 %r_dst, %r_dst, {base_off};"));
             }
             body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
-            if swz_mask != 0 {
-                body.push("shr.u32 %r_tmp, %r_dst, 7;".into());
-                body.push(format!("and.b32 %r_tmp, %r_tmp, {swz_mask};"));
-                body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
-                body.push("xor.b32 %r_dst, %r_dst, %r_tmp;".into());
-            }
+            emit_tma_swizzle(body, "%r_dst", "%r_tmp", swizzle);
         } else {
             body.push("shr.u32 %r_dst, %r_lr, 3;".into());
             body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));

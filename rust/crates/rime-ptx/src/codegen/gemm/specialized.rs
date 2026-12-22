@@ -42,7 +42,7 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 fn spec_output_mask(out: GemmOutputDType) -> u16 {
     match out {
@@ -852,11 +852,7 @@ fn build_syrk_mma_sync(
         row_bytes
     };
     let elem_shift = k_shift_for(spec.dtype);
-    let swz_mask = if plan.uses_tma {
-        plan.swizzle.tma_xor_mask()
-    } else {
-        0
-    };
+    let swizzle = if plan.uses_tma { plan.swizzle } else { SwizzleMode::None };
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 5.4 Ampere/Ada/SM120 mma.sync symmetric SYRK".into());
@@ -969,12 +965,8 @@ fn build_syrk_mma_sync(
                 body.push(format!("mul.lo.u32 %r_aaddr, %r_lr, {atom_bytes};"));
                 body.push("shl.b32 %r_lc, %r_l1, 4;".into());
                 body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
-                if swz_mask > 0 {
-                    body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
-                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
-                    body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
-                }
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_lc;".into());
+                emit_tma_swizzle(body, "%r_aaddr", "%r_swz_r", swizzle);
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_sbase;".into());
                 if a_atom_off > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
@@ -986,12 +978,8 @@ fn build_syrk_mma_sync(
                     body.push(format!("mul.lo.u32 %r_baddr, %r_lr, {atom_bytes};"));
                     body.push("shl.b32 %r_lc, %r_l0, 4;".into());
                     body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
-                    if swz_mask > 0 {
-                        body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
-                        body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
-                        body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
-                    }
                     body.push("add.u32 %r_baddr, %r_baddr, %r_lc;".into());
+                    emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle);
                     body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                     body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
@@ -1935,11 +1923,7 @@ fn build_chained_mma_sync(
         row_bytes
     };
     let elem_shift = k_shift_for(spec.dtype);
-    let swz_mask = if plan.uses_tma {
-        plan.swizzle.tma_xor_mask()
-    } else {
-        0
-    };
+    let swizzle = if plan.uses_tma { plan.swizzle } else { SwizzleMode::None };
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 5.4 Ampere/Ada/SM120 mma.sync shared-X Chained GEMM".into());
@@ -2066,12 +2050,8 @@ fn build_chained_mma_sync(
                 body.push(format!("mul.lo.u32 %r_aaddr, %r_lr, {atom_bytes};"));
                 body.push("shl.b32 %r_lc, %r_l1, 4;".into());
                 body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
-                if swz_mask > 0 {
-                    body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
-                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
-                    body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
-                }
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_lc;".into());
+                emit_tma_swizzle(body, "%r_aaddr", "%r_swz_r", swizzle);
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_sbase;".into());
                 if a_atom_off > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
@@ -2086,12 +2066,8 @@ fn build_chained_mma_sync(
                         body.push(format!("mul.lo.u32 %r_baddr, %r_lr, {atom_bytes};"));
                         body.push("shl.b32 %r_lc, %r_l0, 4;".into());
                         body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
-                        if swz_mask > 0 {
-                            body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
-                            body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
-                            body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
-                        }
                         body.push("add.u32 %r_baddr, %r_baddr, %r_lc;".into());
+                        emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle);
                         body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {p_off};"));
                         body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
@@ -3046,11 +3022,7 @@ fn build_batched_mma_sync(
         row_bytes
     };
     let elem_shift = k_shift_for(spec.dtype);
-    let swz_mask = if plan.uses_tma {
-        plan.swizzle.tma_xor_mask()
-    } else {
-        0
-    };
+    let swizzle = if plan.uses_tma { plan.swizzle } else { SwizzleMode::None };
 
     let mut body = Vec::with_capacity(280);
     body.push("// Stage 5.4 Ampere/Ada/SM120 mma.sync 3D Batched GEMM".into());
@@ -3187,12 +3159,8 @@ fn build_batched_mma_sync(
                 body.push(format!("mul.lo.u32 %r_aaddr, %r_lr, {atom_bytes};"));
                 body.push("shl.b32 %r_lc, %r_l1, 4;".into());
                 body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
-                if swz_mask > 0 {
-                    body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
-                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
-                    body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
-                }
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_lc;".into());
+                emit_tma_swizzle(body, "%r_aaddr", "%r_swz_r", swizzle);
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_sbase;".into());
                 if a_atom_off > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
@@ -3204,12 +3172,8 @@ fn build_batched_mma_sync(
                     body.push(format!("mul.lo.u32 %r_baddr, %r_lr, {atom_bytes};"));
                     body.push("shl.b32 %r_lc, %r_l0, 4;".into());
                     body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
-                    if swz_mask > 0 {
-                        body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
-                        body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
-                        body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
-                    }
                     body.push("add.u32 %r_baddr, %r_baddr, %r_lc;".into());
+                    emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle);
                     body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                     body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());

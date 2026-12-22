@@ -17,7 +17,7 @@
 use crate::codegen::gemm::epilogue::TileRowSource;
 use crate::codegen::gemm::plan::{GemmLaunchPlan, raw_operand_bytes};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
-use crate::codegen::tma::tma_atom_bytes;
+use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
 /// Lanes of the warp that fetches rows.
 pub(crate) const FETCH_LANES: u32 = 32;
@@ -280,16 +280,6 @@ impl StagedRows<'_> {
         body.push(format!("L_SETTLED_{tag}:"));
     }
 
-    /// Swizzles the address in `%r_sg_place` as TMA does, by its own bits.
-    fn emit_swizzle(body: &mut Vec<String>, swizzle: SwizzleMode) {
-        let mask = swizzle.tma_xor_mask();
-        if mask != 0 {
-            body.push("shr.u32 %r_sg_tmp, %r_sg_place, 3;".into());
-            body.push(format!("and.b32 %r_sg_tmp, %r_sg_tmp, {mask};"));
-            body.push("xor.b32 %r_sg_place, %r_sg_place, %r_sg_tmp;".into());
-        }
-    }
-
     /// Moves the rows that have arrived in the raw slot to their place, `thread` of [`SETTLE_THREADS`] each its
     /// share.
     pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, place: Place) {
@@ -300,7 +290,7 @@ impl StagedRows<'_> {
             if offset > 0 {
                 body.push(format!("add.u32 %r_sg_place, %r_sg_place, {offset};"));
             }
-            Self::emit_swizzle(body, place.swizzle);
+            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
             for column in (0..place.atom_bytes).step_by(16) {
                 for w in 1..5 {
                     let from = self.raw + atom * place.atom_bytes + column + 4 * w;
@@ -359,7 +349,7 @@ impl StagedRows<'_> {
         body.push("mov.b32 %r_sg_w0, %r_sg_w1;".into());
         for element in 0..4 / elem_bytes {
             body.push("mov.u32 %r_sg_place, %r_sg_col;".into());
-            Self::emit_swizzle(body, place.swizzle);
+            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
             if element > 0 {
                 body.push(format!("shr.u32 %r_sg_o0, %r_sg_o0, {};", 8 * elem_bytes));
             }
