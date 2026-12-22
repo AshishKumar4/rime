@@ -302,10 +302,10 @@ pub(crate) fn emit_load_block_scale_word(
     let unit_word = ub | (ub << 8) | (ub << 16) | (ub << 24);
     let allow_fast_u32 = fast_u32_aligned && n_bytes == 4 && kblk_bounds.is_none();
     if input_tiled_scales {
+        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
+        body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
         if allow_fast_u32 {
-            body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
             body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
-            body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
             body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
             body.push(format!("add.u32 %r_sb_k, {kblks_reg}, 3;"));
             body.push("shr.u32 %r_sb_k, %r_sb_k, 2;".into());
@@ -322,12 +322,14 @@ pub(crate) fn emit_load_block_scale_word(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_u;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
+            body.push("cvt.u32.u64 %r_sb_u, %rd_ep_ptr;".into());
+            body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
+            body.push("setp.ne.u32 %p_kb_ok, %r_sb_u, 0;".into());
+            body.push(format!("@%p_kb_ok bra L_BS_{tag}_SCAL;"));
             body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
-            body.push(format!("L_BS_{tag}_END:"));
-            return;
+            body.push(format!("bra L_BS_{tag}_END;"));
+            body.push(format!("L_BS_{tag}_SCAL:"));
         }
-        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-        body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
         body.push("mov.u32 %r_sb_acc, 0;".into());
         for j in 0..4u32 {
             if j < n_bytes {
@@ -373,21 +375,23 @@ pub(crate) fn emit_load_block_scale_word(
         body.push(format!("L_BS_{tag}_END:"));
         return;
     }
+    body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
+    body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
     if allow_fast_u32 {
-        body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
         body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
-        body.push(format!("and.pred %p_kb_ok, {row_ok_pred}, %p_kb_ok;"));
         body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {kblks_reg};"));
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {kblk_reg};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
+        body.push("cvt.u32.u64 %r_sb_u, %rd_ep_ptr;".into());
+        body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
+        body.push("setp.ne.u32 %p_kb_ok, %r_sb_u, 0;".into());
+        body.push(format!("@%p_kb_ok bra L_BS_{tag}_SCAL;"));
         body.push(format!("ld.global.u32 {dst_b32}, [%rd_ep_ptr];"));
-        body.push(format!("L_BS_{tag}_END:"));
-        return;
+        body.push(format!("bra L_BS_{tag}_END;"));
+        body.push(format!("L_BS_{tag}_SCAL:"));
     }
-    body.push(format!("mov.b32 {dst_b32}, 0x{unit_word:08X};"));
-    body.push(format!("@!{row_ok_pred} bra L_BS_{tag}_END;"));
     body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {kblks_reg};"));
     body.push("mov.u32 %r_sb_acc, 0;".into());
     for j in 0..4u32 {
@@ -673,7 +677,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 
     for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
         let total_bytes = rows * row_bytes;
-        body.push("mov.u32 %r_el, %r_tid;".into());
+        // When `!uses_tma`, each lane masks strictly the 16-byte vectors (`tid * 16 + v * threads * 16`)
+        // that it staged via `cp.async.cg`, so per-thread `cp.async.wait_group` suffices with zero
+        // inter-warp barrier (PTX 9.7.10.28.3.3).
+        if uses_tma {
+            body.push("mov.u32 %r_el, %r_tid;".into());
+        } else {
+            body.push("shl.b32 %r_el, %r_tid, 4;".into());
+        }
         body.push(format!("L_KM_{tag}_{pfx}:"));
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
         body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
@@ -746,7 +757,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             body.push("st.shared.u8 [%r_dst], %r_val;".into());
         }
         body.push(format!("L_KMN_{tag}_{pfx}:"));
-        body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        if uses_tma {
+            body.push(format!("add.u32 %r_el, %r_el, {threads};"));
+        } else {
+            body.push("add.u32 %r_el, %r_el, 1;".into());
+            body.push("and.b32 %r_tmp, %r_el, 15;".into());
+            body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+            body.push(format!("@%p_v add.u32 %r_el, %r_el, {};", (threads - 1) * 16));
+        }
         body.push(format!("bra L_KM_{tag}_{pfx};"));
         body.push(format!("L_KME_{tag}_{pfx}:"));
     }
@@ -1070,8 +1088,8 @@ pub(crate) fn emit_resolve_tile_row(
 ///
 /// The threads copy pieces of 16 bytes with `cp.async.cg` where every piece starts at a multiple of 16 bytes: the operand
 /// at `gptr` does, and its rows of `k_bytes` lie a multiple of 16 bytes apart. Otherwise they load and store one element
-/// at a time. Neither is known before the launch, so the caller waits for both: for the copies, and for what the threads
-/// wrote themselves.
+/// at a time, each thread those of the same pieces. Neither is known before the launch, so the caller waits for both: for
+/// the copies, and for what the threads wrote themselves.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stage_rowmajor_tile_to_smem(
     body: &mut Vec<String>,
@@ -1156,7 +1174,7 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     body.push(format!("bra L_STG_DONE_{tag};"));
 
     body.push(format!("L_SCAL_{tag}:"));
-    body.push(format!("mul.lo.u32 %r_off, %r_tid, {elem_bytes};"));
+    body.push("mov.u32 %r_off, %r_t16;".into());
     body.push(format!("L_SCL_{tag}:"));
     body.push(format!("setp.ge.u32 %p_v, %r_off, {total_bytes};"));
     body.push(format!("@%p_v bra L_STG_DONE_{tag};"));
@@ -1207,7 +1225,10 @@ pub fn emit_stage_rowmajor_tile_to_smem(
         2 => body.push("st.shared.u16 [%r_dst], %uh0;".into()),
         _ => body.push("st.shared.u8 [%r_dst], %r_cvt;".into()),
     }
-    body.push(format!("add.u32 %r_off, %r_off, {};", threads * elem_bytes));
+    body.push(format!("add.u32 %r_off, %r_off, {elem_bytes};"));
+    body.push("and.b32 %r_remk, %r_off, 15;".into());
+    body.push("setp.eq.u32 %p_v, %r_remk, 0;".into());
+    body.push(format!("@%p_v add.u32 %r_off, %r_off, {};", (threads - 1) * 16));
     body.push(format!("bra L_SCL_{tag};"));
     body.push(format!("L_STG_DONE_{tag}:"));
 }

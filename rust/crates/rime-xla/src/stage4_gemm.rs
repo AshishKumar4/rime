@@ -955,6 +955,18 @@ fn build_gemm_plan(
                     )));
                 }
             };
+            if matches!(kind, GemmKernelKind::GroupedTgmm)
+                && dtype.is_block_scaled_fp4()
+                && !matches!(
+                    scale_mode,
+                    GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+                )
+            {
+                return Ok(Err(
+                    "rime.grouped_tgmm with FP4 inputs requires an explicit block-scaled scale_mode"
+                        .into(),
+                ));
+            }
             let explicit_output_dtype = match attrs.take_str("output_dtype")? {
                 Some(s) => match GemmOutputDType::from_str_name(s) {
                     Ok(dt) => Some(dt),
