@@ -18,6 +18,7 @@ import Rime.Canon.Reach
 import Rime.Canon.Reaches
 import Rime.Canon.Same
 import Rime.Canon.Keys
+import Rime.Graph.Check
 import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
@@ -88,7 +89,8 @@ structure Guarantee where
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
 def extracted : List Name :=
-  [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `Rime.Models.Std]
+  [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `RimeGraph,
+    `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
@@ -993,6 +995,29 @@ def guarantees : List Guarantee := [
       [`alloc.string.String.is_empty,
       `alloc.vec.Vec.pop,
       `alloc.vec.Vec.truncate] },
+  -- A step's plan (`rime-graph`): what `check` accepts, and what an accepted plan guarantees:
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.check_spec
+    domain := "every Program and Plan, where a bit for each pair of operations and a word for each access \
+      fit in memory: no panic, and Ok exactly where the plan is Valid: its waits imply the orders the \
+      program needs and no others, none of them twice; workspace is written whole before it is read, lies \
+      in whole blocks inside the workspace, and shares bytes only where one tensor's uses are all before \
+      the other's; and its bound is the size of tensors no two of which can share" },
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_soonest
+    domain := "the same, of an accepted plan: starting each operation once its waits are over respects \
+      every needed order and starts each as early as any start times that do, however long the \
+      operations take; and leaving out any wait loses an order. How the operations are given their order \
+      in the program, and what engines they queue for, is not modelled" },
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_undisturbed
+    domain := "the same, of an accepted plan and any start times that respect its waits: of two workspace \
+      tensors that share a byte, all uses of one are over before any of the other starts; and what is read \
+      of a workspace tensor, an operation that writes all of it has written before" },
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_bound
+    domain := "the same, of two accepted plans of one program: neither's bound is above the other's \
+      workspace, so a plan as small as its bound is the smallest" },
   -- Stage 5 in-process XLA:GPU static library (`rime-xla`) and shared BF16 GEMM grid derivation:
   { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
     proof := `Rime.Xla.arch_suffix_from_u8_opt_spec

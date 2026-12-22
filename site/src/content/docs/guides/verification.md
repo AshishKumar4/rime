@@ -11,7 +11,7 @@ Running `sh tools/aeneas_lean.sh` performs three checks:
 
 1. **Extraction equality:** Charon and Aeneas extract the Rust items listed in `rust/lean/Generated/<Crate>/charon-args` into Lean 4. The script fails if the generated Lean differs from what is checked into `rust/lean/Generated/`.
 2. **Proof compilation:** Lake compiles the proof modules under `rust/lean/Rime/` using the pinned `lean-toolchain` and `aeneas-ieee754.patch` (modeling Rust floats as IEEE 754 data in `Rime.Float.Model`).
-3. **`Rime.Audit` check:** `rust/lean/Rime/Audit.lean` checks every registered theorem about the extracted crates (`rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla`), failing the build if a theorem is incomplete, introduces extra axioms outside Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`), calls an unlisted external model, or bypasses the checked float-division wrapper (`Division.exact` / `Division.strict`).
+3. **`Rime.Audit` check:** `rust/lean/Rime/Audit.lean` checks every registered theorem about the extracted crates (`rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, `rime-xla`, and `rime-graph`), failing the build if a theorem is incomplete, introduces extra axioms outside Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`), calls an unlisted external model, or bypasses the checked float-division wrapper (`Division.exact` / `Division.strict`).
 
 ## Trust assumptions
 

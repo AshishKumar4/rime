@@ -33,6 +33,9 @@ one CUDA graph:
 
 1. `rime-graph` finds which operations need that order, and places the step's workspace.
 2. `rime_graph::check` checks the plan against the operations. No plan is used that it does not accept.
+   Lean 4 proves of that check, not of the planner, that it accepts exactly the right plans. An accepted plan starts
+   each operation as early as any correct order allows, however long the operations take; memory that tensors share
+   holds one at a time; and no accepted plan of the same step has a workspace smaller than the bound.
 3. The graph is built node by node with exactly the plan's waits, and its workspace is one allocation.
 
 `Graph::plan` returns the plan. Its `certificate` is the operations and the plan as JSON, for a checker elsewhere.
