@@ -774,13 +774,16 @@ CUresult CUDAAPI cuGraphKernelNodeSetAttribute(CUgraphNode node, CUkernelNodeAtt
     reinterpret_cast<Node*>(node)->cluster = {value->clusterDim.x, value->clusterDim.y, value->clusterDim.z};
     return CUDA_SUCCESS;
 }
+// Whether `node` is of `graph`, or of the body of a loop in it.
+static bool has(const Graph* graph, const Node* node) {
+    return std::any_of(graph->nodes.begin(), graph->nodes.end(),
+                       [&](const Node* own) { return own == node || (own->turn && has(of(own->turn), node)); });
+}
 CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraphNodeParams* params) {
     Guard guard(lock);
     auto* node = reinterpret_cast<Node*>(handle);
-    const auto& nodes = reinterpret_cast<Graph*>(exec)->nodes;
     // What it is, CUDA does not let change, nor which function it launches here.
-    if (std::find(nodes.begin(), nodes.end(), node) == nodes.end() || node->type != params->type)
-        return CUDA_ERROR_INVALID_VALUE;
+    if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != params->type) return CUDA_ERROR_INVALID_VALUE;
     if (node->function && node->function != params->kernel.func) return CUDA_ERROR_INVALID_VALUE;
     note("set-node ", id(exec));
     return become(node, params);
