@@ -8,7 +8,7 @@
 //! - exact IEEE `f32`, `bf16`, `f16`, OCP `e4m3fn`, and Blackwell `e2m1` conversions,
 //! - per-label hit counts (verifies real Sinkhorn checkpointing vs quadratic recomputation).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::codegen::tma::TmaSwizzle;
 
@@ -579,14 +579,11 @@ impl Smem {
         cur
     }
 
-    fn warp_barrier(&mut self, warp: usize) {
+    /// What the threads `among` did so far comes before whatever is next.
+    fn barrier(&mut self, among: impl Fn(usize) -> bool) {
         for (w, rs) in self.writer.iter_mut().zip(self.readers.iter_mut()) {
-            if let Some(writer_tid) = *w
-                && writer_tid / 32 == warp
-            {
-                *w = None;
-            }
-            rs.retain(|&r| r / 32 != warp);
+            *w = w.filter(|&writer| !among(writer));
+            rs.retain(|&reader| !among(reader));
         }
     }
 
@@ -961,7 +958,7 @@ fn run_ptx_grid_3d_with_opts(
                         if states[lo..hi].iter().all(|s| s.pc == pc0) {
                             let inst = &parsed.insts[pc0];
                             if inst.op == "bar.warp.sync" {
-                                smem.warp_barrier(w);
+                                smem.barrier(|tid| tid / 32 == w);
                                 for s in &mut states[lo..hi] {
                                     s.pc += 1;
                                 }
@@ -1219,6 +1216,23 @@ fn run_ptx_grid_3d_with_opts(
                     continue;
                 }
 
+                // Resolve `bar.sync b, n`, where n threads wait.
+                let mut waiting: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+                for (tid, state) in states.iter().enumerate().filter(|(_, state)| !state.done) {
+                    let inst = &parsed.insts[state.pc];
+                    if inst.op == "bar.sync" && inst.args.len() == 2 {
+                        waiting.entry(&inst.args[0]).or_default().push(tid);
+                    }
+                }
+                let counted = |tids: &Vec<usize>| parsed.insts[states[tids[0]].pc].args[1].parse() == Ok(tids.len());
+                if let Some(tids) = waiting.into_values().find(counted) {
+                    let mut among = vec![false; states.len()];
+                    tids.iter().for_each(|&tid| among[tid] = true);
+                    smem.barrier(|tid| among[tid]);
+                    tids.iter().for_each(|&tid| states[tid].pc += 1);
+                    continue;
+                }
+
                 // Resolve CTA-level `bar.sync 0`.
                 if states.iter().all(|s| !s.done) {
                     let pc0 = states[0].pc;
@@ -1237,11 +1251,18 @@ fn run_ptx_grid_3d_with_opts(
                     continue;
                 }
 
-                assert!(
-                    progressed,
-                    "deadlock / barrier divergence at CTA ({cx},{cy}): pcs={:?}",
-                    states.iter().map(|s| (s.pc, s.done)).take(8).collect::<Vec<_>>()
-                );
+                if !progressed {
+                    let mut stuck: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                    for (thread, state) in states.iter().enumerate().filter(|(_, state)| !state.done) {
+                        stuck.entry(state.pc).or_default().push(thread);
+                    }
+                    let at = |(&pc, threads): (&usize, &Vec<usize>)| {
+                        let Inst { pred, op, args } = &parsed.insts[pc];
+                        format!("{} threads from {} on at `{pred:?} {op} {}`", threads.len(), threads[0], args.join(", "))
+                    };
+                    let stuck: Vec<String> = stuck.iter().map(at).collect();
+                    panic!("CTA ({cx},{cy}) stands still, {}; the others are done", stuck.join("; "));
+                }
             }
             for (addr, mb) in astate.mbars {
                 let off = addr.saturating_sub(SMEM_BASE);

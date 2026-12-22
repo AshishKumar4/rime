@@ -37,14 +37,14 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
+    PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
     encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
 use crate::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
 use crate::codegen::reduction::ReductionIoDType;
-use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Complete specification for Stage 4 vocab-tiled fused `linear_ce` forward & merge kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1065,7 +1065,7 @@ fn build_linear_ce_mma_sync(
     } else {
         row_bytes
     };
-    let swiz_mask = if uses_tma { plan.swizzle.tma_xor_mask() } else { 0 };
+    let swizzle = if uses_tma { plan.swizzle } else { SwizzleMode::None };
     let tx_bytes = a_bytes + b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
@@ -1251,12 +1251,7 @@ fn build_linear_ce_mma_sync(
                 if a_in_atom > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
                 }
-                if swiz_mask > 0 {
-                    body.push(format!("div.u32 %r_swz_r, %r_aaddr, {atom_bytes};"));
-                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swiz_mask};"));
-                    body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
-                    body.push("xor.b32 %r_aaddr, %r_aaddr, %r_swz_r;".into());
-                }
+                emit_tma_swizzle(body, "%r_aaddr", "%r_swz_r", swizzle);
                 if a_atom_off > 0 {
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
                 }
@@ -1268,12 +1263,7 @@ fn build_linear_ce_mma_sync(
                     if b_in_atom > 0 {
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                     }
-                    if swiz_mask > 0 {
-                        body.push(format!("div.u32 %r_swz_r, %r_baddr, {atom_bytes};"));
-                        body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swiz_mask};"));
-                        body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
-                        body.push("xor.b32 %r_baddr, %r_baddr, %r_swz_r;".into());
-                    }
+                    emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle);
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                     body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                     body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());

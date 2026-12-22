@@ -51,7 +51,7 @@ use crate::codegen::ir::{
     swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use crate::codegen::tma::{BufferDType, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Complete Stage 4 MoE grouped GEMM (`gmm` or `tgmm`) specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1234,8 +1234,8 @@ fn build_gmm_mma_sync(
         row_bytes
     };
     let atom_bytes_a = if a_uses_tma { atom_bytes_w } else { row_bytes };
-    let swiz_mask_w = if w_uses_tma { plan.swizzle.tma_xor_mask() } else { 0 };
-    let swiz_mask_a = if a_uses_tma { swiz_mask_w } else { 0 };
+    let swizzle_w = if w_uses_tma { plan.swizzle } else { SwizzleMode::None };
+    let swizzle_a = if a_uses_tma { plan.swizzle } else { SwizzleMode::None };
     let tx_bytes = if a_uses_tma { a_bytes + b_bytes } else { b_bytes };
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
@@ -1524,12 +1524,7 @@ fn build_gmm_mma_sync(
                     if a_in > 0 {
                         body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in};"));
                     }
-                    if swiz_mask_a > 0 {
-                        body.push(format!("div.u32 %r_swz_r, %r_aaddr, {atom_bytes_a};"));
-                        body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swiz_mask_a};"));
-                        body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
-                        body.push("xor.b32 %r_aaddr, %r_aaddr, %r_swz_r;".into());
-                    }
+                    emit_tma_swizzle(body, "%r_aaddr", "%r_swz_r", swizzle_a);
                     if a_atom_off > 0 {
                         body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
                     }
@@ -1572,12 +1567,7 @@ fn build_gmm_mma_sync(
                         if b_in > 0 {
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in};"));
                         }
-                        if swiz_mask_w > 0 {
-                            body.push(format!("div.u32 %r_swz_r, %r_baddr, {atom_bytes_w};"));
-                            body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swiz_mask_w};"));
-                            body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
-                            body.push("xor.b32 %r_baddr, %r_baddr, %r_swz_r;".into());
-                        }
+                        emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle_w);
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                         body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());

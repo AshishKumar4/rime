@@ -37,7 +37,7 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{
-    BufferDType, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
+    BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
 };
 
 /// Single source of truth for dense Split-K `red.global.add.f32` accumulation (which requires
@@ -1252,7 +1252,7 @@ fn build_stage4_mma_sync(
     } else {
         row_bytes
     };
-    let swiz_mask = if uses_tma { plan.swizzle.tma_xor_mask() } else { 0 };
+    let swizzle = if uses_tma { plan.swizzle } else { SwizzleMode::None };
     let tx_bytes = a_bytes + b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
@@ -1482,11 +1482,7 @@ fn build_stage4_mma_sync(
                             if a_in_atom > 0 {
                                 body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
                             }
-                            if swiz_mask != 0 {
-                                body.push("shr.u32 %r_swz, %r_aaddr, 3;".into());
-                                body.push(format!("and.b32 %r_swz, %r_swz, {swiz_mask};"));
-                                body.push("xor.b32 %r_aaddr, %r_aaddr, %r_swz;".into());
-                            }
+                            emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
                             if a_blk_off > 0 {
                                 body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
                             }
@@ -1497,11 +1493,7 @@ fn build_stage4_mma_sync(
                             if b_in_atom > 0 {
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                             }
-                            if swiz_mask != 0 {
-                                body.push("shr.u32 %r_swz, %r_baddr, 3;".into());
-                                body.push(format!("and.b32 %r_swz, %r_swz, {swiz_mask};"));
-                                body.push("xor.b32 %r_baddr, %r_baddr, %r_swz;".into());
-                            }
+                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
                             let b_base_off = a_bytes + b_blk_off;
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
@@ -1604,11 +1596,7 @@ fn build_stage4_mma_sync(
                         if a_in_atom > 0 {
                             body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
                         }
-                        if swiz_mask != 0 {
-                            body.push("shr.u32 %r_swz, %r_aaddr, 3;".into());
-                            body.push(format!("and.b32 %r_swz, %r_swz, {swiz_mask};"));
-                            body.push("xor.b32 %r_aaddr, %r_aaddr, %r_swz;".into());
-                        }
+                        emit_tma_swizzle(body, "%r_aaddr", "%r_swz", swizzle);
                         if a_blk_off > 0 {
                             body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
                         }
@@ -1652,11 +1640,7 @@ fn build_stage4_mma_sync(
                             if b_in_atom > 0 {
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
                             }
-                            if swiz_mask != 0 {
-                                body.push("shr.u32 %r_swz, %r_baddr, 3;".into());
-                                body.push(format!("and.b32 %r_swz, %r_swz, {swiz_mask};"));
-                                body.push("xor.b32 %r_baddr, %r_baddr, %r_swz;".into());
-                            }
+                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
                             let b_base_off = a_bytes + b_blk_off;
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
