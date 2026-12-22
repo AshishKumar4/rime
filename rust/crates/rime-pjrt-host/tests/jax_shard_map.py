@@ -101,6 +101,15 @@ def apart(x):
 same(lambda x: apart(x)[1], (both,), rows, x)
 
 
+def agreed(x):
+    """A loop that goes on while any device's own numbers are large, where only what they agree on is the condition."""
+    large = lambda s: lax.pmax(jnp.abs(s[1]).max(), ("data", "model")) > 0.2
+    return lax.while_loop(large, lambda s: (s[0] + 1, s[1] - lax.pmean(s[1], "data") / 2 - s[1] / 4), (0, x))
+
+
+same(agreed, (both,), (P(), both), x)
+
+
 def train(weights, x, y):
     """Three steps of training on batches that are split, whose gradients are added up."""
 

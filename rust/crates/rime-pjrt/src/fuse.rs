@@ -549,8 +549,9 @@ impl Pass<'_, '_> {
             return false;
         }
         let few = asked.iter().all(|(group, _, _)| {
-            let asks = &self.groups[*group].asks;
-            asks.len() - 1 + node.operands.iter().filter(|value| !asks.contains(value)).count() <= MOST_BUFFERS
+            let Group { asks, results, .. } = &self.groups[*group];
+            let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
+            asks.len() - 1 + more + results.len() <= MOST_BUFFERS
         });
         if is_free(&node.op) {
             return few;
@@ -625,8 +626,9 @@ impl Pass<'_, '_> {
     /// The parts of `node`'s result, each from one operand, or from one of several nodes that join as many as fit.
     fn concatenate(&mut self, dim: usize, node: &Node, result: &Shape) {
         let operands: Vec<Value> = node.operands.iter().copied().filter(|value| self.shape(*value).count() > 0).collect();
-        if operands.len() > MOST_BUFFERS {
-            let joined: Vec<Node> = operands.chunks(MOST_BUFFERS).map(|some| {
+        // One is its result.
+        if operands.len() >= MOST_BUFFERS {
+            let joined: Vec<Node> = operands.chunks(MOST_BUFFERS - 1).map(|some| {
                 let size = some.iter().map(|value| self.shape(*value).dims[dim]).sum();
                 let mut dims = result.dims.clone();
                 dims[dim] = size;

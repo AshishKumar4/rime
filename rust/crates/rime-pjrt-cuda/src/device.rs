@@ -353,14 +353,15 @@ fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u
     // The first of each group makes its id. All get this far, or none joins and waits for the others.
     let mut ids = Vec::with_capacity(groups.len());
     for group in &groups {
-        ids.push(if group[0] == peer.own() { CommunicatorId::new().map_err(failed)?.0 } else { [0; 128] });
+        let own = group[0] == peer.own();
+        ids.push(if own { CommunicatorId::new().map_err(failed)?.to_bytes() } else { [0; CommunicatorId::BYTES] });
     }
     let all: Vec<u32> = (0..compiled.program.partitions).collect();
     let ids = peer.gather(&all, ids.concat())?;
     let mut joined = HashMap::new();
     for (nth, group) in groups.into_iter().enumerate() {
         if group.contains(&peer.own()) {
-            let id = CommunicatorId(ids[group[0] as usize].as_chunks().0[nth]);
+            let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
             let ranks: Vec<usize> = group.iter().map(|device| *device as usize).collect();
             joined.insert(group.clone(), gpu.join(&id, &ranks, peer.own() as usize).map_err(failed)?);
         }

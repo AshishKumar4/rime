@@ -419,6 +419,12 @@ impl Maker {
         if scope.is_empty() {
             return self.index(body, pool);
         }
+        if self.random.below(3) == 0 {
+            // What they agree on when it runs.
+            let own = self.index(body, pool);
+            let what = Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: scope.to_vec() };
+            return self.op(body, Op::Exchange(what), &[own], (Element::S32, &[]));
+        }
         let ways: Vec<i32> = scope.iter().map(|_| self.random.below(5) as i32 - 1).collect();
         let group = |device: u32| scope.iter().position(|group| group.contains(&device)).expect("a group");
         let bytes = (0..4).flat_map(|device| ways[group(device)].to_le_bytes()).collect();
@@ -813,6 +819,91 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
     }
     // They are no test if nothing they compute is of use.
     assert!(exchanges > 600 && looped > 40, "{exchanges} {looped}");
+}
+
+/// Two devices of each row meet once in a loop, in its first turn, and one takes more turns than the other: by a limit
+/// or by a step of its own, or as many as the other where they agree on the limit.
+fn meeting(agreed: bool, own_step: bool) -> Program {
+    let mut maker = Maker::new(1);
+    maker.program.partitions = 4;
+    let scalar = (Element::S32, &[][..]);
+    let pairs = |by| Op::Exchange(Exchange { kind: Kind::AllReduce(by), groups: vec![vec![0, 1], vec![2, 3]] });
+    let param = maker.param(Element::S32, &[]);
+    let body = maker.body(&[param]);
+    let first = maker.program.bodies[body].args[0];
+    let device = maker.op(body, Op::PartitionId, &[], (Element::U32, &[]));
+    let device = maker.op(body, Op::Convert, &[device], scalar);
+    let [none, one, two] = [0, 1, 2].map(|val| maker.splat(body, Element::S32, &[], val));
+    let row = maker.op(body, Op::Binary(Binary::And), &[device, one], scalar);
+    // One turn and two, or two and one.
+    let mut limit = if own_step { two } else { maker.op(body, Op::Binary(Binary::Add), &[row, one], scalar) };
+    let step = if own_step { maker.op(body, Op::Binary(Binary::Add), &[row, one], scalar) } else { one };
+    if agreed {
+        limit = maker.op(body, pairs(Binary::Maximum), &[limit], scalar);
+    }
+    let state = [none, first];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let at = maker.program.bodies[condition].args[0];
+    let more = maker.op(condition, Op::Compare(Compare::Lt), &[at, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![more];
+    let [at, val] = [0, 1].map(|nth| maker.program.bodies[turn].args[nth]);
+    let is_first = maker.op(turn, Op::Compare(Compare::Eq), &[at, none], (Element::Pred, &[]));
+    let (alone, together) = (maker.body(&[]), maker.body(&[]));
+    let next = maker.op(alone, Op::Binary(Binary::Add), &[val, one], scalar);
+    maker.program.bodies[alone].results = vec![next];
+    let sum = maker.op(together, pairs(Binary::Add), &[val], scalar);
+    maker.program.bodies[together].results = vec![sum];
+    let val = maker.op(turn, Op::Case { bodies: vec![alone, together] }, &[is_first], scalar);
+    let at = maker.op(turn, Op::Binary(Binary::Add), &[at, step], scalar);
+    maker.program.bodies[turn].results = vec![at, val];
+    let ended = [0, 1].map(|_| maker.value(Element::S32, &[]));
+    maker.node(body, Op::While { condition, body: turn }, &state, ended.to_vec());
+    let own = maker.op(body, Op::Reshape, &[ended[1]], (Element::S32, &[1]));
+    maker.program.bodies[body].results = vec![own];
+    let whole = maker.value(Element::S32, &[4]);
+    let mut spec = ShardingSpec::replicated(1);
+    spec.dims[0] = vec!["x".into(), "y".into()];
+    let inputs = vec![Sharding { mesh: mesh(), spec: ShardingSpec::replicated(0) }];
+    let outputs = vec![Sharding { mesh: mesh(), spec }];
+    maker.node(0, Op::Manual { body, inputs, outputs }, &[param], vec![whole]);
+    maker.returns(&[whole])
+}
+
+/// That each device comes to an exchange as often as those it meets there is no sign that they go the same way.
+#[test]
+fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
+    let options = Options { partitions: 4, ..Options::default() };
+    let on = Target { device: Some(B200), devices: (0..4).collect() };
+    let inputs = vec![vec![21i32.to_le_bytes().to_vec()]; 4];
+    let val = |held: Held| held.iter().map(|own| i32::from_le_bytes(own[0][..].try_into().expect("a word"))).collect::<Vec<_>>();
+    for (agreed, own_step, want) in [
+        (false, false, [42, 43, 42, 43]),
+        (true, false, [43, 43, 43, 43]),
+        (false, true, [43, 42, 43, 42]),
+        (true, true, [43, 42, 43, 42]),
+    ] {
+        let program = meeting(agreed, own_step);
+        let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
+        assert_eq!(val(run(&defined, &inputs)), want);
+        match compile(program, &options, &on) {
+            Ok(compiled) if agreed && !own_step => assert_eq!(val(run(&compiled, &inputs)), want),
+            Err(why) if !agreed || own_step => assert!(why.message.contains("lax.pmax"), "{why}"),
+            other => panic!("{agreed} {own_step}: {:?}", other.err()),
+        }
+    }
+}
+
+/// More tensors than a kernel can have are joined by several.
+#[test]
+fn any_number_of_tensors_is_concatenated() {
+    let mut maker = Maker::new(1);
+    let params: Vec<Value> = (0..300).map(|_| maker.param(Element::S32, &[2])).collect();
+    for count in [254, 255, 300] {
+        let all = maker.op(0, Op::Concatenate { dim: 0 }, &params[..count], (Element::S32, &[2 * count as u64]));
+        let program = maker.returns(&[all]);
+        let (_, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{count}");
+    }
 }
 
 /// Devices that a program has wait for each other in vain are told so, and those that wait for nobody are not held up.

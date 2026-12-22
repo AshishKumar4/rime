@@ -15,6 +15,7 @@
 // Constants keep the names C has for them.
 #[allow(unsafe_code, non_upper_case_globals)]
 mod abi;
+mod alike;
 pub mod client;
 pub mod compile;
 mod error;

@@ -41,6 +41,9 @@ pub(crate) enum Doing {
     /// Each of what it writes is what this device gets of what it reads at that place. All of a tensor is one row of
     /// elements here: parts of or for other devices lie one after the other.
     Exchange(Exchange),
+    /// The largest of a condition among devices that go by it and meet where it leads: it has to be the same for all of
+    /// them already, but only what comes from an exchange shows them that it is.
+    Agreed(Exchange),
     /// Turns that each make of the state, which is what it writes, the next. It reads what the state starts as, then
     /// what its frames use of the values around them.
     Loop { turns: Turns, body: Frame },
@@ -68,7 +71,7 @@ impl Work {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
-            Doing::Node(_) | Doing::Exchange(_) | Doing::Choose { .. } => Vec::new(),
+            Doing::Node(_) | Doing::Exchange(_) | Doing::Agreed(_) | Doing::Choose { .. } => Vec::new(),
         }
     }
 
@@ -108,10 +111,10 @@ pub(crate) fn frames(
     let args = program.bodies[main.body].args.clone();
     let mut writer = Writer {
         inside: program.partitions == 1,
-        program,
+        program: &mut *program,
         device,
         without,
-        refused,
+        refused: &mut *refused,
         same: HashMap::new(),
         fixed: HashMap::new(),
         split: HashMap::new(),
@@ -139,7 +142,8 @@ pub(crate) fn frames(
     }
     frame.drop_unused();
     let split = |values: &[Value]| values.iter().map(|value| writer.split.get(value).cloned()).collect();
-    let (inputs, outputs) = (split(&frame.args), split(&frame.results));
+    let (inputs, outputs): (Vec<_>, Vec<_>) = (split(&frame.args), split(&frame.results));
+    crate::alike::check(program, &frame, &inputs, refused);
     Ok(Whole { main: frame, inputs, outputs })
 }
 
@@ -416,15 +420,14 @@ impl Writer<'_> {
         together(self.program.partitions, groups.iter().map(Vec::as_slice))
     }
 
-    /// `flag` as each group of `among` has it, which is the same for all of a group already: a device whose flag were
-    /// another would be waited for in vain. A device can show that to its peers only by taking it from an exchange.
+    /// `flag` as each group of `among` has it.
     fn agreed(&mut self, flag: Value, among: &[Vec<u32>], work: &mut Vec<Work>) -> Value {
         if among.iter().all(|group| group.len() == 1) {
             return flag;
         }
         let result = self.another(flag);
         let kind = Kind::AllReduce(Binary::Maximum);
-        let doing = Doing::Exchange(Exchange { kind, groups: among.to_vec() });
+        let doing = Doing::Agreed(Exchange { kind, groups: among.to_vec() });
         work.push(Work { reads: vec![flag], writes: vec![result], doing });
         result
     }

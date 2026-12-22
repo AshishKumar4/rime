@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
-use rime_xla::loops::{Buffer, Loops};
+use rime_xla::loops::Loops;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -226,7 +226,10 @@ impl Placer<'_> {
             let Some(nth) = made.filter(|_| !self.of.contains_key(&value)) else {
                 break;
             };
-            let fixed = matches!(frame.work[nth].doing, Doing::Loop { .. } | Doing::Choose { .. } | Doing::Exchange(_));
+            let fixed = matches!(
+                frame.work[nth].doing,
+                Doing::Loop { .. } | Doing::Choose { .. } | Doing::Exchange(_) | Doing::Agreed(_)
+            );
             if fixed && self.is_given(tensor) {
                 break;
             }
@@ -263,7 +266,7 @@ impl Placer<'_> {
             [] => true,
             [from] if work.updates().contains(&(to, from)) => true,
             [from] => match &mut work.doing {
-                Doing::Loops(loops) if loops.in_place.is_empty() && fits(loops, to, from) => {
+                Doing::Loops(loops) if loops.in_place.is_empty() && loops.can_update(to, from) => {
                     loops.in_place.push((to, from));
                     true
                 }
@@ -352,7 +355,7 @@ impl Placer<'_> {
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => Action::Launch(kernel),
             Doing::Loops(loops) => Action::Launch(self.kernel(*loops)?),
-            Doing::Exchange(what) => {
+            Doing::Exchange(what) | Doing::Agreed(what) => {
                 self.bring(&reads, steps);
                 from = self.all(&reads);
                 // Each is given for itself.
@@ -483,12 +486,6 @@ impl Placer<'_> {
         found.retain(|access| self.tensors[access.tensor].shape.bytes() > 0);
         found
     }
-}
-
-/// Whether output `to` of `loops` can be the memory of input `from`.
-fn fits(loops: &Loops, to: usize, from: usize) -> bool {
-    let size = |buffer: &Buffer| (buffer.ty.bytes(), buffer.count);
-    size(&loops.outputs[to]) == size(&loops.inputs[from]) && loops.can_update(to, from)
 }
 
 /// Gives `main` its arguments and results, and all that it computes a place.
