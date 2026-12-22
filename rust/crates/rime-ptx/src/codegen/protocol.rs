@@ -895,7 +895,7 @@ impl Audit<'_> {
     }
 
     /// Runs `planned` with buffers that start `firsts` bytes past a multiple of 16. The most bytes that the kernel then
-    /// moves at once at another place than a multiple of them, for each buffer.
+    /// moves at once at another address than a multiple of them, for each buffer.
     fn run_from<'p>(
         &self,
         planned: impl Iterator<Item = &'p Planned>,
