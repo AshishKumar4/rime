@@ -1301,12 +1301,40 @@ pub const fn staged_address(
     Ok(offset ^ (((offset >> 7) & mask) << 4))
 }
 
+/// Passes over shared memory that one phase takes, whose lanes touch the first `count` of `words`: each of the 32 banks
+/// gives one word a pass, to all lanes that touch it.
+fn phase_passes(words: &[u64; 64], count: usize) -> u32 {
+    let mut of_bank = [0u32; 32];
+    let mut passes = 0u32;
+    let mut i = 0usize;
+    while i < count {
+        let word = words[i];
+        let mut again = false;
+        let mut j = 0usize;
+        while !again && j < i {
+            if words[j] == word {
+                again = true;
+            }
+            j += 1;
+        }
+        if !again {
+            let bank = (word % 32) as usize;
+            let more = of_bank[bank] + 1;
+            of_bank[bank] = more;
+            if more > passes {
+                passes = more;
+            }
+        }
+        i += 1;
+    }
+    passes
+}
+
 /// Shared-memory 32-bank conflict wavefront count for a warp access of `width` bytes per lane
 /// across `addresses` (`swizzling.wavefronts`). Stack-only (zero heap allocations) so Aeneas can
 /// extract it cleanly and `fragment_swizzle` runs without per-slab allocations.
 ///
-/// Lanes take turns by phases of 128 bytes, and of 32 lanes at most. In a phase each bank gives one word a pass, to
-/// all lanes that touch it.
+/// Lanes take turns by phases of 128 bytes, and of 32 lanes at most.
 pub fn wavefronts(addresses: &[u64], width: u64) -> Result<u32, &'static str> {
     const BANKS: u64 = 32;
     if width == 0 || width > BANKS * 4 {
@@ -1318,41 +1346,20 @@ pub fn wavefronts(addresses: &[u64], width: u64) -> Result<u32, &'static str> {
     while start < addresses.len() {
         let end = (start + phase).min(addresses.len());
         // A lane touches (width + 2) / 4 + 1 words at most, where it starts at the last byte of one: a phase 64.
-        let mut seen_words = [0u64; 64];
-        let mut seen_len = 0usize;
-        let mut bank_counts = [0u32; 32];
+        let mut words = [0u64; 64];
+        let mut count = 0usize;
         let mut i = start;
         while i < end {
             let mut word = addresses[i] / 4;
             let last_word = addresses[i].saturating_add(width - 1) / 4;
             while word <= last_word {
-                let mut dup = false;
-                let mut s = 0usize;
-                while !dup && s < seen_len {
-                    if seen_words[s] == word {
-                        dup = true;
-                    }
-                    s += 1;
-                }
-                if !dup && seen_len < 64 {
-                    seen_words[seen_len] = word;
-                    seen_len += 1;
-                    let bank = (word % BANKS) as usize;
-                    bank_counts[bank] += 1;
-                }
+                words[count] = word;
+                count += 1;
                 word += 1;
             }
             i += 1;
         }
-        let mut max_bank = 0u32;
-        let mut b = 0usize;
-        while b < 32 {
-            if bank_counts[b] > max_bank {
-                max_bank = bank_counts[b];
-            }
-            b += 1;
-        }
-        passes = passes.saturating_add(max_bank);
+        passes = passes.saturating_add(phase_passes(&words, count));
         start = end;
     }
     Ok(passes)
@@ -1373,6 +1380,7 @@ pub fn fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> Result<u32, &
     let row_bytes = (columns as u64)
         .checked_mul(itemsize as u64)
         .ok_or("fragment_swizzle row_bytes overflow")?;
+    let phase = (128 / width).min(32);
     let candidates = [128u32, 64, 32, 0];
     let mut best_swizzle = 0u32;
     let mut best_passes = u64::MAX;
@@ -1390,16 +1398,24 @@ pub fn fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> Result<u32, &
         while slab < rows_u64 {
             let mut block = 0u64;
             while block < cols_u64 {
-                let mut addrs = [0u64; 32];
-                let mut lane = 0u64;
-                while lane < 32 {
-                    let r = slab + (lane / 4);
-                    let c_bytes = (block + 2 * (lane % 4)) * item_u64;
-                    addrs[lane as usize] =
-                        staged_address(r, c_bytes, row_bytes, swizzle as u64)?;
-                    lane += 1;
+                let mut first = 0u64;
+                while first < 32 {
+                    // Word by word, as two elements side by side may lie apart in a swizzled tile.
+                    let mut words = [0u64; 64];
+                    let mut count = 0usize;
+                    for lane in first..(first + phase).min(32) {
+                        let at = (block + 2 * (lane % 4)) * item_u64;
+                        for byte in at..at + width {
+                            let word = staged_address(slab + lane / 4, byte, row_bytes, swizzle as u64)? / 4;
+                            if count == 0 || words[count - 1] != word {
+                                words[count] = word;
+                                count += 1;
+                            }
+                        }
+                    }
+                    total_passes = total_passes.saturating_add(phase_passes(&words, count) as u64);
+                    first += phase;
                 }
-                total_passes = total_passes.saturating_add(wavefronts(&addrs, width)? as u64);
                 block += 8;
             }
             slab += 8;
@@ -1434,24 +1450,26 @@ mod tests {
         }
     }
 
+    /// What the definition says of lanes that each touch `width` bytes, lane `l` those at `at(l, 0..width)`.
+    fn passes(width: u64, at: impl Fn(u64, u64) -> u64) -> usize {
+        let lanes: Vec<u64> = (0..32).collect();
+        let phases = lanes.chunks((128 / width).min(32) as usize).map(|phase| {
+            let bytes = phase.iter().flat_map(|lane| (0..width).map(move |byte| (*lane, byte)));
+            let words: std::collections::BTreeSet<u64> = bytes.map(|(lane, byte)| at(lane, byte) / 4).collect();
+            (0..32).map(|bank| words.iter().filter(|word| *word % 32 == bank).count()).max().unwrap()
+        });
+        phases.sum()
+    }
+
     #[test]
     fn a_pass_reads_one_word_of_each_bank() {
-        // What the definition says, for lanes whose addresses lie `stride` bytes apart.
-        let count = |addresses: &[u64], width: u64| -> u32 {
-            let phases = addresses.chunks((128 / width).min(32) as usize);
-            let passes = phases.map(|phase| {
-                let words: std::collections::BTreeSet<u64> =
-                    phase.iter().flat_map(|at| (0..width).map(move |byte| (at + byte) / 4)).collect();
-                (0..32).map(|bank| words.iter().filter(|word| *word % 32 == bank).count()).max().unwrap()
-            });
-            passes.sum::<usize>() as u32
-        };
         for width in 1..=128 {
             for stride in [0, 1, 2, 3, 4, 8, 16, 60, 128, 132] {
                 for first in 0..4 {
                     let addresses: Vec<u64> = (0..32).map(|lane| first + lane * stride).collect();
-                    let passes = wavefronts(&addresses, width).unwrap();
-                    assert_eq!(passes, count(&addresses, width), "width {width}, stride {stride} from {first}");
+                    let want = passes(width, |lane, byte| first + lane * stride + byte);
+                    let got = wavefronts(&addresses, width).unwrap() as usize;
+                    assert_eq!(got, want, "width {width}, stride {stride} from {first}");
                 }
             }
         }
@@ -1459,12 +1477,27 @@ mod tests {
     }
 
     #[test]
-    fn bytes_are_staged_in_the_widest_swizzle_without_conflicts() {
+    fn a_tile_takes_the_widest_swizzle_of_fewest_passes() {
         // 64 bytes a row: every other row starts in the same bank unless a swizzle moves it.
         assert_eq!(fragment_swizzle(64, 64, 1), Ok(64));
-        assert_eq!(fragment_swizzle(64, 128, 1), Ok(128));
-        // A swizzle needs whole tiles of 8 rows.
-        assert_eq!(fragment_swizzle(4, 64, 1), Ok(0));
+        for (rows, columns) in [(8, 32), (64, 64), (64, 128), (4, 64)] {
+            for item in [1, 2, 3, 4, 8, 16] {
+                let row_bytes = u64::from(columns * item);
+                let fits = |swizzle: u64| swizzle == 0 || row_bytes.is_multiple_of(swizzle) && rows % 8 == 0;
+                let cost = |swizzle: u64| -> usize {
+                    let blocks = (0..rows).step_by(8).flat_map(|slab| (0..columns).step_by(8).map(move |at| (slab, at)));
+                    let of_block = |(slab, block): (u32, u32)| {
+                        passes(2 * u64::from(item), |lane, byte| {
+                            let column = (u64::from(block) + 2 * (lane % 4)) * u64::from(item) + byte;
+                            staged_address(u64::from(slab) + lane / 4, column, row_bytes, swizzle).unwrap()
+                        })
+                    };
+                    blocks.map(of_block).sum()
+                };
+                let best = [128, 64, 32, 0].into_iter().filter(|swizzle| fits(*swizzle)).min_by_key(|swizzle| cost(*swizzle));
+                assert_eq!(fragment_swizzle(rows, columns, item).ok().map(u64::from), best, "{rows}x{columns} of {item}");
+            }
+        }
         assert!(fragment_swizzle(64, 64, 0).is_err() && fragment_swizzle(64, 64, 65).is_err());
     }
 
