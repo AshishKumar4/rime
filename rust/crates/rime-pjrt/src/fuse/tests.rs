@@ -11,7 +11,7 @@ use rime_algebra::sharding::{DeviceMesh, ShardingSpec};
 use crate::Error;
 use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::eval;
-use crate::exchange::{Exchange, Kind, Peers, Room};
+use crate::exchange::{Exchange, Kind, Peers, Room, together};
 use crate::number::{Number, fused};
 use crate::options::Options;
 use crate::program::{Along, Body, Function, Param};
@@ -144,6 +144,10 @@ fn launch(loops: &Loops, inputs: &[Vec<u8>], outputs: &mut [Vec<u8>]) {
 /// What a device gets of `mine` by an exchange of rows of elements.
 fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &dyn Peers) -> Result<Vec<u8>, Error> {
     let group = what.group(peer.own());
+    // One alone does without a network, as on a device.
+    if group.len() == 1 && what.givers(group) != [None] {
+        return Ok(mine.to_vec());
+    }
     let place = group.iter().position(|device| *device == peer.own()).expect("a group of its own");
     let all = peer.gather(group, mine.to_vec())?;
     let part = |whole: &[u8]| whole[place * whole.len() / group.len()..][..whole.len() / group.len()].to_vec();
@@ -161,7 +165,7 @@ fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &
         Kind::AllGather { .. } => all.iter().flat_map(|bytes| bytes.to_vec()).collect(),
         Kind::ReduceScatter { by, .. } => part(&reduced(*by)),
         Kind::AllToAll { .. } => all.iter().flat_map(|bytes| part(bytes)).collect(),
-        Kind::Permute(_) => what.givers()[place].map_or_else(|| vec![0; size], |giver| all[giver].to_vec()),
+        Kind::Permute(_) => what.givers(group)[place].map_or_else(|| vec![0; size], |giver| all[giver].to_vec()),
     };
     assert_eq!(found.len(), size, "{what:?}");
     Ok(found)
@@ -281,8 +285,17 @@ impl Random {
 struct Maker {
     program: Program,
     random: Random,
-    /// The body that every device runs by itself, and in which they exchange tensors.
-    shared: Option<usize>,
+    /// The groups that devices may exchange tensors in where operations are added now, each a part of one of these:
+    /// those of another group may not be there. None where a program is for one device.
+    scope: Vec<Vec<u32>>,
+}
+
+/// Some ways to part four devices into groups.
+const GROUPS: [&[&[u32]]; 4] = [&[&[0, 1], &[2, 3]], &[&[2, 0], &[1, 3]], &[&[3, 0, 2, 1]], &[&[0], &[1], &[2], &[3]]];
+
+/// Whether all of `group` are in one of `scope`.
+fn is_inside(group: &[u32], scope: &[Vec<u32>]) -> bool {
+    scope.iter().any(|scope| group.iter().all(|device| scope.contains(device)))
 }
 
 /// The four devices of programs that have several, two by two.
@@ -303,7 +316,7 @@ impl Maker {
             replicas: 1,
             partitions: 1,
         };
-        Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), shared: None }
+        Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
 
     fn value(&mut self, element: Element, dims: &[u64]) -> Value {
@@ -393,17 +406,33 @@ impl Maker {
         if alike.is_empty() { value } else { self.random.one(&alike) }
     }
 
+    /// Groups in which devices can meet here.
+    fn groups(&mut self) -> Vec<Vec<u32>> {
+        let fits = |groups: &&[&[u32]]| groups.iter().all(|group| is_inside(group, &self.scope));
+        let groups: Vec<&[&[u32]]> = GROUPS.into_iter().filter(fits).collect();
+        self.random.one(&groups).iter().map(|group| group.to_vec()).collect()
+    }
+
+    /// An integer by which operations go one way or another: any where devices do not wait for each other, and else one
+    /// that is the same for all of a group of `scope`.
+    fn way(&mut self, body: usize, pool: &[Value], scope: &[Vec<u32>]) -> Value {
+        if scope.is_empty() {
+            return self.index(body, pool);
+        }
+        let ways: Vec<i32> = scope.iter().map(|_| self.random.below(5) as i32 - 1).collect();
+        let group = |device: u32| scope.iter().position(|group| group.contains(&device)).expect("a group");
+        let bytes = (0..4).flat_map(|device| ways[group(device)].to_le_bytes()).collect();
+        let table = self.op(body, Op::Constant(Literal { bytes, splat: false }), &[], (Element::S32, &[4]));
+        let device = self.op(body, Op::PartitionId, &[], (Element::U32, &[]));
+        let own = self.op(body, Op::DynamicSlice, &[table, device], (Element::S32, &[1]));
+        self.op(body, Op::Reshape, &[own], (Element::S32, &[]))
+    }
+
     /// Adds an exchange of one of `pool` between devices.
     fn exchange(&mut self, body: usize, pool: &mut Vec<Value>) {
         let a = self.random.one(pool);
         let Shape { element, mut dims } = self.shape(a);
-        let groups = [
-            vec![vec![0, 1], vec![2, 3]],
-            vec![vec![2, 0], vec![1, 3]],
-            vec![vec![3, 0, 2, 1]],
-            vec![vec![0], vec![1], vec![2], vec![3]],
-        ];
-        let groups = groups[self.random.below(4)].clone();
+        let groups = self.groups();
         let count = groups[0].len() as u64;
         let by = if element == Element::Pred {
             self.random.one(&[Binary::And, Binary::Or, Binary::Add])
@@ -429,8 +458,13 @@ impl Maker {
                 (Kind::AllToAll { split, concat: dim }, groups)
             }
             (3, _) => {
-                let pairs = [vec![(0, 1), (1, 2), (2, 3), (3, 0)], vec![(3, 1), (2, 2)], vec![]];
-                (Kind::Permute(pairs[self.random.below(3)].clone()), vec![vec![0, 1, 2, 3]])
+                let pairs: [&[(u32, u32)]; 5] =
+                    [&[(0, 1), (1, 2), (2, 3), (3, 0)], &[(3, 1), (2, 2)], &[(0, 1), (3, 2)], &[(2, 0), (0, 2)], &[]];
+                let fits = |pairs: &&[(u32, u32)]| pairs.iter().all(|(from, to)| is_inside(&[*from, *to], &self.scope));
+                let pairs: Vec<&[(u32, u32)]> = pairs.into_iter().filter(fits).collect();
+                let pairs = self.random.one(&pairs).to_vec();
+                let joined: Vec<[u32; 2]> = pairs.iter().map(|(from, to)| [*from, *to]).collect();
+                (Kind::Permute(pairs), together(4, joined.iter().map(|pair| &pair[..])))
             }
             _ => {
                 let b = self.random.one(pool);
@@ -451,7 +485,7 @@ impl Maker {
 
     /// Adds an operation on some of `pool` to `body`, and its result to `pool`. `depth` bodies may still be nested.
     fn add(&mut self, body: usize, pool: &mut Vec<Value>, depth: usize) {
-        if self.shared.is_some() && self.random.below(4) == 0 {
+        if !self.scope.is_empty() && self.random.below(4) == 0 {
             return self.exchange(body, pool);
         }
         let a = self.random.one(pool);
@@ -611,16 +645,19 @@ impl Maker {
 
     /// Adds a loop or a branch.
     fn nest(&mut self, body: usize, pool: &mut Vec<Value>, depth: usize) {
-        // Devices that exchange tensors in it have to go the same way.
-        let known = if self.shared.is_some() { Vec::new() } else { pool.clone() };
+        // Devices that exchange tensors in it have to go the same way, and others may go another.
+        let around = self.scope.clone();
+        let scope = if around.is_empty() { Vec::new() } else { self.groups() };
         let state: Vec<Value> = (0..1 + self.random.below(3)).map(|_| self.random.one(pool)).collect();
         if self.random.below(3) == 0 {
-            let index = self.index(body, &known);
+            let index = self.way(body, pool, &scope);
+            self.scope = scope;
             let bodies: Vec<usize> = (0..1 + self.random.below(3)).map(|_| {
                 let branch = self.body(&[]);
                 self.fill(branch, pool.clone(), &state, depth);
                 branch
             }).collect();
+            self.scope = around;
             let results: Vec<Value> = state.iter().map(|value| self.like(*value)).collect();
             self.node(body, Op::Case { bodies }, &[index], results.clone());
             pool.extend(results);
@@ -634,7 +671,7 @@ impl Maker {
         let limit = self.splat(condition, Element::S32, &[], turns);
         let limit = match self.random.below(3) {
             0 => {
-                let index = self.index(body, &known);
+                let index = self.way(body, pool, &scope);
                 self.op(condition, Op::Binary(Binary::Minimum), &[limit, index], (Element::S32, &[]))
             }
             _ => limit,
@@ -646,7 +683,9 @@ impl Maker {
         let args = self.program.bodies[turn].args.clone();
         let mut inside = pool.clone();
         inside.extend(&args);
+        self.scope = scope;
         self.fill(turn, inside, &state[1..], depth);
+        self.scope = around;
         let one = self.splat(turn, Element::S32, &[], 1);
         let next = self.op(turn, Op::Binary(Binary::Add), &[args[0], one], (Element::S32, &[]));
         self.program.bodies[turn].results.insert(0, next);
@@ -706,7 +745,7 @@ fn programs_compute_the_same_on_a_device_as_by_definition() {
 #[test]
 fn programs_compute_the_same_on_several_devices_as_by_definition() {
     let (mut exchanges, mut looped) = (0, 0);
-    for seed in 1..=300 {
+    for seed in 1..=600 {
         let mut maker = Maker::new(seed);
         maker.program.partitions = 4;
         // How a tensor of the local extents `dims` is split, and its own.
@@ -738,7 +777,7 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
             inputs.push(sharding);
         }
         let body = maker.body(&local);
-        maker.shared = Some(body);
+        maker.scope = vec![vec![0, 1, 2, 3]];
         let mut pool = maker.program.bodies[body].args.clone();
         let device = maker.op(body, Op::PartitionId, &[], (Element::U32, &[]));
         pool.push(maker.op(body, Op::Convert, &[device], (Element::S32, &[])));
@@ -773,7 +812,33 @@ fn programs_compute_the_same_on_several_devices_as_by_definition() {
         looped += count(&compiled.steps, &is_exchange) - outside;
     }
     // They are no test if nothing they compute is of use.
-    assert!(exchanges > 200 && looped > 50, "{exchanges} {looped}");
+    assert!(exchanges > 600 && looped > 40, "{exchanges} {looped}");
+}
+
+/// Devices that a program has wait for each other in vain are told so, and those that wait for nobody are not held up.
+#[test]
+fn devices_do_not_wait_for_what_never_comes() {
+    let all = Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: vec![vec![0, 1], vec![2, 3]] };
+    // Device 0 comes to an exchange that device 1 does not come to.
+    let left_out = |peer: &dyn Peers| match peer.own() {
+        0 | 2 | 3 => peer.gather(all.group(peer.own()), vec![1]).map(drop),
+        _ => Ok(()),
+    };
+    // Each waits for the next.
+    let around = |peer: &dyn Peers| peer.gather(&[peer.own(), (peer.own() + 1) % 4], vec![1]).map(drop);
+    // One fails, and says why.
+    let fails = |peer: &dyn Peers| match peer.own() {
+        3 => Err(Error::exhausted("no memory")),
+        _ => peer.gather(all.group(peer.own()), vec![1]).map(drop),
+    };
+    for (each, code) in [
+        (&left_out as &(dyn Fn(&dyn Peers) -> Result<(), Error> + Sync), crate::Code::InvalidArgument),
+        (&around, crate::Code::InvalidArgument),
+        (&fails, crate::Code::ResourceExhausted),
+    ] {
+        let ended = Room::run(vec![(); 4], |peer, ()| each(&peer));
+        assert_eq!(ended.expect_err("an error").code, code);
+    }
 }
 
 /// What only a partitioner could do is refused by name.

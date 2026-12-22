@@ -240,6 +240,8 @@ struct Part {
     device: Arc<Device>,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
+    /// What it exchanges tensors through.
+    joined: Vec<Communicator>,
     /// For each argument of the graph, the argument or result of the program that it is.
     given: Vec<Given>,
     code_bytes: usize,
@@ -301,7 +303,8 @@ impl Part {
         let joined = join(compiled, &device.gpu, peer)?;
         let writer = Writer {
             kernel: &|kernel| &loaded[&kernel.code.kernel.formal_abi],
-            among: &|exchange| &joined[exchange.group(peer.own())],
+            own: peer.own(),
+            joined: &joined,
             tensors: &compiled.tensors,
         };
         writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
@@ -317,7 +320,7 @@ impl Part {
         };
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
-        Ok(Self { device, graph, given, code_bytes })
+        Ok(Self { device, graph, joined: joined.into_values().collect(), given, code_bytes })
     }
 }
 
@@ -337,7 +340,7 @@ fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u
     let mut groups: Vec<&Vec<u32>> = Vec::new();
     for_each(&compiled.steps, &mut |step| {
         if let Action::Exchange(exchange) = &step.action {
-            for group in &exchange.groups {
+            for group in exchange.groups.iter().filter(|group| group.len() > 1) {
                 if !groups.contains(&group) {
                     groups.push(group);
                 }
@@ -395,7 +398,9 @@ fn dtype(element: Element) -> Result<BufferDType, RuntimeError> {
 /// Writes steps down for the runtime.
 struct Writer<'c> {
     kernel: &'c dyn Fn(&Kernel) -> &'c LoadedKernel,
-    among: &'c dyn Fn(&Exchange) -> &'c Communicator,
+    /// The number of the device, and its communicators by the groups they are of.
+    own: u32,
+    joined: &'c HashMap<Vec<u32>, Communicator>,
     tensors: &'c [Shaped],
 }
 
@@ -478,10 +483,15 @@ impl Writer<'_> {
             };
             seen.push((see(*from, *given)?, see(*to, *got)?));
         }
-        let among = (self.among)(what);
-        match kind {
-            Some(kind) => step.collective(among, kind, &seen),
-            None => step.permute(among, &what.givers(), &seen),
+        let group = what.group(self.own);
+        let givers = what.givers(group);
+        match (self.joined.get(group), kind) {
+            (Some(among), Some(kind)) => step.collective(among, kind, &seen),
+            (Some(among), None) => step.permute(among, &givers, &seen),
+            // Alone it gets what it gives, unless a permutation leaves it out.
+            (None, _) => seen.into_iter().try_for_each(|(given, got)| {
+                if givers == [None] { step.zero(got) } else { step.copy(given, got) }
+            }),
         }
     }
 }
@@ -514,15 +524,11 @@ fn launch(
 }
 
 impl Part {
-    /// Starts it, after all that was started on its device before.
-    fn run(&self, Run { inputs, outputs, after }: &Run) -> Result<Event, Error> {
+    /// What its graph is to run on, which is then ready for it.
+    fn ready<'r>(&self, Run { inputs, outputs, after }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
-        // What is still running is on the same stream, ahead of this.
-        let Some(graph) = &self.graph else {
-            return self.device.end_of(&mut lock(&self.device.work), after);
-        };
         let mut arguments = Vec::with_capacity(self.given.len());
         for given in &self.given {
             let memory = match given {
@@ -534,17 +540,35 @@ impl Part {
             let tensor = memory.tensor.as_ref();
             arguments.push(tensor.ok_or_else(|| Error::internal("a buffer has no memory"))?);
         }
-        let mut graph = lock(graph);
-        let mut work = lock(&self.device.work);
-        work.replay_with(&mut graph, &arguments).map_err(failed)?;
-        self.device.end_of(&mut work, after)
+        if let Some(graph) = &self.graph {
+            lock(graph).ready(&arguments).map_err(failed)?;
+        }
+        Ok(arguments)
+    }
+
+    /// Starts it on what it is ready for, after all that was started on its device before.
+    fn start(&self, arguments: &[&Tensor]) -> Result<(), Error> {
+        let Some(graph) = &self.graph else {
+            return Ok(());
+        };
+        lock(&self.device.work).replay_with(&mut lock(graph), arguments).map_err(failed)
     }
 }
 
 impl Loaded for CudaProgram {
     fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
         let _order = (self.parts.len() > 1).then(|| lock(&self.order));
-        self.parts.iter().zip(&runs).map(|(part, run)| part.run(run)).collect()
+        let all = || self.parts.iter().zip(&runs);
+        // A device that starts waits for those that do not, so none does before all can.
+        let ready: Vec<Vec<&Tensor>> = all().map(|(part, run)| part.ready(run)).collect::<Result<_, _>>()?;
+        let started = self.parts.iter().zip(&ready).try_for_each(|(part, arguments)| part.start(arguments));
+        if started.is_err() {
+            // Those that did start wait for one that never will.
+            self.parts.iter().flat_map(|part| &part.joined).for_each(Communicator::abort);
+        }
+        started?;
+        // What is still running is on the same stream, ahead of this.
+        all().map(|(part, run)| part.device.end_of(&mut lock(&part.device.work), &run.after)).collect()
     }
 
     fn code_bytes(&self) -> usize {
@@ -597,6 +621,72 @@ mod tests {
         let client = Client::new(Box::new(Cuda::open().expect("devices")));
         // Of a program for four partitions.
         let options = [0x1a, 2, 0x28, 4];
+        // Two by two they go their own ways, through a branch and a loop: what the runtime asks of all of them is asked of
+        // those that meet. The stand-in could not compute which way that is.
+        let pairs = "channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, use_global_device_ids, \
+                     replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>";
+        let (int, word) = ("tensor<i32>", "tensor<ui32>");
+        let sum = |of: &str| {
+            format!(
+                "\"stablehlo.all_reduce\"({of}) <{{{pairs}}}> ({{
+                   ^bb0(%p: {int}, %q: {int}):
+                   %s = \"stablehlo.add\"(%p, %q) : ({int}, {int}) -> {int}
+                   \"stablehlo.return\"(%s) : ({int}) -> ()
+                 }}) : ({part}) -> {part}"
+            )
+        };
+        let compare = |a: &str, b: &str, by: &str| {
+            format!(
+                "\"stablehlo.compare\"({a}, {b}) <{{comparison_direction = #stablehlo<comparison_direction {by}>}}> : \
+                 ({word}, {word}) -> tensor<i1>"
+            )
+        };
+        let divided = format!(
+            "\"builtin.module\"() ({{
+               \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({own}) -> ({own})}}> ({{
+                 ^bb0(%x: {own}):
+                 %r = \"sdy.manual_computation\"(%x) <{{
+                   in_shardings = #sdy.sharding_per_value<[<@mesh, [{{\"d\"}}]>]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
+                   out_shardings = #sdy.sharding_per_value<[<@mesh, [{{\"d\"}}]>]>}}> ({{
+                   ^bb0(%a: {part}):
+                   %id = \"stablehlo.partition_id\"() : () -> {word}
+                   %two = \"stablehlo.constant\"() <{{value = dense<2> : {word}}}> : () -> {word}
+                   %one = \"stablehlo.constant\"() <{{value = dense<1> : {word}}}> : () -> {word}
+                   %none = \"stablehlo.constant\"() <{{value = dense<0> : {word}}}> : () -> {word}
+                   %row = \"stablehlo.divide\"(%id, %two) : ({word}, {word}) -> {word}
+                   %first = {first}
+                   %b = \"stablehlo.if\"(%first) ({{
+                     %y = {of_a}
+                     \"stablehlo.return\"(%y) : ({part}) -> ()
+                   }}, {{
+                     %y = {of_a}
+                     %z = {of_y}
+                     \"stablehlo.return\"(%z) : ({part}) -> ()
+                   }}) : (tensor<i1>) -> {part}
+                   %l:2 = \"stablehlo.while\"(%none, %b) ({{
+                     ^bb0(%i: {word}, %c: {part}):
+                     %more = {more}
+                     \"stablehlo.return\"(%more) : (tensor<i1>) -> ()
+                   }}, {{
+                     ^bb0(%i: {word}, %c: {part}):
+                     %n = \"stablehlo.add\"(%i, %one) : ({word}, {word}) -> {word}
+                     %t = \"stablehlo.collective_permute\"(%c) <{{
+                       source_target_pairs = dense<[[0, 1], [3, 2]]> : tensor<2x2xi64>,
+                       channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>}}> : ({part}) -> {part}
+                     \"stablehlo.return\"(%n, %t) : ({word}, {part}) -> ()
+                   }}) : ({word}, {part}) -> ({word}, {part})
+                   \"sdy.return\"(%l#1) : ({part}) -> ()
+                 }}) : ({own}) -> {own}
+                 \"func.return\"(%r) : ({own}) -> ()
+               }}) : () -> ()
+             }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()",
+            first = compare("%row", "%none", "EQ"),
+            more = compare("%i", "%row", "LT"),
+            of_a = sum("%a"),
+            of_y = sum("%y"),
+        );
+        client.compile(divided.as_bytes(), &options).expect("a program whose devices go their own ways");
         let compile = || client.compile(program.as_bytes(), &options).expect("a program");
         let programs = [compile(), compile()];
         let run = |program: &rime_pjrt::client::Executable, first: i32| {

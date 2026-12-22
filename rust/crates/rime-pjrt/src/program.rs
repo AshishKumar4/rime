@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::Error;
-use crate::exchange::{Exchange, Kind};
+use crate::exchange::{Exchange, Kind, together};
 use crate::number::{Class, Element, Number};
 use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, module};
 use crate::sharding::{Meshes, Sharding};
@@ -1069,7 +1069,9 @@ impl Builder {
             if self.is_among_replicas(op) {
                 return Ok(Some(Op::Unknown("stablehlo.collective_permute among replicas".into())));
             }
-            let groups = vec![(0..self.partitions).collect()];
+            // Those that no pair joins do not wait for each other.
+            let joined: Vec<[u32; 2]> = pairs.iter().map(|(from, to)| [*from, *to]).collect();
+            let groups = together(self.partitions, joined.iter().map(|pair| &pair[..]));
             return Ok((ins == outs).then_some(Op::Exchange(Exchange { kind: Kind::Permute(pairs), groups })));
         }
         let groups = self.groups(op, name)?;

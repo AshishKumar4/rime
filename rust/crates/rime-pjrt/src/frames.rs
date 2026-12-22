@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rime_xla::loops::Loops;
 
 use crate::Error;
-use crate::exchange::{Exchange, Kind, reduced_as};
+use crate::exchange::{Exchange, Kind, reduced_as, together};
 use crate::kernel::{Found, Kernel};
 use crate::number::{Element, Number};
 use crate::program::{Binary, Compare, Composite, Literal, Node, Op, Program, Shape, Value};
@@ -304,12 +304,11 @@ impl Writer<'_> {
                     self.exchange(&what, &node.operands, node.results, &mut work);
                 }
                 Op::While { condition, body } if self.device.is_some() => {
-                    let whole = Node { op: Op::While { condition, body }, ..Node::default() };
+                    let among = self.partners(&[condition, body]);
                     let around: HashMap<Value, Value> = node.captures.iter().copied().zip(captured.clone()).collect();
                     let condition = self.frame(condition, Some(around.clone()))?;
                     let body = self.frame(body, Some(around))?;
-                    let shared = self.shares(&whole);
-                    let turns = self.turns(condition, &body, &node.operands, shared);
+                    let turns = self.turns(condition, &body, &node.operands, &among);
                     if matches!(turns, Turns::Count(0)) {
                         self.same.extend(node.results.into_iter().zip(node.operands));
                         continue;
@@ -318,23 +317,20 @@ impl Writer<'_> {
                     work.push(Work { reads, writes: node.results, doing: Doing::Loop { turns, body } });
                 }
                 Op::Case { bodies } if self.device.is_some() => {
-                    let whole = Node { op: Op::Case { bodies: bodies.clone() }, ..Node::default() };
-                    let shared = self.shares(&whole);
+                    let among: Vec<Vec<Vec<u32>>> = bodies.iter().map(|body| self.partners(&[*body])).collect();
                     let around: HashMap<Value, Value> = node.captures.iter().copied().zip(captured.clone()).collect();
                     let (mut flags, mut decide) = self.flags(node.operands[0], bodies.len());
-                    if shared {
-                        flags.iter_mut().for_each(|flag| *flag = self.agreed(*flag, &mut decide));
+                    for (flag, among) in flags.iter_mut().zip(&among) {
+                        *flag = self.agreed(*flag, among, &mut decide);
                     }
                     work.append(&mut decide);
                     let mut frames = Vec::with_capacity(bodies.len());
-                    for body in bodies {
+                    for (body, among) in bodies.into_iter().zip(&among) {
                         let mut frame = self.frame(body, Some(around.clone()))?;
                         let over = self.constant(Element::U32, 0);
-                        let mut flag = over.writes[0];
+                        let flag = over.writes[0];
                         frame.work.push(over);
-                        if shared {
-                            flag = self.agreed(flag, &mut frame.work);
-                        }
+                        let flag = self.agreed(flag, among, &mut frame.work);
                         frame.results.push(flag);
                         frames.push(frame);
                     }
@@ -395,33 +391,40 @@ impl Writer<'_> {
         (found, work)
     }
 
-    /// How long a loop goes on whose state starts as `inits`, and in which devices exchange tensors where it is
-    /// `shared`.
-    fn turns(&mut self, mut condition: Frame, body: &Frame, inits: &[Value], shared: bool) -> Turns {
+    /// How long a loop goes on whose state starts as `inits`, and in which the devices of each group of `among` exchange
+    /// tensors.
+    fn turns(&mut self, mut condition: Frame, body: &Frame, inits: &[Value], among: &[Vec<u32>]) -> Turns {
         if let Some(count) = self.count(&condition, body, inits) {
             return Turns::Count(count);
         }
         let flag = self.scalar(Op::Convert, &condition.results, Element::U32);
         condition.results.clone_from(&flag.writes);
         condition.work.push(flag);
-        if shared {
-            condition.results[0] = self.agreed(condition.results[0], &mut condition.work);
-        }
+        condition.results[0] = self.agreed(condition.results[0], among, &mut condition.work);
         Turns::While(condition)
     }
 
-    /// Whether devices exchange tensors in the bodies of `node`.
-    fn shares(&self, node: &Node) -> bool {
-        self.program.partitions > 1 && within(self.program, node, &|op| matches!(op, Op::Exchange(_)))
+    /// The groups of devices that exchange tensors with each other in `bodies`, in one step or through others. All of a
+    /// group have to go the same way through these, and each group may go its own.
+    fn partners(&self, bodies: &[usize]) -> Vec<Vec<u32>> {
+        let mut groups = Vec::new();
+        visit(self.program, bodies, &mut |op| {
+            if let Op::Exchange(what) = op {
+                groups.extend(what.groups.iter().cloned());
+            }
+        });
+        together(self.program.partitions, groups.iter().map(Vec::as_slice))
     }
 
-    /// `flag` as all devices have it, which has to be the same on all of them already where they exchange tensors by it:
-    /// a device whose flag were another would be waited for in vain. A device can show that to its peers only by taking
-    /// it from an exchange.
-    fn agreed(&mut self, flag: Value, work: &mut Vec<Work>) -> Value {
+    /// `flag` as each group of `among` has it, which is the same for all of a group already: a device whose flag were
+    /// another would be waited for in vain. A device can show that to its peers only by taking it from an exchange.
+    fn agreed(&mut self, flag: Value, among: &[Vec<u32>], work: &mut Vec<Work>) -> Value {
+        if among.iter().all(|group| group.len() == 1) {
+            return flag;
+        }
         let result = self.another(flag);
         let kind = Kind::AllReduce(Binary::Maximum);
-        let doing = Doing::Exchange(Exchange { kind, groups: vec![(0..self.program.partitions).collect()] });
+        let doing = Doing::Exchange(Exchange { kind, groups: among.to_vec() });
         work.push(Work { reads: vec![flag], writes: vec![result], doing });
         result
     }
@@ -538,7 +541,7 @@ impl Writer<'_> {
     fn exchange(&mut self, what: &Exchange, operands: &[Value], results: Vec<Value>, work: &mut Vec<Work>) {
         let count = what.groups.first().map_or(1, |group| group.len() as u64);
         // A device alone gets what it gives, unless a permutation says that it gets nothing.
-        if count == 1 && !matches!(&what.kind, Kind::Permute(pairs) if pairs.is_empty()) {
+        if count == 1 && !matches!(what.kind, Kind::Permute(_)) {
             self.same.extend(results.into_iter().zip(operands.iter().copied()));
             return;
         }
@@ -596,29 +599,37 @@ impl Writer<'_> {
     }
 }
 
-/// Whether any operation in the bodies of `node`, or in what those call, `is`.
-fn within(program: &Program, node: &Node, is: &dyn Fn(&Op) -> bool) -> bool {
-    let bodies = |op: &Op| match op {
+/// The bodies that `op` has, or calls.
+fn bodies_of(program: &Program, op: &Op) -> Vec<usize> {
+    match op {
         Op::Call { function } | Op::Composite(Composite { function, .. }) => vec![program.functions[*function].body],
         Op::While { condition, body } => vec![*condition, *body],
         Op::Case { bodies } => bodies.clone(),
         Op::Manual { body, .. } => vec![*body],
         _ => Vec::new(),
-    };
-    let mut open = bodies(&node.op);
+    }
+}
+
+/// Calls `see` with every operation in `bodies`, and in the bodies that those have or call.
+fn visit(program: &Program, bodies: &[usize], see: &mut dyn FnMut(&Op)) {
+    let mut open = bodies.to_vec();
     let mut seen = BTreeSet::new();
     while let Some(body) = open.pop() {
         if !seen.insert(body) {
             continue;
         }
         for node in &program.bodies[body].nodes {
-            if is(&node.op) {
-                return true;
-            }
-            open.extend(bodies(&node.op));
+            see(&node.op);
+            open.extend(bodies_of(program, &node.op));
         }
     }
-    false
+}
+
+/// Whether any operation in the bodies of `node`, or in what those call, `is`.
+fn within(program: &Program, node: &Node, is: &dyn Fn(&Op) -> bool) -> bool {
+    let mut found = false;
+    visit(program, &bodies_of(program, &node.op), &mut |op| found |= is(op));
+    found
 }
 
 impl Frame {

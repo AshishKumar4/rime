@@ -1,6 +1,6 @@
 //! What the devices of one program do together.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::Error;
@@ -11,7 +11,7 @@ use crate::program::Binary;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exchange {
     pub kind: Kind,
-    /// Which devices do it among each other. Each is in one group, and all groups are as large.
+    /// Which devices do it among each other. Each is in one group, and some may be alone. Groups wait only for their own.
     pub groups: Vec<Vec<u32>>,
 }
 
@@ -26,8 +26,7 @@ pub enum Kind {
     ReduceScatter { by: Binary, dim: usize },
     /// Its part, along the first dimension, of each of theirs, one after another along the second.
     AllToAll { split: usize, concat: usize },
-    /// That of the device that is named with it, first the one that gives, or zeros where it is not. The one group has
-    /// all devices.
+    /// That of the device that is named with it, first the one that gives, or zeros where it is not.
     Permute(Vec<(u32, u32)>),
 }
 
@@ -37,9 +36,9 @@ impl Exchange {
         self.groups.iter().find(|group| group.contains(&device)).map_or(&[], |group| group)
     }
 
-    /// Whom each device of a group gets from, by their places in it, for a permutation.
-    pub fn givers(&self) -> Vec<Option<usize>> {
-        let (Kind::Permute(pairs), [group]) = (&self.kind, &self.groups[..]) else {
+    /// Whom each device of `group` gets from, by their places in it, for a permutation.
+    pub fn givers(&self, group: &[u32]) -> Vec<Option<usize>> {
+        let Kind::Permute(pairs) = &self.kind else {
             return Vec::new();
         };
         let giver = |device: &u32| {
@@ -50,28 +49,43 @@ impl Exchange {
     }
 }
 
+/// All of `devices` devices in groups: together are those that are in one of `some`, and those that are with either.
+pub(crate) fn together<'a>(devices: u32, some: impl IntoIterator<Item = &'a [u32]>) -> Vec<Vec<u32>> {
+    // The first of its group, by device.
+    let mut firsts: Vec<u32> = (0..devices).collect();
+    for group in some {
+        let joined: Vec<u32> = group.iter().map(|device| firsts[*device as usize]).collect();
+        let first = joined.iter().min().copied().unwrap_or_default();
+        firsts.iter_mut().filter(|own| joined.contains(own)).for_each(|own| *own = first);
+    }
+    let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    (0..).zip(firsts).for_each(|(device, first)| groups.entry(first).or_default().push(device));
+    groups.into_values().collect()
+}
+
 /// A device's way to the others that run the same program.
 pub trait Peers: Send + Sync {
     /// Its own number.
     fn own(&self) -> u32;
 
-    /// What each device of `group` gave, its own included, once all of them have called this as often.
+    /// What each device of `group` gave, its own included, once all of them have called this as often. An error where
+    /// one of them never will.
     fn gather(&self, group: &[u32], mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error>;
 }
 
 /// Where threads, each for one device of a program, give each other bytes.
-#[derive(Default)]
 pub struct Room {
     state: Mutex<Meetings>,
     changed: Condvar,
 }
 
-#[derive(Default)]
 struct Meetings {
     /// By group, and by how often it met before.
     meetings: HashMap<(Vec<u32>, usize), Meeting>,
-    /// Whether a device has failed, which the others would wait for.
-    failed: bool,
+    /// How many devices are neither over nor at a meeting that others have still to come to.
+    busy: usize,
+    /// Why nobody is to wait any longer: a device has failed, or none that is left can go on.
+    over: Option<Error>,
 }
 
 struct Meeting {
@@ -96,12 +110,13 @@ impl Room {
         devices: Vec<T>,
         each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
     ) -> Result<Vec<R>, Error> {
-        let room = Self::default();
+        let state = Meetings { meetings: HashMap::new(), busy: devices.len(), over: None };
+        let room = Self { state: Mutex::new(state), changed: Condvar::new() };
         let run = |own: u32, device: T| {
             // One that panics is not to be waited for either.
-            let end = Leaving(&room, true);
+            let mut end = Leaving(&room, true);
             let outcome = each(Peer { room: &room, own, met: Mutex::default() }, device);
-            Leaving::leave(end, outcome.is_err());
+            end.1 = outcome.is_err();
             outcome
         };
         if devices.len() == 1 {
@@ -113,7 +128,7 @@ impl Room {
                 let run = &run;
                 let started = std::thread::Builder::new().spawn_scoped(scope, move || run(own, device));
                 threads.push(started.map_err(|why| {
-                    room.fail();
+                    room.leave(true);
                     Error::exhausted(format!("no thread for a device: {why}"))
                 })?);
             }
@@ -131,26 +146,34 @@ impl Room {
         })
     }
 
-    fn fail(&self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
+    /// One device is over, before its time where it has `failed`.
+    fn leave(&self, failed: bool) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed {
+            state.over.get_or_insert_with(left_alone);
+        }
+        state.rest();
         self.changed.notify_all();
     }
 }
 
-/// Tells the others in a room when a device leaves it before its time.
-struct Leaving<'r>(&'r Room, bool);
-
-impl Leaving<'_> {
-    fn leave(mut self, early: bool) {
-        self.1 = early;
+impl Meetings {
+    /// One device less goes on. With the last of them nobody comes to a meeting that others wait at.
+    fn rest(&mut self) {
+        self.busy -= 1;
+        if self.busy == 0 && self.meetings.values().any(|meeting| meeting.given.contains(&None)) {
+            let why = "devices of the program wait for others that never come to the same exchange";
+            self.over.get_or_insert_with(|| Error::invalid(why));
+        }
     }
 }
 
+/// Tells the others in a room when a device leaves it, and whether that is before its time.
+struct Leaving<'r>(&'r Room, bool);
+
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
-        if self.1 {
-            self.0.fail();
-        }
+        self.0.leave(self.1);
     }
 }
 
@@ -173,7 +196,14 @@ impl Peers for Peer<'_> {
         let place = place.ok_or_else(|| Error::internal("a device meets a group that it is not in"))?;
         let mut state = self.room.state.lock().unwrap_or_else(PoisonError::into_inner);
         let new = || Meeting { given: vec![None; group.len()], left: group.len() };
-        state.meetings.entry(key.clone()).or_insert_with(new).given[place] = Some(Arc::new(mine));
+        let meeting = state.meetings.entry(key.clone()).or_insert_with(new);
+        meeting.given[place] = Some(Arc::new(mine));
+        if meeting.given.contains(&None) {
+            state.rest();
+        } else {
+            // All that waited for it go on.
+            state.busy += group.len() - 1;
+        }
         self.room.changed.notify_all();
         loop {
             // It is there until the last has taken all.
@@ -186,8 +216,9 @@ impl Peers for Peer<'_> {
                 }
                 return Ok(all);
             }
-            if state.failed {
-                return Err(left_alone());
+            if let Some(why) = state.over.clone() {
+                state.busy += 1;
+                return Err(why);
             }
             state = self.room.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }

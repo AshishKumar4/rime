@@ -90,6 +90,17 @@ same(
 )
 
 
+def apart(x):
+    """Rows of the mesh go their own ways, each by itself: by another branch, and for as many turns as it likes."""
+    row = lax.axis_index("data")
+    mine = lax.cond(row % 2 == 0, lambda: lax.psum(x, "model"), lambda: lax.pmax(-x, "model") * 3)
+    turns = lambda s: (s[0] + 1, lax.psum(s[1], "model") / 2 + 1)
+    return lax.while_loop(lambda s: s[0] < row, turns, (0, mine))
+
+
+same(lambda x: apart(x)[1], (both,), rows, x)
+
+
 def train(weights, x, y):
     """Three steps of training on batches that are split, whose gradients are added up."""
 
