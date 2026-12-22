@@ -1655,7 +1655,7 @@ fn a_tensor_is_exactly_its_shape() {
             ..
         })
     ));
-    for dims in [&[] as &[u64], &[3, 0], &[1; 5], &[u64::MAX, 2]] {
+    for dims in [&[] as &[u64], &[3, 0], &[1; 6], &[u64::MAX, 2]] {
         assert!(matches!(
             gpu.zeros(&mut stream, BufferDType::F32, dims),
             Err(RuntimeError::Shape { .. })

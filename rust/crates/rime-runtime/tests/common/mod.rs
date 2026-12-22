@@ -78,6 +78,8 @@ pub fn gemm(target_sm: TargetSm, [m, n, k]: [u64; 3]) -> GeneratedKernel {
         },
         b_kn: false,
         epilogue_scales: GemmEpilogueScales::default(),
+        input_tiled_scales: false,
+        round_pre_act: false,
     })
     .unwrap()
 }
