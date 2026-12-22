@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -49,9 +48,7 @@ impl Communicator {
             .ok_or_else(|| RuntimeError::Ranks(format!("{ranks:?} does not have {rank}")))?;
         let nccl = Nccl::get()?;
         let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
-        // Ids may be alike: NCCL can be set to use one for all. All members join as often as each other.
-        let times = network.join(ranks);
-        let name = name(id.0.into_iter().chain(times.to_le_bytes()), true);
+        let name = name(id.to_bytes(), true);
         let handle = nccl::apart(|| {
             context.bind_to_thread()?;
             // SAFETY: the context was made current above.
@@ -232,8 +229,6 @@ impl Drop for Joined {
 pub(crate) struct Network {
     /// The stream that has some, by its handle, and how many submissions.
     busy: Mutex<(usize, usize)>,
-    /// How often each list of ranks was joined.
-    joins: Mutex<HashMap<Vec<usize>, u64>>,
 }
 
 /// Held by a submission with collectives until it is finished.
@@ -248,14 +243,6 @@ impl Network {
         }
         *busy = (stream as usize, submissions + 1);
         Ok(Turn(self.clone()))
-    }
-
-    /// One more than how often `ranks` were joined before.
-    fn join(&self, ranks: &[usize]) -> u64 {
-        let mut joins = self.joins.lock().unwrap_or_else(PoisonError::into_inner);
-        let times = joins.entry(ranks.to_vec()).or_default();
-        *times += 1;
-        *times
     }
 }
 

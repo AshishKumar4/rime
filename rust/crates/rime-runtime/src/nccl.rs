@@ -1,4 +1,5 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::hash::{BuildHasher, RandomState};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -18,19 +19,54 @@ pub(crate) struct Handle(pub(crate) *mut c_void);
 // SAFETY: NCCL takes a communicator from any thread, one at a time.
 unsafe impl Send for Handle {}
 
-/// What tells the communicator that ranks are about to make from all others. One rank makes it, with
-/// [`new`](Self::new), and gives its bytes to the rest.
+/// `ncclUniqueId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub struct CommunicatorId(pub [u8; 128]);
+struct UniqueId([u8; 128]);
+
+/// What tells the communicator that ranks are about to make from all others. One rank makes it, with
+/// [`new`](Self::new), and gives its bytes to the rest. Each is for one communicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommunicatorId {
+    nccl: UniqueId,
+    /// Of its own, since NCCL can be set to use one id for all (`NCCL_COMM_ID`).
+    made: u64,
+}
 
 impl CommunicatorId {
+    /// As many as its bytes are.
+    pub const BYTES: usize = 128 + size_of::<u64>();
+
     pub fn new() -> Result<Self, RuntimeError> {
-        let nccl = Nccl::get()?;
-        let mut id = Self([0; 128]);
+        let library = Nccl::get()?;
+        let mut nccl = UniqueId([0; 128]);
         // SAFETY: NCCL writes the 128 bytes of an `ncclUniqueId`.
-        nccl.check("ncclGetUniqueId", unsafe { (nccl.get_unique_id)(&mut id) })?;
-        Ok(id)
+        library.check("ncclGetUniqueId", unsafe {
+            (library.get_unique_id)(&mut nccl)
+        })?;
+        // A state is seeded at random in each process, and is another each time.
+        let made = RandomState::new().hash_one(std::process::id());
+        Ok(Self { nccl, made })
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        let (nccl, made) = bytes.split_at_mut(self.nccl.0.len());
+        nccl.copy_from_slice(&self.nccl.0);
+        made.copy_from_slice(&self.made.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Self {
+        let mut nccl = UniqueId([0; 128]);
+        let mut made = [0; size_of::<u64>()];
+        let (first, last) = bytes.split_at(nccl.0.len());
+        nccl.0.copy_from_slice(first);
+        made.copy_from_slice(last);
+        Self {
+            nccl,
+            made: u64::from_le_bytes(made),
+        }
     }
 }
 
@@ -123,8 +159,8 @@ macro_rules! functions {
 
 functions! {
     get_version = "ncclGetVersion": fn(*mut c_int);
-    get_unique_id = "ncclGetUniqueId": fn(*mut CommunicatorId);
-    comm_init = "ncclCommInitRankConfig": fn(*mut Handle, c_int, CommunicatorId, c_int, *mut Config);
+    get_unique_id = "ncclGetUniqueId": fn(*mut UniqueId);
+    comm_init = "ncclCommInitRankConfig": fn(*mut Handle, c_int, UniqueId, c_int, *mut Config);
     comm_destroy = "ncclCommDestroy": fn(Handle);
     comm_abort = "ncclCommAbort": fn(Handle);
     comm_count = "ncclCommCount": fn(Handle, *mut c_int);
@@ -239,7 +275,8 @@ impl Nccl {
         };
         let (ranks, own) = (number(ranks)?, number(own)?);
         // SAFETY: NCCL reads the configuration during the call, and writes one handle.
-        let code = unsafe { (self.comm_init)(&mut handle, ranks, *id, own, &mut Config::new()) };
+        let code =
+            unsafe { (self.comm_init)(&mut handle, ranks, id.nccl, own, &mut Config::new()) };
         if handle.0.is_null() {
             self.check("ncclCommInitRankConfig", code)?;
         }

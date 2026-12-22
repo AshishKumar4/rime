@@ -85,13 +85,13 @@ impl Rank<'_> {
     fn join(&mut self, groups: &[&[usize]]) -> Vec<Option<Communicator>> {
         let mine: Vec<u8> = (groups.iter())
             .flat_map(|ranks| match ranks[0] == self.number {
-                true => CommunicatorId::new().unwrap().0,
-                false => [0; 128],
+                true => CommunicatorId::new().unwrap().to_bytes(),
+                false => [0; CommunicatorId::BYTES],
             })
             .collect();
         let ids = self.exchange(&mine).unwrap();
         let join = |(i, ranks): (usize, &&[usize])| {
-            let id = CommunicatorId(ids[ranks[0]].as_chunks().0[i]);
+            let id = CommunicatorId::from_bytes(&ids[ranks[0]].as_chunks().0[i]);
             let member = ranks.contains(&self.number);
             member.then(|| self.gpu.join(&id, ranks, self.number).unwrap())
         };
@@ -419,6 +419,30 @@ fn compute_overlaps_collectives_and_they_take_turns() {
 /// Adds what a rank does to its step, given its number, the communicator of all and three words of its own.
 type Add<'a> = &'a (dyn Fn(usize, &mut Step, &Communicator, [Value; 3]) + Sync);
 
+/// Devices that joined others before, as other ranks and not all as often, still know a new communicator as the same.
+#[test]
+fn a_communicator_is_known_by_its_id_whatever_was_joined_before() {
+    let mut driver = Driver::take();
+    let devices = on_ranks(3, |rank| rank.gpu);
+    let ids = [(); 2].map(|()| CommunicatorId::new().unwrap());
+    // The first two together, then the last two, each time as ranks 0 and 1.
+    for (id, first) in ids.iter().zip([0, 1]) {
+        on_ranks(2, |mut rank| {
+            rank.gpu = devices[first + rank.number].clone();
+            rank.stream = rank.gpu.stream().unwrap();
+            let world = rank.gpu.join(id, &[0, 1], rank.number).unwrap();
+            let sum = rank.words(&[3]);
+            let mut step = Step::new();
+            let word = step.tensor(&sum);
+            step.collective(&world, SUM, &[(word, word)]).unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            rank.replay(&mut graph);
+            assert_eq!(rank.read(&sum), [6]);
+        });
+    }
+    assert_sound(&mut driver);
+}
+
 /// Whatever is wrong on one rank, all of them learn it, and before NCCL is asked for anything.
 #[test]
 fn ranks_that_do_not_fit_together_all_get_an_error() {
@@ -509,13 +533,14 @@ fn ranks_that_do_not_fit_together_all_get_an_error() {
     );
     // Two communicators of the same ranks, used the other way round on one.
     let errors = on_ranks(2, |mut rank| {
-        // Of one id, as NCCL_COMM_ID has it.
-        let join = || {
-            rank.gpu
-                .join(&CommunicatorId([7; 128]), &[0, 1], rank.number)
-                .unwrap()
+        // Of one id of NCCL's, as NCCL_COMM_ID has it.
+        let join = |nth| {
+            let mut id = [7; CommunicatorId::BYTES];
+            id[128] = nth;
+            let id = CommunicatorId::from_bytes(&id);
+            rank.gpu.join(&id, &[0, 1], rank.number).unwrap()
         };
-        let mut joined = [join(), join()];
+        let mut joined = [join(0), join(1)];
         if rank.number == 1 {
             joined.reverse();
         }
@@ -988,7 +1013,7 @@ fn a_communicator_no_one_can_join_is_aborted() {
         on_ranks(2, |rank| {
             let refused = rank
                 .gpu
-                .join(&CommunicatorId([1; 128]), &[0, 1], rank.number)
+                .join(&CommunicatorId::from_bytes(&[1; _]), &[0, 1], rank.number)
                 .map(drop);
             assert!(
                 matches!(refused, Err(RuntimeError::Nccl { code: 2, .. })),
@@ -1171,7 +1196,7 @@ fn collectives_that_make_no_sense_are_refused() {
         for ranks in [[5, 6], [0, 0], [1, 1]] {
             let refused = rank
                 .gpu
-                .join(&CommunicatorId([0; 128]), &ranks, rank.number)
+                .join(&CommunicatorId::from_bytes(&[0; _]), &ranks, rank.number)
                 .map(drop);
             assert!(
                 matches!(refused, Err(RuntimeError::Ranks(_))),
