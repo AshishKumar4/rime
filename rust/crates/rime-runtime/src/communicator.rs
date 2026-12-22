@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use cuda_core::{Context, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
 
-use crate::nccl::{Handle, Nccl, Part};
+use crate::nccl::{self, Handle, Nccl, Part};
 use crate::retire::{Retired, Retirement};
 use crate::{CommunicatorId, RuntimeError};
 
@@ -18,11 +18,17 @@ pub struct Communicator(Arc<Joined>);
 struct Joined {
     nccl: &'static Nccl,
     /// NCCL takes one call at a time.
-    handle: Mutex<Handle>,
+    state: Mutex<State>,
     group: Group,
     network: Arc<Network>,
     context: Arc<Context>,
     end: End,
+}
+
+struct State {
+    handle: Handle,
+    /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
+    failed: Option<(&'static str, i32)>,
 }
 
 /// What happens to a communicator that is let go of.
@@ -33,9 +39,7 @@ enum End {
 }
 
 impl Communicator {
-    /// # Safety
-    /// As for [`Nccl::join`].
-    pub(crate) unsafe fn join(
+    pub(crate) fn join(
         context: &Arc<Context>,
         network: &Arc<Network>,
         id: &CommunicatorId,
@@ -50,8 +54,11 @@ impl Communicator {
         // Ids may be alike: NCCL can be set to use one for all. All members join as often as each other.
         let times = network.join(ranks);
         let name = name(id.0.into_iter().chain(times.to_le_bytes()), true);
-        // SAFETY: the caller's promise.
-        let handle = unsafe { nccl.join(id, ranks.len(), own) }?;
+        let handle = nccl::apart(|| {
+            context.bind_to_thread()?;
+            // SAFETY: the context was made current above.
+            unsafe { nccl.join(id, ranks.len(), own) }
+        })??;
         let group = Group {
             name,
             ranks: ranks.to_vec(),
@@ -106,10 +113,14 @@ impl Communicator {
         network: &Arc<Network>,
         end: End,
     ) -> Self {
-        let (handle, network, context) = (Mutex::new(handle), network.clone(), context.clone());
+        let state = Mutex::new(State {
+            handle,
+            failed: None,
+        });
+        let (network, context) = (network.clone(), context.clone());
         Self(Arc::new(Joined {
             nccl,
-            handle,
+            state,
             group,
             network,
             context,
@@ -122,14 +133,11 @@ impl Communicator {
         &self.0.group.ranks
     }
 
-    /// The error one of its collectives has met, such as a rank that is gone. The others may then never end.
+    /// The error it has met, such as a rank that is gone. Its collectives may then never end, and it is of no
+    /// more use. The owner of a borrowed one is to abort it.
     pub fn status(&self) -> Result<(), RuntimeError> {
         // SAFETY: the handle is live until `self` is dropped.
         self.with(|handle| unsafe { self.0.nccl.status(handle) })
-    }
-
-    pub(crate) fn context(&self) -> &Arc<Context> {
-        &self.0.context
     }
 
     pub(crate) fn group(&self) -> &Group {
@@ -153,22 +161,33 @@ impl Communicator {
         self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, parts, stream) })
     }
 
-    fn with<T>(&self, call: impl FnOnce(Handle) -> T) -> T {
-        call(*self.0.handle.lock().unwrap_or_else(PoisonError::into_inner))
+    fn with(
+        &self,
+        call: impl FnOnce(Handle) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((call, code)) = state.failed {
+            return self.0.nccl.check(call, code);
+        }
+        let outcome = call(state.handle);
+        if let Err(RuntimeError::Nccl { call, code, .. }) = outcome {
+            state.failed = Some((call, code));
+        }
+        outcome
     }
 }
 
 impl Drop for Joined {
     fn drop(&mut self) {
         if let End::Destroy(retirement) = &self.end {
-            let handle = *self
-                .handle
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
+            let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let failed = state.failed.is_some();
+            let context = self.context.clone();
             retirement.take(Retired::Communicator(
                 self.nccl,
-                handle,
-                self.context.clone(),
+                state.handle,
+                failed,
+                context,
             ));
         }
     }

@@ -74,7 +74,8 @@ impl Stream {
     /// them. Each may be another tensor every time, whatever earlier replays still run on.
     ///
     /// Two of them may be the same memory only if the step writes neither. The first replay finishes building the
-    /// graph.
+    /// graph. Where that fails, or `arguments` do not fit, ranks that compiled the step with this one are not told, and
+    /// may wait for it in NCCL.
     pub fn replay_with(
         &mut self,
         graph: &mut Graph,
@@ -184,6 +185,8 @@ pub struct Marker(Owned<Event>);
 
 impl Marker {
     /// Waits until the work before the mark is done. An error is the device's: that work may not have run.
+    ///
+    /// The mark's CUDA context is the calling thread's current one after this.
     pub fn wait(&self) -> Result<(), RuntimeError> {
         // Not through cuda-core, which would take an error the context has yet to report for this call's own.
         // SAFETY: the context is live. Only this thread's current context changes.

@@ -178,6 +178,9 @@ ncclResult_t until(F done) {
 }
 
 ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t handle) {
+    // This one has no products, and a communicator is of no use after an error.
+    if (std::any_of(calls.begin(), calls.end(), [](auto& call) { return call.op == ncclProd; }))
+        return comm->error = ncclSystemError;
     // The first collective of a communicator connects its ranks, which each has to come for.
     if (!std::exchange(comm->connected, true)) {
         {
@@ -233,6 +236,10 @@ ncclResult_t capture(Comm* comm, const std::vector<Call>& calls, cudaStream_t ha
 }
 
 ncclResult_t call(ncclComm_t handle, cudaStream_t stream, Call call) {
+    if (of(handle)->error != ncclSuccess) {
+        Guard guard(lock);
+        note("used-after-error");
+    }
     if (!depth) return capture(of(handle), {call}, stream);
     // The crate groups only what is of one communicator.
     if (!grouped.empty() && (grouped[0].first != of(handle) || grouped_on != stream)) return ncclInvalidArgument;
@@ -312,6 +319,12 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* out, int ranks, ncclUniqueId uni
     }
     auto* comm = new Comm{world, rank, ranks, current, config->graphUsageMode == 1};
     *out = reinterpret_cast<ncclComm_t>(comm);
+    {
+        Guard guard(lock);
+        note("create-communicator ", id(comm));
+        // It would only be made when the group of the calling thread ends.
+        if (depth) note("put-off");
+    }
     auto join = [=, refused = refusing] {
         return refused ? ncclSystemError : until([=] { return world->joined == ranks; });
     };
@@ -324,17 +337,18 @@ ncclResult_t ncclCommDestroy(ncclComm_t handle) {
     Comm* comm = of(handle);
     {
         Guard guard(lock);
+        if (comm->error != ncclSuccess) note("used-after-error");
         if (comm->captured) note("communicator-destroyed-early");
         ++comm->world->left;
     }
     ncclResult_t left = until([=] { return comm->world->left >= comm->ranks; });
     Guard guard(lock);
-    note("destroy-communicator ", id(comm->context));
+    note("destroy-communicator ", id(comm));
     return left;
 }
 ncclResult_t ncclCommAbort(ncclComm_t handle) {
     Guard guard(lock);
-    note("abort-communicator ", id(of(handle)->context));
+    note("abort-communicator ", id(handle));
     return ncclSuccess;
 }
 ncclResult_t ncclCommCount(const ncclComm_t comm, int* count) {

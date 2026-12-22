@@ -142,11 +142,47 @@ fn assert_sound(driver: &mut Driver) {
         "stuck",
         "out-of-bounds",
         "wrong-post",
+        "used-after-error",
+        "put-off",
         "destroy-moved-graph",
     ];
     for fault in faults {
         assert_eq!(driver.position(fault), None, "{:#?}", driver.seen);
     }
+}
+
+/// The communicators made since the test began, by their handles. Those of other tests may go at any time.
+fn communicators(driver: &mut Driver) -> Vec<String> {
+    let made = |line: &String| line.strip_prefix("create-communicator ").map(str::to_owned);
+    driver.journal().iter().filter_map(made).collect()
+}
+
+/// NCCL is given what it reduces once, so each argument goes there and back.
+#[test]
+fn ranks_reduce_other_arguments_each_time() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        let own = rank.number as u32;
+        let world = rank.world();
+        let mut step = Step::new();
+        let [given, sum] = [(); 2].map(|()| step.argument(BufferDType::U32, &[2]).unwrap());
+        let refused = step.collective(&world, SUM, &[(given, sum)]);
+        assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
+        let within = step.workspace(BufferDType::U32, &[2]).unwrap();
+        step.copy(given, within).unwrap();
+        step.collective(&world, SUM, &[(within, within)]).unwrap();
+        step.copy(within, sum).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        for turn in 1..4 {
+            let given = rank.words(&[turn, 10 * own]);
+            let sum = rank.words(&[0; 2]);
+            rank.stream
+                .replay_with(&mut graph, &[&given, &sum])
+                .unwrap();
+            assert_eq!(rank.read(&sum), [2 * turn, 10]);
+        }
+    });
+    assert_sound(&mut driver);
 }
 
 #[test]
@@ -712,15 +748,15 @@ fn a_communicator_goes_after_its_graphs_and_holds_nothing_up() {
         }
         address
     });
-    for address in freed {
+    for address in &freed {
         driver.wait_for(&format!("free {address}"));
     }
-    driver.wait_for("destroy-communicator");
-    let (free, destroy) = (
-        driver.position("free "),
-        driver.position("destroy-communicator"),
-    );
-    assert!(free < destroy, "{:#?}", driver.seen);
+    let free = driver.position(&format!("free {}", freed[0]));
+    for communicator in communicators(&mut driver) {
+        let destroyed = format!("destroy-communicator {communicator}");
+        driver.wait_for(&destroyed);
+        assert!(free < driver.position(&destroyed), "{:#?}", driver.seen);
+    }
     assert_sound(&mut driver);
 }
 
@@ -772,6 +808,71 @@ fn a_borrowed_communicator_of_one_rank_keeps_the_order() {
     assert_sound(&mut driver);
 }
 
+/// A communicator that has failed is used no more and aborted, whether NCCL says so at once or later. Another's
+/// collectives are still captured, as other ranks may be waiting there.
+#[test]
+fn a_communicator_that_fails_is_aborted_and_others_go_on() {
+    let mut driver = Driver::take();
+    for delays in [false, true] {
+        driver.refuse(b"stand_in_delay", delays);
+        on_ranks(2, |mut rank| {
+            let joined = rank.join(&[&[0, 1], &[0, 1]]);
+            let word = rank.words(&[1]);
+            let mut step = Step::new();
+            let word = step.tensor(&word);
+            let [failing, sound] = [&joined[0], &joined[1]].map(|among| among.as_ref().unwrap());
+            // The stand-in has no products.
+            let product = Collective::AllReduce(Reduction::Product);
+            for (among, kind) in [(failing, product), (sound, SUM), (failing, SUM)] {
+                step.collective(among, kind, &[(word, word)]).unwrap();
+            }
+            let failed = |outcome| matches!(outcome, Err(RuntimeError::Nccl { code: 2, .. }));
+            // Its own rank or the other's: both have failed.
+            assert!(failed(rank.compile(step).map(drop)));
+            assert!(failed(failing.status()));
+            sound.status().unwrap();
+        });
+    }
+    let made = communicators(&mut driver);
+    let ends = ["abort", "destroy"].map(|end| {
+        made.iter()
+            .map(move |made| format!("{end}-communicator {made}"))
+            .collect::<Vec<_>>()
+    });
+    wait_until("a communicator is leaked", || {
+        ends.iter()
+            .map(|ends| {
+                ends.iter()
+                    .filter(|end| driver.position(end).is_some())
+                    .count()
+            })
+            .eq([4, 4])
+    });
+    assert_sound(&mut driver);
+}
+
+/// NCCL puts off what a thread asks of it within a group. The caller's thread may be in one.
+#[test]
+fn a_caller_in_a_group_of_its_own_gets_its_collectives() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        type Group = unsafe extern "C" fn() -> c_int;
+        // SAFETY: the stand-in defines this function with this signature.
+        let group = |name: &[u8]| unsafe { driver.library.get::<Group>(name).unwrap()() };
+        assert_eq!(group(b"ncclGroupStart"), 0);
+        let world = rank.world();
+        let word = rank.words(&[3]);
+        let mut step = Step::new();
+        let value = step.tensor(&word);
+        step.collective(&world, SUM, &[(value, value)]).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        assert_eq!(group(b"ncclGroupEnd"), 0);
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&word), [6]);
+    });
+    assert_sound(&mut driver);
+}
+
 /// Ranks that cannot join get an error, and what NCCL had made by then is given back.
 #[test]
 fn a_communicator_no_one_can_join_is_aborted() {
@@ -790,8 +891,15 @@ fn a_communicator_no_one_can_join_is_aborted() {
             );
         });
     }
-    let aborted = |line: &&String| line.starts_with("abort-communicator ");
-    assert_eq!(driver.journal().iter().filter(aborted).count(), 4);
+    let made = communicators(&mut driver);
+    assert_eq!(made.len(), 4);
+    for made in made {
+        assert!(
+            driver
+                .position(&format!("abort-communicator {made}"))
+                .is_some()
+        );
+    }
 }
 
 #[test]
