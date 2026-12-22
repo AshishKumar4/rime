@@ -5261,6 +5261,13 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
           exact ⟨⟨hst1, hst6, hpos, hmod, by omega, fun _ => heq, fun hk hf => (hce' hk hf).trans hge, hle⟩, hk1⟩
 
 @[step]
+private theorem tile_k_is_settled_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (f : codegen.legalize.NvidiaIsaFamily) (rows : codegen.gemm.plan.GemmRows) :
+    codegen.gemm.plan.tile_k_is_settled req f rows ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.tile_k_is_settled
+  step*
+
+@[step]
 private theorem gemm_tile_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
     (rows : codegen.gemm.plan.GemmRows) (tile_m tile_n cta_group : Std.U32) (hcg : 0 < cta_group.val) :
@@ -5272,9 +5279,7 @@ private theorem gemm_tile_k_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
   | Ok tile_k =>
     simp only [try_branch_ok, bind_ok]
-    apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-    · step*
-    intro settled _
+    step as ⟨settled, _⟩
     cases settled
     · simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨local_m, _⟩

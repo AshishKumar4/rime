@@ -2096,6 +2096,12 @@ fn raw_stage_bytes(
     }
 }
 
+/// Whether a tile's steps do not depend on what a stage keeps beside its operands: none is kept, or the request says how
+/// many there are.
+const fn tile_k_is_settled(req: GemmPlanRequest, exec_family: NvidiaIsaFamily, rows: GemmRows) -> bool {
+    req.requested_tile_k > 0 || (rows.a_tma && rows.b_tma) || !stages_rows(req, exec_family)
+}
+
 /// The steps of a tile: what the request asks for, or as many as let two stages fit, together with the rows kept
 /// beside them.
 #[allow(clippy::question_mark)]
@@ -2108,10 +2114,7 @@ fn gemm_tile_k(
 ) -> Result<u32, GemmPlanError> {
     let (tile_m, tile_n, cta_group) = tile;
     let tile_k = derive_gemm_tile_k(req, exec_family)?;
-    let settled = req.requested_tile_k > 0
-        || (rows.a_tma && rows.b_tma)
-        || !stages_rows(req, exec_family);
-    if settled {
+    if tile_k_is_settled(req, exec_family, rows) {
         return Ok(tile_k);
     }
     let raw_bytes = raw_stage_bytes(req, rows, tile_m / cta_group, tile_n / cta_group, tile_k)?;
