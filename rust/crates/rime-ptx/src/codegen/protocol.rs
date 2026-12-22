@@ -14,6 +14,10 @@
 //! no audited launch reaches.
 
 use std::collections::{BTreeSet, HashSet};
+use std::num::NonZero;
+use std::panic::resume_unwind;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ScopedJoinHandle};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
@@ -23,7 +27,7 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    Buffer, Coverage, Launch, Machine, ParamValue, Program, buffer_address,
+    Buffer, Coverage, Launch, Machine, ParamValue, Program, Run, buffer_address,
 };
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -65,6 +69,7 @@ pub fn audit_protocol(
         }),
         coverage: Coverage::new(&program, abi.smem_bytes),
         launches: 0,
+        clusters: 0,
         seen: HashSet::new(),
         program: &program,
     };
@@ -435,6 +440,95 @@ const fn is_integer(dtype: BufferDType) -> bool {
     )
 }
 
+/// A launch the ABI allows.
+struct Planned {
+    launch: Launch,
+    /// The first CTA of each cluster to run.
+    origins: Vec<[u32; 3]>,
+    /// The results it has to write every byte of, each with the buffer it is in.
+    owes: Vec<(usize, usize)>,
+    /// Its operands, for diagnostics.
+    about: String,
+}
+
+/// Clusters to run, first come first served.
+struct Queue<'r, 'l> {
+    runs: &'r [Run<'l>],
+    /// Clusters the audit had before these.
+    before: usize,
+    left: Mutex<Left>,
+}
+
+struct Left {
+    /// For each run, whether someone has it or it is done.
+    taken: Vec<bool>,
+    /// The first that failed so far, and why.
+    failed: Option<(usize, String)>,
+}
+
+impl<'r, 'l> Queue<'r, 'l> {
+    fn of(runs: &'r [Run<'l>], before: usize) -> Self {
+        Self { runs, before, left: Mutex::new(Left { taken: vec![false; runs.len()], failed: None }) }
+    }
+
+    fn left(&self) -> MutexGuard<'_, Left> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs all, and notes in `coverage` what they do; the first that fails, if one does. Which threads run which
+    /// clusters changes neither.
+    fn run(self, program: &Program<'_>, coverage: &mut Coverage) -> Option<(usize, String)> {
+        // The first says for how many more it stands, which may be all.
+        self.next(program, coverage);
+        let left = self.left().taken.iter().filter(|taken| !**taken).count();
+        let threads = thread::available_parallelism().map_or(1, NonZero::get).min(left);
+        let seen: Vec<Coverage> = thread::scope(|scope| {
+            let workers: Vec<_> = (1..threads)
+                .map(|_| {
+                    let mut coverage = coverage.apart();
+                    let queue = &self;
+                    scope.spawn(move || {
+                        while queue.next(program, &mut coverage) {}
+                        coverage
+                    })
+                })
+                .collect();
+            while self.next(program, coverage) {}
+            let ended = workers.into_iter().map(ScopedJoinHandle::join);
+            ended.map(|worker| worker.unwrap_or_else(|panic| resume_unwind(panic))).collect()
+        });
+        seen.into_iter().for_each(|other| coverage.add(other));
+        self.left.into_inner().unwrap_or_else(PoisonError::into_inner).failed
+    }
+
+    /// Runs the first cluster that nobody has, and with it those that do the same; whether there was one.
+    fn next(&self, program: &Program<'_>, coverage: &mut Coverage) -> bool {
+        let mut left = self.left();
+        // Nothing after a failure matters. What is before it may fail earlier.
+        let end = left.failed.as_ref().map_or(self.runs.len(), |(run, _)| *run);
+        let Some(first) = left.taken[..end].iter().position(|taken| !taken) else {
+            return false;
+        };
+        left.taken[first] = true;
+        let others: Vec<usize> = (first + 1..self.runs.len()).filter(|run| !left.taken[*run]).collect();
+        drop(left);
+        let followers: Vec<Run<'_>> = others.iter().map(|run| self.runs[*run]).collect();
+        coverage.pipelines.start(self.before + first);
+        let same = Machine::run(program, self.runs[first], &followers, coverage);
+        let mut left = self.left();
+        match same {
+            Ok(same) => {
+                for (bit, run) in others.into_iter().take(u64::BITS as usize).enumerate() {
+                    left.taken[run] |= same >> bit & 1 == 1;
+                }
+            }
+            Err(why) if left.failed.as_ref().is_none_or(|(run, _)| first < *run) => left.failed = Some((first, why)),
+            Err(_) => {}
+        }
+        true
+    }
+}
+
 struct Audit<'a> {
     kernel: &'a PtxKernel,
     abi: &'a FormalKernelAbi,
@@ -444,6 +538,8 @@ struct Audit<'a> {
     steals_tiles: bool,
     coverage: Coverage,
     launches: usize,
+    /// Clusters in them that were to be run.
+    clusters: usize,
     /// Launches tried so far: buffer extents, integer contents and scalar bits.
     seen: HashSet<(Vec<[u64; 4]>, Integers, u32)>,
 }
@@ -451,16 +547,19 @@ struct Audit<'a> {
 impl Audit<'_> {
     fn sweep(&mut self) -> Result<Vec<Defect>, String> {
         let dims = self.free.len();
-        self.run_shape(&vec![Extent::Least; dims], Values::Ordinary)?;
-        self.run_shape(&vec![Extent::Whole(1); dims], Values::Ordinary)?;
-        self.run_shape(&vec![Extent::Tiles(2); dims], Values::All)?;
+        let mut shapes = vec![
+            (vec![Extent::Least; dims], Values::Ordinary),
+            (vec![Extent::Whole(1); dims], Values::Ordinary),
+            (vec![Extent::Tiles(2); dims], Values::All),
+        ];
         let (gridded, looped): (Vec<usize>, Vec<usize>) =
             (0..dims).partition(|&i| self.free[i].in_grid);
         for i in gridded {
             let mut shape = vec![Extent::Whole(1); dims];
             shape[i] = Extent::Tiles(2);
-            self.run_shape(&shape, Values::Ordinary)?;
+            shapes.push((shape, Values::Ordinary));
         }
+        self.run_shapes(&shapes)?;
         // A grid the ABI fixes shares out any number of tiles, one CTA taking every `ctas`-th.
         let fixed = |rule: &GridDimRule| match rule {
             GridDimRule::Fixed(ctas) => u64::from(*ctas),
@@ -471,10 +570,10 @@ impl Audit<'_> {
         let mut growing = Vec::new();
         for &i in &looped {
             let phases = self.run_long(i, SHORT_RUNS[0])?;
-            let steps = self.coverage.pipelines.longest_trip;
+            let steps = self.coverage.longest_trip;
             let reached = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles.
-            if ctas > 1 && self.coverage.pipelines.longest_trip <= steps {
+            if ctas > 1 && self.coverage.longest_trip <= steps {
                 self.run_long(i, TILES_PER_CTA * ctas)?;
             }
             if reached < REPEATED_PHASES && reached != phases {
@@ -526,11 +625,11 @@ impl Audit<'_> {
     fn run_long(&mut self, i: usize, tiles: u64) -> Result<u32, String> {
         let mut shape = vec![Extent::Whole(1); self.free.len()];
         shape[i] = Extent::Tiles(tiles);
-        self.run_shape(&shape, Values::Ordinary)?;
+        self.run_shapes(&[(shape.clone(), Values::Ordinary)])?;
         // Some kernels copy rows of whole vectors another way than others.
         if self.missed().is_some() {
             shape[i] = Extent::Whole(tiles);
-            self.run_shape(&shape, Values::Ordinary)?;
+            self.run_shapes(&[(shape, Values::Ordinary)])?;
         }
         Ok(self.coverage.phases)
     }
@@ -549,7 +648,7 @@ impl Audit<'_> {
                     *extent = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
                 }
             }
-            self.run_shape(&shape, Values::Uniform)?;
+            self.run_shapes(&[(shape, Values::Uniform)])?;
             if self.missed().is_none() && self.coverage.pipelines.turned_over() {
                 break;
             }
@@ -562,8 +661,56 @@ impl Audit<'_> {
         self.program.protocol_ops().find(|&pc| !self.coverage.executed[pc])
     }
 
-    /// Audits the launches of one shape.
-    fn run_shape(&mut self, shape: &[Extent], values: Values) -> Result<(), String> {
+    /// Audits the launches of `shapes`, which do not depend on what any of them shows.
+    fn run_shapes(&mut self, shapes: &[(Vec<Extent>, Values)]) -> Result<(), String> {
+        let mut planned = Vec::new();
+        let plans = shapes.iter().try_for_each(|(shape, values)| self.plan_shape(shape, *values, &mut planned));
+        self.run(&planned)?;
+        plans
+    }
+
+    /// Runs the clusters of `planned`: those that do the same as one, and those that differ at the same time.
+    fn run(&mut self, planned: &[Planned]) -> Result<(), String> {
+        self.coverage.begin(planned.iter().map(|plan| &plan.launch));
+        // Stealing CTAs also run with tiles left to take, which none of the others has.
+        let stealing: Vec<Option<Launch>> = planned
+            .iter()
+            .map(|Planned { launch, origins, .. }| {
+                let pending_tiles = origins.iter().skip(1).copied().take(3).collect();
+                (self.steals_tiles && !origins.is_empty()).then(|| Launch { pending_tiles, ..launch.clone() })
+            })
+            .collect();
+        let mut runs: Vec<Run<'_>> = Vec::new();
+        for (index, (Planned { launch, origins, .. }, stealing)) in planned.iter().zip(&stealing).enumerate() {
+            let steals = stealing.iter().map(|launch| Run { launch, index, origin: origins[0] });
+            let mut clusters = origins.iter().map(|&origin| Run { launch, index, origin });
+            runs.extend(clusters.next().into_iter().chain(steals).chain(clusters));
+        }
+        let failed = Queue::of(&runs, self.clusters).run(self.program, &mut self.coverage);
+        self.clusters += runs.len();
+        // Launches are judged in their order, whichever ended first.
+        for (index, plan) in planned.iter().enumerate() {
+            let describe = |why: String| format!("{}: {why}", plan.about);
+            if let Some((_, why)) = failed.as_ref().filter(|(run, _)| runs[*run].index == index) {
+                return Err(describe(why.clone()));
+            }
+            self.coverage.end(index);
+            for (ret, buffer) in &plan.owes {
+                if let Some(byte) = self.coverage.unwritten(index, *buffer) {
+                    return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the launches of one shape to `planned`.
+    fn plan_shape(
+        &mut self,
+        shape: &[Extent],
+        values: Values,
+        planned: &mut Vec<Planned>,
+    ) -> Result<(), String> {
         let sizes: Vec<(DimRef, u64)> = self
             .free
             .iter()
@@ -622,10 +769,10 @@ impl Audit<'_> {
             Values::Ordinary | Values::All => CLUSTERS_PER_AXIS,
         };
         for &scalar in scalars {
-            self.run_launch(&args, &rets, contents[0], scalar, clusters)?;
+            planned.extend(self.plan_launch(&args, &rets, contents[0], scalar, clusters)?);
         }
         for &integers in &contents[1..] {
-            self.run_launch(&args, &rets, integers, 1.0, SWEPT_CLUSTERS_PER_AXIS)?;
+            planned.extend(self.plan_launch(&args, &rets, integers, 1.0, SWEPT_CLUSTERS_PER_AXIS)?);
         }
         Ok(())
     }
@@ -653,22 +800,23 @@ impl Audit<'_> {
             })
     }
 
-    fn run_launch(
+    /// The launch with these operands, unless the ABI rejects it or it was planned before.
+    fn plan_launch(
         &mut self,
         args: &[BufferContract],
         rets: &[BufferContract],
         integers: Integers,
         scalar: f32,
         clusters_per_axis: u32,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Planned>, String> {
         let abi = self.abi;
         let shape = args.iter().chain(rets).map(|buffer| buffer.dims).collect();
         if !self.seen.insert((shape, integers, scalar.to_bits())) {
-            return Ok(());
+            return Ok(None);
         }
         let free: Vec<KernelParamBinding> = self.free_scalars(scalar).collect();
         let Ok(certified) = abi.eval_launch(self.facts.target_sm, args, rets, &free, None) else {
-            return Ok(());
+            return Ok(None);
         };
         let steered = args.iter().any(|arg| is_integer(arg.dtype));
         // A result the ABI requires in place shares its operand's storage.
@@ -738,7 +886,7 @@ impl Audit<'_> {
             .flat_map(|&z| ys.iter().map(move |&y| (y, z)))
             .flat_map(|(y, z)| xs.iter().map(move |&x| [x, y, z]))
             .collect();
-        let mut launch = Launch {
+        let launch = Launch {
             grid,
             block: abi.required_block,
             cluster,
@@ -751,40 +899,17 @@ impl Audit<'_> {
             pending_tiles: Vec::new(),
         };
         self.launches += 1;
-        self.coverage.begin(&launch);
-        let describe = |why: String| {
-            let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
-                buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
-            };
-            format!(
-                "operands {:?}, results {:?}, integer operands {integers:?}, grid {grid:?}: {why}",
-                dims(args),
-                dims(rets)
-            )
+        let owed = (0..rets.len()).filter(|_| every && !steered).map(|ret| (ret, storage(ret)));
+        let owes = owed.filter(|(_, buffer)| !launch.buffers[*buffer].initialized).collect();
+        let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
+            buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
-        for (i, &origin) in origins.iter().enumerate() {
-            Machine::run(self.program, &launch, origin, &mut self.coverage).map_err(describe)?;
-            if self.steals_tiles && i == 0 {
-                launch.pending_tiles = origins[1..].iter().copied().take(3).collect();
-                Machine::run(self.program, &launch, origin, &mut self.coverage)
-                    .map_err(describe)?;
-                launch.pending_tiles.clear();
-            }
-        }
-        self.coverage.pipelines.stores.end_launch();
-        if !every || steered || self.coverage.conditional_store {
-            return Ok(());
-        }
-        for ret in 0..rets.len() {
-            let buffer = storage(ret);
-            if launch.buffers[buffer].initialized {
-                continue;
-            }
-            if let Some(byte) = self.coverage.written[buffer].iter().position(|w| !w) {
-                return Err(describe(format!("nothing writes byte {byte} of result {ret}")));
-            }
-        }
-        Ok(())
+        let about = format!(
+            "operands {:?}, results {:?}, integer operands {integers:?}, grid {grid:?}",
+            dims(args),
+            dims(rets)
+        );
+        Ok(Some(Planned { launch, origins, owes, about }))
     }
 }
 

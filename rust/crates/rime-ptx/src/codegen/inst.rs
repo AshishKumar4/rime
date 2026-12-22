@@ -846,6 +846,70 @@ impl<R> PtxInst<R> {
         }
     }
 
+    /// The operands that need not be registers.
+    pub(crate) fn operands_mut(&mut self) -> Vec<&mut Operand<R>> {
+        use std::iter::once;
+        match self {
+            Self::Scalar { srcs, .. } => srcs.iter_mut().collect(),
+            Self::Load { addr, .. }
+            | Self::LdMatrix { addr, .. }
+            | Self::Tcgen05Ld { addr, .. }
+            | Self::Tcgen05St { addr, .. } => vec![&mut addr.base],
+            Self::Store { addr, src, .. } | Self::RedGlobalAddF32 { addr, src } => {
+                once(&mut addr.base).chain(src).collect()
+            }
+            Self::AtomSharedAddU32 { addr, src, .. } => vec![&mut addr.base, src],
+            Self::Shfl { lane, limit, mask, .. } => vec![lane, limit, mask],
+            Self::VoteBallot { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
+            Self::MmaSync { scales, .. } => {
+                let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
+                scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
+            }
+            Self::MbarInit { addr, arrivals } => vec![&mut addr.base, arrivals],
+            Self::MbarArrive { addr, expect_tx, .. } => once(&mut addr.base).chain(expect_tx).collect(),
+            Self::MbarTryWait { addr, parity, .. } => vec![&mut addr.base, parity],
+            Self::MapaCluster { addr, cta, .. } => vec![addr, cta],
+            Self::TmaLoad { dst, coords, bar, .. } => {
+                once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).collect()
+            }
+            Self::CpAsync { dst, src, src_bytes } => {
+                [&mut dst.base, &mut src.base].into_iter().chain(src_bytes).collect()
+            }
+            Self::WgmmaMma { flags, .. } => flags.iter_mut().collect(),
+            Self::Tcgen05Alloc { dst, .. } | Self::Tcgen05Cp { dst, .. } => vec![&mut dst.base],
+            Self::Tcgen05Dealloc { base, .. } => vec![base],
+            Self::Tcgen05Mma { dst, scales, accumulate, .. } => {
+                let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
+                once(&mut dst.base).chain(scales.map(|scale| &mut scale.base)).chain(once(accumulate)).collect()
+            }
+            Self::Tcgen05Commit { bar, peers, .. } => once(&mut bar.base).chain(peers).collect(),
+            Self::ClcTryCancel { dst, bar, .. } => vec![&mut dst.base, &mut bar.base],
+            Self::Unpack { .. }
+            | Self::Pack { .. }
+            | Self::BarSync { .. }
+            | Self::ProxyFence
+            | Self::MbarInitFence
+            | Self::ClusterArrive
+            | Self::ClusterWait
+            | Self::CpAsyncCommit
+            | Self::CpAsyncWait { .. }
+            | Self::WgmmaFence
+            | Self::WgmmaCommit
+            | Self::WgmmaWait { .. }
+            | Self::SetMaxNReg { .. }
+            | Self::Tcgen05Relinquish { .. }
+            | Self::Tcgen05Fence { .. }
+            | Self::Tcgen05Wait { .. }
+            | Self::DependencyWait
+            | Self::LaunchDependents
+            | Self::NoUnroll
+            | Self::ClcIsCanceled { .. }
+            | Self::ClcFirstCtaid { .. }
+            | Self::Bra { .. }
+            | Self::Ret => Vec::new(),
+        }
+    }
+
     /// Whether this instruction only computes or moves values for the lane that runs it.
     pub const fn is_local(&self) -> bool {
         matches!(

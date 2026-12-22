@@ -166,16 +166,21 @@ pub(crate) struct Pipelines {
     used_words: Vec<bool>,
     /// Tensor-memory columns allocated, and the most that any launch held values in at once.
     tmem: (u32, u32),
-    /// Most batches in one trip of the launch being run.
-    pub(crate) longest_trip: usize,
     pub(crate) stores: StoreRuns,
-    /// The first break of each rule that a single event decides: where, and what it conflicts with.
-    broken: BTreeMap<OverlapRule, (usize, usize)>,
+    /// The first break of each rule that a single event decides: in which cluster, where, and what it conflicts with.
+    broken: BTreeMap<OverlapRule, (usize, usize, usize)>,
+    /// The cluster being run, by its place in the audit.
+    cluster: usize,
 }
 
 impl Pipelines {
     pub(crate) fn new(smem_bytes: u32) -> Self {
         Self { used_words: vec![false; smem_bytes as usize / 4], ..Self::default() }
+    }
+
+    /// One that saw nothing yet, for the same kernel.
+    pub(crate) fn apart(&self) -> Self {
+        Self::new(4 * self.used_words.len() as u32)
     }
 
     /// Whether some stage was loaded three times for one tile, or nothing is loaded. By then every stage was
@@ -202,12 +207,34 @@ impl Pipelines {
 
     /// `rule` broken by the statement at `at`, because of the one at `because`.
     pub(crate) fn note_break(&mut self, rule: OverlapRule, at: usize, because: usize) {
-        self.broken.entry(rule).or_insert((at, because));
+        self.broken.entry(rule).or_insert((self.cluster, at, because));
+    }
+
+    /// Notes what follows as done by the cluster in place `cluster` of the audit, no earlier than the last one.
+    pub(crate) fn start(&mut self, cluster: usize) {
+        self.cluster = cluster;
+    }
+
+    /// Adds what `other` saw of the same kernel. The result is the same in whichever order clusters are added up.
+    /// Returns what the sets of [`Self::stores`] that `other` numbered are here.
+    pub(crate) fn add(&mut self, other: Self) -> Vec<u32> {
+        other.rings.into_iter().for_each(|ring| self.merge(ring));
+        self.rings.sort_by(|a, b| a.closed_by.cmp(&b.closed_by));
+        self.stage_bytes = self.stage_bytes.max(other.stage_bytes);
+        self.note_tensor_memory(other.tmem.0, other.tmem.1);
+        for (used, other) in self.used_words.iter_mut().zip(other.used_words) {
+            *used |= other;
+        }
+        for (rule, found) in other.broken {
+            let first = self.broken.entry(rule).or_insert(found);
+            *first = found.min(*first);
+        }
+        self.stores.add(other.stores)
     }
 
     /// Adds the batches one issuer (a CTA's TMA loads, or a lane's copies) ran, in order. `issued_by` finds
     /// the statement of a completion. `waits` tells which loads the issuer cannot help seeing arrive before it
-    /// refills a stage: those up to the step whose stage was freed last.
+    /// refills a stage: those up to the step whose stage was freed last. The most batches in one trip.
     pub(crate) fn note_batches(
         &mut self,
         loops: &[Loop],
@@ -215,7 +242,8 @@ impl Pipelines {
         batches: &[Batch],
         waits: &OwnWaits,
         issued_by: impl Fn(Completion) -> usize,
-    ) {
+    ) -> usize {
+        let mut longest = 0;
         for members in rings_of(batches) {
             let ring: Vec<&Batch> = members.iter().map(|i| &batches[*i]).collect();
             let closed_by: BTreeSet<usize> = ring.iter().map(|b| b.closed_by).collect();
@@ -240,7 +268,7 @@ impl Pipelines {
             let mut trips = BTreeMap::new();
             let turn = |i: &usize| lap(loops, &closed_by, &batches[*i]);
             for trip in members.chunk_by(|a, b| turn(a) == turn(b)) {
-                self.longest_trip = self.longest_trip.max(trip.len());
+                longest = longest.max(trip.len());
                 note_trip(&mut trips, trip.len(), in_flight(trip, batches));
             }
             self.merge(Ring {
@@ -250,6 +278,7 @@ impl Pipelines {
                 closed_by,
             });
         }
+        longest
     }
 
     fn merge(&mut self, mut ring: Ring) {
@@ -296,7 +325,7 @@ impl Pipelines {
             let what = format!("one vector store covers those from `{}` to `{}`", text(first), text(last));
             found.insert(OverlapRule::CoalescedStores, what);
         }
-        for (rule, (at, because)) in &self.broken {
+        for (rule, (_, at, because)) in &self.broken {
             let (at, because) = (text(*at), text(*because));
             let what = match rule {
                 OverlapRule::NeededWaits => {
@@ -359,15 +388,37 @@ impl Pipelines {
     }
 }
 
+/// A set of tensor-memory columns.
+#[derive(Debug, Clone, Copy, Default)]
+struct ColumnSet([u64; 8]);
+
+impl ColumnSet {
+    const COLUMNS: usize = 8 * u64::BITS as usize;
+
+    const fn insert(&mut self, column: usize) {
+        self.0[column / 64] |= 1 << (column % 64);
+    }
+
+    const fn has(&self, column: usize) -> bool {
+        self.0[column / 64] >> (column % 64) & 1 == 1
+    }
+}
+
 /// Which tensor-memory columns of one CTA hold values that something still reads.
 ///
 /// Time advances at each restart: a product that starts over in columns rather than adding to them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Columns {
     /// Per restart, the columns whose accesses its issuer had all observed.
-    finished: Vec<BTreeSet<usize>>,
-    current: BTreeMap<usize, Held>,
+    finished: Vec<ColumnSet>,
+    current: Vec<Option<Held>>,
     past: Vec<(usize, Held)>,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self { finished: Vec::new(), current: vec![None; ColumnSet::COLUMNS], past: Vec::new() }
+    }
 }
 
 /// When a column got its value and when that was last used, both in restarts so far.
@@ -379,47 +430,56 @@ struct Held {
 
 impl Columns {
     pub(crate) fn in_use(&self) -> impl Iterator<Item = usize> + '_ {
-        self.current.keys().copied()
+        self.current.iter().enumerate().filter(|(_, held)| held.is_some()).map(|(column, _)| column)
     }
 
     pub(crate) fn used(&mut self, column: usize) {
         let now = self.finished.len();
-        self.current.entry(column).or_insert(Held { since: now, last_used: now }).last_used = now;
+        self.current[column].get_or_insert(Held { since: now, last_used: now }).last_used = now;
     }
 
-    pub(crate) fn restart(&mut self, columns: BTreeSet<usize>, finished: BTreeSet<usize>) {
+    pub(crate) fn restart(
+        &mut self,
+        columns: impl IntoIterator<Item = usize>,
+        finished: impl IntoIterator<Item = usize>,
+    ) {
         let now = self.finished.len();
         for column in columns {
-            let held = self.current.insert(column, Held { since: now, last_used: now });
+            let held = self.current[column].replace(Held { since: now, last_used: now });
             self.past.extend(held.filter(|held| held.since < now).map(|held| (column, held)));
         }
-        self.finished.push(finished);
+        let mut done = ColumnSet::default();
+        finished.into_iter().for_each(|column| done.insert(column));
+        self.finished.push(done);
     }
 
     /// The most columns that held a value at one restart, counting those it starts. A value lives while
     /// something still uses it, or while whoever restarts cannot know that the last use is over.
     pub(crate) fn most_live(&self) -> u32 {
-        let held = || self.past.iter().copied().chain(self.current.iter().map(|(c, h)| (*c, *h)));
-        let live_at = |now: usize| {
-            held()
-                .filter(|(column, held)| {
-                    held.since == now
-                        || held.since < now
-                            && (held.last_used > now || !self.finished[now].contains(column))
-                })
-                .map(|(column, _)| column)
-                .collect::<BTreeSet<_>>()
-                .len() as u32
-        };
-        (0..self.finished.len()).map(live_at).max().unwrap_or(0)
+        let current = self.current.iter().enumerate().filter_map(|(c, held)| held.map(|held| (c, held)));
+        let mut live = vec![ColumnSet::default(); self.finished.len()];
+        let mut first = vec![usize::MAX; ColumnSet::COLUMNS];
+        for (column, held) in self.past.iter().copied().chain(current) {
+            for at in live.iter_mut().take(held.last_used.max(held.since + 1)).skip(held.since) {
+                at.insert(column);
+            }
+            first[column] = first[column].min(held.since);
+        }
+        for (now, (live, finished)) in live.iter_mut().zip(&self.finished).enumerate() {
+            for (column, since) in first.iter().enumerate() {
+                if *since < now && !finished.has(column) {
+                    live.insert(column);
+                }
+            }
+        }
+        live.iter().map(|live| live.0.iter().map(|word| word.count_ones()).sum::<u32>()).max().unwrap_or(0)
     }
 }
 
-/// A scalar store to global memory by one lane.
-#[derive(Debug, Clone, Copy)]
+/// A scalar store to global memory, but for where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScalarStore {
     pub(crate) pc: usize,
-    pub(crate) at: u64,
     pub(crate) bytes: u32,
     /// Synchronizations of its warp so far.
     pub(crate) epoch: u32,
@@ -427,18 +487,120 @@ pub(crate) struct ScalarStore {
     pub(crate) step_of: (Option<usize>, u32),
 }
 
-/// One lane's scalar stores in a row, each where the last one ended and none past a synchronization.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LaneRun {
-    stores: Option<(ScalarStore, ScalarStore)>,
-    /// Statements that stored one after the other, until the run filled a vector.
-    pairs: BTreeSet<(usize, usize)>,
+/// Scalar stores in a row, each where the last one ended and none past a synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Run {
+    last: Option<ScalarStore>,
+    /// The statement that started it.
+    first: usize,
+    bytes: u64,
+    /// Statements that stored one after the other, until the run filled a vector: a set of [`Pairs`].
+    pairs: u32,
     filled: bool,
 }
 
-impl LaneRun {
-    pub(crate) fn end(&mut self) {
-        *self = Self::default();
+const LANES: usize = 32;
+
+/// The runs of a warp's lanes.
+#[derive(Debug, Clone)]
+pub(crate) struct LaneRuns {
+    /// Where each lane's last store ended.
+    ends: [u64; LANES],
+    /// Runs that are the same but for where, each with its lanes. Every lane is in one.
+    alike: Vec<(u32, Run)>,
+}
+
+impl Default for LaneRuns {
+    fn default() -> Self {
+        Self { ends: [0; LANES], alike: vec![(u32::MAX, Run::default())] }
+    }
+}
+
+impl LaneRuns {
+    /// Ends the runs of the lanes of `mask`.
+    pub(crate) fn end(&mut self, mask: u32) {
+        self.replace(mask, |_, lanes, next| next.push((lanes, Run::default())));
+    }
+
+    /// Gives the lanes of `mask` the runs `then` puts in place of each group of them.
+    fn replace(&mut self, mask: u32, mut then: impl FnMut(Run, u32, &mut Vec<(u32, Run)>)) {
+        let mut next = Vec::with_capacity(self.alike.len() + 1);
+        for (lanes, run) in std::mem::take(&mut self.alike) {
+            if lanes & !mask != 0 {
+                next.push((lanes & !mask, run));
+            }
+            if lanes & mask != 0 {
+                then(run, lanes & mask, &mut next);
+            }
+        }
+        for (lanes, run) in next {
+            match self.alike.iter_mut().find(|(_, known)| *known == run) {
+                Some((known, _)) => *known |= lanes,
+                None => self.alike.push((lanes, run)),
+            }
+        }
+    }
+}
+
+/// A pair of statements that stored one after the other.
+type Pair = (usize, usize);
+
+/// Sets of pairs, each by a number; 0 is the empty one.
+#[derive(Debug, Clone)]
+struct Pairs {
+    sets: Vec<BTreeSet<Pair>>,
+    /// The last set and pair asked for, and the set they make: a loop asks for the same ones every time.
+    last: (u32, Pair, u32),
+}
+
+impl Default for Pairs {
+    fn default() -> Self {
+        Self { sets: vec![BTreeSet::new()], last: (u32::MAX, (0, 0), 0) }
+    }
+}
+
+impl Pairs {
+    /// The set of `set` and `pair`.
+    fn with(&mut self, set: u32, pair: Pair) -> u32 {
+        if (self.last.0, self.last.1) != (set, pair) {
+            let mut more = self.sets[set as usize].clone();
+            more.insert(pair);
+            self.last = (set, pair, self.number(more));
+        }
+        self.last.2
+    }
+
+    fn number(&mut self, set: BTreeSet<Pair>) -> u32 {
+        let known = self.sets.iter().position(|known| *known == set);
+        known.unwrap_or_else(|| {
+            self.sets.push(set);
+            self.sets.len() - 1
+        }) as u32
+    }
+}
+
+/// What the scalar stores of one launch show.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LaunchStores {
+    /// Pairs of each run that filled 16 bytes, aligned or not, and the statement that started it.
+    filling: BTreeMap<u32, usize>,
+    /// Per statement that started a run: where it first did, whether it did anywhere else, and whether always
+    /// on 16 bytes.
+    starts: BTreeMap<usize, (u64, bool, bool)>,
+}
+
+impl LaunchStores {
+    /// Adds what other clusters of the launch showed, whose sets `sets` gives the numbers of here.
+    pub(crate) fn add(&mut self, other: Self, sets: &[u32]) {
+        for (set, first) in other.filling {
+            let known = self.filling.entry(sets[set as usize]).or_insert(first);
+            *known = first.min(*known);
+        }
+        for (pc, (at, elsewhere, all_aligned)) in other.starts {
+            let known = self.starts.entry(pc).or_insert((at, elsewhere, all_aligned));
+            known.1 |= elsewhere || known.0 != at;
+            known.2 &= all_aligned;
+        }
     }
 }
 
@@ -447,53 +609,83 @@ impl LaneRun {
 /// are not (a single row), and neither makes a vector.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StoreRuns {
+    pairs: Pairs,
     /// Statements that stored one after the other in one step of their loop, but not side by side.
-    apart: BTreeSet<(usize, usize)>,
+    apart: BTreeSet<Pair>,
     /// Pairs of each run that filled 16 bytes in a launch whose runs from that statement all start aligned,
     /// and the statement.
-    filled: BTreeMap<BTreeSet<(usize, usize)>, usize>,
-    /// The same for the launch being run, aligned or not.
-    filling: BTreeMap<BTreeSet<(usize, usize)>, usize>,
-    /// Per statement that started a run in this launch: where it first did, whether it did anywhere else,
-    /// and whether always on 16 bytes.
-    starts: BTreeMap<usize, (u64, bool, bool)>,
+    filled: BTreeMap<BTreeSet<Pair>, usize>,
 }
 
 impl StoreRuns {
-    pub(crate) fn store(&mut self, run: &mut LaneRun, next: ScalarStore) {
-        let follows = run.stores.filter(|(_, last)| last.epoch == next.epoch);
-        let first = match follows {
-            Some((first, last)) if last.at + u64::from(last.bytes) == next.at => {
-                if !run.filled {
-                    run.pairs.insert((last.pc, next.pc));
-                }
-                first
+    /// The lanes of `mask` store `next`, each at its place in `at`.
+    pub(crate) fn store(
+        &mut self,
+        launch: &mut LaunchStores,
+        runs: &mut LaneRuns,
+        mask: u32,
+        at: &[u64; LANES],
+        next: ScalarStore,
+    ) {
+        let mut beside = 0u32;
+        for (lane, (end, at)) in runs.ends.iter().zip(at).enumerate() {
+            beside |= u32::from(end == at) << lane;
+        }
+        let mut started = 0u32;
+        runs.replace(mask, |run, lanes, then| {
+            let follows = run.last.filter(|last| last.epoch == next.epoch);
+            let on = if follows.is_some() { lanes & beside } else { 0 };
+            if let Some(last) = follows.filter(|_| on != 0) {
+                let pairs = if run.filled { 0 } else { self.pairs.with(run.pairs, (last.pc, next.pc)) };
+                then.push((on, Run { last: Some(next), pairs, bytes: run.bytes + u64::from(next.bytes), ..run }));
             }
-            _ => {
-                if let Some((_, last)) = follows.filter(|(_, last)| last.step_of == next.step_of) {
+            if lanes & !on != 0 {
+                started |= lanes & !on;
+                if let Some(last) = follows.filter(|last| last.step_of == next.step_of) {
                     self.apart.insert((last.pc, next.pc));
                 }
-                let aligned = next.at.is_multiple_of(VECTOR_BYTES);
-                let (at, elsewhere, all_aligned) =
-                    self.starts.entry(next.pc).or_insert((next.at, false, true));
-                *elsewhere |= *at != next.at;
-                *all_aligned &= aligned;
-                run.end();
-                next
+                let bytes = next.bytes.into();
+                then.push((lanes & !on, Run { last: Some(next), first: next.pc, bytes, ..Run::default() }));
             }
-        };
-        run.stores = Some((first, next));
-        if !run.filled && next.at + u64::from(next.bytes) - first.at >= VECTOR_BYTES {
-            run.filled = true;
-            self.filling.insert(std::mem::take(&mut run.pairs), first.pc);
+            for (_, run) in then.iter_mut().filter(|(lanes, _)| lanes & mask != 0) {
+                if !run.filled && run.bytes >= VECTOR_BYTES {
+                    let known = launch.filling.entry(std::mem::take(&mut run.pairs)).or_insert(run.first);
+                    *known = run.first.min(*known);
+                    run.filled = true;
+                }
+            }
+        });
+        if started != 0 {
+            let first = at[started.trailing_zeros() as usize];
+            let (known, elsewhere, all_aligned) = launch.starts.entry(next.pc).or_insert((first, false, true));
+            for (_, at) in at.iter().enumerate().filter(|(lane, _)| started >> lane & 1 == 1) {
+                *elsewhere |= *at != *known;
+                *all_aligned &= at.is_multiple_of(VECTOR_BYTES);
+            }
+        }
+        for (lane, (end, at)) in runs.ends.iter_mut().zip(at).enumerate() {
+            *end = if mask >> lane & 1 == 1 { at.wrapping_add(next.bytes.into()) } else { *end };
         }
     }
 
-    /// Ends the launch being run.
-    pub(crate) fn end_launch(&mut self) {
-        let starts = std::mem::take(&mut self.starts);
-        let aligned = |first: &usize| matches!(starts.get(first), Some((_, true, true)));
-        self.filled.extend(std::mem::take(&mut self.filling).into_iter().filter(|(_, first)| aligned(first)));
+    /// Adds what `other` saw; what its sets are here, by their numbers there.
+    fn add(&mut self, other: Self) -> Vec<u32> {
+        self.apart.extend(other.apart);
+        for (pairs, first) in other.filled {
+            let known = self.filled.entry(pairs).or_insert(first);
+            *known = first.min(*known);
+        }
+        other.pairs.sets.into_iter().map(|set| self.pairs.number(set)).collect()
+    }
+
+    /// Takes over what a launch that ended showed.
+    pub(crate) fn end_launch(&mut self, launch: LaunchStores) {
+        for (pairs, first) in launch.filling {
+            if matches!(launch.starts.get(&first), Some((_, true, true))) {
+                let known = self.filled.entry(self.pairs.sets[pairs as usize].clone()).or_insert(first);
+                *known = first.min(*known);
+            }
+        }
     }
 
     /// The first and last statement of a run that a vector store could replace.
@@ -527,12 +719,25 @@ fn in_flight(trip: &[usize], issued: &[Batch]) -> usize {
     least
 }
 
-/// The innermost loop around `pc`, and the laps taken of the loops around that one.
-pub(crate) fn step_of(loops: &[Loop], laps: &[u32], pc: usize) -> (Option<usize>, u32) {
-    let around = |l: &usize| loops[*l].contains(pc);
-    let innermost = (0..loops.len()).filter(around).min_by_key(|l| loops[*l].last - loops[*l].first);
-    let outer = (0..loops.len()).filter(around).filter(|l| Some(*l) != innermost);
-    (innermost, outer.map(|l| laps[l]).sum())
+/// The loops around a statement: the innermost, and those around that one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Around {
+    innermost: Option<usize>,
+    outer: Vec<usize>,
+}
+
+impl Around {
+    pub(crate) fn new(loops: &[Loop], pc: usize) -> Self {
+        let around = |l: &usize| loops[*l].contains(pc);
+        let innermost = (0..loops.len()).filter(around).min_by_key(|l| loops[*l].last - loops[*l].first);
+        let outer = (0..loops.len()).filter(around).filter(|l| Some(*l) != innermost).collect();
+        Self { innermost, outer }
+    }
+
+    /// The innermost loop, and the laps taken of the others, of the `laps` taken of each loop.
+    pub(crate) fn step(&self, laps: &[u32]) -> (Option<usize>, u32) {
+        (self.innermost, self.outer.iter().map(|l| laps[*l]).sum())
+    }
 }
 
 /// Laps the issuer of `batch` had taken of the loops outside its ring's own. Those are the loops around
@@ -589,13 +794,15 @@ mod tests {
     fn coalesces(launches: &[&[&[Store]]]) -> bool {
         let mut runs = StoreRuns::default();
         for launch in launches {
+            let mut shown = LaunchStores::default();
             for lane in *launch {
-                let mut run = LaneRun::default();
+                let mut run = LaneRuns::default();
                 for &(pc, at, bytes, epoch) in *lane {
-                    runs.store(&mut run, ScalarStore { pc, at, bytes, epoch, step_of: (Some(0), 0) });
+                    let store = ScalarStore { pc, bytes, epoch, step_of: (Some(0), 0) };
+                    runs.store(&mut shown, &mut run, 1, &[at; LANES], store);
                 }
             }
-            runs.end_launch();
+            runs.end_launch(shown);
         }
         runs.vector().is_some()
     }

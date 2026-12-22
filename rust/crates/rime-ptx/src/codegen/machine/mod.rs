@@ -16,22 +16,35 @@
 //! `tcgen05.fence::after_thread_sync` made visible to tensor-memory instructions).
 //!
 //! Granularity: a release covers everything its warp did before it, not only the releasing lane.
+//!
+//! What makes it fast changes none of this: registers are kept once where lanes agree (`values`), memory
+//! once where words agree (`shadow`), and clusters that do the same run once (`followers`).
+
+mod followers;
+mod shadow;
+mod values;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::ops::{Index, IndexMut};
+use std::ops::Range;
+
+pub(crate) use followers::Run;
+use followers::{Followers, Reach};
+use shadow::{
+    Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
+    WHOLE, bits, parts,
+};
+use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Regs, Val, eval_val, lanes};
 
 use crate::codegen::inst::{
-    Access, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, Reg, ScalarOp, Scope, ShflMode,
+    Access as Role, Addr, Axis, Elem, Guard, Operand, PtxInst, PtxStmt, Reg, ScalarOp, Scope, ShflMode,
     Space, SpecialReg, Tcgen05Kind, WgmmaA,
 };
 use crate::codegen::ir::PtxType;
 use crate::codegen::pipeline::{
-    Batch, Columns, Completion, Knowledge, LaneRun, Loop, OverlapRule, OwnWaits, Pipelines, Queues,
-    ScalarStore, step_of,
+    Around, Batch, Columns, Completion, Knowledge, LaneRuns, LaunchStores, Loop, OverlapRule, OwnWaits,
+    Pipelines, Queues, ScalarStore,
 };
 
-const LANES: usize = 32;
-const ALL_LANES: u32 = u32::MAX;
 const GROUP_WARPS: usize = 4;
 /// Tensor memory columns of one CTA, each split between the 4 warps of a warpgroup.
 const TMEM_COLUMNS: u32 = 512;
@@ -49,226 +62,6 @@ const PARAM_SHIFT: u32 = 12;
 
 pub(crate) fn buffer_address(index: usize) -> u64 {
     (index as u64 + 1) << BUFFER_SHIFT
-}
-
-// ------------------------------------------------------------------------------------------------
-// Values
-// ------------------------------------------------------------------------------------------------
-
-/// A register or memory value: its bits, or the statement that made it unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Val {
-    /// The value; for an unknown one, the range its low 32 bits lie in (`high << 32 | low`), which
-    /// bounds the addresses that data-dependent indexing can reach.
-    bits: u64,
-    /// 0 when known, else 1 + the statement the unknown came from.
-    by: u32,
-}
-
-/// The range of an unknown 32-bit value nothing bounds.
-const ANYTHING: u64 = (u32::MAX as u64) << 32;
-/// `Val::by` of a value nothing ever wrote.
-const NOTHING: u32 = u32::MAX;
-
-impl Val {
-    const NEVER_WRITTEN: Self = Self { bits: ANYTHING, by: NOTHING };
-
-    const fn known(bits: u64) -> Self {
-        Self { bits, by: 0 }
-    }
-
-    const fn unknown(pc: usize) -> Self {
-        Self { bits: ANYTHING, by: pc as u32 + 1 }
-    }
-
-    /// An unknown value from the same source as `by`, within `low..=high`.
-    const fn within(low: u64, high: u64, by: u32) -> Self {
-        if high > u32::MAX as u64 {
-            return Self { bits: ANYTHING, by };
-        }
-        Self { bits: high << 32 | low, by }
-    }
-
-    const fn is_known(self) -> bool {
-        self.by == 0
-    }
-
-    /// The range of the low 32 bits.
-    const fn bounds(self) -> (u64, u64) {
-        let low = self.bits & 0xffff_ffff;
-        if self.is_known() { (low, low) } else { (low, self.bits >> 32) }
-    }
-}
-
-/// `op` on known operands; `None` where the result is only ever tensor data (narrow float
-/// conversions and hardware approximations), which the audit keeps unknown.
-fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
-    let [a, b, c] = s;
-    let (a32, b32, c32) = (a as u32, b as u32, c as u32);
-    let (fa, fb, fc) = (f32::from_bits(a32), f32::from_bits(b32), f32::from_bits(c32));
-    let f = |v: f32| u64::from(v.to_bits());
-    Some(match op {
-        ScalarOp::AbsF32 => f(fa.abs()),
-        ScalarOp::AddF32 => f(fa + fb),
-        ScalarOp::AddU32 => a32.wrapping_add(b32).into(),
-        ScalarOp::AddU64 => a.wrapping_add(b),
-        ScalarOp::AndB32 => (a32 & b32).into(),
-        ScalarOp::AndPred => a & b,
-        ScalarOp::CvtF32U32 => f(a32 as f32),
-        ScalarOp::CvtS32U32 | ScalarOp::CvtU32S32 | ScalarOp::CvtU32U64 => a32.into(),
-        ScalarOp::CvtU16U32 | ScalarOp::CvtU32U16 => a & 0xffff,
-        ScalarOp::CvtU64U32 => a32.into(),
-        ScalarOp::CvtaParamU64 | ScalarOp::CvtaGlobalU64 | ScalarOp::MovU64 => a,
-        ScalarOp::DivF32 => f(fa / fb),
-        ScalarOp::DivU32 => a32.checked_div(b32).unwrap_or(u32::MAX).into(),
-        ScalarOp::FmaF32 => f(fa.mul_add(fb, fc)),
-        ScalarOp::MadLoU32 => a32.wrapping_mul(b32).wrapping_add(c32).into(),
-        ScalarOp::MaxF32 => f(fa.max(fb)),
-        ScalarOp::MaxS32 => ((a32 as i32).max(b32 as i32) as u32).into(),
-        ScalarOp::MaxU32 => a32.max(b32).into(),
-        ScalarOp::MinF32 => f(fa.min(fb)),
-        ScalarOp::MinS32 => ((a32 as i32).min(b32 as i32) as u32).into(),
-        ScalarOp::MinU32 => a32.min(b32).into(),
-        ScalarOp::MovB16 | ScalarOp::MovU16 => a & 0xffff,
-        ScalarOp::MovB32 | ScalarOp::MovF32 | ScalarOp::MovS32 | ScalarOp::MovU32 => a32.into(),
-        ScalarOp::MovPred => a & 1,
-        ScalarOp::MulF32 | ScalarOp::MulRnF32 => f(fa * fb),
-        ScalarOp::MulLoU32 => a32.wrapping_mul(b32).into(),
-        ScalarOp::MulLoU64 => a.wrapping_mul(b),
-        ScalarOp::MulWideU32 => u64::from(a32) * u64::from(b32),
-        ScalarOp::NegF32 => f(-fa),
-        ScalarOp::NotPred => a ^ 1,
-        ScalarOp::OrB32 => (a32 | b32).into(),
-        ScalarOp::OrB64 => a | b,
-        ScalarOp::OrPred => a | b,
-        ScalarOp::PopcB32 => a32.count_ones().into(),
-        ScalarOp::RemU32 => a32.checked_rem(b32).unwrap_or(a32).into(),
-        ScalarOp::SelpF32 | ScalarOp::SelpU32 => (if c != 0 { a32 } else { b32 }).into(),
-        ScalarOp::SelpU16 => (if c != 0 { a } else { b }) & 0xffff,
-        ScalarOp::SetpEqF32 => (fa == fb).into(),
-        ScalarOp::SetpGeF32 => (fa >= fb).into(),
-        ScalarOp::SetpGtF32 => (fa > fb).into(),
-        ScalarOp::SetpLeF32 => (fa <= fb).into(),
-        ScalarOp::SetpLtF32 => (fa < fb).into(),
-        ScalarOp::SetpNanF32 => (fa.is_nan() || fb.is_nan()).into(),
-        ScalarOp::SetpEqS32 | ScalarOp::SetpEqU32 => (a32 == b32).into(),
-        ScalarOp::SetpGeS32 => (a32 as i32 >= b32 as i32).into(),
-        ScalarOp::SetpLtS32 => ((a32 as i32) < b32 as i32).into(),
-        ScalarOp::SetpGeU32 => (a32 >= b32).into(),
-        ScalarOp::SetpGtU32 => (a32 > b32).into(),
-        ScalarOp::SetpLeU32 => (a32 <= b32).into(),
-        ScalarOp::SetpLtU32 => (a32 < b32).into(),
-        ScalarOp::SetpNeU32 => (a32 != b32).into(),
-        ScalarOp::SetpEqU64 => (a == b).into(),
-        ScalarOp::ShlB32 => a32.checked_shl(b32).unwrap_or(0).into(),
-        ScalarOp::ShlB64 => a.checked_shl(b32).unwrap_or(0),
-        ScalarOp::ShrU32 => a32.checked_shr(b32).unwrap_or(0).into(),
-        ScalarOp::ShrU64 => a.checked_shr(b32).unwrap_or(0),
-        ScalarOp::SqrtF32 => f(fa.sqrt()),
-        ScalarOp::SubF32 => f(fa - fb),
-        ScalarOp::SubU32 => a32.wrapping_sub(b32).into(),
-        ScalarOp::SubU64 => a.wrapping_sub(b),
-        ScalarOp::XorB32 => (a32 ^ b32).into(),
-        ScalarOp::CvtF32Bf16
-        | ScalarOp::CvtF32F16
-        | ScalarOp::CvtBf16F32
-        | ScalarOp::CvtBf16x2F32
-        | ScalarOp::CvtF16F32
-        | ScalarOp::CvtF16x2E4m3x2
-        | ScalarOp::CvtF16x2F32
-        | ScalarOp::CvtE2m1x2F32
-        | ScalarOp::CvtE4m3x2F32
-        | ScalarOp::CvtE5m2x2F32
-        | ScalarOp::DivApproxF32
-        | ScalarOp::Ex2F32
-        | ScalarOp::Ex2FtzF32
-        | ScalarOp::Lg2F32
-        | ScalarOp::Lg2FtzF32
-        | ScalarOp::RcpF32
-        | ScalarOp::RcpFtzF32
-        | ScalarOp::RsqrtFtzF32
-        | ScalarOp::TanhF32 => return None,
-    })
-}
-
-/// `op` on values, some unknown: known where the known operands or the unknowns' ranges alone
-/// decide the result, else as tight a range as they give.
-fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Val {
-    let sources = &s[..arity];
-    let Some(by) = sources.iter().filter(|v| !v.is_known()).map(|v| v.by).max() else {
-        return match eval_scalar(op, s.map(|v| v.bits)) {
-            Some(bits) => Val::known(bits),
-            None => Val::unknown(pc),
-        };
-    };
-    let has = |bits: u64| sources.contains(&Val::known(bits));
-    let [a, b, c] = s;
-    let ((a0, a1), (b0, b1)) = (a.bounds(), b.bounds());
-    let within = |low, high| Val::within(low, high, by);
-    let decided = |always: bool, never: bool| match (always, never) {
-        (true, _) => Val::known(1),
-        (_, true) => Val::known(0),
-        _ => within(0, 1),
-    };
-    // Below 2^31 signed and unsigned order agree.
-    let signless = a1 < 1 << 31 && b1 < 1 << 31;
-    match op {
-        ScalarOp::AndB32 => {
-            let high = a1.min(b1);
-            if high == 0 { Val::known(0) } else { within(0, high) }
-        }
-        ScalarOp::AndPred | ScalarOp::MulLoU64 | ScalarOp::MulWideU32 if has(0) => Val::known(0),
-        ScalarOp::OrPred if has(1) => Val::known(1),
-        ScalarOp::OrB32 | ScalarOp::XorB32 => within(0, (a1.max(b1) + 1).next_power_of_two() - 1),
-        ScalarOp::AddU32 => within(a0 + b0, a1 + b1),
-        ScalarOp::SubU32 if a0 >= b1 => within(a0 - b1, a1 - b0),
-        ScalarOp::MulLoU32 if has(0) => Val::known(0),
-        ScalarOp::MulLoU32 => within(a0 * b0, a1 * b1),
-        ScalarOp::MadLoU32 => {
-            let (c0, c1) = c.bounds();
-            within((a0 * b0).saturating_add(c0), (a1 * b1).saturating_add(c1))
-        }
-        ScalarOp::ShlB32 if b1 < 32 => within(a0 << b0, a1 << b1),
-        ScalarOp::ShrU32 if b1 < 32 => within(a0 >> b1, a1 >> b0),
-        ScalarOp::DivU32 if b0 > 0 => within(a0 / b1, a1 / b0),
-        ScalarOp::RemU32 if b0 > 0 => within(0, a1.min(b1 - 1)),
-        ScalarOp::MinU32 => within(a0.min(b0), a1.min(b1)),
-        ScalarOp::MaxU32 => within(a0.max(b0), a1.max(b1)),
-        ScalarOp::MinS32 if signless => within(a0.min(b0), a1.min(b1)),
-        ScalarOp::MaxS32 if signless => within(a0.max(b0), a1.max(b1)),
-        // Clamping to a nonnegative bound removes every negative value.
-        ScalarOp::MaxS32 if b1 < 1 << 31 => within(b0, i32::MAX as u64),
-        ScalarOp::MaxS32 if a1 < 1 << 31 => within(a0, i32::MAX as u64),
-        ScalarOp::PopcB32 => within(0, 32),
-        ScalarOp::MovB32
-        | ScalarOp::MovF32
-        | ScalarOp::MovS32
-        | ScalarOp::MovU32
-        | ScalarOp::CvtS32U32
-        | ScalarOp::CvtU32S32
-        | ScalarOp::CvtU32U64
-        | ScalarOp::CvtU64U32 => within(a0, a1),
-        ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::CvtU16U32 | ScalarOp::CvtU32U16 => {
-            if a1 <= 0xffff { within(a0, a1) } else { within(0, 0xffff) }
-        }
-        ScalarOp::SelpF32 | ScalarOp::SelpU16 | ScalarOp::SelpU32 => {
-            match (c.is_known(), c.bits != 0) {
-                (true, true) => a,
-                (true, false) => b,
-                (false, _) if a.is_known() && a == b => a,
-                _ => within(a0.min(b0), a1.max(b1)),
-            }
-        }
-        ScalarOp::SetpEqU32 => decided(false, a1 < b0 || b1 < a0),
-        ScalarOp::SetpNeU32 => decided(a1 < b0 || b1 < a0, false),
-        ScalarOp::SetpLtU32 => decided(a1 < b0, a0 >= b1),
-        ScalarOp::SetpLeU32 => decided(a1 <= b0, a0 > b1),
-        ScalarOp::SetpGtU32 => decided(a0 > b1, a1 <= b0),
-        ScalarOp::SetpGeU32 => decided(a0 >= b1, a1 < b0),
-        ScalarOp::SetpLtS32 if signless => decided(a1 < b0, a0 >= b1),
-        ScalarOp::SetpGeS32 if signless => decided(a0 >= b1, a1 < b0),
-        _ => Val { bits: ANYTHING, by },
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -329,50 +122,13 @@ enum View {
     Tmem,
 }
 
-/// Which path an access takes to shared memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Proxy {
-    /// Loads, stores, `cp.async`, `ldmatrix`.
-    Generic,
-    /// TMA, `clusterlaunchcontrol` responses and `wgmma` operands, whose completion includes a fence
-    /// towards the generic proxy.
-    Async,
-    /// `tcgen05` operands: the async proxy without that implicit fence.
-    Tensor,
-}
-
-/// A completed access, or a ticket for one still in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Event {
-    comp: u32,
-    time: u32,
-    /// Warp epoch and lane, which order lanes of one warp.
-    epoch: u32,
-    lane: u8,
-    proxy: Proxy,
-    /// The statement that made the access.
-    pc: u32,
-}
-
-/// `Event::comp` of an access whose ticket is `Event::time`.
-const TICKET: u32 = u32::MAX;
-/// `Event::lane` of an access by several lanes: no single lane has observed all of it.
-const MANY_LANES: u8 = u8::MAX;
-
-/// An engine that runs the operations one warp (or warpgroup) issues to it in issue order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Queue {
-    /// Of `tcgen05` products, by their clock component.
-    Products(u32),
-    TensorMemory(u32),
-    Wgmma(u32),
-}
-
 /// An asynchronous operation: the events that each prove it finished, once something waits on it.
 #[derive(Debug, Clone, Default)]
 struct Ticket {
     queue: Option<Queue>,
-    done: Vec<Event>,
+    /// Each with the lanes whose accesses it proves finished. What one lane issued it also waits for, so such an
+    /// event is of whichever lane's access is asked about.
+    done: Vec<(u32, Event)>,
     /// Of a `cp.async` group: its completion in its warp's queue.
     copied: Option<Completion>,
 }
@@ -387,91 +143,20 @@ struct Agent {
     queue: Option<Queue>,
 }
 
-/// Accesses with the bytes each touched. Nearly always one, which is therefore held inline.
-#[derive(Debug, Clone, Default)]
-struct Accesses {
-    first: Option<(u8, Event)>,
-    rest: Vec<(u8, Event)>,
-}
-
-impl Accesses {
-    fn iter(&self) -> impl Iterator<Item = &(u8, Event)> {
-        self.first.iter().chain(&self.rest)
-    }
-
-    /// Those touching any of `bytes`.
-    fn to(&self, bytes: u8) -> impl Iterator<Item = Event> + '_ {
-        self.iter().filter(move |(b, _)| b & bytes != 0).map(|(_, event)| *event)
-    }
-
-    /// Adds an access, in place of an earlier one that whoever observes the new one observed too: the same
-    /// lane's, or one at the same time by another lane, which then stand for both. Another lane's from an
-    /// earlier epoch stays apart: this lane has observed it, but only that lane can fence it.
-    fn note(&mut self, bytes: u8, event: Event) {
-        for (seen_bytes, seen) in self.first.iter_mut().chain(&mut self.rest) {
-            let same_agent = seen.comp == event.comp
-                && seen.proxy == event.proxy
-                && (seen.comp != TICKET || seen.time == event.time);
-            let covered = *seen_bytes & !bytes == 0;
-            if same_agent && covered && seen.lane == event.lane {
-                (*seen_bytes, *seen) = (bytes, event);
-                return;
-            }
-            if same_agent && *seen_bytes == bytes && seen.epoch == event.epoch {
-                *seen = Event { lane: MANY_LANES, ..event };
-                return;
-            }
-        }
-        if self.first.is_none() {
-            self.first = Some((bytes, event));
-        } else {
-            self.rest.push((bytes, event));
-        }
-    }
-
-    fn forget(&mut self, bytes: u8) {
-        if let Some((seen, _)) = &mut self.first {
-            *seen &= !bytes;
-            if *seen == 0 {
-                self.first = None;
-            }
-        }
-        self.rest.retain_mut(|(seen, _)| {
-            *seen &= !bytes;
-            *seen != 0
-        });
-        if self.first.is_none() {
-            self.first = self.rest.pop();
-        }
-    }
-}
-
-/// The accesses to one memory word (or tensor-memory cell) that a later one must be ordered after.
-#[derive(Debug, Clone, Default)]
-struct Track {
-    writes: Accesses,
-    reads: Accesses,
-}
-
-impl Track {
-    fn note_write(&mut self, bytes: u8, write: Event) {
-        self.writes.forget(bytes);
-        self.reads.forget(bytes);
-        self.writes.note(bytes, write);
-    }
-
-    fn all(&self) -> impl Iterator<Item = Event> + '_ {
-        self.writes.iter().chain(self.reads.iter()).map(|(_, event)| *event)
-    }
-}
-
-/// Every byte of a word or cell.
-const WHOLE: u8 = 0xf;
-
 // ------------------------------------------------------------------------------------------------
 // Program
 // ------------------------------------------------------------------------------------------------
 
+/// What an operand that is no register stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Constant {
+    Bits(u64),
+    Special(SpecialReg),
+    /// The address of a `.param` or `.shared` symbol.
+    Symbol(String),
+}
+
+/// One instruction. Lowering names every operand: a constant is a register nothing writes.
 struct Op {
     guard: Option<Guard<u32>>,
     inst: PtxInst<u32>,
@@ -482,6 +167,16 @@ struct Op {
     uses: Vec<u32>,
     defs: Vec<u32>,
     stmt: usize,
+    /// Whether it concerns only the lanes that run it: it computes, loads, stores or branches.
+    plain: bool,
+    /// Of a scalar operation, its operands.
+    srcs: Vec<u32>,
+    /// Whether a run's [`Followers`] may differ in what it reads or writes.
+    differs: bool,
+    /// The operands, but for the guard, that all [`Followers`] have to agree on.
+    decides: Vec<u32>,
+    /// Of a store to global memory, the loops around it.
+    around: Around,
 }
 
 /// A kernel body with dense registers and resolved branch targets.
@@ -489,9 +184,74 @@ pub(crate) struct Program<'a> {
     stmts: &'a [PtxStmt],
     ops: Vec<Op>,
     loops: Vec<Loop>,
+    constants: Vec<(u32, Constant)>,
     /// Whether the threads that load operands also multiply them (`mma.sync`).
     shares_threads: bool,
+    /// Whether some product needs a `wgmma.fence` after its registers were written.
+    fences_registers: bool,
+    /// Whether some statement adds into global memory.
+    reduces: bool,
     n_regs: usize,
+}
+
+/// Numbers for registers and constants.
+#[derive(Default)]
+struct Names {
+    regs: HashMap<Reg, u32>,
+    constants: HashMap<Constant, u32>,
+    count: u32,
+}
+
+impl Names {
+    fn reg(&mut self, reg: &Reg) -> u32 {
+        if let Some(known) = self.regs.get(reg) {
+            return *known;
+        }
+        self.regs.insert(reg.clone(), self.count);
+        self.count += 1;
+        self.count - 1
+    }
+
+    fn constant(&mut self, constant: Constant) -> u32 {
+        let count = &mut self.count;
+        *self.constants.entry(constant).or_insert_with(|| {
+            *count += 1;
+            *count - 1
+        })
+    }
+}
+
+/// The register an operand became.
+fn reg_of(operand: &Operand<u32>) -> u32 {
+    match operand {
+        Operand::Reg(reg) => *reg,
+        Operand::Special(_) | Operand::Imm(_) | Operand::Symbol(_) => {
+            unreachable!("lowering names every operand")
+        }
+    }
+}
+
+/// The operands of `inst` whose values its [`Followers`] have to share: all but those that only say where in
+/// global memory it reads or writes, or what it computes.
+fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
+    let bases = |addrs: &[&Addr<u32>]| addrs.iter().map(|addr| reg_of(&addr.base)).collect();
+    match inst {
+        PtxInst::Scalar { .. }
+        | PtxInst::Load { space: Space::Global, .. }
+        | PtxInst::Store { space: Space::Global, .. }
+        | PtxInst::RedGlobalAddF32 { .. } => Vec::new(),
+        PtxInst::TmaLoad { dst, map, bar, .. } => {
+            let mut decide: Vec<u32> = bases(&[dst, bar]);
+            decide.push(*map);
+            decide
+        }
+        PtxInst::CpAsync { dst, src_bytes, .. } => {
+            let mut decide: Vec<u32> = bases(&[dst]);
+            decide.extend(src_bytes.iter().map(reg_of));
+            decide
+        }
+        _ => uses.to_vec(),
+    }
 }
 
 impl<'a> Program<'a> {
@@ -506,32 +266,44 @@ impl<'a> Program<'a> {
                 PtxStmt::Op { .. } => n_ops += 1,
             }
         }
-        let mut names = HashMap::<Reg, u32>::new();
-        let mut ops = Vec::with_capacity(n_ops);
+        let mut names = Names::default();
+        let mut ops: Vec<Op> = Vec::with_capacity(n_ops);
         let mut loops = Vec::new();
         for (index, stmt) in stmts.iter().enumerate() {
             let PtxStmt::Op { guard, inst } = stmt else {
                 continue;
             };
-            let mut index_of = |reg: &Reg| {
-                let next = names.len() as u32;
-                *names.entry(reg.clone()).or_insert(next)
-            };
             let (mut uses, mut defs) = (Vec::new(), Vec::new());
-            let guard = guard.as_ref().map(|g| {
-                let pred = index_of(&g.pred);
-                uses.push(pred);
-                Guard { pred, negated: g.negated }
-            });
-            let inst = inst.map_regs(&mut |access, reg| {
-                let reg = index_of(reg);
-                match access {
-                    Access::Def => defs.push(reg),
-                    Access::Use => uses.push(reg),
+            let mut inst = inst.map_regs(&mut |role, reg| {
+                let reg = names.reg(reg);
+                match role {
+                    Role::Def => defs.push(reg),
+                    Role::Use => uses.push(reg),
                     // An accumulator is ordered by the queue that owns it.
-                    Access::Update => {}
+                    Role::Update => {}
                 }
                 reg
+            });
+            for operand in inst.operands_mut() {
+                let constant = match operand {
+                    Operand::Reg(_) => continue,
+                    Operand::Special(reg) => Constant::Special(*reg),
+                    Operand::Imm(imm) => Constant::Bits(imm.bits()),
+                    Operand::Symbol(name) => Constant::Symbol(name.clone()),
+                };
+                let reg = names.constant(constant);
+                uses.push(reg);
+                *operand = Operand::Reg(reg);
+            }
+            let srcs = match &inst {
+                PtxInst::Scalar { srcs, .. } => srcs.iter().map(reg_of).collect(),
+                _ => Vec::new(),
+            };
+            let decides = deciding(&inst, &uses);
+            let guard = guard.as_ref().map(|g| {
+                let pred = names.reg(&g.pred);
+                uses.push(pred);
+                Guard { pred, negated: g.negated }
             });
             let target = match &inst {
                 PtxInst::Bra { target } => *labels
@@ -544,10 +316,64 @@ impl<'a> Program<'a> {
                 loops.push(Loop { first: target, last: pc });
                 loops.len() - 1
             });
-            ops.push(Op { guard, inst, target, repeats, uses, defs, stmt: index });
+            let plain = inst.is_local() || matches!(inst, PtxInst::Bra { .. } | PtxInst::NoUnroll);
+            let (differs, around) = (false, Around::default());
+            ops.push(Op {
+                guard, inst, target, repeats, uses, defs, stmt: index, plain, srcs, differs, decides, around,
+            });
         }
-        let shares_threads = ops.iter().any(|op| matches!(op.inst, PtxInst::MmaSync { .. }));
-        Ok(Self { stmts, n_regs: names.len(), ops, loops, shares_threads })
+        for (pc, op) in ops.iter_mut().enumerate() {
+            if let PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobalAddF32 { .. } = op.inst {
+                op.around = Around::new(&loops, pc);
+            }
+        }
+        let uses = |want: fn(&PtxInst<u32>) -> bool| ops.iter().any(|op| want(&op.inst));
+        let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
+        let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
+        let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobalAddF32 { .. }));
+        let n_regs = names.count as usize;
+        let constants = names.constants.into_iter().map(|(constant, reg)| (reg, constant)).collect();
+        let mut program = Self { stmts, ops, loops, constants, shares_threads, fences_registers, reduces, n_regs };
+        program.find_differences();
+        Ok(program)
+    }
+
+    /// Finds the instructions whose registers may differ between clusters or launches: those that a CTA's
+    /// place, the grid, a parameter or an integer operand can reach.
+    fn find_differences(&mut self) {
+        let mut may = vec![false; self.n_regs];
+        for (reg, constant) in &self.constants {
+            may[*reg as usize] =
+                matches!(constant, Constant::Special(SpecialReg::Ctaid(_) | SpecialReg::Nctaid(_)));
+        }
+        let any = |may: &[bool], regs: &[u32]| regs.iter().any(|reg| may[*reg as usize]);
+        loop {
+            let mut grew = false;
+            for op in &self.ops {
+                let spreads = match &op.inst {
+                    PtxInst::Scalar { .. } => any(&may, &op.srcs),
+                    PtxInst::Load { space: Space::Param, .. } => true,
+                    PtxInst::Load { space: Space::Global, ty, .. } => !is_tensor(*ty),
+                    _ => false,
+                };
+                for reg in op.defs.iter().filter(|_| spreads) {
+                    grew |= !std::mem::replace(&mut may[*reg as usize], true);
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for op in &mut self.ops {
+            let global = matches!(
+                op.inst,
+                PtxInst::Load { space: Space::Global, .. }
+                    | PtxInst::Store { space: Space::Global, .. }
+                    | PtxInst::RedGlobalAddF32 { .. }
+                    | PtxInst::CpAsync { .. }
+            );
+            op.differs = global || any(&may, &op.uses) || any(&may, &op.defs);
+        }
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of
@@ -654,19 +480,94 @@ pub(crate) struct Launch {
     pub(crate) pending_tiles: Vec<[u32; 3]>,
 }
 
+impl Launch {
+    /// The buffer and byte offset of `bytes` at `at`, where they are inside one.
+    fn place(&self, at: u64, bytes: u32) -> Option<(usize, usize)> {
+        let offset = at & ((1 << BUFFER_SHIFT) - 1);
+        let index = usize::try_from((at >> BUFFER_SHIFT).checked_sub(1)?).ok()?;
+        let buffer = self.buffers.get(index)?;
+        (offset + u64::from(bytes) <= buffer.bytes).then_some((index, offset as usize))
+    }
+
+    /// The `i`th integer of those `bytes` wide from `at`; `None` where the buffer holds tensor data.
+    fn word(&self, at: u64, i: usize, bytes: u32) -> Option<u32> {
+        let (buffer, offset) = self.place(at, 0)?;
+        let buffer = &self.buffers[buffer];
+        let element = (offset + i * bytes as usize) / buffer.word_bytes as usize;
+        buffer.words.as_ref()?.get(element).copied()
+    }
+}
+
+/// A set of a buffer's bytes.
+#[derive(Debug, Clone, Default)]
+struct Bytes {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bytes {
+    fn none_of(len: usize) -> Self {
+        Self { words: vec![0; len.div_ceil(64)], len }
+    }
+
+    fn insert(&mut self, span: Range<usize>) {
+        let mut at = span.start;
+        while at < span.end {
+            let bit = at % 64;
+            let count = (64 - bit).min(span.end - at);
+            self.words[at / 64] |= (u64::MAX >> (64 - count)) << bit;
+            at += count;
+        }
+    }
+
+    /// Inserts the `bytes` from each address that a lane of `mask` has in `at`, all in this buffer.
+    fn insert_lanes(&mut self, mask: u32, at: &[u64; LANES], bytes: u32) {
+        let mut span = 0..0;
+        for lane in lanes(mask) {
+            let offset = (at[lane] & ((1 << BUFFER_SHIFT) - 1)) as usize;
+            if offset != span.end {
+                self.insert(std::mem::replace(&mut span, offset..offset));
+            }
+            span.end = offset + bytes as usize;
+        }
+        self.insert(span);
+    }
+
+    fn has(&self, at: usize) -> bool {
+        self.words[at / 64] >> (at % 64) & 1 == 1
+    }
+
+    fn first_missing(&self) -> Option<usize> {
+        let word = self.words.iter().position(|word| *word != u64::MAX)?;
+        let at = word * 64 + self.words[word].trailing_ones() as usize;
+        (at < self.len).then_some(at)
+    }
+}
+
 /// What a set of launches exercised.
 #[derive(Debug, Clone)]
 pub(crate) struct Coverage {
     /// Per program index, whether some lane executed it.
     pub(crate) executed: Vec<bool>,
-    /// Most phases any barrier completed.
+    /// Most phases any barrier completed in the last launch.
     pub(crate) phases: u32,
-    /// Bytes written per buffer, for the launch being run.
-    pub(crate) written: Vec<Vec<bool>>,
-    /// A store happened only for data-dependent lanes, so `written` is a lower bound.
-    pub(crate) conditional_store: bool,
+    /// Most batches in one trip of the last launch.
+    pub(crate) longest_trip: usize,
     /// How all launches overlapped their asynchronous work.
     pub(crate) pipelines: Pipelines,
+    /// The launches being run.
+    launches: Vec<LaunchCoverage>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LaunchCoverage {
+    phases: u32,
+    longest_trip: usize,
+    /// Bytes written per buffer.
+    written: Vec<Bytes>,
+    /// A store happened only for data-dependent lanes, so `written` is a lower bound.
+    conditional_store: bool,
+    stores: LaunchStores,
 }
 
 impl Coverage {
@@ -674,21 +575,87 @@ impl Coverage {
         Self {
             executed: vec![false; program.len()],
             phases: 0,
-            written: Vec::new(),
-            conditional_store: false,
+            longest_trip: 0,
             pipelines: Pipelines::new(smem_bytes),
+            launches: Vec::new(),
         }
     }
 
-    pub(crate) fn begin(&mut self, launch: &Launch) {
-        self.phases = 0;
-        self.pipelines.longest_trip = 0;
-        self.conditional_store = false;
-        self.written = launch
-            .buffers
-            .iter()
-            .map(|b| vec![false; if b.writable { b.bytes as usize } else { 0 }])
+    /// Starts `launches`, whose clusters may run in any order from here on.
+    pub(crate) fn begin<'l>(&mut self, launches: impl IntoIterator<Item = &'l Launch>) {
+        let written = |launch: &Launch| {
+            let bytes = |b: &Buffer| Bytes::none_of(if b.writable { b.bytes as usize } else { 0 });
+            launch.buffers.iter().map(bytes).collect()
+        };
+        let launches = launches.into_iter();
+        self.launches = launches
+            .map(|launch| LaunchCoverage { written: written(launch), ..LaunchCoverage::default() })
             .collect();
+    }
+
+    /// One to note other clusters of the same launches in, at the same time.
+    pub(crate) fn apart(&self) -> Self {
+        let written = |launch: &LaunchCoverage| -> Vec<Bytes> {
+            launch.written.iter().map(|bytes| Bytes::none_of(bytes.len)).collect()
+        };
+        let launches = self.launches.iter();
+        Self {
+            executed: vec![false; self.executed.len()],
+            phases: 0,
+            longest_trip: 0,
+            pipelines: self.pipelines.apart(),
+            launches: launches.map(|l| LaunchCoverage { written: written(l), ..LaunchCoverage::default() }).collect(),
+        }
+    }
+
+    /// Adds what `other` saw, which [`Self::apart`] made.
+    pub(crate) fn add(&mut self, other: Self) {
+        self.executed.iter_mut().zip(other.executed).for_each(|(ran, other)| *ran |= other);
+        let sets = self.pipelines.add(other.pipelines);
+        for (launch, other) in self.launches.iter_mut().zip(other.launches) {
+            launch.phases = launch.phases.max(other.phases);
+            launch.longest_trip = launch.longest_trip.max(other.longest_trip);
+            launch.conditional_store |= other.conditional_store;
+            for (written, other) in launch.written.iter_mut().zip(other.written) {
+                written.words.iter_mut().zip(other.words).for_each(|(words, other)| *words |= other);
+            }
+            launch.stores.add(other.stores, &sets);
+        }
+    }
+
+    /// Ends the launch `index` of those begun, all of whose clusters ran.
+    pub(crate) fn end(&mut self, index: usize) {
+        let launch = &mut self.launches[index];
+        (self.phases, self.longest_trip) = (launch.phases, launch.longest_trip);
+        self.pipelines.stores.end_launch(std::mem::take(&mut launch.stores));
+    }
+
+    /// The first byte of `buffer` that nothing in launch `index` wrote, unless what it wrote depends on data.
+    pub(crate) fn unwritten(&self, index: usize, buffer: usize) -> Option<usize> {
+        let launch = &self.launches[index];
+        launch.written[buffer].first_missing().filter(|_| !launch.conditional_store)
+    }
+
+    /// The lanes of `mask` wrote `bytes` each at `at` in `buffer` of launch `index`.
+    fn mark(&mut self, index: usize, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32) {
+        self.launches[index].written[buffer].insert_lanes(mask, at, bytes);
+    }
+
+    /// The lanes of `mask` store at `at` in launch `index`: `store`, if a vector could have held more of it.
+    fn note_store(
+        &mut self,
+        index: usize,
+        runs: &mut LaneRuns,
+        mask: u32,
+        at: &[u64; LANES],
+        store: Option<ScalarStore>,
+    ) {
+        match store {
+            Some(store) => {
+                self.pipelines.stores.store(&mut self.launches[index].stores, runs, mask, at, store);
+            }
+            None => runs.end(mask),
+        }
     }
 }
 
@@ -717,16 +684,12 @@ struct Busy {
     unreadable: bool,
 }
 
-/// One register across the warp. Loop counters, shared addresses and tensor data are the same in every
-/// lane, so they are kept, and computed, once.
-#[derive(Debug, Clone)]
-enum Lanes {
-    Same(Val),
-    Each(Box<[Val; LANES]>),
-}
+/// Accesses remembered by [`Machine::access`].
+const RECENT: usize = 64;
 
 struct Warp {
-    regs: Vec<Lanes>,
+    regs: Regs,
+    /// Of the lanes that do not run right now: those that do are at [`Machine::pc`].
     pc: [u32; LANES],
     live: u32,
     parked: u32,
@@ -741,9 +704,11 @@ struct Warp {
     /// Per lane, the time of its last `fence.proxy.async`.
     fenced: [u32; LANES],
     steps: u64,
-    busy: HashMap<u32, Busy>,
-    /// Step of each register's last write by an ordinary instruction, and of the last
-    /// `wgmma.fence`.
+    /// Per register, and how many there are.
+    busy: Vec<Option<Busy>>,
+    n_busy: usize,
+    /// Step of each register's last write by an ordinary instruction, where a `wgmma.fence` has to follow it,
+    /// and of the last such fence.
     last_def: Vec<u64>,
     wgmma_fence: Option<u64>,
     copies_open: [Option<u32>; LANES],
@@ -777,7 +742,12 @@ struct Warp {
     fills: BTreeMap<usize, Fills>,
     /// The first global store since the last load from tensor memory; `None` before any store.
     drained: Option<Drained>,
-    store_runs: [LaneRun; LANES],
+    store_runs: LaneRuns,
+    /// Per page of shared memory, one more than its version when all of it was written and all lanes had seen that:
+    /// they have for as long as nothing writes there.
+    open: Vec<u32>,
+    /// The access last made by some statements, with the statement, time and epoch.
+    recent: [(u32, u32, u32, Option<Access>); RECENT],
 }
 
 /// Products of one warp that one `tcgen05.commit` will cover.
@@ -813,9 +783,9 @@ struct Fills {
 }
 
 impl Warp {
-    fn new(n_regs: usize, n_loops: usize) -> Self {
+    fn new(program: &Program<'_>) -> Self {
         Self {
-            regs: vec![Lanes::Same(Val::NEVER_WRITTEN); n_regs],
+            regs: Regs::new(program.n_regs),
             pc: [0; LANES],
             live: ALL_LANES,
             parked: 0,
@@ -826,8 +796,9 @@ impl Warp {
             epoch: 1,
             fenced: [0; LANES],
             steps: 0,
-            busy: HashMap::new(),
-            last_def: vec![0; n_regs],
+            busy: vec![None; program.n_regs],
+            n_busy: 0,
+            last_def: vec![0; if program.fences_registers { program.n_regs } else { 0 }],
             wgmma_fence: None,
             copies_open: [None; LANES],
             copies: vec![VecDeque::new(); LANES],
@@ -841,7 +812,7 @@ impl Warp {
             cluster_arrivals: 0,
             polled: [(usize::MAX, 0); LANES],
             past: Vec::new(),
-            laps: vec![0; n_loops],
+            laps: vec![0; program.loops.len()],
             product_needs: Vec::new(),
             load_needs: Vec::new(),
             informed: Vec::new(),
@@ -851,75 +822,9 @@ impl Warp {
             copies_of_lane_0: Stages::default(),
             fills: BTreeMap::new(),
             drained: None,
-            store_runs: std::array::from_fn(|_| LaneRun::default()),
-        }
-    }
-
-    fn get(&self, reg: u32, lane: usize) -> Val {
-        match &self.regs[reg as usize] {
-            Lanes::Same(val) => *val,
-            Lanes::Each(vals) => vals[lane],
-        }
-    }
-
-    /// The value every lane holds, where they agree.
-    fn same(&self, reg: u32) -> Option<Val> {
-        match &self.regs[reg as usize] {
-            Lanes::Same(val) => Some(*val),
-            Lanes::Each(_) => None,
-        }
-    }
-
-    fn set(&mut self, reg: u32, lane: usize, val: Val) {
-        let slot = &mut self.regs[reg as usize];
-        match slot {
-            Lanes::Same(old) if *old == val => {}
-            Lanes::Same(old) => {
-                let mut vals = Box::new([*old; LANES]);
-                vals[lane] = val;
-                *slot = Lanes::Each(vals);
-            }
-            Lanes::Each(vals) => vals[lane] = val,
-        }
-    }
-
-    /// Writes `val` in the lanes of `mask`.
-    fn fill(&mut self, reg: u32, mask: u32, val: Val) {
-        if mask == ALL_LANES {
-            self.regs[reg as usize] = Lanes::Same(val);
-        } else {
-            for lane in lanes(mask) {
-                self.set(reg, lane, val);
-            }
-        }
-    }
-
-    /// Notices that every lane ended up with the same value.
-    fn settle(&mut self, reg: u32) {
-        if let Lanes::Each(vals) = &self.regs[reg as usize]
-            && vals.iter().all(|val| *val == vals[0])
-        {
-            self.regs[reg as usize] = Lanes::Same(vals[0]);
-        }
-    }
-
-    /// Whether the lanes of `mask`, some of which skipped an instruction, are together again.
-    fn rejoined(&self, mask: u32) -> Moved {
-        let first = self.pc[mask.trailing_zeros() as usize % LANES];
-        if lanes(mask).all(|lane| self.pc[lane] == first) { Moved::Together } else { Moved::Apart }
-    }
-
-    /// Writes each lane of `mask` its own value.
-    fn write(&mut self, reg: u32, mask: u32, vals: &[Val; LANES]) {
-        let first = vals[mask.trailing_zeros() as usize % LANES];
-        if lanes(mask).all(|lane| vals[lane] == first) {
-            self.fill(reg, mask, first);
-        } else if let (Lanes::Each(old), ALL_LANES) = (&mut self.regs[reg as usize], mask) {
-            **old = *vals;
-        } else {
-            for lane in lanes(mask) {
-                self.set(reg, lane, vals[lane]);
-            }
+            store_runs: LaneRuns::default(),
+            open: Vec::new(),
+            recent: [(0, 0, 0, None); RECENT],
         }
     }
 
@@ -953,9 +858,32 @@ impl Warp {
 
     /// Lanes standing at `pc`.
     fn lanes_at(&self, pc: usize) -> u32 {
-        lanes(self.live)
-            .filter(|&l| self.pc[l] == pc as u32)
-            .fold(0, |m, l| m | 1 << l)
+        lanes(self.live).filter(|&l| self.pc[l] == pc as u32).fold(0, |m, l| m | 1 << l)
+    }
+
+    /// Notes that an ordinary instruction wrote `regs`.
+    fn define(&mut self, regs: &[u32]) {
+        if !self.last_def.is_empty() {
+            for &reg in regs {
+                self.last_def[reg as usize] = self.steps;
+            }
+        }
+    }
+
+    /// Keeps `reg` for the operation of `ticket`.
+    fn occupy(&mut self, reg: u32, busy: Busy) {
+        self.n_busy += usize::from(self.busy[reg as usize].replace(busy).is_none());
+    }
+
+    /// Frees the registers the operation of `ticket` used.
+    fn free(&mut self, ticket: u32) {
+        if self.n_busy == 0 {
+            return;
+        }
+        for busy in self.busy.iter_mut().filter(|busy| busy.is_some_and(|busy| busy.ticket == ticket)) {
+            *busy = None;
+            self.n_busy -= 1;
+        }
     }
 
     /// Updates what the lanes of `mask` have observed.
@@ -984,7 +912,7 @@ impl Warp {
 
     /// Ends the warp's current time, keeping what it knew.
     fn close_time(&mut self) {
-        self.past.push(self.observed(ALL_LANES).sync);
+        self.past.push(self.known(ALL_LANES));
         self.now += 1;
     }
 
@@ -1008,6 +936,15 @@ impl Warp {
         }
         clock
     }
+
+    /// [`Self::observed`], of the synchronization alone.
+    fn known(&self, mask: u32) -> Knowledge {
+        let mut known = self.clock.sync.clone();
+        for (_, partial) in self.partial.iter().filter(|(lanes, _)| lanes & mask != 0) {
+            join(&mut known, &partial.sync);
+        }
+        known
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1030,102 +967,37 @@ struct Barrier {
     expected_by: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
-struct Word {
-    val: Val,
-    /// Bytes something wrote.
-    written: u8,
-    /// The mbarrier this word belongs to.
-    barrier: Option<u32>,
-    /// How its last writes may overlap each other: see [`Overlap`].
-    overlap: Option<Overlap>,
-    track: Track,
-}
-
-impl Word {
-    const fn untouched() -> Self {
-        const NONE: Accesses = Accesses { first: None, rest: Vec::new() };
-        Self {
-            val: Val::NEVER_WRITTEN,
-            written: 0,
-            barrier: None,
-            overlap: None,
-            track: Track { writes: NONE, reads: NONE },
-        }
-    }
-}
-
-/// Writes to one word that do not race with each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Overlap {
-    Atomic,
-    /// Stores of one statement at addresses tensor data decides: the audit cannot tell their
-    /// targets apart, so it does not judge them against each other.
-    Scatter(usize),
-}
-
-/// The shared memory of one CTA, holding only the pages something wrote: a CTA without work costs
-/// nothing.
-struct Memory {
-    pages: Vec<Option<Box<[Word]>>>,
-}
-
-const PAGE_WORDS: usize = 256;
-
-impl Memory {
-    fn new(bytes: u32) -> Self {
-        let pages = (bytes as usize).div_ceil(4 * PAGE_WORDS);
-        Self { pages: (0..pages).map(|_| None).collect() }
-    }
-
-    /// Words of the pages something wrote, with their indices.
-    fn iter(&self) -> impl Iterator<Item = (usize, &Word)> {
-        self.pages.iter().enumerate().flat_map(|(page, words)| {
-            let words = words.iter().flat_map(|words| words.iter());
-            words.enumerate().map(move |(i, word)| (page * PAGE_WORDS + i, word))
-        })
-    }
-}
-
-impl Index<usize> for Memory {
-    type Output = Word;
-
-    fn index(&self, word: usize) -> &Word {
-        static UNTOUCHED: Word = Word::untouched();
-        match &self.pages[word / PAGE_WORDS] {
-            Some(words) => &words[word % PAGE_WORDS],
-            None => &UNTOUCHED,
-        }
-    }
-}
-
-impl IndexMut<usize> for Memory {
-    fn index_mut(&mut self, word: usize) -> &mut Word {
-        let page = self.pages[word / PAGE_WORDS]
-            .get_or_insert_with(|| (0..PAGE_WORDS).map(|_| Word::untouched()).collect());
-        &mut page[word % PAGE_WORDS]
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct Cell {
-    written: bool,
-    track: Track,
-}
-
 struct Tmem {
     base: u32,
     columns: u32,
     freed: bool,
 }
 
+/// Tensor-memory cells: `columns`, in the rows of the warps `slots`. A cell is one column of one warp, and
+/// the cells of a warp lie side by side in its [`Shadow`].
+#[derive(Debug, Clone)]
+struct Cells {
+    columns: Range<usize>,
+    slots: Range<usize>,
+}
+
+impl Cells {
+    /// The cells of each warp, touched by whoever issues operations on them.
+    fn parts(&self) -> impl Iterator<Item = Part> {
+        self.slots.clone().flat_map(|slot| {
+            let first = slot * TMEM_COLUMNS as usize;
+            parts(first + self.columns.start..first + self.columns.end, WHOLE, MANY_LANES)
+        })
+    }
+}
+
 struct Cta {
     id: [u32; 3],
     warps: Vec<Warp>,
-    smem: Memory,
+    smem: Shadow,
     barriers: BTreeMap<u32, usize>,
     tmem: Option<Tmem>,
-    cells: Vec<Cell>,
+    cells: Shadow,
     holds_alloc_permit: bool,
     /// Which tensor-memory columns hold live values.
     columns: Columns,
@@ -1135,14 +1007,27 @@ struct Cta {
     copied: HashMap<(usize, u32), u32>,
 }
 
+/// The shared addresses some lanes name, all known.
+struct Places {
+    at: [u32; LANES],
+    /// Whether they are all the same.
+    one: bool,
+}
+
 /// One cluster running one launch.
 pub(crate) struct Machine<'a> {
     program: &'a Program<'a>,
     launch: &'a Launch,
+    /// The launch's place in `coverage`.
+    index: usize,
     coverage: &'a mut Coverage,
+    followers: Followers<'a>,
     ctas: Vec<Cta>,
     barriers: Vec<Barrier>,
     tickets: Vec<Ticket>,
+    events: Events,
+    /// Symbols the kernel names without declaring them, by the register that stands for each.
+    undeclared: Vec<(u32, String)>,
     /// Joined clocks of each cluster-barrier phase.
     cluster_phases: Vec<Clock>,
     pending_tiles: VecDeque<[u32; 3]>,
@@ -1153,21 +1038,14 @@ pub(crate) struct Machine<'a> {
     queues: Queues,
     /// Barrier phases completed so far, over all barriers.
     completions: u64,
+    /// Most phases one barrier completed.
+    phases: u32,
+    /// Whether a store happened only for data-dependent lanes.
+    conditional_store: bool,
+    /// Per result that has to be zeroed before anything is added to it, what this cluster wrote of it.
+    unzeroed: Vec<Option<Bytes>>,
     /// The statement being executed.
     pc: u32,
-}
-
-fn lanes(mask: u32) -> impl Iterator<Item = usize> {
-    (0..LANES).filter(move |l| mask >> l & 1 == 1)
-}
-
-/// Where one step left its lanes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Moved {
-    No,
-    /// All at the same next instruction.
-    Together,
-    Apart,
 }
 
 /// How an executed instruction leaves its lanes.
@@ -1178,16 +1056,25 @@ enum Next {
     Moved,
 }
 
+/// Where a plain instruction leaves its lanes.
+enum Went {
+    To(usize),
+    /// Not all at one place: [`Warp::pc`] has them.
+    Apart,
+}
+
 type Step<T> = Result<T, String>;
 
 impl<'a> Machine<'a> {
-    /// Runs the cluster whose first CTA is `origin` to completion.
+    /// Runs the cluster `lead` to completion, and with it all of `others` that do what it does: the first 64
+    /// are considered. Which of those did, a bit each; the rest are still to be run.
     pub(crate) fn run(
         program: &'a Program<'a>,
-        launch: &'a Launch,
-        origin: [u32; 3],
+        lead: Run<'a>,
+        others: &[Run<'a>],
         coverage: &'a mut Coverage,
-    ) -> Step<()> {
+    ) -> Step<u64> {
+        let launch = lead.launch;
         let threads: u32 = launch.block.iter().product();
         if !threads.is_multiple_of(LANES as u32) {
             return Err(format!("block of {threads} threads is not a whole number of warps"));
@@ -1198,12 +1085,12 @@ impl<'a> Machine<'a> {
             for y in 0..launch.cluster[1] {
                 for x in 0..launch.cluster[0] {
                     ctas.push(Cta {
-                        id: [origin[0] + x, origin[1] + y, origin[2] + z],
-                        warps: (0..warps).map(|_| Warp::new(program.n_regs, program.loops.len())).collect(),
-                        smem: Memory::new(launch.smem_bytes),
+                        id: [lead.origin[0] + x, lead.origin[1] + y, lead.origin[2] + z],
+                        warps: (0..warps).map(|_| Warp::new(program)).collect(),
+                        smem: Shadow::new(launch.smem_bytes.div_ceil(4) as usize),
                         barriers: BTreeMap::new(),
                         tmem: None,
-                        cells: Vec::new(),
+                        cells: Shadow::new(0),
                         holds_alloc_permit: false,
                         columns: Columns::default(),
                         loads: Stages::default(),
@@ -1213,21 +1100,34 @@ impl<'a> Machine<'a> {
             }
         }
         let groups = ctas.len() * warps.div_ceil(GROUP_WARPS);
+        let unzeroed = launch.buffers.iter().map(|buffer| {
+            let checked = program.reduces && buffer.writable && !buffer.initialized;
+            checked.then(|| Bytes::none_of(buffer.bytes as usize))
+        });
+        let unzeroed = unzeroed.collect();
         let mut machine = Machine {
             program,
             launch,
+            index: lead.index,
             coverage,
+            followers: Followers::new(lead, others, ctas.len() * warps, program.n_regs),
             ctas,
             barriers: Vec::new(),
             tickets: Vec::new(),
+            events: Events::default(),
+            undeclared: Vec::new(),
             cluster_phases: Vec::new(),
             pending_tiles: launch.pending_tiles.iter().copied().collect(),
             group_time: vec![0; groups],
             issued: HashMap::new(),
             queues: Queues::default(),
             completions: 0,
+            phases: 0,
+            conditional_store: false,
+            unzeroed,
             pc: 0,
         };
+        machine.set_constants();
         loop {
             let mut progress = false;
             for c in 0..machine.ctas.len() {
@@ -1238,13 +1138,59 @@ impl<'a> Machine<'a> {
             }
             if machine.ctas.iter().all(|c| c.warps.iter().all(|w| w.live == 0)) {
                 machine.check_exit()?;
-                machine.note_pipelines();
-                return Ok(());
+                machine.finish();
+                return Ok(machine.followers.on);
             }
             if !progress {
                 return Err(machine.deadlock());
             }
         }
+    }
+
+    /// Gives the registers that stand for constants their values.
+    fn set_constants(&mut self) {
+        for (reg, constant) in &self.program.constants {
+            match constant {
+                Constant::Bits(bits) => self.set_constant(*reg, |_, _, _| *bits),
+                Constant::Symbol(name) => match self.symbol(name) {
+                    Some(address) => self.set_constant(*reg, |_, _, _| address),
+                    None => self.undeclared.push((*reg, name.clone())),
+                },
+                Constant::Special(special) => {
+                    let launch = self.launch;
+                    let ids: Vec<[u32; 3]> = self.ctas.iter().map(|cta| cta.id).collect();
+                    self.set_constant(*reg, |c, w, lane| {
+                        special_value(launch, (c, ids[c]), (w * LANES + lane) as u32, *special)
+                    });
+                    let axis = match special {
+                        SpecialReg::Ctaid(axis) | SpecialReg::Nctaid(axis) if self.followers.on != 0 => axis.index(),
+                        _ => continue,
+                    };
+                    let place = matches!(special, SpecialReg::Ctaid(_));
+                    let of = |run: &Run<'_>| if place { run.origin[axis] } else { run.launch.grid[axis] };
+                    self.followers.set_constant(*reg, |run| of(run).into());
+                }
+            }
+        }
+    }
+
+    fn set_constant(&mut self, reg: u32, of: impl Fn(usize, usize, usize) -> u64) {
+        for (c, cta) in self.ctas.iter_mut().enumerate() {
+            for (w, warp) in cta.warps.iter_mut().enumerate() {
+                for lane in 0..LANES {
+                    warp.regs.compute(lane, Val::known(of(c, w, lane)));
+                }
+                warp.regs.put(reg, ALL_LANES, Out::Row);
+            }
+        }
+    }
+
+    fn symbol(&self, name: &str) -> Option<u64> {
+        if self.launch.shared_symbol.as_deref() == Some(name) {
+            return Some(0);
+        }
+        let index = self.launch.params.iter().position(|(param, _)| param == name)?;
+        Some(PARAM_BASE | (index as u64) << PARAM_SHIFT)
     }
 
     // --- components ---------------------------------------------------------------------------
@@ -1340,96 +1286,161 @@ impl<'a> Machine<'a> {
             }
         }
         let mut progress = false;
-        // The lanes to run next, while all that are ready stay together.
-        let mut together = None;
+        loop {
+            let warp = &self.ctas[c].warps[w];
+            let ready = warp.live & !warp.parked;
+            let Some(pc) = lanes(ready).map(|l| warp.pc[l]).min() else {
+                return Ok(progress);
+            };
+            let mask = lanes(ready).filter(|&l| warp.pc[l] == pc).fold(0u32, |m, l| m | 1 << l);
+            let next = lanes(ready & !mask).map(|l| warp.pc[l]).min();
+            progress |= self.run_lanes((c, w), mask, pc as usize, next.map_or(usize::MAX, |pc| pc as usize))?;
+        }
+    }
+
+    /// Runs the lanes `mask` from `pc` for as long as they stay together below `next`, where others wait, and
+    /// up to the first instruction that concerns more than them. Whether they moved.
+    fn run_lanes(&mut self, (c, w): (usize, usize), mask: u32, mut pc: usize, next: usize) -> Step<bool> {
+        let program = self.program;
+        let mut moved = false;
         loop {
             let warp = &mut self.ctas[c].warps[w];
-            let ready = warp.live & !warp.parked;
-            let mask = match together {
-                Some(mask) => mask,
-                None => {
-                    let Some(pc) = lanes(ready).map(|l| warp.pc[l]).min() else {
-                        return Ok(progress);
-                    };
-                    lanes(ready).filter(|&l| warp.pc[l] == pc).fold(0u32, |m, l| m | 1 << l)
-                }
-            };
-            let pc = warp.pc[mask.trailing_zeros() as usize] as usize;
             warp.steps += 1;
             if warp.steps > RUNAWAY_STEPS {
                 return Err(self.fault(c, w, mask, pc, "the warp never exits"));
             }
-            if pc >= self.program.len() {
+            let Some(op) = program.ops.get(pc) else {
                 return Err(format!("{} runs past the end of the body", self.place(c, w, 0)));
+            };
+            self.pc = pc as u32;
+            if !op.plain {
+                warp.jump(mask, pc);
+                let on = self.step(c, w, pc, mask).map_err(|why| self.fault(c, w, mask, pc, &why))?;
+                return Ok(moved || on);
             }
-            let moved =
-                self.step(c, w, pc, mask).map_err(|why| self.fault(c, w, mask, pc, &why))?;
-            progress |= moved != Moved::No;
-            together = (moved == Moved::Together && mask == ready).then_some(mask);
+            match self.plain((c, w), pc, op, mask).map_err(|why| self.fault(c, w, mask, pc, &why))? {
+                Went::To(to) => pc = to,
+                Went::Apart => return Ok(true),
+            }
+            moved = true;
+            if pc >= next {
+                self.ctas[c].warps[w].jump(mask, pc);
+                return Ok(true);
+            }
         }
     }
 
-    /// Executes the instruction at `pc` for `mask`.
-    fn step(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<Moved> {
-        self.pc = pc as u32;
+    /// Executes the plain instruction `op` at `pc` for `mask`.
+    fn plain(&mut self, (c, w): (usize, usize), pc: usize, op: &Op, mask: u32) -> Step<Went> {
+        self.check_busy(c, w, op)?;
+        let (mut on, mut unknown) = (mask, 0);
+        if let Some(guard) = &op.guard {
+            (on, unknown) = self.passes((c, w), op, guard, mask);
+        }
+        if unknown != 0 {
+            let warp = &mut self.ctas[c].warps[w];
+            warp.jump(mask, pc);
+            self.either_way(c, w, pc, unknown)?;
+            self.ctas[c].warps[w].advance(mask & !on & !unknown);
+        }
+        if on == 0 {
+            return Ok(if unknown == 0 { Went::To(pc + 1) } else { Went::Apart });
+        }
+        self.coverage.executed[pc] = true;
+        let mut to = pc + 1;
+        if let PtxInst::Bra { .. } = op.inst {
+            if let Some(repeated) = op.repeats {
+                self.ctas[c].warps[w].laps[repeated] += 1;
+            }
+            to = op.target;
+        } else {
+            self.exec_plain((c, w), pc, op, on)?;
+            self.ctas[c].warps[w].define(&op.defs);
+        }
+        if on == mask || (unknown == 0 && to == pc + 1) {
+            return Ok(Went::To(to));
+        }
+        let warp = &mut self.ctas[c].warps[w];
+        if unknown == 0 {
+            warp.jump(mask & !on, pc + 1);
+        }
+        warp.jump(on, to);
+        Ok(Went::Apart)
+    }
+
+    /// Of the lanes of `mask`, those `guard` lets pass, and those where tensor data decides that.
+    fn passes(&mut self, (c, w): (usize, usize), op: &Op, guard: &Guard<u32>, mask: u32) -> (u32, u32) {
+        if op.differs {
+            let warp = self.warp_comp(c, w) as usize;
+            self.followers.agree(warp, guard.pred, mask);
+        }
+        let (holds, unknown) = self.ctas[c].warps[w].regs.holds(guard.pred, mask);
+        (if guard.negated { mask & !holds & !unknown } else { holds }, unknown)
+    }
+
+    /// Executes the instruction at `pc`, which is not plain, for `mask`. Whether some lane moved.
+    fn step(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<bool> {
         let program = self.program;
         let op = &program.ops[pc];
         self.check_busy(c, w, op)?;
         let mut on = mask;
         if let Some(guard) = &op.guard {
-            let warp = &self.ctas[c].warps[w];
-            let (mut yes, mut unknown, mut origin) = (0u32, 0u32, None);
-            for lane in lanes(mask) {
-                let val = warp.get(guard.pred, lane);
-                if !val.is_known() {
-                    unknown |= 1 << lane;
-                    origin = Some(val);
-                } else if (val.bits != 0) != guard.negated {
-                    yes |= 1 << lane;
-                }
+            let (yes, unknown) = self.passes((c, w), op, guard, mask);
+            if unknown != 0 {
+                self.either_way(c, w, pc, unknown)?;
             }
-            if let Some(origin) = origin {
-                self.either_way(c, w, pc, unknown, origin)?;
-            }
-            self.ctas[c].warps[w].advance(mask & !yes & !unknown);
+            self.ctas[c].warps[w].advance(mask & !yes);
             on = yes;
             if on == 0 {
-                return Ok(if unknown == 0 { Moved::Together } else { Moved::Apart });
+                return Ok(true);
             }
         }
         self.coverage.executed[pc] = true;
-        let moved = if on == mask { Moved::Together } else { Moved::Apart };
-        if let PtxInst::Bra { .. } = op.inst {
-            let warp = &mut self.ctas[c].warps[w];
-            if let Some(repeated) = op.repeats {
-                warp.laps[repeated] += 1;
+        self.check_declared(op)?;
+        let warp = self.warp_comp(c, w) as usize;
+        let all = if op.inst.is_collective() { ALL_LANES } else { on };
+        if op.differs {
+            for &reg in &op.decides {
+                self.followers.agree(warp, reg, all);
             }
-            warp.jump(on, op.target);
-            return Ok(moved);
         }
-        match self.exec(c, w, pc, on)? {
+        let next = self.exec(c, w, pc, on)?;
+        if op.differs {
+            for &reg in &op.defs {
+                self.followers.same(warp, reg, all);
+            }
+        }
+        match next {
             Next::Advance => {
                 let warp = &mut self.ctas[c].warps[w];
-                for &reg in &op.defs {
-                    warp.last_def[reg as usize] = warp.steps;
-                    warp.settle(reg);
-                }
+                warp.define(&op.defs);
                 warp.advance(on);
-                Ok(if op.guard.is_some() { warp.rejoined(mask) } else { moved })
+                Ok(true)
             }
             Next::Wait(why) => {
                 self.ctas[c].warps[w].park(on, why);
-                Ok(if on == mask { Moved::No } else { Moved::Apart })
+                Ok(on != mask)
             }
-            Next::Moved => Ok(Moved::Apart),
+            Next::Moved => Ok(true),
+        }
+    }
+
+    /// Whether some operand of `op` is a symbol nothing declares.
+    fn check_declared(&self, op: &Op) -> Step<()> {
+        match self.undeclared.iter().find(|(reg, _)| op.uses.contains(reg)) {
+            Some((_, name)) => Err(format!("undeclared symbol `{name}`")),
+            None => Ok(()),
         }
     }
 
     /// Lanes that tensor data sends either way run the instructions in question for their hazards,
     /// and come out with everything those may have changed unknown.
-    fn either_way(&mut self, c: usize, w: usize, pc: usize, mask: u32, origin: Val) -> Step<()> {
+    fn either_way(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<()> {
         let program = self.program;
         let op = &program.ops[pc];
+        let last = LANES - 1 - mask.leading_zeros() as usize;
+        let pred = op.guard.as_ref().map(|guard| self.ctas[c].warps[w].regs.get(guard.pred, last));
+        let origin = pred.unwrap_or(Val::NEVER_WRITTEN);
         let decides = |what: String| format!("{} decides {what}", program.origin(origin));
         let (region, next, loops) = match &op.inst {
             PtxInst::Bra { .. } => {
@@ -1439,24 +1450,27 @@ impl<'a> Machine<'a> {
             inst if inst.is_local() => (pc..pc + 1, pc + 1, false),
             _ => return Err(decides("whether this synchronization happens".into())),
         };
-        let forget = |warp: &mut Warp| {
-            for op in &program.ops[region.clone()] {
-                for &reg in &op.defs {
-                    warp.fill(reg, mask, Val { bits: ANYTHING, by: origin.by });
-                }
-            }
-        };
         if loops {
             // One pass stands for all of them only if it assumes nothing of what they change.
-            forget(&mut self.ctas[c].warps[w]);
+            self.forget((c, w), region.clone(), mask, origin.by);
         }
         for at in region.clone() {
             self.maybe(c, w, at, mask)?;
         }
-        let warp = &mut self.ctas[c].warps[w];
-        forget(warp);
-        warp.jump(mask, next);
+        self.pc = pc as u32;
+        self.forget((c, w), region, mask, origin.by);
+        self.ctas[c].warps[w].jump(mask, next);
         Ok(())
+    }
+
+    /// Makes everything the instructions of `region` write unknown in the lanes of `mask`, because of `by`.
+    fn forget(&mut self, (c, w): (usize, usize), region: Range<usize>, mask: u32, by: u32) {
+        let program = self.program;
+        let warp = self.warp_comp(c, w) as usize;
+        for reg in program.ops[region].iter().flat_map(|op| &op.defs) {
+            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by });
+            self.followers.same(warp, *reg, mask);
+        }
     }
 
     /// Executes one instruction that some lanes of `mask` may not reach.
@@ -1465,35 +1479,49 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let op = &program.ops[pc];
         self.check_busy(c, w, op)?;
+        let warp = self.warp_comp(c, w) as usize;
         match &op.inst {
             PtxInst::Scalar { .. }
             | PtxInst::Pack { .. }
             | PtxInst::Unpack { .. }
             | PtxInst::Load { space: Space::Shared | Space::Param, .. } => {
-                self.exec(c, w, pc, mask)?;
+                self.exec_plain((c, w), pc, op, mask)?;
             }
             // Whether the address is in range may be what the data decides.
             PtxInst::Load { space: Space::Global, .. } => {
                 for &reg in &op.defs {
-                    self.ctas[c].warps[w].fill(reg, mask, Val::unknown(pc));
+                    self.ctas[c].warps[w].regs.fill(reg, mask, Val::unknown(pc));
+                    self.followers.same(warp, reg, mask);
                 }
             }
             PtxInst::Store { space: Space::Shared, ty, addr, src } => {
+                self.decide(op, warp, mask)?;
                 let bytes = ty.bytes() * src.len() as u32;
+                let access = self.access(c, w);
                 for lane in lanes(mask) {
                     let range = self.shared_range((c, w, lane), addr)?;
-                    self.scatter((c, w, lane), pc, range, bytes)?;
+                    self.scatter((c, w, lane), pc, range, bytes, access.by_lane(lane))?;
                 }
             }
             PtxInst::AtomSharedAddU32 { dst, addr, .. } => {
+                self.decide(op, warp, mask)?;
                 for lane in lanes(mask) {
                     self.shared_add((c, w, lane), pc, *dst, addr, Val::unknown(pc))?;
                 }
             }
-            PtxInst::Store { .. } | PtxInst::RedGlobalAddF32 { .. } => {
-                self.coverage.conditional_store = true;
-            }
+            PtxInst::Store { .. } | PtxInst::RedGlobalAddF32 { .. } => self.conditional_store = true,
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Lets only those followers go on that have the leader's values for all that `op` depends on.
+    fn decide(&mut self, op: &Op, warp: usize, mask: u32) -> Step<()> {
+        self.check_declared(op)?;
+        if op.differs {
+            for &reg in &op.decides {
+                self.followers.agree(warp, reg, mask);
+            }
         }
         Ok(())
     }
@@ -1510,18 +1538,18 @@ impl<'a> Machine<'a> {
         let (at, last) = self.shared_range((c, w, lane), addr)?;
         self.check_aligned(at, 4)?;
         let by = self.agent(c, w, lane, Proxy::Generic);
-        let event = Event { lane: MANY_LANES, ..self.event(c, w, lane as u8) };
+        let access = self.access(c, w).by_many();
         for at in (at..=last).step_by(4) {
             let word = self.shared_span(at, 4)?.start;
-            let old = &self.ctas[c].smem[word];
-            if old.written != WHOLE {
+            let page = &self.ctas[c].smem.pages[word / PAGE];
+            if page.bytes_of(word % PAGE) != WHOLE {
                 return Err(format!("adds to shared byte {at} before anything wrote it"));
             }
-            let sum = eval_val(ScalarOp::AddU32, [old.val, add, Val::known(0)], 2, pc);
+            let sum = eval_val(ScalarOp::AddU32, [page.val(word % PAGE), add, Val::known(0)], 2, pc);
             let sum = if at == last { sum } else { Val::unknown(pc) };
-            self.shared_write(c, by, (at, 4), event, Some(Overlap::Atomic), |_| sum)?;
+            self.shared_write(c, by, (at, 4), access, Some(Overlap::Atomic), sum)?;
         }
-        self.ctas[c].warps[w].set(dst, lane, Val::unknown(pc));
+        self.ctas[c].warps[w].regs.set(dst, lane, Val::unknown(pc));
         Ok(())
     }
 
@@ -1532,59 +1560,19 @@ impl<'a> Machine<'a> {
         pc: usize,
         (first, last): (u32, u32),
         bytes: u32,
+        access: Access,
     ) -> Step<()> {
         let by = self.agent(c, w, lane, Proxy::Generic);
-        let event = self.event(c, w, lane as u8);
         let from = first / 4 * 4;
         let reach = (from, (last + bytes).next_multiple_of(4) - from);
-        let overlap = Some(Overlap::Scatter(pc));
-        self.shared_write(c, by, reach, event, overlap, |_| Val::unknown(pc))
+        let overlap = Some(Overlap::Scatter(pc as u32));
+        self.shared_write(c, by, reach, access, overlap, Val::unknown(pc))
     }
 
     // --- operands -----------------------------------------------------------------------------
 
-    fn special(&self, c: usize, w: usize, lane: usize, reg: SpecialReg) -> u64 {
-        let along = |v: [u32; 3], axis: Axis| u64::from(v[axis.index()]);
-        let [bx, by, _] = self.launch.block;
-        let tid = (w * LANES + lane) as u32;
-        match reg {
-            SpecialReg::Tid(axis) => along([tid % bx, tid / bx % by, tid / (bx * by)], axis),
-            SpecialReg::Ntid(axis) => along(self.launch.block, axis),
-            SpecialReg::Ctaid(axis) => along(self.ctas[c].id, axis),
-            SpecialReg::Nctaid(axis) => along(self.launch.grid, axis),
-            SpecialReg::LaneId => lane as u64,
-            SpecialReg::ClusterCtaRank => c as u64,
-        }
-    }
-
-    fn symbol(&self, name: &str) -> Step<u64> {
-        if self.launch.shared_symbol.as_deref() == Some(name) {
-            return Ok(0);
-        }
-        self.launch
-            .params
-            .iter()
-            .position(|(param, _)| param == name)
-            .map(|i| PARAM_BASE | (i as u64) << PARAM_SHIFT)
-            .ok_or_else(|| format!("undeclared symbol `{name}`"))
-    }
-
-    fn operand(&self, c: usize, w: usize, lane: usize, operand: &Operand<u32>) -> Step<Val> {
-        Ok(match operand {
-            Operand::Reg(reg) => self.ctas[c].warps[w].get(*reg, lane),
-            Operand::Special(reg) => Val::known(self.special(c, w, lane, *reg)),
-            Operand::Imm(imm) => Val::known(imm.bits()),
-            Operand::Symbol(name) => Val::known(self.symbol(name)?),
-        })
-    }
-
-    /// Whether all lanes read the same value from `operand`.
-    fn is_same(&self, c: usize, w: usize, operand: &Operand<u32>) -> bool {
-        match operand {
-            Operand::Reg(reg) => self.ctas[c].warps[w].same(*reg).is_some(),
-            Operand::Special(reg) => !matches!(reg, SpecialReg::Tid(_) | SpecialReg::LaneId),
-            Operand::Imm(_) | Operand::Symbol(_) => true,
-        }
+    fn operand(&self, (c, w, lane): (usize, usize, usize), operand: &Operand<u32>) -> Val {
+        self.ctas[c].warps[w].regs.get(reg_of(operand), lane)
     }
 
     fn known(&self, val: Val, what: &str) -> Step<u64> {
@@ -1595,13 +1583,8 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn known_operand(
-        &self,
-        (c, w, lane): (usize, usize, usize),
-        operand: &Operand<u32>,
-        what: &str,
-    ) -> Step<u64> {
-        self.known(self.operand(c, w, lane, operand)?, what)
+    fn known_operand(&self, place: (usize, usize, usize), operand: &Operand<u32>, what: &str) -> Step<u64> {
+        self.known(self.operand(place, operand), what)
     }
 
     fn check_written(&self, val: Val) -> Step<()> {
@@ -1610,8 +1593,7 @@ impl<'a> Machine<'a> {
 
     /// The first and last byte offset `addr` may name: the same one unless tensor data picks it.
     fn shared_range(&self, at: (usize, usize, usize), addr: &Addr<u32>) -> Step<(u32, u32)> {
-        let (c, w, lane) = at;
-        let base = self.operand(c, w, lane, &addr.base)?;
+        let base = self.operand(at, &addr.base);
         let (low, high) = base.bounds();
         if !base.is_known() && high == u64::from(u32::MAX) {
             return self.shared_addr(at, addr).map(|at| (at, at));
@@ -1626,13 +1608,26 @@ impl<'a> Machine<'a> {
         Ok((base as u32).wrapping_add(addr.offset as u32))
     }
 
+    /// The shared addresses the lanes of `mask` name, where all are known.
+    fn shared_places(&self, (c, w): (usize, usize), addr: &Addr<u32>, mask: u32) -> Option<Places> {
+        let (regs, base) = (&self.ctas[c].warps[w].regs, reg_of(&addr.base));
+        let offset = addr.offset as u32;
+        if let Some(val) = regs.same(base, mask) {
+            let at = (val.bits as u32).wrapping_add(offset);
+            return val.is_known().then_some(Places { at: [at; LANES], one: true });
+        }
+        let row = regs.known_row(base, mask)?;
+        Some(Places { at: row.map(|val| (val as u32).wrapping_add(offset)), one: false })
+    }
+
     fn check_busy(&self, c: usize, w: usize, op: &Op) -> Step<()> {
-        let busy = &self.ctas[c].warps[w].busy;
-        if busy.is_empty() {
+        let warp = &self.ctas[c].warps[w];
+        if warp.n_busy == 0 {
             return Ok(());
         }
-        let read = op.uses.iter().any(|r| busy.get(r).is_some_and(|b| b.unreadable));
-        if read || op.defs.iter().any(|r| busy.contains_key(r)) {
+        let busy = |reg: &u32| warp.busy[*reg as usize];
+        let read = op.uses.iter().any(|r| busy(r).is_some_and(|b| b.unreadable));
+        if read || op.defs.iter().any(|r| busy(r).is_some()) {
             return Err("a register an unfinished asynchronous instruction still owns".into());
         }
         Ok(())
@@ -1645,8 +1640,10 @@ impl<'a> Machine<'a> {
         if event.comp == TICKET {
             let ticket = &self.tickets[event.time as usize];
             return (ticket.queue.is_some() && ticket.queue == by.queue)
-                || ticket.done.iter().any(|done| {
-                    self.observed(by, Event { proxy: event.proxy, ..*done }, view)
+                || ticket.done.iter().any(|(lanes, done)| {
+                    let lane = if done.lane == MANY_LANES { MANY_LANES } else { event.lane };
+                    let its = event.lane == MANY_LANES || lanes >> event.lane & 1 == 1;
+                    its && self.observed(by, Event { proxy: event.proxy, lane, ..*done }, view)
                 });
         }
         let warp = &self.ctas[by.cta].warps[by.warp];
@@ -1672,7 +1669,8 @@ impl<'a> Machine<'a> {
 
     /// Whether `by` may touch shared memory after `earlier`: crossing between proxies also takes a
     /// proxy fence, unless the completion `by` observed implies it.
-    fn shared_order(&self, by: Agent, earlier: Event) -> bool {
+    fn shared_order(&self, by: Agent, earlier: Access) -> bool {
+        let earlier = self.events.get(earlier);
         let view = match (by.proxy, earlier.proxy) {
             (Proxy::Async | Proxy::Tensor, Proxy::Generic)
             | (Proxy::Generic, Proxy::Tensor) => View::Proxy,
@@ -1682,21 +1680,59 @@ impl<'a> Machine<'a> {
         self.observed(by, earlier, view)
     }
 
+    /// Which lanes of a warp plainly may touch shared memory, by ordinary loads and stores, after the accesses of
+    /// class `class`; [`Self::shared_order`] decides the rest.
+    fn seen(&self, (c, w): (usize, usize), class: u32) -> Seen {
+        let event = self.events.get(Access { class, lane: 0 });
+        let warp = &self.ctas[c].warps[w];
+        let (own, tmem) = (self.warp_comp(c, w), self.tmem_comp(c, w));
+        let open = |event: &Event| {
+            if event.comp == own {
+                warp.epoch > event.epoch
+            } else {
+                event.comp == tmem || at(&warp.clock.sync, event.comp) >= event.time
+            }
+        };
+        if event.proxy == Proxy::Tensor {
+            // Of one warp's queue of products, which every lane sees the same of, and has to fence.
+            let apart = event.comp != TICKET && event.comp != own && event.comp != tmem;
+            return Seen { class, open: apart && at(&warp.clock.proxy, event.comp) >= event.time, own: false };
+        }
+        if event.comp != TICKET {
+            return Seen { class, open: open(&event), own: event.comp == own };
+        }
+        let done = &self.tickets[event.time as usize].done;
+        let mut done = done.iter().filter(|(lanes, _)| *lanes == ALL_LANES).map(|(_, done)| done);
+        Seen { class, open: done.clone().any(open), own: done.any(|done| done.comp == own && done.lane != MANY_LANES) }
+    }
+
     fn agent(&self, c: usize, w: usize, lane: usize, proxy: Proxy) -> Agent {
         Agent { cta: c, warp: w, lane: lane as u8, proxy, queue: None }
     }
 
-    /// An event of lane `lane`, completed as it executes.
-    fn event(&self, c: usize, w: usize, lane: u8) -> Event {
-        let warp = &self.ctas[c].warps[w];
-        Event {
-            comp: self.warp_comp(c, w),
+    /// The access that lane 0 of the warp makes by the statement being executed, completed as it executes;
+    /// [`Access::by_lane`] is another lane's.
+    fn access(&mut self, c: usize, w: usize) -> Access {
+        let comp = self.warp_comp(c, w);
+        let warp = &mut self.ctas[c].warps[w];
+        let now = (self.pc, warp.now, warp.epoch);
+        let recent = &mut warp.recent[self.pc as usize % RECENT];
+        if let (pc, time, epoch, Some(access)) = *recent
+            && (pc, time, epoch) == now
+        {
+            return access;
+        }
+        let access = self.events.add(Event {
+            comp,
             time: warp.now,
             epoch: warp.epoch,
-            lane,
+            lane: 0,
             proxy: Proxy::Generic,
             pc: self.pc,
-        }
+            queue: None,
+        });
+        *recent = (now.0, now.1, now.2, Some(access));
+        access
     }
 
     fn open_ticket(&mut self, queue: Option<Queue>) -> u32 {
@@ -1704,16 +1740,20 @@ impl<'a> Machine<'a> {
         self.tickets.len() as u32 - 1
     }
 
-    fn ticket_event(&self, ticket: u32, proxy: Proxy) -> Event {
-        Event { comp: TICKET, time: ticket, epoch: 0, lane: MANY_LANES, proxy, pc: self.pc }
+    fn ticket_access(&mut self, ticket: u32, proxy: Proxy) -> Access {
+        let queue = self.tickets[ticket as usize].queue;
+        let event = Event { comp: TICKET, time: ticket, epoch: 0, lane: MANY_LANES, proxy, pc: self.pc, queue };
+        self.events.add(event)
     }
 
     /// The clock lanes `mask` publish when they release, after which the warp's time moves on.
     fn release(&mut self, c: usize, w: usize, mask: u32) -> Clock {
         let comp = self.warp_comp(c, w);
         let warp = &mut self.ctas[c].warps[w];
-        let mut clock = warp.observed(mask);
-        clock.tmem.clear();
+        let mut clock = Clock { sync: warp.known(mask), proxy: warp.clock.proxy.clone(), tmem: Vec::new() };
+        for (_, partial) in warp.partial.iter().filter(|(lanes, _)| lanes & mask != 0) {
+            join(&mut clock.proxy, &partial.proxy);
+        }
         raise(&mut clock.sync, comp, warp.now);
         raise(&mut clock.proxy, comp, warp.fenced_since(MANY_LANES));
         warp.close_time();
@@ -1736,85 +1776,338 @@ impl<'a> Machine<'a> {
         Ok(at as usize / 4..(end as usize).div_ceil(4))
     }
 
-    /// Reads `bytes` of CTA `c`'s shared memory at `at` as `by`, recording `event`.
-    fn shared_read(&mut self, c: usize, by: Agent, at: u32, bytes: u32, event: Event) -> Step<()> {
+    /// Reads `bytes` of CTA `c`'s shared memory at `at` as `by`, recording `access`.
+    fn shared_read(&mut self, c: usize, by: Agent, at: u32, bytes: u32, access: Access) -> Step<()> {
         let touched = bytes_in(at, bytes);
-        for i in self.shared_span(at, bytes)? {
-            let word = &self.ctas[c].smem[i];
-            if word.written & touched != touched {
-                return Err(format!("reads shared byte {} before anything wrote it", 4 * i));
-            }
-            let write = word.track.writes.to(touched).find(|write| !self.shared_order(by, *write));
-            if let Some(write) = write {
-                return Err(self.race(c, i, "reads", "a write", by, write));
-            }
-            self.ctas[c].smem[i].track.reads.note(touched, event);
+        let span = self.shared_span(at, bytes)?;
+        let smem = &self.ctas[c].smem;
+        let unwritten = parts(span.clone(), touched, access.lane).find_map(|part| {
+            let missing = part.words & !smem.pages[part.page].written(touched);
+            bits(missing).next().map(|word| part.page * PAGE + word)
+        });
+        let after = |write| self.shared_order(by, write);
+        let blocked = smem.blocked(parts(span.clone(), touched, access.lane), &[Kind::Write], None, after);
+        if let Some(word) = unwritten
+            && blocked.is_none_or(|(blocked, _, _)| word <= blocked)
+        {
+            return Err(format!("reads shared byte {} before anything wrote it", 4 * word));
+        }
+        if let Some((word, _, write)) = blocked {
+            return Err(self.race(c, word, "reads", "a write", by, write));
+        }
+        for part in parts(span, touched, access.lane) {
+            self.ctas[c].smem.note_read(&part, access.class, &self.events);
         }
         Ok(())
     }
 
-    /// A load whose address tensor data picks without a bound: it may read any word written so far.
-    fn read_anywhere(&mut self, c: usize, by: Agent, event: Event) -> Step<()> {
-        let written: Vec<usize> = self.ctas[c]
-            .smem
-            .iter()
-            .filter(|(_, word)| word.written != 0 && word.barrier.is_none())
-            .map(|(i, _)| i)
-            .collect();
-        for i in written {
-            let writes = &self.ctas[c].smem[i].track.writes;
-            if let Some(write) = writes.to(WHOLE).find(|write| !self.shared_order(by, *write)) {
-                return Err(self.race(c, i, "may read", "a write", by, write));
+    /// What the lanes of `mask` touch, `bytes` each at their place, where all of it is aligned to its size and inside
+    /// shared memory.
+    fn footprint(&self, mask: u32, places: &Places, bytes: u32) -> Option<Footprint> {
+        let mut footprint = Footprint { parts: Vec::with_capacity(4), shared: false };
+        let first = mask.trailing_zeros() as usize;
+        if places.one {
+            let (at, lane) = (places.at[first], if mask.is_power_of_two() { first as u8 } else { MANY_LANES });
+            footprint.add_all(self.whole_span(at, bytes)?, bytes_in(at, bytes), lane);
+            return Some(footprint);
+        }
+        for lane in lanes(mask) {
+            let at = places.at[lane];
+            footprint.add(self.whole_span(at, bytes)?, bytes_in(at, bytes), lane as u8);
+        }
+        Some(footprint)
+    }
+
+    /// Whether each lane plainly may touch its words of `part` after the accesses of `kind` there. Where this says no,
+    /// [`Self::shared_order`] says for each lane whether it may, and why not.
+    fn may_follow(&self, (c, w): (usize, usize), part: &Part, kind: Kind, seen: &mut Seen) -> bool {
+        self.ctas[c].smem.pages[part.page].touches(kind).iter().all(|touch| {
+            let on = touch.on(part.words, part.bytes);
+            if on != 0 && seen.class != touch.class {
+                *seen = self.seen((c, w), touch.class);
             }
-            self.ctas[c].smem[i].track.reads.note(WHOLE, event);
+            on == 0 || seen.lets(part, touch, on)
+        })
+    }
+
+    /// Whether every lane plainly may read what it touches.
+    fn may_read(&mut self, warp: (usize, usize), footprint: &Footprint) -> bool {
+        let mut seen = Seen::NOTHING;
+        footprint.parts.iter().all(|part| {
+            let written = self.ctas[warp.0].smem.pages[part.page].written(part.bytes);
+            self.is_open(warp, part.page)
+                || part.words & !written == 0 && self.may_follow(warp, part, Kind::Write, &mut seen)
+        })
+    }
+
+    /// Whether every lane of the warp plainly may read all of page `at` of shared memory.
+    fn is_open(&mut self, (c, w): (usize, usize), at: usize) -> bool {
+        let Cta { smem, warps, .. } = &mut self.ctas[c];
+        let (page, open) = (&smem.pages[at], &mut warps[w].open);
+        open.resize(smem.pages.len(), 0);
+        if open[at] == page.version + 1 {
+            return true;
+        }
+        let page = &self.ctas[c].smem.pages[at];
+        let known = page.written(WHOLE) == u64::MAX
+            && page.touches(Kind::Write).iter().all(|write| self.seen((c, w), write.class).open);
+        if known {
+            let version = page.version;
+            self.ctas[c].warps[w].open[at] = version + 1;
+        }
+        known
+    }
+
+    /// Notes that each lane of `mask` reads `bytes` at its place, if all of them plainly may. For lanes that are far
+    /// apart: a page each, or nearly.
+    fn read_apart(
+        &mut self,
+        (c, w): (usize, usize),
+        mask: u32,
+        places: &Places,
+        bytes: u32,
+        access: Access,
+    ) -> bool {
+        for lane in lanes(mask) {
+            let Some(span) = self.whole_span(places.at[lane], bytes) else {
+                return false;
+            };
+            if span.len() > PAGE || !self.is_open((c, w), span.start / PAGE) {
+                return false;
+            }
+        }
+        for lane in lanes(mask) {
+            let at = places.at[lane];
+            let (first, count) = (at as usize / 4, (bytes as usize).div_ceil(4));
+            // Aligned to its size, it is all in one page.
+            let words = (u64::MAX >> (PAGE - count)) << (first % PAGE);
+            let page = &mut self.ctas[c].smem.pages[first / PAGE];
+            page.note_lane(words, bytes_in(at, bytes), lane as u8, access.class, &self.events);
+        }
+        true
+    }
+
+    /// The words of `bytes` at `at`, where they are aligned to their size and inside shared memory.
+    fn whole_span(&self, at: u32, bytes: u32) -> Option<Range<usize>> {
+        let end = at.checked_add(bytes)?;
+        let fits = bytes.is_power_of_two() && at & (bytes - 1) == 0 && end <= self.launch.smem_bytes;
+        fits.then_some(at as usize / 4..end.div_ceil(4) as usize)
+    }
+
+    /// The lanes of `mask` read `bytes` each at the addresses `addr` names, aligned to their size. What they touched,
+    /// where that is plain.
+    fn shared_reads(
+        &mut self,
+        (c, w): (usize, usize),
+        mask: u32,
+        addr: &Addr<u32>,
+        bytes: u32,
+    ) -> Step<Option<Footprint>> {
+        let access = self.access(c, w);
+        let places = self.shared_places((c, w), addr, mask);
+        // Neighbouring lanes share a few pages, which are quicker to look at as a whole.
+        let apart = |places: &&Places| {
+            let first = places.at[mask.trailing_zeros() as usize];
+            let far = lanes(mask).any(|lane| places.at[lane].abs_diff(first) as usize >= 4 * 4 * PAGE);
+            !places.one && far
+        };
+        if let Some(places) = places.as_ref().filter(apart)
+            && self.read_apart((c, w), mask, places, bytes, access)
+        {
+            return Ok(None);
+        }
+        let footprint = places.and_then(|places| self.footprint(mask, &places, bytes));
+        if let Some(footprint) = footprint
+            && self.may_read((c, w), &footprint)
+        {
+            for part in &footprint.parts {
+                self.ctas[c].smem.note_read(part, access.class, &self.events);
+            }
+            return Ok(Some(footprint));
+        }
+        for lane in lanes(mask) {
+            let at = self.shared_addr((c, w, lane), addr)?;
+            self.check_aligned(at, bytes)?;
+            let by = self.agent(c, w, lane, Proxy::Generic);
+            self.shared_read(c, by, at, bytes, access.by_lane(lane))?;
+        }
+        Ok(None)
+    }
+
+    /// Loads by the lanes of `mask` whose addresses tensor data picks without a bound: they may read any word
+    /// written so far.
+    fn read_anywhere(&mut self, (c, w): (usize, usize), mask: u32, access: Access) -> Step<()> {
+        let reader = if mask.is_power_of_two() { mask.trailing_zeros() as u8 } else { MANY_LANES };
+        let mut seen = Seen::NOTHING;
+        for at in 0..self.ctas[c].smem.pages.len() {
+            let page = &self.ctas[c].smem.pages[at];
+            let part = Part::new(at, page.begun() & !page.barrier, WHOLE, reader);
+            if part.words == 0 {
+                continue;
+            }
+            if !self.may_follow((c, w), &part, Kind::Write, &mut seen) {
+                for lane in lanes(mask) {
+                    let by = self.agent(c, w, lane, Proxy::Generic);
+                    let after = |write| self.shared_order(by, write);
+                    let blocked = self.ctas[c].smem.blocked([part.clone()], &[Kind::Write], None, after);
+                    if let Some((word, _, write)) = blocked {
+                        return Err(self.race(c, word, "may read", "a write", by, write));
+                    }
+                }
+            }
+            self.ctas[c].smem.note_read(&part, access.class, &self.events);
         }
         Ok(())
     }
 
-    /// Writes `bytes` of CTA `c`'s shared memory at `at` as `by`; `val` gives each word's value.
+    /// Whether `by` may write `bytes` of CTA `c`'s shared memory at `at`.
+    fn check_write(&self, c: usize, by: Agent, (at, bytes): (u32, u32), overlap: Option<Overlap>) -> Step<()> {
+        let span = self.shared_span(at, bytes)?;
+        let parts = || parts(span.clone(), bytes_in(at, bytes), by.lane);
+        let smem = &self.ctas[c].smem;
+        let barrier = parts().find_map(|part| {
+            let words = part.words & smem.pages[part.page].barrier;
+            bits(words).next().map(|word| part.page * PAGE + word)
+        });
+        let after = |earlier| self.shared_order(by, earlier);
+        let blocked = smem.blocked(parts(), &[Kind::Write, Kind::Read], overlap, after);
+        if let Some(word) = barrier
+            && blocked.is_none_or(|(blocked, _, _)| word <= blocked)
+        {
+            return Err(format!("overwrites the mbarrier at shared byte {}", 4 * word / 8 * 8));
+        }
+        match blocked {
+            Some((word, Kind::Write, earlier)) => Err(self.race(c, word, "writes", "a write", by, earlier)),
+            Some((word, Kind::Read, earlier)) => Err(self.race(c, word, "writes", "a read", by, earlier)),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes `val` to every word of `bytes` of CTA `c`'s shared memory at `at` as `by`.
     fn shared_write(
         &mut self,
         c: usize,
         by: Agent,
         (at, bytes): (u32, u32),
-        event: Event,
+        access: Access,
         overlap: Option<Overlap>,
-        val: impl Fn(usize) -> Val,
+        val: Val,
     ) -> Step<()> {
-        let span = self.shared_span(at, bytes)?;
-        let touched = bytes_in(at, bytes);
-        for (nth, i) in span.enumerate() {
-            let word = &self.ctas[c].smem[i];
-            if word.barrier.is_some() {
-                return Err(format!("overwrites the mbarrier at shared byte {}", 4 * i / 8 * 8));
-            }
-            let together = overlap.is_some() && word.overlap == overlap;
-            let races = |event: &Event| !self.shared_order(by, *event);
-            let write = word.track.writes.to(touched).find(|write| !together && races(write));
-            if let Some(write) = write {
-                return Err(self.race(c, i, "writes", "a write", by, write));
-            }
-            let read = word.track.reads.to(touched).find(|read| !self.shared_order(by, *read));
-            if let Some(read) = read {
-                return Err(self.race(c, i, "writes", "a read", by, read));
-            }
-            let word = &mut self.ctas[c].smem[i];
-            let new = val(nth);
-            let kept = word.written & !touched;
-            word.val = if kept == 0 { new } else { merged(word.val, new, touched) };
-            word.written |= touched;
-            word.overlap = overlap;
-            if together {
-                word.track.writes.note(touched, event);
+        self.check_write(c, by, (at, bytes), overlap)?;
+        for part in parts(self.shared_span(at, bytes)?, bytes_in(at, bytes), access.lane) {
+            if overlap.is_none() && part.bytes == WHOLE {
+                self.ctas[c].smem.overwrite(&part, val, access.class);
             } else {
-                word.track.note_write(touched, event);
+                self.put(c, &part, access.class, overlap, |_| val);
             }
         }
         Ok(())
     }
 
-    fn race(&self, c: usize, word: usize, does: &str, of: &str, by: Agent, e: Event) -> String {
-        let needs = if self.observed(by, e, View::Sync) {
+    /// Writes the words of `part`, which was checked; `val` gives what each holds then, by its place in memory.
+    fn put(
+        &mut self,
+        c: usize,
+        part: &Part,
+        class: u32,
+        overlap: Option<Overlap>,
+        val: impl Fn(usize) -> Val,
+    ) {
+        let page = &mut self.ctas[c].smem.pages[part.page];
+        for word in bits(part.words) {
+            let new = val(part.page * PAGE + word);
+            let kept = part.bytes != WHOLE && page.bytes_of(word) & !part.bytes != 0;
+            page.set_val(word, if kept { merged(page.val(word), new, part.bytes) } else { new });
+        }
+        page.note_write(part, class, overlap, &self.events);
+    }
+
+    /// Whether every lane plainly may write what it touches, which no other lane does.
+    fn may_write(&self, warp: (usize, usize), footprint: &Footprint) -> bool {
+        let mut seen = [Seen::NOTHING; 2];
+        !footprint.shared
+            && footprint.parts.iter().all(|part| {
+                self.ctas[warp.0].smem.pages[part.page].barrier & part.words == 0
+                    && self.may_follow(warp, part, Kind::Write, &mut seen[0])
+                    && self.may_follow(warp, part, Kind::Read, &mut seen[1])
+            })
+    }
+
+    /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
+    fn shared_store(
+        &mut self,
+        (c, w): (usize, usize),
+        pc: usize,
+        mask: u32,
+        bytes: u32,
+        (addr, src): (&Addr<u32>, &[Operand<u32>]),
+    ) -> Step<()> {
+        let total = bytes * src.len() as u32;
+        let access = self.access(c, w);
+        let places = self.shared_places((c, w), addr, mask);
+        let footprint = places.as_ref().and_then(|places| self.footprint(mask, places, total));
+        // Lanes that store parts of one word have to follow each other, to merge there.
+        let in_order = |places: &Places| {
+            let mut last = 0;
+            lanes(mask).all(|lane| std::mem::replace(&mut last, places.at[lane]) <= places.at[lane])
+        };
+        let footprint = footprint.filter(|footprint| {
+            (total >= 4 || places.as_ref().is_some_and(in_order)) && self.may_write((c, w), footprint)
+        });
+        // The word last stored to and the bytes of it that lanes did so far, which merge there.
+        let mut merging = (usize::MAX, 0);
+        let mut vals = Vec::with_capacity(src.len());
+        for lane in lanes(mask) {
+            let place = (c, w, lane);
+            vals.clear();
+            vals.extend(src.iter().map(|src| self.operand(place, src)));
+            let (at, last) = match &places {
+                Some(places) => (places.at[lane], places.at[lane]),
+                None => self.shared_range(place, addr)?,
+            };
+            if at != last {
+                self.scatter(place, pc, (at, last), total, access.by_lane(lane))?;
+                continue;
+            }
+            if footprint.is_none() {
+                self.check_aligned(at, total)?;
+            }
+            let span = self.shared_span(at, total)?;
+            if lane == 0 && vals.iter().any(|val| self.program.is_loaded(*val)) {
+                self.note_fill((c, w), pc, (at, total));
+            }
+            if footprint.is_none() {
+                self.check_write(c, self.agent(c, w, lane, Proxy::Generic), (at, total), None)?;
+            }
+            let val = |word: usize| store_word(&vals, bytes, at, word - at as usize / 4);
+            let touched = bytes_in(at, total);
+            if footprint.is_none() {
+                for part in parts(span, touched, lane as u8) {
+                    self.put(c, &part, access.class, None, val);
+                }
+                continue;
+            }
+            let smem = &mut self.ctas[c].smem;
+            for word in span {
+                let (page, i) = (&mut smem.pages[word / PAGE], word % PAGE);
+                let mut new = val(word);
+                if touched != WHOLE {
+                    merging = (word, if merging.0 == word { merging.1 } else { page.bytes_of(i) });
+                    new = if merging.1 & !touched == 0 { new } else { merged(page.val(i), new, touched) };
+                    merging.1 |= touched;
+                }
+                page.set_val(i, new);
+            }
+        }
+        for part in footprint.iter().flat_map(|footprint| &footprint.parts) {
+            self.ctas[c].smem.pages[part.page].note_write(part, access.class, None, &self.events);
+        }
+        Ok(())
+    }
+
+    fn race(&self, c: usize, word: usize, does: &str, of: &str, by: Agent, access: Access) -> String {
+        let event = self.events.get(access);
+        let needs = if self.observed(by, event, View::Sync) {
             "has no fence.proxy.async between them"
         } else {
             "has not observed"
@@ -1823,7 +2116,7 @@ impl<'a> Machine<'a> {
             "{does} shared byte {} of CTA {:?} but {needs} {of} it conflicts with, `{}`",
             4 * word,
             self.ctas[c].id,
-            self.program.text(e.pc as usize)
+            self.program.text(event.pc as usize)
         )
     }
 
@@ -1840,7 +2133,7 @@ impl<'a> Machine<'a> {
     /// The barrier at `at` in CTA `c`, checking that `by` has observed its initialization.
     fn visible_barrier(&self, c: usize, by: Agent, at: u32) -> Step<usize> {
         let index = self.barrier_at(c, at)?;
-        let init = self.ctas[c].smem[at as usize / 4].track.writes.to(WHOLE).next();
+        let init = self.ctas[c].smem.to(at as usize / 4, Kind::Write).next();
         if c != by.cta {
             let published = self.barriers[index].cluster_visible;
             if !published.is_some_and(|event| self.observed(by, event, View::Sync)) {
@@ -1890,36 +2183,37 @@ impl<'a> Machine<'a> {
         barrier.published.acquire(&arriving);
         raise(&mut barrier.published.sync, comp, barrier.phases);
         self.completions += 1;
-        self.coverage.phases = self.coverage.phases.max(barrier.phases);
+        self.phases = self.phases.max(barrier.phases);
         Ok(())
     }
 
     /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished.
-    fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Event> {
+    fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
         let index = self.visible_barrier(c, by, at)?;
-        let event = self.phase_event(index);
+        let access = self.phase_access(index);
         let clock = self.ctas[by.cta].warps[by.warp].observed(1 << by.lane);
         self.arrive(index, 0, -i64::from(bytes), &clock)?;
-        Ok(event)
+        Ok(access)
     }
 
     /// The completion of the barrier's current phase.
-    fn phase_event(&self, index: usize) -> Event {
-        Event {
+    fn phase_access(&mut self, index: usize) -> Access {
+        self.events.add(Event {
             comp: self.barrier_comp(index),
             time: self.barriers[index].phases + 1,
             epoch: 0,
             lane: MANY_LANES,
             proxy: Proxy::Async,
             pc: self.pc,
-        }
+            queue: None,
+        })
     }
 
     // --- tensor memory ------------------------------------------------------------------------
 
     /// Cells of `columns` columns from address `at` (row in the high half, column in the low): all
     /// rows for a product, or the 32 rows that a load or store by warp `slot` may name.
-    fn cells(&self, c: usize, at: u32, columns: u32, slot: Option<usize>) -> Step<Vec<usize>> {
+    fn cells(&self, c: usize, at: u32, columns: u32, slot: Option<usize>) -> Step<Cells> {
         let Some(tmem) = self.ctas[c].tmem.as_ref().filter(|t| !t.freed) else {
             return Err("tensor memory is not allocated".into());
         };
@@ -1939,144 +2233,167 @@ impl<'a> Machine<'a> {
             Some(slot) => slot..slot + 1,
             None => 0..GROUP_WARPS,
         };
-        Ok((at..at + columns)
-            .flat_map(|col| slots.clone().map(move |s| col as usize * GROUP_WARPS + s))
-            .collect())
+        Ok(Cells { columns: at as usize..(at + columns) as usize, slots })
+    }
+
+    /// Whether every one of `cells` holds something, once `by` was found to come after their writes, and after
+    /// their reads too where it `overwrites` them.
+    fn tmem_order(&self, c: usize, by: Agent, cells: &Cells, overwrites: bool) -> Step<bool> {
+        let shadow = &self.ctas[c].cells;
+        let kinds = if overwrites { &[Kind::Write, Kind::Read][..] } else { &[Kind::Write] };
+        let after = |earlier| self.observed(by, self.events.get(earlier), View::Tmem);
+        let blocked = cells.parts().filter_map(|part| {
+            let (cell, _, earlier) = shadow.blocked([part], kinds, None, after)?;
+            Some((cell % TMEM_COLUMNS as usize, earlier))
+        });
+        let Some((column, earlier)) = blocked.min_by_key(|(column, _)| *column) else {
+            return Ok(cells.parts().all(|part| part.words & !shadow.pages[part.page].written(WHOLE) == 0));
+        };
+        let earlier = self.events.get(earlier);
+        let does = if overwrites { "writes" } else { "reads" };
+        let needs = if self.observed(by, earlier, View::Sync) {
+            "without tcgen05.fence::after_thread_sync since observing"
+        } else {
+            "without having observed"
+        };
+        Err(format!(
+            "{does} tensor-memory column {column} {needs} the access it conflicts with, `{}`",
+            self.program.text(earlier.pc as usize)
+        ))
     }
 
     /// Reads tensor-memory cells; false where some hold nothing yet.
-    fn tmem_read(&mut self, c: usize, by: Agent, cells: &[usize], event: Event) -> Step<bool> {
-        let mut written = true;
-        for &i in cells {
-            let cell = &self.ctas[c].cells[i];
-            written &= cell.written;
-            let write = cell.track.writes.to(WHOLE).find(|write| !self.observed(by, *write, View::Tmem));
-            if let Some(write) = write {
-                return Err(self.tmem_race("reads", by, i, write));
-            }
-            self.ctas[c].cells[i].track.reads.note(WHOLE, event);
-            self.ctas[c].columns.used(i / GROUP_WARPS);
-        }
+    fn tmem_read(&mut self, c: usize, by: Agent, cells: &Cells, access: Access) -> Step<bool> {
+        let written = self.tmem_order(c, by, cells, false)?;
+        let cta = &mut self.ctas[c];
+        cells.parts().for_each(|part| cta.cells.note_read(&part, access.class, &self.events));
+        cells.columns.clone().for_each(|column| cta.columns.used(column));
         Ok(written)
     }
 
     /// [`Self::tmem_read`] by a product, which uses whatever it finds.
-    fn tmem_operand(&mut self, c: usize, by: Agent, cells: &[usize], event: Event) -> Step<()> {
-        if self.tmem_read(c, by, cells, event)? {
+    fn tmem_operand(&mut self, c: usize, by: Agent, cells: &Cells, access: Access) -> Step<()> {
+        if self.tmem_read(c, by, cells, access)? {
             Ok(())
         } else {
             Err("takes an operand from tensor memory nothing wrote".into())
         }
     }
 
-    fn tmem_write(&mut self, c: usize, by: Agent, cells: &[usize], event: Event) -> Step<()> {
-        for &i in cells {
-            let cell = &self.ctas[c].cells[i];
-            let earlier = cell.track.all().find(|e| !self.observed(by, *e, View::Tmem));
-            if let Some(earlier) = earlier {
-                return Err(self.tmem_race("writes", by, i, earlier));
-            }
-            let cell = &mut self.ctas[c].cells[i];
-            cell.written = true;
-            cell.track.note_write(WHOLE, event);
-            self.ctas[c].columns.used(i / GROUP_WARPS);
-        }
+    fn tmem_write(&mut self, c: usize, by: Agent, cells: &Cells, access: Access) -> Step<()> {
+        self.tmem_order(c, by, cells, true)?;
+        let cta = &mut self.ctas[c];
+        // What a cell holds is never looked at, only whether something wrote it.
+        cells.parts().for_each(|part| cta.cells.overwrite(&part, Val::known(0), access.class));
+        cells.columns.clone().for_each(|column| cta.columns.used(column));
         Ok(())
-    }
-
-    fn tmem_race(&self, does: &str, by: Agent, cell: usize, earlier: Event) -> String {
-        let needs = if self.observed(by, earlier, View::Sync) {
-            "without tcgen05.fence::after_thread_sync since observing"
-        } else {
-            "without having observed"
-        };
-        format!(
-            "{does} tensor-memory column {} {needs} the access it conflicts with, `{}`",
-            cell / GROUP_WARPS,
-            self.program.text(earlier.pc as usize)
-        )
     }
 
     // --- overlap ------------------------------------------------------------------------------
 
     /// What `lane` has observed, over all components.
     fn knowledge(&self, (c, w, lane): (usize, usize, usize)) -> Knowledge {
-        self.ctas[c].warps[w].observed(1 << lane).sync
+        self.ctas[c].warps[w].known(1 << lane)
     }
 
-    /// Adds to `needed` all that warp `w` of CTA `c` learns by waiting for `event`.
-    fn learn(&self, (c, w): (usize, usize), needed: &mut Knowledge, event: Event) {
-        if event.comp == TICKET {
+    /// Adds to `needed` all that warp `w` of CTA `c` learns by waiting for `causes`.
+    fn learn(&self, (c, w): (usize, usize), needed: &mut Knowledge, causes: &[u32]) {
+        // The copies of a stage are many accesses that complete together.
+        let mut completions: Vec<Completion> = Vec::new();
+        let mut complete = |event: &Event| {
+            if !completions.contains(&(event.comp, event.time)) {
+                completions.push((event.comp, event.time));
+            }
+        };
+        for cause in causes {
+            let event = self.events.get(Access { class: *cause, lane: MANY_LANES });
+            if event.comp != TICKET {
+                complete(&event);
+                continue;
+            }
             let ticket = &self.tickets[event.time as usize];
-            for done in &ticket.done {
+            for (_, done) in &ticket.done {
                 match ticket.copied {
                     // A warp that waits for its own copies learns only that they arrived, whatever else it
                     // knew by then.
                     Some((queue, group)) if done.comp == self.warp_comp(c, w) => raise(needed, queue, group),
-                    _ => self.learn((c, w), needed, *done),
+                    _ => complete(done),
                 }
             }
-            return;
         }
-        raise(needed, event.comp, event.time);
         let n_warps = self.n_warps() as u32;
-        if event.comp < self.ctas.len() as u32 * n_warps {
-            let (c, w) = ((event.comp / n_warps) as usize, (event.comp % n_warps) as usize);
-            let warp = &self.ctas[c].warps[w];
-            match warp.past.get(event.time as usize - 1) {
-                Some(known) => join(needed, known),
-                None => join(needed, &warp.observed(ALL_LANES).sync),
+        for (comp, time) in completions {
+            raise(needed, comp, time);
+            if comp < self.ctas.len() as u32 * n_warps {
+                let warp = &self.ctas[(comp / n_warps) as usize].warps[(comp % n_warps) as usize];
+                match warp.past.get(time as usize - 1) {
+                    Some(known) => join(needed, known),
+                    None => join(needed, &warp.known(ALL_LANES)),
+                }
+            } else if let Some((_, known)) = self.issued.get(&(comp, time)) {
+                join(needed, known);
             }
-        } else if let Some((_, known)) = self.issued.get(&(event.comp, event.time)) {
-            join(needed, known);
         }
     }
 
-    /// The distinct accesses in `tracks` that `queue` must wait for: the writes, and the reads too where
-    /// it will overwrite.
-    fn causes<'t>(
-        tracks: impl Iterator<Item = &'t Track>,
+    /// Adds to `causes` the classes of the accesses to `part` of `shadow` that `queue` must wait for: the writes, and
+    /// the reads too where it will overwrite.
+    fn add_causes(
+        &self,
+        causes: &mut Vec<u32>,
+        shadow: &Shadow,
+        part: &Part,
         overwrites: bool,
         queue: Option<Queue>,
-    ) -> Vec<Event> {
-        let mut found = Vec::<Event>::new();
-        for track in tracks {
-            let reads = track.reads.iter().filter(|_| overwrites);
-            for (_, event) in track.writes.iter().chain(reads) {
-                let known = |e: &Event| (e.comp, e.time) == (event.comp, event.time);
-                if queue != Some(Queue::Products(event.comp)) && !found.iter().any(known) {
-                    found.push(*event);
-                }
+    ) {
+        let page = &shadow.pages[part.page];
+        let reads = page.touches(Kind::Read).iter().filter(|_| overwrites);
+        for touch in page.touches(Kind::Write).iter().chain(reads) {
+            let known = causes.iter().rev().take(4).any(|known| *known == touch.class);
+            if touch.on(part.words, WHOLE) == 0 || known {
+                continue;
+            }
+            let event = self.events.get(Access { class: touch.class, lane: MANY_LANES });
+            if queue.is_none_or(|queue| queue != Queue::Products(event.comp)) {
+                causes.push(touch.class);
             }
         }
-        found
     }
 
-    fn shared_causes(&self, c: usize, spans: &[(u32, u32)], overwrites: bool) -> Step<Vec<Event>> {
-        let words = &self.ctas[c].smem;
-        let spans: Step<Vec<_>> = spans.iter().map(|(at, bytes)| self.shared_span(*at, *bytes)).collect();
-        let tracks = spans?.into_iter().flatten().map(|i| &words[i].track);
-        Ok(Self::causes(tracks, overwrites, None))
+    fn shared_causes(
+        &self,
+        causes: &mut Vec<u32>,
+        c: usize,
+        spans: &[(u32, u32)],
+        overwrites: bool,
+    ) -> Step<()> {
+        for (at, bytes) in spans {
+            for part in parts(self.shared_span(*at, *bytes)?, WHOLE, MANY_LANES) {
+                self.add_causes(causes, &self.ctas[c].smem, &part, overwrites, None);
+            }
+        }
+        Ok(())
     }
 
-    fn tmem_causes(&self, c: usize, cells: &[usize], overwrites: bool, queue: Queue) -> Vec<Event> {
-        let tracks = cells.iter().map(|i| &self.ctas[c].cells[*i].track);
-        Self::causes(tracks, overwrites, Some(queue))
+    fn tmem_causes(&self, causes: &mut Vec<u32>, c: usize, cells: &Cells, overwrites: bool, queue: Queue) {
+        for part in cells.parts() {
+            self.add_causes(causes, &self.ctas[c].cells, &part, overwrites, Some(queue));
+        }
     }
 
     /// Whether `by` has seen the end of every read of what `write` left in `word`, and whether tensor cores
     /// were among the readers.
     fn used_up(&self, by: (usize, usize, usize), (word, write): (usize, Completion)) -> (bool, bool) {
         let (c, w, lane) = by;
-        let track = &self.ctas[c].smem[word].track;
-        if !track.writes.iter().any(|(_, event)| (event.comp, event.time) == write) {
+        let events = |kind| self.ctas[c].smem.to(word, kind).map(|access| self.events.get(access));
+        if !events(Kind::Write).any(|event| (event.comp, event.time) == write) {
             return (true, false);
         }
         let by = self.agent(c, w, lane, Proxy::Generic);
         let (mut read, mut seen, mut fed) = (false, true, false);
-        for (_, event) in track.reads.iter() {
+        for event in events(Kind::Read) {
             read = true;
-            seen &= self.observed(by, *event, View::Sync);
+            seen &= self.observed(by, event, View::Sync);
             fed |= matches!(
                 self.program.ops[event.pc as usize].inst,
                 PtxInst::LdMatrix { .. } | PtxInst::WgmmaMma { .. } | PtxInst::Tcgen05Mma { .. }
@@ -2092,13 +2409,21 @@ impl<'a> Machine<'a> {
 
     /// What the loads of a warp may wait for, once they overwrite `spans`, each an address and a size.
     fn load_needs(&mut self, (c, w): (usize, usize), spans: &[(u32, u32)]) -> Step<Knowledge> {
+        let mut causes = Vec::new();
+        self.shared_causes(&mut causes, c, spans, true)?;
         let mut needed = std::mem::take(&mut self.ctas[c].warps[w].load_needs);
-        for cause in self.shared_causes(c, spans, true)? {
-            self.learn((c, w), &mut needed, cause);
-        }
-        self.ctas[c].warps[w].load_needs = needed.clone();
-        join(&mut needed, &self.ctas[c].warps[w].informed);
+        self.learn((c, w), &mut needed, &causes);
+        let warp = &mut self.ctas[c].warps[w];
+        warp.load_needs.clone_from(&needed);
+        join(&mut needed, &warp.informed);
         Ok(needed)
+    }
+
+    /// Warp `w` of CTA `c` read what the writes `causes` left in shared memory, and may act on it.
+    fn inform(&mut self, (c, w): (usize, usize), causes: &[u32]) {
+        let mut informed = std::mem::take(&mut self.ctas[c].warps[w].informed);
+        self.learn((c, w), &mut informed, causes);
+        self.ctas[c].warps[w].informed = informed;
     }
 
     /// A TMA load about to write `bytes` at `at`, part of the batch that completes barrier `index`'s phase.
@@ -2209,18 +2534,21 @@ impl<'a> Machine<'a> {
 
     /// An ordinary store by lane 0 of a warp about to write `bytes` it loaded from global memory at `at`. Tensor
     /// cores may read what it fills; such a batch is complete once they have.
-    fn note_fill(&mut self, (c, w): (usize, usize), pc: usize, (at, bytes): (u32, u32), write: Event) {
-        let last = (at as usize / 4, (write.comp, write.time));
+    fn note_fill(&mut self, (c, w): (usize, usize), pc: usize, (at, bytes): (u32, u32)) {
+        let last = (at as usize / 4, (self.warp_comp(c, w), self.ctas[c].warps[w].now));
         // Changing what a load brought is work on its stage, not another stage.
-        let loaded = |event: &Event| match event.comp {
-            TICKET => self.tickets[event.time as usize].queue.is_none(),
-            comp => self.queues.loads.contains_key(&comp),
+        let loaded = |write: Access| {
+            let event = self.events.get(write);
+            match event.comp {
+                TICKET => event.queue.is_none(),
+                comp => self.queues.loads.contains_key(&comp),
+            }
         };
-        if self.ctas[c].smem[last.0].track.writes.iter().any(|(_, event)| loaded(event)) {
+        if self.ctas[c].smem.to(last.0, Kind::Write).any(loaded) {
             return;
         }
         let warp = &mut self.ctas[c].warps[w];
-        let (epoch, laps) = (warp.epoch, warp.laps.clone());
+        let epoch = warp.epoch;
         let mut fills = warp.fills.remove(&pc).unwrap_or_default();
         let open = fills.epoch == epoch;
         if let Some(batch) = fills.stages.batches.last_mut().filter(|_| open) {
@@ -2249,7 +2577,7 @@ impl<'a> Machine<'a> {
                 needed: known.clone(),
                 known,
                 live: live.clone(),
-                laps,
+                laps: self.ctas[c].warps[w].laps.clone(),
             });
             fills.stages.last.push(last);
             live.push(nth);
@@ -2259,12 +2587,10 @@ impl<'a> Machine<'a> {
     }
 
     /// A tensor product (or scale copy) of `place`'s warp that had to follow `causes`.
-    fn note_product(&mut self, place: (usize, usize, usize), causes: &[Event]) {
+    fn note_product(&mut self, place: (usize, usize, usize), causes: &[u32]) {
         let (c, w, _) = place;
         let mut needed = std::mem::take(&mut self.ctas[c].warps[w].product_needs);
-        for cause in causes {
-            self.learn((c, w), &mut needed, *cause);
-        }
+        self.learn((c, w), &mut needed, causes);
         self.ctas[c].warps[w].product_needs = needed;
         if self.ctas[c].warps[w].products.is_none() {
             let known = self.knowledge(place);
@@ -2276,54 +2602,71 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// The event of a product not yet committed, and the queue that orders it.
-    fn product_event(&self, c: usize, w: usize) -> (Event, Queue) {
+    /// The access of a product not yet committed, and the queue that orders it.
+    fn product_access(&mut self, c: usize, w: usize) -> (Access, Queue) {
         let comp = self.product_comp(c, w);
         let time = self.ctas[c].warps[w].commits + 1;
-        let event =
-            Event { comp, time, epoch: 0, lane: MANY_LANES, proxy: Proxy::Tensor, pc: self.pc };
-        (event, Queue::Products(comp))
+        let (pc, queue) = (self.pc, None);
+        let event = Event { comp, time, epoch: 0, lane: MANY_LANES, proxy: Proxy::Tensor, pc, queue };
+        (self.events.add(event), Queue::Products(comp))
     }
 
     /// `cells` stop holding what they held: a product that does not accumulate starts over in them.
-    fn tmem_restart(&mut self, c: usize, by: Agent, cells: &[usize]) {
+    fn tmem_restart(&mut self, c: usize, by: Agent, cells: &Cells) {
         let cta = &self.ctas[c];
-        let done = |column: usize| {
-            cta.cells[column * GROUP_WARPS..][..GROUP_WARPS]
-                .iter()
-                .flat_map(|cell| cell.track.all())
-                .all(|event| self.observed(by, event, View::Sync))
-        };
-        let finished = cta.columns.in_use().filter(|column| done(*column)).collect();
-        let columns = cells.iter().map(|i| i / GROUP_WARPS).collect();
-        self.ctas[c].columns.restart(columns, finished);
+        let mut done = [true; TMEM_COLUMNS as usize];
+        let mut seen = None;
+        for (at, page) in cta.cells.pages.iter().enumerate() {
+            let accesses = |kind| page.accesses(kind, u64::MAX, WHOLE);
+            for (cells, access) in accesses(Kind::Write).chain(accesses(Kind::Read)) {
+                if seen == Some(access) || self.observed(by, self.events.get(access), View::Sync) {
+                    seen = Some(access);
+                    continue;
+                }
+                bits(cells).for_each(|cell| done[(at * PAGE + cell) % TMEM_COLUMNS as usize] = false);
+            }
+        }
+        let finished: Vec<usize> = cta.columns.in_use().filter(|column| done[*column]).collect();
+        self.ctas[c].columns.restart(cells.columns.clone(), finished);
     }
 
-    /// A global store of `bytes` to `at` by one lane, `scalar` if a vector could have held more of it.
-    fn note_global_store(
+    /// Global stores of `bytes` by each lane of `mask` in statement `op`, at `at` where all their addresses are
+    /// known; `scalar` if a vector could have held more of each.
+    fn note_global_stores(
         &mut self,
-        (c, w, lane): (usize, usize, usize),
-        at: Val,
-        bytes: u32,
-        scalar: bool,
-    ) {
+        (c, w): (usize, usize),
+        op: &Op,
+        mask: u32,
+        at: Option<&[u64; LANES]>,
+        (bytes, scalar): (u32, bool),
+    ) -> Option<ScalarStore> {
         let pc = self.pc as usize;
         let warp = &mut self.ctas[c].warps[w];
         if let Some(drained) = &mut warp.drained {
             drained.store.get_or_insert(pc);
         }
-        let run = &mut warp.store_runs[lane];
-        if !scalar || !at.is_known() {
-            run.end();
-            return;
+        let step_of = op.around.step(&warp.laps);
+        let store = scalar.then_some(ScalarStore { pc, bytes, epoch: warp.epoch, step_of });
+        match at {
+            Some(at) => self.coverage.note_store(self.index, &mut warp.store_runs, mask, at, store),
+            None => warp.store_runs.end(mask),
         }
-        let step_of = step_of(&self.program.loops, &warp.laps, pc);
-        let store = ScalarStore { pc, at: at.bits, bytes, epoch: warp.epoch, step_of };
-        self.coverage.pipelines.stores.store(run, store);
+        store
     }
 
-    /// Hands what this launch overlapped to the verdict over all launches.
-    fn note_pipelines(&mut self) {
+    /// Hands what this run showed to the verdict over all launches, for each of the launches it stands for.
+    fn finish(&mut self) {
+        let longest_trip = self.note_pipelines();
+        for index in std::iter::once(self.index).chain(self.followers.finished()) {
+            let launch = &mut self.coverage.launches[index];
+            launch.phases = launch.phases.max(self.phases);
+            launch.longest_trip = launch.longest_trip.max(longest_trip);
+            launch.conditional_store |= self.conditional_store;
+        }
+    }
+
+    /// Notes how the asynchronous work overlapped; the most batches in one trip.
+    fn note_pipelines(&mut self) -> usize {
         let mut fed = BTreeSet::new();
         for (c, cta) in self.ctas.iter().enumerate() {
             for (w, warp) in cta.warps.iter().enumerate() {
@@ -2340,14 +2683,10 @@ impl<'a> Machine<'a> {
         let own = if program.shares_threads { OwnWaits::Loads } else { OwnWaits::Nothing };
         let pipelines = &mut coverage.pipelines;
         let issued_by = |done: Completion| issued.get(&done).map_or(0, |(pc, _)| *pc);
+        let mut longest = 0;
         let mut note = |stages: &Stages, waits: &OwnWaits| {
-            pipelines.note_batches(
-                &program.loops,
-                queues,
-                &stages.batches,
-                waits,
-                issued_by,
-            );
+            let trip = pipelines.note_batches(&program.loops, queues, &stages.batches, waits, issued_by);
+            longest = longest.max(trip);
         };
         for (c, cta) in ctas.iter().enumerate() {
             note(&cta.loads, &own);
@@ -2366,15 +2705,12 @@ impl<'a> Machine<'a> {
             for bytes in loads.chain(cta.copied.values().copied()) {
                 pipelines.note_stage(bytes);
             }
-            for (i, word) in cta.smem.iter() {
-                if word.written != 0 || word.barrier.is_some() {
-                    pipelines.use_word(i);
-                }
-            }
+            cta.smem.written().for_each(|word| pipelines.use_word(word));
             if let Some(tmem) = &cta.tmem {
                 pipelines.note_tensor_memory(tmem.columns, cta.columns.most_live());
             }
         }
+        longest
     }
 
     // --- exit ---------------------------------------------------------------------------------
@@ -2392,17 +2728,21 @@ impl<'a> Machine<'a> {
                 return Err(format!("{place} before a tcgen05.commit covers its last product"));
             }
             // Its shared memory is freed once its own threads leave, whoever still reads it.
-            for (i, word) in cta.smem.iter() {
-                let pending = word.track.all().any(|event| {
-                    event.proxy != Proxy::Generic
-                        && !(0..cta.warps.len()).any(|w| {
-                            (0..LANES).any(|lane| {
-                                self.observed(self.agent(c, w, lane, Proxy::Generic), event, View::Sync)
-                            })
-                        })
+            let observes = |event: Event| {
+                let mut agents = (0..cta.warps.len()).flat_map(|w| (0..LANES).map(move |lane| (w, lane)));
+                agents.any(|(w, lane)| self.observed(self.agent(c, w, lane, Proxy::Generic), event, View::Sync))
+            };
+            let mut over = None;
+            for (at, page) in cta.smem.pages.iter().enumerate() {
+                let accesses = |kind| page.accesses(kind, u64::MAX, WHOLE);
+                let in_use = accesses(Kind::Write).chain(accesses(Kind::Read)).filter(|(_, access)| {
+                    let event = self.events.get(*access);
+                    let ended = over == Some(*access) || event.proxy == Proxy::Generic || observes(event);
+                    over = if ended { Some(*access) } else { over };
+                    !ended
                 });
-                if pending {
-                    return Err(format!("{place} while shared byte {} is still in use", 4 * i));
+                if let Some(word) = in_use.map(|(words, _)| at * PAGE + words.trailing_zeros() as usize).min() {
+                    return Err(format!("{place} while shared byte {} is still in use", 4 * word));
                 }
             }
         }
@@ -2454,7 +2794,105 @@ impl<'a> Machine<'a> {
         Ok(released)
     }
 
-    // --- instructions -------------------------------------------------------------------------
+    // --- plain instructions -------------------------------------------------------------------
+
+    /// Executes `op`, which concerns only the lanes that run it and is no branch.
+    fn exec_plain(&mut self, (c, w): (usize, usize), pc: usize, op: &Op, mask: u32) -> Step<()> {
+        let warp = self.warp_comp(c, w) as usize;
+        self.decide(op, warp, mask)?;
+        match &op.inst {
+            PtxInst::Scalar { op: scalar, dst, .. } => {
+                let regs = &mut self.ctas[c].warps[w].regs;
+                let out = regs.eval(*scalar, &op.srcs, mask, pc);
+                if op.differs && self.followers.on != 0 {
+                    self.followers.scalar((warp, regs), (*scalar, *dst, &op.srcs), (mask, pc), out);
+                }
+                regs.put(*dst, mask, out);
+            }
+            PtxInst::Unpack { dst, src } => {
+                let regs = &mut self.ctas[c].warps[w].regs;
+                let bits = 32 / dst.len() as u32;
+                let low = (1u64 << bits) - 1;
+                let same = regs.same(*src, mask);
+                let vals: [Val; LANES] = std::array::from_fn(|lane| regs.get(*src, lane));
+                for (i, &reg) in dst.iter().enumerate() {
+                    let part = |val: Val| {
+                        if val.is_known() {
+                            Val::known(val.bits >> (bits * i as u32) & low)
+                        } else {
+                            Val::within(0, low, val.by)
+                        }
+                    };
+                    if let Some(val) = same {
+                        regs.fill(reg, mask, part(val));
+                    } else {
+                        lanes(mask).for_each(|lane| regs.compute(lane, part(vals[lane])));
+                        regs.put(reg, mask, Out::Row);
+                    }
+                    self.followers.same(warp, reg, mask);
+                }
+            }
+            PtxInst::Pack { dst, srcs } => {
+                let regs = &mut self.ctas[c].warps[w].regs;
+                let bits = 32 / srcs.len() as u32;
+                let same: Option<Vec<Val>> = srcs.iter().map(|reg| regs.same(*reg, mask)).collect();
+                if let Some(parts) = same {
+                    regs.fill(*dst, mask, packed(parts.into_iter(), bits));
+                } else {
+                    for lane in lanes(mask) {
+                        let out = packed(srcs.iter().map(|&reg| regs.get(reg, lane)), bits);
+                        regs.compute(lane, out);
+                    }
+                    regs.put(*dst, mask, Out::Row);
+                }
+                self.followers.same(warp, *dst, mask);
+            }
+            PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+                let mut left = mask;
+                while left != 0 {
+                    let lane = left.trailing_zeros() as usize;
+                    let same = self.ctas[c].warps[w].regs.same(reg_of(&addr.base), left).is_some();
+                    let group = if same { left } else { 1 << lane };
+                    let at = self.known_operand((c, w, lane), &addr.base, "a parameter address")?;
+                    let index = ((at ^ PARAM_BASE) >> PARAM_SHIFT) as usize;
+                    let val = match self.launch.params.get(index) {
+                        Some((_, ParamValue::Word(word))) if addr.offset == 0 => *word,
+                        _ => return Err("reads a parameter that is not a scalar".into()),
+                    };
+                    self.ctas[c].warps[w].regs.fill(dst[0], group, Val::known(val));
+                    if self.followers.on != 0 {
+                        self.followers.load_param(warp, dst[0], group, index);
+                    }
+                    left &= !group;
+                }
+            }
+            PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+                self.global_load((c, w), pc, mask, *ty, (dst, addr))?;
+            }
+            PtxInst::Load { space: Space::Shared, ty, dst, addr } => {
+                self.shared_load((c, w), pc, mask, ty.bytes(), (dst, addr))?;
+                dst.iter().for_each(|&reg| self.followers.same(warp, reg, mask));
+            }
+            PtxInst::Store { space: Space::Global, .. } | PtxInst::RedGlobalAddF32 { .. } => {
+                self.global_store((c, w), op, mask)?;
+            }
+            PtxInst::Store { space: Space::Shared, ty, addr, src } => {
+                self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
+            }
+            PtxInst::Store { space: Space::Param, .. } => return Err("parameters are read-only".into()),
+            PtxInst::AtomSharedAddU32 { dst, addr, src } => {
+                for lane in lanes(mask) {
+                    self.shared_add((c, w, lane), pc, *dst, addr, self.operand((c, w, lane), src))?;
+                }
+                self.followers.same(warp, *dst, mask);
+            }
+            PtxInst::NoUnroll => {}
+            _ => return Err("is not a plain instruction".into()),
+        }
+        Ok(())
+    }
+
+    // --- synchronizing instructions -----------------------------------------------------------
 
     fn exec(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<Next> {
         let program = self.program;
@@ -2474,120 +2912,6 @@ impl<'a> Machine<'a> {
             return Ok(next);
         }
         match inst {
-            PtxInst::Scalar { op, dst, srcs } => {
-                let mut vals = [Val::known(0); 3];
-                if srcs.iter().all(|src| self.is_same(c, w, src)) {
-                    let lane = mask.trailing_zeros() as usize;
-                    for (val, src) in vals.iter_mut().zip(srcs) {
-                        *val = self.operand(c, w, lane, src)?;
-                    }
-                    let out = eval_val(*op, vals, srcs.len(), pc);
-                    self.ctas[c].warps[w].fill(*dst, mask, out);
-                    return Ok(Next::Advance);
-                }
-                let mut out = [Val::known(0); LANES];
-                for lane in lanes(mask) {
-                    for (val, src) in vals.iter_mut().zip(srcs) {
-                        *val = self.operand(c, w, lane, src)?;
-                    }
-                    out[lane] = eval_val(*op, vals, srcs.len(), pc);
-                }
-                self.ctas[c].warps[w].write(*dst, mask, &out);
-                Ok(Next::Advance)
-            }
-            PtxInst::Unpack { dst, src } => {
-                let warp = &mut self.ctas[c].warps[w];
-                let bits = 32 / dst.len() as u32;
-                for lane in lanes(mask) {
-                    let val = warp.get(*src, lane);
-                    let low = (1u64 << bits) - 1;
-                    for (i, &reg) in dst.iter().enumerate() {
-                        let part = if val.is_known() {
-                            Val::known(val.bits >> (bits * i as u32) & low)
-                        } else {
-                            Val::within(0, low, val.by)
-                        };
-                        warp.set(reg, lane, part);
-                    }
-                }
-                Ok(Next::Advance)
-            }
-            PtxInst::Pack { dst, srcs } => {
-                let warp = &mut self.ctas[c].warps[w];
-                let bits = 32 / srcs.len() as u32;
-                for lane in lanes(mask) {
-                    let parts = srcs.iter().map(|&reg| warp.get(reg, lane));
-                    let out = packed(parts, bits);
-                    warp.set(*dst, lane, out);
-                }
-                Ok(Next::Advance)
-            }
-            PtxInst::Load { space, ty, dst, addr } => {
-                for lane in lanes(mask) {
-                    self.load((c, w, lane), pc, (*space, *ty), dst, addr)?;
-                }
-                Ok(Next::Advance)
-            }
-            PtxInst::Store { space: Space::Global, ty, addr, src } => {
-                let bytes = ty.bytes() * src.len() as u32;
-                for lane in lanes(mask) {
-                    for value in src {
-                        self.check_written(self.operand(c, w, lane, value)?)?;
-                    }
-                    let at = self.global_addr((c, w, lane), addr)?;
-                    Self::check_global_aligned(at, bytes)?;
-                    self.global_write(at, bytes)?;
-                    self.note_global_store((c, w, lane), at, bytes, src.len() == 1);
-                }
-                Ok(Next::Advance)
-            }
-            PtxInst::Store { space: Space::Shared, ty, addr, src } => {
-                let bytes = ty.bytes();
-                for lane in lanes(mask) {
-                    let total = bytes * src.len() as u32;
-                    let (at, last) = self.shared_range((c, w, lane), addr)?;
-                    let vals = src
-                        .iter()
-                        .map(|s| self.operand(c, w, lane, s))
-                        .collect::<Step<Vec<_>>>()?;
-                    let by = self.agent(c, w, lane, Proxy::Generic);
-                    let event = self.event(c, w, lane as u8);
-                    if at == last {
-                        self.check_aligned(at, total)?;
-                        if lane == 0 && vals.iter().any(|val| self.program.is_loaded(*val)) {
-                            self.note_fill((c, w), pc, (at, total), event);
-                        }
-                        self.shared_write(c, by, (at, total), event, None, |word| {
-                            store_word(&vals, bytes, at, word)
-                        })?;
-                    } else {
-                        self.scatter((c, w, lane), pc, (at, last), total)?;
-                    }
-                }
-                Ok(Next::Advance)
-            }
-            PtxInst::Store { space: Space::Param, .. } => Err("parameters are read-only".into()),
-            PtxInst::AtomSharedAddU32 { dst, addr, src } => {
-                for lane in lanes(mask) {
-                    let add = self.operand(c, w, lane, src)?;
-                    self.shared_add((c, w, lane), pc, *dst, addr, add)?;
-                }
-                Ok(Next::Advance)
-            }
-            PtxInst::RedGlobalAddF32 { addr, src } => {
-                for lane in lanes(mask) {
-                    let first = self.global_addr((c, w, lane), addr)?;
-                    Self::check_global_aligned(first, 4 * src.len() as u32)?;
-                    for (i, part) in src.iter().enumerate() {
-                        self.check_written(self.operand(c, w, lane, part)?)?;
-                        let at = Val { bits: first.bits.wrapping_add(4 * i as u64), ..first };
-                        self.global_add(at, 4)?;
-                    }
-                    let coalesces = self.launch.vector_reductions && src.len() == 1;
-                    self.note_global_store((c, w, lane), first, 4 * src.len() as u32, coalesces);
-                }
-                Ok(Next::Advance)
-            }
             PtxInst::BarSync { id, threads } => {
                 let block: u32 = self.launch.block.iter().product();
                 let need = threads.unwrap_or(block);
@@ -2607,8 +2931,8 @@ impl<'a> Machine<'a> {
                         return Err("an mbarrier with no participants never completes".into());
                     }
                     let by = self.agent(c, w, lane, Proxy::Generic);
-                    let event = self.event(c, w, lane as u8);
-                    self.shared_write(c, by, (at, 8), event, None, |_| Val::unknown(pc))?;
+                    let access = self.access(c, w).by_lane(lane);
+                    self.shared_write(c, by, (at, 8), access, None, Val::unknown(pc))?;
                     let index = self.barriers.len();
                     self.barriers.push(Barrier {
                         at,
@@ -2624,7 +2948,7 @@ impl<'a> Machine<'a> {
                     });
                     self.ctas[c].barriers.insert(at, index);
                     for word in at as usize / 4..at as usize / 4 + 2 {
-                        self.ctas[c].smem[word].barrier = Some(index as u32);
+                        self.ctas[c].smem.pages[word / PAGE].barrier |= 1 << (word % PAGE);
                     }
                 }
                 Ok(Next::Advance)
@@ -2670,7 +2994,6 @@ impl<'a> Machine<'a> {
                             waiting |= 1 << lane;
                         } else {
                             warp.polled[lane] = polled;
-                            warp.set(*pred, lane, Val::known(0));
                             failed |= 1 << lane;
                         }
                     } else {
@@ -2678,14 +3001,15 @@ impl<'a> Machine<'a> {
                     }
                 }
                 let comp = self.warp_comp(c, w);
+                if failed != 0 {
+                    self.ctas[c].warps[w].regs.fill(*pred, failed, Val::known(0));
+                }
                 let mut passed = failed;
                 for (index, mask) in through {
                     let published = self.barriers[index].published.clone();
                     let warp = &mut self.ctas[c].warps[w];
                     warp.observe(mask, |clock| clock.acquire(&published));
-                    for lane in lanes(mask) {
-                        warp.set(*pred, lane, Val::known(1));
-                    }
+                    warp.regs.fill(*pred, mask, Val::known(1));
                     let now = warp.now;
                     self.barriers[index].waiters.push((comp, now));
                     passed |= mask;
@@ -2716,11 +3040,12 @@ impl<'a> Machine<'a> {
             PtxInst::MbarInitFence => {
                 let lane = mask.trailing_zeros() as usize;
                 let by = self.agent(c, w, lane, Proxy::Generic);
-                let event = self.event(c, w, by.lane);
+                let access = self.access(c, w).by_lane(lane);
+                let event = self.events.get(access);
                 for index in self.ctas[c].barriers.values().copied().collect::<Vec<_>>() {
                     let at = self.barriers[index].at as usize / 4;
-                    let init = self.ctas[c].smem[at].track.writes.to(WHOLE).next();
-                    if init.is_some_and(|init| self.observed(by, init, View::Sync)) {
+                    let init = self.ctas[c].smem.to(at, Kind::Write).next();
+                    if init.is_some_and(|init| self.observed(by, self.events.get(init), View::Sync)) {
                         self.barriers[index].cluster_visible = Some(event);
                     }
                 }
@@ -2734,7 +3059,7 @@ impl<'a> Machine<'a> {
                         return Err(format!("the cluster has no CTA {peer}"));
                     }
                     let mapped = Val::known((peer + 1) << 32 | (at & 0xffff_ffff));
-                    self.ctas[c].warps[w].set(*dst, lane, mapped);
+                    self.ctas[c].warps[w].regs.set(*dst, lane, mapped);
                 }
                 Ok(Next::Advance)
             }
@@ -2745,41 +3070,7 @@ impl<'a> Machine<'a> {
                 Ok(Next::Advance)
             }
             PtxInst::CpAsync { dst, src, src_bytes } => {
-                let mut spans = Vec::with_capacity(32);
-                for lane in lanes(mask) {
-                    let place = (c, w, lane);
-                    let from = self.global_addr(place, src)?;
-                    let bytes = match src_bytes {
-                        Some(bytes) => self.operand(c, w, lane, bytes)?,
-                        None => Val::known(16),
-                    };
-                    if bytes.is_known() && bytes.bits > 0 {
-                        Self::check_global_aligned(from, 16)?;
-                        self.global_read(from, bytes.bits as u32)?;
-                    }
-                    let at = self.shared_addr(place, dst)?;
-                    self.check_aligned(at, 16)?;
-                    spans.push((at, 16));
-                }
-                // The lanes wait together, so each may wait for what any of them needs.
-                let needed = self.load_needs((c, w), &spans)?;
-                if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
-                    join(&mut batch.needed, &needed);
-                }
-                for (lane, (at, _)) in lanes(mask).zip(spans) {
-                    let ticket = match self.ctas[c].warps[w].copies_open[lane] {
-                        Some(ticket) => ticket,
-                        None => self.open_ticket(None),
-                    };
-                    self.ctas[c].warps[w].copies_open[lane] = Some(ticket);
-                    self.ctas[c].warps[w].copy_bytes += 16;
-                    if lane == 0 {
-                        self.note_copy((c, w), pc, (at, ticket), needed.clone());
-                    }
-                    let by = self.agent(c, w, lane, Proxy::Generic);
-                    let event = self.ticket_event(ticket, Proxy::Generic);
-                    self.shared_write(c, by, (at, 16), event, None, |_| Val::unknown(pc))?;
-                }
+                self.copy_async((c, w), pc, mask, (dst, src, src_bytes.as_ref()))?;
                 Ok(Next::Advance)
             }
             PtxInst::CpAsyncCommit => {
@@ -2797,14 +3088,23 @@ impl<'a> Machine<'a> {
                 Ok(Next::Advance)
             }
             PtxInst::CpAsyncWait { pending } => {
+                let access = self.access(c, w);
+                // The lanes that see each group finish here.
+                let mut finished: Vec<(u32, u32)> = Vec::new();
                 for lane in lanes(mask) {
-                    let event = self.event(c, w, lane as u8);
-                    while self.ctas[c].warps[w].copies[lane].len() > *pending as usize {
-                        let group = self.ctas[c].warps[w].copies[lane].pop_front();
-                        if let Some(group) = group.filter(|g| *g != TICKET) {
-                            self.tickets[group as usize].done.push(event);
+                    let copies = &mut self.ctas[c].warps[w].copies[lane];
+                    while copies.len() > *pending as usize {
+                        let Some(group) = copies.pop_front().filter(|group| *group != TICKET) else {
+                            continue;
+                        };
+                        match finished.iter_mut().find(|(known, _)| *known == group) {
+                            Some((_, lanes)) => *lanes |= 1 << lane,
+                            None => finished.push((group, 1 << lane)),
                         }
                     }
+                }
+                for (group, lanes) in finished {
+                    self.tickets[group as usize].done.push((lanes, self.events.get(access)));
                 }
                 let comp = self.copy_comp(c, w);
                 let warp = &mut self.ctas[c].warps[w];
@@ -2849,9 +3149,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::DependencyWait | PtxInst::LaunchDependents | PtxInst::NoUnroll => {
-                Ok(Next::Advance)
-            }
+            PtxInst::DependencyWait | PtxInst::LaunchDependents => Ok(Next::Advance),
             PtxInst::ClcTryCancel { cluster, dst, bar } => {
                 for lane in lanes(mask) {
                     let place = (c, w, lane);
@@ -2868,38 +3166,35 @@ impl<'a> Machine<'a> {
                     let by = self.agent(c, w, lane, Proxy::Async);
                     let peers = if *cluster { 0..self.ctas.len() } else { c..c + 1 };
                     for peer in peers {
-                        let event = self.deliver(peer, by, bar, CLC_RESPONSE_BYTES)?;
+                        let access = self.deliver(peer, by, bar, CLC_RESPONSE_BYTES)?;
+                        let event = self.events.get(access);
                         self.issued.insert((event.comp, event.time), (pc, known.clone()));
-                        self.shared_write(peer, by, (to, CLC_RESPONSE_BYTES), event, None, |word| {
-                            Val::known(match word {
-                                0 => response & 0xffff_ffff,
-                                1 => response >> 32,
-                                _ => 0,
-                            })
-                        })?;
+                        for (at, word) in (to..).step_by(4).zip([response & 0xffff_ffff, response >> 32, 0, 0]) {
+                            self.shared_write(peer, by, (at, 4), access, None, Val::known(word))?;
+                        }
                     }
                 }
                 Ok(Next::Advance)
             }
             PtxInst::ClcIsCanceled { pred, query } => {
-                let warp = &mut self.ctas[c].warps[w];
+                let regs = &mut self.ctas[c].warps[w].regs;
                 for lane in lanes(mask) {
-                    let q = warp.get(*query, lane);
+                    let q = regs.get(*query, lane);
                     let canceled = if q.is_known() { Val::known(q.bits >> 63) } else { q };
-                    warp.set(*pred, lane, canceled);
+                    regs.set(*pred, lane, canceled);
                 }
                 Ok(Next::Advance)
             }
             PtxInst::ClcFirstCtaid { axis, dst, query } => {
-                let warp = &mut self.ctas[c].warps[w];
+                let regs = &mut self.ctas[c].warps[w].regs;
                 for lane in lanes(mask) {
-                    let q = warp.get(*query, lane);
+                    let q = regs.get(*query, lane);
                     let id = if q.is_known() {
                         Val::known(q.bits >> (21 * axis.index()) & 0x1f_ffff)
                     } else {
                         q
                     };
-                    warp.set(*dst, lane, id);
+                    regs.set(*dst, lane, id);
                 }
                 Ok(Next::Advance)
             }
@@ -2908,7 +3203,15 @@ impl<'a> Machine<'a> {
                 warp.live &= !mask;
                 Ok(Next::Moved)
             }
-            PtxInst::Bra { .. }
+            PtxInst::Scalar { .. }
+            | PtxInst::Unpack { .. }
+            | PtxInst::Pack { .. }
+            | PtxInst::Load { .. }
+            | PtxInst::Store { .. }
+            | PtxInst::AtomSharedAddU32 { .. }
+            | PtxInst::RedGlobalAddF32 { .. }
+            | PtxInst::NoUnroll
+            | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
             | PtxInst::VoteBallot { .. }
             | PtxInst::BarWarpSync { .. }
@@ -2940,8 +3243,7 @@ impl<'a> Machine<'a> {
                 self.full_mask(c, w, mask)?;
                 let limit = self.known_operand((c, w, 0), limit, "a shuffle limit")? as usize;
                 let (bound, split) = (limit & 31, limit >> 8 & 31);
-                let mut out = [Val::known(0); LANES];
-                for (lane, slot) in out.iter_mut().enumerate() {
+                for lane in 0..LANES {
                     let delta = self.known_operand((c, w, lane), delta, "a shuffle lane")?;
                     let delta = delta as usize & 31;
                     let (low, high) = (lane & split, (lane & split) | (bound & !split));
@@ -2951,35 +3253,30 @@ impl<'a> Machine<'a> {
                         ShflMode::Bfly => Some(lane ^ delta).filter(|from| *from <= high),
                         ShflMode::Idx => Some(low | (delta & !split)).filter(|from| *from <= high),
                     };
-                    *slot = self.ctas[c].warps[w].get(*src, from.unwrap_or(lane));
+                    let regs = &mut self.ctas[c].warps[w].regs;
+                    regs.compute(lane, regs.get(*src, from.unwrap_or(lane)));
                 }
-                self.ctas[c].warps[w].write(*dst, ALL_LANES, &out);
+                self.ctas[c].warps[w].regs.put(*dst, ALL_LANES, Out::Row);
             }
             PtxInst::VoteBallot { dst, pred, mask } => {
                 self.full_mask(c, w, mask)?;
-                let warp = &mut self.ctas[c].warps[w];
-                let out = packed((0..LANES).map(|lane| warp.get(*pred, lane)), 1);
-                warp.fill(*dst, ALL_LANES, out);
+                let regs = &mut self.ctas[c].warps[w].regs;
+                let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
+                regs.fill(*dst, ALL_LANES, out);
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;
                 self.ctas[c].warps[w].converge();
             }
             PtxInst::LdMatrix { dst, addr, .. } => {
-                for lane in 0..LANES {
-                    let at = self.shared_addr((c, w, lane), addr)?;
-                    self.check_aligned(at, 16)?;
-                    let by = self.agent(c, w, lane, Proxy::Generic);
-                    let event = self.event(c, w, lane as u8);
-                    self.shared_read(c, by, at, 16, event)?;
-                }
+                self.shared_reads((c, w), ALL_LANES, addr, 16)?;
                 for &reg in dst {
-                    self.ctas[c].warps[w].fill(reg, ALL_LANES, Val::unknown(pc));
+                    self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
                 }
             }
             PtxInst::MmaSync { d, .. } => {
                 for &reg in d {
-                    self.ctas[c].warps[w].fill(reg, ALL_LANES, Val::unknown(pc));
+                    self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
                 }
             }
             PtxInst::ClusterArrive => {
@@ -3020,11 +3317,11 @@ impl<'a> Machine<'a> {
                 self.check_aligned(at, 4)?;
                 // Any base the hardware may hand out but 0, so that code assuming 0 fails.
                 let base = TMEM_COLUMNS - columns;
-                let event = self.event(c, w, 0);
-                self.shared_write(c, leader, (at, 4), event, None, |_| Val::known(base.into()))?;
+                let access = self.access(c, w);
+                self.shared_write(c, leader, (at, 4), access, None, Val::known(base.into()))?;
                 let cta = &mut self.ctas[c];
                 cta.tmem = Some(Tmem { base, columns: *columns, freed: false });
-                cta.cells = vec![Cell::default(); TMEM_COLUMNS as usize * GROUP_WARPS];
+                cta.cells = Shadow::new(TMEM_COLUMNS as usize * GROUP_WARPS);
                 cta.holds_alloc_permit = true;
             }
             PtxInst::Tcgen05Relinquish { .. } => self.ctas[c].holds_alloc_permit = false,
@@ -3035,13 +3332,18 @@ impl<'a> Machine<'a> {
                     Some(t) if t.freed => return Err("tensor memory is already freed".into()),
                     _ => return Err("frees tensor memory the CTA did not allocate".into()),
                 }
-                for (i, cell) in self.ctas[c].cells.iter().enumerate() {
-                    if cell.track.all().any(|e| !self.observed(leader, e, View::Sync)) {
-                        return Err(format!(
-                            "frees tensor-memory column {} without having observed its last access",
-                            i / GROUP_WARPS
-                        ));
-                    }
+                let unseen = |access: Access| !self.observed(leader, self.events.get(access), View::Sync);
+                let pages = self.ctas[c].cells.pages.iter().enumerate();
+                let used = pages.flat_map(|(at, page)| {
+                    let accesses = |kind| page.accesses(kind, u64::MAX, WHOLE);
+                    accesses(Kind::Write).chain(accesses(Kind::Read)).map(move |(cells, access)| (at, cells, access))
+                });
+                let used = used.filter(|(_, _, access)| unseen(*access));
+                let column = used.flat_map(|(at, cells, _)| bits(cells).map(move |cell| at * PAGE + cell));
+                if let Some(column) = column.map(|cell| cell % TMEM_COLUMNS as usize).min() {
+                    return Err(format!(
+                        "frees tensor-memory column {column} without having observed its last access"
+                    ));
                 }
                 if let Some(tmem) = &mut self.ctas[c].tmem {
                     tmem.freed = true;
@@ -3058,15 +3360,15 @@ impl<'a> Machine<'a> {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
                 };
-                let event = self.ticket_event(ticket, Proxy::Async);
-                let written = self.tmem_read(c, by, &cells, event)?;
+                let access = self.ticket_access(ticket, Proxy::Async);
+                let written = self.tmem_read(c, by, &cells, access)?;
                 let val = if written { Val::unknown(pc) } else { Val::NEVER_WRITTEN };
                 let warp = &mut self.ctas[c].warps[w];
                 warp.tmem_reads = Some(ticket);
                 warp.drained = Some(Drained { load: pc, store: None });
                 for &reg in dst {
-                    warp.busy.insert(reg, Busy { ticket, unreadable: false });
-                    warp.fill(reg, ALL_LANES, val);
+                    warp.occupy(reg, Busy { ticket, unreadable: false });
+                    warp.regs.fill(reg, ALL_LANES, val);
                 }
             }
             PtxInst::Tcgen05St { addr, src } => {
@@ -3080,11 +3382,12 @@ impl<'a> Machine<'a> {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
                 };
-                self.tmem_write(c, by, &cells, self.ticket_event(ticket, Proxy::Async))?;
+                let access = self.ticket_access(ticket, Proxy::Async);
+                self.tmem_write(c, by, &cells, access)?;
                 let warp = &mut self.ctas[c].warps[w];
                 warp.tmem_writes = Some(ticket);
                 for &reg in src {
-                    warp.busy.insert(reg, Busy { ticket, unreadable: false });
+                    warp.occupy(reg, Busy { ticket, unreadable: false });
                 }
             }
             PtxInst::Tcgen05Wait { store } => {
@@ -3100,10 +3403,11 @@ impl<'a> Machine<'a> {
                     lane: MANY_LANES,
                     proxy: Proxy::Async,
                     pc: self.pc,
+                    queue: None,
                 };
                 if let Some(ticket) = ticket {
-                    warp.busy.retain(|_, busy| busy.ticket != ticket);
-                    self.tickets[ticket as usize].done.push(done);
+                    warp.free(ticket);
+                    self.tickets[ticket as usize].done.push((ALL_LANES, done));
                 }
                 let known = self.knowledge((c, w, 0));
                 self.issued.insert((comp, done.time), (pc, known));
@@ -3115,11 +3419,8 @@ impl<'a> Machine<'a> {
             | PtxInst::SetMaxNReg { .. } => return self.exec_group(c, w, pc),
             _ => return Err("is not a warp-wide instruction".into()),
         }
-        let defs = &program.ops[pc].defs;
         let warp = &mut self.ctas[c].warps[w];
-        for &reg in defs {
-            warp.last_def[reg as usize] = warp.steps;
-        }
+        warp.define(&program.ops[pc].defs);
         warp.advance(ALL_LANES);
         Ok(Next::Moved)
     }
@@ -3156,7 +3457,7 @@ impl<'a> Machine<'a> {
                 };
                 self.ctas[c].warps[first].wgmma_open = Some(ticket);
                 let by = Agent { queue: Some(queue), ..self.agent(c, first, 0, Proxy::Async) };
-                let event = self.ticket_event(ticket, Proxy::Async);
+                let access = self.ticket_access(ticket, Proxy::Async);
                 let mn_major = |flag: Option<&Operand<u32>>| -> Step<bool> {
                     match flag {
                         Some(flag) => {
@@ -3176,7 +3477,7 @@ impl<'a> Machine<'a> {
                 let desc = self.group_uniform(c, group.clone(), *b, "a matrix descriptor")?;
                 spans.extend(matrix_spans(desc, *n, *k, elem_bits(*b_elem), trans_b));
                 for (at, bytes) in spans {
-                    self.shared_read(c, by, at, bytes, event)?;
+                    self.shared_read(c, by, at, bytes, access)?;
                 }
                 for peer in group.clone() {
                     let warp = &mut self.ctas[c].warps[peer];
@@ -3190,12 +3491,12 @@ impl<'a> Machine<'a> {
                         return Err("no wgmma.fence since its registers were written".into());
                     }
                     for &reg in operands {
-                        warp.busy.entry(reg).or_insert(Busy { ticket, unreadable: false }).ticket =
-                            ticket;
+                        let unreadable = warp.busy[reg as usize].is_some_and(|busy| busy.unreadable);
+                        warp.occupy(reg, Busy { ticket, unreadable });
                     }
                     for &reg in acc {
-                        warp.busy.insert(reg, Busy { ticket, unreadable: true });
-                        warp.fill(reg, ALL_LANES, Val::unknown(pc));
+                        warp.occupy(reg, Busy { ticket, unreadable: true });
+                        warp.regs.fill(reg, ALL_LANES, Val::unknown(pc));
                     }
                 }
             }
@@ -3216,16 +3517,19 @@ impl<'a> Machine<'a> {
                         lane: MANY_LANES,
                         proxy: Proxy::Async,
                         pc: self.pc,
+                        queue: None,
                     };
                     let known = self.knowledge((c, first, 0));
                     self.issued.insert((comp, done.time), (pc, known));
                     let ticket = self.ctas[c].warps[first].wgmma.pop_front();
                     for warp in &mut self.ctas[c].warps[group.clone()] {
                         raise(&mut warp.clock.sync, comp, done.time);
-                        warp.busy.retain(|_, busy| Some(busy.ticket) != ticket);
+                        if let Some(ticket) = ticket {
+                            warp.free(ticket);
+                        }
                     }
                     if let Some(ticket) = ticket.filter(|t| *t != TICKET) {
-                        self.tickets[ticket as usize].done.push(done);
+                        self.tickets[ticket as usize].done.push((ALL_LANES, done));
                     }
                 }
             }
@@ -3249,6 +3553,9 @@ impl<'a> Machine<'a> {
     /// An address every lane of the warp must agree on.
     fn warp_uniform(&self, c: usize, w: usize, addr: &Addr<u32>) -> Step<u32> {
         let first = self.shared_addr((c, w, 0), addr)?;
+        if self.ctas[c].warps[w].regs.same(reg_of(&addr.base), ALL_LANES).is_some() {
+            return Ok(first);
+        }
         for lane in 1..LANES {
             if self.shared_addr((c, w, lane), addr)? != first {
                 return Err("lanes name different tensor-memory addresses".into());
@@ -3257,17 +3564,13 @@ impl<'a> Machine<'a> {
         Ok(first)
     }
 
-    fn group_uniform(
-        &self,
-        c: usize,
-        group: std::ops::Range<usize>,
-        reg: u32,
-        what: &str,
-    ) -> Step<u64> {
-        let first = self.known(self.ctas[c].warps[group.start].get(reg, 0), what)?;
+    fn group_uniform(&self, c: usize, group: Range<usize>, reg: u32, what: &str) -> Step<u64> {
+        let first = self.known(self.ctas[c].warps[group.start].regs.get(reg, 0), what)?;
         for w in group {
-            for lane in 0..LANES {
-                if self.known(self.ctas[c].warps[w].get(reg, lane), what)? != first {
+            let regs = &self.ctas[c].warps[w].regs;
+            let each = if regs.same(reg, ALL_LANES).is_some() { 1 } else { ALL_LANES };
+            for lane in lanes(each) {
+                if self.known(regs.get(reg, lane), what)? != first {
                     return Err(format!("lanes of the warpgroup disagree on {what}"));
                 }
             }
@@ -3295,12 +3598,38 @@ impl<'a> Machine<'a> {
 
     // --- global memory ------------------------------------------------------------------------
 
-    fn global_addr(&self, (c, w, lane): (usize, usize, usize), addr: &Addr<u32>) -> Step<Val> {
-        let base = self.operand(c, w, lane, &addr.base)?;
-        if !base.is_known() {
-            return Ok(base);
+    fn global_addr(&self, place: (usize, usize, usize), addr: &Addr<u32>) -> Val {
+        let base = self.operand(place, &addr.base);
+        if base.is_known() { Val::known(base.bits.wrapping_add(addr.offset as u64)) } else { base }
+    }
+
+    /// Where the lanes of `mask` touch `bytes` each of global memory, if they plainly may: all at known
+    /// addresses, multiples of `align`, inside one buffer.
+    fn reach(
+        &self,
+        (c, w): (usize, usize),
+        mask: u32,
+        addr: &Addr<u32>,
+        (align, bytes): (u32, u32),
+    ) -> Option<Reach> {
+        let base = self.ctas[c].warps[w].regs.known_row(reg_of(&addr.base), mask)?;
+        let at = base.map(|at| at.wrapping_add(addr.offset as u64));
+        let (mut low, mut high, mut bits) = (u64::MAX, 0, 0);
+        for lane in lanes(mask) {
+            (low, high, bits) = (low.min(at[lane]), high.max(at[lane]), bits | at[lane]);
         }
-        Ok(Val::known(base.bits.wrapping_add(addr.offset as u64)))
+        let aligned = align.is_power_of_two() && bits & u64::from(align - 1) == 0;
+        let (first, _) = self.launch.place(low, bytes).filter(|_| aligned)?;
+        let (last, _) = self.launch.place(high, bytes)?;
+        (first == last).then_some(Reach { at, low, high, buffer: first })
+    }
+
+    /// Followers cannot tell from the leader's accesses at `addr` whether theirs are allowed, so they leave,
+    /// unless no address is known.
+    fn part_ways(&mut self, (c, w): (usize, usize), mask: u32, addr: &Addr<u32>) {
+        if self.followers.on != 0 && lanes(mask).any(|lane| self.operand((c, w, lane), &addr.base).is_known()) {
+            self.followers.on = 0;
+        }
     }
 
     /// Checks that a global address, where known, is a multiple of the `bytes` one instruction moves there.
@@ -3316,29 +3645,20 @@ impl<'a> Machine<'a> {
         if !at.is_known() {
             return Ok(None);
         }
-        let offset = at.bits & ((1 << BUFFER_SHIFT) - 1);
-        let index = (at.bits >> BUFFER_SHIFT)
-            .checked_sub(1)
-            .filter(|i| *i < self.launch.buffers.len() as u64);
-        let inside = index.filter(|i| {
-            offset + u64::from(bytes) <= self.launch.buffers[*i as usize].bytes
-        });
-        match inside {
-            Some(index) => Ok(Some((index as usize, offset as usize))),
-            None if self.launch.in_bounds => Err(match index {
-                Some(i) => format!(
-                    "touches bytes {offset}..{} of buffer {i}, which holds {}",
-                    offset + u64::from(bytes),
-                    self.launch.buffers[i as usize].bytes
-                ),
-                None => format!("address {:#x} is in no buffer", at.bits),
-            }),
-            None => Ok(None),
+        let place = self.launch.place(at.bits, bytes);
+        if place.is_some() || !self.launch.in_bounds {
+            return Ok(place);
         }
-    }
-
-    fn global_read(&self, at: Val, bytes: u32) -> Step<Option<(usize, usize)>> {
-        self.global_place(at, bytes)
+        let offset = at.bits & ((1 << BUFFER_SHIFT) - 1);
+        let index = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
+        Err(match self.launch.buffers.get(index) {
+            Some(buffer) => format!(
+                "touches bytes {offset}..{} of buffer {index}, which holds {}",
+                offset + u64::from(bytes),
+                buffer.bytes
+            ),
+            None => format!("address {:#x} is in no buffer", at.bits),
+        })
     }
 
     fn global_write(&mut self, at: Val, bytes: u32) -> Step<()> {
@@ -3346,104 +3666,302 @@ impl<'a> Machine<'a> {
             Some((buffer, _)) if !self.launch.buffers[buffer].writable => {
                 return Err(format!("writes operand {buffer}"));
             }
-            Some((buffer, offset)) => {
-                self.coverage.written[buffer][offset..offset + bytes as usize].fill(true);
-            }
-            None => self.coverage.conditional_store = true,
+            Some((buffer, _)) => self.mark(buffer, 1, &[at.bits; LANES], bytes),
+            None => self.conditional_store = true,
         }
         Ok(())
     }
 
+    /// The lanes of `mask` wrote `bytes` each at `at` in `buffer`.
+    fn mark(&mut self, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32) {
+        self.coverage.mark(self.index, buffer, mask, at, bytes);
+        if let Some(own) = &mut self.unzeroed[buffer] {
+            own.insert_lanes(mask, at, bytes);
+        }
+    }
+
     fn global_add(&mut self, at: Val, bytes: u32) -> Step<()> {
         if let Some((buffer, offset)) = self.global_place(at, bytes)?
-            && self.launch.buffers[buffer].writable
-            && !self.launch.buffers[buffer].initialized
-            && !self.coverage.written[buffer][offset]
+            && self.unzeroed[buffer].as_ref().is_some_and(|own| !own.has(offset))
         {
             return Err(format!("adds into result {buffer}, which nothing zeroed"));
         }
         self.global_write(at, bytes)
     }
 
-    fn load(
+    fn global_load(
         &mut self,
-        place: (usize, usize, usize),
+        (c, w): (usize, usize),
         pc: usize,
-        (space, ty): (Space, PtxType),
-        dst: &[u32],
-        addr: &Addr<u32>,
+        mask: u32,
+        ty: PtxType,
+        (dst, addr): (&[u32], &Addr<u32>),
     ) -> Step<()> {
-        let (c, w, lane) = place;
+        let warp = self.warp_comp(c, w) as usize;
         let bytes = ty.bytes();
         let total = bytes * dst.len() as u32;
-        match space {
-            Space::Param => {
-                let at = self.known_operand(place, &addr.base, "a parameter address")?;
-                let index = (at ^ PARAM_BASE) >> PARAM_SHIFT;
-                let val = match self.launch.params.get(index as usize) {
-                    Some((_, ParamValue::Word(word))) if addr.offset == 0 => *word,
-                    _ => return Err("reads a parameter that is not a scalar".into()),
-                };
-                self.ctas[c].warps[w].set(dst[0], lane, Val::known(val));
+        let mut at = [None; LANES];
+        let mut words = true;
+        if let Some(reach) = self.reach((c, w), mask, addr, (total, total)) {
+            let base = reg_of(&addr.base);
+            self.followers.access(warp, base, mask, &reach, (total, total));
+            words = self.launch.buffers[reach.buffer].words.is_some();
+            if words {
+                if is_tensor(ty) {
+                    // Nothing expects these to differ (`Program::find_differences`).
+                    self.followers.on = 0;
+                }
+                self.followers.load_words(warp, base, mask, &reach, (dst, bytes));
+                at = reach.at.map(Some);
             }
-            Space::Global => {
-                let at = self.global_addr(place, addr)?;
-                Self::check_global_aligned(at, total)?;
-                let found = self.global_read(at, total)?;
-                for (i, &reg) in dst.iter().enumerate() {
-                    let val = found.and_then(|(buffer, offset)| {
-                        let buffer = &self.launch.buffers[buffer];
-                        let words = buffer.words.as_ref()?;
-                        let element = (offset + i * bytes as usize) / buffer.word_bytes as usize;
-                        words.get(element).copied()
-                    });
-                    let val = match val {
-                        Some(word) => Val::known(word.into()),
-                        None => loaded(pc, bytes),
-                    };
-                    self.ctas[c].warps[w].set(reg, lane, val);
+        } else {
+            self.part_ways((c, w), mask, addr);
+            for lane in lanes(mask) {
+                let from = self.global_addr((c, w, lane), addr);
+                Self::check_global_aligned(from, total)?;
+                at[lane] = self.global_place(from, total)?.map(|_| from.bits);
+            }
+        }
+        if !words || lanes(mask).all(|lane| at[lane].is_none()) {
+            for &reg in dst {
+                self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
+                self.followers.same(warp, reg, mask);
+            }
+            return Ok(());
+        }
+        let regs = &mut self.ctas[c].warps[w].regs;
+        for (i, &reg) in dst.iter().enumerate() {
+            for lane in lanes(mask) {
+                let word = at[lane].and_then(|at| self.launch.word(at, i, bytes));
+                regs.compute(lane, word.map_or(loaded(pc, bytes), |word| Val::known(word.into())));
+            }
+            regs.put(reg, mask, Out::Row);
+        }
+        Ok(())
+    }
+
+    /// A store or reduction into global memory.
+    fn global_store(&mut self, (c, w): (usize, usize), op: &Op, mask: u32) -> Step<()> {
+        let (addr, src, bytes, adds) = match &op.inst {
+            PtxInst::Store { ty, addr, src, .. } => (addr, src, ty.bytes(), false),
+            PtxInst::RedGlobalAddF32 { addr, src } => (addr, src, 4, true),
+            _ => return Err("is no store".into()),
+        };
+        let total = bytes * src.len() as u32;
+        let scalar = src.len() == 1 && (!adds || self.launch.vector_reductions);
+        let warp = self.warp_comp(c, w) as usize;
+        let regs = &self.ctas[c].warps[w].regs;
+        let written = src.iter().all(|src| regs.all_written(reg_of(src), mask));
+        let reach = self.reach((c, w), mask, addr, (total, total)).filter(|reach| {
+            let writable = self.launch.buffers[reach.buffer].writable;
+            written && writable && !(adds && self.unzeroed[reach.buffer].is_some())
+        });
+        if let Some(reach) = reach {
+            let base = reg_of(&addr.base);
+            self.followers.access(warp, base, mask, &reach, (total, total));
+            self.mark(reach.buffer, mask, &reach.at, total);
+            let store = self.note_global_stores((c, w), op, mask, Some(&reach.at), (total, scalar));
+            self.followers.store(self.coverage, (warp, base, mask), &reach, total, store);
+            return Ok(());
+        }
+        self.part_ways((c, w), mask, addr);
+        self.followers.end_stores(warp, mask);
+        for lane in lanes(mask) {
+            let place = (c, w, lane);
+            if !adds {
+                for value in src {
+                    self.check_written(self.operand(place, value))?;
                 }
             }
-            Space::Shared => {
-                let by = self.agent(c, w, lane, Proxy::Generic);
-                let event = self.event(c, w, lane as u8);
-                let base = self.operand(c, w, lane, &addr.base)?;
-                if !base.is_known() && base.bounds().1 == u64::from(u32::MAX) {
-                    self.read_anywhere(c, by, event)?;
-                    for &reg in dst {
-                        self.ctas[c].warps[w].set(reg, lane, loaded(pc, bytes));
+            let at = self.global_addr(place, addr);
+            Self::check_global_aligned(at, total)?;
+            if adds {
+                for (i, value) in src.iter().enumerate() {
+                    self.check_written(self.operand(place, value))?;
+                    self.global_add(Val { bits: at.bits.wrapping_add(4 * i as u64), ..at }, 4)?;
+                }
+            } else {
+                self.global_write(at, total)?;
+            }
+            let known = [at.bits; LANES];
+            let known = at.is_known().then_some(&known);
+            self.note_global_stores((c, w), op, 1 << lane, known, (total, scalar));
+        }
+        Ok(())
+    }
+
+    // --- loads from shared memory -------------------------------------------------------------
+
+    fn shared_load(
+        &mut self,
+        (c, w): (usize, usize),
+        pc: usize,
+        mask: u32,
+        bytes: u32,
+        (dst, addr): (&[u32], &Addr<u32>),
+    ) -> Step<()> {
+        let total = bytes * dst.len() as u32;
+        let mut causes = Vec::new();
+        if let Some(places) = self.shared_places((c, w), addr, mask) {
+            let footprint = self.shared_reads((c, w), mask, addr, total)?;
+            let each = if places.one { mask.isolate_lowest_one() } else { mask };
+            let mut steers = 0;
+            let Cta { smem, warps, .. } = &mut self.ctas[c];
+            let regs = &mut warps[w].regs;
+            // Tensor data is one value wherever one statement brought it.
+            let only = footprint.as_ref().and_then(|footprint| {
+                let mut vals = footprint.parts.iter().map(|part| smem.pages[part.page].only_val());
+                let first = vals.next().flatten().filter(|val| bytes == 4 && !val.is_known())?;
+                vals.all(|val| val == Some(first)).then_some(first)
+            });
+            if let Some(val) = only {
+                dst.iter().for_each(|&reg| regs.fill(reg, mask, val));
+                return Ok(());
+            }
+            for (i, &reg) in dst.iter().enumerate() {
+                for lane in lanes(each) {
+                    let val = load_word(smem, places.at[lane] + i as u32 * bytes, bytes);
+                    steers |= u32::from(val.is_known()) << lane;
+                    if places.one {
+                        regs.fill(reg, mask, val);
+                    } else {
+                        regs.compute(lane, val);
                     }
-                    return Ok(());
                 }
+                if !places.one {
+                    regs.put(reg, mask, Out::Row);
+                }
+            }
+            // A known value may become an address or a predicate.
+            if let Some(footprint) = footprint.filter(|_| steers == each) {
+                for part in &footprint.parts {
+                    self.add_causes(&mut causes, &self.ctas[c].smem, part, false, None);
+                }
+            } else {
+                for lane in lanes(steers) {
+                    self.shared_causes(&mut causes, c, &[(places.at[lane], total)], false)?;
+                }
+            }
+            if steers != 0 {
+                self.inform((c, w), &causes);
+            }
+            return Ok(());
+        }
+        let access = self.access(c, w);
+        let anywhere = |val: Val| !val.is_known() && val.bounds().1 == u64::from(u32::MAX);
+        let base = self.ctas[c].warps[w].regs.same(reg_of(&addr.base), mask);
+        if base.is_some_and(anywhere) {
+            self.read_anywhere((c, w), mask, access)?;
+            for &reg in dst {
+                self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
+            }
+            return Ok(());
+        }
+        for lane in lanes(mask) {
+            let place = (c, w, lane);
+            let base = self.operand(place, &addr.base);
+            if anywhere(base) {
+                self.read_anywhere((c, w), 1 << lane, access)?;
+            } else {
                 let (at, last) = self.shared_range(place, addr)?;
                 if at == last {
                     self.check_aligned(at, total)?;
                 }
-                self.shared_read(c, by, at, last - at + total, event)?;
-                let mut steers = false;
-                for (i, &reg) in dst.iter().enumerate() {
-                    let val = if at == last {
-                        load_word(&self.ctas[c].smem, at + i as u32 * bytes, bytes)
-                    } else {
-                        loaded(pc, bytes)
-                    };
-                    steers |= val.is_known();
-                    self.ctas[c].warps[w].set(reg, lane, val);
-                }
-                if steers {
-                    // A known value may become an address or a predicate.
-                    let mut informed = std::mem::take(&mut self.ctas[c].warps[w].informed);
-                    for cause in self.shared_causes(c, &[(at, total)], false)? {
-                        self.learn((c, w), &mut informed, cause);
+                let by = self.agent(c, w, lane, Proxy::Generic);
+                self.shared_read(c, by, at, last - at + total, access.by_lane(lane))?;
+                if at == last {
+                    let vals: Vec<Val> =
+                        (0..dst.len() as u32).map(|i| load_word(&self.ctas[c].smem, at + i * bytes, bytes)).collect();
+                    if vals.iter().any(|val| val.is_known()) {
+                        self.shared_causes(&mut causes, c, &[(at, total)], false)?;
                     }
-                    self.ctas[c].warps[w].informed = informed;
+                    for (&reg, val) in dst.iter().zip(vals) {
+                        self.ctas[c].warps[w].regs.set(reg, lane, val);
+                    }
+                    continue;
                 }
             }
+            for &reg in dst {
+                self.ctas[c].warps[w].regs.set(reg, lane, loaded(pc, bytes));
+            }
+        }
+        if !causes.is_empty() {
+            self.inform((c, w), &causes);
         }
         Ok(())
     }
 
     // --- asynchronous engines -----------------------------------------------------------------
+
+    /// `cp.async` of 16 bytes by each lane of `mask`.
+    fn copy_async(
+        &mut self,
+        (c, w): (usize, usize),
+        pc: usize,
+        mask: u32,
+        (dst, src, src_bytes): (&Addr<u32>, &Addr<u32>, Option<&Operand<u32>>),
+    ) -> Step<()> {
+        let warp = self.warp_comp(c, w) as usize;
+        let size = match src_bytes {
+            Some(size) => self.ctas[c].warps[w].regs.same(reg_of(size), mask),
+            None => Some(Val::known(16)),
+        };
+        let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
+        let reach = size.and_then(|size| self.reach((c, w), mask, src, size));
+        if let (Some(reach), Some(size)) = (&reach, size) {
+            self.followers.access(warp, reg_of(&src.base), mask, reach, size);
+        } else {
+            self.part_ways((c, w), mask, src);
+        }
+        let mut spans = Vec::with_capacity(LANES);
+        for lane in lanes(mask) {
+            let place = (c, w, lane);
+            if reach.is_none() {
+                let from = self.global_addr(place, src);
+                let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
+                if bytes.is_known() && bytes.bits > 0 {
+                    Self::check_global_aligned(from, 16)?;
+                    self.global_place(from, bytes.bits as u32)?;
+                }
+            }
+            let at = self.shared_addr(place, dst)?;
+            self.check_aligned(at, 16)?;
+            spans.push((at, 16));
+        }
+        // The lanes wait together, so each may wait for what any of them needs.
+        let needed = self.load_needs((c, w), &spans)?;
+        if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
+            join(&mut batch.needed, &needed);
+        }
+        self.ctas[c].warps[w].copy_bytes += 16 * mask.count_ones();
+        let mut left = mask;
+        while left != 0 {
+            // Lanes whose open groups are one, or that have none yet, copy under one ticket.
+            let open = self.ctas[c].warps[w].copies_open;
+            let first = open[left.trailing_zeros() as usize];
+            let group = lanes(left).filter(|lane| open[*lane] == first).fold(0, |all, lane| all | 1 << lane);
+            let ticket = first.unwrap_or_else(|| self.open_ticket(None));
+            lanes(group).for_each(|lane| self.ctas[c].warps[w].copies_open[lane] = Some(ticket));
+            if group & 1 == 1 {
+                self.note_copy((c, w), pc, (spans[0].0, ticket), needed.clone());
+            }
+            let access = self.ticket_access(ticket, Proxy::Generic);
+            let footprint = self.shared_places((c, w), dst, group).and_then(|at| self.footprint(group, &at, 16));
+            if let Some(footprint) = footprint.filter(|footprint| self.may_write((c, w), footprint)) {
+                for part in &footprint.parts {
+                    self.ctas[c].smem.overwrite(part, Val::unknown(pc), access.class);
+                }
+            } else {
+                for lane in lanes(group) {
+                    let at = self.shared_addr((c, w, lane), dst)?;
+                    let by = self.agent(c, w, lane, Proxy::Generic);
+                    self.shared_write(c, by, (at, 16), access.by_lane(lane), None, Val::unknown(pc))?;
+                }
+            }
+            left &= !group;
+        }
+        Ok(())
+    }
 
     fn tma_load(
         &mut self,
@@ -3455,7 +3973,7 @@ impl<'a> Machine<'a> {
         bar: &Addr<u32>,
     ) -> Step<()> {
         let (c, w, lane) = place;
-        let map = self.known(self.ctas[c].warps[w].get(map, lane), "a tensor map")?;
+        let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
         let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
         let box_bytes = match self.launch.params.get(index as usize) {
             Some((_, ParamValue::TensorMap { box_bytes })) => *box_bytes,
@@ -3470,8 +3988,8 @@ impl<'a> Machine<'a> {
         let by = self.agent(c, w, lane, Proxy::Async);
         let index = self.visible_barrier(c, by, bar)?;
         self.note_load(place, pc, index, (at, box_bytes))?;
-        let event = self.phase_event(index);
-        self.shared_write(c, by, (at, box_bytes), event, None, |_| Val::unknown(pc))?;
+        let access = self.phase_access(index);
+        self.shared_write(c, by, (at, box_bytes), access, None, Val::unknown(pc))?;
         self.deliver(c, by, bar, box_bytes)?;
         Ok(())
     }
@@ -3492,10 +4010,10 @@ impl<'a> Machine<'a> {
             _ if self.ctas.len() == 2 => 0..2,
             _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
         };
-        let warp = &self.ctas[c].warps[w];
-        let idesc = self.known(warp.get(*idesc, lane), "an instruction descriptor")?;
-        let a = self.known(warp.get(*a, lane), "a matrix descriptor")?;
-        let b = self.known(warp.get(*b, lane), "a matrix descriptor")?;
+        let regs = &self.ctas[c].warps[w].regs;
+        let idesc = self.known(regs.get(*idesc, lane), "an instruction descriptor")?;
+        let a = self.known(regs.get(*a, lane), "a matrix descriptor")?;
+        let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
         let (bits, rows) = match kind {
             Tcgen05Kind::F16 => (16, idesc >> 24 & 0x1f),
             Tcgen05Kind::Tf32 => (32, idesc >> 24 & 0x1f),
@@ -3507,33 +4025,33 @@ impl<'a> Machine<'a> {
         let n = (idesc >> 17 & 0x3f) as u32 * 8;
         // Every product consumes 32 bytes of K; a pair of CTAs supplies half of M and N each.
         let k = 256 / bits;
-        let (event, queue) = self.product_event(c, w);
+        let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let mut spans = matrix_spans(a, m / group, k, bits, idesc >> 15 & 1 == 1);
         spans.extend(matrix_spans(b, n / group, k, bits, idesc >> 16 & 1 == 1));
-        let accumulates = self.operand(c, w, lane, accumulate)?;
+        let accumulates = self.operand(place, accumulate);
         let to = self.shared_addr(place, dst)?;
         let mut causes = Vec::new();
         for cta in ctas {
             for &(at, bytes) in &spans {
-                causes.extend(self.shared_causes(cta, &[(at, bytes)], false)?);
-                self.shared_read(cta, by, at, bytes, event)?;
+                self.shared_causes(&mut causes, cta, &[(at, bytes)], false)?;
+                self.shared_read(cta, by, at, bytes, access)?;
             }
             for scale in scales.iter().flat_map(|s| s.iter()) {
                 let at = self.shared_addr(place, scale)?;
                 let cells = self.cells(cta, at, 1, None)?;
-                causes.extend(self.tmem_causes(cta, &cells, false, queue));
-                self.tmem_operand(cta, by, &cells, event)?;
+                self.tmem_causes(&mut causes, cta, &cells, false, queue);
+                self.tmem_operand(cta, by, &cells, access)?;
             }
             let cells = self.cells(cta, to, n, None)?;
             let restarts = accumulates == Val::known(0);
-            causes.extend(self.tmem_causes(cta, &cells, restarts, queue));
+            self.tmem_causes(&mut causes, cta, &cells, restarts, queue);
             if restarts {
                 self.tmem_restart(cta, by, &cells);
             } else {
-                self.tmem_operand(cta, by, &cells, event)?;
+                self.tmem_operand(cta, by, &cells, access)?;
             }
-            self.tmem_write(cta, by, &cells, event)?;
+            self.tmem_write(cta, by, &cells, access)?;
         }
         self.note_product(place, &causes);
         Ok(())
@@ -3542,15 +4060,16 @@ impl<'a> Machine<'a> {
     /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns.
     fn copy_scales(&mut self, place: (usize, usize, usize), dst: &Addr<u32>, src: u32) -> Step<()> {
         let (c, w, lane) = place;
-        let desc = self.known(self.ctas[c].warps[w].get(src, lane), "a matrix descriptor")?;
-        let (event, queue) = self.product_event(c, w);
+        let desc = self.known(self.ctas[c].warps[w].regs.get(src, lane), "a matrix descriptor")?;
+        let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let from = ((desc & 0x3fff) << 4) as u32;
-        let mut causes = self.shared_causes(c, &[(from, 512)], false)?;
-        self.shared_read(c, by, from, 512, event)?;
+        let mut causes = Vec::new();
+        self.shared_causes(&mut causes, c, &[(from, 512)], false)?;
+        self.shared_read(c, by, from, 512, access)?;
         let cells = self.cells(c, self.shared_addr(place, dst)?, 4, None)?;
-        causes.extend(self.tmem_causes(c, &cells, true, queue));
-        self.tmem_write(c, by, &cells, event)?;
+        self.tmem_causes(&mut causes, c, &cells, true, queue);
+        self.tmem_write(c, by, &cells, access)?;
         self.note_product(place, &causes);
         Ok(())
     }
@@ -3597,6 +4116,24 @@ impl<'a> Machine<'a> {
     }
 }
 
+fn special_value(launch: &Launch, (c, id): (usize, [u32; 3]), tid: u32, reg: SpecialReg) -> u64 {
+    let along = |v: [u32; 3], axis: Axis| u64::from(v[axis.index()]);
+    let [bx, by, _] = launch.block;
+    match reg {
+        SpecialReg::Tid(axis) => along([tid % bx, tid / bx % by, tid / (bx * by)], axis),
+        SpecialReg::Ntid(axis) => along(launch.block, axis),
+        SpecialReg::Ctaid(axis) => along(id, axis),
+        SpecialReg::Nctaid(axis) => along(launch.grid, axis),
+        SpecialReg::LaneId => u64::from(tid) % LANES as u64,
+        SpecialReg::ClusterCtaRank => c as u64,
+    }
+}
+
+/// Whether a load of `ty` brings in tensor data, never integers that steer a kernel.
+const fn is_tensor(ty: PtxType) -> bool {
+    matches!(ty, PtxType::F16 | PtxType::Bf16 | PtxType::F32 | PtxType::F64)
+}
+
 /// Values of `bits` bits each side by side, the first lowest.
 fn packed(parts: impl Iterator<Item = Val>, bits: u32) -> Val {
     let mut out = Val::known(0);
@@ -3633,8 +4170,8 @@ fn store_word(vals: &[Val], bytes: u32, at: u32, word: usize) -> Val {
 
 /// The `bytes`-wide value at shared byte `at`; 128-bit registers keep their low 64 bits, which hold
 /// all a `clusterlaunchcontrol` response needs.
-fn load_word(smem: &Memory, at: u32, bytes: u32) -> Val {
-    let low = smem[at as usize / 4].val;
+fn load_word(smem: &Shadow, at: u32, bytes: u32) -> Val {
+    let low = smem.val(at as usize / 4);
     match bytes {
         4 => low,
         1 | 2 => {
@@ -3645,7 +4182,7 @@ fn load_word(smem: &Memory, at: u32, bytes: u32) -> Val {
                 Val::within(0, mask, low.by)
             }
         }
-        _ => packed([low, smem[at as usize / 4 + 1].val].into_iter(), 32),
+        _ => packed([low, smem.val(at as usize / 4 + 1)].into_iter(), 32),
     }
 }
 
