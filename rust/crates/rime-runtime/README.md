@@ -63,6 +63,8 @@ Ranks that run collectives in different orders wait for each other forever. So `
 3. `rime_graph::agree` finds whether all ranks come to the end of them together. If not, its error names a rank that cannot
    go on and the one it needs. Ranks whose loops are written differently are refused too, even where they would come to the
    same.
+   Lean 4 proves of this check that ranks it accepts never get stuck, given that an all-reduce leaves the same on all its
+   ranks: whatever order they go in, all are done or some rank can go on. How NCCL and CUDA run them is not part of that.
 4. Only then is NCCL asked for anything. Each collective becomes a graph of its own, in the same order on every rank, and
    part of the step's graph.
 5. The ranks tell each other whether their graphs were built. If one was not, every rank gets an error.

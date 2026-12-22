@@ -18,7 +18,8 @@
 //! `rust/lean/Rime/Graph` proves in Lean 4 that it accepts exactly the right plans, and what one guarantees.
 //!
 //! Where a step runs on several devices, [`agree()`] decides from the [`Schedule`] of collectives of each
-//! whether all of them get to its end.
+//! whether all of them get to its end. Lean 4 proves there that ranks it accepts never get stuck: whatever order they
+//! go in, all are done or some rank can go on.
 
 mod bound;
 mod certificate;
