@@ -653,6 +653,8 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 4096, 2560, 5120, kind="gmm", gather_mode="rows", groups=256
     )
     assert plan_gmm["uses_cta_group_2"] is False and plan_gmm["cluster_ctas"] == 1
+    # A dense plan comes with its predicted time; a routed one is not priced.
+    assert plan_b300["seconds"] > 0 and plan_gmm["seconds"] is None
     plan_tgmm = rime.codegen_plan_gemm_launch(
         "sm_103a", 4096, 128, 128, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4
     )

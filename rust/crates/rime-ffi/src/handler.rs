@@ -1865,9 +1865,7 @@ mod tests {
 
     #[test]
     fn stage4_buffer_contract_reconciliation_rejects_dtype_extent_null_and_tma_overrun() {
-        use rime_ptx::codegen::tma::{
-            TmaDataType, derive_tma_2d_plan, encode_buffer_contracts,
-        };
+        use rime_ptx::codegen::tma::encode_buffer_contracts;
 
         let mut dummy = 0u32;
         let ptr_ok = (&mut dummy as *mut u32).cast::<c_void>();
@@ -1910,6 +1908,13 @@ mod tests {
         let (dec_a, dec_r) = decode_buffer_contracts(&wire).unwrap();
         assert_eq!(dec_a, vec![full_buf]);
         assert_eq!(dec_r, vec![full_buf]);
+    }
+
+    /// Emits and audits real kernels: all safe code, and too slow to interpret.
+    #[cfg(not(miri))]
+    #[test]
+    fn emitted_abis_reject_launches_that_do_not_fit_their_buffers() {
+        use rime_ptx::codegen::tma::{TmaDataType, derive_tma_2d_plan};
 
         // FormalKernelAbi rejects binding RMSNorm `p_out` to `DeviceArg(0)`, wrong weight dtype,
         // short weight, wrong block geometry, and disallowed runtime aliasing.
