@@ -2097,7 +2097,7 @@ fn gemm_grid(
         output_steps(req.dtype, tile_m, tile_n, tile_k),
     )?;
     // Blocks take a tile each, or as many as are at work share all tiles.
-    let of_tiles = !req.kind.is_grouped() && (req.uses_clc || !persistent);
+    let of_tiles = req.uses_clc || !persistent;
     let launches = if of_tiles {
         can_launch(tiles_n as u64 * cluster_ctas as u64, tiles_m, splits)
     } else {
