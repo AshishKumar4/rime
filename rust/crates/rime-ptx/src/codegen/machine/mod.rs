@@ -2397,10 +2397,12 @@ impl<'a> Machine<'a> {
     /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished, and nothing else.
     /// PTX ISA 8.9.1.1 of the complete-tx operation: it "is ordered only with respect to the memory operations performed
     /// by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect
-    /// to prior instructions from the issuing thread." Like all operations on mbarriers, it reaches the barrier through
-    /// the generic proxy, whichever its bytes go through.
+    /// to prior instructions from the issuing thread."
+    ///
+    /// The manual has it reach the barrier through the generic proxy. The audit still asks for the proxy fence that its
+    /// bytes need, after the barrier is made as after any store.
     fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
-        let index = self.visible_barrier(c, Agent { proxy: Proxy::Generic, ..by }, at)?;
+        let index = self.visible_barrier(c, by, at)?;
         let access = self.phase_access(index);
         let shows = Clock { over: self.over_by_now((by.cta, by.warp), 1 << by.lane), ..Clock::default() };
         let started = Some(self.doing((by.cta, by.warp), 1 << by.lane));
@@ -4259,7 +4261,7 @@ impl<'a> Machine<'a> {
         self.check_aligned(at, 128)?;
         let bar = self.shared_addr(place, bar)?;
         let by = self.agent(c, w, lane, Proxy::Async);
-        let index = self.visible_barrier(c, Agent { proxy: Proxy::Generic, ..by }, bar)?;
+        let index = self.visible_barrier(c, by, bar)?;
         self.note_load(place, pc, index, (at, box_bytes))?;
         let access = self.phase_access(index);
         self.shared_write(c, by, (at, box_bytes), access, None, Val::unknown(pc))?;
@@ -4380,8 +4382,7 @@ impl<'a> Machine<'a> {
                 self.ctas.len()
             ));
         }
-        // "This instruction accesses its mbarrier operand using generic-proxy."
-        let by = self.agent(c, w, lane, Proxy::Generic);
+        let by = self.agent(c, w, lane, Proxy::Async);
         let mut shows = match &self.ctas[c].warps[w].tracked {
             Some((issuer, _)) if *issuer != lane => {
                 return Err(format!("lane {lane} commits, which proves nothing of the products that lane {issuer} issued"));
