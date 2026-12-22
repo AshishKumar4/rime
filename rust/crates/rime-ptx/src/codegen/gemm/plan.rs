@@ -844,9 +844,9 @@ fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
         if !matches!(req.epilogue, GemmEpilogue::Plain) {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
-        if !matches!(req.scale_mode, GemmScaleMode::None)
-            && !matches!(req.gather_mode, GemmGatherMode::None)
-        {
+        if matches!(req.scale_mode, GemmScaleMode::None) {
+            if req.dtype.is_block_scaled_fp4() { return Err(GemmPlanError::TileUnsupportedOnFamily); }
+        } else if !matches!(req.gather_mode, GemmGatherMode::None) {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
     }

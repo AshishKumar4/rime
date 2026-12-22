@@ -1377,10 +1377,19 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         "rime.sinkhorn",
         [("f32", [8, 12, 12])],
         [("f32", [8, 12, 12])],
-        {"iters": 4},
+        {"dim": 12, "iters": 4, "backward": False},
     )
     assert plan_no["admitted"] is False and plan_no["reason"]
     with pytest.raises(ValueError):
         rime.codegen_plan_xla_composite(
-            "sm_103a", "rime.row_norm_fwd", [], [], {"kind": "rmsnorm"}
+            "sm_103a",
+            "rime.sinkhorn",
+            [("f32", [8, 12, 12])],
+            [("f32", [8, 12, 12])],
+            {"iters": 4},
+        )
+    # Planner and emitter both refuse unscaled FP4 grouped_tgmm (`scale_mode="none"`).
+    with pytest.raises(ValueError):
+        rime.codegen_plan_gemm_launch(
+            "sm_100a", 64, 128, 128, kind="grouped_tgmm", dtype="nvfp4", output_dtype="f32"
         )

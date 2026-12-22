@@ -11857,7 +11857,13 @@ def codegen.gemm.plan.check_gemm_grouped_caps
                     ok false
                   | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
                 if b5
-                then ok (core.result.Result.Ok ())
+                then
+                  let b6 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
+                  if b6
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else ok (core.result.Result.Ok ())
                 else
                   let b6 ←
                     match req.gather_mode with

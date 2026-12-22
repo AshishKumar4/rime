@@ -345,7 +345,7 @@ jobs:
           assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None, plan_ok
           plan_no = rime.codegen_plan_xla_composite(
               "sm_103a", "rime.sinkhorn", [("f32", [8, 12, 12])], [("f32", [8, 12, 12])],
-              {"iters": 4},
+              {"dim": 12, "iters": 4, "backward": False},
           )
           assert plan_no["admitted"] is False and plan_no["reason"], plan_no
           print("SMOKE_OK", rime.__version__, target.generation)

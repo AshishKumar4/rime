@@ -3500,7 +3500,6 @@ pub fn emit_grouped_tgmm_ptx_with_facts_and_splits(
         || spec.round_pre_act
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || (spec.input_tiled_scales && !is_block_scaled_in)
-        || (spec.req.dtype.is_block_scaled_fp4() && !is_block_scaled_in)
         || facts.target_sm != spec.target_sm
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());

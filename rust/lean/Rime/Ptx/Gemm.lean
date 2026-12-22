@@ -1950,7 +1950,11 @@ private theorem check_gemm_grouped_caps_spec (req : codegen.gemm.plan.GemmPlanRe
             · exact fun _ => ⟨hnss, trivial, trivial, fun h => by rw [← hgkk, hg] at h; cases h⟩
             · cases hep : req.epilogue <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               cases gsm <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-              · exact fun _ => ⟨hnss, trivial, trivial, fun _ => trivial⟩
+              · step as ⟨bfp4, _⟩
+                cases bfp4
+                · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                  exact fun _ => ⟨hnss, trivial, trivial, fun _ => trivial⟩
+                · simp only [↓reduceIte, WP.spec_ok]
               all_goals
                 cases req.gather_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 exact fun _ => ⟨hnss, trivial, trivial, fun _ => trivial⟩

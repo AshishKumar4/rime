@@ -3437,11 +3437,10 @@ mod staged_tests {
 
     #[test]
     fn staged_step_preserves_zero_q_scale_and_norm_eps_and_rejects_u32_channel_overflow() {
-        // Exact zero `q_scale=0.0` (0x00000000) must scale readout to 0, NOT default to 1.0, and
-        // `norm_eps=0.0` must emit 0f00000000, NOT default to 1e-6.
+        // 1. Exact zero `q_scale=0.0` (0x00000000) must scale readout to 0, NOT default to 1.0.
         let base_req = RecurrencePlanRequest {
             kind: RecurrenceKernelKind::RecurrentStepStaged,
-            dtype: MmaDType::F32,
+            dtype: MmaDType::Tf32,
             decay: DecayKind::None,
             delta_rule: false,
             batch: 1,
@@ -3460,7 +3459,7 @@ mod staged_tests {
             requested_chunk_size: 1,
             requested_value_block: 4,
         };
-        let zspec = RecurrenceStagedStepSpec {
+        let zspec_no_norm = RecurrenceStagedStepSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::F32,
             state_dtype: ReductionIoDType::F32,
@@ -3474,15 +3473,12 @@ mod staged_tests {
             has_active: false,
             qk_l2norm: false,
             q_scale_bits: 0.0f32.to_bits(),
-            has_gated_rmsnorm: true,
+            has_gated_rmsnorm: false,
             gate_first: false,
             norm_eps_bits: 0.0f32.to_bits(),
             norm_round_in: false,
             stochastic_bf16_state: false,
         };
-        let zkern = emit_recurrence_step_staged_ptx(zspec).unwrap();
-        assert!(zkern.ptx_text.contains("add.f32 %f_inv, %f_inv, 0f00000000;"));
-        let zspec_no_norm = RecurrenceStagedStepSpec { has_gated_rmsnorm: false, ..zspec };
         let zkern_no_norm = emit_recurrence_step_staged_ptx(zspec_no_norm).unwrap();
         let res = run_ptx_grid(
             &zkern_no_norm.ptx_text,
@@ -3511,7 +3507,54 @@ mod staged_tests {
         let got = crate::codegen::rows::ptx_eval::read_f32s(&res.buffers[4]);
         assert_eq!(got, vec![0.0, 0.0, 0.0, 0.0]);
 
-        // Unchecked u32 channel overflow (`2*Hk*Dk + Hv*Dv` wrapping 32 bits) must be rejected.
+        // 2. Exact zero `norm_eps=0.0` with `q_scale=1.0`, equal tiny readout `y = 1e-4`, and
+        //    unit gate/weight produces `1.0 * silu(1.0) ≈ 0.7311` (whereas silently defaulting
+        //    eps to `1e-6` would produce `0.0995 * silu(1.0) ≈ 0.0727`).
+        let eps0_spec = RecurrenceStagedStepSpec {
+            q_scale_bits: 1.0f32.to_bits(),
+            has_gated_rmsnorm: true,
+            norm_eps_bits: 0.0f32.to_bits(),
+            ..zspec_no_norm
+        };
+        let eps0_kern = emit_recurrence_step_staged_ptx(eps0_spec).unwrap();
+        let eps0_res = run_ptx_grid(
+            &eps0_kern.ptx_text,
+            [1, 1],
+            eps0_kern.threads_per_block,
+            eps0_kern.smem_bytes,
+            &[
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v", ParamVal::Buf(2)),
+                ("p_state_in", ParamVal::Buf(3)),
+                ("p_z", ParamVal::Buf(4)),
+                ("p_ow", ParamVal::Buf(5)),
+                ("p_out", ParamVal::Buf(6)),
+                ("p_state_out", ParamVal::Buf(7)),
+                ("p_batch", ParamVal::U32(1)),
+                ("p_steps", ParamVal::U32(1)),
+            ],
+            vec![
+                f32_bytes(&[1.0, 0.0, 0.0, 0.0]),
+                f32_bytes(&[1.0, 0.0, 0.0, 0.0]),
+                f32_bytes(&[1e-4, 1e-4, 1e-4, 1e-4]),
+                f32_bytes(&[0.0; 16]),
+                f32_bytes(&[1.0; 4]),
+                f32_bytes(&[1.0; 4]),
+                vec![0xDEu8; 4 * 4],
+                vec![0u8; 16 * 4],
+            ],
+        );
+        let want_silu1 = 1.0f32 / (1.0f32 + (-1.0f32).exp());
+        let got_eps0 = crate::codegen::rows::ptx_eval::read_f32s(&eps0_res.buffers[6]);
+        for (i, &v) in got_eps0.iter().enumerate() {
+            assert!(
+                (v - want_silu1).abs() < 1e-3,
+                "norm_eps=0.0 out[{i}]={v} want {want_silu1} (1e-6 fallback would give ~0.073)"
+            );
+        }
+
+        // 3. Unchecked u32 channel overflow (`2*Hk*Dk + Hv*Dv` wrapping 32 bits) must be rejected.
         let ovf_req = RecurrencePlanRequest {
             num_heads: 1_431_655_766,
             key_dim: 1,
