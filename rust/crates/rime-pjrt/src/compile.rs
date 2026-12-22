@@ -220,7 +220,7 @@ impl Placer<'_> {
         values.iter().map(|value| self.tensor(*value)).collect()
     }
 
-    /// Whether the caller gives `tensor`, each time another. No loop or exchange can use one.
+    /// Whether the caller gives `tensor`, each time another. No exchange can use one: NCCL is told where tensors are once.
     fn is_given(&self, tensor: usize) -> bool {
         matches!(self.memory[tensor], Memory::Elsewhere) && self.tensors[tensor].constant.is_none()
     }
@@ -234,11 +234,8 @@ impl Placer<'_> {
             let Some(nth) = made.filter(|_| !self.of.contains_key(&value)) else {
                 break;
             };
-            let fixed = matches!(
-                frame.work[nth].doing,
-                Doing::Loop { .. } | Doing::Choose { .. } | Doing::Exchange(_) | Doing::Agreed { .. }
-            );
-            if fixed && self.is_given(tensor) {
+            let exchanged = matches!(frame.work[nth].doing, Doing::Exchange(_) | Doing::Agreed { .. });
+            if exchanged && self.is_given(tensor) {
                 break;
             }
             if let Some(old) = old
@@ -378,11 +375,9 @@ impl Placer<'_> {
                 Action::Exchange(what, elements)
             }
             Doing::Loop { turns, body } => {
-                self.bring(&reads[to.len()..], steps);
                 return self.turns(turns, body, &to, steps);
             }
             Doing::Choose { flags, frames } => {
-                self.bring(&reads[flags.len()..], steps);
                 steps.extend(to.iter().map(|tensor| Step { action: Action::Zero, reads: Vec::new(), writes: vec![*tensor] }));
                 for (flag, frame) in flags.iter().zip(frames) {
                     let flag = self.tensor(*flag);
@@ -396,19 +391,6 @@ impl Placer<'_> {
         };
         steps.push(Step { action, reads: from, writes: to });
         Ok(())
-    }
-
-    /// Copies those of `values` that the caller gives to where a loop can use them.
-    fn bring(&mut self, values: &[Value], steps: &mut Vec<Step>) {
-        for value in values {
-            let from = self.tensor(*value);
-            if self.is_given(from) {
-                let (value, shape) = (self.is(*value), self.tensors[from].shape.clone());
-                let to = self.workspace(&shape);
-                steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![to] });
-                self.of.insert(value, to);
-            }
-        }
     }
 
     fn start(&mut self, args: &[Value], state: &[usize]) {
