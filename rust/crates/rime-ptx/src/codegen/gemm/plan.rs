@@ -2151,7 +2151,10 @@ fn gemm_loaded_rows(
     } else {
         box_fits
     };
-    GemmRows { a_tma: rows.a_tma && box_fits, b_tma, b_n_minor: rows.b_n_minor }
+    // Gathered rows are copied straight to their place beside a B that TMA loads, and fetched beside one that is.
+    let gathered = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let a_tma = rows.a_tma && box_fits && (b_tma || !gathered);
+    GemmRows { a_tma, b_tma, b_n_minor: rows.b_n_minor }
 }
 
 /// Threads of a block: a warpgroup that loads and `warpgroups` that multiply on Hopper, warps of one task each on

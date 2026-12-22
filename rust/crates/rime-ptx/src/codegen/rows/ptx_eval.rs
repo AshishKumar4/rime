@@ -1977,10 +1977,10 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.wrapping_shr(y) as u64);
         }
-        "add.u64" => {
+        "add.u64" | "sub.u64" => {
             let x = st.get(&a[1], t, cx, cy, nx);
             let y = st.get(&a[2], t, cx, cy, nx);
-            st.set(&a[0], x.wrapping_add(y));
+            st.set(&a[0], if op == "add.u64" { x.wrapping_add(y) } else { x.wrapping_sub(y) });
         }
         "mul.lo.u64" => {
             let x = st.get(&a[1], t, cx, cy, nx);

@@ -729,7 +729,7 @@ fn build_blackwell_tcgen05_kernel(
             }
         }
     };
-    let staging = staging::Staging::new(spec.dtype, spec.tile_k, "%r_kt", None, 0);
+    let staging = staging::Staging::new(spec.dtype, spec.tile_k, "%r_kt", None, spec.stages, false, 0);
     emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
     body.push("L_K_DONE:".into());
