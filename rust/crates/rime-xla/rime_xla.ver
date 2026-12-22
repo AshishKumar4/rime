@@ -1,9 +1,0 @@
-{
-  global:
-    rime_xla_abi_version;
-    rime_xla_plan_region;
-    rime_xla_compile_kernel;
-    rime_xla_free_buf;
-  local:
-    *;
-};
