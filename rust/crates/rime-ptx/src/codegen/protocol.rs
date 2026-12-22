@@ -1719,39 +1719,46 @@ mod tests {
         assert!(race.contains("fence.proxy.async"), "{race}");
     }
 
-    /// Bytes may reach a phase before the arrival that announces them, once the phase before is known to have ended.
+    /// What a lane fenced is no news to another lane, or to whoever waits for that one, until the warp meets.
     #[test]
-    fn bytes_may_come_before_they_are_announced() {
-        let kernel = |first: &str| {
+    fn a_fence_counts_for_others_once_the_warp_met() {
+        let kernel = |between: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
                  mov.u32 %r1, 0;
-                 mov.u32 %r2, 16;
+                 mov.u32 %r2, 8;
+                 mov.u32 %r3, 16;
+                 mov.u32 %r4, 0xffffffff;
                  mov.f32 %f0, 0f00000000;
-                 setp.eq.u32 %p0, %r0, 32;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 1;
+                 setp.eq.u32 %p2, %r0, 32;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
-                 {first}
-                 @!%p0 bra L_JOIN;
-                 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r2], [%r1];
-                 L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0;
-                 @!%p1 bra L_FIRST;
-                 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r1], 16;
-                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 1;
-                 @!%p1 bra L_BYTES;
+                 @!%p1 bra L_STORED;
+                 st.shared.u32 [%r3], %r0;
+                 fence.proxy.async.shared::cta;
+                 L_STORED: {between}
+                 @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @!%p2 bra L_JOIN;
+                 L_FIRST: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 @!%p3 bra L_FIRST;
+                 clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%r3], [%r2];
+                 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r2], 16;
+                 L_BYTES: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r2], 0;
+                 @!%p3 bra L_BYTES;
                  L_JOIN: mul.wide.u32 %rd1, %r0, 4;
                  add.u64 %rd1, %rd0, %rd1;
                  st.global.f32 [%rd1], %f0;
                  ret;"
             ))
         };
-        let arrive = "@%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
-        assert_eq!(kernel(&format!("{arrive} bar.sync 0;")), Ok(()));
-        let other = "setp.eq.u32 %p2, %r0, 0; @%p2 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
-        let early = kernel(other).expect_err("the first arrival may still be to come");
-        assert!(early.contains("before a wait has seen phase 1 end"), "{early}");
+        assert_eq!(kernel("bar.warp.sync %r4;"), Ok(()));
+        let race = kernel("").expect_err("thread 0 may arrive before thread 1 stores");
+        assert!(race.contains("fence.proxy.async"), "{race}");
     }
 
     /// A lane that arrives does not speak for another lane of its warp that waits for the phase before.
@@ -1767,6 +1774,7 @@ mod tests {
                  setp.eq.u32 %p0, %r0, 0;
                  setp.gt.u32 %p1, %r0, 31;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1+8], 31;
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
                  bar.sync 0;
                  @%p1 bra L_JOIN;
@@ -1781,8 +1789,11 @@ mod tests {
             ))
         };
         assert_eq!(kernel("bar.warp.sync %r2;"), Ok(()));
-        let missed = kernel("").expect_err("the other 31 may poll after the next phase ended");
-        assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+        // That the others arrive somewhere is of no help while thread 0 does not wait for it.
+        for between in ["", "@!%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1+8];"] {
+            let missed = kernel(between).expect_err("the other 31 may poll after the next phase ended");
+            assert!(missed.contains("before a waiter of phase 1 polls it"), "{missed}");
+        }
     }
 
     /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
