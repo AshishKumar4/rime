@@ -8,6 +8,9 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Step, Stream};
 
+/// A GEMM whose rows start an odd number of elements apart, so that threads load them and not TMA.
+const STAGED: [u64; 3] = [256, 128, 129];
+
 fn device() -> (Gpu, Stream, TargetSm) {
     let gpu = Gpu::open(0).unwrap();
     let stream = gpu.stream().unwrap();
@@ -71,7 +74,7 @@ fn a_row_norm_computes_each_row() {
 #[test]
 fn a_matrix_product_is_exact_launched_and_replayed() {
     let (gpu, mut stream, target) = device();
-    for shape @ [m, n, k] in [SPLIT_K, CLUSTERED] {
+    for shape @ [m, n, k] in [SPLIT_K, CLUSTERED, STAGED] {
         let k_len = k as usize;
         // Integers from -3 to 3, a different matrix for each seed.
         let matrix = |rows: u64, seed: usize| -> Vec<i32> {
