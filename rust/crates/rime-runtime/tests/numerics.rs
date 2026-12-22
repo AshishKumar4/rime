@@ -3,10 +3,10 @@
 
 mod common;
 
-use common::{CLUSTERED, SPLIT_K, gemm, image, load, rmsnorm};
+use common::{CLUSTERED, SPLIT_K, epilogue, gemm, image, load, rmsnorm};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Stream};
+use rime_runtime::{BufferDType, Gpu, Kernel, Scalar, Step, Stream};
 
 fn device() -> (Gpu, Stream, TargetSm) {
     let gpu = Gpu::open(0).unwrap();
@@ -108,8 +108,10 @@ fn a_matrix_product_is_exact_launched_and_replayed() {
             "{shape:?}"
         );
 
-        let launch = kernel.launch(&[&a, &b], &[&y], &[]).unwrap();
-        let mut graph = gpu.record(vec![launch]).unwrap();
+        let mut step = Step::new();
+        let [from, by, to] = [&a, &b, &y].map(|tensor| step.tensor(tensor));
+        step.launch(&kernel, &[from, by], &[to], &[]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
         for left in [&second, &first] {
             a.write(&mut stream, &bf16(left)).unwrap();
             stream.replay(&mut graph).unwrap();
@@ -118,5 +120,127 @@ fn a_matrix_product_is_exact_launched_and_replayed() {
                 "{shape:?}"
             );
         }
+    }
+}
+
+/// Two branches of `norm -> product -> x / 2 + 1`, in one graph and one launch at a time: every bit the
+/// same, with the graph's branches free to run at once and its workspace shared.
+#[test]
+fn a_whole_step_in_one_graph_computes_what_its_launches_do() {
+    let (gpu, mut stream, target) = device();
+    let [m, n, k] = SPLIT_K;
+    let normalize = load(&gpu, &rmsnorm(target, ReductionIoDType::Bf16, k as u32));
+    let multiply = load(&gpu, &gemm(target, SPLIT_K));
+    let finish = load(&gpu, &epilogue(target, n as u32));
+    // BF16 values from 1 to 4, a different matrix for each seed.
+    let mut matrix = |rows: u64, seed: u64| {
+        let values: Vec<u16> = (0..rows * k)
+            .map(|i| 0x3f80 + ((i * 40503 + seed * 977) >> 4) as u16 % 256)
+            .collect();
+        gpu.from_host(&mut stream, BufferDType::Bf16, &[rows, k], &values)
+            .unwrap()
+    };
+    let inputs = [(matrix(m, 1), matrix(n, 2)), (matrix(m, 3), matrix(n, 4))];
+    let eps = [Scalar::F32(1e-6)];
+
+    let mut expected = Vec::new();
+    for (x, w) in &inputs {
+        let normed = gpu.zeros(&mut stream, BufferDType::Bf16, &[m, k]).unwrap();
+        let scale = gpu.zeros(&mut stream, BufferDType::F32, &[m]).unwrap();
+        let multiplied = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+        let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+        stream
+            .run(normalize.launch(&[x], &[&normed, &scale], &eps).unwrap())
+            .unwrap();
+        stream
+            .run(multiply.launch(&[&normed, w], &[&multiplied], &[]).unwrap())
+            .unwrap();
+        stream
+            .run(finish.launch(&[&multiplied], &[&y], &[]).unwrap())
+            .unwrap();
+        expected.push(y.to_host::<u32>(&mut stream).unwrap());
+    }
+    assert!(expected[0] != expected[1] && expected[0].iter().any(|&bits| bits != 0));
+
+    let outputs = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap());
+    let mut step = Step::new();
+    for ((x, w), y) in inputs.iter().zip(&outputs) {
+        let [x, w, y] = [x, w, y].map(|tensor| step.tensor(tensor));
+        let normed = step.workspace(BufferDType::Bf16, &[m, k]).unwrap();
+        let scale = step.workspace(BufferDType::F32, &[m]).unwrap();
+        let multiplied = step.workspace(BufferDType::F32, &[m, n]).unwrap();
+        step.launch(&normalize, &[x], &[normed, scale], &eps)
+            .unwrap();
+        step.launch(&multiply, &[normed, w], &[multiplied], &[])
+            .unwrap();
+        step.launch(&finish, &[multiplied], &[y], &[]).unwrap();
+    }
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    println!("{}", graph.plan().certificate());
+    for _ in 0..2 {
+        stream.replay(&mut graph).unwrap();
+        let computed = outputs
+            .each_ref()
+            .map(|y| y.to_host::<u32>(&mut stream).unwrap());
+        assert!(computed[..] == expected[..]);
+    }
+}
+
+/// `x = x / 2 + 1` in a loop: a fixed number of turns, then as many as flags on the device say.
+#[test]
+fn a_loop_in_a_graph_takes_the_right_number_of_turns() {
+    let (gpu, mut stream, target) = device();
+    let halve = load(&gpu, &epilogue(target, 64));
+    let start: Vec<f32> = (0..128).map(|i| i as f32).collect();
+    let after = |turns: usize| -> Vec<f32> {
+        start
+            .iter()
+            .map(|&x| (0..turns).fold(x, |x, _| x / 2.0 + 1.0))
+            .collect()
+    };
+    let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let turn = |step: &mut Step, x| {
+        let next = step.workspace(BufferDType::F32, &[2, 64])?;
+        step.launch(&halve, &[x], &[next], &[])?;
+        step.copy(next, x)
+    };
+
+    let mut fixed = Step::new();
+    let value = fixed.tensor(&x);
+    fixed
+        .repeat(3, |step| step.repeat(2, |step| turn(step, value)))
+        .unwrap();
+    let mut fixed = gpu.compile(&mut stream, fixed).unwrap();
+    for _ in 0..2 {
+        x.write(&mut stream, &start).unwrap();
+        stream.replay(&mut fixed).unwrap();
+        assert_eq!(x.to_host::<f32>(&mut stream).unwrap(), after(6));
+    }
+
+    // Each turn moves the flags down by one, so there is one for each set before the first that is not.
+    let flags = [(); 4].map(|()| gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap());
+    let mut until = Step::new();
+    let value = until.tensor(&x);
+    let shift = flags.each_ref().map(|flag| until.tensor(flag));
+    until
+        .repeat_while(shift[0], |step| {
+            turn(step, value)?;
+            shift
+                .windows(2)
+                .try_for_each(|pair| step.copy(pair[1], pair[0]))
+        })
+        .unwrap();
+    let mut until = gpu.compile(&mut stream, until).unwrap();
+    for (set, turns) in [([0, 1, 1], 0), ([1, 0, 1], 1), ([1, 1, 1], 3)] {
+        for (flag, value) in flags.iter().zip(set) {
+            flag.write(&mut stream, &[value as u32]).unwrap();
+        }
+        x.write(&mut stream, &start).unwrap();
+        stream.replay(&mut until).unwrap();
+        assert_eq!(
+            x.to_host::<f32>(&mut stream).unwrap(),
+            after(turns),
+            "{set:?}"
+        );
     }
 }

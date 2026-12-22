@@ -1,14 +1,13 @@
 use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
-use cuda_async::device_context::with_device;
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{Context, ForeignOwner, MemPool, RawDeviceBuffer, malloc_from_pool_async};
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::error::INVALID_CONTEXT;
 use crate::tensor::contract;
-use crate::{Graph, Launch, RuntimeError, Stream, Tensor};
+use crate::{Graph, RuntimeError, Step, Stream, Tensor};
 
 /// A CUDA device: its context, and the memory pool [`Tensor`]s are allocated from.
 #[derive(Clone, Debug)]
@@ -20,7 +19,7 @@ pub struct Gpu {
 impl Gpu {
     /// The device `ordinal`, through the primary context every CUDA library in the process shares.
     pub fn open(ordinal: usize) -> Result<Self, RuntimeError> {
-        Self::with_context(with_device(ordinal, Arc::clone)?)
+        Self::with_context(Context::new(ordinal)?)
     }
 
     /// Another runtime's context, used in place. `owner` is kept until nothing here needs it.
@@ -78,10 +77,10 @@ impl Gpu {
         Stream::new(raw)
     }
 
-    /// Records `launches`, in order, into a graph that [`Stream::replay`] runs as one submission.
-    /// None of them runs now.
-    pub fn record(&self, launches: Vec<Launch>) -> Result<Graph, RuntimeError> {
-        Graph::record(&self.context, launches)
+    /// Plans `step` and builds the graph that runs it. Its workspace is allocated on `stream`, and
+    /// nothing of the step runs yet: see [`Stream::replay`].
+    pub fn compile(&self, stream: &mut Stream, step: Step) -> Result<Graph, RuntimeError> {
+        Graph::compile(self, stream, step)
     }
 
     /// A tensor of zeros, ready for work on `stream`.

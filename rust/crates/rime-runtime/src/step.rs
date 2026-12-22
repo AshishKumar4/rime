@@ -1,0 +1,421 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rime_graph::Access;
+use rime_ptx::codegen::abi::CertifiedLaunch;
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+
+use crate::tensor::contract;
+use crate::{Kernel, RuntimeError, Scalar, Tensor};
+
+/// Work to run as one CUDA graph, written down in an order that is correct one operation at a time.
+///
+/// [`Gpu::compile`](crate::Gpu::compile) finds which operations really need that order, from what each
+/// reads and writes, and leaves CUDA free to run the others at once.
+///
+/// An operation works on [`Value`]s: tensors that exist already ([`tensor`](Self::tensor)), or
+/// workspace the step only needs while it runs ([`workspace`](Self::workspace)), which shares memory
+/// where that costs no waiting.
+///
+/// ```no_run
+/// use rime_runtime::{BufferDType, Gpu, Kernel, RuntimeError, Scalar, Step, Stream, Tensor};
+///
+/// # fn run(gpu: &Gpu, stream: &mut Stream, norm: &Kernel, gemm: &Kernel, x: &Tensor, w: &Tensor, y: &Tensor)
+/// # -> Result<(), RuntimeError> {
+/// let mut step = Step::new();
+/// let (x, w, y) = (step.tensor(x), step.tensor(w), step.tensor(y));
+/// let normed = step.workspace(BufferDType::Bf16, &[128, 1024])?;
+/// let scale = step.workspace(BufferDType::F32, &[128])?;
+/// step.launch(norm, &[x], &[normed, scale], &[Scalar::F32(1e-6)])?;
+/// step.launch(gemm, &[normed, w], &[y], &[])?;
+/// let mut graph = gpu.compile(stream, step)?;
+/// stream.replay(&mut graph)?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct Step {
+    id: u64,
+    pub(crate) slots: Vec<Slot>,
+    /// The step's own operations, then those of each loop now being written, outermost first.
+    frames: Vec<Frame>,
+    frames_made: usize,
+}
+
+/// A tensor of a [`Step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Value {
+    step: u64,
+    slot: usize,
+}
+
+/// Memory the step names.
+pub(crate) struct Slot {
+    /// Its type and shape, where an operation can be given it.
+    pub(crate) contract: Option<BufferContract>,
+    pub(crate) bytes: u64,
+    /// The least `bytes` could be: see [`rime_graph::Memory::Workspace`].
+    pub(crate) least: u64,
+    /// The tensor it is, or none where the plan places it.
+    pub(crate) tensor: Option<Tensor>,
+    /// The frame it lives in.
+    pub(crate) frame: usize,
+}
+
+/// Operations that run in one graph: the step's, or one turn of a loop's.
+pub(crate) struct Frame {
+    pub(crate) id: usize,
+    pub(crate) nodes: Vec<Node>,
+}
+
+pub(crate) struct Node {
+    /// What it does with each slot.
+    pub(crate) accesses: Vec<Access>,
+    pub(crate) action: Action,
+}
+
+pub(crate) enum Action {
+    Launch {
+        kernel: Kernel,
+        certified: CertifiedLaunch,
+        args: Vec<usize>,
+        rets: Vec<usize>,
+    },
+    /// Sets every byte of `slot`.
+    Fill {
+        slot: usize,
+        byte: u8,
+    },
+    Copy {
+        from: usize,
+        to: usize,
+    },
+    /// Runs `body` again and again while `condition` is not zero, looking before each turn. An operation
+    /// before it must set `condition`: CUDA's defaults hold for a graph's launch, not for each turn of a
+    /// loop around this one.
+    Loop {
+        condition: usize,
+        /// Where the workspace of one turn is.
+        workspace: usize,
+        body: Frame,
+    },
+    /// Adds one to `counter`, and sets `condition` to whether it is still below `limit`.
+    Count {
+        condition: usize,
+        counter: usize,
+        limit: u32,
+    },
+    /// Sets `condition` to the word in `flag`.
+    Test {
+        condition: usize,
+        flag: usize,
+    },
+}
+
+fn read(tensor: usize) -> Access {
+    Access {
+        tensor,
+        reads: true,
+        writes: false,
+    }
+}
+
+fn write(tensor: usize) -> Access {
+    Access {
+        tensor,
+        reads: false,
+        writes: true,
+    }
+}
+
+fn update(tensor: usize) -> Access {
+    Access {
+        tensor,
+        reads: true,
+        writes: true,
+    }
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Step {
+    pub fn new() -> Self {
+        static STEPS: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: STEPS.fetch_add(1, Ordering::Relaxed),
+            slots: Vec::new(),
+            frames: vec![Frame {
+                id: 0,
+                nodes: Vec::new(),
+            }],
+            frames_made: 1,
+        }
+    }
+
+    /// `tensor`, for operations to read and write. The graph holds it.
+    pub fn tensor(&mut self, tensor: &Tensor) -> Value {
+        let bytes = tensor.storage().len_bytes() as u64;
+        self.slots.push(Slot {
+            contract: Some(tensor.contract()),
+            bytes,
+            least: bytes,
+            tensor: Some(tensor.clone()),
+            // Usable everywhere, loops included.
+            frame: 0,
+        });
+        self.last_value()
+    }
+
+    /// A tensor only the step sees, which an operation must write before any reads it. One made while a
+    /// loop is being written lasts one turn of it.
+    pub fn workspace(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        let (contract, bytes) = contract(dtype, dims)?;
+        self.place(Some(contract), bytes as u64);
+        Ok(self.last_value())
+    }
+
+    /// Launches `kernel` as [`Kernel::launch`] does.
+    pub fn launch(
+        &mut self,
+        kernel: &Kernel,
+        args: &[Value],
+        rets: &[Value],
+        scalars: &[Scalar],
+    ) -> Result<(), RuntimeError> {
+        let (arg_contracts, args) = self.operands(args)?;
+        let (ret_contracts, rets) = self.operands(rets)?;
+        let certified = kernel.certify(&arg_contracts, &ret_contracts, scalars)?;
+        let zeroed: Vec<usize> = kernel.zeroed().map(|index| rets[index]).collect();
+        for &slot in &zeroed {
+            self.push(vec![write(slot)], Action::Fill { slot, byte: 0 });
+        }
+        let results = rets.iter().map(|&slot| {
+            // One the kernel adds into, or that is also an argument, holds something it reads.
+            if zeroed.contains(&slot) || args.contains(&slot) {
+                update(slot)
+            } else {
+                write(slot)
+            }
+        });
+        let inputs = args
+            .iter()
+            .filter(|slot| !rets.contains(slot))
+            .map(|&slot| read(slot));
+        let accesses = inputs.chain(results).collect();
+        let kernel = kernel.clone();
+        self.push(
+            accesses,
+            Action::Launch {
+                kernel,
+                certified,
+                args,
+                rets,
+            },
+        );
+        Ok(())
+    }
+
+    /// Copies `from` over `to`, which must be of the same type and shape.
+    pub fn copy(&mut self, from: Value, to: Value) -> Result<(), RuntimeError> {
+        let (contracts, slots) = self.operands(&[from, to])?;
+        if contracts[0] != contracts[1] {
+            return Err(RuntimeError::Copy {
+                from: contracts[0],
+                to: contracts[1],
+            });
+        }
+        let (from, to) = (slots[0], slots[1]);
+        if from != to {
+            self.push(vec![read(from), write(to)], Action::Copy { from, to });
+        }
+        Ok(())
+    }
+
+    /// Runs what `body` adds `count` times over, without the host.
+    pub fn repeat(
+        &mut self,
+        count: u32,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let condition = self.place(None, 0);
+        let counter = self.place(None, size_of::<u32>() as u64);
+        let advance = |step: &mut Self| {
+            let action = Action::Count {
+                condition,
+                counter,
+                limit: count,
+            };
+            step.push(vec![write(condition), update(counter)], action);
+        };
+        let start = |step: &mut Self| {
+            // One below zero, so that the first count makes it no turns taken, and more to take.
+            let action = Action::Fill {
+                slot: counter,
+                byte: 0xff,
+            };
+            step.push(vec![write(counter)], action);
+            advance(step);
+        };
+        self.add_loop(condition, true, start, body, advance)
+    }
+
+    /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
+    /// before each turn, the first included, so `body` may run no times.
+    pub fn repeat_while(
+        &mut self,
+        flag: Value,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let (contracts, slots) = self.operands(&[flag])?;
+        let (word, _) = contract(BufferDType::U32, &[1])?;
+        if contracts[0] != word {
+            return Err(RuntimeError::Copy {
+                from: contracts[0],
+                to: word,
+            });
+        }
+        let flag = slots[0];
+        let condition = self.place(None, 0);
+        let test = |step: &mut Self| {
+            step.push(
+                vec![read(flag), write(condition)],
+                Action::Test { condition, flag },
+            );
+        };
+        self.add_loop(condition, false, test, body, test)
+    }
+
+    /// Adds what `start` adds, then a loop of what `body` and `decide` add. `start` and `decide` set
+    /// `condition`. `runs` says the loop takes at least one turn. Where `body` fails, nothing is added.
+    fn add_loop(
+        &mut self,
+        condition: usize,
+        runs: bool,
+        start: impl FnOnce(&mut Self),
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+        decide: impl FnOnce(&mut Self),
+    ) -> Result<(), RuntimeError> {
+        self.frames.push(Frame {
+            id: self.frames_made,
+            nodes: Vec::new(),
+        });
+        self.frames_made += 1;
+        let (id, depth) = (self.id, self.frames.len());
+        let written = body(self);
+        if self.id != id {
+            // `body` has put another step in this one's place, whose slots are not ours.
+            return Err(RuntimeError::OutOfScope);
+        }
+        // A loop inside whose own body panicked would still be open.
+        self.frames.truncate(depth);
+        if written.is_ok() {
+            decide(self);
+        }
+        let body = self.frames.pop().ok_or(RuntimeError::UnfinishedLoop)?;
+        written?;
+        // Its size is one turn's plan, which `Graph::compile` makes.
+        let workspace = self.place(None, 0);
+        let mut accesses = outside(&body, &self.slots, runs);
+        accesses.push(write(workspace));
+        start(self);
+        self.push(
+            accesses,
+            Action::Loop {
+                condition,
+                workspace,
+                body,
+            },
+        );
+        Ok(())
+    }
+
+    /// The operations, once no loop is being written.
+    pub(crate) fn finish(self) -> Result<(Vec<Slot>, Frame), RuntimeError> {
+        let Self {
+            slots, mut frames, ..
+        } = self;
+        match (frames.pop(), frames.is_empty()) {
+            (Some(frame), true) => Ok((slots, frame)),
+            _ => Err(RuntimeError::UnfinishedLoop),
+        }
+    }
+
+    /// Memory of the innermost frame for the plan to place.
+    fn place(&mut self, contract: Option<BufferContract>, bytes: u64) -> usize {
+        let frame = self.innermost().id;
+        self.slots.push(Slot {
+            contract,
+            bytes,
+            least: bytes,
+            tensor: None,
+            frame,
+        });
+        self.slots.len() - 1
+    }
+
+    fn last_value(&self) -> Value {
+        Value {
+            step: self.id,
+            slot: self.slots.len() - 1,
+        }
+    }
+
+    fn innermost(&mut self) -> &mut Frame {
+        self.frames
+            .last_mut()
+            .expect("a step's own frame is never taken")
+    }
+
+    fn push(&mut self, accesses: Vec<Access>, action: Action) {
+        self.innermost().nodes.push(Node { accesses, action });
+    }
+
+    /// The shapes and slots of `values`, each of which must be of this step and still in scope.
+    fn operands(
+        &self,
+        values: &[Value],
+    ) -> Result<(Vec<BufferContract>, Vec<usize>), RuntimeError> {
+        let operand = |value: &Value| {
+            let slot = self.slots.get(value.slot).filter(|_| value.step == self.id);
+            let open = |slot: &&Slot| self.frames.iter().any(|frame| frame.id == slot.frame);
+            let contract = slot.filter(open).and_then(|slot| slot.contract);
+            contract
+                .map(|contract| (contract, value.slot))
+                .ok_or(RuntimeError::OutOfScope)
+        };
+        values.iter().map(operand).collect()
+    }
+}
+
+/// What a loop does with the slots outside it, over all its turns.
+///
+/// It reads what a turn reads before writing it. One that may run no turns (`runs` false) also leaves
+/// what it would have written as it was, which later operations then read through it.
+fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
+    let mut found: Vec<Access> = Vec::new();
+    for node in &body.nodes {
+        for access in &node.accesses {
+            if slots[access.tensor].frame == body.id && slots[access.tensor].tensor.is_none() {
+                continue;
+            }
+            match found.iter_mut().find(|other| other.tensor == access.tensor) {
+                Some(other) => {
+                    other.reads |= access.reads && !other.writes;
+                    other.writes |= access.writes;
+                }
+                None => found.push(*access),
+            }
+        }
+    }
+    if !runs {
+        for access in &mut found {
+            access.reads |= access.writes;
+        }
+    }
+    found
+}

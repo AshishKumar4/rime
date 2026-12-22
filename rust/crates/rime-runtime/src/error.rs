@@ -1,20 +1,33 @@
-use cuda_async::error::DeviceError;
 use cuda_core::{DriverError, sys};
 use rime_facts::TargetSm;
 use rime_ffi::FfiError;
+use rime_graph::{PlanError, Violation};
 use rime_ptx::codegen::abi::AbiError;
-use rime_ptx::codegen::tma::BufferDType;
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    #[error(transparent)]
-    Device(#[from] DeviceError),
+    #[error("CUDA driver: {0}")]
+    Driver(#[from] DriverError),
     #[error(transparent)]
     Image(#[from] FfiError),
     #[error("kernel ABI: {0}")]
     Abi(String),
     #[error("{0}")]
     Launch(AbiError),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    #[error(transparent)]
+    Violation(#[from] Violation),
+    #[error("a value belongs to another step, or to a loop that has ended")]
+    OutOfScope,
+    #[error("a step's loop was left unfinished")]
+    UnfinishedLoop,
+    #[error("a copy from {from:?} to {to:?}: the types or shapes differ")]
+    Copy {
+        from: BufferContract,
+        to: BufferContract,
+    },
     #[error("launch buffers: {0}")]
     Aliasing(String),
     #[error("a {target} kernel cannot run on a device of compute capability {}.{}", .device.0, .device.1)]
@@ -43,12 +56,6 @@ pub enum RuntimeError {
 
 pub(crate) const INVALID_CONTEXT: DriverError =
     DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT);
-
-impl From<DriverError> for RuntimeError {
-    fn from(error: DriverError) -> Self {
-        Self::Device(error.into())
-    }
-}
 
 impl From<AbiError> for RuntimeError {
     fn from(error: AbiError) -> Self {

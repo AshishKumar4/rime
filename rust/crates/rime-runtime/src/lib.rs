@@ -1,9 +1,10 @@
 //! Loads Rime kernels on a CUDA device and launches them.
 //!
-//! `cuda-core` and `cuda-async` own contexts, streams, memory pools, access tracking and graph
-//! replay. This crate adds what they cannot know: which image a Rime kernel is, what its
+//! `cuda-core` owns contexts, streams, memory pools and access tracking. This crate adds what it cannot
+//! know: which image a Rime kernel is, what its
 //! [`FormalKernelAbi`](rime_ptx::codegen::abi::FormalKernelAbi) demands of a launch, and how its
-//! buffers are shaped.
+//! buffers are shaped. A [`Step`] puts many launches in one CUDA graph, ordered and packed by
+//! [`rime_graph`].
 //!
 //! ```no_run
 //! use rime_runtime::{BufferDType, Gpu, Kernel, Scalar};
@@ -37,16 +38,21 @@
 
 mod error;
 mod gpu;
+mod graph;
 mod kernel;
+mod step;
 mod stream;
 mod tensor;
+mod work;
 
-pub use cuda_async::error::DeviceError;
 pub use cuda_core;
+pub use rime_graph;
 pub use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 pub use error::RuntimeError;
 pub use gpu::Gpu;
+pub use graph::{Graph, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
-pub use stream::{Graph, Stream};
+pub use step::{Step, Value};
+pub use stream::Stream;
 pub use tensor::Tensor;
