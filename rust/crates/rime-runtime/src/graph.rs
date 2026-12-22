@@ -80,7 +80,7 @@ impl Layout {
         let buffers = |operands: &[Operand]| -> Result<Vec<Buffer>, RuntimeError> {
             let buffer = |&Operand { slot, contract }: &Operand| {
                 let address = self.addresses[slot];
-                // A tensor is aligned to its own elements, and may be seen as wider ones.
+                // An argument is aligned to its own elements, and may be seen as wider ones.
                 if !address.is_multiple_of(contract.dtype.element_bytes()) {
                     let dtype = contract.dtype;
                     return Err(RuntimeError::Misaligned { dtype, address });
@@ -309,15 +309,17 @@ impl Graph {
 
     /// The error that a communicator of the step is known to have met.
     pub(crate) fn check_communicators(&self) -> Result<(), RuntimeError> {
-        let executable = match &self.state {
-            State::Unbuilt(prepared) => &prepared.executable,
-            State::Built { executable, .. } => executable,
-            State::Lost => return Err(RuntimeError::Unbuilt),
-        };
-        executable
-            .communicators
-            .iter()
-            .try_for_each(Communicator::check)
+        match &self.state {
+            State::Unbuilt(prepared) => {
+                let mut captured = prepared.captured.iter();
+                captured.try_for_each(|captured| captured.among.check())
+            }
+            State::Built { executable, .. } => {
+                let mut communicators = executable.communicators.iter();
+                communicators.try_for_each(Communicator::check)
+            }
+            State::Lost => Err(RuntimeError::Unbuilt),
+        }
     }
 
     /// All that a replay on `arguments` uses, and whether it writes each.
@@ -471,8 +473,6 @@ impl Graph {
             for collective in &found {
                 collective.among.status()?;
             }
-            let communicators = found.iter().map(|collective| collective.among.clone());
-            prepared.executable.communicators = communicators.collect();
             prepared.capture = Some(Capture::ready(gpu, found)?);
         }
         let graph = Self {
@@ -836,6 +836,7 @@ impl Builder<'_> {
         waits: &[sys::CUgraphNode],
     ) -> Result<sys::CUgraphNode, DriverError> {
         let mut captured = self.captured.next().expect("every collective was captured");
+        self.executable.communicators.push(captured.among.clone());
         // Where NCCL had nothing to do, there is still something for others to wait for.
         let empty = captured.nodes()?.is_empty();
         let kind = match empty {

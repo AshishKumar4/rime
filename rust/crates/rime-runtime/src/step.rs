@@ -233,7 +233,8 @@ impl Step {
         Ok(self.last_value(contract))
     }
 
-    /// The memory of `value` as a `dtype` array of `dims`, which must be exactly its size.
+    /// The memory of `value` as a `dtype` array of `dims`, which must be exactly its size and aligned to `dtype`. An
+    /// argument's is looked at once it is given.
     pub fn view(
         &self,
         value: Value,
@@ -242,7 +243,8 @@ impl Step {
     ) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[value])?;
         let (contract, expected) = contract(dtype, dims)?;
-        let got = self.slots[slots[0]].bytes as usize;
+        let slot = &self.slots[slots[0]];
+        let got = slot.bytes as usize;
         if got != expected {
             return Err(RuntimeError::Bytes {
                 dtype,
@@ -250,6 +252,13 @@ impl Step {
                 expected,
                 got,
             });
+        }
+        // Workspace is aligned to any type.
+        if let Some(tensor) = &slot.tensor {
+            let address = tensor.storage().cu_deviceptr();
+            if !address.is_multiple_of(dtype.element_bytes()) {
+                return Err(RuntimeError::Misaligned { dtype, address });
+            }
         }
         Ok(Value { contract, ..value })
     }
