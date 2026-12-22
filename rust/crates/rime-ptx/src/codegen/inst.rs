@@ -720,6 +720,14 @@ pub enum WgmmaA<R = Reg> {
     Regs(Vec<R>),
 }
 
+/// Left factor of a `tcgen05.mma`: a shared-memory descriptor, or its rows in tensor memory at an address
+/// (PTX ISA 9.7.18.10: `[a-tmem]`, in the lanes of D, `32 / bits` elements a column).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tcgen05A<R = Reg> {
+    Desc(R),
+    Tmem(Addr<R>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtxInst<R = Reg> {
     // --- values -------------------------------------------------------------------------------
@@ -802,7 +810,7 @@ pub enum PtxInst<R = Reg> {
         group: u32,
         kind: Tcgen05Kind,
         dst: Addr<R>,
-        a: R,
+        a: Tcgen05A<R>,
         b: R,
         idesc: R,
         scales: Option<Box<[Addr<R>; 2]>>,
@@ -1018,7 +1026,10 @@ impl<R> PtxInst<R> {
                     group: *group,
                     kind: *kind,
                     dst: dst.map(f),
-                    a: f(Use, a),
+                    a: match a {
+                        Tcgen05A::Desc(desc) => Tcgen05A::Desc(f(Use, desc)),
+                        Tcgen05A::Tmem(at) => Tcgen05A::Tmem(at.map(f)),
+                    },
                     b: f(Use, b),
                     idesc: f(Use, idesc),
                     scales: scales.as_deref().map(|[sa, sb]| Box::new([sa.map(f), sb.map(f)])),
@@ -1095,9 +1106,17 @@ impl<R> PtxInst<R> {
             Self::WgmmaMma { flags, .. } => flags.iter_mut().collect(),
             Self::Tcgen05Alloc { dst, .. } | Self::Tcgen05Cp { dst, .. } => vec![&mut dst.base],
             Self::Tcgen05Dealloc { base, .. } => vec![base],
-            Self::Tcgen05Mma { dst, scales, accumulate, .. } => {
+            Self::Tcgen05Mma { dst, a, scales, accumulate, .. } => {
+                let a = match a {
+                    Tcgen05A::Tmem(at) => Some(&mut at.base),
+                    Tcgen05A::Desc(_) => None,
+                };
                 let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
-                once(&mut dst.base).chain(scales.map(|scale| &mut scale.base)).chain(once(accumulate)).collect()
+                once(&mut dst.base)
+                    .chain(a)
+                    .chain(scales.map(|scale| &mut scale.base))
+                    .chain(once(accumulate))
+                    .collect()
             }
             Self::Tcgen05Commit { bar, peers, .. } => once(&mut bar.base).chain(peers).collect(),
             Self::ClcTryCancel { dst, bar, .. } => vec![&mut dst.base, &mut bar.base],
@@ -1399,7 +1418,10 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Tcgen05Alloc { dst, columns, .. } => write!(f, " {dst}, {columns}"),
             Self::Tcgen05Dealloc { base, columns, .. } => write!(f, " {base}, {columns}"),
             Self::Tcgen05Mma { dst, a, b, idesc, scales, accumulate, .. } => {
-                write!(f, " {dst}, {a}, {b}, {idesc}")?;
+                match a {
+                    Tcgen05A::Desc(desc) => write!(f, " {dst}, {desc}, {b}, {idesc}")?,
+                    Tcgen05A::Tmem(at) => write!(f, " {dst}, {at}, {b}, {idesc}")?,
+                }
                 if let Some([sa, sb]) = scales.as_deref() {
                     write!(f, ", {sa}, {sb}")?;
                 }
@@ -1563,6 +1585,15 @@ impl Args {
     fn addr(&mut self) -> Option<Addr> {
         match self.left.next()? {
             Arg::Addr(addr) => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// A `tcgen05.mma`'s A: a descriptor register, or `[a-tmem]`.
+    fn tcgen05_a(&mut self) -> Option<Tcgen05A> {
+        match self.left.next()? {
+            Arg::Addr(addr) => Some(Tcgen05A::Tmem(addr)),
+            Arg::Plain(Operand::Reg(reg)) => Some(Tcgen05A::Desc(reg)),
             _ => None,
         }
     }
@@ -1745,7 +1776,8 @@ fn parse_tcgen05(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         "mma" => {
             let kind = Tcgen05Kind::from_text(modifiers)?;
             let dst = args.addr()?;
-            let (a, b, idesc) = (args.reg()?, args.reg()?, args.reg()?);
+            let a = args.tcgen05_a()?;
+            let (b, idesc) = (args.reg()?, args.reg()?);
             let scales = if kind.is_block_scaled() {
                 Some(Box::new([args.addr()?, args.addr()?]))
             } else {

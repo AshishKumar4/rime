@@ -105,7 +105,7 @@ fn attention(
     target_sm: TargetSm,
     direction: AttentionDirection,
     mask: AttentionMask,
-    [block_q, block_kv, cluster_ctas]: [u32; 3],
+    [block_q, block_kv, cluster_ctas, stages]: [u32; 4],
 ) -> GeneratedKernel {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
     emit_attention_ptx(&AttentionCodegenSpec {
@@ -116,7 +116,7 @@ fn attention(
         block_q,
         block_kv,
         head_dim: HEAD_DIM as u32,
-        stages: 2,
+        stages,
         cluster_ctas,
         allow_nonportable_cluster: false,
         uses_cta_group_2: cluster_ctas == 2,
@@ -129,20 +129,40 @@ fn attention(
     .unwrap()
 }
 
-/// Every size of tile the target has, a pair of CTAs that share theirs among them.
+/// Every size of tile the target has, as `[block_q, block_kv, ctas, stages]`: on Blackwell one or two softmax warpgroups,
+/// with the scores of one or two tiles of keys in flight (two from three stages on, and with four two warpgroups take
+/// turns), rows of 64 and a pair of CTAs that share theirs among them; on Hopper two warpgroups, and with three stages
+/// a tile's scores beside the values of the one before. A short window leaves each CTA a few tiles of keys.
 #[test]
 fn attention_does_not_depend_on_its_tiles() {
     let (gpu, mut stream, target) = device();
     let (q, k, v) = (rows(QUERIES, 1), rows(KEYS, 2), rows(KEYS, 5));
     let operands = [(QUERIES, &q), (KEYS, &k), (KEYS, &v)]
         .map(|(rows, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values));
-    let tiles: &[[u32; 3]] = match target {
-        TargetSm::Sm100a | TargetSm::Sm103a => &[[128, 128, 1], [256, 128, 2], [128, 256, 1], [256, 256, 2]],
-        _ => &[[64, 128, 1]],
+    let tiles: &[[u32; 4]] = match target {
+        TargetSm::Sm100a | TargetSm::Sm103a => &[
+            [128, 128, 1, 2],
+            [256, 128, 2, 2],
+            [128, 256, 1, 2],
+            [256, 256, 2, 2],
+            [256, 64, 1, 2],
+            [256, 128, 1, 2],
+            [64, 128, 1, 2],
+            [128, 64, 1, 3],
+            [256, 64, 1, 3],
+            [256, 64, 1, 4],
+        ],
+        TargetSm::Sm90a => &[[64, 128, 1, 2], [128, 128, 1, 2], [128, 64, 1, 2], [128, 64, 1, 3]],
+        _ => &[[64, 128, 1, 2]],
     };
     let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
-    for mask in [AttentionMask::Full, AttentionMask::Causal] {
-        let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
+    const WINDOW: u32 = 40;
+    for mask in [AttentionMask::Full, AttentionMask::Causal, AttentionMask::SlidingWindow { window_size: WINDOW }] {
+        let sees = |query: usize, key: usize| match mask {
+            AttentionMask::Full => true,
+            AttentionMask::Causal => key <= query,
+            _ => key <= query && query - key < WINDOW as usize,
+        };
         let (weights, expected_sums) = weights(&wide(&q), &wide(&k), sees);
         let expected = product(&weights, &wide(&v), KEYS, HEAD_DIM);
         for tile in tiles {
@@ -169,7 +189,7 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
         let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
         let (weights, sums) = weights(&q, &k, sees);
         let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
-        let kernel = load(&gpu, &attention(target, AttentionDirection::BackwardDkvDq, mask, [64, 64, 1]));
+        let kernel = load(&gpu, &attention(target, AttentionDirection::BackwardDkvDq, mask, [64, 64, 1, 2]));
         let [sums, along] = [sums, along].map(|values| {
             let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
             gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &values).unwrap()

@@ -361,11 +361,14 @@ pub fn derive_decode_gqa_group_tile(
     if smem_bytes > facts.max_smem_bytes {
         return None;
     }
+    // Decode has one warpgroup of 64 rows, and the scores of one tile at a time.
     let tmem_columns = match derive_prefill_tmem(
         facts.family,
         false,
+        64,
         block_kv,
         req.head_dim,
+        1,
         facts.max_tmem_columns,
     ) {
         Ok(v) => v,
@@ -1050,11 +1053,47 @@ fn prefill_pv_k(
     }
 }
 
+/// Softmax warpgroups of a Blackwell forward: one for each 128 rows of queries a CTA holds (at most 256), all sharing its
+/// ring of keys and values.
+pub const fn blackwell_prefill_consumers(local_q: u32) -> u32 {
+    if local_q > 128 { 2 } else { 1 }
+}
+
+/// Tiles of keys whose scores each softmax warpgroup of a Blackwell forward holds in tensor memory at once: two where they
+/// fit beside its output, so that the next tile's scores multiply while the softmax of this one runs, and the ring has a
+/// stage beyond both to keep two loads on their way; one otherwise.
+pub const fn blackwell_prefill_lookahead(
+    consumers: u32,
+    block_kv: u32,
+    head_dim: u32,
+    stages: u32,
+    max_tmem_columns: u32,
+) -> u32 {
+    if stages < 3 {
+        return 1;
+    }
+    let two = match block_kv.checked_mul(2) {
+        Some(v) => v,
+        None => return 1,
+    };
+    let each = match two.checked_add(head_dim) {
+        Some(v) => v,
+        None => return 1,
+    };
+    let need = match each.checked_mul(consumers) {
+        Some(v) => v,
+        None => return 1,
+    };
+    if need <= max_tmem_columns { 2 } else { 1 }
+}
+
 fn derive_prefill_tmem(
     family: NvidiaIsaFamily,
     is_bwd: bool,
+    local_q: u32,
     block_kv: u32,
     head_dim: u32,
+    stages: u32,
     max_tmem_columns: u32,
 ) -> Result<u32, AttentionPlanError> {
     if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
@@ -1075,7 +1114,18 @@ fn derive_prefill_tmem(
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         }
     } else {
-        match block_kv.checked_add(head_dim) {
+        // Each softmax warpgroup holds the scores of `lookahead` tiles (`P` over them) and its output.
+        let consumers = blackwell_prefill_consumers(local_q);
+        let lookahead = blackwell_prefill_lookahead(consumers, block_kv, head_dim, stages, 512);
+        let scores = match block_kv.checked_mul(lookahead) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        };
+        let each = match scores.checked_add(head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        };
+        match each.checked_mul(consumers) {
             Some(v) => v,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         }
@@ -1101,6 +1151,29 @@ fn derive_prefill_tmem(
     }
 }
 
+/// Whether a Blackwell CTA holds `rows` rows of queries: a warpgroup holds 64 or 128 of them, a pair of CTAs 128 each, and
+/// a forward CTA of its own has one or two warpgroups of 128 share keys and values.
+const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) -> bool {
+    if rows == 128 {
+        true
+    } else if uses_cta_group_2 {
+        false
+    } else if rows == 64 {
+        true
+    } else {
+        rows == 256 && !is_bwd
+    }
+}
+
+/// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values.
+const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
+    if rows == 64 {
+        true
+    } else {
+        rows == 128 && is_hopper && !is_bwd
+    }
+}
+
 /// Validates tensor-core FlashAttention prefill tile shapes and dtype legality for `family`.
 /// Shared by both the certifying planner (`plan.rs`) and `AttentionCodegenSpec::to_isa_request`.
 pub fn validate_prefill_tiles(
@@ -1118,8 +1191,7 @@ pub fn validate_prefill_tiles(
         if dtype.is_block_scaled_fp4() || matches!(dtype, MmaDType::Tf32) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        let valid_q = local_q == 128 || (local_q == 64 && !uses_cta_group_2);
-        if !valid_q {
+        if !blackwell_rows_hold(local_q, is_bwd, uses_cta_group_2) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         if is_bwd {
@@ -1146,7 +1218,7 @@ pub fn validate_prefill_tiles(
         if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || local_q != 64 {
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
@@ -1180,7 +1252,6 @@ fn compute_prefill_smem_for_cfg(
     local_d: u32,
     pv_k: u32,
 ) -> Result<u32, AttentionPlanError> {
-    let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let q_elems = match local_q.checked_mul(cfg.head_dim) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1251,24 +1322,12 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let p_stage = if is_blackwell_dc {
-            let p_elems = match local_q.checked_mul(pv_k) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            checked_aligned_tile_bytes(cfg.dtype, p_elems)?
-        } else {
-            0
-        };
+        // `P` stays in registers on Hopper and earlier, and in tensor memory over the scores on Blackwell.
         let kv_total = match kv_stage.checked_mul(cfg.stages) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         let qkv_bytes = match kv_total.checked_add(q_bytes) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let qkvp_bytes = match qkv_bytes.checked_add(p_stage) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1284,7 +1343,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        match qkvp_bytes.checked_add(trailer) {
+        match qkv_bytes.checked_add(trailer) {
             Some(v) => Ok(v),
             None => Err(AttentionPlanError::SmemBudgetExceeded),
         }
@@ -1312,8 +1371,20 @@ pub fn derive_prefill_resources(
     let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
     let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_d, pv_k)?;
-    let tmem_columns = derive_prefill_tmem(cfg.family, cfg.is_bwd, cfg.block_kv, cfg.head_dim, 512)?;
-    let threads_per_block = if is_hopper && !cfg.is_bwd { 256 } else { 128 };
+    let tmem_columns =
+        derive_prefill_tmem(cfg.family, cfg.is_bwd, local_q, cfg.block_kv, cfg.head_dim, cfg.stages, 512)?;
+    // A Hopper forward has a warpgroup that loads beside one for every 64 rows of queries; a Blackwell forward a warp
+    // that loads and one that multiplies beside a softmax warpgroup for every 128. Beside two, those two warps fill a
+    // warpgroup that hands its registers to the softmax: ten warps would cap every thread at 168.
+    let threads_per_block = if cfg.is_bwd {
+        128
+    } else if is_hopper {
+        if local_q == 128 { 384 } else { 256 }
+    } else if is_blackwell_dc {
+        if blackwell_prefill_consumers(local_q) == 2 { 384 } else { 192 }
+    } else {
+        128
+    };
     Ok(PrefillResources {
         smem_bytes,
         tmem_columns,
@@ -1411,18 +1482,40 @@ fn pick_prefill_for_stages(
         let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, req.requested_block_q, stages)?;
         return Ok((req.requested_block_q, bkv, res));
     }
-    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    if is_blackwell_dc && !is_bwd {
-        match pick_prefill_kv(req, facts, false, 128, stages) {
-            Ok((bkv, res)) => Ok((128, bkv, res)),
-            Err(first_err) => match pick_prefill_kv(req, facts, false, 64, stages) {
-                Ok((bkv, res)) => Ok((64, bkv, res)),
+    // A forward has two warpgroups share keys and values where they fit: 256 rows on Blackwell, 128 on Hopper.
+    if is_bwd {
+        let (bkv, res) = pick_prefill_kv(req, facts, true, 64, stages)?;
+        return Ok((64, bkv, res));
+    }
+    match facts.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => match pick_prefill_kv(req, facts, false, 256, stages) {
+            Ok((bkv, res)) => Ok((256, bkv, res)),
+            Err(first_err) => match pick_prefill_rows(req, facts, 128, stages) {
+                Ok(tile) => Ok(tile),
                 Err(_) => Err(first_err),
             },
+        },
+        NvidiaIsaFamily::HopperWgmmaTma => pick_prefill_rows(req, facts, 128, stages),
+        _ => {
+            let (bkv, res) = pick_prefill_kv(req, facts, false, 64, stages)?;
+            Ok((64, bkv, res))
         }
-    } else {
-        let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, 64, stages)?;
-        Ok((64, bkv, res))
+    }
+}
+
+/// The forward tile of `rows` rows of queries where one fits, else of 64.
+fn pick_prefill_rows(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: u32,
+    stages: u32,
+) -> Result<(u32, u32, PrefillResources), AttentionPlanError> {
+    match pick_prefill_kv(req, facts, false, rows, stages) {
+        Ok((bkv, res)) => Ok((rows, bkv, res)),
+        Err(first_err) => match pick_prefill_kv(req, facts, false, 64, stages) {
+            Ok((bkv, res)) => Ok((64, bkv, res)),
+            Err(_) => Err(first_err),
+        },
     }
 }
 
