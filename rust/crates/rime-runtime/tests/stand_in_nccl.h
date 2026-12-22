@@ -34,8 +34,9 @@ struct Meeting {
 struct World {
     int joined = 0, connected = 0, left = 0;
     std::map<uint64_t, Meeting> meetings;
-    // What was sent and is still to be received, by who sent it and to whom, with its number and type.
-    std::map<std::pair<int, int>, std::deque<std::pair<Call, std::vector<uint8_t>>>> sent;
+    // All that was sent, by who sent it and to whom, and how often it was asked for.
+    std::map<std::pair<int, int>, std::vector<std::pair<Call, std::vector<uint8_t>>>> sent;
+    std::map<std::pair<int, int>, size_t> asked;
 };
 struct Comm {
     World* world;
@@ -45,6 +46,7 @@ struct Comm {
     uint64_t met = 0;
     int captured = 0;    // Collectives in graphs that are still there.
     bool connected = false;
+    bool aborted = false;
     std::deque<Call> posted{};  // What the host was called for, for the collectives to come.
     std::atomic<ncclResult_t> error{ncclSuccess};
 };
@@ -139,7 +141,8 @@ std::vector<std::vector<uint8_t>> exchange(const std::vector<Call>& calls) {
 
 bool is_sent(const Call& call) { return call.kind == Kind::Send || call.kind == Kind::Receive; }
 
-// Sends and receives of one group. Only the ranks they name have to come.
+// Sends and receives of one group. Only the ranks they name have to come. A send ends no sooner than its receive has
+// come: a real one can wait for that, and so ranks that send in turn would all wait.
 Op trade(Comm* comm, const std::vector<Call>& calls, Meeting** out) {
     if (comm->error != ncclSuccess) note("used-after-error");
     auto* meeting = *out = new Meeting;
@@ -147,26 +150,33 @@ Op trade(Comm* comm, const std::vector<Call>& calls, Meeting** out) {
     auto own = calls[0].to ? calls[0].to : calls[0].from;
     note("collective-starts ", id(comm->context), " ", id(own));
     if (under_way[comm->context]++) note("overlapping-collectives");
+    World* world = comm->world;
+    // Which send or receive of its two ranks each is.
+    std::vector<size_t> nth;
     for (const Call& call : calls) {
         size_t bytes = call.count * width(call.type);
         const uint8_t* buffer = call.kind == Kind::Send ? call.from : call.to;
         within(buffer, bytes);
         touch("collective", reinterpret_cast<CUdeviceptr>(buffer));
-        if (call.kind == Kind::Send)
-            comm->world->sent[{comm->rank, call.peer}].push_back({call, {buffer, buffer + bytes}});
+        if (call.kind == Kind::Send) {
+            auto& sent = world->sent[{comm->rank, call.peer}];
+            nth.push_back(sent.size());
+            sent.push_back({call, {buffer, buffer + bytes}});
+        } else {
+            nth.push_back(world->asked[{call.peer, comm->rank}]++);
+        }
     }
     return [=] {
-        std::map<int, size_t> wanted;
-        for (const Call& call : calls)
-            if (call.kind == Kind::Receive && comm->world->sent[{call.peer, comm->rank}].size() < ++wanted[call.peer])
-                return false;
-        for (size_t i = 0; i < calls.size(); ++i) {
+        for (size_t i = 0; i < calls.size() && !comm->aborted; ++i) {
+            bool sends = calls[i].kind == Kind::Send;
+            size_t met = sends ? world->asked[{comm->rank, calls[i].peer}] : world->sent[{calls[i].peer, comm->rank}].size();
+            if (met <= nth[i]) return false;
+        }
+        for (size_t i = 0; i < calls.size() && !comm->aborted; ++i) {
             if (calls[i].kind != Kind::Receive) continue;
-            auto& sent = comm->world->sent[{calls[i].peer, comm->rank}];
-            auto& [call, bytes] = sent.front();
+            const auto& [call, bytes] = world->sent[{calls[i].peer, comm->rank}][nth[i]];
             if (call.count != calls[i].count || call.type != calls[i].type) note("mismatched-collective");
             else meeting->left[comm->rank][i] = bytes;
-            sent.pop_front();
         }
         --under_way[comm->context];
         note("collective-ends ", id(comm->context), " ", id(own));
@@ -202,7 +212,7 @@ Op come(Comm* comm, const std::vector<Call>& calls, bool posts, Meeting** out) {
         meeting.over = true;
     }
     return [=, &meeting] {
-        if (!meeting.over) return false;
+        if (!meeting.over && !comm->aborted) return false;
         --under_way[comm->context];
         note("collective-ends ", id(comm->context), " ", id(calls[0].to));
         return true;
@@ -397,6 +407,7 @@ ncclResult_t ncclCommDestroy(ncclComm_t handle) {
 ncclResult_t ncclCommAbort(ncclComm_t handle) {
     Guard guard(lock);
     note("abort-communicator ", id(handle));
+    of(handle)->aborted = true;
     return ncclSuccess;
 }
 ncclResult_t ncclCommCount(const ncclComm_t comm, int* count) {

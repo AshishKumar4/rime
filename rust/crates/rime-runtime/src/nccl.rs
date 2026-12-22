@@ -91,6 +91,8 @@ impl Config {
 
 /// `ncclInProgress`.
 const IN_PROGRESS: c_int = 7;
+/// `ncclRemoteError`: another rank is gone.
+pub(crate) const REMOTE_ERROR: c_int = 6;
 
 /// NCCL 2.29.0, the first to let a communicator say how graphs use it.
 const OLDEST: c_int = 22_900;

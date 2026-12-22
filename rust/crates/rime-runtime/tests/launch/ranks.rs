@@ -1007,6 +1007,39 @@ fn a_communicator_no_one_can_join_is_aborted() {
     }
 }
 
+/// Where one rank cannot start, the others are let go of, and find that nothing of theirs is of use.
+#[test]
+fn ranks_do_not_wait_for_one_that_was_given_up() {
+    let mut driver = Driver::take();
+    for exchanges in [false, true] {
+        let ready = std::sync::Barrier::new(2);
+        on_ranks(2, |mut rank| {
+            let world = rank.world();
+            let (mine, sum) = (rank.words(&[1]), rank.words(&[0]));
+            let mut step = Step::new();
+            let [mine, sum] = [&mine, &sum].map(|tensor| step.tensor(tensor));
+            if exchanges {
+                step.permute(&world, &[Some(1), Some(0)], &[(mine, sum)])
+                    .unwrap();
+            } else {
+                step.collective(&world, SUM, &[(mine, sum)]).unwrap();
+            }
+            let mut graph = rank.compile(step).unwrap();
+            graph.ready(&[]).unwrap();
+            if rank.number == 0 {
+                rank.stream.replay(&mut graph).unwrap();
+            }
+            ready.wait();
+            world.abort();
+            rank.stream.synchronize().unwrap();
+            let gone = |outcome| matches!(outcome, Err(RuntimeError::Nccl { code: 6, .. }));
+            assert!(gone(world.status()));
+            assert!(gone(graph.ready(&[])) && gone(rank.stream.replay(&mut graph)));
+        });
+    }
+    assert_sound(&mut driver);
+}
+
 #[test]
 fn collectives_that_make_no_sense_are_refused() {
     let driver = Driver::take();
@@ -1026,7 +1059,8 @@ fn collectives_that_make_no_sense_are_refused() {
         let mut step = Step::new();
         let [two_, four_, halves, more] =
             [&two, &four, &halves, &more].map(|tensor| step.tensor(tensor));
-        let [three, too] = [&three, &too].map(|tensor| step.tensor(tensor));
+        let [three, too, unlike] =
+            [&three, &too, &rank.words(&[7; 3])].map(|tensor| step.tensor(tensor));
         let [odd, odds] = [3, 6].map(|count| {
             let zeros = rank
                 .gpu
@@ -1066,8 +1100,31 @@ fn collectives_that_make_no_sense_are_refused() {
                 "{from:?}: {refused:?}"
             );
         }
+        // What the first pair writes is read by the second, on whichever rank does either.
+        let chained = [(three, too), (too, unlike)];
+        let refused = step.permute(&world, &[None, Some(0)], &chained);
+        assert!(
+            matches!(refused, Err(RuntimeError::Collective(_))),
+            "{refused:?}"
+        );
         let refused = step.collective(&world, Collective::Permute(0), &[(two_, three)]);
         assert!(matches!(refused, Err(RuntimeError::Collective(_))));
+        // A step that goes on after what was refused has nothing of it.
+        let mut others = Step::new();
+        let kept = rank.words(&[5, 6]);
+        let kept_ = others.tensor(&kept);
+        let four_too = others.tensor(&four);
+        let refused = others.permute(&world, &[None, Some(0)], &[(four_too, kept_)]);
+        assert!(
+            matches!(refused, Err(RuntimeError::Collective(_))),
+            "{refused:?}"
+        );
+        let copy = others.tensor(&rank.words(&[0; 2]));
+        others.copy(kept_, copy).unwrap();
+        let mut graph = rank.compile(others).unwrap();
+        rank.replay(&mut graph);
+        assert_eq!(rank.read(&kept), [5, 6]);
+
         step.collective(&world, scatter, &[(four_, two_)]).unwrap();
         // Alone, no rank can know what the others do.
         let alone = rank.gpu.compile(&mut rank.stream, step).map(drop);

@@ -398,13 +398,14 @@ impl Step {
             let what = format!("{from:?} does not say whom each of {ranks} ranks gets from");
             return Err(RuntimeError::Collective(what));
         }
+        let places = from.iter().map(|from| from.unwrap_or(ranks)).collect();
+        self.exchange(among, Kind::Permute(0), places, pairs)?;
         if from[among.own()].is_none() {
             for &(_, to) in pairs {
                 self.zero(to)?;
             }
         }
-        let from = from.iter().map(|from| from.unwrap_or(ranks)).collect();
-        self.exchange(among, Kind::Permute(0), from, pairs)
+        Ok(())
     }
 
     fn exchange(
@@ -423,7 +424,7 @@ impl Step {
         let gives = from.is_empty() || from.contains(&own);
         let gets = from.get(own).is_none_or(|&giver| giver < from.len());
         let mut accesses = Vec::new();
-        let mut exchanged = Vec::new();
+        let mut exchanged: Vec<Pair> = Vec::new();
         for &(given, got) in pairs {
             let (contracts, slots) = self.operands(&[given, got])?;
             let (from, to) = (slots[0], slots[1]);
@@ -433,7 +434,8 @@ impl Step {
             }
             let (element, count) = elements(kind, ranks, contracts[0], contracts[1])?;
             let in_place = from == to && matches!(kind, Kind::AllReduce(_));
-            let used = |slot| accesses.iter().any(|access: &Access| access.tensor == slot);
+            // Whether this rank uses them or not, so that all ranks refuse the same.
+            let used = |slot| (exchanged.iter()).any(|pair| pair.from == slot || pair.to == slot);
             if used(from) || used(to) || (from == to && !in_place) {
                 let what = "its tensors must all be different, but for an all-reduce's own two";
                 return Err(RuntimeError::Collective(what.into()));
