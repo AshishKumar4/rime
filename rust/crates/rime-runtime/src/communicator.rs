@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cuda_core::{Context, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
@@ -18,17 +18,13 @@ pub struct Communicator(Arc<Joined>);
 struct Joined {
     nccl: &'static Nccl,
     /// NCCL takes one call at a time.
-    state: Mutex<State>,
+    handle: Mutex<Handle>,
+    /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
+    failed: OnceLock<(&'static str, i32)>,
     group: Group,
     network: Arc<Network>,
     context: Arc<Context>,
     end: End,
-}
-
-struct State {
-    handle: Handle,
-    /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
-    failed: Option<(&'static str, i32)>,
 }
 
 /// What happens to a communicator that is let go of.
@@ -113,14 +109,11 @@ impl Communicator {
         network: &Arc<Network>,
         end: End,
     ) -> Self {
-        let state = Mutex::new(State {
-            handle,
-            failed: None,
-        });
         let (network, context) = (network.clone(), context.clone());
         Self(Arc::new(Joined {
             nccl,
-            state,
+            handle: Mutex::new(handle),
+            failed: OnceLock::new(),
             group,
             network,
             context,
@@ -134,7 +127,7 @@ impl Communicator {
     }
 
     /// The error it has met, such as a rank that is gone. Its collectives may then never end, and it is of no
-    /// more use. The owner of a borrowed one is to abort it.
+    /// more use: graphs with its collectives are no longer replayed. The owner of a borrowed one is to abort it.
     pub fn status(&self) -> Result<(), RuntimeError> {
         // SAFETY: the handle is live until `self` is dropped.
         self.with(|handle| unsafe { self.0.nccl.status(handle) })
@@ -161,17 +154,25 @@ impl Communicator {
         self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, parts, stream) })
     }
 
+    /// The error it is known to have met. Unlike [`status`](Self::status) this never waits for a thread that is
+    /// in NCCL with it.
+    pub(crate) fn check(&self) -> Result<(), RuntimeError> {
+        match self.0.failed.get() {
+            Some(&(call, code)) => self.0.nccl.check(call, code),
+            None => Ok(()),
+        }
+    }
+
     fn with(
         &self,
         call: impl FnOnce(Handle) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((call, code)) = state.failed {
-            return self.0.nccl.check(call, code);
-        }
-        let outcome = call(state.handle);
+        let handle = self.0.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        self.check()?;
+        let outcome = call(*handle);
         if let Err(RuntimeError::Nccl { call, code, .. }) = outcome {
-            state.failed = Some((call, code));
+            // It is unset, as was just checked, and set only here, by one thread at a time.
+            let _ = self.0.failed.set((call, code));
         }
         outcome
     }
@@ -180,15 +181,13 @@ impl Communicator {
 impl Drop for Joined {
     fn drop(&mut self) {
         if let End::Destroy(retirement) = &self.end {
-            let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-            let failed = state.failed.is_some();
+            let handle = *self
+                .handle
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            let failed = self.failed.get().is_some();
             let context = self.context.clone();
-            retirement.take(Retired::Communicator(
-                self.nccl,
-                state.handle,
-                failed,
-                context,
-            ));
+            retirement.take(Retired::Communicator(self.nccl, handle, failed, context));
         }
     }
 }

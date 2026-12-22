@@ -141,7 +141,7 @@ pub(crate) struct Executable {
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
     /// Those its collectives are run with. NCCL waits for the graph to be gone before it destroys one.
-    communicators: Vec<Communicator>,
+    pub(crate) communicators: Vec<Communicator>,
 }
 
 // SAFETY: the handles belong to the driver, which lets any thread use them, one at a time. They are used
@@ -316,6 +316,9 @@ impl Prepared {
         if !prepared.schedule.events.is_empty() {
             let mut collectives = Vec::new();
             prepared.collectives(&prepared.frame, false, &mut collectives);
+            for collective in &collectives {
+                collective.among.status()?;
+            }
             prepared.capture = Some(Capture::ready(gpu, collectives)?);
         }
         Ok(prepared)
