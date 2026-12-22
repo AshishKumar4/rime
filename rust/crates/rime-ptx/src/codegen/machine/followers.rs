@@ -58,8 +58,8 @@ impl Run<'_> {
             })
             && ours.buffers.len() == theirs.buffers.len()
             && buffers.all(|(a, b)| {
-                (a.writable, a.initialized, a.words.is_some(), a.word_bytes)
-                    == (b.writable, b.initialized, b.words.is_some(), b.word_bytes)
+                (a.first, a.writable, a.initialized, a.words.is_some(), a.word_bytes)
+                    == (b.first, b.writable, b.initialized, b.words.is_some(), b.word_bytes)
             })
     }
 }

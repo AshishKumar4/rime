@@ -864,28 +864,33 @@ impl Audit<'_> {
                 _ => {}
             }
         }
-        let moves = |buffer: usize| self.coverage.moves.range((buffer, 0)..(buffer + 1, 0));
-        let most = |buffer: usize| moves(buffer).map(|(_, (bytes, _))| *bytes).max().unwrap_or(0);
-        for buffer in 0..starts.len() {
-            let wide = moves(buffer).filter(|(_, (bytes, _))| *bytes > elements[buffer]);
-            let launches: BTreeSet<usize> = wide.map(|(_, (_, launch))| *launch).collect();
-            let mut first = most(buffer) / 2;
-            while first >= starts[buffer] {
-                let mut firsts = vec![0; starts.len()];
-                firsts[buffer] = first;
-                let needs = self.run_from(launches.iter().map(|launch| &self.audited[*launch]), &firsts)?;
-                starts[buffer] = starts[buffer].max(needs[buffer]);
-                first /= 2;
+        // The launches where the kernel first moves more than an element of a buffer at once, and the most it moves.
+        let mut wide = vec![BTreeSet::new(); starts.len()];
+        let mut most = elements.clone();
+        for (&(buffer, _), &(bytes, launch)) in &self.coverage.moves {
+            if bytes > elements[buffer] {
+                wide[buffer].insert(launch);
+                most[buffer] = most[buffer].max(bytes);
             }
         }
-        // Those that may start anywhere all do, in every launch.
-        while (0..starts.len()).any(|buffer| starts[buffer] < most(buffer)) {
+        // Each buffer alone starts at half of that, at a quarter, and so on.
+        for part in [2, 4, 8, 16] {
+            let mut moved = Vec::new();
+            for buffer in (0..starts.len()).filter(|i| most[*i] / part >= starts[*i]) {
+                let mut firsts = vec![0; starts.len()];
+                firsts[buffer] = most[buffer] / part;
+                moved.extend(wide[buffer].iter().map(|launch| self.moved(*launch, &firsts)));
+            }
+            self.raise(&mut starts, &moved)?;
+        }
+        // Then all that may start anywhere do so together.
+        let launches: BTreeSet<usize> = wide.into_iter().flatten().collect();
+        while starts.iter().zip(&most).any(|(start, most)| start < most) {
             let firsts: Vec<u32> = starts.iter().map(|start| start % 16).collect();
-            let needs = self.run_from(self.audited.iter(), &firsts)?;
-            if starts.iter().zip(&needs).all(|(start, need)| start >= need) {
+            let moved: Vec<Planned> = launches.iter().map(|launch| self.moved(*launch, &firsts)).collect();
+            if !self.raise(&mut starts, &moved)? {
                 break;
             }
-            starts.iter_mut().zip(needs).for_each(|(start, need)| *start = need.max(*start));
         }
         let start = |buffer: usize| starts[buffer] as u8;
         Ok(BufferStarts {
@@ -894,32 +899,26 @@ impl Audit<'_> {
         })
     }
 
-    /// Runs `planned` with buffers that start `firsts` bytes past a multiple of 16. The most bytes that the kernel then
-    /// moves at once at another address than a multiple of them, for each buffer.
-    fn run_from<'p>(
-        &self,
-        planned: impl Iterator<Item = &'p Planned>,
-        firsts: &[u32],
-    ) -> Result<Vec<u32>, String> {
-        let moved: Vec<Planned> = planned
-            .cloned()
-            .map(|mut plan| {
-                for (buffer, first) in plan.launch.buffers.iter_mut().zip(firsts) {
-                    buffer.first = u64::from(*first);
-                }
-                let about = format!("{}, buffers {firsts:?} bytes past a multiple of 16", plan.about);
-                Planned { about, ..plan }
-            })
-            .collect();
-        let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
-        Self::run((self.program, self.steals_tiles), &moved, 0, &mut coverage)?;
-        let mut needs = vec![0; firsts.len()];
-        for ((buffer, _), (bytes, _)) in &coverage.moves {
-            if !firsts[*buffer].is_multiple_of(*bytes) {
-                needs[*buffer] = needs[*buffer].max(*bytes);
-            }
+    /// Launch `index` of those audited, with buffers that start `firsts` bytes past a multiple of 16.
+    fn moved(&self, index: usize, firsts: &[u32]) -> Planned {
+        let mut plan = self.audited[index].clone();
+        for (buffer, first) in plan.launch.buffers.iter_mut().zip(firsts) {
+            buffer.first = u64::from(*first);
         }
-        Ok(needs)
+        plan.about = format!("{}, buffers {firsts:?} bytes past a multiple of 16", plan.about);
+        plan
+    }
+
+    /// Runs `moved`, and raises `starts` to what the kernel then needs. Whether that is more.
+    fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
+        let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
+        Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage)?;
+        let mut raised = false;
+        for (buffer, need) in coverage.needs {
+            raised |= need > starts[buffer];
+            starts[buffer] = starts[buffer].max(need);
+        }
+        Ok(raised)
     }
 
     /// Adds the launches of one shape to `planned`.

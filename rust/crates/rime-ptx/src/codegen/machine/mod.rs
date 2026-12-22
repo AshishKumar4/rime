@@ -761,9 +761,11 @@ pub(crate) struct Coverage {
     /// How all launches overlapped their asynchronous work.
     pub(crate) pipelines: Pipelines,
     /// For each buffer and each statement that moves some of it: how many bytes a lane moves at once, and the number of
-    /// the first launch where it does. A statement whose address is unknown may move some of any buffer. Of a buffer that
-    /// starts past a multiple of 16 bytes, only what is not moved at a multiple of its bytes.
+    /// the first launch where it does. A statement whose address is unknown may move some of any buffer.
     pub(crate) moves: BTreeMap<(usize, usize), (u32, usize)>,
+    /// For each buffer that started past a multiple of 16 bytes: the most that a lane then moved at once elsewhere than at
+    /// a multiple of so many bytes.
+    pub(crate) needs: BTreeMap<usize, u32>,
     /// Per program index, the buffer it last moved some of.
     moved: Vec<Option<usize>>,
     /// The launches being run, and how many there were before.
@@ -790,6 +792,7 @@ impl Coverage {
             longest_trip: 0,
             pipelines: Pipelines::new(smem_bytes),
             moves: BTreeMap::new(),
+            needs: BTreeMap::new(),
             moved: vec![None; program.len()],
             launches: Vec::new(),
             before: 0,
@@ -821,6 +824,7 @@ impl Coverage {
             longest_trip: 0,
             pipelines: self.pipelines.apart(),
             moves: BTreeMap::new(),
+            needs: BTreeMap::new(),
             moved: vec![None; self.moved.len()],
             before: self.before,
             launches: launches.map(|l| LaunchCoverage { written: written(l), ..LaunchCoverage::default() }).collect(),
@@ -834,6 +838,7 @@ impl Coverage {
             let first = self.moves.entry(what).or_insert((bytes, launch));
             first.1 = first.1.min(launch);
         }
+        other.needs.into_iter().for_each(|(buffer, bytes)| self.note_need(buffer, bytes));
         let sets = self.pipelines.add(other.pipelines);
         for (launch, other) in self.launches.iter_mut().zip(other.launches) {
             launch.phases = launch.phases.max(other.phases);
@@ -862,6 +867,11 @@ impl Coverage {
     /// The lanes of `mask` wrote `bytes` each at `at` in `buffer` of launch `index`.
     fn mark(&mut self, index: usize, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32) {
         self.launches[index].written[buffer].insert_lanes(mask, at, bytes);
+    }
+
+    fn note_need(&mut self, buffer: usize, bytes: u32) {
+        let most = self.needs.entry(buffer).or_insert(bytes);
+        *most = bytes.max(*most);
     }
 
     /// In launch `index`, statement `pc` moves `bytes` of `buffer` at once.
@@ -4143,31 +4153,32 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Notes that lanes move `bytes` of `buffer` at once, at multiples of them. Where the buffer does not start at a
-    /// multiple of 16 that says nothing about where it has to start.
-    fn note_aligned(&mut self, buffer: usize, bytes: u32) {
-        if self.launch.buffers[buffer].first == 0 {
+    /// Notes that lanes move `bytes` of `buffer` at once, at multiples of them if `aligned`.
+    fn note_move(&mut self, buffer: usize, bytes: u32, aligned: bool) {
+        if !aligned {
+            self.coverage.note_need(buffer, bytes);
+        } else if self.launch.buffers[buffer].first == 0 {
             self.coverage.note_move(self.index, self.pc as usize, buffer, bytes);
         }
     }
 
     /// Checks that a lane that moves `bytes` at once does so at a multiple of them, or in a buffer that does not start at
-    /// one: then it notes that the kernel needs one that does.
+    /// one. An address that is not known is taken to be where any of the buffers starts.
     fn check_global_aligned(&mut self, at: Val, bytes: u32) -> Step<()> {
-        let (index, pc, buffers) = (self.index, self.pc as usize, &self.launch.buffers);
+        let launch = self.launch;
+        let fits = |buffer: &Buffer| buffer.first.is_multiple_of(bytes.into());
         if !at.is_known() {
-            (0..buffers.len()).for_each(|buffer| self.coverage.note_move(index, pc, buffer, bytes));
+            launch.buffers.iter().enumerate().for_each(|(i, buffer)| self.note_move(i, bytes, fits(buffer)));
             return Ok(());
         }
-        let buffer = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
         let aligned = at.bits.is_multiple_of(bytes.into());
-        match buffers.get(buffer).map(|buffer| buffer.first) {
-            Some(first) if !aligned && !first.is_multiple_of(bytes.into()) => {
-                self.coverage.note_move(index, pc, buffer, bytes);
-            }
-            _ if !aligned => return Err(format!("moves {bytes} bytes at the unaligned address {:#x}", at.bits)),
-            Some(_) => self.note_aligned(buffer, bytes),
-            None => {}
+        let index = (at.bits >> BUFFER_SHIFT).wrapping_sub(1) as usize;
+        let buffer = launch.buffers.get(index);
+        if !aligned && buffer.is_none_or(fits) {
+            return Err(format!("moves {bytes} bytes at the unaligned address {:#x}", at.bits));
+        }
+        if buffer.is_some() {
+            self.note_move(index, bytes, aligned);
         }
         Ok(())
     }
@@ -4235,7 +4246,7 @@ impl<'a> Machine<'a> {
         let mut at = [None; LANES];
         let mut words = true;
         if let Some(reach) = self.reach((c, w), mask, addr, (total, total)) {
-            self.note_aligned(reach.buffer, total);
+            self.note_move(reach.buffer, total, true);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             words = self.launch.buffers[reach.buffer].words.is_some();
@@ -4290,7 +4301,7 @@ impl<'a> Machine<'a> {
             written && writable && !(adds && self.unzeroed[reach.buffer].is_some())
         });
         if let Some(reach) = reach {
-            self.note_aligned(reach.buffer, total);
+            self.note_move(reach.buffer, total, true);
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
             self.mark(reach.buffer, mask, &reach.at, total);
@@ -4443,7 +4454,7 @@ impl<'a> Machine<'a> {
         let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
         let reach = size.and_then(|size| self.reach((c, w), mask, src, size));
         if let (Some(reach), Some(size)) = (&reach, size) {
-            self.note_aligned(reach.buffer, 16);
+            self.note_move(reach.buffer, 16, true);
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
         } else {
             self.part_ways((c, w), mask, src);
