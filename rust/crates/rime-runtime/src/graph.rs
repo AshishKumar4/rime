@@ -2,9 +2,10 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Access, Kind, Memory, Plan, Program, Schedule};
+use rime_graph::{Access, Memory, Plan, Program, Schedule};
 use rime_ptx::codegen::tma::BufferDType;
 
+use crate::capture::{Capture, Captured, Uncaptured};
 use crate::communicator::Network;
 use crate::error::INVALID_CONTEXT;
 use crate::kernel::Buffer;
@@ -256,8 +257,8 @@ struct Prepared {
     schedule: Schedule,
     /// Where its loops need them.
     conditions: Option<ConditionKernels>,
-    /// Where it has collectives, a stream nothing runs on, for NCCL to put them on while they are captured.
-    capture: Option<Stream>,
+    /// Where it has collectives.
+    capture: Option<Capture>,
     executable: Executable,
 }
 
@@ -293,10 +294,6 @@ impl Prepared {
             plan.place(workspace.storage().cu_deviceptr(), &frame, &mut addresses);
             buffers.push((workspace.storage().clone(), true));
         }
-        let capture = match schedule.events.is_empty() {
-            true => None,
-            false => Some(gpu.stream()?),
-        };
         let conditions = match plan.loops.is_empty() {
             true => None,
             false => Some(ConditionKernels::load(context)?),
@@ -310,12 +307,17 @@ impl Prepared {
             works: Vec::new(),
             schedule,
             conditions,
-            capture,
+            capture: None,
             executable: Executable::new(context)?,
         };
         let mut works = Vec::new();
         prepared.bind(&prepared.frame, &mut works)?;
         prepared.works = works;
+        if !prepared.schedule.events.is_empty() {
+            let mut collectives = Vec::new();
+            prepared.collectives(&prepared.frame, false, &mut collectives);
+            prepared.capture = Some(Capture::ready(gpu, collectives)?);
+        }
         Ok(prepared)
     }
 
@@ -372,22 +374,31 @@ impl Prepared {
         Ok(())
     }
 
-    fn build(mut self, gpu: &Gpu) -> Result<Graph, RuntimeError> {
-        let context = gpu.context();
-        context.bind_to_thread()?;
-        let mut captured = Vec::new();
-        let stream = self.capture.take();
-        if let Some(stream) = &stream {
-            let mut outcome = Ok(());
-            self.capture(
-                &self.frame,
-                false,
-                stream.raw().cu_stream(),
-                &mut captured,
-                &mut outcome,
-            );
-            outcome?;
+    /// Adds the collectives of `frame` and its loops to `found`, in the order all ranks have them.
+    fn collectives(&self, frame: &Frame, in_loop: bool, found: &mut Vec<Uncaptured>) {
+        for node in &frame.nodes {
+            match &node.action {
+                Action::Collective { among, kind, pairs } => {
+                    let part = |pair: &Pair| Part {
+                        from: self.addresses[pair.from],
+                        to: self.addresses[pair.to],
+                        element: pair.element,
+                        count: pair.count,
+                    };
+                    found.push(Uncaptured {
+                        among: among.clone(),
+                        kind: *kind,
+                        parts: pairs.iter().map(part).collect(),
+                        in_loop,
+                    });
+                }
+                Action::Loop { body, .. } => self.collectives(body, true, found),
+                _ => {}
+            }
         }
+    }
+
+    fn build(self, gpu: &Gpu) -> Result<Graph, RuntimeError> {
         let Self {
             slots,
             frame,
@@ -396,9 +407,20 @@ impl Prepared {
             buffers,
             works,
             conditions,
+            capture,
             executable,
             ..
         } = self;
+        let network = capture.as_ref().map(|_| gpu.network().clone());
+        // Before anything that could fail here, and leave other ranks waiting for this one in NCCL.
+        let captured = match capture {
+            // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` made of this
+            // holds them.
+            Some(capture) => unsafe { capture.go() }?,
+            None => Vec::new(),
+        };
+        let context = gpu.context();
+        context.bind_to_thread()?;
         let graph = executable.graph;
         let mut builder = Builder {
             gpu,
@@ -419,135 +441,9 @@ impl Prepared {
         Ok(Graph {
             executable: Arc::new(executable),
             buffers,
-            network: stream.map(|_| gpu.network().clone()),
+            network,
             plan,
         })
-    }
-
-    /// Has NCCL make a graph of each collective of `frame` and its loops, in the order all ranks have them. The
-    /// first failure is left in `outcome`. The rest are captured all the same: other ranks may be waiting in
-    /// NCCL for this one to come to them.
-    fn capture(
-        &self,
-        frame: &Frame,
-        in_loop: bool,
-        stream: sys::CUstream,
-        captured: &mut Vec<Captured>,
-        outcome: &mut Result<(), RuntimeError>,
-    ) {
-        for node in &frame.nodes {
-            match &node.action {
-                Action::Collective { among, kind, pairs } => {
-                    let part = |pair: &Pair| Part {
-                        from: self.addresses[pair.from],
-                        to: self.addresses[pair.to],
-                        element: pair.element,
-                        count: pair.count,
-                    };
-                    let parts: Vec<Part> = pairs.iter().map(part).collect();
-                    // SAFETY: the stream is idle and no one else's, and its context is current. The slots are
-                    // as long as `exchange` in step.rs found them, and the `Graph` made of this holds them.
-                    let graph = unsafe { Captured::new(among, *kind, &parts, stream) };
-                    let graph = graph.and_then(|graph| match in_loop {
-                        true => graph.check_for_loop().map(|()| graph),
-                        false => Ok(graph),
-                    });
-                    match graph {
-                        Ok(graph) => captured.push(graph),
-                        Err(error) if outcome.is_ok() => *outcome = Err(error),
-                        Err(_) => {}
-                    }
-                }
-                Action::Loop { body, .. } => self.capture(body, true, stream, captured, outcome),
-                _ => {}
-            }
-        }
-    }
-}
-
-/// The graph NCCL makes of a collective, until it is part of a step's.
-///
-/// Each collective has one of its own. NCCL may call the host before the collective runs, and gives such a call
-/// nothing to wait for beyond the graph it is captured in, not even the one of the collective before.
-struct Captured {
-    graph: sys::CUgraph,
-    among: Communicator,
-}
-
-impl Captured {
-    /// # Safety
-    /// As for [`Communicator::start`]. `stream` must be idle and no other thread may use it, and its context
-    /// must be current.
-    unsafe fn new(
-        among: &Communicator,
-        kind: Kind,
-        parts: &[Part],
-        stream: sys::CUstream,
-    ) -> Result<Self, RuntimeError> {
-        // Relaxed, as NCCL may allocate and connect while it is captured, and other threads go on as ever.
-        let mode = sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
-        // SAFETY: the caller's promise.
-        unsafe { sys::cuStreamBeginCapture_v2(stream, mode) }.result()?;
-        // SAFETY: the caller's promise.
-        let started = unsafe { among.start(kind, parts, stream) };
-        let mut graph = null_mut();
-        // SAFETY: this ends what began above, whatever became of it.
-        let ended = unsafe { sys::cuStreamEndCapture(stream, &mut graph) }.result();
-        let captured = Self {
-            graph,
-            among: among.clone(),
-        };
-        started?;
-        ended?;
-        if graph.is_null() {
-            // CUDA's way to say that something invalidated the capture.
-            let invalidated = sys::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
-            return Err(DriverError(invalidated).into());
-        }
-        Ok(captured)
-    }
-
-    fn nodes(&self) -> Result<Vec<sys::CUgraphNode>, DriverError> {
-        let mut count = 0;
-        // SAFETY: the graph is live, and given no array CUDA writes only the count.
-        unsafe { sys::cuGraphGetNodes(self.graph, null_mut(), &mut count) }.result()?;
-        let mut nodes = vec![null_mut(); count];
-        if count > 0 {
-            // SAFETY: the array has room for `count` nodes.
-            unsafe { sys::cuGraphGetNodes(self.graph, nodes.as_mut_ptr(), &mut count) }.result()?;
-        }
-        Ok(nodes)
-    }
-
-    /// CUDA runs no graph in a loop that calls the host or uses events, and says no more than that it is
-    /// invalid.
-    fn check_for_loop(&self) -> Result<(), RuntimeError> {
-        for node in self.nodes()? {
-            let mut kind = 0;
-            // SAFETY: the node is of a live graph.
-            unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
-            match kind {
-                sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST => {
-                    return Err(RuntimeError::Loop("a call to the host"));
-                }
-                sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EVENT_RECORD
-                | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_WAIT_EVENT => {
-                    return Err(RuntimeError::Loop("an event"));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Captured {
-    fn drop(&mut self) {
-        if !self.graph.is_null() {
-            // SAFETY: nothing else has the graph, and it is part of no other.
-            let destroyed = unsafe { sys::cuGraphDestroy(self.graph) };
-            self.among.context().record_err(destroyed.result());
-        }
     }
 }
 
