@@ -120,7 +120,7 @@ def rime_ptx.leaf.gemm_leaf_grid_dims
         ok (Array.make 3#usize [ gx, gy, 1#u32 ])
 
 /-- [rime_xla::compile::parse_2d_col_major_opt]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 60:0-72:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 62:0-74:1
     Visibility: public -/
 def compile.parse_2d_col_major_opt
   (layout : Slice Std.U32) : Result (Option Bool) := do
@@ -150,7 +150,7 @@ def compile.parse_2d_col_major_opt
   else ok none
 
 /-- [rime_xla::compile::tensor_matches_bf16_2d]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 74:0-79:1 -/
+    Source: 'crates/rime-xla/src/compile.rs', lines 76:0-81:1 -/
 def compile.tensor_matches_bf16_2d
   (desc : wire.TensorDesc) (rows : Std.U64) (cols : Std.U64) :
   Result Bool
@@ -184,7 +184,7 @@ def compile.tensor_matches_bf16_2d
   | wire.Dtype.U8 => ok false
 
 /-- [rime_xla::compile::validate_finalized_gemm_contract]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 83:0-152:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 85:0-154:1
     Visibility: public -/
 def compile.validate_finalized_gemm_contract
   (operands : Slice wire.TensorDesc) (results : Slice wire.TensorDesc)
@@ -365,7 +365,7 @@ def compile.validate_finalized_gemm_contract
         ok (core.result.Result.Err compile.GemmContractFault.OperandAMismatch)
 
 /-- [rime_xla::compile::derive_gemm_leaf_meta]:
-    Source: 'crates/rime-xla/src/compile.rs', lines 157:0-186:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 159:0-188:1
     Visibility: public -/
 def compile.derive_gemm_leaf_meta
   (m : Std.U64) (n : Std.U64) (k : Std.U64) (transpose_a : Bool)

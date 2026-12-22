@@ -71,14 +71,14 @@ structure rime_ptx.leaf.GemmLeafMeta where
   _pad : Array Std.U32 3#usize
 
 /-- [rime_xla::compile::FinalizedGemmLayouts]
-    Source: 'crates/rime-xla/src/compile.rs', lines 35:0-38:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 37:0-40:1
     Visibility: public -/
 structure compile.FinalizedGemmLayouts where
   a_col_major : Bool
   b_col_major : Bool
 
 /-- [rime_xla::compile::GemmContractFault]
-    Source: 'crates/rime-xla/src/compile.rs', lines 43:0-56:1
+    Source: 'crates/rime-xla/src/compile.rs', lines 45:0-58:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive compile.GemmContractFault where
