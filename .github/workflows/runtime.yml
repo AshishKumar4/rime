@@ -26,9 +26,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/cache@v4
+      - &cache
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cache/dew/rust/rustup
@@ -38,7 +40,8 @@ jobs:
           key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
 
       # The wheels share one directory, nvidia/cu13, laid out as a toolkit.
-      - name: Install CUDA 13.4 headers, ptxas, NCCL and libclang
+      - &cuda
+        name: Install CUDA 13.4 headers, ptxas, NCCL and libclang
         run: |
           python3 -m venv "$RUNNER_TEMP/cuda"
           "$RUNNER_TEMP/cuda/bin/pip" install --quiet --no-deps \
@@ -60,7 +63,8 @@ jobs:
       - name: Test
         run: sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
 
-      - name: Check the kernels' numbers on an emulated B200
+      - &emulator
+        name: Install the emulated GPUs
         env:
           BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-9150b615eddc/nvgpu-lean-bundle.tar.gz
           SHA256: 5e4d3ffa3e7c37fe926006757446c0dfaf06605c6294c6d1e536171ddbb67633
@@ -69,10 +73,6 @@ jobs:
           curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"
           echo "$SHA256  bundle.tar.gz" | sha256sum -c -
           tar xzf bundle.tar.gz
-          export NVGPU_LEAN_GPU=b200
-          . nvgpu-lean/env.sh
-          cd "$GITHUB_WORKSPACE"
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --locked --test numerics
 
       - name: Run JAX on the PJRT plugin for CUDA, on the emulated B200
         run: |
@@ -87,3 +87,23 @@ jobs:
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
+
+  numerics:
+    name: Check the kernels' numbers on an emulated ${{ matrix.gpu }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [b200, h100, a100-80]
+    steps:
+      - *checkout
+      - *cache
+      - *cuda
+      - *emulator
+      - name: Test
+        env:
+          NVGPU_LEAN_GPU: ${{ matrix.gpu }}
+        run: |
+          . "$RUNNER_TEMP/nvgpu-lean/env.sh"
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --release --locked --test numerics -- --test-threads 1

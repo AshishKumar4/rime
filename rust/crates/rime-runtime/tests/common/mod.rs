@@ -51,32 +51,41 @@ pub fn rmsnorm(target_sm: TargetSm, io_dtype: ReductionIoDType, cols: u32) -> Ge
 }
 
 /// `y = a @ b.T` for BF16 `a[M, K]` and `b[N, K]` and F32 `y[M, N]`.
-pub fn gemm(target_sm: TargetSm, [m, n, k]: [u64; 3]) -> GeneratedKernel {
+pub fn gemm(target_sm: TargetSm, shape: [u64; 3]) -> GeneratedKernel {
+    gemm_of(target_sm, MmaDType::Bf16, shape)
+}
+
+/// The product of `a[M, K]` and `b[N, K]` of `dtype` in F32, with everything about its kernel left to the planner.
+pub fn dense(dtype: MmaDType, [m, n, k]: [u64; 3]) -> GemmPlanRequest {
+    GemmPlanRequest {
+        kind: GemmKernelKind::Dense,
+        dtype,
+        output_dtype: GemmOutputDType::F32,
+        epilogue: GemmEpilogue::Plain,
+        scale_mode: GemmScaleMode::None,
+        gather_mode: GemmGatherMode::None,
+        m: m as u32,
+        n: n as u32,
+        k: k as u32,
+        groups: 1,
+        accumulate: false,
+        tiled_scales: false,
+        persistent: true,
+        uses_pdl: false,
+        uses_clc: false,
+        accurate: false,
+        requested_tile_m: 0,
+        requested_tile_n: 0,
+        requested_tile_k: 0,
+        requested_stages: 0,
+        requested_splits: 0,
+    }
+}
+
+pub fn gemm_of(target_sm: TargetSm, dtype: MmaDType, shape: [u64; 3]) -> GeneratedKernel {
     emit_stage4_gemm_ptx(Stage4GemmSpec {
         target_sm,
-        req: GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: m as u32,
-            n: n as u32,
-            k: k as u32,
-            groups: 1,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: true,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-        },
+        req: dense(dtype, shape),
         b_kn: false,
         epilogue_scales: GemmEpilogueScales::default(),
         input_tiled_scales: false,
