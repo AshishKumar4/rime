@@ -141,6 +141,7 @@ fn scale_mode_to_u8(mode: GemmScaleMode) -> u8 {
         GemmScaleMode::StepScales1x128 => 1,
         GemmScaleMode::BlockScaledMxFp8 => 2,
         GemmScaleMode::BlockScaledNvFp4 => 3,
+        GemmScaleMode::WeightOnlyMxFp8 => 4,
     }
 }
 
@@ -150,6 +151,7 @@ fn scale_mode_from_u8(v: u8) -> Result<GemmScaleMode, XlaError> {
         1 => Ok(GemmScaleMode::StepScales1x128),
         2 => Ok(GemmScaleMode::BlockScaledMxFp8),
         3 => Ok(GemmScaleMode::BlockScaledNvFp4),
+        4 => Ok(GemmScaleMode::WeightOnlyMxFp8),
         other => Err(XlaError::Wire(format!("unknown GemmScaleMode tag {other}"))),
     }
 }
@@ -368,9 +370,12 @@ impl Stage4GemmPlan {
                 {
                     return Err("grouped GEMM plan carries unsupported dense-only fields".into());
                 }
-                if self.b_kn && is_block_scaled_in {
+                if self.b_kn
+                    && (is_block_scaled_in
+                        || matches!(self.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8))
+                {
                     return Err(
-                        "b_layout=kn does not support block-scaled MXFP8/NVFP4 grouped inputs"
+                        "b_layout=kn does not support block-scaled or weight-only MXFP8/NVFP4 grouped inputs"
                             .into(),
                     );
                 }
@@ -1066,7 +1071,14 @@ fn build_gemm_plan(
                         scale_mode,
                         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
                     );
-                    let gather_op_idx = if is_bs_in { 5usize } else { 3usize };
+                    let is_w_mx = matches!(scale_mode, GemmScaleMode::WeightOnlyMxFp8);
+                    let gather_op_idx = if is_bs_in {
+                        5usize
+                    } else if is_w_mx {
+                        4usize
+                    } else {
+                        3usize
+                    };
                     let m_raw = if matches!(gather_mode, GemmGatherMode::GatheredRows) {
                         let Some(gather) = req.operands.get(gather_op_idx) else {
                             return Err(XlaError::InvalidContract {

@@ -223,7 +223,10 @@ pub fn emit_syrk_ptx_with_facts(
         requested_tile_k: 0,
         requested_stages: 0,
     };
-    let plan = derive_gemm_plan(req, facts)?;
+    let mut plan = derive_gemm_plan(req, facts)?;
+    if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        plan.threads_per_block = 128;
+    }
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -1199,6 +1202,9 @@ pub fn emit_chained_gemm_ptx_with_facts(
         requested_stages: 0,
     };
     let mut plan = derive_gemm_plan(base_req, facts)?;
+    if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        plan.threads_per_block = 128;
+    }
     let exec_family = if !plan.uses_tma {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
@@ -2311,7 +2317,10 @@ pub fn emit_batched_gemm_ptx_with_facts(
         requested_tile_k: 0,
         requested_stages: 0,
     };
-    let plan = derive_gemm_plan(req, facts)?;
+    let mut plan = derive_gemm_plan(req, facts)?;
+    if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        plan.threads_per_block = 128;
+    }
     if plan.uses_cta_group_2 {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }

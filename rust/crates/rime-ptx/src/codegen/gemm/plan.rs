@@ -137,6 +137,9 @@ pub enum GemmScaleMode {
     BlockScaledMxFp8,
     /// Blackwell NVFP4 (`1×16` E4M3 block scales loaded into TMEM / MMA scale operands).
     BlockScaledNvFp4,
+    /// Weight-only OCP MXFP8 (`Bf16`/`F16` activations × K-major `[G, N, K]` E4M3 codes +
+    /// untiled `[G, N, K/32]` E8M0 scales) for skinny `BLOCK_M=16` valid-route MoE decode.
+    WeightOnlyMxFp8,
 }
 
 impl GemmScaleMode {
@@ -146,6 +149,7 @@ impl GemmScaleMode {
             Self::StepScales1x128 => "step128",
             Self::BlockScaledMxFp8 => "mxfp8",
             Self::BlockScaledNvFp4 => "nvfp4",
+            Self::WeightOnlyMxFp8 => "mxfp8_w",
         }
     }
 }
@@ -754,7 +758,9 @@ fn check_gemm_scale_mode(
                 }
                 Ok(())
             }
-            GemmScaleMode::StepScales1x128 => Err(GemmPlanError::StepScalesRequiresFp8K128),
+            GemmScaleMode::StepScales1x128 | GemmScaleMode::WeightOnlyMxFp8 => {
+                Err(GemmPlanError::StepScalesRequiresFp8K128)
+            }
         };
     }
     match req.scale_mode {
@@ -804,6 +810,18 @@ fn check_gemm_scale_mode(
                 req.k
             };
             if !red_k.is_multiple_of(64) {
+                return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
+            }
+            Ok(())
+        }
+        GemmScaleMode::WeightOnlyMxFp8 => {
+            if !matches!(req.kind, GemmKernelKind::GroupedGmm) {
+                return Err(GemmPlanError::TileUnsupportedOnFamily);
+            }
+            if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) {
+                return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
+            }
+            if !req.k.is_multiple_of(32) {
                 return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
             }
             Ok(())
@@ -2118,6 +2136,102 @@ fn plan_gemm_for_tma(
     }))
 }
 
+/// Derives a skinny `BLOCK_M=16` valid-route W8A16 MXFP8 `GroupedGmm` launch plan across all
+/// `sm_80..sm_120a` GPUs (`1×4` warp grid `mma.sync.aligned.m16n8k16`, zero 128-row padding waste).
+fn plan_weight_only_mxfp8_gmm(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    let tile_m: u32 = if req.requested_tile_m > 0 {
+        req.requested_tile_m
+    } else {
+        16
+    };
+    if tile_m != 16 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let is_gated = req.epilogue.is_gated_packed();
+    let tile_n: u32 = if req.requested_tile_n > 0 {
+        req.requested_tile_n
+    } else if is_gated {
+        64
+    } else if req.n <= 32 {
+        32
+    } else {
+        64
+    };
+    if (is_gated && tile_n != 64) || (tile_n != 32 && tile_n != 64) {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let tile_k: u32 = if req.requested_tile_k > 0 {
+        req.requested_tile_k
+    } else if req.k >= 64 {
+        64
+    } else {
+        32
+    };
+    if tile_k != 32 && tile_k != 64 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let threads_per_block: u32 = 128;
+    if threads_per_block > facts.max_threads_per_block {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let a_bytes = tile_m * tile_k * 2;
+    let w_codes_bytes = tile_n * tile_k;
+    let w_scales_bytes = tile_n * (tile_k / 32);
+    let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
+    let stage_stride_bytes = match checked_align_up(raw_stage, 1024) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    let trailer: u32 = 1024;
+    let stages = if req.requested_stages > 0 {
+        if req.requested_stages > GEMM_MAX_STAGES {
+            return Err(GemmPlanError::SmemBudgetExceeded);
+        }
+        let total = stage_stride_bytes * req.requested_stages + trailer;
+        if total > facts.max_smem_bytes {
+            return Err(GemmPlanError::SmemBudgetExceeded);
+        }
+        req.requested_stages
+    } else {
+        if facts.max_smem_bytes <= trailer {
+            return Err(GemmPlanError::SmemBudgetExceeded);
+        }
+        let max_fit = (facts.max_smem_bytes - trailer) / stage_stride_bytes;
+        if max_fit < 2 {
+            return Err(GemmPlanError::SmemBudgetExceeded);
+        }
+        if max_fit > GEMM_MAX_STAGES { GEMM_MAX_STAGES } else { max_fit }
+    };
+    let smem_bytes = stage_stride_bytes * stages + trailer;
+    let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
+    Ok(GemmLaunchPlan {
+        family: facts.family,
+        tile_m,
+        tile_n,
+        tile_k,
+        stages,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        warpgroups: 1,
+        threads_per_block,
+        stage_stride_bytes,
+        smem_bytes,
+        tmem_columns: 0,
+        tmem_turns: 1,
+        grid_block_n: 1,
+        pingpong: false,
+        persistent: true,
+        uses_clc: false,
+        uses_tma: false,
+        splits: 1,
+        swizzle: SwizzleMode::None,
+        active_ctas,
+    })
+}
+
 pub fn derive_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -2126,6 +2240,9 @@ pub fn derive_gemm_plan(
 
     if matches!(req.kind, GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge) {
         return plan_splitk_gemv(req, facts);
+    }
+    if matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8) {
+        return plan_weight_only_mxfp8_gmm(req, facts);
     }
 
     let is_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm);

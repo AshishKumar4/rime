@@ -258,8 +258,9 @@ fn emit_coalesced_row_stores(
             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
         }
         body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-        body.push("and.b64 %rd_ep_off, %rd_ep_ptr, 15;".into());
-        body.push("setp.eq.u64 %p_col_ok, %rd_ep_off, 0;".into());
+        body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
+        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
         body.push(format!("@!%p_col_ok bra L_V4S_{tag};"));
 
         for v in 0..n_v4 {
@@ -1347,17 +1348,19 @@ fn build_ws_tcgen05_kernel(
         body.push("@!%p_leader bra L_MMA_PEER;".into());
     }
 
-    body.push(format!("setp.ge.u32 %p_wait_t, %r_tcnt, {turns};"));
-    body.push("@!%p_wait_t bra L_MMA_GOT_TMEM;".into());
-    body.push("shl.b32 %r_boff, %r_turn, 3;".into());
-    body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
-    body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
-    body.push("L_MMA_SPIN_TE:".into());
-    body.push(format!(
-        "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-    ));
-    body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
-    body.push("tcgen05.fence::after_thread_sync;".into());
+    if plan.persistent || is_gmm {
+        body.push(format!("setp.ge.u32 %p_wait_t, %r_tcnt, {turns};"));
+        body.push("@!%p_wait_t bra L_MMA_GOT_TMEM;".into());
+        body.push("shl.b32 %r_boff, %r_turn, 3;".into());
+        body.push("add.u32 %r_bar, %r_tempty_bars, %r_boff;".into());
+        body.push("xor.b32 %r_epar, %r_tpar, 1;".into());
+        body.push("L_MMA_SPIN_TE:".into());
+        body.push(format!(
+            "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
+        ));
+        body.push("@!%p_wait bra L_MMA_SPIN_TE;".into());
+        body.push("tcgen05.fence::after_thread_sync;".into());
+    }
 
     body.push("L_MMA_GOT_TMEM:".into());
     if turns == 2 {

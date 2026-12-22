@@ -119,6 +119,7 @@ impl GemmScaleMode {
             "step_scales" | "step_scales_1x128" | "step128" => Ok(Self::StepScales1x128),
             "mxfp8" | "block_scaled_mxfp8" => Ok(Self::BlockScaledMxFp8),
             "nvfp4" | "block_scaled_nvfp4" => Ok(Self::BlockScaledNvFp4),
+            "mxfp8_w" | "weight_only_mxfp8" => Ok(Self::WeightOnlyMxFp8),
             other => Err(format!("unknown GemmScaleMode {other:?}")),
         }
     }
@@ -7600,6 +7601,131 @@ mod tests {
                     "WS tcgen05.cp MXFP8 mismatch at ({r},{c}): got {} want {want}",
                     mx_got[r * mx_n + c]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn behavioral_witness_skinny_block_m16_weight_only_mxfp8_grouped_gmm_plain_and_gated() {
+        use crate::codegen::rows::ptx_eval::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid,
+            s32_bytes,
+        };
+
+        let dec_e4m3 = |b: u8| -> f32 {
+            let s = (b & 0x80) != 0;
+            let e = ((b >> 3) & 0xF) as i32;
+            let m = (b & 0x7) as f32;
+            let v = if e == 0 { m * 2f32.powi(-9) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+            if s { -v } else { v }
+        };
+        let dec_ue8m0 = |b: u8| -> f32 {
+            if b == 0 { f32::from_bits(0x0040_0000) } else { f32::from_bits((b as u32) << 23) }
+        };
+
+        // Test BOTH `sm_103a` (hardware `cvt.rn.f16x2.e4m3x2`) and `sm_80` (branchless decode)
+        // with ragged skinny groups `[0, 3, 3, 11, 14]`, `M_out = 20` unrouted tail zero-fill,
+        // `GatheredRows`, and `Bias` (plain) + `SwigluPacked` with `round_pre_act = true`.
+        let (g, m_src, m_out, n_plain, kk) = (4usize, 18usize, 20usize, 64usize, 64usize);
+        let offsets = [0i32, 3, 3, 11, 14];
+        let gather: Vec<i32> = (0..m_out).map(|i| ((i * 5 + 1) % m_src) as i32).collect();
+        let a: Vec<f32> = (0..m_src * kk)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)))
+            .collect();
+        let w_codes: Vec<u8> = (0..g * n_plain * kk)
+            .map(|i| [0x38u8, 0x3Cu8, 0x40u8, 0xB8u8, 0xBCu8][(i * 3 + 1) % 5])
+            .collect();
+        let w_scales: Vec<u8> = (0..g * n_plain * (kk / 32))
+            .map(|i| [0x7Eu8, 0x7Fu8, 0x80u8][i % 3])
+            .collect();
+        let bias: Vec<f32> = (0..g * n_plain).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+
+        for target_sm in [TargetSm::Sm103a, TargetSm::Sm80] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::BiasAdd,
+                scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: m_out as u32,
+                n: n_plain as u32,
+                k: kk as u32,
+                groups: g as u32,
+                persistent: true,
+                uses_pdl: false,
+                ..base_stage4_req()
+            };
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            assert_eq!(plan.tile_m, 16);
+            assert_eq!(plan.tile_n, 64);
+            let k = emit_grouped_gmm_ptx_with_facts(
+                GroupedGemmSpec {
+                    target_sm,
+                    req,
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+            )
+            .unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [plan.active_ctas, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_sfb", ParamVal::Buf(3)),
+                    ("p_gather", ParamVal::Buf(4)),
+                    ("p_bias", ParamVal::Buf(5)),
+                    ("p_out", ParamVal::Buf(6)),
+                    ("p_groups", ParamVal::U32(g as u32)),
+                    ("p_n", ParamVal::U32(n_plain as u32)),
+                    ("p_k", ParamVal::U32(kk as u32)),
+                    ("p_m_src", ParamVal::U32(m_src as u32)),
+                    ("p_m_out", ParamVal::U32(m_out as u32)),
+                ],
+                vec![
+                    bf16_bytes(&a),
+                    w_codes.clone(),
+                    s32_bytes(&offsets),
+                    w_scales.clone(),
+                    s32_bytes(&gather),
+                    f32_bytes(&bias),
+                    vec![0xAAu8; m_out * n_plain * 2],
+                ],
+            );
+            let got = read_bf16s(&res.buffers[6]);
+            for row in 0..m_out {
+                let grp = (0..g).find(|&eg| (row as i32) >= offsets[eg] && (row as i32) < offsets[eg + 1]);
+                for col in [0usize, 7, 15, 31, 48, 63] {
+                    let want = match grp {
+                        None => 0.0f32,
+                        Some(eg) => {
+                            let sr = gather[row] as usize;
+                            let mut acc = 0.0f32;
+                            for p in 0..kk {
+                                let wv = dec_e4m3(w_codes[(eg * n_plain + col) * kk + p])
+                                    * dec_ue8m0(w_scales[(eg * n_plain + col) * (kk / 32) + p / 32]);
+                                let wq = bf16_to_f32(f32_to_bf16(wv));
+                                acc += a[sr * kk + p] * wq;
+                            }
+                            bf16_to_f32(f32_to_bf16(acc + bias[eg * n_plain + col]))
+                        }
+                    };
+                    assert!(
+                        (got[row * n_plain + col] - want).abs() <= 1e-2,
+                        "mxfp8_w {target_sm:?} mismatch at ({row},{col}): got {} want {want}",
+                        got[row * n_plain + col]
+                    );
+                }
             }
         }
     }

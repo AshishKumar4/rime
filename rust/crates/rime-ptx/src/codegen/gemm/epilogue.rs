@@ -741,7 +741,9 @@ pub fn gemm_kn_b_tma_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Opti
     if !plan.uses_tma
         || matches!(
             req.scale_mode,
-            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+            GemmScaleMode::BlockScaledMxFp8
+                | GemmScaleMode::BlockScaledNvFp4
+                | GemmScaleMode::WeightOnlyMxFp8
         )
     {
         return None;
@@ -790,6 +792,7 @@ pub fn derive_gemm_plan_for_layout(
                 req.scale_mode,
                 super::plan::GemmScaleMode::BlockScaledMxFp8
                     | super::plan::GemmScaleMode::BlockScaledNvFp4
+                    | super::plan::GemmScaleMode::WeightOnlyMxFp8
             ))
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -1286,7 +1289,7 @@ pub enum TileRowSource<'a> {
     },
 }
 
-fn emit_resolve_tile_row(
+pub(crate) fn emit_resolve_tile_row(
     body: &mut Vec<String>,
     row_src: TileRowSource<'_>,
     lr_reg: &str,
