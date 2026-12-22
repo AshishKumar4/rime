@@ -2475,6 +2475,18 @@ pub fn derive_gemm_plan(
     derive_gemm_plan_for_b(req, facts, false)
 }
 
+/// Whether A's rows start whole pieces of 16 bytes apart. They are of K, but a `tgmm` multiplies over M: with block
+/// scales it reads both operands transposed, and without it transposes them itself, which TMA cannot.
+fn gemm_a_rows_tma_aligned(req: GemmPlanRequest) -> bool {
+    if !req.kind.is_tgmm() {
+        gemm_row_stride_tma_aligned(req.dtype, req.k)
+    } else if req.scale_mode.is_block_scaled() {
+        gemm_row_stride_tma_aligned(req.dtype, req.m)
+    } else {
+        false
+    }
+}
+
 /// As [`derive_gemm_plan`], where B lies N-minor in global memory if `b_n_minor`: `B[K, N]`.
 pub fn derive_gemm_plan_for_b(
     req: GemmPlanRequest,
@@ -2493,23 +2505,15 @@ pub fn derive_gemm_plan_for_b(
         return plan_linear_ce_merge(req, facts);
     }
 
-    let is_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm);
-    let is_bs_tgmm = is_tgmm
-        && matches!(
-            req.scale_mode,
-            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-        );
-    let tma_dim = if is_bs_tgmm { req.m } else { req.k };
     let tensor_cores = is_tensor_core_family(facts.family);
     // The `mma.sync` kernel stages both operands itself where B lies N-minor.
-    let a_tma = (!is_tgmm || is_bs_tgmm)
-        && facts.supports_tma
-        && (tensor_cores || !b_n_minor)
-        && gemm_row_stride_tma_aligned(req.dtype, tma_dim);
-    let b_tma = if b_n_minor && tensor_cores {
+    let a_tma =
+        facts.supports_tma && (tensor_cores || !b_n_minor) && gemm_a_rows_tma_aligned(req);
+    let b_n_minor = b_n_minor && tensor_cores;
+    let b_tma = if b_n_minor {
         facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
     } else {
         a_tma
     };
-    plan_gemm_rows(req, facts, GemmRows { a_tma, b_tma, b_n_minor: b_n_minor && tensor_cores })
+    plan_gemm_rows(req, facts, GemmRows { a_tma, b_tma, b_n_minor })
 }
