@@ -63,7 +63,7 @@ impl Kernel {
         let record = &image.record;
         let abi = decode_formal_abi(&record.abi_spec).map_err(RuntimeError::Abi)?;
         require_target(gpu, record.target_sm, Code::Machine)?;
-        // SAFETY: `verify` matched the bytes to their digest and parsed them as a linked cubin.
+        // SAFETY: the caller promises a whole cubin, and `verify` matched these bytes to its digest.
         let module = unsafe { gpu.context().load_module_from_bytes(&image.cubin) }?;
         Self::from_module(&module, &record.entry_symbol, abi, record.target_sm)
     }
