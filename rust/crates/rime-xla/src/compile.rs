@@ -11,6 +11,7 @@ use std::path::Path;
 use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::tma::BufferContract;
 use rime_ptx::leaf::{
     FLAG_ACCUMULATE_BF16_ROUNDED, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B,
     GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta, emit_gemm_bf16_leaf_specialized_ptx,
@@ -199,6 +200,9 @@ pub struct CompiledKernel {
 #[derive(Debug, Clone)]
 pub struct EmittedKernel {
     pub kernel: GeneratedKernel,
+    /// The tensors it was compiled for, as the ABI sees them.
+    pub args: Vec<BufferContract>,
+    pub rets: Vec<BufferContract>,
     /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
     pub scalars: Vec<u32>,
 }

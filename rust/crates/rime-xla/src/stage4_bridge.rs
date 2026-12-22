@@ -529,6 +529,9 @@ pub(crate) struct XlaLaunch {
     pub(crate) grid_dims: [u32; 3],
     pub(crate) arg_bindings: Vec<KernelArgBinding>,
     pub(crate) tma_descriptors: Vec<TmaDescriptorBinding>,
+    /// XLA's tensors as the ABI sees them.
+    pub(crate) args: Vec<BufferContract>,
+    pub(crate) rets: Vec<BufferContract>,
 }
 
 /// Evaluates `abi`'s launch rules on XLA's tensors ([`FormalKernelAbi::eval_launch`], their one
@@ -655,6 +658,8 @@ pub(crate) fn certify_xla_launch(
         grid_dims: launch.grid(),
         arg_bindings,
         tma_descriptors,
+        args: arg_contracts,
+        rets: ret_contracts,
     })
 }
 
@@ -1099,6 +1104,6 @@ pub(crate) fn finalize_stage4_compile(
         use_pdl,
         metrics,
     };
-    let scalars = scalar_f32_bits.to_vec();
-    Ok(CompiledKernel { response, emitted: Some(EmittedKernel { kernel: emitted, scalars }) })
+    let (args, rets, scalars) = (evaluated.args, evaluated.rets, scalar_f32_bits.to_vec());
+    Ok(CompiledKernel { response, emitted: Some(EmittedKernel { kernel: emitted, args, rets, scalars }) })
 }

@@ -12,6 +12,7 @@ use rime_graph::{Access, AccessKind, Memory, Plan};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
+use crate::eval::literal;
 use crate::fingerprint::fingerprint;
 use crate::kernel::Kernel;
 use crate::options::Options;
@@ -51,6 +52,13 @@ pub struct Tensor {
     pub shape: Shape,
     /// What it holds before any step, unless that is up to the caller.
     pub constant: Option<crate::program::Literal>,
+}
+
+impl Tensor {
+    /// Its elements in row-major order, where they are the same in every run.
+    pub fn content(&self) -> Result<Option<Vec<u8>>, Error> {
+        self.constant.as_ref().map(|constant| literal(constant, &self.shape)).transpose()
+    }
 }
 
 /// One operation, or one kernel, and the tensors it works on.

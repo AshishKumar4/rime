@@ -31,10 +31,10 @@ pub trait Memory: Send + Sync {
         self.len() == 0
     }
 
-    /// Replaces the bytes from `at` on once all work on them so far is done.
-    fn write(&self, at: usize, bytes: &[u8]) -> Result<(), Error>;
+    /// Replaces all of them once all work on them so far is done.
+    fn write(&self, bytes: &[u8]) -> Result<(), Error>;
 
-    /// Reads the bytes from `at` on once all work on them so far is done.
+    /// Reads the bytes from `at` on. What writes them is done.
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error>;
 
     /// Itself, for the backend that made it.
@@ -44,8 +44,9 @@ pub trait Memory: Send + Sync {
 /// A program on a device.
 pub trait Loaded: Send + Sync {
     /// Starts the program on memory for each of its arguments and results. An argument whose memory a result takes
-    /// over has the same as that result. The event is over when all results are written.
-    fn run(&self, inputs: &[Arc<dyn Memory>], outputs: &[Arc<dyn Memory>]) -> Result<Event, Error>;
+    /// over has the same as that result. Arguments may still be computed: they are there when all of `after` is over.
+    /// The event returned is over when all results are written.
+    fn run(&self, inputs: &[Arc<dyn Memory>], outputs: &[Arc<dyn Memory>], after: &[Event]) -> Result<Event, Error>;
 
     /// Bytes of machine code it is.
     fn code_bytes(&self) -> usize;
@@ -159,7 +160,7 @@ impl Client {
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
         let memory = self.backend.allocate(device, bytes.len())?;
-        memory.write(0, bytes)?;
+        memory.write(bytes)?;
         Ok(Buffer::new(shape, device, memory, Event::over(Ok(()))))
     }
 }
@@ -285,17 +286,15 @@ impl Executable {
             }
             memory.push(arg.memory()?);
         }
-        for arg in args {
-            arg.ready.wait()?;
-        }
         let mut outputs: Vec<Option<Arc<dyn Memory>>> = vec![None; self.compiled.outputs.len()];
         let mut taken = Vec::new();
         for (nth, result) in aliases.iter().enumerate().filter_map(|(nth, alias)| Some((nth, (*alias)?))) {
             if keep.contains(&(nth as i64)) {
+                args[nth].ready.wait()?;
                 let mut bytes = crate::eval::zeroed(memory[nth].len())?;
                 memory[nth].read(0, &mut bytes)?;
                 memory[nth] = client.backend.allocate(self.device, bytes.len())?;
-                memory[nth].write(0, &bytes)?;
+                memory[nth].write(&bytes)?;
             } else {
                 taken.push(nth);
             }
@@ -309,7 +308,9 @@ impl Executable {
         for (memory, shape) in outputs.into_iter().zip(self.outputs()) {
             results.push(memory.map_or_else(|| client.backend.allocate(self.device, shape.bytes()), Ok)?);
         }
-        let ready = loaded.run(&memory, &results)?;
+        let after: Vec<Event> =
+            args.iter().map(|arg| &arg.ready).filter(|ready| ready.outcome().is_none_or(|over| over.is_err())).cloned().collect();
+        let ready = loaded.run(&memory, &results, &after)?;
         taken.into_iter().for_each(|nth| args[nth].delete());
         let results = results.into_iter().zip(self.outputs());
         let results = results.map(|(memory, shape)| Buffer::new(shape.clone(), self.device, memory, ready.clone()));

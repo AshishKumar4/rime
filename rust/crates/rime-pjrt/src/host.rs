@@ -31,10 +31,12 @@ impl Memory for HostMemory {
         self.0.read().unwrap_or_else(PoisonError::into_inner).len()
     }
 
-    fn write(&self, at: usize, bytes: &[u8]) -> Result<(), Error> {
+    fn write(&self, bytes: &[u8]) -> Result<(), Error> {
         let mut memory = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let part = memory.get_mut(at..).and_then(|rest| rest.get_mut(..bytes.len()));
-        part.ok_or_else(|| Error::internal("a write past the end of a buffer"))?.copy_from_slice(bytes);
+        if memory.len() != bytes.len() {
+            return Err(Error::internal(format!("{} bytes for a buffer of {}", bytes.len(), memory.len())));
+        }
+        memory.copy_from_slice(bytes);
         Ok(())
     }
 
@@ -74,8 +76,7 @@ impl Backend for Host {
     fn load(&self, compiled: Arc<Compiled>, _: i64) -> Result<Arc<dyn Loaded>, Error> {
         let mut constants = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
-            let bytes = tensor.constant.as_ref().map(|constant| eval::literal(constant, &tensor.shape));
-            constants.push(bytes.transpose()?);
+            constants.push(tensor.content()?);
         }
         Ok(Arc::new(HostProgram { compiled, constants }))
     }
@@ -96,7 +97,13 @@ enum Place<'a> {
 }
 
 impl Loaded for HostProgram {
-    fn run(&self, inputs: &[Arc<dyn Memory>], outputs: &[Arc<dyn Memory>]) -> Result<Event, Error> {
+    fn run(
+        &self,
+        inputs: &[Arc<dyn Memory>],
+        outputs: &[Arc<dyn Memory>],
+        after: &[Event],
+    ) -> Result<Event, Error> {
+        after.iter().try_for_each(Event::wait)?;
         let Compiled { program, steps, graph, plan, tensors, .. } = &*self.compiled;
         let mut places: Vec<Place<'_>> = (0..tensors.len())
             .map(|tensor| match &self.constants[tensor] {
@@ -142,7 +149,7 @@ impl Loaded for HostProgram {
                 match &places[*tensor] {
                     Place::Constant(_) => return Err(Error::internal("a program writes to a constant")),
                     Place::Workspace(at) => workspace[*at..][..bytes.len()].copy_from_slice(&bytes),
-                    Place::Buffer(memory) => memory.write(0, &bytes)?,
+                    Place::Buffer(memory) => memory.write(&bytes)?,
                 }
             }
             for next in &waiting[op] {
