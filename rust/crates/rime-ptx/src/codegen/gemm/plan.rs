@@ -58,6 +58,21 @@ pub enum GemmOutputDType {
     NvFp4,
 }
 
+impl GemmKernelKind {
+    pub const fn is_tgmm(self) -> bool {
+        matches!(self, Self::GroupedTgmm)
+    }
+
+    /// Kernels that walk tiles of several groups.
+    pub const fn is_grouped(self) -> bool {
+        matches!(self, Self::GroupedGmm | Self::GroupedTgmm)
+    }
+
+    pub const fn is_linear_ce(self) -> bool {
+        matches!(self, Self::LinearCe)
+    }
+}
+
 impl GemmOutputDType {
     pub const fn tag(self) -> &'static str {
         match self {
@@ -143,6 +158,11 @@ pub enum GemmScaleMode {
 }
 
 impl GemmScaleMode {
+    /// Whether each 128 steps of K have a scale of their own.
+    pub const fn is_per_step(self) -> bool {
+        matches!(self, Self::StepScales1x128)
+    }
+
     pub const fn tag(self) -> &'static str {
         match self {
             Self::None => "unscaled",
@@ -2006,10 +2026,10 @@ pub fn raw_operand_bytes(dtype: MmaDType, rows: u32, inner: u32) -> Result<u32, 
 
 /// Which operands TMA may load, by how far apart their rows start, and whether B lies N-minor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GemmRows {
-    pub a_tma: bool,
-    pub b_tma: bool,
-    pub b_n_minor: bool,
+struct GemmRows {
+    a_tma: bool,
+    b_tma: bool,
+    b_n_minor: bool,
 }
 
 /// Bytes a stage keeps beside its operands for those TMA cannot load.
@@ -2062,34 +2082,208 @@ fn fitting_tile_k(
     if 2 * (stage + 1023) + 1024 > max_smem_bytes as u64 { Ok(tile_k / 2) } else { Ok(tile_k) }
 }
 
+/// Bytes a stage keeps for operands staged by threads: none where TMA loads them, and grouped `tgmm` and
+/// `mma.sync` kernels put them in place at once.
+fn gemm_raw_bytes(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    loaded: GemmRows,
+    local_m: u32,
+    local_n: u32,
+    tile_k: u32,
+) -> Result<u32, GemmPlanError> {
+    if stages_rows(req, exec_family) {
+        raw_stage_bytes(req, loaded, local_m, local_n, tile_k)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Whether what TMA cannot load is staged as TMA would have put it, so that tensor cores read it as the rest.
+const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+    is_tensor_core_family(exec_family) && !req.kind.is_tgmm()
+}
+
+/// Families that multiply what lies in shared memory, whoever put it there.
+const fn is_tensor_core_family(family: NvidiaIsaFamily) -> bool {
+    matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+}
+
+/// The operands of `rows` that TMA loads into a tile with `swizzle`. A TMA box is a row wide: where no swizzle fits
+/// one, the row lies in pieces of 16 bytes, which only threads write.
+fn gemm_loaded_rows(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    rows: GemmRows,
+    local_n: u32,
+    tile_k: u32,
+    swizzle: SwizzleMode,
+) -> GemmRows {
+    let box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);
+    let b_tma = if !rows.b_tma {
+        false
+    } else if rows.b_n_minor {
+        let box_n = if req.epilogue.is_gated_packed() { local_n / 2 } else { local_n };
+        match gemm_n_minor_swizzle(exec_family, req.dtype, box_n, swizzle) {
+            Some(b) => gemm_tma_swizzle_legal(exec_family, req.dtype, box_n, b),
+            None => false,
+        }
+    } else {
+        box_fits
+    };
+    GemmRows { a_tma: rows.a_tma && box_fits, b_tma, b_n_minor: rows.b_n_minor }
+}
+
+/// Threads of a block: a warpgroup that loads and `warpgroups` that multiply on Hopper, warps of one task each on
+/// Blackwell.
+fn gemm_threads(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    warpgroups: u32,
+    uses_tma: bool,
+) -> Result<u32, GemmPlanError> {
+    let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+        if req.kind.is_tgmm() { 128 } else { (1 + warpgroups) * 128 }
+    } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) {
+        256
+    } else {
+        128
+    };
+    if threads > facts.max_threads_per_block || threads > 1024 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    Ok(threads)
+}
+
+/// Accumulators a block takes turns with, and the TMEM columns of all of them with their scales.
+#[allow(clippy::question_mark)]
+fn gemm_tmem(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile_n: u32,
+    tile_k: u32,
+    persistent: bool,
+) -> Result<(u32, u32), GemmPlanError> {
+    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return Ok((1, 0));
+    }
+    let scale_columns = if req.dtype.is_block_scaled_fp4()
+        || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8)
+    {
+        block_scale_tmem_cols(req, tile_n, tile_k)
+    } else {
+        0
+    };
+    let (turns, columns) =
+        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
+    // A block that runs one tile, all steps of it scaled alike, has nothing to take turns with.
+    if persistent || req.scale_mode.is_per_step() || req.kind.is_grouped() {
+        Ok((turns, columns))
+    } else {
+        Ok((1, columns / turns))
+    }
+}
+
+/// Stages, bytes from one to the next, and shared memory of a block, with `raw_bytes` in each stage beside the operands.
+#[allow(clippy::question_mark)]
+fn gemm_stages(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32),
+    uses_tma: bool,
+    raw_bytes: u32,
+) -> Result<(u32, u32, u32), GemmPlanError> {
+    let (tile_m, tile_n, tile_k, cta_group) = tile;
+    let scale_bytes = block_scale_smem_bytes_per_stage(req, exec_family, uses_tma, tile_n, tile_k);
+    let extra_bytes = match scale_bytes.checked_add(raw_bytes) {
+        Some(v) => v,
+        None => return Err(GemmPlanError::SmemBudgetExceeded),
+    };
+    // A `tgmm` that transposes as it stages waits for its loads, so a second stage would sit idle.
+    let requested_stages = if req.kind.is_tgmm()
+        && !uses_tma
+        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && req.requested_stages == 0
+    {
+        1
+    } else {
+        req.requested_stages
+    };
+    let (stages, stage_bytes, smem_bytes) = derive_gemm_stage_budget_with_extra(
+        req.dtype,
+        tile_m,
+        tile_n,
+        tile_k,
+        cta_group,
+        req.scale_mode.is_per_step(),
+        extra_bytes,
+        facts.max_smem_bytes,
+        requested_stages,
+    )?;
+    let summary_bytes = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
+    if summary_bytes > facts.max_smem_bytes {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    }
+    Ok((stages, stage_bytes, if summary_bytes > smem_bytes { summary_bytes } else { smem_bytes }))
+}
+
+/// Plans the kernel that merges the cross-entropy rows of the others' blocks. It keeps nothing in shared memory.
+fn plan_linear_ce_merge(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    let (tile_m, tile_n, _, _, _, _) = derive_gemm_family_tile(req, facts.family, facts)?;
+    let tile_k = derive_gemm_tile_k(req, facts.family)?;
+    let threads_per_block: u32 = 128;
+    if threads_per_block > facts.max_threads_per_block {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let active_ctas = (req.m - 1) / 128 + 1;
+    Ok(GemmLaunchPlan {
+        family: facts.family,
+        tile_m,
+        tile_n,
+        tile_k,
+        stages: 1,
+        cluster_ctas: 1,
+        uses_cta_group_2: false,
+        warpgroups: 1,
+        threads_per_block,
+        stage_stride_bytes: 0,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        tmem_turns: 1,
+        grid_block_n: 1,
+        pingpong: false,
+        persistent: false,
+        uses_clc: false,
+        uses_tma: false,
+        b_uses_tma: false,
+        splits: 1,
+        swizzle: SwizzleMode::None,
+        active_ctas,
+    })
+}
+
 /// Plans a GEMM whose operands lie as `rows` says.
 #[allow(clippy::question_mark)]
-pub fn plan_gemm_rows(
+fn plan_gemm_rows(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     rows: GemmRows,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    let is_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm);
-    let is_linear_ce_merge = matches!(req.kind, GemmKernelKind::LinearCeMerge);
-    let is_fp4 = req.dtype.is_block_scaled_fp4();
-    let needs_tmem_scales =
-        is_fp4 || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
-    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    let effective_persistent =
-        !matches!(req.kind, GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge)
-            && (req.persistent || req.uses_clc);
-    let tensor_cores = matches!(
-        facts.family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    );
+    let persistent = !req.kind.is_linear_ce() && (req.persistent || req.uses_clc);
     // Tensor cores multiply what is in shared memory, whoever loaded it. Only `mma.sync` has a kernel of its own for
     // operands that TMA does not load.
-    let exec_family = if is_linear_ce_merge || tensor_cores || rows.a_tma {
+    let exec_family = if is_tensor_core_family(facts.family) || rows.a_tma {
         facts.family
     } else {
         NvidiaIsaFamily::AmpereAdaMmaSync
     };
-    if req.uses_clc && !tensor_cores && !rows.a_tma {
+    if req.uses_clc && !is_tensor_core_family(facts.family) && !rows.a_tma {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
 
@@ -2097,11 +2291,8 @@ pub fn plan_gemm_rows(
         derive_gemm_family_tile(req, exec_family, facts)?;
     let local_m = tile_m / cta_group;
     let local_n = tile_n / cta_group;
-    // Staged operands lie as TMA would have put them, so they have its swizzle. Grouped `tgmm` transposes and
-    // stages its own.
-    let stages_rows = tensor_cores && !is_tgmm && !is_linear_ce_merge;
     let long_tile_k = derive_gemm_tile_k(req, exec_family)?;
-    let tile_k = if stages_rows {
+    let tile_k = if stages_rows(req, exec_family) {
         fitting_tile_k(req, rows, local_m, local_n, long_tile_k, facts.max_smem_bytes)?
     } else {
         long_tile_k
@@ -2116,145 +2307,24 @@ pub fn plan_gemm_rows(
         )?;
     }
 
-    if is_linear_ce_merge {
-        let threads_per_block: u32 = 128;
-        if threads_per_block > facts.max_threads_per_block {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-        let m_ctas = (req.m - 1) / 128 + 1;
-        return Ok(GemmLaunchPlan {
-            family: facts.family,
-            tile_m,
-            tile_n,
-            tile_k,
-            stages: 1,
-            cluster_ctas: 1,
-            uses_cta_group_2: false,
-            warpgroups: 1,
-            threads_per_block,
-            stage_stride_bytes: 0,
-            smem_bytes: 0,
-            tmem_columns: 0,
-            tmem_turns: 1,
-            grid_block_n: 1,
-            pingpong: false,
-            persistent: false,
-            uses_clc: false,
-            uses_tma: false,
-            b_uses_tma: false,
-            splits: 1,
-            swizzle: SwizzleMode::None,
-            active_ctas: m_ctas,
-        });
-    }
-
-    let swizzle = if rows.a_tma || stages_rows {
+    // Staged operands lie as TMA would have put them, so they have its swizzle.
+    let swizzle = if rows.a_tma || stages_rows(req, exec_family) {
         derive_gemm_swizzle_for_tile(exec_family, req.dtype, local_m, tile_n, tile_k)
     } else {
         SwizzleMode::None
     };
-    // A TMA box is a row wide. Where no swizzle fits a row, it lies in pieces of 16 bytes, which staging writes.
-    let box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);
-    let uses_tma = rows.a_tma && box_fits;
-    let b_uses_tma = if rows.b_n_minor {
-        let box_n = if req.epilogue.is_gated_packed() { local_n / 2 } else { local_n };
-        match gemm_n_minor_swizzle(exec_family, req.dtype, box_n, swizzle) {
-            Some(b) => rows.b_tma && gemm_tma_swizzle_legal(exec_family, req.dtype, box_n, b),
-            None => false,
-        }
-    } else {
-        rows.b_tma && box_fits
-    };
-    let raw_bytes = if stages_rows {
-        let loaded = GemmRows { a_tma: uses_tma, b_tma: b_uses_tma, b_n_minor: rows.b_n_minor };
-        match raw_stage_bytes(req, loaded, local_m, local_n, tile_k) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        }
-    } else {
-        0
-    };
-
-    let threads_per_block = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-        if is_tgmm { 128 } else { (1 + warpgroups) * 128 }
-    } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) {
-        256
-    } else {
-        128
-    };
-    if threads_per_block > facts.max_threads_per_block {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if threads_per_block > 1024 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-
+    let loaded = gemm_loaded_rows(req, exec_family, rows, local_n, tile_k, swizzle);
+    let raw_bytes = gemm_raw_bytes(req, exec_family, loaded, local_m, local_n, tile_k)?;
+    let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
-        if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-            let sf_cols = if needs_tmem_scales {
-                block_scale_tmem_cols(req, tile_n, tile_k)
-            } else {
-                0
-            };
-            let (raw_turns, raw_cols) =
-                derive_blackwell_tmem_turns_with_scales(tile_n, sf_cols, facts.max_tmem_columns)?;
-            // Non-persistent 1-tile-per-CTA grid kernels (without per-step scale drains) never
-            // execute a second tile in TMEM, so allocate 1 turn (zero idle TMEM columns).
-            if !effective_persistent
-                && !has_step_scales
-                && !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
-            {
-                (1, raw_cols / raw_turns)
-            } else {
-                (raw_turns, raw_cols)
-            }
-        } else {
-            (1, 0)
-        };
+        gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
+    let tile = (tile_m, tile_n, tile_k, cta_group);
+    let (stages, stage_stride_bytes, smem_bytes) =
+        gemm_stages(req, exec_family, facts, tile, loaded.a_tma, raw_bytes)?;
 
-    let scale_bytes = block_scale_smem_bytes_per_stage(req, exec_family, uses_tma, tile_n, tile_k);
-    let extra_stage_bytes = match scale_bytes.checked_add(raw_bytes) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
-    // Synchronous non-TMA Hopper / `mma.sync` `tgmm` stages via register-mediated `ld.global` +
-    // `st.shared` transpose (no async DMA overlap); allocate 1 stage when unrequested so zero
-    // unused SMEM stages sit idle.
-    let eff_requested_stages = if is_tgmm
-        && !uses_tma
-        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && req.requested_stages == 0
-    {
-        1
-    } else {
-        req.requested_stages
-    };
-    let (stages, stage_stride_bytes, stage_smem_bytes) = derive_gemm_stage_budget_with_extra(
-        req.dtype,
-        tile_m,
-        tile_n,
-        tile_k,
-        cta_group,
-        has_step_scales,
-        extra_stage_bytes,
-        facts.max_smem_bytes,
-        eff_requested_stages,
-    )?;
-    let lce_scratch = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
-    if lce_scratch > facts.max_smem_bytes {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    }
-    let smem_bytes = if lce_scratch > stage_smem_bytes {
-        lce_scratch
-    } else {
-        stage_smem_bytes
-    };
-
-    let (out_m, out_n, red_k) = if is_tgmm {
-        (req.n, req.k, req.m)
-    } else {
-        (req.m, req.n, req.k)
-    };
+    let is_tgmm = req.kind.is_tgmm();
+    let (out_m, out_n, red_k) =
+        if is_tgmm { (req.n, req.k, req.m) } else { (req.m, req.n, req.k) };
     let tiles_m = (out_m - 1) / tile_m + 1;
     let tiles_n = (out_n - 1) / tile_n + 1;
     let k_tiles = (red_k - 1) / tile_k + 1;
@@ -2263,13 +2333,13 @@ pub fn plan_gemm_rows(
         exec_family,
         facts,
         cluster_ctas,
-        effective_persistent,
-        has_step_scales,
+        persistent,
+        req.scale_mode.is_per_step(),
         tiles_m,
         tiles_n,
         k_tiles,
     );
-    let grid_block_n = if is_tgmm || matches!(req.kind, GemmKernelKind::LinearCe) {
+    let grid_block_n = if is_tgmm || req.kind.is_linear_ce() {
         1
     } else {
         derive_planar_snake_band(tiles_m, tiles_n, active_ctas, req.gather_mode)
@@ -2291,10 +2361,10 @@ pub fn plan_gemm_rows(
         tmem_turns,
         grid_block_n,
         pingpong,
-        persistent: effective_persistent,
+        persistent,
         uses_clc: req.uses_clc,
-        uses_tma,
-        b_uses_tma,
+        uses_tma: loaded.a_tma,
+        b_uses_tma: loaded.b_tma,
         splits,
         swizzle,
         active_ctas,
@@ -2419,6 +2489,9 @@ pub fn derive_gemm_plan_for_b(
     if matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8) {
         return plan_weight_only_mxfp8_gmm(req, facts);
     }
+    if matches!(req.kind, GemmKernelKind::LinearCeMerge) {
+        return plan_linear_ce_merge(req, facts);
+    }
 
     let is_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm);
     let is_bs_tgmm = is_tgmm
@@ -2426,15 +2499,10 @@ pub fn derive_gemm_plan_for_b(
             req.scale_mode,
             GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
         );
-    let is_linear_ce_merge = matches!(req.kind, GemmKernelKind::LinearCeMerge);
     let tma_dim = if is_bs_tgmm { req.m } else { req.k };
-    let tensor_cores = matches!(
-        facts.family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    );
+    let tensor_cores = is_tensor_core_family(facts.family);
     // The `mma.sync` kernel stages both operands itself where B lies N-minor.
     let a_tma = (!is_tgmm || is_bs_tgmm)
-        && !is_linear_ce_merge
         && facts.supports_tma
         && (tensor_cores || !b_n_minor)
         && gemm_row_stride_tma_aligned(req.dtype, tma_dim);
