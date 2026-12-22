@@ -2264,7 +2264,7 @@ pub fn emit_stage4_gemm_ptx_with_facts(
 
 /// Emits a Stage 4 dense/persistent GEMM kernel under explicit [`NvidiaTargetFacts`], split-K
 /// capability, and optional `requested_splits` (`0` = derived, `1` = deterministic overwrite,
-/// `2..=8` = explicit split-K).
+/// more = as many).
 pub fn emit_stage4_gemm_ptx_with_facts_and_splits(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,

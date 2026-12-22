@@ -636,7 +636,7 @@ pub fn derive_gemm_plan_for_layout(
 
 /// Derives a layout-aware GEMM plan honoring caller split-K capability and optional explicit
 /// `requested_splits` (`0` = hardware-derived, `1` = deterministic single-split overwrite,
-/// `2..=8` = explicit split-K when supported by the kind/output/backend).
+/// more = as many, where the kind, output and backend can split K).
 pub fn derive_gemm_plan_for_layout_with_splits(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -644,9 +644,6 @@ pub fn derive_gemm_plan_for_layout_with_splits(
     allow_split_k: bool,
     requested_splits: u32,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    if requested_splits > 8 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     let (mut plan, b_kn_swz) = derive_gemm_plan_for_layout(req, facts, b_kn)?;
     let is_dense = matches!(req.kind, super::plan::GemmKernelKind::Dense);
     let is_tgmm = matches!(req.kind, super::plan::GemmKernelKind::GroupedTgmm);

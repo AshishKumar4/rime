@@ -3486,7 +3486,7 @@ pub fn emit_grouped_tgmm_ptx_with_facts(
 
 /// Emits a Stage 4 MoE weight-gradient grouped GEMM (`tgmm`) kernel under explicit
 /// [`NvidiaTargetFacts`], split-K capability, and optional `requested_splits` (`0` = derived,
-/// `1` = deterministic overwrite, `2..=8` = explicit in-kernel `red.global.add.f32` split-K).
+/// `1` = deterministic overwrite, more = as many parts, added up by `red.global.add.f32`).
 pub fn emit_grouped_tgmm_ptx_with_facts_and_splits(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
