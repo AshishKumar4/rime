@@ -3991,8 +3991,8 @@ mod tests {
             assert_eq!(res.is_ok(), ok, "Blackwell TF32 recurrence stage {stage:?}");
         }
 
-        // Non-TMA block-scaled TGMM must pass the real `certify_kernel` / `audit_protocol`
-        // execution (including inter-warp AUX sync before K-bound masking) without races.
+        // Block-scaled TGMM requires TMA (all real Blackwell targets have TMA and 16B-aligned
+        // M_tok multiples); synthetic `supports_tma: false` targets are refused cleanly.
         let mxfp8_tgmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
             dtype: MmaDType::F8E4M3,
@@ -4019,20 +4019,22 @@ mod tests {
             supports_tma: false,
             ..NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap()
         };
-        let _tgmm_notma = grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
-            GroupedGemmSpec {
-                target_sm: TargetSm::Sm100a,
-                req: mxfp8_tgmm_req,
-                b_kn: false,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            },
-            sm100_no_tma,
-            true,
-            1,
-        )
-        .unwrap();
+        assert!(matches!(
+            grouped::emit_grouped_tgmm_ptx_with_facts_and_splits(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm100a,
+                    req: mxfp8_tgmm_req,
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                sm100_no_tma,
+                true,
+                1,
+            ),
+            Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))
+        ));
 
         // Unscaled FP4 `GroupedTgmm` (`scale_mode=None`) must be refused cleanly.
         assert!(
