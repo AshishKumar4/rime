@@ -699,11 +699,12 @@ impl Audit<'_> {
         let mut growing = Vec::new();
         for &i in &looped {
             let phases = self.run_long(i, SHORT_RUNS[0])?;
-            let steps = self.coverage.longest_trip;
+            let (steps, meetings) = (self.coverage.longest_trip, self.coverage.meetings);
             let reached = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles. Copies show steps, and so do barriers
             // where no CTA has had a second tile.
-            if ctas > 1 && self.coverage.longest_trip <= steps && (reached <= phases || ctas < SHORT_RUNS[1]) {
+            let waits_more = reached > phases || self.coverage.meetings > meetings;
+            if ctas > 1 && self.coverage.longest_trip <= steps && (!waits_more || ctas < SHORT_RUNS[1]) {
                 let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
                     .is_some_and(is_integer);
                 let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };

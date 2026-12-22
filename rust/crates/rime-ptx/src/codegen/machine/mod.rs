@@ -780,6 +780,8 @@ pub(crate) struct Coverage {
     pub(crate) executed: Vec<bool>,
     /// Most phases any barrier completed in the last launch.
     pub(crate) phases: u32,
+    /// Most times the warps of a CTA met at `bar.sync` in the last launch.
+    pub(crate) meetings: u32,
     /// Most batches in one trip of the last launch.
     pub(crate) longest_trip: usize,
     /// How all launches overlapped their asynchronous work.
@@ -808,6 +810,7 @@ pub(crate) struct Moves {
 #[derive(Debug, Clone, Default)]
 struct LaunchCoverage {
     phases: u32,
+    meetings: u32,
     longest_trip: usize,
     /// Bytes written per buffer.
     written: Vec<Bytes>,
@@ -821,6 +824,7 @@ impl Coverage {
         Self {
             executed: vec![false; program.len()],
             phases: 0,
+            meetings: 0,
             longest_trip: 0,
             pipelines: Pipelines::new(smem_bytes),
             moves: BTreeMap::new(),
@@ -853,6 +857,7 @@ impl Coverage {
         Self {
             executed: vec![false; self.executed.len()],
             phases: 0,
+            meetings: 0,
             longest_trip: 0,
             pipelines: self.pipelines.apart(),
             moves: BTreeMap::new(),
@@ -871,6 +876,7 @@ impl Coverage {
         let sets = self.pipelines.add(other.pipelines);
         for (launch, other) in self.launches.iter_mut().zip(other.launches) {
             launch.phases = launch.phases.max(other.phases);
+            launch.meetings = launch.meetings.max(other.meetings);
             launch.longest_trip = launch.longest_trip.max(other.longest_trip);
             launch.conditional_store |= other.conditional_store;
             for (written, other) in launch.written.iter_mut().zip(other.written) {
@@ -883,7 +889,7 @@ impl Coverage {
     /// Ends the launch `index` of those begun, all of whose clusters ran.
     pub(crate) fn end(&mut self, index: usize) {
         let launch = &mut self.launches[index];
-        (self.phases, self.longest_trip) = (launch.phases, launch.longest_trip);
+        (self.phases, self.meetings, self.longest_trip) = (launch.phases, launch.meetings, launch.longest_trip);
         self.pipelines.stores.end_launch(std::mem::take(&mut launch.stores));
     }
 
@@ -1326,6 +1332,8 @@ struct Cta {
     loads: Stages,
     /// Bytes each `cp.async` group brings the whole block, by its commit and place in the warps' queues.
     copied: HashMap<(usize, u32), u32>,
+    /// How often its warps met at `bar.sync`.
+    meetings: u32,
 }
 
 /// The shared addresses some lanes name, all known.
@@ -1418,6 +1426,7 @@ impl<'a> Machine<'a> {
                         columns: Columns::default(),
                         loads: Stages::default(),
                         copied: HashMap::new(),
+                        meetings: 0,
                     });
                 }
             }
@@ -3141,9 +3150,11 @@ impl<'a> Machine<'a> {
     /// Hands what this run showed to the verdict over all launches, for each of the launches it stands for.
     fn finish(&mut self) {
         let longest_trip = self.note_pipelines();
+        let meetings = self.ctas.iter().map(|cta| cta.meetings).max().unwrap_or(0);
         for index in std::iter::once(self.index).chain(self.followers.finished()) {
             let launch = &mut self.coverage.launches[index];
             launch.phases = launch.phases.max(self.phases);
+            launch.meetings = launch.meetings.max(meetings);
             launch.longest_trip = launch.longest_trip.max(longest_trip);
             launch.conditional_store |= self.conditional_store;
         }
@@ -3273,6 +3284,7 @@ impl<'a> Machine<'a> {
                 warp.clock.acquire(&joined);
                 warp.advance(mask);
             }
+            self.ctas[c].meetings += 1;
             released = true;
         }
         Ok(released)
