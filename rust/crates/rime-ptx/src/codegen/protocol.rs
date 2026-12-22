@@ -1623,8 +1623,6 @@ mod tests {
                  mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
                  {wait}
                  mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
-                 L_SECOND: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 1;
-                 @!%p2 bra L_SECOND;
                  mul.wide.u32 %rd1, %r0, 4;
                  add.u64 %rd1, %rd0, %rd1;
                  st.global.f32 [%rd1], %f0;
