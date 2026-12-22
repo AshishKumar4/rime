@@ -25,12 +25,12 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_graph::ALIGN]
-    Source: 'crates/rime-graph/src/lib.rs', lines 31:0-31:27
+    Source: 'crates/rime-graph/src/lib.rs', lines 38:0-38:27
     Visibility: public -/
 @[global_simps, irreducible] def ALIGN : Std.U64 := 256#u64
 
 /-- [rime_graph::aligned]:
-    Source: 'crates/rime-graph/src/lib.rs', lines 115:0-122:1 -/
+    Source: 'crates/rime-graph/src/lib.rs', lines 122:0-129:1 -/
 def aligned (bytes : Std.U64) : Result (Option Std.U64) := do
   let over ← bytes % ALIGN
   if over = 0#u64
@@ -531,7 +531,7 @@ def check.check_places
   else ok (core.result.Result.Err check.Violation.Size)
 
 /-- [rime_graph::{rime_graph::Access}::writes_all]:
-    Source: 'crates/rime-graph/src/lib.rs', lines 86:4-91:5
+    Source: 'crates/rime-graph/src/lib.rs', lines 93:4-98:5
     Visibility: public -/
 def Access.writes_all (self : Access) : Result Bool := do
   match self.kind with
@@ -577,7 +577,7 @@ def check.write
   check.write_loop written accesses 0#usize
 
 /-- [rime_graph::{rime_graph::Access}::reads]:
-    Source: 'crates/rime-graph/src/lib.rs', lines 72:4-77:5
+    Source: 'crates/rime-graph/src/lib.rs', lines 79:4-84:5
     Visibility: public -/
 def Access.reads (self : Access) : Result Bool := do
   match self.kind with
@@ -978,7 +978,7 @@ def order.Order.put
   ok { words := i, bits := v1 }
 
 /-- [rime_graph::{rime_graph::Access}::writes]:
-    Source: 'crates/rime-graph/src/lib.rs', lines 79:4-84:5
+    Source: 'crates/rime-graph/src/lib.rs', lines 86:4-91:5
     Visibility: public -/
 def Access.writes (self : Access) : Result Bool := do
   match self.kind with

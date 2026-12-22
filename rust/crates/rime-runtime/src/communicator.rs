@@ -1,0 +1,235 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use cuda_core::{Context, DriverError, ForeignOwner, sys};
+use rime_graph::{Group, Kind};
+
+use crate::nccl::{Handle, Nccl, Part};
+use crate::retire::{Retired, Retirement};
+use crate::{CommunicatorId, RuntimeError};
+
+/// Ranks that can run collectives together, and this process's place among them: a communicator of NCCL's.
+///
+/// Clones are one communicator. It is destroyed when the last is gone, and every graph that uses it.
+#[derive(Clone)]
+pub struct Communicator(Arc<Joined>);
+
+struct Joined {
+    nccl: &'static Nccl,
+    /// NCCL takes one call at a time.
+    handle: Mutex<Handle>,
+    group: Group,
+    network: Arc<Network>,
+    context: Arc<Context>,
+    end: End,
+}
+
+/// What happens to a communicator that is let go of.
+enum End {
+    /// Destroying one waits for other ranks of the same machine to destroy theirs, so each has a thread for it.
+    Destroy(Retirement),
+    Owner(#[expect(dead_code, reason = "held, for its drop")] Arc<dyn ForeignOwner>),
+}
+
+impl Communicator {
+    /// # Safety
+    /// As for [`Nccl::join`].
+    pub(crate) unsafe fn join(
+        context: &Arc<Context>,
+        network: &Arc<Network>,
+        id: &CommunicatorId,
+        ranks: &[usize],
+        rank: usize,
+    ) -> Result<Self, RuntimeError> {
+        check_ranks(ranks)?;
+        let own = (ranks.iter().position(|&other| other == rank))
+            .ok_or_else(|| RuntimeError::Ranks(format!("{ranks:?} does not have {rank}")))?;
+        let nccl = Nccl::get()?;
+        let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
+        // Ids may be alike: NCCL can be set to use one for all. All members join as often as each other.
+        let times = network.join(ranks);
+        let name = name(id.0.into_iter().chain(times.to_le_bytes()), true);
+        // SAFETY: the caller's promise.
+        let handle = unsafe { nccl.join(id, ranks.len(), own) }?;
+        let group = Group {
+            name,
+            ranks: ranks.to_vec(),
+        };
+        Ok(Self::new(
+            nccl,
+            handle,
+            group,
+            context,
+            network,
+            End::Destroy(retirement),
+        ))
+    }
+
+    /// # Safety
+    /// `handle` must be live while `owner` is, and a communicator of the device `network` is of.
+    pub(crate) unsafe fn borrow(
+        context: &Arc<Context>,
+        network: &Arc<Network>,
+        handle: *mut c_void,
+        name: u64,
+        ranks: &[usize],
+        owner: Arc<dyn ForeignOwner>,
+    ) -> Result<Self, RuntimeError> {
+        let (nccl, handle) = (Nccl::get()?, Handle(handle));
+        // SAFETY: the caller's promise.
+        let (count, _) = unsafe { nccl.place(handle) }?;
+        check_ranks(ranks)?;
+        if count != ranks.len() {
+            let what = format!("the communicator is among {count}, not {ranks:?}");
+            return Err(RuntimeError::Ranks(what));
+        }
+        let group = Group {
+            name: self::name(name.to_le_bytes(), false),
+            ranks: ranks.to_vec(),
+        };
+        Ok(Self::new(
+            nccl,
+            handle,
+            group,
+            context,
+            network,
+            End::Owner(owner),
+        ))
+    }
+
+    fn new(
+        nccl: &'static Nccl,
+        handle: Handle,
+        group: Group,
+        context: &Arc<Context>,
+        network: &Arc<Network>,
+        end: End,
+    ) -> Self {
+        let (handle, network, context) = (Mutex::new(handle), network.clone(), context.clone());
+        Self(Arc::new(Joined {
+            nccl,
+            handle,
+            group,
+            network,
+            context,
+            end,
+        }))
+    }
+
+    /// The ranks it is among, in its own order.
+    pub fn ranks(&self) -> &[usize] {
+        &self.0.group.ranks
+    }
+
+    /// The error one of its collectives has met, such as a rank that is gone. The others may then never end.
+    pub fn status(&self) -> Result<(), RuntimeError> {
+        // SAFETY: the handle is live until `self` is dropped.
+        self.with(|handle| unsafe { self.0.nccl.status(handle) })
+    }
+
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        &self.0.context
+    }
+
+    pub(crate) fn group(&self) -> &Group {
+        &self.0.group
+    }
+
+    /// The network of the device it is of: see [`Network`].
+    pub(crate) fn network(&self) -> &Arc<Network> {
+        &self.0.network
+    }
+
+    /// # Safety
+    /// As for [`Nccl::collective`], but for the communicator.
+    pub(crate) unsafe fn start(
+        &self,
+        kind: Kind,
+        parts: &[Part],
+        stream: sys::CUstream,
+    ) -> Result<(), RuntimeError> {
+        // SAFETY: the handle is live until `self` is dropped, and no other thread uses it now.
+        self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, parts, stream) })
+    }
+
+    fn with<T>(&self, call: impl FnOnce(Handle) -> T) -> T {
+        call(*self.0.handle.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        if let End::Destroy(retirement) = &self.end {
+            let handle = *self
+                .handle
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            retirement.take(Retired::Communicator(
+                self.nccl,
+                handle,
+                self.context.clone(),
+            ));
+        }
+    }
+}
+
+/// What a `Gpu` and its clones know of their collectives.
+///
+/// NCCL can hang where two collectives are under way on a device in a different order than on another,
+/// whichever ranks they are among. So the submissions that have any must all be on one stream at a time.
+#[derive(Debug, Default)]
+pub(crate) struct Network {
+    /// The stream that has some, by its handle, and how many submissions.
+    busy: Mutex<(usize, usize)>,
+    /// How often each list of ranks was joined.
+    joins: Mutex<HashMap<Vec<usize>, u64>>,
+}
+
+/// Held by a submission with collectives until it is finished.
+pub(crate) struct Turn(Arc<Network>);
+
+impl Network {
+    pub(crate) fn take(self: &Arc<Self>, stream: sys::CUstream) -> Result<Turn, DriverError> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let (on, submissions) = *busy;
+        if submissions > 0 && on != stream as usize {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY));
+        }
+        *busy = (stream as usize, submissions + 1);
+        Ok(Turn(self.clone()))
+    }
+
+    /// One more than how often `ranks` were joined before.
+    fn join(&self, ranks: &[usize]) -> u64 {
+        let mut joins = self.joins.lock().unwrap_or_else(PoisonError::into_inner);
+        let times = joins.entry(ranks.to_vec()).or_default();
+        *times += 1;
+        *times
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.busy.lock().unwrap_or_else(PoisonError::into_inner).1 -= 1;
+    }
+}
+
+/// FNV-1a of `bytes`, with its highest bit as `owned`: no communicator joined here has the name of another
+/// runtime's.
+fn name(bytes: impl IntoIterator<Item = u8>, owned: bool) -> u64 {
+    let hash = (bytes.into_iter()).fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    hash >> 1 | u64::from(owned) << 63
+}
+
+/// Refuses a list of ranks that has one twice.
+fn check_ranks(ranks: &[usize]) -> Result<(), RuntimeError> {
+    let once = (1..ranks.len()).all(|i| !ranks[..i].contains(&ranks[i]));
+    if once {
+        Ok(())
+    } else {
+        Err(RuntimeError::Ranks(format!("{ranks:?} has one twice")))
+    }
+}

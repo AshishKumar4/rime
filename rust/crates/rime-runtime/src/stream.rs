@@ -7,7 +7,7 @@ use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset
 use crate::error::INVALID_CONTEXT;
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
-use crate::{Graph, Launch, RuntimeError};
+use crate::{Graph, Launch, RuntimeError, Tensor};
 
 /// A queue of work on one device, run in the order it is put there.
 ///
@@ -61,12 +61,35 @@ impl Stream {
     }
 
     /// Puts `graph` on the stream as one submission, without waiting for it.
+    ///
+    /// Where another stream has yet to be found finished with what the graph uses, this fails with
+    /// `CUDA_ERROR_NOT_READY` and puts nothing on the stream. Of a graph that ranks compiled together, the
+    /// others then still wait for this one: [`synchronize`](Self::synchronize) the other stream, and replay
+    /// the graph after all.
     pub fn replay(&mut self, graph: &mut Graph) -> Result<(), RuntimeError> {
-        let executable = graph.executable.clone();
+        self.replay_with(graph, &[])
+    }
+
+    /// Replays the graph of a step with [arguments](crate::Step::argument) on `arguments`, in the order the step has
+    /// them. Each may be another tensor every time, whatever earlier replays still run on.
+    ///
+    /// Two of them may be the same memory only if the step writes neither. The first replay finishes building the
+    /// graph.
+    pub fn replay_with(
+        &mut self,
+        graph: &mut Graph,
+        arguments: &[&Tensor],
+    ) -> Result<(), RuntimeError> {
+        let executable = graph.give(arguments)?;
+        let buffers = graph.buffers(arguments);
+        let network = graph.network.as_ref();
+        let turn = network
+            .map(|network| network.take(self.raw.cu_stream()))
+            .transpose()?;
         self.submit(
             graph.context(),
-            &graph.buffers,
-            graph.executable.clone(),
+            &buffers,
+            (executable.clone(), turn),
             |raw| {
                 raw.context().bind_to_thread()?;
                 // SAFETY: the submission holds the graph and its buffers. CUDA wants one thread at a time on
