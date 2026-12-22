@@ -1101,6 +1101,15 @@ fn derive_prefill_tmem(
     }
 }
 
+/// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values.
+const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
+    if rows == 64 {
+        true
+    } else {
+        rows == 128 && is_hopper && !is_bwd
+    }
+}
+
 /// Validates tensor-core FlashAttention prefill tile shapes and dtype legality for `family`.
 /// Shared by both the certifying planner (`plan.rs`) and `AttentionCodegenSpec::to_isa_request`.
 pub fn validate_prefill_tiles(
@@ -1146,12 +1155,7 @@ pub fn validate_prefill_tiles(
         if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        }
-        // A warpgroup holds 64 rows of queries, and a Hopper forward has one or two of them share its keys and values.
-        let two_warpgroups = is_hopper && !is_bwd && local_q == 128;
-        if local_q != 64 && !two_warpgroups {
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };

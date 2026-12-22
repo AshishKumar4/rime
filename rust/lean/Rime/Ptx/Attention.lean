@@ -124,7 +124,7 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
     (block_q = 64 ∨ block_q = 128) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
   (family ≠ .BlackwellTcgen05Tmem →
-    block_q = 64 ∧
+    (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false)) ∧
     (is_bwd = true → block_kv = 64 ∧ head_dim ≤ 128) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128))
 
@@ -500,7 +500,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
   p.gqa_ratio.val ≥ 1 ∧ req.num_q_heads.val % req.num_kv_heads.val = 0 ∧
   1 ≤ p.gqa_group_tile.val ∧
   1 ≤ p.stages.val ∧ p.stages.val ≤ 4 ∧
-  128 ≤ p.threads_per_block.val ∧ p.threads_per_block.val ≤ 256 ∧
+  128 ≤ p.threads_per_block.val ∧ p.threads_per_block.val ≤ 384 ∧
   p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   p.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ p.tmem_columns.val ≤ 512 ∧
@@ -1081,6 +1081,18 @@ private theorem derive_prefill_tmem_spec
             exact ⟨hr.1, hr.2.2.1, fun _ => ⟨hr.2.1, fun _ => by omega, (fun h => by cases h)⟩⟩
 
 @[step]
+private theorem warpgroups_hold_spec (is_hopper is_bwd : Bool) (rows : Std.U32) :
+    codegen.attention.plan.warpgroups_hold is_hopper is_bwd rows ⦃ r =>
+      r = true → rows.val = 64 ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ⦄ := by
+  unfold codegen.attention.plan.warpgroups_hold
+  by_cases h64 : rows = 64#u32
+  · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
+  · simp only [h64, ↓reduceIte]
+    by_cases h128 : rows = 128#u32
+    · simp only [h128, ↓reduceIte]
+      cases is_hopper <;> cases is_bwd <;> simp
+    · simp only [h128, ↓reduceIte, WP.spec_ok]; intro h; cases h
+
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q block_kv head_dim : Std.U32) (uses_cta_group_2 : Bool) :
@@ -1233,11 +1245,12 @@ private theorem validate_prefill_tiles_spec
       simp only [bind_ok, ↓reduceIte]
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases hq64 : (local_q != 64#u32)
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          have hq_eq : local_q.val = 64 := by
-            have hne : ¬ (local_q != 64#u32) = true := by simp [hq64]
-            simpa [bne_iff_ne] using hne
+        apply WP.spec_bind (warpgroups_hold_spec _ is_bwd local_q)
+        intro holds hholds
+        cases holds
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte]
+          have hq_ok := hholds rfl
           cases is_bwd
           · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
             by_cases hkv16 : block_kv < 16#u32
@@ -1257,7 +1270,10 @@ private theorem validate_prefill_tiles_spec
                   | Ok _ =>
                     have h256 : (256#u32 : U32).val = 256 := by decide
                     refine ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, by rw [h256] at hr; exact hr.2.1, hr.2.2,
-                      (fun h => nomatch h), fun _ => ⟨hq_eq, (fun h => by cases h), ?_⟩⟩
+                      (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_⟩⟩
+                    · rcases hq_ok with h | ⟨h, hh, hb⟩
+                      · exact Or.inl h
+                      · first | exact absurd hh (by decide) | exact Or.inr ⟨h, rfl, hb⟩
                     intro hnhop
                     first | (exact absurd rfl hnhop) | scalar_tac
           · simp only [↓reduceIte, bind_ok]
@@ -1272,10 +1288,12 @@ private theorem validate_prefill_tiles_spec
               | Ok _ =>
                 have h128 : (128#u32 : U32).val = 128 := by decide
                 have hhd128 : head_dim.val ≤ 128 := by rw [h128] at hr; exact hr.2.1
-                exact ⟨by omega, by omega, by omega, hr.1, by omega, hr.2.2,
-                  (fun h => nomatch h), fun _ => ⟨hq_eq, fun _ => ⟨hkv_eq, hhd128⟩, fun _ => by omega⟩⟩
+                refine ⟨by omega, by omega, by omega, hr.1, by omega, hr.2.2,
+                  (fun h => nomatch h), fun _ => ⟨?_, fun _ => ⟨hkv_eq, hhd128⟩, fun _ => by omega⟩⟩
+                rcases hq_ok with h | ⟨_, _, hb⟩
+                · exact Or.inl h
+                · exact absurd hb (by decide)
             · simp only [↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]
@@ -1552,7 +1570,7 @@ private theorem derive_prefill_resources_spec
       | .Ok res =>
         prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
           cfg.block_q.val cfg.block_kv.val cfg.head_dim.val cfg.block_kv.val cfg.stages.val ≤ res.smem_bytes.val ∧
-        128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 256 ∧
+        128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
         res.tmem_columns.val ≤ 512 ∧
         (cfg.family = .BlackwellTcgen05Tmem →
           32 ≤ res.tmem_columns.val ∧
@@ -1629,8 +1647,11 @@ private theorem derive_prefill_resources_spec
                 split
                 · simp only [WP.spec_ok]
                   exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
-                · simp only [WP.spec_ok]
-                  exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
+                · split
+                  · simp only [WP.spec_ok]
+                    exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
+                  · simp only [WP.spec_ok]
+                    exact ⟨hr1, by decide, by decide, hr2.2.1, hr2.2.2⟩
 
 private def PrefillCandOk
     (facts : codegen.legalize.NvidiaTargetFacts)
@@ -1640,7 +1661,7 @@ private def PrefillCandOk
   PrefillFamilyTilesOk facts.family is_bwd block_q.val block_kv.val head_dim.val ∧
   prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val block_kv.val stages.val ≤ res.smem_bytes.val ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
-  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 256 ∧
+  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
   (facts.family = .BlackwellTcgen05Tmem →
