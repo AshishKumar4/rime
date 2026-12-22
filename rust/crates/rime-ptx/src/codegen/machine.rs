@@ -2812,6 +2812,26 @@ impl<'a> Machine<'a> {
                 warp.observe(mask, |clock| raise(&mut clock.sync, comp, finished));
                 Ok(Next::Advance)
             }
+            PtxInst::CpAsyncMbarArrive { addr } => {
+                self.close_copies((c, w), pc, mask);
+                let comp = self.copy_comp(c, w);
+                let finished = self.ctas[c].warps[w].groups;
+                for lane in lanes(mask) {
+                    let place = (c, w, lane);
+                    let at = self.shared_addr(place, addr)?;
+                    let by = self.agent(c, w, lane, Proxy::Async);
+                    let index = self.visible_barrier(c, by, at)?;
+                    let event = self.phase_event(index);
+                    if let Some(ticket) = self.ctas[c].warps[w].copies_open[lane].take() {
+                        self.tickets[ticket as usize].copied = Some((comp, finished));
+                        self.tickets[ticket as usize].done.push(event);
+                    }
+                    let mut clock = self.release(c, w, 1 << lane);
+                    raise(&mut clock.sync, comp, finished);
+                    self.arrive(index, 1, 0, &clock)?;
+                }
+                Ok(Next::Advance)
+            }
             PtxInst::Tcgen05Fence { after_sync } => {
                 let warp = &mut self.ctas[c].warps[w];
                 if *after_sync {

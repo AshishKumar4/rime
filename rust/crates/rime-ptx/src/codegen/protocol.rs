@@ -481,9 +481,14 @@ impl Audit<'_> {
             let reached = self.run_long(i, SHORT_RUNS[1])?;
             // An extent that gives a tile no more steps gives the launch more tiles.
             if ctas > 1 && self.coverage.pipelines.longest_trip <= steps {
-                self.run_long(i, TILES_PER_CTA * ctas)?;
+                let is_int = dtype_of(self.abi, spec_of(self.abi, self.free[i].at))
+                    .is_some_and(is_integer);
+                let scale = if self.free[i].stated_tile().is_some() || is_int { 1 } else { 64 };
+                self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
-            if reached < REPEATED_PHASES && reached != phases {
+            if reached < REPEATED_PHASES
+                && (reached != phases || self.coverage.pipelines.longest_trip > steps)
+            {
                 growing.push((i, reached));
             }
         }

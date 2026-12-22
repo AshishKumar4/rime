@@ -2043,7 +2043,18 @@ fn plan_gemm_for_tma(
             } else {
                 0
             };
-            derive_blackwell_tmem_turns_with_scales(tile_n, sf_cols, facts.max_tmem_columns)?
+            let (raw_turns, raw_cols) =
+                derive_blackwell_tmem_turns_with_scales(tile_n, sf_cols, facts.max_tmem_columns)?;
+            // Non-persistent 1-tile-per-CTA grid kernels (without per-step scale drains) never
+            // execute a second tile in TMEM, so allocate 1 turn (zero idle TMEM columns).
+            if !effective_persistent
+                && !has_step_scales
+                && !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
+            {
+                (1, raw_cols / raw_turns)
+            } else {
+                (raw_turns, raw_cols)
+            }
         } else {
             (1, 0)
         };

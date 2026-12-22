@@ -686,7 +686,7 @@ fn build_gmm_hopper(
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
-    let full_arrivals = if a_uses_tma { 1u32 } else { 2u32 };
+    let full_arrivals = if a_uses_tma { 1u32 } else { 65u32 };
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
@@ -809,7 +809,6 @@ fn build_gmm_hopper(
     body.push("bra L_PG_LOOP;".into());
 
     if !a_uses_tma {
-        let prefetch = stages.saturating_sub(1);
         body.push("L_PROD_AUX:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
@@ -818,17 +817,12 @@ fn build_gmm_hopper(
         body.push("mov.u32 %r_gtile_base, 0;".into());
         body.push("mov.u32 %r_my_tile, %r_cx;".into());
         body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_astage, 0;".into());
         body.push("mov.u32 %r_epar, 0;".into());
         body.push("mov.u32 %r_total_k, 0;".into());
 
         body.push("L_AG_LOOP:".into());
         body.push("setp.ge.u32 %p_gdone, %r_g, %r_G;".into());
-        body.push(if prefetch > 0 {
-            "@%p_gdone bra L_AUX_DRAIN;".into()
-        } else {
-            "@%p_gdone bra L_PROD_EXIT;".into()
-        });
+        body.push("@%p_gdone bra L_PROD_EXIT;".into());
         body.push("mul.wide.u32 %rd_ep_off, %r_g, 4;".into());
         body.push("add.u64 %rd_ep_ptr, %rd_off, %rd_ep_off;".into());
         body.push("ld.global.u32 %r_gstart, [%rd_ep_ptr];".into());
@@ -862,7 +856,6 @@ fn build_gmm_hopper(
         body.push("@%p_kdone bra L_AT_NEXT;".into());
         body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {stages};"));
         body.push("@%p_pre bra L_AG_STAGE;".into());
-        body.push("@!%p_a0 bra L_AG_WBAR;".into());
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
         body.push("L_AG_SPIN_E:".into());
@@ -871,8 +864,6 @@ fn build_gmm_hopper(
                 .into(),
         );
         body.push("@!%p_wait bra L_AG_SPIN_E;".into());
-        body.push("L_AG_WBAR:".into());
-        body.push("bar.sync 2, 64;".into());
         body.push("fence.proxy.async.shared::cta;".into());
         body.push("L_AG_STAGE:".into());
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
@@ -897,29 +888,10 @@ fn build_gmm_hopper(
             true,
             "HGA",
         );
-        body.push("cp.async.commit_group;".into());
-        if prefetch > 0 {
-            body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {prefetch};"));
-            body.push("@%p_pre bra L_AK_ADV;".into());
-            body.push(format!("cp.async.wait_group {prefetch};"));
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push("bar.sync 2, 64;".into());
-            body.push("@!%p_a0 bra L_AK_ARRD;".into());
-            body.push("shl.b32 %r_boff, %r_astage, 3;".into());
-            body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-            body.push("L_AK_ARRD:".into());
-            body.push("add.u32 %r_astage, %r_astage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_astage, {stages};"));
-            body.push("@%p_wrap mov.u32 %r_astage, 0;".into());
-        } else {
-            body.push("cp.async.wait_group 0;".into());
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push("bar.sync 2, 64;".into());
-            body.push("@!%p_a0 bra L_AK_ADV;".into());
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_full_bars];".into());
-        }
-        body.push("L_AK_ADV:".into());
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
+        body.push("cp.async.mbarrier.arrive.shared::cta.b64 [%r_fbar];".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
@@ -938,28 +910,6 @@ fn build_gmm_hopper(
         body.push("L_AG_NEXT:".into());
         body.push("add.u32 %r_g, %r_g, 1;".into());
         body.push("bra L_AG_LOOP;".into());
-
-        if prefetch > 0 {
-            body.push("L_AUX_DRAIN:".into());
-            body.push(format!("min.u32 %r_rem, %r_total_k, {prefetch};"));
-            body.push("setp.eq.u32 %p_empty, %r_rem, 0;".into());
-            body.push("@%p_empty bra L_PROD_EXIT;".into());
-            body.push("cp.async.wait_group 0;".into());
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push("bar.sync 2, 64;".into());
-            body.push("@!%p_a0 bra L_PROD_EXIT;".into());
-            body.push("L_AD_LOOP:".into());
-            body.push("setp.eq.u32 %p_empty, %r_rem, 0;".into());
-            body.push("@%p_empty bra L_PROD_EXIT;".into());
-            body.push("shl.b32 %r_boff, %r_astage, 3;".into());
-            body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-            body.push("add.u32 %r_astage, %r_astage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_astage, {stages};"));
-            body.push("@%p_wrap mov.u32 %r_astage, 0;".into());
-            body.push("sub.u32 %r_rem, %r_rem, 1;".into());
-            body.push("bra L_AD_LOOP;".into());
-        }
     }
     body.push("L_PROD_EXIT:".into());
     body.push("ret;".into());
@@ -1581,9 +1531,6 @@ fn build_gmm_mma_sync(
                     );
                 }
             }
-            if !a_uses_tma || !w_uses_tma {
-                body.push("cp.async.commit_group;".into());
-            }
             if w_uses_tma {
                 body.push(format!("@!%p_t0 bra L_SKIP_GTMA_{itag};"));
                 body.push(format!(
@@ -2198,7 +2145,6 @@ fn build_gmm_weight_only_mxfp8(
             body.push("add.u32 %r_dst, %r_dst, %r_tid;".into());
             body.push("st.shared.u8 [%r_dst], %r_cvt;".into());
             body.push(format!("L_WMS_{itag}:"));
-            body.push("cp.async.commit_group;".into());
         },
         |body, _kidx, sbase| {
             for ks in 0..k_subtiles {

@@ -1543,7 +1543,6 @@ fn build_stage4_mma_sync(
                         &format!("MB_{itag}"),
                     );
                 }
-                body.push("cp.async.commit_group;".into());
             }
         },
         |body, kidx, sbase| {

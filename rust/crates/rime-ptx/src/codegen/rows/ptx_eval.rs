@@ -660,9 +660,15 @@ fn run_ptx_grid_3d_with_opts(
     let mut param_map: HashMap<String, u64> = HashMap::new();
     let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
     for (idx, (name, val)) in params.iter().enumerate() {
-        let (val, swizzle) = match val {
-            ParamVal::Swizzled(map, swizzle) => (map.as_ref(), *swizzle),
-            plain => (plain, TmaSwizzle::None),
+        let (val, explicit_swizzle) = match val {
+            ParamVal::Swizzled(map, swizzle) => (map.as_ref(), Some(*swizzle)),
+            plain => (plain, None),
+        };
+        let default_swizzle = |box_cols: u32, elem_bytes: u32| match box_cols * elem_bytes {
+            128 => TmaSwizzle::B128,
+            64 => TmaSwizzle::B64,
+            32 => TmaSwizzle::B32,
+            _ => TmaSwizzle::None,
         };
         let bits = match *val {
             ParamVal::Swizzled(..) => panic!("`{name}` is swizzled twice"),
@@ -678,6 +684,7 @@ fn run_ptx_grid_3d_with_opts(
                 elem_bytes,
             } => {
                 let handle = TMA_BASE + (idx as u64) * 64;
+                let swizzle = explicit_swizzle.unwrap_or_else(|| default_swizzle(box_cols, elem_bytes));
                 tma_maps.insert(
                     handle,
                     Tma2dDesc {
@@ -703,6 +710,7 @@ fn run_ptx_grid_3d_with_opts(
                 elem_bytes,
             } => {
                 let handle = TMA_BASE + (idx as u64) * 64;
+                let swizzle = explicit_swizzle.unwrap_or_else(|| default_swizzle(box_cols, elem_bytes));
                 tma_maps.insert(
                     handle,
                     Tma2dDesc {
@@ -1395,6 +1403,16 @@ fn exec_scalar(
                 .mbars
                 .get_mut(&addr)
                 .unwrap_or_else(|| panic!("arrive on uninitialized mbarrier {addr:#x}"));
+            assert!(mb.pending_arrivals > 0, "mbarrier arrival underflow at {addr:#x}");
+            mb.pending_arrivals -= 1;
+            mb.maybe_complete(smem);
+        }
+        _ if op.starts_with("cp.async.mbarrier.arrive.") => {
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let mb = astate
+                .mbars
+                .get_mut(&addr)
+                .unwrap_or_else(|| panic!("cp.async arrive on uninitialized mbarrier {addr:#x}"));
             assert!(mb.pending_arrivals > 0, "mbarrier arrival underflow at {addr:#x}");
             mb.pending_arrivals -= 1;
             mb.maybe_complete(smem);
