@@ -1481,7 +1481,7 @@ fn pick_prefill_for_stages(
         let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, req.requested_block_q, stages)?;
         return Ok((req.requested_block_q, bkv, res));
     }
-    // A forward has two warpgroups share keys and values where they fit: of 128 rows on Blackwell, of 64 on Hopper.
+    // A forward has two warpgroups share keys and values where they fit: 256 rows on Blackwell, 128 on Hopper.
     if is_bwd {
         let (bkv, res) = pick_prefill_kv(req, facts, true, 64, stages)?;
         return Ok((64, bkv, res));

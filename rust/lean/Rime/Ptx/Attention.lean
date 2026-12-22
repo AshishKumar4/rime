@@ -1099,9 +1099,7 @@ private theorem derive_prefill_tmem_spec
               have hc32 := hr.2.1
               have hle := hr.2.2.2
               refine ⟨hr.1, hr.2.2.1, ?_⟩
-              first
-                | exact fun _ => ⟨hc32, (fun h => by cases h), fun _ => by omega⟩
-                | exact ⟨hc32, (fun h => by cases h), by omega⟩
+              exact ⟨hc32, (fun h => by cases h), by omega⟩
     · simp only [↓reduceIte]
       have htail :
           (if block_kv ≥ head_dim then ok block_kv else ok head_dim) ⦃ t =>
