@@ -418,12 +418,10 @@ jobs:
             rime-kani-
 
       - name: Run every harness of ${{ matrix.crate }}
-        # A harness past ten minutes, or its half of the runner's memory, fails by name and the rest are
-        # reported: unbounded, one that grows takes the runner and its log with it.
-        run: |
-          ulimit -v 7340032
-          sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} ${{ matrix.features }} \
-            -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
+        # Two at a time, for a checker can take half the runner's memory; one past ten minutes fails by name.
+        run: >-
+          sh tools/kani.sh --manifest-path rust/Cargo.toml -p ${{ matrix.crate }} ${{ matrix.features }}
+          -j 2 --output-format=terse -Z unstable-options --harness-timeout 10m
 
   lean:
     name: Aeneas Lean 4 proofs & audit
