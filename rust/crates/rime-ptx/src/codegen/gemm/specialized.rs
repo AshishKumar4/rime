@@ -996,8 +996,8 @@ fn build_syrk_mma_sync(
             body.push("shl.b32 %r_lc, %r_l1, 4;".into());
             body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
             if swz_mask > 0 {
-                body.push(format!("and.b32 %r_swz_r, %r_lr, {swz_mask};"));
-                body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
+                body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
+                body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
                 body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
             }
             body.push("add.u32 %r_aaddr, %r_aaddr, %r_lc;".into());
@@ -1013,8 +1013,8 @@ fn build_syrk_mma_sync(
                 body.push("shl.b32 %r_lc, %r_l0, 4;".into());
                 body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
                 if swz_mask > 0 {
-                    body.push(format!("and.b32 %r_swz_r, %r_lr, {swz_mask};"));
-                    body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
+                    body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
+                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
                     body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
                 }
                 body.push("add.u32 %r_baddr, %r_baddr, %r_lc;".into());
@@ -2106,8 +2106,8 @@ fn build_chained_mma_sync(
             body.push("shl.b32 %r_lc, %r_l1, 4;".into());
             body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
             if swz_mask > 0 {
-                body.push(format!("and.b32 %r_swz_r, %r_lr, {swz_mask};"));
-                body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
+                body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
+                body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
                 body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
             }
             body.push("add.u32 %r_aaddr, %r_aaddr, %r_lc;".into());
@@ -2126,8 +2126,8 @@ fn build_chained_mma_sync(
                     body.push("shl.b32 %r_lc, %r_l0, 4;".into());
                     body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
                     if swz_mask > 0 {
-                        body.push(format!("and.b32 %r_swz_r, %r_lr, {swz_mask};"));
-                        body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
+                        body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
+                        body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
                         body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
                     }
                     body.push("add.u32 %r_baddr, %r_baddr, %r_lc;".into());
@@ -3261,8 +3261,8 @@ fn build_batched_mma_sync(
             body.push("shl.b32 %r_lc, %r_l1, 4;".into());
             body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
             if swz_mask > 0 {
-                body.push(format!("and.b32 %r_swz_r, %r_lr, {swz_mask};"));
-                body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
+                body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
+                body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
                 body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
             }
             body.push("add.u32 %r_aaddr, %r_aaddr, %r_lc;".into());
@@ -3278,8 +3278,8 @@ fn build_batched_mma_sync(
                 body.push("shl.b32 %r_lc, %r_l0, 4;".into());
                 body.push(format!("add.u32 %r_lc, %r_lc, {col_in_atom};"));
                 if swz_mask > 0 {
-                    body.push(format!("and.b32 %r_swz_r, %r_lr, {swz_mask};"));
-                    body.push("shl.b32 %r_swz_r, %r_swz_r, 4;".into());
+                    body.push("shl.b32 %r_swz_r, %r_lr, 4;".into());
+                    body.push(format!("and.b32 %r_swz_r, %r_swz_r, {swz_mask};"));
                     body.push("xor.b32 %r_lc, %r_lc, %r_swz_r;".into());
                 }
                 body.push("add.u32 %r_baddr, %r_baddr, %r_lc;".into());
@@ -3414,7 +3414,7 @@ mod tests {
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::rows::ptx_eval::{
         ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, f32_to_e4m3fn_satfinite,
-        read_f32s, run_ptx_grid,
+        read_f32s, run_ptx_grid, run_ptx_grid_3d,
     };
 
     fn decode_ue4m3(byte: u8) -> f64 {
@@ -3638,7 +3638,22 @@ mod tests {
 
     #[test]
     fn behavioral_witness_syrk_chained_qkv_and_batched_gemm() {
-        // 1. SYRK `C[64,64] = A[64,64] @ A^T + C_in` on sm_80 (mma.sync) and sm_100a (tcgen05 + single TMA).
+        // `cp.async` with `ldmatrix`, TMA with `tcgen05`, and TMA with `ldmatrix`, which reads swizzled tiles.
+        let targets = [TargetSm::Sm80, TargetSm::Sm100a, TargetSm::Sm120a];
+        // Matrix `buf` of `[batches, rows, cols]` through the tensor map parameter `arg` of `gk` expects.
+        let tensor_map = |gk: &GeneratedKernel, arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
+            let tma = &gk.formal_abi.tma_expectations[arg];
+            let (box_cols, box_rows) = (tma.box_dim[0], tma.box_dim[1]);
+            let (rows, cols, elem_bytes) = (rows as u32, cols as u32, 2);
+            let map = if tma.rank == 3 {
+                ParamVal::Tma3d { buf, batches: batches as u32, rows, cols, box_rows, box_cols, elem_bytes }
+            } else {
+                ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes }
+            };
+            if gk.ptx_text.contains("ldmatrix") { ParamVal::Swizzled(Box::new(map), tma.swizzle) } else { map }
+        };
+
+        // 1. SYRK `C[64,64] = A[64,64] @ A^T + C_in`.
         let (m, k) = (64usize, 64usize);
         let a_f32: Vec<f32> = (0..m * k)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 7) % 17) as f32 - 8.0) * 0.125)))
@@ -3653,7 +3668,7 @@ mod tests {
             }
         }
         let c_in_bytes: Vec<u8> = c_in_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-        for target_sm in [TargetSm::Sm80, TargetSm::Sm100a] {
+        for target_sm in targets {
             let gk = emit_syrk_ptx(SyrkSpec {
                 target_sm,
                 dtype: MmaDType::Bf16,
@@ -3666,9 +3681,8 @@ mod tests {
             })
             .unwrap();
             let params = if gk.uses_tma {
-                let tma_a = &gk.formal_abi.tma_expectations[0];
                 vec![
-                    ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: tma_a.box_dim[1], box_cols: tma_a.box_dim[0], elem_bytes: 2 }),
+                    ("tmap_a", tensor_map(&gk, 0, 0, [1, m, k])),
                     ("p_acc_in", ParamVal::Buf(1)),
                     ("p_out", ParamVal::Buf(2)),
                     ("p_m", ParamVal::U32(m as u32)),
@@ -3708,7 +3722,7 @@ mod tests {
             }
         }
 
-        // 2. Chained QKV GEMM (`N_q=64, N_k=32, N_v=32, M=64, K=64`, has_bias=true) on sm_80 & sm_100a.
+        // 2. Chained QKV GEMM (`N_q=64, N_k=32, N_v=32, M=64, K=64`, has_bias=true).
         let (nq, nk, nv) = (64usize, 32usize, 32usize);
         let mk_mat = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {
             (0..rows * cols)
@@ -3722,7 +3736,7 @@ mod tests {
         let bk: Vec<f32> = (0..nk).map(|i| (i as f32) * 0.03 + 0.25).collect();
         let bv: Vec<f32> = (0..nv).map(|i| -(i as f32) * 0.04 + 0.5).collect();
         let to_f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        for target_sm in [TargetSm::Sm80, TargetSm::Sm100a] {
+        for target_sm in targets {
             let gk = emit_chained_gemm_ptx(ChainedGemmSpec {
                 target_sm,
                 dtype: MmaDType::Bf16,
@@ -3736,15 +3750,11 @@ mod tests {
             })
             .unwrap();
             let params = if gk.uses_tma {
-                let tx = &gk.formal_abi.tma_expectations[0];
-                let tw0 = &gk.formal_abi.tma_expectations[1];
-                let tw1 = &gk.formal_abi.tma_expectations[2];
-                let tw2 = &gk.formal_abi.tma_expectations[3];
                 vec![
-                    ("tmap_x", ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: tx.box_dim[1], box_cols: tx.box_dim[0], elem_bytes: 2 }),
-                    ("tmap_w0", ParamVal::Tma2d { buf: 1, rows: nq as u32, cols: k as u32, box_rows: tw0.box_dim[1], box_cols: tw0.box_dim[0], elem_bytes: 2 }),
-                    ("tmap_w1", ParamVal::Tma2d { buf: 2, rows: nk as u32, cols: k as u32, box_rows: tw1.box_dim[1], box_cols: tw1.box_dim[0], elem_bytes: 2 }),
-                    ("tmap_w2", ParamVal::Tma2d { buf: 3, rows: nv as u32, cols: k as u32, box_rows: tw2.box_dim[1], box_cols: tw2.box_dim[0], elem_bytes: 2 }),
+                    ("tmap_x", tensor_map(&gk, 0, 0, [1, m, k])),
+                    ("tmap_w0", tensor_map(&gk, 1, 1, [1, nq, k])),
+                    ("tmap_w1", tensor_map(&gk, 2, 2, [1, nk, k])),
+                    ("tmap_w2", tensor_map(&gk, 3, 3, [1, nv, k])),
                     ("p_bias0", ParamVal::Buf(4)),
                     ("p_bias1", ParamVal::Buf(5)),
                     ("p_bias2", ParamVal::Buf(6)),
@@ -3817,37 +3827,36 @@ mod tests {
             }
         }
 
-        // 3. 3D Batched GEMM (`B=2, M=64, N=64, K=64`, Bias + accumulate) on sm_80.
+        // 3. 3D Batched GEMM (`B=2, M=64, N=64, K=64`, Bias + accumulate).
         let batch = 2usize;
         let ba = mk_mat(batch * m, k, 5);
         let bb = mk_mat(batch * m, k, 8);
         let bbias: Vec<f32> = (0..batch * m).map(|i| (i as f32) * 0.02 - 0.5).collect();
         let bacc: Vec<f32> = (0..batch * m * m).map(|i| ((i % 7) as f32) * 0.1).collect();
-        let bgk = emit_batched_gemm_ptx(BatchedGemmSpec {
-            target_sm: TargetSm::Sm80,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Bias,
-            batch: batch as u32,
-            m: m as u32,
-            n: m as u32,
-            k: k as u32,
-            accumulate: true,
-            uses_pdl: false,
-            accurate: false,
-        })
-        .unwrap();
-        let mut out_buf = vec![0u8; batch * m * m * 4];
-        // Note: `run_ptx_grid` simulates 2D grids; exercise batch=0 and verify batch=1 PTX uses `%ctaid.z`.
-        assert!(bgk.ptx_text.contains("mov.u32 %r_b, %ctaid.z;"));
-        let res_b = run_ptx_grid(
-            &bgk.ptx_text,
-            [1, 1],
-            128,
-            bgk.smem_bytes,
-            &[
-                ("p_a", ParamVal::Buf(0)),
-                ("p_b", ParamVal::Buf(1)),
+        for target_sm in targets {
+            let gk = emit_batched_gemm_ptx(BatchedGemmSpec {
+                target_sm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Bias,
+                batch: batch as u32,
+                m: m as u32,
+                n: m as u32,
+                k: k as u32,
+                accumulate: true,
+                uses_pdl: false,
+                accurate: false,
+            })
+            .unwrap();
+            let mut params = if gk.uses_tma {
+                vec![
+                    ("tmap_a", tensor_map(&gk, 0, 0, [batch, m, k])),
+                    ("tmap_b", tensor_map(&gk, 1, 1, [batch, m, k])),
+                ]
+            } else {
+                vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
+            };
+            params.extend([
                 ("p_bias", ParamVal::Buf(2)),
                 ("p_acc_in", ParamVal::Buf(3)),
                 ("p_out", ParamVal::Buf(4)),
@@ -3855,32 +3864,39 @@ mod tests {
                 ("p_m", ParamVal::U32(m as u32)),
                 ("p_n", ParamVal::U32(m as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
-            ],
-            vec![
+            ]);
+            let buffers = vec![
                 bf16_bytes(&ba),
                 bf16_bytes(&bb),
                 to_f32_bytes(&bbias),
                 to_f32_bytes(&bacc),
-                std::mem::take(&mut out_buf),
-            ],
-        );
-        let got_b0 = read_f32s(&res_b.buffers[4]);
-        for r in 0..m {
-            for c in 0..m {
-                let mut exp = (bbias[c] + bacc[r * m + c]) as f64;
-                for kk in 0..k {
-                    exp += (ba[r * k + kk] as f64) * (bb[c * k + kk] as f64);
+                vec![0u8; batch * m * m * 4],
+            ];
+            let grid = [1, 1, batch as u32];
+            let res = run_ptx_grid_3d(&gk.ptx_text, grid, 128, gk.smem_bytes, &params, buffers);
+            let got = read_f32s(&res.buffers[4]);
+            for b in 0..batch {
+                for r in 0..m {
+                    for c in 0..m {
+                        let at = (b * m + r) * m + c;
+                        let mut exp = (bbias[b * m + c] + bacc[at]) as f64;
+                        for kk in 0..k {
+                            let (row, col) = ((b * m + r) * k, (b * m + c) * k);
+                            exp += (ba[row + kk] as f64) * (bb[col + kk] as f64);
+                        }
+                        assert!(
+                            (got[at] as f64 - exp).abs() < 1e-3,
+                            "{target_sm} BatchedGemm mismatch at ({b},{r},{c}): got {} vs {exp}",
+                            got[at]
+                        );
+                    }
                 }
-                assert!(
-                    (got_b0[r * m + c] as f64 - exp).abs() < 1e-3,
-                    "BatchedGemm b=0 mismatch at ({r},{c}): got {} vs {exp}",
-                    got_b0[r * m + c]
-                );
             }
         }
     }
 
     #[test]
+
     fn witness_grouped_gmm_and_tgmm_blackwell_2cta_cluster_multicast() {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let gmm_req = GemmPlanRequest {

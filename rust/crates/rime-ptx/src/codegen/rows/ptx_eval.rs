@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::codegen::tma::TmaSwizzle;
+
 const SMEM_BASE: u32 = 0x1000_0000;
 const GMEM_STRIDE: u64 = 0x0100_0000;
 const GMEM_BASE: u64 = 0x2000_0000;
@@ -168,6 +170,9 @@ pub enum ParamVal {
         box_cols: u32,
         elem_bytes: u32,
     },
+    /// A tensor map whose tiles arrive swizzled, for kernels that read them with `ldmatrix`. The tensor cores
+    /// here read plain tiles whatever their descriptors say.
+    Swizzled(Box<ParamVal>, TmaSwizzle),
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -238,6 +243,7 @@ struct Tma2dDesc {
     box_rows: u32,
     box_cols: u32,
     elem_bytes: u32,
+    swizzle: TmaSwizzle,
 }
 
 #[derive(Debug, Default)]
@@ -654,7 +660,12 @@ fn run_ptx_grid_3d_with_opts(
     let mut param_map: HashMap<String, u64> = HashMap::new();
     let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
     for (idx, (name, val)) in params.iter().enumerate() {
+        let (val, swizzle) = match val {
+            ParamVal::Swizzled(map, swizzle) => (map.as_ref(), *swizzle),
+            plain => (plain, TmaSwizzle::None),
+        };
         let bits = match *val {
+            ParamVal::Swizzled(..) => panic!("`{name}` is swizzled twice"),
             ParamVal::Buf(b) => gmem.addr_of(b),
             ParamVal::U32(v) => v as u64,
             ParamVal::F32(v) => v.to_bits() as u64,
@@ -677,6 +688,7 @@ fn run_ptx_grid_3d_with_opts(
                         box_rows,
                         box_cols,
                         elem_bytes,
+                        swizzle,
                     },
                 );
                 handle
@@ -701,6 +713,7 @@ fn run_ptx_grid_3d_with_opts(
                         box_rows,
                         box_cols,
                         elem_bytes,
+                        swizzle,
                     },
                 );
                 handle
@@ -1240,6 +1253,19 @@ fn run_ptx_grid_3d_with_opts(
     }
 }
 
+/// `tile` as a tensor map with `swizzle` stores it: the row of each 8 selects how the 16-byte columns are
+/// exchanged.
+fn swizzled(tile: Vec<u8>, swizzle: TmaSwizzle) -> Vec<u8> {
+    let Some(width) = swizzle.max_inner_box_bytes() else { return tile };
+    let mut stored = vec![0; tile.len()];
+    for (i, column) in tile.chunks(16).enumerate() {
+        let at = i * 16;
+        let to = at ^ ((at >> 3) & (width as usize - 16));
+        stored[to..to + 16].copy_from_slice(column);
+    }
+    stored
+}
+
 /// Decodes a `rows × 16` FP16/BF16 MMA operand tile from SMEM using either PTX ISA
 /// `SwizzleMode::None` core-matrix `(LBO, SBO)` addressing (for `cp.async.cg` non-TMA kernels)
 /// or flat row-major layout (for TMA-staged tiles).
@@ -1401,7 +1427,7 @@ fn exec_scalar(
                     }
                 }
             }
-            smem.write(tid, dst, &tile);
+            smem.write(tid, dst, &swizzled(tile, desc.swizzle));
             let mb = astate
                 .mbars
                 .get_mut(&bar)
