@@ -96,6 +96,10 @@ pub fn certify_kernel<P>(
     kernel: PtxKernel,
     mut formal_abi: FormalKernelAbi,
 ) -> Result<GeneratedKernel, EmitError<P>> {
+    // As much as any instruction moves, until the audit says what is enough.
+    let anywhere = |buffers: usize| vec![16; buffers];
+    formal_abi.starts =
+        BufferStarts { args: anywhere(formal_abi.arg_specs.len()), rets: anywhere(formal_abi.ret_specs.len()) };
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
     let module = PtxModule {
@@ -106,10 +110,6 @@ pub fn certify_kernel<P>(
     let ptx_text = module.emit_text().map_err(EmitError::<P>::Internal)?;
     formal_abi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
-    // As much as any instruction moves, until the audit says what is enough.
-    let anywhere = |buffers: usize| vec![16; buffers];
-    formal_abi.starts =
-        BufferStarts { args: anywhere(formal_abi.arg_specs.len()), rets: anywhere(formal_abi.ret_specs.len()) };
     let Audited { defects: known_defects, starts } =
         audit_once(&module.kernels[0], &formal_abi, facts).map_err(EmitError::<P>::Internal)?;
     formal_abi.starts = starts;
