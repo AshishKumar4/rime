@@ -48,7 +48,7 @@ use crate::codegen::gemm::staging::{
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
+    PtxRegDecl, PtxType, SwizzleMode, core_matrix_lbo_sbo, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -627,7 +627,8 @@ fn build_gmm_hopper(
         k_minor_desc(tile_n)
     };
     let desc_a = if a_copied {
-        encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None)
+        let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
+        encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None)
     } else {
         k_minor_desc(tile_m)
     };
@@ -2933,7 +2934,8 @@ fn build_tgmm_hopper(
         _ => 1u32,
     };
     let out_eb = req.output_dtype.element_bytes();
-    let desc_core = encode_smem_matrix_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None);
+    let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
+    let desc_core = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None);
     let wk = req.dtype.wgmma_k();
     let k_subtiles = (tile_k / wk).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);

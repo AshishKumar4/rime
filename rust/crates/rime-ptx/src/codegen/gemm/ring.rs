@@ -40,7 +40,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::staging::{SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
-    emit_tcgen05_local_row_map, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
+    core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
     encode_tcgen05_idesc_scaled, encode_tcgen05_smem_desc, swizzle_lbo_sbo,
     swizzle_mn_major_lbo_sbo,
 };
@@ -1073,7 +1073,8 @@ fn build_ws_tcgen05_kernel(
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
     };
     let desc_a_template = if a_copied {
-        encode_tcgen05_smem_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None)
+        let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
     } else {
         k_minor_desc(local_m)
     };
@@ -2641,7 +2642,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let desc_tile = if uses_tma {
         encode_tcgen05_smem_desc(0, lbo_tma, sbo_tma, 0, plan.swizzle)
     } else {
-        encode_tcgen05_smem_desc(0, 128, 8 * row_bytes, 0, SwizzleMode::None)
+        let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
     };
     let desc_sf_template = encode_tcgen05_smem_desc(0, 128, 128, 0, SwizzleMode::None);
     let k_unit = req.dtype.tcgen05_k();
