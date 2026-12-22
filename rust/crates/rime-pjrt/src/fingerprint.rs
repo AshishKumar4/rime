@@ -7,7 +7,7 @@ use rime_canon::framing::DigestWriter;
 
 use crate::compile::Target;
 use crate::options::Options;
-use crate::program::{Composite, Literal, Op, Program, Setting, Shape, Value};
+use crate::program::{Composite, Gather, Literal, Op, Program, Setting, Shape, Value};
 
 /// Writes a program down with its bodies and values numbered in the order `main` comes to them. Constants are
 /// numbered by what they are, wherever and however often they are defined, and values that are others by another name
@@ -24,7 +24,7 @@ struct Writer<'p> {
 }
 
 pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target) -> [u8; 32] {
-    let mut out = DigestWriter::new(b"rime.pjrt.program.v1");
+    let mut out = DigestWriter::new(b"rime.pjrt.program.v2");
     out.write_str(env!("CARGO_PKG_VERSION"));
     out.write_u32(options.replicas);
     out.write_u32(options.partitions);
@@ -46,7 +46,9 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_u64(main.params.len() as u64);
     for param in &main.params {
         out.write_u64(param.alias.map_or(0, |result| result as u64 + 1));
+        out.write_str(&format!("{:?}", param.sharding));
     }
+    out.write_str(&format!("{:?}", main.results));
     let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
     let mut writer = Writer {
         program,
@@ -156,6 +158,14 @@ impl Writer<'_> {
             Op::DynamicSlice => self.out.write_str("dynamic slice"),
             Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),
             Op::Same => self.out.write_str("same"),
+            Op::PartitionId => self.out.write_str("partition id"),
+            // What these hold has no names of values or functions in it. Those of meshes are part of what they say.
+            Op::Constrain(sharding) => self.out.write_str(&format!("constrain {sharding:?}")),
+            Op::Exchange(exchange) => self.out.write_str(&format!("{exchange:?}")),
+            Op::Manual { body, inputs, outputs } => {
+                self.out.write_str(&format!("manual {inputs:?} {outputs:?}"));
+                self.inner(*body);
+            }
             Op::Broadcast { dims: to } => {
                 self.out.write_str("broadcast");
                 self.numbers(dims(to).into_iter());
@@ -181,6 +191,13 @@ impl Writer<'_> {
                 self.out.write_str("pad");
                 self.numbers(low.iter().map(|low| *low as u64));
                 self.numbers(interior.iter().copied());
+            }
+            Op::Gather(Gather { from, starts }) => {
+                let place = |dim: Option<usize>| dim.map_or(u64::MAX, |dim| dim as u64);
+                self.out.write_str("gather");
+                let parts = from.iter().flat_map(|along| [place(along.start), place(along.at), along.size]);
+                self.numbers(parts.collect::<Vec<_>>().into_iter());
+                self.numbers(starts.iter().map(|dim| place(*dim)));
             }
             Op::Dot(dot) => {
                 self.out.write_str("dot");

@@ -990,7 +990,11 @@ impl<'t, 'm> Parser<'t, 'm> {
         let mut flat = Vec::with_capacity(attrs.len());
         for (name, attr) in attrs {
             match &self.module.attrs[attr] {
-                Attr::Dict(fields) if name.ends_with("_dimension_numbers") => flat.extend(fields.iter().cloned()),
+                Attr::Dict(fields) if name == "channel_handle" => {
+                    let handle = fields.iter().find(|(field, _)| field == "handle");
+                    flat.extend(handle.map(|(_, handle)| ("channel_id".into(), *handle)));
+                }
+                Attr::Dict(fields) if name.ends_with("dimension_numbers") => flat.extend(fields.iter().cloned()),
                 _ => flat.push((name, attr)),
             }
         }

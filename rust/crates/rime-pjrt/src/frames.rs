@@ -10,9 +10,11 @@ use std::sync::Arc;
 use rime_xla::loops::Loops;
 
 use crate::Error;
+use crate::exchange::{Exchange, Kind, reduced_as};
 use crate::kernel::{Found, Kernel};
 use crate::number::{Element, Number};
 use crate::program::{Binary, Compare, Composite, Literal, Node, Op, Program, Shape, Value};
+use crate::sharding::Split;
 
 /// Work in order, done once or in each turn of a loop.
 #[derive(Clone, Debug, Default)]
@@ -36,6 +38,9 @@ pub(crate) enum Doing {
     Node(Node),
     Kernel(Arc<Kernel>),
     Loops(Box<Loops>),
+    /// Each of what it writes is what this device gets of what it reads at that place. All of a tensor is one row of
+    /// elements here: parts of or for other devices lie one after the other.
+    Exchange(Exchange),
     /// Turns that each make of the state, which is what it writes, the next. It reads what the state starts as, then
     /// what its frames use of the values around them.
     Loop { turns: Turns, body: Frame },
@@ -52,44 +57,107 @@ pub(crate) enum Turns {
 }
 
 impl Work {
+    /// An operation that has no bodies.
+    fn of(node: Node) -> Self {
+        Self { reads: node.operands.clone(), writes: node.results.clone(), doing: Doing::Node(node) }
+    }
+
     /// Each of what it writes that takes the memory of something it reads.
     pub(crate) fn updates(&self) -> Vec<(usize, usize)> {
         match &self.doing {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
-            Doing::Node(_) | Doing::Choose { .. } => Vec::new(),
+            Doing::Node(_) | Doing::Exchange(_) | Doing::Choose { .. } => Vec::new(),
         }
     }
 
-    fn constant(&self) -> Option<&Literal> {
+    fn constant(&self) -> Option<Constant> {
         match &self.doing {
-            Doing::Node(Node { op: Op::Constant(literal), .. }) => Some(literal),
+            Doing::Node(Node { op: Op::Constant(literal), .. }) => Some(Constant::Literal(literal.clone())),
+            Doing::Node(Node { op: Op::PartitionId, .. }) => Some(Constant::Device),
             _ => None,
         }
     }
 }
 
-/// `program`'s `main` for `device`, or by the definition of each operation where there is none. What no kernel could
-/// be found for, and why, is added to `without`.
+/// What a tensor holds before any step.
+#[derive(Clone, Debug)]
+pub enum Constant {
+    Literal(Literal),
+    /// The number of the device, among those that run the program together.
+    Device,
+}
+
+/// What one device does of a program, and which part it has of each argument and result, where that is not all.
+pub(crate) struct Whole {
+    pub(crate) main: Frame,
+    pub(crate) inputs: Vec<Option<Split>>,
+    pub(crate) outputs: Vec<Option<Split>>,
+}
+
+/// `program`'s `main` for `device`, or by the definition of each operation where there is none. `without` gets what no
+/// kernel could be found for, and why, and `refused` what cannot be done over several devices.
 pub(crate) fn frames(
     program: &mut Program,
     device: Option<&rime_xla::wire::DeviceTarget>,
     without: &mut BTreeSet<String>,
-) -> Result<Frame, Error> {
-    let main = program.functions[program.main].body;
-    let mut writer = Writer { program, device, without, same: HashMap::new(), fixed: HashMap::new() };
-    writer.frame(main, None)
+    refused: &mut BTreeSet<String>,
+) -> Result<Whole, Error> {
+    let main = program.main().clone();
+    let args = program.bodies[main.body].args.clone();
+    let mut writer = Writer {
+        inside: program.partitions == 1,
+        program,
+        device,
+        without,
+        refused,
+        same: HashMap::new(),
+        fixed: HashMap::new(),
+        split: HashMap::new(),
+        open: BTreeSet::new(),
+    };
+    for (arg, param) in args.iter().zip(&main.params) {
+        match &param.sharding {
+            Some(sharding) => {
+                if let Some(split) = sharding.split(writer.program.partitions)? {
+                    writer.program.values[*arg] = sharding.part(&writer.program.values[*arg])?;
+                    writer.split.insert(*arg, split);
+                }
+            }
+            None => {
+                writer.open.insert(*arg);
+            }
+        }
+    }
+    let mut frame = writer.frame(main.body, None)?;
+    for (result, sharding) in frame.results.iter_mut().zip(&main.results) {
+        if let Some(sharding) = sharding {
+            let split = sharding.split(writer.program.partitions)?;
+            *result = writer.as_split(*result, split, &mut frame.work);
+        }
+    }
+    frame.drop_unused();
+    let split = |values: &[Value]| values.iter().map(|value| writer.split.get(value).cloned()).collect();
+    let (inputs, outputs) = (split(&frame.args), split(&frame.results));
+    Ok(Whole { main: frame, inputs, outputs })
 }
 
 struct Writer<'p> {
     program: &'p mut Program,
     device: Option<&'p rime_xla::wire::DeviceTarget>,
     without: &'p mut BTreeSet<String>,
+    refused: &'p mut BTreeSet<String>,
     /// Values that are others by another name: what a call returns.
     same: HashMap<Value, Value>,
     /// Integers that are the same in every run.
     fixed: HashMap<Value, i128>,
+    /// Whether what is being written out is for one device. Around that, values are of all devices: each has all of
+    /// them, but for those that are `split`, which are the device's own parts.
+    inside: bool,
+    split: HashMap<Value, Split>,
+    /// Arguments that nobody has said how to split, or used, yet.
+    open: BTreeSet<Value>,
 }
 
 /// Operations of one function still to be written out, with what its values are called outside.
@@ -98,6 +166,8 @@ struct Open {
     names: HashMap<Value, Value>,
     /// The function's results, and the values they become.
     results: Vec<(Value, Value)>,
+    /// How those are split, where this is what each device does by itself.
+    splits: Option<Vec<Option<Split>>>,
 }
 
 impl Writer<'_> {
@@ -123,7 +193,7 @@ impl Writer<'_> {
             names.insert(*arg, new);
             *arg = new;
         }
-        let mut open = vec![Open { nodes: body.nodes.into_iter(), names, results: Vec::new() }];
+        let mut open = vec![Open { nodes: body.nodes.into_iter(), names, results: Vec::new(), splits: None }];
         let mut work = Vec::new();
         let results = loop {
             let deepest = open.len() == 1;
@@ -140,10 +210,22 @@ impl Writer<'_> {
                     break body.results.iter().map(|value| outside(&around.names, value)).collect();
                 }
                 let results: Vec<(Value, Value)> = std::mem::take(&mut around.results);
-                let results: Vec<_> =
+                let results: Vec<(Value, Value)> =
                     results.into_iter().map(|(inside, to)| (to, outside(&around.names, &inside))).collect();
-                self.same.extend(results);
-                open.pop();
+                let splits = open.pop().and_then(|ended| ended.splits);
+                let Some(splits) = splits else {
+                    self.same.extend(results);
+                    continue;
+                };
+                self.inside = false;
+                for ((to, value), split) in results.into_iter().zip(splits) {
+                    // One value may be split in several ways, by what each stands for.
+                    let part = self.another(value);
+                    let node = Node { op: Op::Reshape, operands: vec![value], results: vec![part], captures: Vec::new() };
+                    work.push(Work::of(node));
+                    self.same.insert(to, part);
+                    self.split.extend(split.map(|split| (part, split)));
+                }
                 continue;
             };
             let captured: Vec<Value> = node.captures.iter().map(|value| outside(&around.names, value)).collect();
@@ -154,7 +236,30 @@ impl Writer<'_> {
                 around.names.insert(*value, new);
                 *value = new;
             }
-            if let Some(device) = self.device {
+            // Calls are written out, and the rest of these say themselves how their operands are split.
+            let is_open = matches!(node.op, Op::Call { .. } | Op::Composite(_));
+            let mut kernels = self.device;
+            if !self.inside {
+                let is_split = node.operands.iter().chain(&captured).any(|value| self.split.contains_key(value));
+                if is_split {
+                    kernels = None;
+                }
+                if !is_open && !matches!(node.op, Op::Same | Op::Constrain(_) | Op::Manual { .. }) {
+                    for value in node.operands.iter().chain(&captured) {
+                        self.open.remove(value);
+                    }
+                    let exchanges = |op: &Op| matches!(op, Op::Exchange(_));
+                    if is_split || exchanges(&node.op) || within(self.program, &node, &exchanges) {
+                        let name = name_of(self.program, &node);
+                        self.refused.insert(format!("{name}, outside `shard_map`, of what is split over devices"));
+                    }
+                }
+            }
+            if !is_open && within(self.program, &node, &|op| matches!(op, Op::Manual { .. })) {
+                self.refused.insert("`shard_map` inside a loop, a branch or another `shard_map`".into());
+                continue;
+            }
+            if let Some(device) = kernels {
                 match Kernel::for_node(self.program, &node, device)? {
                     Found::Kernel(kernel) => {
                         let Node { operands: reads, results: writes, .. } = node;
@@ -170,14 +275,41 @@ impl Writer<'_> {
                     let body = self.program.body_of(function).clone();
                     let names = body.args.iter().copied().zip(node.operands).collect();
                     let results = body.results.into_iter().zip(node.results).collect();
-                    open.push(Open { nodes: body.nodes.into_iter(), names, results });
+                    open.push(Open { nodes: body.nodes.into_iter(), names, results, splits: None });
                 }
                 Op::Same => self.same.extend(node.results.into_iter().zip(node.operands)),
+                Op::Constrain(sharding) => {
+                    let mut value = node.operands[0];
+                    if !self.inside {
+                        value = self.as_split(value, sharding.split(self.program.partitions)?, &mut work);
+                    }
+                    self.same.insert(node.results[0], value);
+                }
+                Op::Manual { body, inputs, outputs } => {
+                    let devices = self.program.partitions;
+                    let mut names = HashMap::new();
+                    let args = self.program.bodies[body].args.clone();
+                    for ((arg, value), sharding) in args.into_iter().zip(node.operands).zip(inputs) {
+                        names.insert(arg, self.as_split(value, sharding.split(devices)?, &mut work));
+                    }
+                    let splits = outputs.iter().map(|sharding| sharding.split(devices));
+                    let splits: Vec<Option<Split>> = splits.collect::<Result<_, _>>()?;
+                    let body = self.program.bodies[body].clone();
+                    let results = body.results.into_iter().zip(node.results).collect();
+                    let splits = (!self.inside).then_some(splits);
+                    self.inside = true;
+                    open.push(Open { nodes: body.nodes.into_iter(), names, results, splits });
+                }
+                Op::Exchange(what) if self.device.is_some() => {
+                    self.exchange(&what, &node.operands, node.results, &mut work);
+                }
                 Op::While { condition, body } if self.device.is_some() => {
+                    let whole = Node { op: Op::While { condition, body }, ..Node::default() };
                     let around: HashMap<Value, Value> = node.captures.iter().copied().zip(captured.clone()).collect();
                     let condition = self.frame(condition, Some(around.clone()))?;
                     let body = self.frame(body, Some(around))?;
-                    let turns = self.turns(condition, &body, &node.operands);
+                    let shared = self.shares(&whole);
+                    let turns = self.turns(condition, &body, &node.operands, shared);
                     if matches!(turns, Turns::Count(0)) {
                         self.same.extend(node.results.into_iter().zip(node.operands));
                         continue;
@@ -186,15 +318,24 @@ impl Writer<'_> {
                     work.push(Work { reads, writes: node.results, doing: Doing::Loop { turns, body } });
                 }
                 Op::Case { bodies } if self.device.is_some() => {
+                    let whole = Node { op: Op::Case { bodies: bodies.clone() }, ..Node::default() };
+                    let shared = self.shares(&whole);
                     let around: HashMap<Value, Value> = node.captures.iter().copied().zip(captured.clone()).collect();
-                    let (flags, mut decide) = self.flags(node.operands[0], bodies.len());
+                    let (mut flags, mut decide) = self.flags(node.operands[0], bodies.len());
+                    if shared {
+                        flags.iter_mut().for_each(|flag| *flag = self.agreed(*flag, &mut decide));
+                    }
                     work.append(&mut decide);
                     let mut frames = Vec::with_capacity(bodies.len());
                     for body in bodies {
                         let mut frame = self.frame(body, Some(around.clone()))?;
                         let over = self.constant(Element::U32, 0);
-                        frame.results.push(over.writes[0]);
+                        let mut flag = over.writes[0];
                         frame.work.push(over);
+                        if shared {
+                            flag = self.agreed(flag, &mut frame.work);
+                        }
+                        frame.results.push(flag);
                         frames.push(frame);
                     }
                     let reads = [flags.clone(), captured].concat();
@@ -207,8 +348,8 @@ impl Writer<'_> {
                             self.fixed.insert(*value, Number::read(shape.element, &literal.bytes).integer(shape.element));
                         }
                     }
-                    let (reads, writes) = ([&node.operands[..], &captured].concat(), node.results.clone());
-                    work.push(Work { reads, writes, doing: Doing::Node(node) });
+                    let reads = [&node.operands[..], &captured].concat();
+                    work.push(Work { reads, writes: node.results.clone(), doing: Doing::Node(node) });
                 }
             }
         };
@@ -220,8 +361,7 @@ impl Writer<'_> {
     /// One operation of new values of these types, all of them scalars.
     fn scalar(&mut self, op: Op, reads: &[Value], element: Element) -> Work {
         let result = self.value(Shape { element, dims: Vec::new() });
-        let node = Node { op, operands: reads.to_vec(), results: vec![result], captures: Vec::new() };
-        Work { reads: reads.to_vec(), writes: vec![result], doing: Doing::Node(node) }
+        Work::of(Node { op, operands: reads.to_vec(), results: vec![result], ..Node::default() })
     }
 
     fn constant(&mut self, element: Element, val: i64) -> Work {
@@ -255,15 +395,78 @@ impl Writer<'_> {
         (found, work)
     }
 
-    /// How long a loop goes on whose state starts as `inits`.
-    fn turns(&mut self, mut condition: Frame, body: &Frame, inits: &[Value]) -> Turns {
+    /// How long a loop goes on whose state starts as `inits`, and in which devices exchange tensors where it is
+    /// `shared`.
+    fn turns(&mut self, mut condition: Frame, body: &Frame, inits: &[Value], shared: bool) -> Turns {
         if let Some(count) = self.count(&condition, body, inits) {
             return Turns::Count(count);
         }
         let flag = self.scalar(Op::Convert, &condition.results, Element::U32);
         condition.results.clone_from(&flag.writes);
         condition.work.push(flag);
+        if shared {
+            condition.results[0] = self.agreed(condition.results[0], &mut condition.work);
+        }
         Turns::While(condition)
+    }
+
+    /// Whether devices exchange tensors in the bodies of `node`.
+    fn shares(&self, node: &Node) -> bool {
+        self.program.partitions > 1 && within(self.program, node, &|op| matches!(op, Op::Exchange(_)))
+    }
+
+    /// `flag` as all devices have it, which has to be the same on all of them already where they exchange tensors by it:
+    /// a device whose flag were another would be waited for in vain. A device can show that to its peers only by taking
+    /// it from an exchange.
+    fn agreed(&mut self, flag: Value, work: &mut Vec<Work>) -> Value {
+        let result = self.another(flag);
+        let kind = Kind::AllReduce(Binary::Maximum);
+        let doing = Doing::Exchange(Exchange { kind, groups: vec![(0..self.program.partitions).collect()] });
+        work.push(Work { reads: vec![flag], writes: vec![result], doing });
+        result
+    }
+
+    /// `value`, of which a device has all or a part, as the part that `split` says, or all for none. What only other
+    /// devices have would have to be fetched, which is refused.
+    fn as_split(&mut self, value: Value, split: Option<Split>, work: &mut Vec<Work>) -> Value {
+        let (has, open) = (self.split.get(&value), self.open.remove(&value));
+        if has == split.as_ref() {
+            return value;
+        }
+        let shape = self.program.values[value].clone();
+        let Some(split) = split.filter(|_| has.is_none()) else {
+            let (dims, element) = (&shape.dims, shape.element);
+            self.refused.insert(format!("parts of {dims:?} {element} of a tensor as other parts, outside `shard_map`"));
+            return value;
+        };
+        let dims: Vec<u64> = shape.dims.iter().zip(&split.counts).map(|(size, count)| size / count).collect();
+        if open {
+            self.program.values[value].dims = dims;
+            self.split.insert(value, split);
+            return value;
+        }
+        // Where its own part starts, by the number of the device.
+        let device = self.scalar(Op::PartitionId, &[], Element::U32);
+        let own = device.writes[0];
+        work.push(device);
+        let mut operands = vec![value];
+        for (dim, size) in dims.iter().enumerate() {
+            let starts = split.places.iter().flat_map(|places| (places[dim] * size).to_le_bytes()).collect();
+            let count = split.places.len() as u64;
+            let table = self.value(Shape { element: Element::S64, dims: vec![count] });
+            let one = self.value(Shape { element: Element::S64, dims: vec![1] });
+            let start = self.value(Shape { element: Element::S64, dims: Vec::new() });
+            let literal = Literal { bytes: starts, splat: false };
+            work.push(Work::of(Node { op: Op::Constant(literal), results: vec![table], ..Node::default() }));
+            let from = vec![table, own];
+            work.push(Work::of(Node { op: Op::DynamicSlice, operands: from, results: vec![one], ..Node::default() }));
+            work.push(Work::of(Node { op: Op::Reshape, operands: vec![one], results: vec![start], ..Node::default() }));
+            operands.push(start);
+        }
+        let part = self.value(Shape { element: shape.element, dims });
+        work.push(Work::of(Node { op: Op::DynamicSlice, operands, results: vec![part], ..Node::default() }));
+        self.split.insert(part, split);
+        part
     }
 
     /// The turns of a loop that counts up to a limit, where both ends and the step are known.
@@ -300,6 +503,124 @@ impl Writer<'_> {
     }
 }
 
+// --- exchanges ----------------------------------------------------------------------------------
+
+impl Writer<'_> {
+    /// One operation on `from`, whose result is of `dims` and `element`.
+    fn node(&mut self, op: Op, from: Value, (element, dims): (Element, Vec<u64>), work: &mut Vec<Work>) -> Value {
+        let result = self.value(Shape { element, dims });
+        work.push(Work::of(Node { op, operands: vec![from], results: vec![result], ..Node::default() }));
+        result
+    }
+
+    /// `from` with its dimension `dim` in `count` parts, one after the other in memory.
+    fn parts(&mut self, from: Value, dim: usize, count: u64, work: &mut Vec<Work>) -> Value {
+        let Shape { element, dims } = self.program.values[from].clone();
+        let mut each = dims.clone();
+        each[dim] /= count;
+        let apart = [&dims[..dim], &[count], &each[dim..]].concat();
+        let apart = self.node(Op::Reshape, from, (element, apart), work);
+        let order = [&[dim][..], &(0..dim).collect::<Vec<_>>(), &(dim + 1..=dims.len()).collect::<Vec<_>>()].concat();
+        self.node(Op::Transpose { dims: order }, apart, (element, [&[count], &each[..]].concat()), work)
+    }
+
+    /// The other way: the first dimension of `from` counts parts, which become one along `dim` of the rest.
+    fn joined(&mut self, from: Value, dim: usize, result: Value, work: &mut Vec<Work>) {
+        let Shape { element, dims } = self.program.values[from].clone();
+        let order = [&(1..=dim).collect::<Vec<_>>()[..], &[0], &(dim + 1..dims.len()).collect::<Vec<_>>()].concat();
+        let to = order.iter().map(|dim| dims[*dim]).collect();
+        let apart = self.node(Op::Transpose { dims: order }, from, (element, to), work);
+        let node = Node { op: Op::Reshape, operands: vec![apart], results: vec![result], ..Node::default() };
+        work.push(Work::of(node));
+    }
+
+    /// Writes an exchange out as one of rows of elements, with what brings its operands and results in that form.
+    fn exchange(&mut self, what: &Exchange, operands: &[Value], results: Vec<Value>, work: &mut Vec<Work>) {
+        let count = what.groups.first().map_or(1, |group| group.len() as u64);
+        // A device alone gets what it gives, unless a permutation says that it gets nothing.
+        if count == 1 && !matches!(&what.kind, Kind::Permute(pairs) if pairs.is_empty()) {
+            self.same.extend(results.into_iter().zip(operands.iter().copied()));
+            return;
+        }
+        let (mut given, mut got) = (Vec::new(), Vec::new());
+        let mut after = Vec::new();
+        for (from, to) in operands.iter().copied().zip(results) {
+            let (of, element) = (self.program.values[from].clone(), self.program.values[from].element);
+            let mut own = from;
+            match what.kind {
+                Kind::ReduceScatter { dim, .. } => own = self.parts(from, dim, count, work),
+                Kind::AllToAll { split, .. } => own = self.parts(from, split, count, work),
+                _ => {}
+            }
+            let by = match what.kind {
+                Kind::AllReduce(by) | Kind::ReduceScatter { by, .. } => reduced_as(element, by).map(|(of, _)| of),
+                _ => Some(element),
+            };
+            let Some(sum) = by else {
+                self.refused.insert(format!("{:?} of {:?} {element} over devices", what.kind, of.dims));
+                return;
+            };
+            if sum != element {
+                let dims = self.program.values[own].dims.clone();
+                own = self.node(Op::Convert, own, (sum, dims), work);
+            }
+            given.push(own);
+            let dims = self.program.values[to].dims.clone();
+            let theirs = match what.kind {
+                Kind::AllGather { .. } => Some([&[count], &of.dims[..]].concat()),
+                Kind::AllToAll { .. } => Some(self.program.values[own].dims.clone()),
+                _ if sum != element => Some(dims),
+                _ => None,
+            };
+            let Some(theirs) = theirs else {
+                got.push(to);
+                continue;
+            };
+            let raw = self.value(Shape { element: sum, dims: theirs });
+            got.push(raw);
+            match what.kind {
+                Kind::AllGather { dim } | Kind::AllToAll { concat: dim, .. } => self.joined(raw, dim, to, &mut after),
+                _ => {
+                    let node = Node { op: Op::Convert, operands: vec![raw], results: vec![to], ..Node::default() };
+                    after.push(Work::of(node));
+                }
+            }
+        }
+        let mut exchange = what.clone();
+        if let Kind::AllReduce(by) | Kind::ReduceScatter { by, .. } = &mut exchange.kind {
+            let element = self.program.values[operands[0]].element;
+            *by = reduced_as(element, *by).map_or(*by, |(_, by)| by);
+        }
+        work.push(Work { reads: given, writes: got, doing: Doing::Exchange(exchange) });
+        work.append(&mut after);
+    }
+}
+
+/// Whether any operation in the bodies of `node`, or in what those call, `is`.
+fn within(program: &Program, node: &Node, is: &dyn Fn(&Op) -> bool) -> bool {
+    let bodies = |op: &Op| match op {
+        Op::Call { function } | Op::Composite(Composite { function, .. }) => vec![program.functions[*function].body],
+        Op::While { condition, body } => vec![*condition, *body],
+        Op::Case { bodies } => bodies.clone(),
+        Op::Manual { body, .. } => vec![*body],
+        _ => Vec::new(),
+    };
+    let mut open = bodies(&node.op);
+    let mut seen = BTreeSet::new();
+    while let Some(body) = open.pop() {
+        if !seen.insert(body) {
+            continue;
+        }
+        for node in &program.bodies[body].nodes {
+            if is(&node.op) {
+                return true;
+            }
+            open.extend(bodies(&node.op));
+        }
+    }
+    false
+}
+
 impl Frame {
     /// Drops the work whose results nothing needs.
     fn drop_unused(&mut self) {
@@ -316,7 +637,7 @@ impl Frame {
     }
 
     /// The values it has that are the same in every run.
-    pub(crate) fn constants(&self) -> impl Iterator<Item = (Value, &Literal)> {
+    pub(crate) fn constants(&self) -> impl Iterator<Item = (Value, Constant)> {
         self.work.iter().filter_map(|work| Some((*work.writes.first()?, work.constant()?)))
     }
 }

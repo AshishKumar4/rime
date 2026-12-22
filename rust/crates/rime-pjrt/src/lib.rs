@@ -19,6 +19,7 @@ pub mod client;
 pub mod compile;
 mod error;
 mod eval;
+pub mod exchange;
 mod fingerprint;
 #[cfg(test)]
 mod fixtures;

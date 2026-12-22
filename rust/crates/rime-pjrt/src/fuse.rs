@@ -14,7 +14,7 @@ use rime_xla::loops::{self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Stor
 
 use crate::frames::{Doing, Frame, Turns, Work};
 use crate::number::Element;
-use crate::program::{Binary, Compare, Dot, Literal, Node, Op, Program, Shape, Unary, Value};
+use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// Turns of a fold that cost about as much as launching one more kernel.
 const FOLD: u64 = 1024;
@@ -86,7 +86,7 @@ struct Inside {
 
 /// Where a slice starts, before it is moved to be inside.
 enum Start {
-    Value(Value),
+    Element(At),
     Padded(Inside),
 }
 
@@ -275,11 +275,32 @@ impl Open {
                 let mut asks = Vec::new();
                 let mut from = Vec::with_capacity(at.len());
                 for (dim, at) in at.iter().enumerate() {
-                    let (start, most) = (node.operands[dim + 1], of[0].dims[dim] - to.dims[dim]);
-                    from.push(self.start(Start::Value(start), most).plus(at));
+                    let (start, most) = (operand(dim + 1, Vec::new()), of[0].dims[dim] - to.dims[dim]);
                     if most > 0 {
-                        asks.push((start, Vec::new()));
+                        asks.push(start.clone());
                     }
+                    from.push(self.start(Start::Element(start), most).plus(at));
+                }
+                let from = operand(0, from);
+                asks.push(from.clone());
+                (Made::Same(from), asks)
+            }
+            Op::Gather(Gather { from: parts, starts }) => {
+                let own = |dim: Option<usize>| dim.map(|dim| at[dim].clone());
+                let mut asks = Vec::new();
+                let mut from = Vec::with_capacity(parts.len());
+                for (part, size) in parts.iter().zip(&of[0].dims) {
+                    let mut place = own(part.at).unwrap_or_default();
+                    if let Some(nth) = part.start {
+                        let number = Index::constant(nth as i64);
+                        let start = starts.iter().map(|dim| own(*dim).unwrap_or_else(|| number.clone())).collect();
+                        let (start, most) = (operand(1, start), size - part.size);
+                        if most > 0 {
+                            asks.push(start.clone());
+                        }
+                        place = self.start(Start::Element(start), most).plus(&place);
+                    }
+                    from.push(place);
                 }
                 let from = operand(0, from);
                 asks.push(from.clone());
@@ -331,7 +352,10 @@ impl Fuser<'_> {
     /// Whether a loop can compute `node`.
     fn fits(&self, node: &Node) -> bool {
         let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(self.shape(*value).element));
-        let moves = matches!(node.op, Op::Select | Op::Pad { .. } | Op::Concatenate { .. } | Op::DynamicUpdateSlice)
+        let moves = matches!(
+            node.op,
+            Op::Select | Op::Pad { .. } | Op::Concatenate { .. } | Op::DynamicUpdateSlice | Op::Gather(_)
+        )
             || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
         let known = if moves { stored } else { ty };
         let mut values = node.operands.iter().chain(&node.results);
@@ -340,7 +364,16 @@ impl Fuser<'_> {
                 Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
                 Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
                 Op::Reduce { body, .. } => self.program.bodies[*body].nodes.iter().all(|node| self.fits(node)),
-                Op::While { .. } | Op::Case { .. } | Op::Unknown(_) => false,
+                // Starts are not only moved.
+                Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
+                Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
+                Op::While { .. }
+                | Op::Case { .. }
+                | Op::Constrain(_)
+                | Op::Exchange(_)
+                | Op::Manual { .. }
+                | Op::PartitionId
+                | Op::Unknown(_) => false,
                 _ => true,
             }
     }
@@ -477,7 +510,7 @@ impl Pass<'_, '_> {
     /// Whether `node` is a constant that is there before anything runs.
     fn is_tensor(&self, node: &Node) -> bool {
         let known = |literal: &Literal| literal.splat && stored(self.shape(node.results[0]).element).is_some();
-        matches!(&node.op, Op::Constant(literal) if !known(literal))
+        matches!(node.op, Op::PartitionId) || matches!(&node.op, Op::Constant(literal) if !known(literal))
     }
 
     fn node(&mut self, node: &Node) {
@@ -639,7 +672,7 @@ impl Pass<'_, '_> {
         let mut to = Vec::with_capacity(own.len());
         for (dim, start) in starts.iter().enumerate() {
             let most = whole[dim] - dims[dim];
-            to.push(part.start(Start::Value(*start), most).plus(&own[dim]));
+            to.push(part.start(Start::Element((*start, Vec::new())), most).plus(&own[dim]));
             if most > 0 {
                 asks.push((*start, Vec::new()));
             }
@@ -875,7 +908,7 @@ impl Nodes {
             }
             let (of, most) = &known.1[start];
             let of = match of {
-                Start::Value(value) => self.of[&(*value, Vec::new())],
+                Start::Element(at) => self.of[at],
                 Start::Padded(inside) => {
                     let from = self.above_low(known, inside);
                     let by = self.number(inside.by as i64);
@@ -1039,8 +1072,11 @@ fn named(known: &Known, index: &Index) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
     let mut left = index.starts();
     while let Some(start) = left.pop() {
-        if let (true, Start::Padded(inside)) = (found.insert(start), &known.1[start].0) {
-            left.extend(inside.at.starts());
+        if found.insert(start) {
+            match &known.1[start].0 {
+                Start::Element((_, at)) => left.extend(at.iter().flat_map(Index::starts)),
+                Start::Padded(inside) => left.extend(inside.at.starts()),
+            }
         }
     }
     found
@@ -1050,7 +1086,7 @@ fn named(known: &Known, index: &Index) -> BTreeSet<usize> {
 fn values(known: &Known, index: &Index) -> Vec<At> {
     let starts = named(known, index).into_iter();
     let value = |start: usize| match &known.1[start].0 {
-        Start::Value(value) => Some((*value, Vec::new())),
+        Start::Element(at) => Some(at.clone()),
         Start::Padded(_) => None,
     };
     starts.filter_map(value).collect()

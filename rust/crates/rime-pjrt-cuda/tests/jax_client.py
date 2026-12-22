@@ -110,15 +110,15 @@ def same(function, *args, by=1e-5):
     found = jax.jit(function)(*args)
     with jax.default_device(CPU):
         wanted = jax.jit(function)(*args)
-    for one, other in zip(jax.tree.leaves(found), jax.tree.leaves(wanted), strict=True):
+    for nth, (one, other) in enumerate(zip(jax.tree.leaves(found), jax.tree.leaves(wanted), strict=True)):
         assert (one.dtype, one.shape) == (other.dtype, other.shape)
         assert next(iter(one.devices())).platform != "cpu"
         one, other = np.asarray(one), np.asarray(other)
         if other.dtype == bool or np.issubdtype(other.dtype, np.integer):
-            np.testing.assert_array_equal(one, other)
+            np.testing.assert_array_equal(one, other, f"result {nth}")
         else:
             scale = by if other.dtype != BF16 and other.dtype != np.float16 else 0.01
-            np.testing.assert_allclose(one.astype(np.float64), other.astype(np.float64), rtol=scale, atol=scale)
+            np.testing.assert_allclose(one.astype(np.float64), other.astype(np.float64), rtol=scale, atol=scale, err_msg=f"result {nth}")
     return found
 
 
@@ -159,7 +159,11 @@ def moved(x, start):
     joined = jnp.concatenate([x, x[:, ::-1], x[:, 1:3] * 2], axis=1)
     part = lax.dynamic_slice(x, (start, 0, start + 100), (2, 3, 4))
     updated = lax.dynamic_update_slice(x, part + 1, (start, start, 0))
-    return [padded, spread, joined, part, updated, x.transpose(2, 0, 1), x.reshape(-1, 6)[::2, 1:], x[1, :, None] + x[:, 0]]
+    # Rows that a tensor names, some of them outside, and an element of each row.
+    some = jnp.array([[2, 0, start], [1, 9, -1]])
+    looked = [x[some], x[:, some[0]], x[start], jnp.take(x, some * 5, axis=2, mode="clip")]
+    looked += [jnp.take_along_axis(x, (x * 9).astype(jnp.int32) % 12, 2), jax.vmap(lambda row, i: row[i])(x, some[0, :1].repeat(4))]
+    return [*looked, padded, spread, joined, part, updated, x.transpose(2, 0, 1), x.reshape(-1, 6)[::2, 1:], x[1, :, None] + x[:, 0]]
 
 
 same(moved, normal(4, 4, 5, 12), 1)
@@ -249,7 +253,9 @@ def deep(x, down, up):
     return lax.scan(turn, x, (down, up))
 
 
-same(deep, normal(40, M, K, dtype=BF16), normal(41, 2, K, N, dtype=BF16) / 32, normal(42, 2, N, K, dtype=BF16) / 12)
+# An element of a layer's result that is rounded to the other BF16 changes the mean square of its row by about 1e-4.
+layered = normal(40, M, K, dtype=BF16), normal(41, 2, K, N, dtype=BF16) / 32, normal(42, 2, N, K, dtype=BF16) / 12
+same(deep, *layered, by=1e-3)
 
 # What nothing computes is said by name, and leaves the device usable.
 try:

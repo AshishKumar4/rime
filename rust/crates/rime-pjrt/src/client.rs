@@ -20,8 +20,8 @@ pub trait Backend: Send + Sync {
     fn kind(&self, device: i64) -> &str;
     /// `bytes` bytes on `device`, holding anything.
     fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
-    /// Makes `compiled` ready to run on `device`.
-    fn load(&self, compiled: Arc<Compiled>, device: i64) -> Result<Arc<dyn Loaded>, Error>;
+    /// Makes `compiled` ready to run on as many devices as it is for.
+    fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
 }
 
 /// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
@@ -44,15 +44,24 @@ pub trait Memory: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
-/// A program on a device.
+/// What one device is given to run a program on.
+pub struct Run {
+    /// Memory for each of the program's arguments and results. An argument whose memory a result takes over has the same
+    /// as that result.
+    pub inputs: Vec<Arc<dyn Memory>>,
+    pub outputs: Vec<Arc<dyn Memory>>,
+    /// Arguments may still be computed: they are there when all of these are over.
+    pub after: Vec<Event>,
+}
+
+/// A program on its devices.
 pub trait Loaded: Send + Sync {
-    /// Starts the program on memory for each of its arguments and results. An argument whose memory a result takes
-    /// over has the same as that result. Arguments may still be computed: they are there when all of `after` is over.
-    /// The event returned is over when all results are written.
+    /// Starts the program on all its devices, each with one of `runs`. The event returned for each is over when all its
+    /// results are written.
     ///
     /// Of programs that use the same memory, each finds it as those started before it leave it, and changes it only when
     /// they are done with it, whether or not they are over when this returns.
-    fn run(&self, inputs: &[Arc<dyn Memory>], outputs: &[Arc<dyn Memory>], after: &[Event]) -> Result<Event, Error>;
+    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error>;
 
     /// Bytes of machine code it is.
     fn code_bytes(&self) -> usize;
@@ -163,11 +172,17 @@ impl Client {
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
         let options = Options::read(options)?;
         let compiled = Arc::new(compile(Program::read(code)?, &options, self.backend.target())?);
-        let first = options.devices.first().or(self.devices().first()).copied();
-        let device = first.ok_or_else(|| Error::precondition("there is no device to run on"))?;
-        let loaded = self.backend.load(Arc::clone(&compiled), device)?;
-        let backend = Arc::clone(&self.backend);
-        Ok(Executable { backend, compiled, device, code: code.to_vec(), loaded: Mutex::new(Some(loaded)) })
+        let count = options.partitions as usize;
+        let devices = if options.devices.is_empty() { self.devices().get(..count) } else { Some(&options.devices[..]) };
+        let devices = devices.ok_or_else(|| {
+            Error::precondition(format!("a program for {count} devices, of which there are {}", self.devices().len()))
+        })?;
+        if devices.len() != count || (1..count).any(|nth| devices[..nth].contains(&devices[nth])) {
+            return Err(Error::invalid(format!("the devices {devices:?} for a program for {count}")));
+        }
+        let loaded = self.backend.load(Arc::clone(&compiled), devices)?;
+        let (backend, devices) = (Arc::clone(&self.backend), devices.to_vec());
+        Ok(Executable { backend, compiled, devices, code: code.to_vec(), loaded: Mutex::new(Some(loaded)) })
     }
 
     /// A tensor on `device` with these elements, in row-major order.
@@ -254,11 +269,11 @@ impl Buffer {
     }
 }
 
-/// A program compiled for a device.
+/// A program compiled for some devices.
 pub struct Executable {
     backend: Arc<dyn Backend>,
     compiled: Arc<Compiled>,
-    device: i64,
+    devices: Vec<i64>,
     /// What it was compiled from.
     code: Vec<u8>,
     /// `None` once it was deleted.
@@ -270,8 +285,9 @@ impl Executable {
         &self.compiled
     }
 
-    pub const fn device(&self) -> i64 {
-        self.device
+    /// The devices it runs on, each by its number in the program.
+    pub fn devices(&self) -> &[i64] {
+        &self.devices
     }
 
     pub fn code(&self) -> &[u8] {
@@ -290,38 +306,42 @@ impl Executable {
         lock(&self.loaded).as_ref().map_or(0, |loaded| loaded.code_bytes())
     }
 
-    /// The shapes of its results.
-    pub fn outputs(&self) -> impl ExactSizeIterator<Item = &Shape> {
-        self.compiled.results()
+    /// The shapes of its results, as each device has them.
+    pub fn outputs(&self) -> &[Shape] {
+        &self.compiled.results
     }
 
-    /// Runs it on `args`. An argument whose memory a result takes over is gone after that, unless its place is in
-    /// `keep`.
-    pub fn execute(&self, args: &[&Buffer], keep: &[i64]) -> Result<(Vec<Buffer>, Event), Error> {
+    /// Runs it on `args`, those of each device one after the other. An argument whose memory a result takes over is gone
+    /// after that, unless its place is in `keep`. Each device's results, and when they are there.
+    pub fn execute(&self, args: &[&Buffer], keep: &[i64]) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let loaded = lock(&self.loaded).clone();
         let loaded = loaded.ok_or_else(|| Error::precondition("the program was deleted"))?;
-        let Compiled { tensors, inputs, aliases, .. } = &*self.compiled;
-        if args.len() != inputs.len() {
-            let (given, taken) = (args.len(), inputs.len());
-            return Err(Error::invalid(format!("{given} arguments are given to a program that takes {taken}")));
+        let Compiled { tensors, inputs, aliases, results: shapes, .. } = &*self.compiled;
+        if args.len() != inputs.len() * self.devices.len() {
+            let (given, taken, devices) = (args.len(), inputs.len(), self.devices.len());
+            let why = format!("{given} arguments are given to a program that takes {taken} on each of {devices} devices");
+            return Err(Error::invalid(why));
         }
-        for (nth, (arg, input)) in args.iter().zip(inputs).enumerate() {
-            let wanted = &tensors[*input].shape;
+        // Which of the program's arguments each is, and for which device.
+        let of = |nth: usize| (nth % inputs.len(), self.devices[nth / inputs.len()]);
+        for (nth, arg) in args.iter().enumerate() {
+            let (own, device) = of(nth);
+            let wanted = &tensors[inputs[own]].shape;
             if !same(&arg.backend, &self.backend) {
-                return Err(Error::invalid(format!("argument {nth} is of another client than the program")));
+                return Err(Error::invalid(format!("argument {own} is of another client than the program")));
             }
-            if arg.shape != *wanted || arg.device != self.device {
+            if arg.shape != *wanted || arg.device != device {
                 let Shape { element, dims } = &arg.shape;
                 return Err(Error::invalid(format!(
-                    "argument {nth} is {dims:?} {element} on device {}, and the program takes {:?} {} on device {}",
-                    arg.device, wanted.dims, wanted.element, self.device
+                    "argument {own} is {dims:?} {element} on device {}, and the program takes {:?} {} on device {device}",
+                    arg.device, wanted.dims, wanted.element
                 )));
             }
         }
         // A result takes over an argument's memory, or that of a copy where the caller keeps the argument.
-        let taken: Vec<bool> =
-            aliases.iter().zip(0..).map(|(alias, nth)| alias.is_some() && !keep.contains(&nth)).collect();
-        let kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[*nth].is_some() && !taken[*nth]).collect();
+        let is_taken = |nth: usize| aliases[of(nth).0].is_some() && !keep.contains(&(of(nth).0 as i64));
+        let taken: Vec<bool> = (0..args.len()).map(is_taken).collect();
+        let kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[of(*nth).0].is_some() && !taken[*nth]).collect();
         // Before any is held, since whoever ends the wait may want one.
         kept.iter().try_for_each(|nth| args[*nth].ready().wait())?;
         // All are held until the program was started, so that no two programs take one over, and none does while
@@ -335,7 +355,8 @@ impl Executable {
             let nth = same[0];
             let memory = if let Some(nth) = same.iter().find(|nth| taken[**nth]) {
                 if same.len() > 1 {
-                    return Err(Error::invalid(format!("argument {nth} is taken over by a result and given twice")));
+                    let own = of(*nth).0;
+                    return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
                 let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
@@ -350,30 +371,40 @@ impl Executable {
             held.insert(place(nth), memory.ok_or_else(deleted)?);
         }
         let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
-        let mut after: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
+        let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
         for nth in kept {
             let mut bytes = crate::eval::zeroed(memory[nth].len())?;
             memory[nth].read(0, &mut bytes)?;
-            memory[nth] = self.backend.allocate(self.device, bytes.len())?;
-            after.push(memory[nth].write(&bytes)?);
+            memory[nth] = self.backend.allocate(of(nth).1, bytes.len())?;
+            ready[nth] = memory[nth].write(&bytes)?;
         }
-        after.retain(|event| event.outcome().is_none_or(|over| over.is_err()));
-        let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; self.compiled.outputs.len()];
-        for (alias, memory) in aliases.iter().zip(&memory) {
-            alias.iter().for_each(|result| over[*result] = Some(Arc::clone(memory)));
+        let mut runs = Vec::with_capacity(self.devices.len());
+        for (nth, device) in self.devices.iter().enumerate() {
+            let own = nth * inputs.len()..(nth + 1) * inputs.len();
+            let inputs = memory[own.clone()].to_vec();
+            let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; shapes.len()];
+            for (alias, memory) in aliases.iter().zip(&inputs) {
+                alias.iter().for_each(|result| over[*result] = Some(Arc::clone(memory)));
+            }
+            let mut outputs = Vec::with_capacity(over.len());
+            for (over, shape) in over.into_iter().zip(shapes) {
+                outputs.push(over.map_or_else(|| self.backend.allocate(*device, shape.bytes()), Ok)?);
+            }
+            let after = ready[own].iter().filter(|event| event.outcome().is_none_or(|over| over.is_err()));
+            runs.push(Run { inputs, outputs, after: after.cloned().collect() });
         }
-        let mut results = Vec::with_capacity(over.len());
-        for (over, shape) in over.into_iter().zip(self.compiled.results()) {
-            results.push(over.map_or_else(|| self.backend.allocate(self.device, shape.bytes()), Ok)?);
-        }
+        let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
         // Whatever comes of the run, there is no telling what they hold after it.
         taking.iter_mut().for_each(|memory| drop(memory.take()));
-        let ready = loaded.run(&memory, &results, &after)?;
+        let ends = loaded.run(runs)?;
         drop((reading, taking));
-        let results = results.into_iter().zip(self.compiled.results());
-        let results = results
-            .map(|(memory, shape)| Buffer::new(&self.backend, shape.clone(), self.device, memory, ready.clone()));
-        Ok((results.collect(), ready))
+        let results = outputs.into_iter().zip(ends).zip(&self.devices).map(|((outputs, end), device)| {
+            let results = outputs.into_iter().zip(shapes);
+            let results = results
+                .map(|(memory, shape)| Buffer::new(&self.backend, shape.clone(), *device, memory, end.clone()));
+            (results.collect(), end.clone())
+        });
+        Ok(results.collect())
     }
 }
 
@@ -435,6 +466,12 @@ mod tests {
         bytes.chunks_exact(element.bytes()).map(|bytes| Number::read(element, bytes).float()).collect()
     }
 
+    /// The results of a program for one device, once they are there.
+    fn run(program: &Executable, args: &[&Buffer], keep: &[i64]) -> Result<Vec<Buffer>, Error> {
+        let (results, done) = program.execute(args, keep)?.remove(0);
+        done.wait().map(|()| results)
+    }
+
     fn compiled(client: &Client, name: &str) -> Executable {
         client.compile(&crate::fixtures::read(&format!("{name}.1.27.3.mixed.mlirbc")), &[]).expect(name)
     }
@@ -443,9 +480,7 @@ mod tests {
     fn exported_programs_compute_what_they_say() {
         let client = client();
         let run = |name: &str, args: &[&Buffer]| -> Vec<Vec<f64>> {
-            let (results, done) = compiled(&client, name).execute(args, &[]).expect(name);
-            done.wait().expect(name);
-            results.iter().map(numbers).collect()
+            self::run(&compiled(&client, name), args, &[]).expect(name).iter().map(numbers).collect()
         };
         assert_eq!(run("add_one", &[&floats(&client, &[3], &[1.0, 2.5, -1.0])]), [[2.0, 3.5, 0.0]]);
 
@@ -482,7 +517,7 @@ mod tests {
         let (w, x, y) = (values(12, 0.05), values(20, 0.1), values(15, 0.02));
         let run = |w: &[f32]| -> Vec<Vec<f64>> {
             let args = [&floats(&client, &[4, 3], w), &floats(&client, &[5, 4], &x), &floats(&client, &[5, 3], &y)];
-            program.execute(&args, &[]).expect("a result").0.iter().map(numbers).collect()
+            self::run(&program, &args, &[]).expect("a result").iter().map(numbers).collect()
         };
         let gradient = &run(&w)[1];
         for i in 0..w.len() {
@@ -534,7 +569,7 @@ mod tests {
             assert_eq!(program.compiled().aliases, [shares.then_some(0)], "{body}");
             for keep in [&[][..], &[0]] {
                 let arg = floats(&client, &[4], &first);
-                let (found, _) = program.execute(&[&arg], keep).expect(&body);
+                let found = run(&program, &[&arg], keep).expect(&body);
                 assert_eq!(found.iter().map(numbers).collect::<Vec<_>>().iter().collect::<Vec<_>>(), want, "{body}");
                 assert_eq!(arg.is_deleted(), shares && keep.is_empty());
                 if !arg.is_deleted() {
@@ -561,7 +596,7 @@ mod tests {
             let start = std::sync::Barrier::new(3);
             let run = |program: &Executable| {
                 start.wait();
-                program.execute(&[&arg], &[]).map(|(found, _)| numbers(&found[0]))
+                self::run(program, &[&arg], &[]).map(|found| numbers(&found[0]))
             };
             let (minus, root, read) = std::thread::scope(|scope| {
                 let (minus, root) = (scope.spawn(|| run(&negate)), scope.spawn(|| run(&sqrt)));
@@ -598,8 +633,8 @@ mod tests {
             let program = client.compile(code.as_bytes(), &[]).expect(op);
             assert_eq!(program.compiled().aliases, [Some(0)]);
             let wanted = Shape { element, dims };
-            assert_eq!(program.outputs().collect::<Vec<_>>(), [&wanted]);
-            let (found, _) = program.execute(&[&floats(&client, &[4], &[0.5, 1.0, 1.5, 2.0])], &[]).expect(op);
+            assert_eq!(program.outputs(), std::slice::from_ref(&wanted));
+            let found = run(&program, &[&floats(&client, &[4], &[0.5, 1.0, 1.5, 2.0])], &[]).expect(op);
             assert_eq!(found[0].shape(), &wanted);
             let mut bytes = [0; 16];
             found[0].read(0, &mut bytes).expect("its bytes");
@@ -639,7 +674,7 @@ mod tests {
         let (x, y) = (floats(&client, &[2], &[1.0, 2.0]), floats(&client, &[2], &[3.0, 4.0]));
         let run = |flag: u8| -> Vec<Vec<f64>> {
             let flag = client.buffer(0, Shape { element: Element::Pred, dims: vec![] }, &[flag]).expect("a flag");
-            program.execute(&[&flag, &x, &y], &[]).expect("results").0.iter().map(numbers).collect()
+            self::run(&program, &[&flag, &x, &y], &[]).expect("results").iter().map(numbers).collect()
         };
         assert_eq!(run(1), [[1.0, 2.0], [3.0, 4.0], [-3.0, -4.0]]);
         assert_eq!(run(0), [[-3.0, -4.0], [3.0, 4.0], [-3.0, -4.0]]);
@@ -670,7 +705,7 @@ mod tests {
         let functions = function("main", 4, &main) + &function("outer", 3, &outer) + &function("inner", 3, &inner);
         let module = format!("\"builtin.module\"() ({{ {functions} }}) : () -> ()");
         let program = client.compile(module.as_bytes(), &[]).expect("a program");
-        let (found, _) = program.execute(&[&floats(&client, &[2], &[1.0, 2.0])], &[]).expect("results");
+        let found = run(&program, &[&floats(&client, &[2], &[1.0, 2.0])], &[]).expect("results");
         let found: Vec<Vec<f64>> = found.iter().map(numbers).collect();
         assert_eq!(found, [[7.0, 7.0], [-1.0, -2.0], [1.0, 2.0], [-1.0, -2.0]]);
     }
@@ -682,7 +717,8 @@ mod tests {
             let code = crate::fixtures::read(&format!("{name}.1.27.3.mixed.mlirbc"));
             client.compile(&code, &[]).err().expect(name)
         };
-        assert_eq!(refused("sharded").code, crate::Code::Unimplemented);
+        // It is for eight devices.
+        assert_eq!(refused("sharded").code, crate::Code::InvalidArgument);
         let program = compiled(&client, "add_one");
         let good = floats(&client, &[3], &[0.0; 3]);
         assert!(program.execute(&[], &[]).is_err());

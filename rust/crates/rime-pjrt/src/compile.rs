@@ -16,12 +16,15 @@ use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
 use crate::eval::literal;
+use crate::exchange::Exchange;
 use crate::fingerprint::fingerprint;
-use crate::frames::{Doing, Frame, Turns, Work, frames};
+pub use crate::frames::Constant;
+use crate::frames::{Doing, Frame, Turns, Whole, Work, frames};
 use crate::fuse::Fuser;
 use crate::kernel::Kernel;
 use crate::options::Options;
-use crate::program::{Literal, Node, Op, Program, Shape, Value};
+use crate::program::{Node, Op, Program, Shape, Value};
+use crate::sharding::Split;
 
 /// What programs are compiled for.
 #[derive(Clone, Debug, Default)]
@@ -45,18 +48,16 @@ pub struct Compiled {
     /// The tensor of each argument and of each result.
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
+    /// The shapes of its results. One that takes over an argument's memory has as many bytes, and may be of another
+    /// shape and type.
+    pub results: Vec<Shape>,
+    /// The part of each argument and of each result that each device has, where that is not all of it. All shapes here
+    /// are of those parts.
+    pub splits: (Vec<Option<Split>>, Vec<Option<Split>>),
     /// The result that takes over each argument's memory, where one does.
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
-}
-
-impl Compiled {
-    /// The shapes of its results. One that takes over an argument's memory has as many bytes, and may be of another
-    /// shape and type.
-    pub fn results(&self) -> impl ExactSizeIterator<Item = &Shape> {
-        self.program.body_of(self.program.main).results.iter().map(|value| &self.program.values[*value])
-    }
 }
 
 /// Memory that steps work on.
@@ -64,13 +65,17 @@ impl Compiled {
 pub struct Tensor {
     pub shape: Shape,
     /// What it holds before any step, unless that is up to the caller.
-    pub constant: Option<Literal>,
+    pub constant: Option<Constant>,
 }
 
 impl Tensor {
-    /// Its elements in row-major order, where they are the same in every run.
-    pub fn content(&self) -> Result<Option<Vec<u8>>, Error> {
-        self.constant.as_ref().map(|constant| literal(constant, &self.shape)).transpose()
+    /// Its elements in row-major order, where they are the same in every run of the program's device number `device`.
+    pub fn content(&self, device: u32) -> Result<Option<Vec<u8>>, Error> {
+        let bytes = |constant: &Constant| match constant {
+            Constant::Literal(elements) => literal(elements, &self.shape),
+            Constant::Device => Ok(device.to_le_bytes().to_vec()),
+        };
+        self.constant.as_ref().map(bytes).transpose()
     }
 }
 
@@ -91,6 +96,9 @@ pub enum Action {
     Copy,
     /// The one tensor it writes becomes all zeros.
     Zero,
+    /// Each tensor it writes is what the device gets of the one it reads at that place, all of them as rows of elements:
+    /// parts of or for other devices lie one after the other.
+    Exchange(Exchange),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
@@ -106,34 +114,37 @@ pub enum Until {
 
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
-    let copies = u64::from(options.replicas) * u64::from(options.partitions);
-    if copies != 1 || program.replicas != 1 || program.partitions != 1 {
-        let (replicas, partitions) =
-            (options.replicas.max(program.replicas), options.partitions.max(program.partitions));
-        return Err(Error::unimplemented(format!("programs for {replicas} replicas of {partitions} partitions")));
+    if options.replicas != 1 || program.replicas != 1 {
+        let replicas = options.replicas.max(program.replicas);
+        return Err(Error::unimplemented(format!("programs for {replicas} replicas")));
     }
-    if let Some(device) = options.devices.iter().find(|device| !target.devices.contains(device)) {
-        return Err(Error::invalid(format!("the program is for device {device}, which there is none of")));
+    if options.partitions != program.partitions {
+        let (asked, own) = (options.partitions, program.partitions);
+        return Err(Error::invalid(format!("a program for {own} partitions is to be compiled for {asked}")));
     }
     let unknown = program.unknown();
     if !unknown.is_empty() {
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
     }
     let fingerprint = to_hex(&fingerprint(&program, options, target));
-    let (mut program, mut without) = (program, BTreeSet::new());
-    let mut main = frames(&mut program, target.device.as_ref(), &mut without)?;
+    let (mut program, mut without, mut refused) = (program, BTreeSet::new(), BTreeSet::new());
+    let mut whole = frames(&mut program, target.device.as_ref(), &mut without, &mut refused)?;
+    if !refused.is_empty() {
+        let refused: Vec<String> = refused.into_iter().collect();
+        return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
+    }
     let mut same = HashMap::new();
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
         let mut fuser = Fuser { program: &mut program, processors: device.sm_count, same, refused };
-        main = fuser.frame(main);
+        whole.main = fuser.frame(whole.main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
         }
         same = fuser.same;
     }
-    let mut compiled = place(program, main, same, target.device.as_ref(), fingerprint)?;
+    let mut compiled = place(program, whole, same, target.device.as_ref(), fingerprint)?;
     compiled.plan = rime_graph::plan(&compiled.graph).map_err(|why| match why {
         rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
         _ => Error::internal(format!("the program has no plan: {why}")),
@@ -167,7 +178,7 @@ struct Goal {
 }
 
 impl Placer<'_> {
-    fn add(&mut self, shape: &Shape, constant: Option<Literal>, memory: Memory) -> usize {
+    fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory) -> usize {
         self.tensors.push(Tensor { shape: shape.clone(), constant });
         self.memory.push(memory);
         self.tensors.len() - 1
@@ -201,7 +212,7 @@ impl Placer<'_> {
         values.iter().map(|value| self.tensor(*value)).collect()
     }
 
-    /// Whether the caller gives `tensor`, each time another. No loop can use one.
+    /// Whether the caller gives `tensor`, each time another. No loop or exchange can use one.
     fn is_given(&self, tensor: usize) -> bool {
         matches!(self.memory[tensor], Memory::Elsewhere) && self.tensors[tensor].constant.is_none()
     }
@@ -215,7 +226,8 @@ impl Placer<'_> {
             let Some(nth) = made.filter(|_| !self.of.contains_key(&value)) else {
                 break;
             };
-            if self.is_given(tensor) && matches!(frame.work[nth].doing, Doing::Loop { .. } | Doing::Choose { .. }) {
+            let fixed = matches!(frame.work[nth].doing, Doing::Loop { .. } | Doing::Choose { .. } | Doing::Exchange(_));
+            if fixed && self.is_given(tensor) {
                 break;
             }
             if let Some(old) = old
@@ -277,9 +289,9 @@ impl Placer<'_> {
         for value in frame.work.iter().flat_map(|work| &work.writes) {
             self.of.remove(value);
         }
-        for (value, literal) in frame.constants() {
+        for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
-            let tensor = self.add(&shape, Some(literal.clone()), Memory::Elsewhere);
+            let tensor = self.add(&shape, Some(constant), Memory::Elsewhere);
             self.of.insert(value, tensor);
         }
     }
@@ -323,7 +335,7 @@ impl Placer<'_> {
     fn work(&mut self, work: Work, steps: &mut Vec<Step>) -> Result<(), Error> {
         let updates = work.updates();
         let Work { reads, writes, doing } = work;
-        if matches!(&doing, Doing::Node(Node { op: Op::Constant(_), .. })) {
+        if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
             return Ok(());
         }
         let mut from = self.all(&reads);
@@ -340,6 +352,20 @@ impl Placer<'_> {
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => Action::Launch(kernel),
             Doing::Loops(loops) => Action::Launch(self.kernel(*loops)?),
+            Doing::Exchange(what) => {
+                self.bring(&reads, steps);
+                from = self.all(&reads);
+                // Each is given for itself.
+                for nth in 1..from.len() {
+                    if from[..nth].contains(&from[nth]) {
+                        let shape = self.tensors[from[nth]].shape.clone();
+                        let again = self.workspace(&shape);
+                        steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![again] });
+                        from[nth] = again;
+                    }
+                }
+                Action::Exchange(what)
+            }
             Doing::Loop { turns, body } => {
                 self.bring(&reads[to.len()..], steps);
                 return self.turns(turns, body, &to, steps);
@@ -361,7 +387,7 @@ impl Placer<'_> {
         Ok(())
     }
 
-    /// Copies those of `values` that the caller gives to where a loop can use them.
+    /// Copies those of `values` that the caller gives to where a loop or an exchange can use them.
     fn bring(&mut self, values: &[Value], steps: &mut Vec<Step>) {
         for value in values {
             let from = self.tensor(*value);
@@ -468,11 +494,12 @@ fn fits(loops: &Loops, to: usize, from: usize) -> bool {
 /// Gives `main` its arguments and results, and all that it computes a place.
 fn place(
     program: Program,
-    mut main: Frame,
+    whole: Whole,
     same: HashMap<Value, Value>,
     device: Option<&DeviceTarget>,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
+    let Whole { mut main, inputs: input_splits, outputs: output_splits } = whole;
     let mut placer = Placer {
         program: &program,
         device,
@@ -495,6 +522,8 @@ fn place(
         // A result takes an argument's memory over where the caller allows it and that is right.
         let value = placer.is(main.results[nth]);
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
+        let bytes = program.values[main.results[nth]].bytes();
+        let alias = alias.filter(|param| program.values[main.args[*param]].bytes() == bytes);
         let taken = alias.filter(|param| {
             let goal = Goal { tensor: inputs[*param], old: Some(main.args[*param]) };
             placer.settle(&mut main, value, goal)
@@ -512,11 +541,13 @@ fn place(
         });
     }
     let outputs = goals.iter().map(|goal| goal.tensor).collect();
+    let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
     let ops = steps.iter().map(|step| placer.accesses(step)).collect();
     let Placer { tensors, memory, .. } = placer;
     let graph = rime_graph::Program { tensors: memory, ops };
     let bound = rime_graph::Bound { tensors: Vec::new(), bytes: 0 };
     let plan = Plan { waits: Vec::new(), offsets: Vec::new(), bytes: 0, bound };
-    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, aliases, fingerprint })
+    let splits = (input_splits, output_splits);
+    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint })
 }
