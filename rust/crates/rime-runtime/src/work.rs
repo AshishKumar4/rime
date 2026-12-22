@@ -3,8 +3,8 @@ use std::ptr::{from_mut, null, null_mut};
 use std::sync::Arc;
 
 use cuda_core::{
-    DriverError, Function, IntoResult, Stream, launch_kernel_ex_on_stream, launch_kernel_on_stream,
-    sys,
+    Context, DriverError, Function, IntoResult, Stream, launch_kernel_ex_on_stream,
+    launch_kernel_on_stream, sys,
 };
 use rime_ffi::tma_encode::RawTensorMap;
 
@@ -91,16 +91,8 @@ impl Work {
         }
     }
 
-    /// Adds the launch to `graph`, after `waits`.
-    ///
-    /// # Safety
-    /// `graph` must be a live graph and `waits` nodes of it, the kernel's context must be current, and
-    /// the memory the parameters point into must be held whenever the graph runs.
-    pub(crate) unsafe fn add_to(
-        mut self,
-        graph: sys::CUgraph,
-        waits: &[sys::CUgraphNode],
-    ) -> Result<sys::CUgraphNode, DriverError> {
+    /// Calls `then` with this as the parameters of a node, which last for that call.
+    fn into_node<T>(mut self, then: impl FnOnce(&mut sys::CUgraphNodeParams) -> T) -> T {
         let mut params = self.pointers();
         let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL);
         node.__bindgen_anon_1.kernel = sys::CUDA_KERNEL_NODE_PARAMS_v3 {
@@ -119,13 +111,27 @@ impl Work {
             kern: null_mut(),
             ctx: null_mut(),
         };
+        then(&mut node)
+    }
+
+    /// Adds the launch to `graph`, after `waits`.
+    ///
+    /// # Safety
+    /// `graph` must be a live graph and `waits` nodes of it, the kernel's context must be current, and
+    /// the memory the parameters point into must be held whenever the graph runs.
+    pub(crate) unsafe fn add_to(
+        self,
+        graph: sys::CUgraph,
+        waits: &[sys::CUgraphNode],
+    ) -> Result<sys::CUgraphNode, DriverError> {
+        let cluster = self.cluster;
         // SAFETY: the caller's promises; the driver copies the parameters during the call.
-        let added = unsafe { add_node(graph, waits, &mut node) }?;
-        if self.cluster != [1, 1, 1] {
+        let added = self.into_node(|node| unsafe { add_node(graph, waits, node) })?;
+        if cluster != [1, 1, 1] {
             // SAFETY: every bit pattern is a value of this C union.
             let mut value: sys::CUkernelNodeAttrValue = unsafe { std::mem::zeroed() };
             // SAFETY: `clusterDim`, three `unsigned int`s, is a member of the union and starts it.
-            unsafe { from_mut(&mut value).cast::<[u32; 3]>().write(self.cluster) };
+            unsafe { from_mut(&mut value).cast::<[u32; 3]>().write(cluster) };
             // SAFETY: `added` is a live kernel node, and `value` is what this attribute takes.
             unsafe {
                 sys::cuGraphKernelNodeSetAttribute(
@@ -138,6 +144,82 @@ impl Work {
         }
         Ok(added)
     }
+
+    /// Makes this the launch of `node` when `executable` runs from now on. Its cluster stays what it was.
+    ///
+    /// # Safety
+    /// As for [`set_node`], of a node [`add_to`](Self::add_to) made of the same kernel. The memory the parameters
+    /// point into must be held whenever the graph runs.
+    pub(crate) unsafe fn set(
+        self,
+        executable: sys::CUgraphExec,
+        node: sys::CUgraphNode,
+    ) -> Result<(), DriverError> {
+        // SAFETY: the caller's promises; the driver copies the parameters during the call.
+        self.into_node(|params| unsafe { set_node(executable, node, params) })
+    }
+}
+
+/// Fills `bytes` bytes at `address`.
+pub(crate) fn fill_node(
+    context: &Context,
+    address: u64,
+    byte: u8,
+    bytes: u64,
+) -> sys::CUgraphNodeParams {
+    let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMSET);
+    node.__bindgen_anon_1.memset = sys::CUDA_MEMSET_NODE_PARAMS_v2 {
+        dst: address,
+        pitch: 0,
+        value: byte.into(),
+        elementSize: 1,
+        width: bytes as usize,
+        height: 1,
+        ctx: context.cu_ctx(),
+    };
+    node
+}
+
+/// Copies `bytes` bytes on the device.
+pub(crate) fn copy_node(
+    context: &Context,
+    from: u64,
+    to: u64,
+    bytes: u64,
+) -> sys::CUgraphNodeParams {
+    let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMCPY);
+    let mut params = sys::CUDA_MEMCPY_NODE_PARAMS {
+        copyCtx: context.cu_ctx(),
+        // SAFETY: a C struct of integers and pointers, all of which may be zero.
+        ..unsafe { std::mem::zeroed() }
+    };
+    params.copyParams.srcMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+    params.copyParams.srcDevice = from;
+    params.copyParams.dstMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+    params.copyParams.dstDevice = to;
+    params.copyParams.WidthInBytes = bytes as usize;
+    params.copyParams.Height = 1;
+    params.copyParams.Depth = 1;
+    node.__bindgen_anon_1.memcpy = params;
+    node
+}
+
+/// Gives `node` new parameters for when `executable` runs from now on. Of runs already on a stream, cuda.h says:
+/// "The modifications only affect future launches of hGraphExec. Already enqueued or running launches of
+/// hGraphExec are not affected by this call."
+///
+/// # Safety
+/// `executable` must have been made of a live graph that `node` is of, not in a loop, and no other thread may use
+/// either meanwhile. The graph's context must be current. `params` must be valid parameters of the node's type,
+/// which differ from what it was made with only in addresses of the same context, or for a kernel in anything but
+/// the kernel.
+pub(crate) unsafe fn set_node(
+    executable: sys::CUgraphExec,
+    node: sys::CUgraphNode,
+    params: &mut sys::CUgraphNodeParams,
+) -> Result<(), DriverError> {
+    // SAFETY: the caller's promises.
+    unsafe { sys::cuGraphExecNodeSetParams(executable, node, params) }.result()
 }
 
 /// The parameters of a node of type `kind`, with every byte that is not then set at zero, as CUDA asks.

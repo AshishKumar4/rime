@@ -15,19 +15,20 @@ use rime_ptx::codegen::gemm::{
     emit_linear_ce_merge_ptx_with_facts, emit_splitk_gemv_merge_ptx_with_facts,
     emit_splitk_gemv_ptx_with_facts, emit_stage4_gemm_ptx_with_facts_and_splits, validate_gemm_round_pre_act,
 };
-use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 
 use crate::plan::PlanOutcome;
+use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
+    AttrMap, PlanCursor, check_compile_target, check_plan_target,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
     io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, planned_emission,
     positive_u32_dim, wire_dtype_to_io_dtype,
     wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    CompileKernelRequest, CompileKernelResponse, Dtype, OutputAlias, RegionPlanRequest,
+    CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -552,7 +553,7 @@ impl Stage4GemmPlan {
         Ok(())
     }
 
-    fn emit_kernel(&self) -> Result<EmittedStage4Kernel, EmitError<String>> {
+    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let res = match self.req.kind {
             GemmKernelKind::Dense => emit_stage4_gemm_ptx_with_facts_and_splits(
@@ -633,7 +634,7 @@ impl Stage4GemmPlan {
                 facts,
             ),
         };
-        res.map(EmittedStage4Kernel::from_generated).map_err(emit_reason)
+        res.map_err(emit_reason)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
@@ -1803,7 +1804,7 @@ pub fn plan_stage4_gemm_composite(req: &RegionPlanRequest) -> Result<PlanOutcome
 /// `LayoutAssignment` and `BufferAssignment`.
 pub fn compile_stage4_gemm_kernel(
     req: &CompileKernelRequest,
-) -> Result<CompileKernelResponse, XlaError> {
+) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4GemmPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
     let emitted = plan
@@ -1828,6 +1829,7 @@ pub fn compile_stage4_gemm_kernel(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::wire::CompileKernelResponse;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;

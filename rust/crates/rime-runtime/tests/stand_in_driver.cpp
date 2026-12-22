@@ -1,35 +1,47 @@
 // A libcuda for tests on machines without a GPU. Compiled against the real cuda.h, so a signature or
 // struct that differs from CUDA's does not build.
 //
-// Memory is host memory. Work runs, in order, when it is put on a stream, and is written to a journal
-// the tests read. A held stream leaves its work undone until the stream is finished or waited for. A
-// kernel launch computes nothing: it is journalled with the exact bytes of its parameters. Only the
+// Memory is host memory. Work runs, in order, as soon as it can when it is put on a stream, and is written
+// to a journal the tests read. A held stream leaves its work undone until the stream is finished or waited
+// for. A kernel launch computes nothing: it is journalled with the exact bytes of its parameters. Only the
 // kernels that steer loops do their work.
 //
 // A graph runs its nodes as late in the program as their waits allow: of those that can run, always the
-// last one added.
+// last one added. Only a collective ever waits for something else: the other ranks. Whatever puts work on a
+// stream, or waits for one, runs what it can of all streams.
 #include <cuda.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
 
-using Op = std::function<void()>;
+// A piece of work. It returns whether it is done, and is called again where it is not.
+using Op = std::function<bool()>;
 
+struct Graph;
+struct Node;
 struct Stream {
     uint64_t submitted = 0, completed = 0;
     bool held = false;
     std::deque<Op> waiting;
+    // The graph its work is captured in, and the nodes the next would wait for.
+    Graph* capture = nullptr;
+    std::vector<Node*> last;
 };
 struct Event {
     Stream* stream = nullptr;
@@ -50,10 +62,10 @@ struct Module {
 struct Shape {
     unsigned x, y, z;
 };
-struct Graph;
 struct Node {
+    CUgraphNodeType type = CU_GRAPH_NODE_TYPE_EMPTY;
     std::vector<Node*> waits;
-    Op run;
+    std::function<void()> run = [] {};
     // A kernel's.
     CUfunction function = nullptr;
     Shape grid = {1, 1, 1}, cluster = {1, 1, 1};
@@ -61,10 +73,16 @@ struct Node {
     // A loop's: the word that steers it, and the graph of one turn.
     uint32_t* condition = nullptr;
     CUgraph turn = nullptr;
+    Graph* child = nullptr;
+    // A collective's: comes to the other ranks, and returns what says whether they are done.
+    std::function<Op()> meet;
 };
+struct Comm;
 struct Graph {
     std::vector<Node*> nodes;
     std::vector<uint32_t*> conditions;
+    std::vector<Comm*> comms;  // One for each of its collectives.
+    bool moved = false;        // Whether it is part of another.
 };
 struct Block {
     size_t bytes;
@@ -82,12 +100,17 @@ static_assert(sizeof(Descriptor) <= sizeof(CUtensorMap));
 constexpr unsigned kPortableSmem = 48 * 1024;
 constexpr uint32_t kUnset = 0xdeadbeef;  // A condition no kernel has set since the graph was launched.
 
+constexpr int kDevices = 8;
+
 std::recursive_mutex lock;
+std::vector<Stream*> streams;
+uint64_t moves = 0;  // Counts all that was done, to see whether anything was.
 std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
-int primary_context, host_context;
+thread_local bool refusing_graphs = false;
+int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
 
 using Guard = std::lock_guard<std::recursive_mutex>;
@@ -102,23 +125,48 @@ void note(const T&... parts) {
 Stream* of(CUstream handle) { return reinterpret_cast<Stream*>(handle); }
 uint64_t id(const void* handle) { return reinterpret_cast<uint64_t>(handle); }
 
-void step(Stream* stream) {
-    Op op = std::move(stream->waiting.front());
+bool step(Stream* stream) {
+    if (!stream->waiting.front()()) return false;
     stream->waiting.pop_front();
-    op();
     ++stream->completed;
+    ++moves;
+    return true;
 }
 
-void finish(Stream* stream) {
-    while (!stream->waiting.empty()) step(stream);
+// Runs all that can run of what is on streams that are not held.
+void run_streams() {
+    for (uint64_t before = moves + 1; before != moves;) {
+        before = moves;
+        for (size_t i = 0; i < streams.size(); ++i)
+            while (!streams[i]->held && !streams[i]->waiting.empty() && step(streams[i])) {}
+    }
 }
 
-CUresult submit(CUstream handle, Op op) {
+template <class F>
+CUresult submit(CUstream handle, F work) {
     Stream* stream = of(handle);
     ++stream->submitted;
-    stream->waiting.push_back(std::move(op));
-    if (!stream->held) finish(stream);
+    stream->waiting.push_back([work]() mutable {
+        if constexpr (std::is_void_v<decltype(work())>) return work(), true;
+        else return work();
+    });
+    run_streams();
     return CUDA_SUCCESS;
+}
+
+// Waits for what is on a stream up to `position`, held or not. Other threads may have to do their part.
+CUresult wait(Stream* stream, uint64_t position) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;; std::this_thread::sleep_for(std::chrono::microseconds(200))) {
+        Guard guard(lock);
+        stream->held = false;
+        run_streams();
+        if (stream->completed >= position) return CUDA_SUCCESS;
+        if (std::chrono::steady_clock::now() > end) {
+            note("stuck ", id(stream));
+            return CUDA_ERROR_LAUNCH_TIMEOUT;
+        }
+    }
 }
 
 const Block* find(CUdeviceptr address) {
@@ -232,33 +280,143 @@ std::function<void(Shape)> launch(CUfunction handle, Shape grid, Shape block, un
 
 Graph* of(CUgraph handle) { return reinterpret_cast<Graph*>(handle); }
 
+// One run of a graph, or of a loop's turn.
+struct Run {
+    Graph* graph;
+    // What the nodes do that can be changed, as it was when the graph was launched.
+    std::map<Node*, std::function<void()>> work;
+    std::set<Node*> done;
+    std::map<Node*, std::shared_ptr<Run>> turns;
+    std::map<Node*, Op> met;
+};
+
+std::map<Node*, std::function<void()>> works(Graph* graph) {
+    std::map<Node*, std::function<void()>> found;
+    for (Node* node : graph->nodes) found[node] = node->run;
+    return found;
+}
+
 void start(Graph* graph) {
     for (uint32_t* condition : graph->conditions) *condition = kUnset;
     for (Node* node : graph->nodes)
         if (node->turn) start(of(node->turn));
 }
 
-void run(Graph* graph) {
-    std::vector<Node*> done;
-    auto is_done = [&](Node* node) { return std::find(done.begin(), done.end(), node) != done.end(); };
-    while (done.size() < graph->nodes.size()) {
-        auto next = std::find_if(graph->nodes.rbegin(), graph->nodes.rend(), [&](Node* node) {
-            return !is_done(node) && std::all_of(node->waits.begin(), node->waits.end(), is_done);
-        });
-        (*next)->run();
-        done.push_back(*next);
+// Does what it can of a graph, and returns whether that was all.
+bool advance(Run& run);
+
+bool attempt(Run& run, Node* node) {
+    if (node->turn) {
+        for (auto& turn = run.turns[node];; turn = nullptr) {
+            if (!turn) {
+                if (*node->condition == kUnset) return note("unset-condition"), true;
+                if (!*node->condition) return true;
+                note("turn");
+                turn = std::make_shared<Run>(Run{of(node->turn), {}, {}, {}, {}});
+            }
+            if (!advance(*turn)) return false;
+        }
     }
+    if (node->child) {
+        auto& run_of_child = run.turns[node];
+        if (!run_of_child) run_of_child = std::make_shared<Run>(Run{node->child, {}, {}, {}, {}});
+        return advance(*run_of_child);
+    }
+    if (node->meet) {
+        auto [met, first] = run.met.try_emplace(node);
+        if (first) met->second = node->meet(), ++moves;
+        return met->second();
+    }
+    auto launched = run.work.find(node);
+    launched == run.work.end() ? node->run() : launched->second();
+    return true;
+}
+
+bool advance(Run& run) {
+    const auto& nodes = run.graph->nodes;
+    auto is_done = [&](Node* node) { return run.done.count(node) > 0; };
+    auto next = [&](Node* node) {
+        bool ready = !is_done(node) && std::all_of(node->waits.begin(), node->waits.end(), is_done);
+        return ready && attempt(run, node);
+    };
+    for (;;) {
+        auto found = std::find_if(nodes.rbegin(), nodes.rend(), next);
+        if (found == nodes.rend()) return run.done.size() == nodes.size();
+        run.done.insert(*found);
+        ++moves;
+    }
+}
+
+CUresult complete(Graph* graph);
+
+// Of a loop's graph CUDA takes only these.
+CUresult complete_turn(Graph* graph) {
+    for (Node* node : graph->nodes)
+        if (node->type == CU_GRAPH_NODE_TYPE_HOST || node->type == CU_GRAPH_NODE_TYPE_EVENT_RECORD ||
+            node->type == CU_GRAPH_NODE_TYPE_WAIT_EVENT ||
+            (node->child && complete_turn(node->child) != CUDA_SUCCESS))
+            return CUDA_ERROR_INVALID_VALUE;
+    return complete(graph);
 }
 
 CUresult complete(Graph* graph) {
     for (Node* node : graph->nodes) {
-        CUresult result = node->turn       ? complete(of(node->turn))
+        CUresult result = node->turn       ? complete_turn(of(node->turn))
                           : node->function ? launchable(node->function, node->grid, node->cluster, node->smem)
                                            : CUDA_SUCCESS;
         if (result != CUDA_SUCCESS) return result;
     }
     return CUDA_SUCCESS;
 }
+
+// Makes `node` one of these: a kernel, a fill or a copy.
+CUresult become(Node* node, CUgraphNodeParams* params) {
+    switch (params->type) {
+        case CU_GRAPH_NODE_TYPE_KERNEL: {
+            if (refusing_launches) return CUDA_ERROR_LAUNCH_FAILED;
+            const auto& kernel = params->kernel;
+            node->function = kernel.func;
+            node->grid = {kernel.gridDimX, kernel.gridDimY, kernel.gridDimZ};
+            node->smem = kernel.sharedMemBytes;
+            auto work = launch(kernel.func, node->grid, {kernel.blockDimX, kernel.blockDimY, kernel.blockDimZ},
+                               node->smem, 0, kernel.kernelParams);
+            node->run = [=] { work(node->cluster); };
+            break;
+        }
+        case CU_GRAPH_NODE_TYPE_MEMSET: {
+            CUDA_MEMSET_NODE_PARAMS_v2 set = params->memset;
+            if (set.elementSize != 1 || set.height != 1 || set.ctx != current) return CUDA_ERROR_INVALID_VALUE;
+            name("memset", set.dst);
+            node->run = [=] {
+                touch("memset", set.dst);
+                std::memset(reinterpret_cast<void*>(set.dst), int(set.value), set.width);
+                note("memset ", set.dst, " ", set.value, " ", set.width, " 0");
+            };
+            break;
+        }
+        case CU_GRAPH_NODE_TYPE_MEMCPY: {
+            CUDA_MEMCPY3D copy = params->memcpy.copyParams;
+            bool device = copy.srcMemoryType == CU_MEMORYTYPE_DEVICE && copy.dstMemoryType == CU_MEMORYTYPE_DEVICE;
+            if (!device || copy.Height != 1 || copy.Depth != 1 || params->memcpy.copyCtx != current)
+                return CUDA_ERROR_INVALID_VALUE;
+            name("copy", copy.srcDevice);
+            name("copy", copy.dstDevice);
+            node->run = [=] {
+                touch("copy", copy.srcDevice);
+                touch("copy", copy.dstDevice);
+                std::memcpy(reinterpret_cast<void*>(copy.dstDevice), reinterpret_cast<void*>(copy.srcDevice),
+                            copy.WidthInBytes);
+                note("copy ", copy.srcDevice, " ", copy.dstDevice, " ", copy.WidthInBytes);
+            };
+            break;
+        }
+        default: return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    return CUDA_SUCCESS;
+}
+
+// Tells the communicators of a graph, and of its loops, that it is gone.
+void forget(Graph* graph);
 
 }  // namespace
 
@@ -289,6 +447,8 @@ void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
 }
+// On the calling thread alone.
+void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
@@ -301,11 +461,14 @@ void stand_in_step(CUstream stream) {
 void stand_in_finish(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = false;
-    finish(of(stream));
+    run_streams();
 }
 // A context and a stream some other runtime made.
 CUcontext stand_in_host_context() { return reinterpret_cast<CUcontext>(&host_context); }
-CUstream stand_in_host_stream() { return reinterpret_cast<CUstream>(new Stream); }
+CUstream stand_in_host_stream() {
+    Guard guard(lock);
+    return reinterpret_cast<CUstream>(streams.emplace_back(new Stream));
+}
 
 CUresult CUDAAPI cuInit(unsigned int) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuDriverGetVersion(int* version) {
@@ -313,12 +476,12 @@ CUresult CUDAAPI cuDriverGetVersion(int* version) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuDeviceGetCount(int* count) {
-    *count = 1;
+    *count = kDevices;
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuDeviceGet(CUdevice* device, int ordinal) {
     *device = ordinal;
-    return ordinal == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
+    return ordinal < kDevices ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
 }
 CUresult CUDAAPI cuDeviceGetName(char* name, int length, CUdevice) {
     std::strncpy(name, "stand-in", length);
@@ -333,8 +496,8 @@ CUresult CUDAAPI cuDeviceGetAttribute(int* value, CUdevice_attribute attribute, 
     }
 }
 
-CUresult CUDAAPI cuDevicePrimaryCtxRetain(CUcontext* context, CUdevice) {
-    *context = reinterpret_cast<CUcontext>(&primary_context);
+CUresult CUDAAPI cuDevicePrimaryCtxRetain(CUcontext* context, CUdevice device) {
+    *context = reinterpret_cast<CUcontext>(&primary_contexts[device]);
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuDevicePrimaryCtxRelease(CUdevice) { return CUDA_SUCCESS; }
@@ -350,7 +513,8 @@ CUresult CUDAAPI cuCtxSynchronize(void) { return CUDA_SUCCESS; }
 
 CUresult CUDAAPI cuStreamCreate(CUstream* stream, unsigned int) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
-    *stream = reinterpret_cast<CUstream>(new Stream);
+    Guard guard(lock);
+    *stream = reinterpret_cast<CUstream>(streams.emplace_back(new Stream));
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuStreamDestroy(CUstream stream) {
@@ -358,13 +522,10 @@ CUresult CUDAAPI cuStreamDestroy(CUstream stream) {
     note("destroy-stream ", id(stream));
     return CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuStreamSynchronize(CUstream stream) {
-    Guard guard(lock);
-    finish(of(stream));
-    return CUDA_SUCCESS;
-}
+CUresult CUDAAPI cuStreamSynchronize(CUstream stream) { return wait(of(stream), of(stream)->submitted); }
 CUresult CUDAAPI cuStreamQuery(CUstream stream) {
     Guard guard(lock);
+    run_streams();
     return of(stream)->completed == of(stream)->submitted ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
 CUresult CUDAAPI cuStreamGetPriority(CUstream, int* priority) {
@@ -386,15 +547,14 @@ CUresult CUDAAPI cuEventRecord(CUevent event, CUstream stream) {
 }
 CUresult CUDAAPI cuEventQuery(CUevent handle) {
     Guard guard(lock);
+    run_streams();
     auto* event = reinterpret_cast<Event*>(handle);
     bool done = !event->stream || event->stream->completed >= event->position;
     return done ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
 CUresult CUDAAPI cuEventSynchronize(CUevent handle) {
-    Guard guard(lock);
     auto* event = reinterpret_cast<Event*>(handle);
-    if (event->stream) finish(event->stream);
-    return CUDA_SUCCESS;
+    return event->stream ? wait(event->stream, event->position) : CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuEventDestroy(CUevent event) {
     Guard guard(lock);
@@ -526,6 +686,7 @@ CUresult CUDAAPI cuTensorMapEncodeTiled(CUtensorMap* out, CUtensorMapDataType ty
 
 CUresult CUDAAPI cuGraphCreate(CUgraph* graph, unsigned int) {
     Guard guard(lock);
+    if (refusing_graphs) return CUDA_ERROR_OUT_OF_MEMORY;
     *graph = reinterpret_cast<CUgraph>(new Graph);
     note("create-graph ", id(*graph));
     return CUDA_SUCCESS;
@@ -545,6 +706,7 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
     if (edges || params->reserved0[0] || params->reserved0[1] || params->reserved0[2] || params->reserved2)
         return CUDA_ERROR_INVALID_VALUE;
     auto* node = new Node;
+    node->type = params->type;
     for (size_t i = 0; i < count; ++i) {
         auto* first = reinterpret_cast<Node*>(waits[i]);
         const auto& nodes = of(graph)->nodes;
@@ -554,42 +716,11 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
         node->waits.push_back(first);
     }
     switch (params->type) {
-        case CU_GRAPH_NODE_TYPE_KERNEL: {
-            if (refusing_launches) return CUDA_ERROR_LAUNCH_FAILED;
-            const auto& kernel = params->kernel;
-            node->function = kernel.func;
-            node->grid = {kernel.gridDimX, kernel.gridDimY, kernel.gridDimZ};
-            node->smem = kernel.sharedMemBytes;
-            auto work = launch(kernel.func, node->grid, {kernel.blockDimX, kernel.blockDimY, kernel.blockDimZ},
-                               node->smem, 0, kernel.kernelParams);
-            node->run = [=] { work(node->cluster); };
-            break;
-        }
-        case CU_GRAPH_NODE_TYPE_MEMSET: {
-            CUDA_MEMSET_NODE_PARAMS_v2 set = params->memset;
-            if (set.elementSize != 1 || set.height != 1 || set.ctx != current) return CUDA_ERROR_INVALID_VALUE;
-            name("memset", set.dst);
-            node->run = [=] {
-                touch("memset", set.dst);
-                std::memset(reinterpret_cast<void*>(set.dst), int(set.value), set.width);
-                note("memset ", set.dst, " ", set.value, " ", set.width, " 0");
-            };
-            break;
-        }
+        case CU_GRAPH_NODE_TYPE_KERNEL:
+        case CU_GRAPH_NODE_TYPE_MEMSET:
         case CU_GRAPH_NODE_TYPE_MEMCPY: {
-            CUDA_MEMCPY3D copy = params->memcpy.copyParams;
-            bool device = copy.srcMemoryType == CU_MEMORYTYPE_DEVICE && copy.dstMemoryType == CU_MEMORYTYPE_DEVICE;
-            if (!device || copy.Height != 1 || copy.Depth != 1 || params->memcpy.copyCtx != current)
-                return CUDA_ERROR_INVALID_VALUE;
-            name("copy", copy.srcDevice);
-            name("copy", copy.dstDevice);
-            node->run = [=] {
-                touch("copy", copy.srcDevice);
-                touch("copy", copy.dstDevice);
-                std::memcpy(reinterpret_cast<void*>(copy.dstDevice), reinterpret_cast<void*>(copy.srcDevice),
-                            copy.WidthInBytes);
-                note("copy ", copy.srcDevice, " ", copy.dstDevice, " ", copy.WidthInBytes);
-            };
+            CUresult result = become(node, params);
+            if (result != CUDA_SUCCESS) return result;
             break;
         }
         case CU_GRAPH_NODE_TYPE_CONDITIONAL: {
@@ -602,13 +733,16 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             node->condition = condition;
             cuGraphCreate(&node->turn, 0);
             loop.phGraph_out = &node->turn;
-            node->run = [=] {
-                if (*node->condition == kUnset) return note("unset-condition");
-                while (*node->condition) {
-                    note("turn");
-                    run(of(node->turn));
-                }
-            };
+            break;
+        }
+        case CU_GRAPH_NODE_TYPE_EMPTY: break;
+        case CU_GRAPH_NODE_TYPE_GRAPH: {
+            auto* child = of(params->graph.graph);
+            // Cloned, it would be two graphs to destroy. CUDA does not say that it takes an empty one.
+            if (params->graph.ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE || child->moved || child->nodes.empty())
+                return CUDA_ERROR_INVALID_VALUE;
+            child->moved = true;
+            node->child = child;
             break;
         }
         default: return CUDA_ERROR_NOT_SUPPORTED;
@@ -623,6 +757,17 @@ CUresult CUDAAPI cuGraphKernelNodeSetAttribute(CUgraphNode node, CUkernelNodeAtt
     reinterpret_cast<Node*>(node)->cluster = {value->clusterDim.x, value->clusterDim.y, value->clusterDim.z};
     return CUDA_SUCCESS;
 }
+CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraphNodeParams* params) {
+    Guard guard(lock);
+    auto* node = reinterpret_cast<Node*>(handle);
+    const auto& nodes = reinterpret_cast<Graph*>(exec)->nodes;
+    // What it is, CUDA does not let change, nor which function it launches here.
+    if (std::find(nodes.begin(), nodes.end(), node) == nodes.end() || node->type != params->type)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (node->function && node->function != params->kernel.func) return CUDA_ERROR_INVALID_VALUE;
+    note("set-node ", id(exec));
+    return become(node, params);
+}
 // The executable graph is the graph itself, which outlives it here.
 CUresult CUDAAPI cuGraphInstantiate(CUgraphExec* exec, CUgraph graph, unsigned long long) {
     Guard guard(lock);
@@ -633,11 +778,41 @@ CUresult CUDAAPI cuGraphLaunch(CUgraphExec exec, CUstream stream) {
     Guard guard(lock);
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     auto* graph = reinterpret_cast<Graph*>(exec);
-    return submit(stream, [=] {
-        start(graph);
-        run(graph);
+    return submit(stream, [=, run = Run{graph, works(graph), {}, {}, {}}, started = false]() mutable {
+        if (!started) start(graph);
+        started = true;
+        return advance(run);
     });
 }
+CUresult CUDAAPI cuGraphGetNodes(CUgraph graph, CUgraphNode* out, size_t* count) {
+    Guard guard(lock);
+    const auto& nodes = of(graph)->nodes;
+    if (out) std::copy_n(reinterpret_cast<const CUgraphNode*>(nodes.data()), std::min(*count, nodes.size()), out);
+    *count = nodes.size();
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
+    *type = reinterpret_cast<Node*>(node)->type;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuStreamBeginCapture(CUstream stream, CUstreamCaptureMode mode) {
+    Guard guard(lock);
+    // Any other mode keeps other threads from allocating meanwhile.
+    if (!current || of(stream)->capture || mode != CU_STREAM_CAPTURE_MODE_RELAXED) return CUDA_ERROR_INVALID_VALUE;
+    note("capture");
+    of(stream)->last.clear();
+    of(stream)->capture = new Graph;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuStreamEndCapture(CUstream stream, CUgraph* graph) {
+    Guard guard(lock);
+    if (!of(stream)->capture) return CUDA_ERROR_ILLEGAL_STATE;
+    *graph = reinterpret_cast<CUgraph>(of(stream)->capture);
+    of(stream)->capture = nullptr;
+    return CUDA_SUCCESS;
+}
+
 CUresult CUDAAPI cuGraphExecDestroy(CUgraphExec exec) {
     Guard guard(lock);
     note("destroy-exec ", id(exec));
@@ -645,8 +820,11 @@ CUresult CUDAAPI cuGraphExecDestroy(CUgraphExec exec) {
 }
 CUresult CUDAAPI cuGraphDestroy(CUgraph graph) {
     Guard guard(lock);
-    note("destroy-graph ", id(graph));
+    note(of(graph)->moved ? "destroy-moved-graph " : "destroy-graph ", id(graph));
+    forget(of(graph));
     return CUDA_SUCCESS;
 }
 
 }  // extern "C"
+
+#include "stand_in_nccl.h"

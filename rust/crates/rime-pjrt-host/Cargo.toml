@@ -1,0 +1,18 @@
+[package]
+name = "rime-pjrt-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "The PJRT plugin that runs programs on the host by the definition of each operation, to check others against"
+
+[lib]
+name = "rime_pjrt_host"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rime-pjrt = { path = "../rime-pjrt" }
+
+[lints]
+workspace = true

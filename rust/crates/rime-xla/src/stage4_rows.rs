@@ -30,12 +30,13 @@ use rime_ptx::codegen::rows::{
 };
 
 use crate::plan::PlanOutcome;
+use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, EmittedStage4Kernel, PlanCursor, check_compile_target, check_plan_target,
+    AttrMap, PlanCursor, check_compile_target, check_plan_target,
     device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan,
     io_dtype_from_u8, io_dtype_to_u8, planned_emission, wire_dtype_to_io_dtype,
 };
-use crate::wire::{CompileKernelRequest, CompileKernelResponse, RegionPlanRequest, TensorDesc};
+use crate::wire::{CompileKernelRequest, RegionPlanRequest, TensorDesc};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 `rows` kernel plans in `HloCustomCallInstruction`.
@@ -1799,7 +1800,6 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
     };
     let emission = plan
         .emit_kernel_with_facts(facts)
-        .map(EmittedStage4Kernel::from_generated)
         .map_err(emit_reason);
     let emitted = match planned_emission(emission, plan.composite_name())? {
         Ok(kernel) => kernel,
@@ -1824,7 +1824,7 @@ pub fn plan_rows_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaEr
 }
 
 /// Compiles a planned Stage 4 `rows` `"__rime$kernel"` custom call after XLA `LayoutAssignment`.
-pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
+pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let (plan, planned_max_smem, planned_sm_count) = Stage4RowsPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
     let mut facts = NvidiaTargetFacts::for_sm(target_sm).map_err(|err| {
@@ -1847,7 +1847,6 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
     facts.multiprocessors = planned_sm_count;
     let emitted = plan
         .emit_kernel_with_facts(facts)
-        .map(EmittedStage4Kernel::from_generated)
         .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
     let f32_bits = plan.scalar_f32_bits();
     let f32_slice: &[u32] = match f32_bits {
@@ -1869,6 +1868,7 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRe
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::wire::CompileKernelResponse;
     use crate::compile::compile_kernel;
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
