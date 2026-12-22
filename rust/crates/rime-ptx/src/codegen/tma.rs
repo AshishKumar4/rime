@@ -1435,17 +1435,6 @@ pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, 
     }
 }
 
-/// Swizzles `offset`, a register with the byte of a tile that starts at a multiple of 1024, as TMA does when it writes the
-/// tile. `tmp` is overwritten.
-pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, swizzle: crate::codegen::ir::SwizzleMode) {
-    let mask = swizzle.tma_xor_mask();
-    if mask != 0 {
-        body.push(format!("shr.u32 {tmp}, {offset}, 3;"));
-        body.push(format!("and.b32 {tmp}, {tmp}, {mask};"));
-        body.push(format!("xor.b32 {offset}, {offset}, {tmp};"));
-    }
-}
-
 /// Emits SMEM address calculation for `ldmatrix`, automatically handling multi-atom TMA layout
 /// (`atom_bytes` stride + `atom_blk` offset) and `Swizzle<B, 4, 3>` XOR decoding when `uses_tma`.
 #[allow(clippy::too_many_arguments)]
