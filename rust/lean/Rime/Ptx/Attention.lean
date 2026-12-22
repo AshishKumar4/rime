@@ -3454,12 +3454,6 @@ private theorem plan_attention_qsa_spec
         · rw [ite_eq_right Bool.false_ne_true, hreq_eq]; exact hscalar_tail
         · rw [ite_eq_left rfl, WP.spec_ok]; trivial
 
-@[step]
-private theorem prefill_stages_spec (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) :
-    codegen.attention.plan.prefill_stages family is_bwd ⦃ s => 1 ≤ s.val ∧ s.val ≤ 3 ⦄ := by
-  unfold codegen.attention.plan.prefill_stages
-  cases family <;> cases is_bwd <;> simp
-
 /-- A prefill tile has the stages asked for, or one to three, and is a legal candidate with them. -/
 @[step]
 private theorem pick_prefill_spec

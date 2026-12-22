@@ -2254,7 +2254,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // With three stages or more, a tile's scores multiply while the tile before multiplies its values, and its softmax runs
     // while those values multiply (FlashAttention 3's overlap within a warpgroup): a stage is free once the values of its
     // tile are multiplied, a tile later, and the third keeps two loads on their way. With fewer, each tile multiplies its
-    // values before the next scores.
+    // values before the next scores. The planner's two stages keep the latter until a Hopper measures the former faster.
     let overlapped = spec.stages >= 3;
     body.extend([
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
