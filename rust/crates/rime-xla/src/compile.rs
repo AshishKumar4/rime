@@ -218,9 +218,9 @@ pub(crate) fn compute_kernel_digest(
 mod tests {
     use super::*;
     use crate::plan::{PlanOutcome, plan_region};
-    use crate::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+    use crate::stage4_rows::COMPOSITE_SWIGLU;
     use crate::wire::{
-        ArchSuffix, AttrValue, DeviceTarget, Dtype, OutputAlias, RegionPlanRequest, TensorDesc,
+        ArchSuffix, AttrValue, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc,
     };
 
     fn sm_target(sm_major: u16, sm_minor: u16, ptx_maj: u16, ptx_min: u16) -> DeviceTarget {
@@ -250,8 +250,8 @@ mod tests {
         let bad = CompileKernelRequest {
             backend_config: b"NOPE1234".to_vec(),
             target: sm_target(10, 3, 8, 8),
-            operands: vec![bf16_desc(vec![128, 128], vec![1, 0])],
-            results: vec![bf16_desc(vec![128, 128], vec![1, 0])],
+            operands: vec![bf16_desc(vec![64, 256], vec![1, 0])],
+            results: vec![bf16_desc(vec![64, 128], vec![1, 0])],
             output_aliases: Vec::new(),
             ptxas_path: None,
             scratch_dir: None,
@@ -260,30 +260,26 @@ mod tests {
 
         let target = sm_target(10, 3, 8, 8);
         let plan_req = RegionPlanRequest {
-            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_name: COMPOSITE_SWIGLU.into(),
             composite_version: 1,
             target,
-            operands: vec![
-                bf16_desc(vec![128, 128], vec![1, 0]),
-                bf16_desc(vec![128, 128], vec![1, 0]),
-                bf16_desc(vec![128, 128], vec![1, 0]),
+            operands: vec![bf16_desc(vec![64, 256], vec![1, 0])],
+            results: vec![bf16_desc(vec![64, 128], vec![1, 0])],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("packed".into())),
+                ("backward".into(), AttrValue::Bool(false)),
             ],
-            results: vec![bf16_desc(vec![128, 128], vec![1, 0])],
-            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
-            has_inplace_accumulator: true,
+            has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(plan) = plan_region(&plan_req).unwrap() else {
-            panic!("expected accepted Stage 4 GEMM plan");
+            panic!("expected accepted Stage 4 SwiGLU plan");
         };
         let creq = CompileKernelRequest {
             backend_config: plan.backend_config,
             target,
             operands: plan_req.operands,
             results: plan_req.results,
-            output_aliases: vec![OutputAlias {
-                result_index: 0,
-                operand_index: 2,
-            }],
+            output_aliases: Vec::new(),
             ptxas_path: Some("/usr/local/cuda/bin/ptxas".into()),
             scratch_dir: None,
         };

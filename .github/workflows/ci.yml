@@ -324,7 +324,7 @@ jobs:
           target = rime.facts_catalog_targets()["sm103"]
           assert type(target).__module__ == "rime._rime"
           assert pickle.loads(pickle.dumps(target)) == target
-          assert ".entry rime_gemm_bf16_leaf" in rime.emit_gemm_bf16_leaf("sm_103a")
+          assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx"]
           print("SMOKE_OK", rime.__version__, target.generation)
           PY
           "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_calibrator.py

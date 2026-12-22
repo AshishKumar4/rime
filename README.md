@@ -98,7 +98,7 @@ Or build the wheel locally from this checkout:
 python3 rust/packaging/release.py wheel --out-dir dist
 ```
 
-The Python package exposes `RegionBuilder`, content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), hardware facts (`facts_catalog_targets`), PTX emission and `ptxas` inspection (`emit_gemm_bf16_leaf`, `assemble_and_inspect`), `.rimekb` bundle management, and XLA FFI capsules (`ffi_handler_capsule`).
+The Python package exposes `RegionBuilder`, content-addressed keys (`SemanticKey`, `TargetArtifactKey`, `LocalExecKey`), hardware facts (`facts_catalog_targets`), PTX emission and `ptxas` inspection (`codegen_emit_stage4_gemm_ptx`, `assemble_and_inspect`), `.rimekb` bundle management, and XLA FFI capsules (`ffi_handler_capsule`).
 
 ## Pipeline and crates
 
