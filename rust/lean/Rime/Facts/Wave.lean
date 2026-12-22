@@ -457,8 +457,6 @@ theorem spans_price_spec (blocks each joined programs : Std.U64) (wave_size coun
       step as ⟨q, hq⟩
       rw [hsplit, hjoined] at hq
       have := ceil_le_self count.val.val joined.val (by omega)
-      refine (WP.spec_ok _).mpr ?_
-      dsimp only
       rw [hkeep q (by omega), hq]
   intro join hjoin
   step as ⟨q, hq⟩
