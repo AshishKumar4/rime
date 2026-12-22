@@ -3477,12 +3477,27 @@ impl<'a> Machine<'a> {
             if warp.live != ALL_LANES {
                 return Err("some lanes of the warpgroup have exited".into());
             }
-            // Those here before wait here: what each has to do and to hold for it was looked at as it came.
-            if warp.lanes_at(pc) != ALL_LANES || peer != w && warp.parked != ALL_LANES {
+            if warp.lanes_at(pc) != ALL_LANES {
                 return Ok(Next::Wait(Park::Group));
             }
         }
         let program = self.program;
+        let op = &program.ops[pc];
+        // The others may be here without having looked at what they have to do and to hold for it.
+        for peer in group.clone().filter(|peer| *peer != w) {
+            self.check_busy(c, peer, op)?;
+            if let Some(guard) = &op.guard
+                && self.passes((c, peer), op, guard, ALL_LANES) != (ALL_LANES, 0)
+            {
+                return Ok(Next::Wait(Park::Group));
+            }
+            if op.differs {
+                let warp = self.warp_comp(c, peer) as usize;
+                for &reg in &op.decides {
+                    self.followers.agree(warp, reg, ALL_LANES);
+                }
+            }
+        }
         match &program.ops[pc].inst {
             PtxInst::SetMaxNReg { .. } => {}
             PtxInst::WgmmaFence => {

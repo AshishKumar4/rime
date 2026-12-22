@@ -1542,6 +1542,38 @@ mod tests {
         assert!(outside.contains("8200..8204"), "{outside}");
     }
 
+    /// A thread that polls once and goes on whatever it finds reads what may not be there, although a warp that ran
+    /// first would have put it there. The first warp of a group runs on from what the group does together.
+    #[test]
+    fn a_poll_that_may_fail_waits_for_nothing() {
+        let kernel = |again: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.eq.u32 %p1, %r0, 96;
+                 setp.ne.u32 %p2, %r0, 0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 bar.sync 0;
+                 wgmma.fence.sync.aligned;
+                 @%p1 st.shared.u32 [%r1+8], %r1;
+                 @%p1 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 @%p2 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                 {again}
+                 ld.shared.u32 %r2, [%r1+8];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        assert_eq!(kernel("@!%p3 bra L_POLL;"), Ok(()));
+        assert!(kernel("").is_err());
+    }
+
     /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
     /// of these adds to its descriptor.
     #[test]
