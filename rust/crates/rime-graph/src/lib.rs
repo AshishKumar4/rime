@@ -15,6 +15,7 @@
 //!
 //! [`check()`] decides whether a plan is right from the program alone, using nothing the planner worked
 //! out. It is what a caller should trust: run it on every plan before using it.
+//! `rust/lean/Rime/Graph` proves in Lean 4 that it accepts exactly the right plans, and what one guarantees.
 //!
 //! Where a step runs on several devices, [`agree()`] decides from the [`Schedule`] of collectives of each
 //! whether all of them get to its end.
