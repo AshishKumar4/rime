@@ -335,6 +335,7 @@ spelled! {
         SetpGtF32 = "setp.gt.f32",
         SetpLeF32 = "setp.le.f32",
         SetpLtF32 = "setp.lt.f32",
+        SetpNeF32 = "setp.ne.f32",
         SetpNanF32 = "setp.nan.f32",
         SetpEqS32 = "setp.eq.s32",
         SetpGeS32 = "setp.ge.s32",
@@ -412,6 +413,7 @@ impl ScalarOp {
                 | Self::SetpGtF32
                 | Self::SetpLeF32
                 | Self::SetpLtF32
+                | Self::SetpNeF32
                 | Self::SetpNanF32
                 | Self::SetpEqS32
                 | Self::SetpGeS32
@@ -563,6 +565,8 @@ pub enum PtxInst<R = Reg> {
     CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
     CpAsyncWait { pending: u32 },
+    /// `cp.async.mbarrier.arrive.shared::cta.b64`: track prior `cp.async` ops onto `addr`.
+    CpAsyncMbarArrive { addr: Addr<R> },
     // --- Hopper -------------------------------------------------------------------------------
     WgmmaFence,
     WgmmaMma {
@@ -763,6 +767,7 @@ impl<R> PtxInst<R> {
             },
             Self::CpAsyncCommit => PtxInst::CpAsyncCommit,
             Self::CpAsyncWait { pending } => PtxInst::CpAsyncWait { pending: *pending },
+            Self::CpAsyncMbarArrive { addr } => PtxInst::CpAsyncMbarArrive { addr: addr.map(f) },
             Self::WgmmaFence => PtxInst::WgmmaFence,
             Self::WgmmaMma { n, k, a_elem, b_elem, acc, a, b, flags } => {
                 let a = match a {
@@ -866,6 +871,7 @@ impl<R> PtxInst<R> {
                 scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
             }
             Self::MbarInit { addr, arrivals } => vec![&mut addr.base, arrivals],
+            Self::CpAsyncMbarArrive { addr } => vec![&mut addr.base],
             Self::MbarArrive { addr, expect_tx, .. } => once(&mut addr.base).chain(expect_tx).collect(),
             Self::MbarTryWait { addr, parity, .. } => vec![&mut addr.base, parity],
             Self::MapaCluster { addr, cta, .. } => vec![addr, cta],
@@ -921,6 +927,7 @@ impl<R> PtxInst<R> {
                 | Self::Store { .. }
                 | Self::AtomSharedAddU32 { .. }
                 | Self::RedGlobalAddF32 { .. }
+                | Self::NoUnroll
         )
     }
 
@@ -939,6 +946,7 @@ impl<R> PtxInst<R> {
                 | Self::CpAsync { .. }
                 | Self::CpAsyncCommit
                 | Self::CpAsyncWait { .. }
+                | Self::CpAsyncMbarArrive { .. }
                 | Self::Tcgen05Fence { .. }
                 | Self::Tcgen05Mma { .. }
                 | Self::Tcgen05Commit { .. }
@@ -1039,6 +1047,7 @@ impl<R> PtxInst<R> {
             Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
+            Self::CpAsyncMbarArrive { .. } => "cp.async.mbarrier.arrive.shared::cta.b64".into(),
             Self::WgmmaFence => "wgmma.fence.sync.aligned".into(),
             Self::WgmmaMma { n, k, a_elem, b_elem, .. } => format!(
                 "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{}.{}",
@@ -1162,6 +1171,7 @@ impl<R: Display> Display for PtxInst<R> {
                 write!(f, " {dst}, {src}, 16, {bytes}")
             }
             Self::CpAsyncWait { pending } | Self::WgmmaWait { pending } => write!(f, " {pending}"),
+            Self::CpAsyncMbarArrive { addr } => write!(f, " {addr}"),
             Self::WgmmaMma { acc, a, b, flags, .. } => {
                 match a {
                     WgmmaA::Desc(desc) => write!(f, " {}, {desc}, {b}", Tuple(acc))?,
@@ -1665,6 +1675,9 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         (_, "barrier.cluster.wait.acquire.aligned") => Some(PtxInst::ClusterWait),
         (_, "cp.async.commit_group") => Some(PtxInst::CpAsyncCommit),
         (_, "cp.async.wait_group") => Some(PtxInst::CpAsyncWait { pending: args.count()? }),
+        (_, "cp.async.mbarrier.arrive.shared::cta.b64") => {
+            Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()? })
+        }
         (_, "cp.async.cg.shared.global") => {
             let (dst, src) = (args.addr()?, args.addr()?);
             if args.count()? != 16 {

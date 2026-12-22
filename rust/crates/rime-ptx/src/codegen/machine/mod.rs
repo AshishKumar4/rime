@@ -191,6 +191,8 @@ pub(crate) struct Program<'a> {
     fences_registers: bool,
     /// Whether some statement adds into global memory.
     reduces: bool,
+    /// Whether some statement gives all lanes one value that is unknown.
+    votes: bool,
     n_regs: usize,
 }
 
@@ -316,7 +318,7 @@ impl<'a> Program<'a> {
                 loops.push(Loop { first: target, last: pc });
                 loops.len() - 1
             });
-            let plain = inst.is_local() || matches!(inst, PtxInst::Bra { .. } | PtxInst::NoUnroll);
+            let plain = inst.is_local() || matches!(inst, PtxInst::Bra { .. });
             let (differs, around) = (false, Around::default());
             ops.push(Op {
                 guard, inst, target, repeats, uses, defs, stmt: index, plain, srcs, differs, decides, around,
@@ -331,9 +333,11 @@ impl<'a> Program<'a> {
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
         let fences_registers = uses(|inst| matches!(inst, PtxInst::WgmmaMma { .. }));
         let reduces = uses(|inst| matches!(inst, PtxInst::RedGlobalAddF32 { .. }));
+        let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
         let constants = names.constants.into_iter().map(|(constant, reg)| (reg, constant)).collect();
-        let mut program = Self { stmts, ops, loops, constants, shares_threads, fences_registers, reduces, n_regs };
+        let mut program =
+            Self { stmts, ops, loops, constants, shares_threads, fences_registers, reduces, votes, n_regs };
         program.find_differences();
         Ok(program)
     }
@@ -414,8 +418,9 @@ impl<'a> Program<'a> {
     }
 
     /// Whether lanes may differ in taking the forward branch at `pc`: only where nothing up to its
-    /// join synchronizes, exits or leaves the region. True where the region loops.
-    fn check_optional(&self, pc: usize) -> Result<bool, String> {
+    /// join synchronizes, exits or leaves the region. True where the region loops. A warp-uniform
+    /// predicate (`vote.sync.ballot.b32` etc.) may additionally skip warp-local TMEM data ops.
+    fn check_optional(&self, pc: usize, warp_uniform: bool) -> Result<bool, String> {
         let join = self.ops[pc].target;
         if join <= pc {
             return Err("a backward branch".into());
@@ -426,6 +431,13 @@ impl<'a> Program<'a> {
                 PtxInst::Bra { .. } => {
                     loops |= op.target <= at;
                     op.target > pc && op.target <= join
+                }
+                PtxInst::Tcgen05Ld { .. }
+                | PtxInst::Tcgen05St { .. }
+                | PtxInst::Tcgen05Wait { .. }
+                    if warp_uniform =>
+                {
+                    true
                 }
                 inst => inst.is_local(),
             };
@@ -1442,9 +1454,11 @@ impl<'a> Machine<'a> {
         let pred = op.guard.as_ref().map(|guard| self.ctas[c].warps[w].regs.get(guard.pred, last));
         let origin = pred.unwrap_or(Val::NEVER_WRITTEN);
         let decides = |what: String| format!("{} decides {what}", program.origin(origin));
+        let warp_uniform = mask == ALL_LANES
+            && op.guard.as_ref().is_some_and(|g| self.ctas[c].warps[w].regs.is_uniform(g.pred));
         let (region, next, loops) = match &op.inst {
             PtxInst::Bra { .. } => {
-                let loops = program.check_optional(pc).map_err(decides)?;
+                let loops = program.check_optional(pc, warp_uniform).map_err(decides)?;
                 (pc + 1..op.target, op.target, loops)
             }
             inst if inst.is_local() => (pc..pc + 1, pc + 1, false),
@@ -1510,6 +1524,13 @@ impl<'a> Machine<'a> {
                 }
             }
             PtxInst::Store { .. } | PtxInst::RedGlobalAddF32 { .. } => self.conditional_store = true,
+            PtxInst::Tcgen05Ld { .. } | PtxInst::Tcgen05St { .. } | PtxInst::Tcgen05Wait { .. }
+                if mask == ALL_LANES =>
+            {
+                self.decide(op, warp, mask)?;
+                self.coverage.executed[pc] = true;
+                self.exec_warp(c, w, pc)?;
+            }
             _ => {}
         }
         Ok(())
@@ -2182,6 +2203,13 @@ impl<'a> Machine<'a> {
         let arriving = std::mem::take(&mut barrier.arriving);
         barrier.published.acquire(&arriving);
         raise(&mut barrier.published.sync, comp, barrier.phases);
+        // Record the exact arriving clock on the completed barrier phase so consumers learning
+        // from this phase (e.g. `cp.async.mbarrier.arrive` across aux producer warps) inherit
+        // every copy queue that completed it.
+        self.issued
+            .entry((comp, barrier.phases))
+            .and_modify(|(_, known)| join(known, &arriving.sync))
+            .or_insert_with(|| (self.pc as usize, arriving.sync));
         self.completions += 1;
         self.phases = self.phases.max(barrier.phases);
         Ok(())
@@ -2197,8 +2225,8 @@ impl<'a> Machine<'a> {
     }
 
     /// The completion of the barrier's current phase.
-    fn phase_access(&mut self, index: usize) -> Access {
-        self.events.add(Event {
+    fn phase_event(&self, index: usize) -> Event {
+        Event {
             comp: self.barrier_comp(index),
             time: self.barriers[index].phases + 1,
             epoch: 0,
@@ -2206,7 +2234,12 @@ impl<'a> Machine<'a> {
             proxy: Proxy::Async,
             pc: self.pc,
             queue: None,
-        })
+        }
+    }
+
+    fn phase_access(&mut self, index: usize) -> Access {
+        let event = self.phase_event(index);
+        self.events.add(event)
     }
 
     // --- tensor memory ------------------------------------------------------------------------
@@ -2808,6 +2841,9 @@ impl<'a> Machine<'a> {
                     self.followers.scalar((warp, regs), (*scalar, *dst, &op.srcs), (mask, pc), out);
                 }
                 regs.put(*dst, mask, out);
+                if self.program.votes && mask == ALL_LANES && op.srcs.iter().all(|src| regs.is_uniform(*src)) {
+                    regs.note_uniform(*dst);
+                }
             }
             PtxInst::Unpack { dst, src } => {
                 let regs = &mut self.ctas[c].warps[w].regs;
@@ -3112,6 +3148,29 @@ impl<'a> Machine<'a> {
                 warp.observe(mask, |clock| raise(&mut clock.sync, comp, finished));
                 Ok(Next::Advance)
             }
+            PtxInst::CpAsyncMbarArrive { addr } => {
+                self.close_copies((c, w), pc, mask);
+                let comp = self.copy_comp(c, w);
+                let finished = self.ctas[c].warps[w].groups;
+                for lane in lanes(mask) {
+                    let at = self.shared_addr((c, w, lane), addr)?;
+                    let by = self.agent(c, w, lane, Proxy::Async);
+                    let index = self.visible_barrier(c, by, at)?;
+                    if let Some(ticket) = self.ctas[c].warps[w].copies_open[lane].take() {
+                        let event = self.phase_event(index);
+                        let ticket = &mut self.tickets[ticket as usize];
+                        ticket.copied = Some((comp, finished));
+                        match ticket.done.iter_mut().find(|(_, done)| *done == event) {
+                            Some((lanes, _)) => *lanes |= 1 << lane,
+                            None => ticket.done.push((1 << lane, event)),
+                        }
+                    }
+                    let mut clock = self.release(c, w, 1 << lane);
+                    raise(&mut clock.sync, comp, finished);
+                    self.arrive(index, 1, 0, &clock)?;
+                }
+                Ok(Next::Advance)
+            }
             PtxInst::Tcgen05Fence { after_sync } => {
                 let warp = &mut self.ctas[c].warps[w];
                 if *after_sync {
@@ -3138,9 +3197,9 @@ impl<'a> Machine<'a> {
                 self.tensor_product((c, w, mask.trailing_zeros() as usize), inst)?;
                 Ok(Next::Advance)
             }
-            PtxInst::Tcgen05Cp { dst, src, .. } => {
+            PtxInst::Tcgen05Cp { group, dst, src } => {
                 let lane = mask.trailing_zeros() as usize;
-                self.copy_scales((c, w, lane), dst, *src)?;
+                self.copy_scales((c, w, lane), *group, dst, *src)?;
                 Ok(Next::Advance)
             }
             PtxInst::Tcgen05Commit { bar, peers, .. } => {
@@ -3263,6 +3322,7 @@ impl<'a> Machine<'a> {
                 let regs = &mut self.ctas[c].warps[w].regs;
                 let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
                 regs.fill(*dst, ALL_LANES, out);
+                regs.note_uniform(*dst);
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;
@@ -4057,19 +4117,33 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns.
-    fn copy_scales(&mut self, place: (usize, usize, usize), dst: &Addr<u32>, src: u32) -> Step<()> {
+    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns (both CTAs on `cta_group::2`).
+    fn copy_scales(
+        &mut self,
+        place: (usize, usize, usize),
+        group: u32,
+        dst: &Addr<u32>,
+        src: u32,
+    ) -> Step<()> {
         let (c, w, lane) = place;
         let desc = self.known(self.ctas[c].warps[w].regs.get(src, lane), "a matrix descriptor")?;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let from = ((desc & 0x3fff) << 4) as u32;
+        let to = self.shared_addr(place, dst)?;
+        let ctas = match group {
+            1 => c..c + 1,
+            _ if self.ctas.len() == 2 => 0..2,
+            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
+        };
         let mut causes = Vec::new();
-        self.shared_causes(&mut causes, c, &[(from, 512)], false)?;
-        self.shared_read(c, by, from, 512, access)?;
-        let cells = self.cells(c, self.shared_addr(place, dst)?, 4, None)?;
-        self.tmem_causes(&mut causes, c, &cells, true, queue);
-        self.tmem_write(c, by, &cells, access)?;
+        for cta in ctas {
+            self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;
+            self.shared_read(cta, by, from, 512, access)?;
+            let cells = self.cells(cta, to, 4, None)?;
+            self.tmem_causes(&mut causes, cta, &cells, true, queue);
+            self.tmem_write(cta, by, &cells, access)?;
+        }
         self.note_product(place, &causes);
         Ok(())
     }

@@ -31,7 +31,7 @@ Key classes and functions exposed by `_rime`:
 - **Canonicalization & IR:** `CanonSession`, `RegionBuilder`, `CANON_NODE_KINDS`, `blake3_array_fingerprint`, `blake3_domain_bytes`, `blake3_file`, `derive_target_artifact_key`, `fresh_local_exec_key`.
 - **Hardware facts & pricing:** registered via `facts_py` (`target_by_generation`, `catalog_targets`, `Work`, `Rates`, `Chain`).
 - **E-graph & proofs:** registered via `algebra_py`, `algebra_proofs_py`, and `native_algebra_py`.
-- **PTX, CUBIN & bundles:** `emit_gemm_bf16_leaf`, `gemm_leaf_grid`, `probe_ptxas_binary`, `assemble_and_inspect`, `inspect_cubin_bytes`, `export_kernel_bundle`, `install_kernel_bundle`, `inspect_kernel_bundle`, `install_verified_image`, `has_verified_image`.
+- **PTX, CUBIN & bundles:** `codegen_emit_stage4_gemm_ptx`, `probe_ptxas_binary`, `assemble_and_inspect`, `inspect_cubin_bytes`, `export_kernel_bundle`, `install_kernel_bundle`, `inspect_kernel_bundle`, `install_verified_image`, `has_verified_image`.
 - **XLA FFI & persistent cache:** `ffi_handler_capsule`, `encode_launch_descriptor`, `decode_launch_descriptor`, `set_persistent_cache_dir`, `install_schedule_ref`, `lookup_schedule_ref_verified`, `ffi_probe_snapshot`.
 
 ## Verification commands

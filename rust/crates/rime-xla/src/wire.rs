@@ -11,8 +11,6 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 pub const MAGIC_PLAN_REQ: &[u8; 4] = b"RXPL";
 pub const MAGIC_PLAN_RESP: &[u8; 4] = b"RXPR";
-pub const MAGIC_KERNEL_PLAN: &[u8; 4] = b"RXKP";
-const MAGIC_KERNEL_PLAN_LE: u32 = u32::from_le_bytes(*MAGIC_KERNEL_PLAN);
 pub const MAGIC_COMPILE_REQ: &[u8; 4] = b"RXCK";
 pub const MAGIC_COMPILE_RESP: &[u8; 4] = b"RXKR";
 
@@ -211,50 +209,6 @@ pub struct RegionPlanResponse {
     pub result_layouts: Vec<Vec<u32>>,
     pub output_aliases: Vec<OutputAlias>,
     pub backend_config: Vec<u8>,
-}
-
-/// Accumulation semantics for a `GemmBf16Leaf` kernel plan.
-///
-/// Distinctly separates FP32-accumulated FFI in-place update (`bf16(f32(A @ B) + f32(C))`) from
-/// XLA's BF16-rounded residual fusion (`add(bf16(A @ B), C)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum AccumulateMode {
-    None = 0,
-    InplaceFp32 = 1,
-    ResidualBf16 = 2,
-}
-
-impl AccumulateMode {
-    pub const fn to_u8(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::InplaceFp32 => 1,
-            Self::ResidualBf16 => 2,
-        }
-    }
-
-    pub const fn from_u8(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::None),
-            1 => Some(Self::InplaceFp32),
-            2 => Some(Self::ResidualBf16),
-            _ => None,
-        }
-    }
-}
-
-/// Canonical family-specific kernel plan stored inside `HloCustomCallInstruction::backend_config`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KernelPlan {
-    GemmBf16Leaf {
-        m: u64,
-        n: u64,
-        k: u64,
-        transpose_a: bool,
-        transpose_b: bool,
-        accumulate: AccumulateMode,
-    },
 }
 
 /// Request from XLA's native `"__rime$kernel"` handler after `LayoutAssignment` and
@@ -852,155 +806,6 @@ impl RegionPlanResponse {
     }
 }
 
-/// Fixed wire byte length for [`KernelPlan::GemmBf16Leaf`] (`4 magic + 4 abi + 1 tag + 24 dims + 3 flags`).
-pub const KERNEL_PLAN_GEMM_LEAF_BYTES: usize = 36;
-
-/// Allocation-free decode fault for [`KernelPlan::decode_checked`] (Kani-verifiable without `core::fmt`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KernelPlanDecodeError {
-    Truncated,
-    BadMagic,
-    UnsupportedVersion(u32),
-    UnknownTag(u8),
-    InvalidBool(u8),
-    TrailingBytes,
-}
-
-fn put_u32_le(dst: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    dst[off] = b[0];
-    dst[off + 1] = b[1];
-    dst[off + 2] = b[2];
-    dst[off + 3] = b[3];
-}
-
-fn put_u64_le(dst: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        dst[off + i] = b[i];
-        i += 1;
-    }
-}
-
-fn get_u32_le(src: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
-}
-
-fn get_u64_le(src: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        src[off],
-        src[off + 1],
-        src[off + 2],
-        src[off + 3],
-        src[off + 4],
-        src[off + 5],
-        src[off + 6],
-        src[off + 7],
-    ])
-}
-
-const fn parse_wire_bool(b: u8) -> Result<bool, KernelPlanDecodeError> {
-    match b {
-        0 => Ok(false),
-        1 => Ok(true),
-        other => Err(KernelPlanDecodeError::InvalidBool(other)),
-    }
-}
-
-impl KernelPlan {
-    /// Zero-allocation canonical wire encoding of a [`KernelPlan`].
-    pub fn encode_fixed(&self) -> [u8; KERNEL_PLAN_GEMM_LEAF_BYTES] {
-        let mut out = [0u8; KERNEL_PLAN_GEMM_LEAF_BYTES];
-        put_u32_le(&mut out, 0, MAGIC_KERNEL_PLAN_LE);
-        put_u32_le(&mut out, 4, RIME_XLA_ABI_VERSION);
-        match *self {
-            Self::GemmBf16Leaf {
-                m,
-                n,
-                k,
-                transpose_a,
-                transpose_b,
-                accumulate,
-            } => {
-                out[8] = 1;
-                put_u64_le(&mut out, 9, m);
-                put_u64_le(&mut out, 17, n);
-                put_u64_le(&mut out, 25, k);
-                out[33] = if transpose_a { 1 } else { 0 };
-                out[34] = if transpose_b { 1 } else { 0 };
-                out[35] = accumulate.to_u8();
-            }
-        }
-        out
-    }
-
-    /// Zero-allocation canonical wire decoder shared by production `decode`, Kani, and Lean proofs.
-    pub fn decode_checked(bytes: &[u8]) -> Result<Self, KernelPlanDecodeError> {
-        if bytes.len() < 9 {
-            return Err(KernelPlanDecodeError::Truncated);
-        }
-        if get_u32_le(bytes, 0) != MAGIC_KERNEL_PLAN_LE {
-            return Err(KernelPlanDecodeError::BadMagic);
-        }
-        let ver = get_u32_le(bytes, 4);
-        if ver != RIME_XLA_ABI_VERSION {
-            return Err(KernelPlanDecodeError::UnsupportedVersion(ver));
-        }
-        match bytes[8] {
-            1 => {
-                if bytes.len() < KERNEL_PLAN_GEMM_LEAF_BYTES {
-                    return Err(KernelPlanDecodeError::Truncated);
-                }
-                if bytes.len() > KERNEL_PLAN_GEMM_LEAF_BYTES {
-                    return Err(KernelPlanDecodeError::TrailingBytes);
-                }
-                let m = get_u64_le(bytes, 9);
-                let n = get_u64_le(bytes, 17);
-                let k = get_u64_le(bytes, 25);
-                let transpose_a = parse_wire_bool(bytes[33])?;
-                let transpose_b = parse_wire_bool(bytes[34])?;
-                let accumulate = match AccumulateMode::from_u8(bytes[35]) {
-                    Some(mode) => mode,
-                    None => return Err(KernelPlanDecodeError::UnknownTag(bytes[35])),
-                };
-                Ok(Self::GemmBf16Leaf {
-                    m,
-                    n,
-                    k,
-                    transpose_a,
-                    transpose_b,
-                    accumulate,
-                })
-            }
-            other => Err(KernelPlanDecodeError::UnknownTag(other)),
-        }
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
-        Ok(self.encode_fixed().to_vec())
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        Self::decode_checked(bytes).map_err(|err| match err {
-            KernelPlanDecodeError::Truncated => XlaError::Wire("truncated KernelPlan frame".into()),
-            KernelPlanDecodeError::BadMagic => XlaError::Wire("bad KernelPlan magic".into()),
-            KernelPlanDecodeError::UnsupportedVersion(v) => XlaError::Wire(format!(
-                "unsupported KernelPlan ABI version {v} (expected {RIME_XLA_ABI_VERSION})"
-            )),
-            KernelPlanDecodeError::UnknownTag(t) => {
-                XlaError::Wire(format!("unknown KernelPlan tag {t}"))
-            }
-            KernelPlanDecodeError::InvalidBool(b) => {
-                XlaError::Wire(format!("invalid boolean byte {b} in KernelPlan"))
-            }
-            KernelPlanDecodeError::TrailingBytes => {
-                XlaError::Wire("trailing bytes in KernelPlan frame".into())
-            }
-        })
-    }
-}
-
 /// Pointer-free TMA tensor map descriptor bound to one operand or result buffer in
 /// `CompileKernelResponse`, matching `stream_executor::gpu::TmaDescriptor::Create(...)` 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1490,7 +1295,7 @@ mod tests {
             driver_ptx_minor: 8,
         };
         let bad_attr_req = RegionPlanRequest {
-            composite_name: "rime.gemm_bf16_leaf".into(),
+            composite_name: "rime.gemm".into(),
             composite_version: 1,
             target,
             operands: Vec::new(),
@@ -1501,16 +1306,7 @@ mod tests {
         assert!(bad_attr_req.encode().is_err());
 
         let empty_finalized = CompileKernelRequest {
-            backend_config: KernelPlan::GemmBf16Leaf {
-                m: 16,
-                n: 16,
-                k: 16,
-                transpose_a: false,
-                transpose_b: false,
-                accumulate: AccumulateMode::None,
-            }
-            .encode()
-            .unwrap(),
+            backend_config: b"RXG4test".to_vec(),
             target,
             operands: vec![TensorDesc {
                 dtype: Dtype::Bf16,
@@ -1542,16 +1338,7 @@ mod tests {
             dims: Vec::new(),
             minor_to_major: Vec::new(),
         };
-        let plan_bytes = KernelPlan::GemmBf16Leaf {
-            m: 16,
-            n: 16,
-            k: 16,
-            transpose_a: false,
-            transpose_b: false,
-            accumulate: AccumulateMode::None,
-        }
-        .encode()
-        .unwrap();
+        let plan_bytes = b"RXG4test".to_vec();
         for (n_ops, n_res) in [(1, 2), (5, 1)] {
             let scalar_req = CompileKernelRequest {
                 backend_config: plan_bytes.clone(),
@@ -1687,32 +1474,5 @@ mod kani_proofs {
                 }
             }
         }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn kani_kernel_plan_decode_never_panics() {
-        let len: usize = kani::any();
-        kani::assume(len <= 40);
-        let buf: [u8; 40] = kani::any();
-        let _ = KernelPlan::decode_checked(&buf[..len]);
-    }
-
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn kani_kernel_plan_roundtrip_bijective() {
-        let acc_tag: u8 = kani::any();
-        kani::assume(acc_tag <= 2);
-        let plan = KernelPlan::GemmBf16Leaf {
-            m: kani::any(),
-            n: kani::any(),
-            k: kani::any(),
-            transpose_a: kani::any(),
-            transpose_b: kani::any(),
-            accumulate: AccumulateMode::from_u8(acc_tag).unwrap(),
-        };
-        let encoded = plan.encode_fixed();
-        let decoded = KernelPlan::decode_checked(&encoded).expect("encoded plan must decode");
-        assert_eq!(decoded, plan);
     }
 }

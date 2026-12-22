@@ -656,9 +656,14 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     # A dense plan comes with its predicted time; a routed one is not priced.
     assert plan_b300["seconds"] > 0 and plan_gmm["seconds"] is None
     plan_tgmm = rime.codegen_plan_gemm_launch(
-        "sm_103a", 4096, 128, 128, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4
+        "sm_103a", 4096, 128, 128, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4,
+        allow_split_k=True,
     )
-    assert plan_tgmm["grid_block_n"] == 1 and plan_tgmm["splits"] >= 2
+    assert plan_tgmm["admitted"] is True and plan_tgmm["grid_block_n"] == 1 and plan_tgmm["splits"] >= 2
+    plan_tgmm_det = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4096, 128, 128, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4,
+    )
+    assert plan_tgmm_det["splits"] == 1
 
     # Hopper persistent ping-pong plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
     plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", 1024, 1024, 1024, persistent=True)
@@ -971,11 +976,32 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
             [],
         )
 
-    # Grouped gmm and tgmm reject sub-byte FP4 cleanly.
+    # v0.1.6: Block-scaled MXFP8/NVFP4 grouped gmm & tgmm with rank-4/5 tiled input scales.
+    gmm_mx = rime.codegen_emit_grouped_gmm_ptx(
+        "sm_100a", 256, 256, 256, 4, dtype="f8e4m3", scale_mode="mxfp8",
+        output_dtype="bf16", input_tiled_scales=True,
+    )
+    assert "tcgen05.mma" in gmm_mx["ptx_text"]
+    tgmm_nv = rime.codegen_emit_grouped_tgmm_ptx(
+        "sm_100a", 512, 256, 256, 4, dtype="nvfp4", scale_mode="nvfp4",
+        output_dtype="f32", input_tiled_scales=True, allow_split_k=True,
+    )
+    assert "tcgen05.mma" in tgmm_nv["ptx_text"]
+    assert tgmm_nv["zeroed_ret_indices"] == [0]
+    tgmm_nv_ow = rime.codegen_emit_grouped_tgmm_ptx(
+        "sm_100a", 512, 256, 256, 4, dtype="nvfp4", scale_mode="nvfp4",
+        output_dtype="f32", input_tiled_scales=True,
+    )
+    assert tgmm_nv_ow["zeroed_ret_indices"] == []
+    # Grouped gmm and tgmm still reject unsupported step_scales_1x128 cleanly.
     with pytest.raises(ValueError):
-        rime.codegen_emit_grouped_gmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
+        rime.codegen_emit_grouped_gmm_ptx(
+            "sm_100a", 128, 128, 256, 4, dtype="f8e4m3", scale_mode="step_scales_1x128"
+        )
     with pytest.raises(ValueError):
-        rime.codegen_emit_grouped_tgmm_ptx("sm_100a", 128, 128, 256, 4, dtype="nvfp4")
+        rime.codegen_emit_grouped_tgmm_ptx(
+            "sm_100a", 128, 128, 256, 4, dtype="f8e4m3", scale_mode="step_scales_1x128"
+        )
 
     # Raw FFI default (`allow_split_k=False`) selects overwrite schedule (`splits == 1`,
     # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]`.

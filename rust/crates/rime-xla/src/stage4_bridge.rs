@@ -279,9 +279,9 @@ pub(crate) fn tensor_to_buffer_contract(
     require_layout: bool,
     family_label: &str,
 ) -> Result<BufferContract, XlaError> {
-    if desc.dims.is_empty() || desc.dims.len() > 4 {
+    if desc.dims.is_empty() || desc.dims.len() > 5 {
         return Err(XlaError::Verification(format!(
-            "{family_label} requires tensor rank 1..=4, got rank {}",
+            "{family_label} requires tensor rank 1..=5, got rank {}",
             desc.dims.len()
         )));
     }
@@ -294,7 +294,7 @@ pub(crate) fn tensor_to_buffer_contract(
         )));
     }
     let dtype = wire_dtype_to_buffer_dtype(desc.dtype)?;
-    let mut dims = [1u64; 4];
+    let mut dims = [1u64; 5];
     for (i, &d) in desc.dims.iter().enumerate() {
         dims[i] = d;
     }

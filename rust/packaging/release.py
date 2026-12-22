@@ -58,6 +58,86 @@ _PLAT_TAG_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _GLIBC_VER_RE = re.compile(r"^([0-9]+)\.([0-9]+)$")
 _MANYLINUX_LEGACY = {"manylinux1": (2, 5), "manylinux2010": (2, 12), "manylinux2014": (2, 17)}
 
+_SMOKE_DLOPEN_CPP = r"""
+#include <cassert>
+#include <dlfcn.h>
+#include <iostream>
+#include <string>
+#include "rime_xla.h"
+#include "rime_xla_wire.hpp"
+
+int main(int argc, char** argv) {
+  assert(argc == 2);
+  void* handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    std::cerr << "dlopen failed: " << dlerror() << "\n";
+    return 1;
+  }
+  rime::xla_wire::RimeXlaApi api;
+  api.abi_version = reinterpret_cast<uint32_t (*)(void)>(dlsym(handle, "rime_xla_abi_version"));
+  api.plan_region = reinterpret_cast<int32_t (*)(const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
+      dlsym(handle, "rime_xla_plan_region"));
+  api.compile_kernel =
+      reinterpret_cast<int32_t (*)(const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
+          dlsym(handle, "rime_xla_compile_kernel"));
+  api.free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(dlsym(handle, "rime_xla_free_buf"));
+  assert(api.valid());
+  assert(api.abi_version() == RIME_XLA_ABI_VERSION);
+
+  // Verify RTLD_NOLOAD locates the already-loaded library by its unversioned SONAME.
+  void* noload = dlopen("librime_xla.so", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+  assert(noload == handle);
+
+  rime::xla_wire::RegionPlanRequest req;
+  req.composite_name = "rime.gemm";
+  req.composite_version = 1;
+  req.target.sm_major = 9;
+  req.target.sm_minor = 0;
+  req.target.arch_suffix = rime::xla_wire::ArchSuffix::kAccelerated;
+  req.operands = {
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
+  };
+  req.results = {{rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}}};
+  req.attrs = {};
+
+  rime::xla_wire::RegionPlanResponse plan;
+  std::string err;
+  assert(rime::xla_wire::PlanRegion(api, req, plan, err) == RIME_XLA_STATUS_OK);
+  assert(plan.custom_call_target == RIME_XLA_CUSTOM_CALL_TARGET);
+
+  rime::xla_wire::CompileKernelRequest creq;
+  creq.backend_config = plan.backend_config;
+  creq.target = req.target;
+  creq.operands = req.operands;
+  creq.results = req.results;
+  rime::xla_wire::CompileKernelResponse kresp;
+  assert(rime::xla_wire::CompileKernel(api, creq, kresp, err) == RIME_XLA_STATUS_OK);
+  assert(!kresp.entry_symbol.empty() && !kresp.payload_bytes.empty());
+
+  rime::xla_wire::RegionPlanRequest rows_req;
+  rows_req.composite_name = "rime.swiglu";
+  rows_req.composite_version = 1;
+  rows_req.target = req.target;
+  rows_req.operands = {{rime::xla_wire::Dtype::kBf16, {64, 256}, {1, 0}}};
+  rows_req.results = {{rime::xla_wire::Dtype::kBf16, {64, 128}, {1, 0}}};
+  rows_req.attrs = {{"layout", std::string("packed")}, {"backward", false}};
+  rime::xla_wire::RegionPlanResponse rows_plan;
+  assert(rime::xla_wire::PlanRegion(api, rows_req, rows_plan, err) == RIME_XLA_STATUS_OK);
+  rime::xla_wire::CompileKernelRequest rows_creq;
+  rows_creq.backend_config = rows_plan.backend_config;
+  rows_creq.target = rows_req.target;
+  rows_creq.operands = rows_req.operands;
+  rows_creq.results = rows_req.results;
+  rime::xla_wire::CompileKernelResponse rows_kresp;
+  assert(rime::xla_wire::CompileKernel(api, rows_creq, rows_kresp, err) == RIME_XLA_STATUS_OK);
+  assert(rows_kresp.arg_bindings.size() == 4);
+
+  std::cout << "RIME_XLA_DLOPEN_OK:" << kresp.entry_symbol << "\n";
+  return 0;
+}
+"""
+
 _SMOKE_CPP = r"""
 #include <cassert>
 #include <iostream>
@@ -68,17 +148,17 @@ _SMOKE_CPP = r"""
 int main() {
   assert(rime_xla_abi_version() == RIME_XLA_ABI_VERSION);
   rime::xla_wire::RegionPlanRequest req;
-  req.composite_name = "rime.gemm_bf16_leaf";
+  req.composite_name = "rime.gemm";
   req.composite_version = 1;
   req.target.sm_major = 9;
   req.target.sm_minor = 0;
   req.target.arch_suffix = rime::xla_wire::ArchSuffix::kAccelerated;
   req.operands = {
-      {rime::xla_wire::Dtype::kBf16, {32, 64}, {1, 0}},
-      {rime::xla_wire::Dtype::kBf16, {64, 32}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
+      {rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}},
   };
-  req.results = {{rime::xla_wire::Dtype::kBf16, {32, 32}, {1, 0}}};
-  req.attrs = {{"transpose_a", false}, {"transpose_b", false}};
+  req.results = {{rime::xla_wire::Dtype::kBf16, {128, 128}, {1, 0}}};
+  req.attrs = {};
 
   rime::xla_wire::RegionPlanResponse plan;
   std::string err;
@@ -341,6 +421,71 @@ def _parse_elf64_info(
 def _parse_elf64_shared_info(data: bytes) -> tuple[int, set[str]]:
     """Returns `(e_machine, defined_dynamic_exports)` for a 64-bit ELF shared object."""
     return _parse_elf64_info(data, allowed_e_types=(3,), sym_section_type=11)
+
+
+def _parse_elf64_soname(data: bytes) -> str | None:
+    """Returns the `DT_SONAME` string of a 64-bit ELF shared object, or `None` if absent."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] not in (1, 2):
+        raise ValueError("not a 64-bit ELF binary")
+    end = "<" if data[5] == 1 else ">"
+    (e_shoff,) = struct.unpack_from(f"{end}Q", data, 40)
+    e_shentsize, e_shnum = struct.unpack_from(f"{end}HH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64:
+        raise ValueError("ELF section table missing or truncated")
+    if e_shnum == 0 and e_shoff + e_shentsize <= len(data):
+        (e_shnum,) = struct.unpack_from(f"{end}Q", data, e_shoff + 32)
+    if e_shnum == 0 or e_shoff + e_shnum * e_shentsize > len(data):
+        raise ValueError("ELF section table missing or truncated")
+    sections: list[tuple[int, int, int, int, int]] = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        (sh_type,) = struct.unpack_from(f"{end}I", data, off + 4)
+        sh_offset, sh_size, sh_link = struct.unpack_from(f"{end}QQI", data, off + 24)
+        (sh_entsize,) = struct.unpack_from(f"{end}Q", data, off + 56)
+        sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+        if sh_type != 6:  # SHT_DYNAMIC
+            continue
+        ent_sz = sh_entsize if sh_entsize >= 16 else 16
+        if sh_link >= len(sections):
+            continue
+        _, str_off, str_size, _, _ = sections[sh_link]
+        if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+            raise ValueError("ELF SHT_DYNAMIC/dynstr section out of bounds")
+        pos = sh_offset
+        while pos + ent_sz <= sh_offset + sh_size:
+            d_tag, d_val = struct.unpack_from(f"{end}qQ", data, pos)
+            if d_tag == 0:
+                break
+            if d_tag == 14:  # DT_SONAME
+                return _read_cstr(data, str_off + d_val, str_off + str_size)
+            pos += ent_sz
+    return None
+
+
+def verify_xla_cdylib(
+    lib_path: Path, arch: str, *, lib_bytes: bytes | None = None
+) -> bytes:
+    """Validates a Linux `librime_xla.so` cdylib: ELF64 arch, unversioned `DT_SONAME=librime_xla.so`,
+    and exact dynamic function export set equal to `_REQUIRED_C_ABI_SYMBOLS`."""
+    data = lib_bytes if lib_bytes is not None else lib_path.read_bytes()
+    if not data:
+        raise ValueError(f"XLA cdylib is empty: {lib_path}")
+    if arch not in _ELF_MACHINE_BY_ARCH:
+        raise ValueError(f"unsupported Linux arch for librime_xla.so: {arch!r}")
+    e_machine, exports = _parse_elf64_shared_info(data)
+    if e_machine != _ELF_MACHINE_BY_ARCH[arch]:
+        raise ValueError(f"{lib_path} ELF machine {e_machine} disagrees with arch {arch!r}")
+    soname = _parse_elf64_soname(data)
+    if soname != "librime_xla.so":
+        raise ValueError(f"{lib_path} DT_SONAME is {soname!r}, expected 'librime_xla.so'")
+    if exports != _REQUIRED_C_ABI_SYMBOLS:
+        missing = sorted(_REQUIRED_C_ABI_SYMBOLS - exports)
+        extra = sorted(exports - _REQUIRED_C_ABI_SYMBOLS)
+        raise ValueError(
+            f"{lib_path} dynamic export set mismatch: missing={missing} extra={extra}"
+        )
+    return data
 
 
 def _parse_macho_slice(
@@ -794,6 +939,69 @@ def build_extension_binary(repo_root: Path, work_dir: Path, *, glibc: str | None
     return built
 
 
+def build_xla_cdylib(
+    repo_root: Path,
+    work_dir: Path,
+    *,
+    glibc: str | None = None,
+    target_triple: str | None = None,
+    target_dir: Path | None = None,
+) -> Path:
+    """Builds Linux `librime_xla.so` (`cdylib`) with the exact same glibc floor as `_rime.abi3.so`."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    triple = target_triple or default_target_triple()
+    if "linux" not in triple:
+        raise ValueError(f"librime_xla.so cdylib is Linux-only, got {triple!r}")
+    if not _TRIPLE_RE.fullmatch(triple):
+        raise ValueError(f"invalid Rust target triple: {triple!r}")
+    with tempfile.TemporaryDirectory(prefix="rx_", dir=work_dir) as short_target_dir:
+        cargo_sub = "build"
+        if glibc:
+            maj, minor = _parse_glibc(glibc)
+            if shutil.which("cargo-zigbuild") is None:
+                raise RuntimeError("--glibc for librime_xla.so requires cargo-zigbuild on PATH")
+            cargo_sub = "zigbuild"
+            cargo_target = f"{triple}.{maj}.{minor}"
+        else:
+            cargo_target = triple
+        cmd = [
+            "cargo",
+            cargo_sub,
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "-p",
+            "rime-xla",
+            "--target",
+            cargo_target,
+            "--message-format=json-render-diagnostics",
+        ]
+        toolchain = repo_root / "tools" / "rust_toolchain.sh"
+        full_cmd = (
+            ["sh", str(toolchain), *cmd] if sys.platform == "linux" and toolchain.is_file() else cmd
+        )
+        env = dict(os.environ)
+        if target_dir is not None:
+            env["CARGO_TARGET_DIR"] = str(target_dir)
+        else:
+            env.setdefault("CARGO_TARGET_DIR", short_target_dir)
+        proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"cargo {cargo_sub} -p rime-xla --target {cargo_target} failed "
+                f"(exit {proc.returncode}):\n{proc.stderr.strip()}"
+            )
+        built_artifact = _extract_cargo_artifact(
+            proc.stdout, target_name="rime_xla", crate_type="cdylib"
+        )
+        built = work_dir / "librime_xla.so"
+        shutil.copyfile(built_artifact, built)
+    if not built.is_file() or built.stat().st_size == 0:
+        raise FileNotFoundError(f"built librime_xla.so missing or empty at {built}")
+    return built
+
+
 def _render_metadata(version: str, readme_text: str) -> str:
     return "\n".join(
         [
@@ -864,6 +1072,7 @@ def package_wheel(
     out_dir: Path,
     *,
     prebuilt_ext: Path | None = None,
+    prebuilt_xla_lib: Path | None = None,
     platform_tag: str | None = None,
     glibc: str | None = None,
     version_override: str | None = None,
@@ -872,17 +1081,35 @@ def package_wheel(
     version = normalize_wheel_version(raw_version)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    xla_lib_bytes: bytes | None = None
     with tempfile.TemporaryDirectory(prefix=".rime_ext_build_", dir=out_dir) as build_dir:
+        build_path = Path(build_dir)
         ext_src = (
             prebuilt_ext
             if prebuilt_ext is not None
-            else build_extension_binary(repo_root, Path(build_dir), glibc=glibc)
+            else build_extension_binary(repo_root, build_path, glibc=glibc)
         )
         raw_ext = ext_src.read_bytes()
         plat_tag = platform_tag or default_platform_tag(ext_bytes=raw_ext, glibc=glibc)
         if not _PLAT_TAG_RE.fullmatch(plat_tag):
             raise ValueError(f"invalid platform tag: {plat_tag!r}")
         ext_bytes = verify_extension_binary(ext_src, plat_tag, glibc=glibc, ext_bytes=raw_ext)
+
+        is_linux_wheel = plat_tag.startswith(("linux_", "manylinux_"))
+        if is_linux_wheel and (prebuilt_xla_lib is not None or prebuilt_ext is None):
+            ml = _parse_manylinux_tag(plat_tag)
+            arch = ml[1] if ml is not None else plat_tag.split("_", 1)[1]
+            xla_src = (
+                prebuilt_xla_lib
+                if prebuilt_xla_lib is not None
+                else build_xla_cdylib(
+                    repo_root,
+                    build_path / "xla",
+                    glibc=glibc,
+                    target_triple=f"{arch}-unknown-linux-gnu",
+                )
+            )
+            xla_lib_bytes = verify_xla_cdylib(xla_src, arch)
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"
     init_text = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
@@ -916,6 +1143,8 @@ def package_wheel(
         (f"{dist_info}/licenses/LICENSE", _find_apache_license(repo_root), False),
         (f"{dist_info}/licenses/highs-LICENSE", _find_highs_license(repo_root), False),
     ]
+    if xla_lib_bytes is not None:
+        entries.append(("rime/librime_xla.so", xla_lib_bytes, True))
     stub_path = repo_root / "src" / "_rime.pyi"
     if stub_path.is_file():
         stub_text = stub_path.read_text(encoding="utf-8")
@@ -1093,6 +1322,7 @@ def smoke_link_archive(archive_path: Path, scratch_root: Path) -> str:
                 cxx,
                 "-std=c++17",
                 "-fno-exceptions",
+                "-DRIME_XLA_STATIC_LINK",
                 f"-I{pkg / 'include'}",
                 str(src_cpp),
                 str(pkg / "lib" / "librime_xla.a"),
@@ -1106,6 +1336,31 @@ def smoke_link_archive(archive_path: Path, scratch_root: Path) -> str:
         out = run.stdout.strip()
         if not out.startswith("RIME_XLA_SMOKE_OK:"):
             raise RuntimeError(f"unexpected smoke binary output: {out!r}")
+
+        cdylib_path = pkg / "lib" / "librime_xla.so"
+        if sys.platform == "linux" and cdylib_path.is_file():
+            dl_cpp = tmp / "smoke_dlopen.cpp"
+            dl_bin = tmp / "smoke_dlopen"
+            dl_cpp.write_text(_SMOKE_DLOPEN_CPP, encoding="utf-8")
+            subprocess.run(
+                [
+                    cxx,
+                    "-std=c++17",
+                    "-fno-exceptions",
+                    f"-I{pkg / 'include'}",
+                    str(dl_cpp),
+                    "-ldl",
+                    "-o",
+                    str(dl_bin),
+                ],
+                check=True,
+            )
+            dl_run = subprocess.run(
+                [str(dl_bin), str(cdylib_path)], capture_output=True, text=True, check=True
+            )
+            dl_out = dl_run.stdout.strip()
+            if not dl_out.startswith("RIME_XLA_DLOPEN_OK:"):
+                raise RuntimeError(f"unexpected dlopen smoke binary output: {dl_out!r}")
         return out
 
 
@@ -1132,6 +1387,7 @@ def package_rime_xla_archive(
     out_dir: Path,
     *,
     prebuilt_lib: Path | None = None,
+    prebuilt_cdylib: Path | None = None,
     target_triple: str | None = None,
     version_override: str | None = None,
     target_dir: Path | None = None,
@@ -1160,6 +1416,21 @@ def package_rime_xla_archive(
     )
     lib_bytes = verify_staticlib_archive(lib_src, triple)
 
+    cdylib_bytes: bytes | None = None
+    if "linux" in triple and (prebuilt_cdylib is not None or prebuilt_lib is None):
+        arch = triple.split("-", 1)[0]
+        if prebuilt_cdylib is not None:
+            cdylib_bytes = verify_xla_cdylib(prebuilt_cdylib, arch)
+        else:
+            with tempfile.TemporaryDirectory(prefix=".rime_xla_so_", dir=out_dir) as so_dir:
+                so_src = build_xla_cdylib(
+                    repo_root,
+                    Path(so_dir),
+                    target_triple=triple,
+                    target_dir=target_dir,
+                )
+                cdylib_bytes = verify_xla_cdylib(so_src, arch)
+
     crate_dir = repo_root / "rust" / "crates" / "rime-xla"
     module_raw = (crate_dir / "bzlmod" / "MODULE.bazel").read_text(encoding="utf-8")
     module_text, replaced = re.subn(r'version = "[^"]+"', f'version = "{version}"', module_raw, count=1)
@@ -1167,20 +1438,20 @@ def package_rime_xla_archive(
         raise ValueError(f"could not update module version in {crate_dir / 'bzlmod' / 'MODULE.bazel'}")
 
     prefix = f"rime_xla-{version}-{triple}"
-    files: list[tuple[str, bytes]] = sorted(
-        [
-            (f"{prefix}/BUILD.bazel", (crate_dir / "bzlmod" / "BUILD.bazel").read_bytes()),
-            (f"{prefix}/LICENSE", _find_apache_license(repo_root)),
-            (f"{prefix}/MODULE.bazel", module_text.encode("utf-8")),
-            (f"{prefix}/include/rime_xla.h", (crate_dir / "include" / "rime_xla.h").read_bytes()),
-            (
-                f"{prefix}/include/rime_xla_wire.hpp",
-                (crate_dir / "include" / "rime_xla_wire.hpp").read_bytes(),
-            ),
-            (f"{prefix}/lib/librime_xla.a", lib_bytes),
-        ],
-        key=lambda item: item[0],
-    )
+    raw_files: list[tuple[str, bytes]] = [
+        (f"{prefix}/BUILD.bazel", (crate_dir / "bzlmod" / "BUILD.bazel").read_bytes()),
+        (f"{prefix}/LICENSE", _find_apache_license(repo_root)),
+        (f"{prefix}/MODULE.bazel", module_text.encode("utf-8")),
+        (f"{prefix}/include/rime_xla.h", (crate_dir / "include" / "rime_xla.h").read_bytes()),
+        (
+            f"{prefix}/include/rime_xla_wire.hpp",
+            (crate_dir / "include" / "rime_xla_wire.hpp").read_bytes(),
+        ),
+        (f"{prefix}/lib/librime_xla.a", lib_bytes),
+    ]
+    if cdylib_bytes is not None:
+        raw_files.append((f"{prefix}/lib/librime_xla.so", cdylib_bytes))
+    files: list[tuple[str, bytes]] = sorted(raw_files, key=lambda item: item[0])
 
     archive_name = f"{prefix}.tar.gz"
     archive_path = out_dir / archive_name
@@ -1220,14 +1491,16 @@ def main(argv: list[str]) -> int:
     p_wheel.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     p_wheel.add_argument("--out-dir", type=Path, required=True)
     p_wheel.add_argument("--prebuilt-ext", type=Path, default=None)
+    p_wheel.add_argument("--prebuilt-xla-lib", type=Path, default=None)
     p_wheel.add_argument("--platform-tag", type=str, default=None)
     p_wheel.add_argument("--glibc", type=str, default=None)
     p_wheel.add_argument("--version", type=str, default=None)
 
-    p_xla = sub.add_parser("xla-archive", help="Build Bzlmod @rime_xla staticlib archive.")
+    p_xla = sub.add_parser("xla-archive", help="Build Bzlmod @rime_xla archive (staticlib + Linux cdylib).")
     p_xla.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     p_xla.add_argument("--out-dir", type=Path, required=True)
     p_xla.add_argument("--prebuilt-lib", type=Path, default=None)
+    p_xla.add_argument("--prebuilt-xla-lib", type=Path, default=None)
     p_xla.add_argument("--target-triple", type=str, default=None)
     p_xla.add_argument("--target-dir", type=Path, default=None)
     p_xla.add_argument("--version", type=str, default=None)
@@ -1239,6 +1512,7 @@ def main(argv: list[str]) -> int:
             args.repo_root.resolve(),
             args.out_dir.resolve(),
             prebuilt_ext=args.prebuilt_ext.resolve() if args.prebuilt_ext else None,
+            prebuilt_xla_lib=args.prebuilt_xla_lib.resolve() if args.prebuilt_xla_lib else None,
             platform_tag=args.platform_tag,
             glibc=args.glibc,
             version_override=args.version,
@@ -1250,6 +1524,7 @@ def main(argv: list[str]) -> int:
         args.repo_root.resolve(),
         args.out_dir.resolve(),
         prebuilt_lib=args.prebuilt_lib.resolve() if args.prebuilt_lib else None,
+        prebuilt_cdylib=args.prebuilt_xla_lib.resolve() if args.prebuilt_xla_lib else None,
         target_triple=args.target_triple,
         target_dir=args.target_dir.resolve() if args.target_dir else None,
         version_override=args.version,

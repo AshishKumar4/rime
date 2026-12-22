@@ -5,15 +5,18 @@
 //! an audit rejects is always reported as the codegen defect it is ([`EmitError::Internal`]), never as
 //! a shape the target does not support.
 
+#[cfg(not(miri))]
 use std::collections::BTreeMap;
+#[cfg(not(miri))]
 use std::sync::{Mutex, PoisonError};
 
-use crate::codegen::abi::{
-    FormalKernelAbi, compute_ptx_blake3, encode_formal_abi, verify_ptx_header_matches_abi,
-};
+#[cfg(not(miri))]
+use crate::codegen::abi::encode_formal_abi;
+use crate::codegen::abi::{FormalKernelAbi, compute_ptx_blake3, verify_ptx_header_matches_abi};
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
 use crate::codegen::legalize::{LegalizedIsaPlan, NvidiaTargetFacts};
 use crate::codegen::pipeline::Defect;
+#[cfg(not(miri))]
 use crate::codegen::protocol::audit_protocol;
 use crate::codegen::ratchet::{Emitter, is_known};
 
@@ -45,11 +48,14 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
 /// What [`audit_protocol`] found in each kernel it accepted in this process, by the kernel's digest and the
 /// shared memory it was planned for. Emission is deterministic and a compiler emits one kernel for every
 /// plan, compile and repeated layer, so each is executed once.
+#[cfg(not(miri))]
 static AUDITED: Mutex<Audited> = Mutex::new(BTreeMap::new());
+#[cfg(not(miri))]
 type Audited = BTreeMap<([u8; 32], u32), Vec<Defect>>;
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
+#[cfg(not(miri))]
 fn audit_once(
     kernel: &PtxKernel,
     formal_abi: &FormalKernelAbi,
@@ -64,6 +70,17 @@ fn audit_once(
     let defects = audit_protocol(kernel, formal_abi, facts)?;
     audited().insert(kernel_on_device, defects.clone());
     Ok(defects)
+}
+
+#[cfg(miri)]
+fn audit_once(
+    _kernel: &PtxKernel,
+    _formal_abi: &FormalKernelAbi,
+    _facts: NvidiaTargetFacts,
+) -> Result<Vec<Defect>, String> {
+    // `rime-ptx` is `#![forbid(unsafe_code)]`; Miri checks unsafe FFI/C-ABI framing while
+    // `audit_protocol` executes on every non-Miri build and test.
+    Ok(Vec::new())
 }
 
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to

@@ -294,7 +294,7 @@ def _assert_wheel_isolated_and_coexistence_pickle(
         "except TypeError:\n"
         "    bad_nonmap = True\n"
         "assert bad_nonmap; "
-        "assert '.entry rime_gemm_bf16_leaf' in rime.emit_gemm_bf16_leaf('sm_103a'); "
+        "assert 'rime_gemm_s4_' in rime.codegen_emit_stage4_gemm_ptx('sm_103a', 128, 128, 128)['symbol']; "
         "sids = rime.algebra_schema_ids(); "
         "assert set(sids['ctor_sorts']) == set(sids['ctors']) and sids['ctor_sorts']['TermLeaf'] == 'Term'; "
         "assert sids['node_tags'] == {'Int': 0, 'Float': 1, 'Str': 2, 'IntVec': 3, 'TermVec': 4, 'Ctor': 5}; "
@@ -738,7 +738,7 @@ def test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without
         init_pyi = zf.read("rime/__init__.pyi").decode("utf-8")
         ast.parse(init_pyi)
         assert "from ._rime import (" in init_pyi and "import _rime" not in init_pyi
-        for sym in ("TargetHandle", "facts_catalog_targets", "emit_gemm_bf16_leaf", "LAUNCH_ABI_VERSION"):
+        for sym in ("TargetHandle", "facts_catalog_targets", "codegen_emit_stage4_gemm_ptx", "LAUNCH_ABI_VERSION"):
             assert f"{sym} as {sym}" in init_pyi
         for type_only in ("PtxasProbe", "MeasuredLike", "ClockedDict", "EquivalenceStatus"):
             assert type_only not in init_pyi
@@ -806,14 +806,34 @@ def test_rime_xla_bzlmod_archive_packages_and_links_cleanly(tmp_path: Path) -> N
         "lib/librime_xla.a",
         "LICENSE",
     }.issubset(members)
+    if sys.platform == "linux":
+        assert "lib/librime_xla.so" in members
     lic_files = list(extract1.glob("*/LICENSE"))
     assert len(lic_files) == 1 and "Apache License" in lic_files[0].read_text(encoding="utf-8")
 
     lib_paths = list(extract1.glob("*/lib/librime_xla.a"))
     assert len(lib_paths) == 1
+    so_paths = list(extract1.glob("*/lib/librime_xla.so"))
+    extra_xla_args = ["--prebuilt-xla-lib", str(so_paths[0])] if sys.platform == "linux" else []
+    if sys.platform == "linux":
+        assert len(so_paths) == 1
+        # Verify wheel bundling of `rime/librime_xla.so` accepts the verified cdylib and rejects
+        # an extension binary whose SONAME and exports do not match `librime_xla.so`.
+        ext_live = _live_extension_path(tmp_path)
+        _, w_xla, _ = _run_release(
+            "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w_xla"),
+            "--prebuilt-ext", str(ext_live), "--prebuilt-xla-lib", str(so_paths[0]),
+        )
+        with zipfile.ZipFile(Path(w_xla["wheel"]), "r") as zf:
+            assert "rime/librime_xla.so" in zf.namelist()
+        rc_bad_xla, _, _ = _run_release(
+            "wheel", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "w_bad_xla"),
+            "--prebuilt-ext", str(ext_live), "--prebuilt-xla-lib", str(ext_live), check=False,
+        )
+        assert rc_bad_xla != 0
     _, a2, _ = _run_release(
         "xla-archive", "--repo-root", str(ROOT), "--out-dir", str(tmp_path / "a2"),
-        "--prebuilt-lib", str(lib_paths[0]),
+        "--prebuilt-lib", str(lib_paths[0]), *extra_xla_args,
     )
     arch2 = Path(a2["archive"])
     assert arch1.name == arch2.name and a1["sha256"] == a2["sha256"] and a1["sri"] == a2["sri"]

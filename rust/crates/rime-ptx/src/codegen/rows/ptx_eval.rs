@@ -660,9 +660,15 @@ fn run_ptx_grid_3d_with_opts(
     let mut param_map: HashMap<String, u64> = HashMap::new();
     let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
     for (idx, (name, val)) in params.iter().enumerate() {
-        let (val, swizzle) = match val {
-            ParamVal::Swizzled(map, swizzle) => (map.as_ref(), *swizzle),
-            plain => (plain, TmaSwizzle::None),
+        let (val, explicit_swizzle) = match val {
+            ParamVal::Swizzled(map, swizzle) => (map.as_ref(), Some(*swizzle)),
+            plain => (plain, None),
+        };
+        let default_swizzle = |box_cols: u32, elem_bytes: u32| match box_cols * elem_bytes {
+            128 => TmaSwizzle::B128,
+            64 => TmaSwizzle::B64,
+            32 => TmaSwizzle::B32,
+            _ => TmaSwizzle::None,
         };
         let bits = match *val {
             ParamVal::Swizzled(..) => panic!("`{name}` is swizzled twice"),
@@ -678,6 +684,7 @@ fn run_ptx_grid_3d_with_opts(
                 elem_bytes,
             } => {
                 let handle = TMA_BASE + (idx as u64) * 64;
+                let swizzle = explicit_swizzle.unwrap_or_else(|| default_swizzle(box_cols, elem_bytes));
                 tma_maps.insert(
                     handle,
                     Tma2dDesc {
@@ -703,6 +710,7 @@ fn run_ptx_grid_3d_with_opts(
                 elem_bytes,
             } => {
                 let handle = TMA_BASE + (idx as u64) * 64;
+                let swizzle = explicit_swizzle.unwrap_or_else(|| default_swizzle(box_cols, elem_bytes));
                 tma_maps.insert(
                     handle,
                     Tma2dDesc {
@@ -1253,14 +1261,30 @@ fn run_ptx_grid_3d_with_opts(
     }
 }
 
-/// `tile` as a tensor map with `swizzle` stores it: the row of each 8 selects how the 16-byte columns are
-/// exchanged.
-fn swizzled(tile: Vec<u8>, swizzle: TmaSwizzle) -> Vec<u8> {
+/// Hardware CuTe `Swizzle<B,4,3>` byte-address transformation shared by Hopper/Blackwell TMA
+/// descriptors and WGMMA/`tcgen05.mma` SMEM descriptors (`1 = B128`, `2 = B64`, `3 = B32`, `0 = None`).
+#[inline]
+fn tma_swizzle_addr(swz_mode: u64, addr: usize) -> usize {
+    let mask = match swz_mode {
+        1 => 7usize,
+        2 => 3usize,
+        3 => 1usize,
+        _ => 0usize,
+    };
+    addr ^ (((addr >> 7) & mask) << 4)
+}
+
+/// `tile` as a tensor map with `swizzle` stores it at SMEM address `base`: CuTe `Swizzle<B,4,3>`
+/// XORs bits `[9:7]` of the absolute SMEM address (`base + at`), matching hardware TMA and
+/// `tma_swizzle_addr` even when a sub-tile (e.g. SwiGLU up-half at `box_rows=12`) is 128B-aligned
+/// rather than 1024B-aligned.
+fn swizzled(tile: Vec<u8>, base: u32, swizzle: TmaSwizzle) -> Vec<u8> {
     let Some(width) = swizzle.max_inner_box_bytes() else { return tile };
     let mut stored = vec![0; tile.len()];
     for (i, column) in tile.chunks(16).enumerate() {
         let at = i * 16;
-        let to = at ^ ((at >> 3) & (width as usize - 16));
+        let abs = (base as usize) + at;
+        let to = at ^ ((abs >> 3) & (width as usize - 16));
         stored[to..to + 16].copy_from_slice(column);
     }
     stored
@@ -1268,7 +1292,7 @@ fn swizzled(tile: Vec<u8>, swizzle: TmaSwizzle) -> Vec<u8> {
 
 /// Decodes a `rows × 16` FP16/BF16 MMA operand tile from SMEM using either PTX ISA
 /// `SwizzleMode::None` core-matrix `(LBO, SBO)` addressing (for `cp.async.cg` non-TMA kernels)
-/// or flat row-major layout (for TMA-staged tiles).
+/// or CuTe `Swizzle<B,4,3>` TMA-staged layout.
 fn read_smem_mma_tile(
     smem: &Smem,
     tma_maps: &HashMap<u64, Tma2dDesc>,
@@ -1304,9 +1328,9 @@ fn read_smem_mma_tile(
                 let byte_c = r * 2;
                 let atom_idx = byte_c / atom_bytes;
                 let in_atom = byte_c % atom_bytes;
-                base + atom_idx * lbo + k * atom_bytes + in_atom
+                tma_swizzle_addr(swiz, base + atom_idx * lbo + k * atom_bytes + in_atom)
             } else {
-                base + r * row_stride + k * 2
+                tma_swizzle_addr(swiz, base + r * row_stride + k * 2)
             };
             let h = u16::from_le_bytes([smem.bytes[addr], smem.bytes[addr + 1]]);
             out[r * 16 + k] = if is_f16 { f16_to_f32(h) } else { bf16_to_f32(h) };
@@ -1386,6 +1410,16 @@ fn exec_scalar(
             mb.pending_arrivals -= 1;
             mb.maybe_complete(smem);
         }
+        _ if op.starts_with("cp.async.mbarrier.arrive.") => {
+            let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32;
+            let mb = astate
+                .mbars
+                .get_mut(&addr)
+                .unwrap_or_else(|| panic!("cp.async arrive on uninitialized mbarrier {addr:#x}"));
+            assert!(mb.pending_arrivals > 0, "mbarrier arrival underflow at {addr:#x}");
+            mb.pending_arrivals -= 1;
+            mb.maybe_complete(smem);
+        }
         _ if op.starts_with("cp.async.bulk.tensor.2d.")
             || op.starts_with("cp.async.bulk.tensor.3d.") =>
         {
@@ -1427,7 +1461,7 @@ fn exec_scalar(
                     }
                 }
             }
-            smem.write(tid, dst, &swizzled(tile, desc.swizzle));
+            smem.write(tid, dst, &swizzled(tile, dst, desc.swizzle));
             let mb = astate
                 .mbars
                 .get_mut(&bar)
@@ -1448,13 +1482,20 @@ fn exec_scalar(
             let a_off = ((da & 0x3FFF) << 4) as usize;
             let b_off = ((db & 0x3FFF) << 4) as usize;
             let is_fp4 = op.contains("kind::mxf4nvf4") || op.contains("kind::mxf4");
-            if is_fp4 {
+            let is_mxf8 = op.contains("kind::mxf8f6f4") && op.contains("block_scale");
+            if is_fp4 || is_mxf8 {
                 let sfa_col = (eval_mem_addr(&a[4], st, t, cx, cy, nx) as u32 & 0xFFFF) as usize;
                 let sfb_col = (eval_mem_addr(&a[5], st, t, cx, cy, nx) as u32 & 0xFFFF) as usize;
                 let acc_flag = st.get(&a[6], t, cx, cy, nx) != 0;
                 let tile_m = (((idesc >> 27) & 0x3) * 128) as usize;
                 let tile_n = (((idesc >> 17) & 0x3F) * 8) as usize;
                 let is_ue8m0 = ((idesc >> 23) & 1) != 0;
+                if is_mxf8 {
+                    assert!(
+                        is_ue8m0,
+                        "tcgen05.mma kind::mxf8f6f4 requires UE8M0 scale bit 23 set in idesc {idesc:#x}"
+                    );
+                }
                 let blk_sz = if is_ue8m0 { 32usize } else { 16usize };
                 let a_lbo = (((da >> 16) & 0x3FFF) << 4) as usize;
                 let a_sbo = (((da >> 32) & 0x3FFF) << 4) as usize;
@@ -1462,13 +1503,15 @@ fn exec_scalar(
                 let b_lbo = (((db >> 16) & 0x3FFF) << 4) as usize;
                 let b_sbo = (((db >> 32) & 0x3FFF) << 4) as usize;
                 let b_swz = (db >> 62) & 0x3;
-                let tma_row_stride = tma_maps
+                let fallback_stride = tma_maps
                     .values()
                     .next()
                     .map_or(32usize, |d| (d.box_cols * d.elem_bytes) as usize);
+                let a_row_stride = if a_swz != 0 && a_sbo >= 128 { a_sbo / 8 } else { fallback_stride };
+                let b_row_stride = if b_swz != 0 && b_sbo >= 128 { b_sbo / 8 } else { fallback_stride };
                 assert!(
                     tile_m <= 128 && tmem_col + tile_n <= astate.tmem_cols,
-                    "tcgen05.mma FP4 OOB TMEM: m={tile_m} col={tmem_col} n={tile_n} cols={}",
+                    "tcgen05.mma block-scaled OOB TMEM: m={tile_m} col={tmem_col} n={tile_n} cols={}",
                     astate.tmem_cols
                 );
                 let decode_e2m1 = |nib: u8| -> f32 {
@@ -1476,9 +1519,47 @@ fn exec_scalar(
                     let v = MAG[(nib & 0x7) as usize];
                     if (nib & 0x8) != 0 { -v } else { v }
                 };
+                let decode_e4m3fn = |byte: u8| -> f32 {
+                    let sign = (byte & 0x80) != 0;
+                    let exp = (byte >> 3) & 0xF;
+                    let man = byte & 0x7;
+                    if exp == 0xF && man == 0x7 {
+                        return f32::NAN;
+                    }
+                    let mag = if exp == 0 {
+                        (man as f32) * 2.0f32.powi(-9)
+                    } else {
+                        (1.0 + (man as f32) / 8.0) * 2.0f32.powi((exp as i32) - 7)
+                    };
+                    if sign { -mag } else { mag }
+                };
+                let decode_e5m2 = |byte: u8| -> f32 {
+                    let sign = (byte & 0x80) != 0;
+                    let exp = (byte >> 2) & 0x1F;
+                    let man = byte & 0x3;
+                    if exp == 0x1F {
+                        return if man == 0 {
+                            if sign { f32::NEG_INFINITY } else { f32::INFINITY }
+                        } else {
+                            f32::NAN
+                        };
+                    }
+                    let mag = if exp == 0 {
+                        (man as f32) * 2.0f32.powi(-16)
+                    } else {
+                        (1.0 + (man as f32) / 4.0) * 2.0f32.powi((exp as i32) - 15)
+                    };
+                    if sign { -mag } else { mag }
+                };
                 let decode_scale = |byte: u8| -> f32 {
                     if is_ue8m0 {
-                        if byte == 0xFF { f32::NAN } else { f32::from_bits((byte as u32) << 23) }
+                        if byte == 0xFF {
+                            f32::NAN
+                        } else if byte == 0x00 {
+                            f32::from_bits(0x0040_0000)
+                        } else {
+                            f32::from_bits((byte as u32) << 23)
+                        }
                     } else if (byte & 0x7F) == 0x7F {
                         f32::NAN
                     } else {
@@ -1493,6 +1574,9 @@ fn exec_scalar(
                 };
                 let id_a = ((idesc >> 29) & 0x3) as usize;
                 let id_b = ((idesc >> 4) & 0x3) as usize;
+                let a_is_e5m2 = ((idesc >> 7) & 0x7) == 1;
+                let b_is_e5m2 = ((idesc >> 10) & 0x7) == 1;
+                let k_elems = if is_fp4 { 64usize } else { 32usize };
                 for r in 0..tile_m {
                     let sfa_c = sfa_col + (r / 32);
                     assert!(sfa_c < astate.tmem_cols, "tcgen05.mma SFA TMEM OOB: {sfa_c} >= {}", astate.tmem_cols);
@@ -1504,25 +1588,35 @@ fn exec_scalar(
                         let sfb_w = astate.tmem[(row_quarter_base + (c % 32)) * astate.tmem_cols + sfb_c].to_bits();
                         let idx = r * astate.tmem_cols + tmem_col + c;
                         let mut sum = if acc_flag { astate.tmem[idx] } else { 0.0f32 };
-                        for k in 0..64usize {
-                            let bc = k >> 1;
+                        for k in 0..k_elems {
+                            let bc = if is_fp4 { k >> 1 } else { k };
                             let a_addr = if a_swz == 0 {
                                 a_off + (r / 8) * a_sbo + (bc / 16) * a_lbo + (r % 8) * 16 + (bc % 16)
                             } else {
-                                a_off + r * tma_row_stride + bc
+                                tma_swizzle_addr(a_swz, a_off + r * a_row_stride + bc)
                             };
                             let b_addr = if b_swz == 0 {
                                 b_off + (c / 8) * b_sbo + (bc / 16) * b_lbo + (c % 8) * 16 + (bc % 16)
                             } else {
-                                b_off + c * tma_row_stride + bc
+                                tma_swizzle_addr(b_swz, b_off + c * b_row_stride + bc)
                             };
-                            let an = (smem.bytes[a_addr] >> ((k & 1) * 4)) & 0xF;
-                            let bn = (smem.bytes[b_addr] >> ((k & 1) * 4)) & 0xF;
+                            let (av, bv) = if is_fp4 {
+                                let an = (smem.bytes[a_addr] >> ((k & 1) * 4)) & 0xF;
+                                let bn = (smem.bytes[b_addr] >> ((k & 1) * 4)) & 0xF;
+                                (decode_e2m1(an), decode_e2m1(bn))
+                            } else {
+                                let ab = smem.bytes[a_addr];
+                                let bb = smem.bytes[b_addr];
+                                (
+                                    if a_is_e5m2 { decode_e5m2(ab) } else { decode_e4m3fn(ab) },
+                                    if b_is_e5m2 { decode_e5m2(bb) } else { decode_e4m3fn(bb) },
+                                )
+                            };
                             let kb = k / blk_sz;
                             assert!(id_a + kb < 4 && id_b + kb < 4, "tcgen05.mma invalid scale id");
                             let sa = decode_scale(((sfa_w >> ((id_a + kb) * 8)) & 0xFF) as u8);
                             let sb = decode_scale(((sfb_w >> ((id_b + kb) * 8)) & 0xFF) as u8);
-                            sum += (decode_e2m1(an) * sa) * (decode_e2m1(bn) * sb);
+                            sum += (av * sa) * (bv * sb);
                         }
                         astate.tmem[idx] = sum;
                     }
@@ -1555,6 +1649,40 @@ fn exec_scalar(
                             sum += a_mat[r * 16 + k] * b_mat[c * 16 + k];
                         }
                         astate.tmem[idx] = sum;
+                    }
+                }
+            }
+        }
+        _ if op.starts_with("tcgen05.cp.") => {
+            assert!(
+                op.contains(".32x128b.warpx4"),
+                "ptx_eval tcgen05.cp currently models .32x128b.warpx4, got {op}"
+            );
+            let tcol = (eval_mem_addr(&a[0], st, t, cx, cy, nx) as u32 & 0xFFFF) as usize;
+            let desc = st.get(&a[1], t, cx, cy, nx);
+            let smem_off = ((desc & 0x3FFF) << 4) as usize;
+            assert!(
+                tcol + 4 <= astate.tmem_cols,
+                "tcgen05.cp TMEM OOB: col={tcol}+4 > {}",
+                astate.tmem_cols
+            );
+            assert!(
+                smem_off + 512 <= smem.bytes.len(),
+                "tcgen05.cp SMEM OOB: off={smem_off}+512 > {}",
+                smem.bytes.len()
+            );
+            for r in 0..32usize {
+                for j in 0..4usize {
+                    let b = smem_off + r * 16 + j * 4;
+                    let w = u32::from_le_bytes([
+                        smem.bytes[b],
+                        smem.bytes[b + 1],
+                        smem.bytes[b + 2],
+                        smem.bytes[b + 3],
+                    ]);
+                    let val = f32::from_bits(w);
+                    for q in 0..4usize {
+                        astate.tmem[(q * 32 + r) * astate.tmem_cols + tcol + j] = val;
                     }
                 }
             }
@@ -1895,14 +2023,15 @@ fn exec_scalar(
             st.set(&a[0], x.wrapping_shr(y));
         }
         "red.global.add.f32" | "red.global.add.v4.f32" => {
+            let ftz = |x: f32| if x.is_subnormal() { 0.0f32.copysign(x) } else { x };
             let addr = eval_mem_addr(&a[0], st, t, cx, cy, nx);
             let srcs = strip_braces(&a[1]);
             assert_eq!(addr % (4 * srcs.len() as u64), 0, "unaligned {op} at {addr:#x}");
             for (at, src) in (addr..).step_by(4).zip(&srcs) {
-                let delta = st.get_f32(src, t, cx, cy, nx);
+                let delta = ftz(st.get_f32(src, t, cx, cy, nx));
                 let b = gmem.read(at, 4);
-                let cur = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                gmem.write(at, &(cur + delta).to_le_bytes());
+                let cur = ftz(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                gmem.write(at, &ftz(cur + delta).to_le_bytes());
             }
         }
         "cvt.u32.u64" | "cvt.u32.s32" | "cvt.s32.u32" => st.set(&a[0], (st.get(&a[1], t, cx, cy, nx) as u32) as u64),
@@ -1976,6 +2105,19 @@ fn exec_scalar(
                         "gt" => x > y,
                         "ge" => x >= y,
                         _ => panic!("unsupported setp.u32 cmp {cmp}"),
+                    }
+                }
+                "u64" => {
+                    let x = st.get(&a[1], t, cx, cy, nx);
+                    let y = st.get(&a[2], t, cx, cy, nx);
+                    match cmp {
+                        "eq" => x == y,
+                        "ne" => x != y,
+                        "lt" => x < y,
+                        "le" => x <= y,
+                        "gt" => x > y,
+                        "ge" => x >= y,
+                        _ => panic!("unsupported setp.u64 cmp {cmp}"),
                     }
                 }
                 "s32" => {

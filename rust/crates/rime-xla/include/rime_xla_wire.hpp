@@ -198,23 +198,49 @@ inline bool ValidateLayout(const std::vector<uint32_t>& layout,
   return true;
 }
 
-// Move-only RAII wrapper ensuring every buffer returned by librime_xla.a is
-// released via rime_xla_free_buf.
+// Dynamic C ABI dispatch table populated via dlsym() from librime_xla.so (or
+// from direct symbols when compiled with -DRIME_XLA_STATIC_LINK). Passing this
+// table ensures every RimeXlaBuf is freed by the exact library that allocated it.
+struct RimeXlaApi {
+  uint32_t (*abi_version)(void) = nullptr;
+  int32_t (*plan_region)(const uint8_t*, size_t, RimeXlaBuf*,
+                         RimeXlaBuf*) = nullptr;
+  int32_t (*compile_kernel)(const uint8_t*, size_t, RimeXlaBuf*,
+                            RimeXlaBuf*) = nullptr;
+  void (*free_buf)(RimeXlaBuf) = nullptr;
+
+  bool valid() const {
+    return abi_version != nullptr && plan_region != nullptr &&
+           compile_kernel != nullptr && free_buf != nullptr;
+  }
+};
+
+// Move-only RAII wrapper ensuring every buffer returned by librime_xla is
+// released via the owning library's free_buf function pointer.
 class OwnedBuf {
  public:
-  OwnedBuf() : buf_{nullptr, 0, 0} {}
-  ~OwnedBuf() { rime_xla_free_buf(buf_); }
+  explicit OwnedBuf(void (*free_fn)(RimeXlaBuf))
+      : buf_{nullptr, 0, 0}, free_fn_(free_fn) {}
+  ~OwnedBuf() {
+    if (free_fn_ != nullptr) {
+      free_fn_(buf_);
+    }
+  }
 
   OwnedBuf(const OwnedBuf&) = delete;
   OwnedBuf& operator=(const OwnedBuf&) = delete;
 
-  OwnedBuf(OwnedBuf&& other) noexcept : buf_(other.buf_) {
+  OwnedBuf(OwnedBuf&& other) noexcept
+      : buf_(other.buf_), free_fn_(other.free_fn_) {
     other.buf_ = {nullptr, 0, 0};
   }
   OwnedBuf& operator=(OwnedBuf&& other) noexcept {
     if (this != &other) {
-      rime_xla_free_buf(buf_);
+      if (free_fn_ != nullptr) {
+        free_fn_(buf_);
+      }
       buf_ = other.buf_;
+      free_fn_ = other.free_fn_;
       other.buf_ = {nullptr, 0, 0};
     }
     return *this;
@@ -232,6 +258,7 @@ class OwnedBuf {
 
  private:
   RimeXlaBuf buf_;
+  void (*free_fn_)(RimeXlaBuf);
 };
 
 namespace detail {
@@ -827,17 +854,21 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
   return r.Finish(err);
 }
 
-inline RimeXlaStatus PlanRegion(const RegionPlanRequest& req,
+inline RimeXlaStatus PlanRegion(const RimeXlaApi& api,
+                                const RegionPlanRequest& req,
                                 RegionPlanResponse& out, std::string& err) {
+  if (!api.valid()) {
+    err = "RimeXlaApi table is not initialized";
+    return RIME_XLA_STATUS_INVALID_INPUT;
+  }
   std::vector<uint8_t> encoded;
   if (!EncodeRegionPlanRequest(req, encoded, err)) {
     return RIME_XLA_STATUS_INVALID_INPUT;
   }
-  OwnedBuf plan_buf;
-  OwnedBuf err_buf;
-  int32_t rc = rime_xla_plan_region(encoded.data(), encoded.size(),
-                                    plan_buf.mutable_raw(),
-                                    err_buf.mutable_raw());
+  OwnedBuf plan_buf(api.free_buf);
+  OwnedBuf err_buf(api.free_buf);
+  int32_t rc = api.plan_region(encoded.data(), encoded.size(),
+                               plan_buf.mutable_raw(), err_buf.mutable_raw());
   auto status = static_cast<RimeXlaStatus>(rc);
   if (status != RIME_XLA_STATUS_OK) {
     err = err_buf.ToString();
@@ -849,18 +880,23 @@ inline RimeXlaStatus PlanRegion(const RegionPlanRequest& req,
   return RIME_XLA_STATUS_OK;
 }
 
-inline RimeXlaStatus CompileKernel(const CompileKernelRequest& req,
+inline RimeXlaStatus CompileKernel(const RimeXlaApi& api,
+                                   const CompileKernelRequest& req,
                                    CompileKernelResponse& out,
                                    std::string& err) {
+  if (!api.valid()) {
+    err = "RimeXlaApi table is not initialized";
+    return RIME_XLA_STATUS_INVALID_INPUT;
+  }
   std::vector<uint8_t> encoded;
   if (!EncodeCompileKernelRequest(req, encoded, err)) {
     return RIME_XLA_STATUS_INVALID_INPUT;
   }
-  OwnedBuf kernel_buf;
-  OwnedBuf err_buf;
-  int32_t rc = rime_xla_compile_kernel(encoded.data(), encoded.size(),
-                                       kernel_buf.mutable_raw(),
-                                       err_buf.mutable_raw());
+  OwnedBuf kernel_buf(api.free_buf);
+  OwnedBuf err_buf(api.free_buf);
+  int32_t rc =
+      api.compile_kernel(encoded.data(), encoded.size(),
+                         kernel_buf.mutable_raw(), err_buf.mutable_raw());
   auto status = static_cast<RimeXlaStatus>(rc);
   if (status != RIME_XLA_STATUS_OK) {
     err = err_buf.ToString();
@@ -872,6 +908,24 @@ inline RimeXlaStatus CompileKernel(const CompileKernelRequest& req,
   }
   return RIME_XLA_STATUS_OK;
 }
+
+#ifdef RIME_XLA_STATIC_LINK
+inline RimeXlaApi StaticApi() {
+  return RimeXlaApi{&rime_xla_abi_version, &rime_xla_plan_region,
+                    &rime_xla_compile_kernel, &rime_xla_free_buf};
+}
+
+inline RimeXlaStatus PlanRegion(const RegionPlanRequest& req,
+                                RegionPlanResponse& out, std::string& err) {
+  return PlanRegion(StaticApi(), req, out, err);
+}
+
+inline RimeXlaStatus CompileKernel(const CompileKernelRequest& req,
+                                   CompileKernelResponse& out,
+                                   std::string& err) {
+  return CompileKernel(StaticApi(), req, out, err);
+}
+#endif  // RIME_XLA_STATIC_LINK
 
 }  // namespace rime::xla_wire
 

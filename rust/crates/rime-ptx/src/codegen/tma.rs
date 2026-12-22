@@ -1199,20 +1199,20 @@ impl BufferDType {
     }
 }
 
-/// Fixed wire size of one encoded `BufferContract` (`[dtype: u8, rank: u8, dims: [u64; 4]]`).
-pub const BUFFER_CONTRACT_WIRE_BYTES: usize = 34;
+/// Fixed wire size of one encoded `BufferContract` (`[dtype: u8, rank: u8, dims: [u64; 5]]`).
+pub const BUFFER_CONTRACT_WIRE_BYTES: usize = 42;
 
 /// Typed operand or result buffer contract validated against live XLA buffers and TMA spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferContract {
     pub dtype: BufferDType,
     pub rank: u8,
-    pub dims: [u64; 4],
+    pub dims: [u64; 5],
 }
 
 impl BufferContract {
     pub fn checked_numel(&self) -> Option<u64> {
-        if self.rank > 4 {
+        if self.rank > 5 {
             return None;
         }
         let mut total = 1u64;
@@ -1247,7 +1247,7 @@ pub fn encode_buffer_contracts(
     out.push(args.len() as u8);
     out.push(rets.len() as u8);
     for c in args.iter().chain(rets.iter()) {
-        if c.rank > 4 || c.checked_byte_len().is_none() {
+        if c.rank > 5 || c.checked_byte_len().is_none() {
             return Err(TmaWireError::NonCanonicalUnusedSlot(u32::from(c.rank)));
         }
         for (unused, &dim) in c.dims.iter().enumerate().skip(c.rank as usize) {
@@ -1286,10 +1286,10 @@ pub fn decode_buffer_contracts(
         let dtype = BufferDType::from_u8(bytes[*pos])
             .ok_or(TmaWireError::UnknownBindingTag(bytes[*pos]))?;
         let rank = bytes[*pos + 1];
-        if rank > 4 {
+        if rank > 5 {
             return Err(TmaWireError::NonCanonicalUnusedSlot(u32::from(rank)));
         }
-        let mut dims = [0u64; 4];
+        let mut dims = [0u64; 5];
         for (i, slot) in dims.iter_mut().enumerate() {
             let off = *pos + 2 + i * 8;
             *slot = u64::from_le_bytes([

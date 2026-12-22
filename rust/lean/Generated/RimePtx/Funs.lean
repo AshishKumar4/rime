@@ -127,8 +127,27 @@ def rime_facts.TargetSm.supports_tma
   | rime_facts.TargetSm.TpuV6e => ok false
   | rime_facts.TargetSm.Tpu7x => ok false
 
+/-- [rime_ptx::codegen::abi::CUDA_MAX_GRID_X]
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 22:0-22:49
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.abi.CUDA_MAX_GRID_X : Result Std.U32 :=
+  ok (IScalar.hcast .U32 core.num.I32.MAX)
+
+/-- [rime_ptx::codegen::abi::CUDA_MAX_GRID_Y]
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 23:0-23:40
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.abi.CUDA_MAX_GRID_Y : Std.U32 := 65535#u32
+
+/-- [rime_ptx::codegen::abi::CUDA_MAX_GRID_Z]
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 24:0-24:40
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.abi.CUDA_MAX_GRID_Z : Std.U32 := 65535#u32
+
 /-- [rime_ptx::codegen::abi::dtype_bit]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 120:0-122:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 124:0-126:1
     Visibility: public -/
 def codegen.abi.dtype_bit (dt : codegen.tma.BufferDType) : Result Std.U16 := do
   let dt1 := read_discriminant dt
@@ -136,7 +155,7 @@ def codegen.abi.dtype_bit (dt : codegen.tma.BufferDType) : Result Std.U16 := do
   1#u16 <<< i
 
 /-- [rime_ptx::codegen::abi::logical_pack_factor]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 140:0-146:1
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 144:0-150:1
     Visibility: public -/
 def codegen.abi.logical_pack_factor
   (buf_dtype : codegen.tma.BufferDType) (subbyte_fp4 : Bool) :
@@ -165,7 +184,7 @@ def codegen.abi.logical_pack_factor
   else ok 1#u64
 
 /-- [rime_ptx::codegen::abi::{rime_ptx::codegen::abi::FormalParamRole}::matches_binding]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 175:4-189:5
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 179:4-193:5
     Visibility: public -/
 def codegen.abi.FormalParamRole.matches_binding
   (self : codegen.abi.FormalParamRole) (b : codegen.tma.KernelParamBinding) :
@@ -255,7 +274,7 @@ def codegen.abi.FormalParamRole.matches_binding
     | codegen.tma.KernelParamBinding.ScalarF64Bits _ => ok true
 
 /-- [rime_ptx::codegen::abi::extent_of]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1337:0-1347:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1361:0-1371:1 -/
 def codegen.abi.extent_of
   (buffers : Slice codegen.tma.BufferContract) (index : Std.U8) (dim : Std.U8)
   :
@@ -271,7 +290,7 @@ def codegen.abi.extent_of
     if dim >= buffer.rank
     then ok none
     else
-      if dim >= 4#u8
+      if dim >= 5#u8
       then ok none
       else
         let i3 ← lift (UScalar.cast .Usize dim)
@@ -279,7 +298,7 @@ def codegen.abi.extent_of
         ok (some i4)
 
 /-- [rime_ptx::codegen::abi::logical_extent_of]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1349:0-1361:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1373:0-1385:1 -/
 def codegen.abi.logical_extent_of
   (buffers : Slice codegen.tma.BufferContract) (index : Std.U8) (dim : Std.U8)
   (subbyte_fp4 : Bool) :
@@ -295,7 +314,7 @@ def codegen.abi.logical_extent_of
     ok (U64.checked_mul extent i1)
 
 /-- [rime_ptx::codegen::abi::exact_quotient]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1363:0-1368:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1387:0-1392:1 -/
 def codegen.abi.exact_quotient
   (value : Option Std.U64) (div : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -311,7 +330,7 @@ def codegen.abi.exact_quotient
     else ok none
 
 /-- [rime_ptx::codegen::abi::ceil_quotient]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1370:0-1375:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1394:0-1399:1 -/
 def codegen.abi.ceil_quotient
   (value : Option Std.U64) (div : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -323,7 +342,7 @@ def codegen.abi.ceil_quotient
     else ok none
 
 /-- [rime_ptx::codegen::abi::times]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1377:0-1382:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1401:0-1406:1 -/
 def codegen.abi.times
   (value : Option Std.U64) (mul : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -331,7 +350,7 @@ def codegen.abi.times
   | some v => ok (U64.checked_mul v mul)
 
 /-- [rime_ptx::codegen::abi::remainder_above]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1385:0-1390:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1409:0-1414:1 -/
 def codegen.abi.remainder_above
   (value : Option Std.U64) (sub : Std.U64) : Result (Option Std.U64) := do
   match value with
@@ -342,7 +361,7 @@ def codegen.abi.remainder_above
               else ok none
 
 /-- [rime_ptx::codegen::abi::equals]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1392:0-1397:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1416:0-1421:1 -/
 def codegen.abi.equals
   (value : Option Std.U64) (extent : Std.U64) : Result Bool := do
   match value with
@@ -350,7 +369,7 @@ def codegen.abi.equals
   | some v => ok (v = extent)
 
 /-- [rime_ptx::codegen::abi::positive_multiple]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1399:0-1404:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1423:0-1428:1 -/
 def codegen.abi.positive_multiple
   (value : Option Std.U64) (of : Std.U64) : Result Bool := do
   match value with
@@ -363,7 +382,7 @@ def codegen.abi.positive_multiple
     else ok false
 
 /-- [rime_ptx::codegen::abi::dim_rule_holds]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1408:0-1454:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1432:0-1482:1 -/
 def codegen.abi.dim_rule_holds
   (rule : codegen.abi.DimConstraint) (extent : Std.U64) (pack : Std.U64)
   (args : Slice codegen.tma.BufferContract)
@@ -437,13 +456,18 @@ def codegen.abi.dim_rule_holds
     match o with
     | none => ok false
     | some base => codegen.abi.positive_multiple (some extent) base
+  | codegen.abi.DimConstraint.LogicalCeilDivArgDim arg dim div =>
+    let o ← codegen.abi.logical_extent_of args arg dim subbyte_fp4
+    let i ← lift (UScalar.cast .U64 div)
+    let o1 ← codegen.abi.ceil_quotient o i
+    codegen.abi.equals o1 extent
 
 /-- [rime_ptx::codegen::abi::buffer_violation]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1486:4-1501:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1514:4-1529:5 -/
 @[rust_loop_body]
 def codegen.abi.buffer_violation_loop.body
-  («at» : codegen.abi.BufferRef) (a : Array Std.U64 4#usize)
-  (o : Option Std.U8) (a1 : Array codegen.abi.DimConstraint 4#usize)
+  («at» : codegen.abi.BufferRef) (a : Array Std.U64 5#usize)
+  (o : Option Std.U8) (a1 : Array codegen.abi.DimConstraint 5#usize)
   (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) (subbyte_fp4 : Bool)
   (rank : Std.U8) (pack : Std.U64) (found : Option codegen.abi.AbiError)
@@ -477,11 +501,11 @@ def codegen.abi.buffer_violation_loop.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::buffer_violation]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1486:4-1501:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1514:4-1529:5 -/
 @[rust_loop]
 def codegen.abi.buffer_violation_loop
-  («at» : codegen.abi.BufferRef) (a : Array Std.U64 4#usize)
-  (o : Option Std.U8) (a1 : Array codegen.abi.DimConstraint 4#usize)
+  («at» : codegen.abi.BufferRef) (a : Array Std.U64 5#usize)
+  (o : Option Std.U8) (a1 : Array codegen.abi.DimConstraint 5#usize)
   (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) (subbyte_fp4 : Bool)
   (rank : Std.U8) (pack : Std.U64) (found : Option codegen.abi.AbiError)
@@ -494,7 +518,7 @@ def codegen.abi.buffer_violation_loop
     (found, d)
 
 /-- [rime_ptx::codegen::abi::buffer_violation]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1456:0-1503:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1484:0-1531:1 -/
 def codegen.abi.buffer_violation
   («at» : codegen.abi.BufferRef) (buffer : codegen.tma.BufferContract)
   (spec : codegen.abi.FormalBufferSpec)
@@ -535,7 +559,7 @@ def codegen.abi.buffer_violation
         if buffer.rank = 0#u8
         then ok (some (codegen.abi.AbiError.RankRejected «at» buffer.rank))
         else
-          if buffer.rank > 4#u8
+          if buffer.rank > 5#u8
           then ok (some (codegen.abi.AbiError.RankRejected «at» buffer.rank))
           else
             let pack ←
@@ -547,7 +571,7 @@ def codegen.abi.buffer_violation
       ok (some (codegen.abi.AbiError.DTypeDiffersFromArg «at» buffer.dtype))
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1520:4-1524:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1548:4-1552:5 -/
 @[rust_loop_body]
 def codegen.abi.check_buffers_loop0.body
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -577,7 +601,7 @@ def codegen.abi.check_buffers_loop0.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1520:4-1524:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1548:4-1552:5 -/
 @[rust_loop]
 def codegen.abi.check_buffers_loop0
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -592,7 +616,7 @@ def codegen.abi.check_buffers_loop0
     (found, a)
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1526:4-1530:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1554:4-1558:5 -/
 @[rust_loop_body]
 def codegen.abi.check_buffers_loop1.body
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -622,7 +646,7 @@ def codegen.abi.check_buffers_loop1.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_buffers]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1526:4-1530:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1554:4-1558:5 -/
 @[rust_loop]
 def codegen.abi.check_buffers_loop1
   (v : alloc.vec.Vec codegen.abi.FormalBufferSpec) (b : Bool)
@@ -637,7 +661,7 @@ def codegen.abi.check_buffers_loop1
     (found, r)
 
 /-- [rime_ptx::codegen::abi::check_buffers]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1505:0-1535:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1533:0-1563:1 -/
 def codegen.abi.check_buffers
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) :
@@ -682,7 +706,7 @@ def codegen.abi.check_buffers
       | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::eval_grid_rule]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1537:0-1556:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1565:0-1584:1 -/
 def codegen.abi.eval_grid_rule
   (rule : codegen.abi.GridDimRule) (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) :
@@ -717,25 +741,8 @@ def codegen.abi.eval_grid_rule
            ok (some i3)
       else ok o2
 
-/-- [rime_ptx::leaf::CUDA_MAX_GRID_Z]
-    Source: 'crates/rime-ptx/src/leaf.rs', lines 31:0-31:40
-    Visibility: public -/
-@[global_simps, irreducible] def leaf.CUDA_MAX_GRID_Z : Std.U32 := 65535#u32
-
-/-- [rime_ptx::leaf::CUDA_MAX_GRID_Y]
-    Source: 'crates/rime-ptx/src/leaf.rs', lines 30:0-30:40
-    Visibility: public -/
-@[global_simps, irreducible] def leaf.CUDA_MAX_GRID_Y : Std.U32 := 65535#u32
-
-/-- [rime_ptx::leaf::CUDA_MAX_GRID_X]
-    Source: 'crates/rime-ptx/src/leaf.rs', lines 29:0-29:49
-    Visibility: public -/
-@[global_simps, irreducible]
-def leaf.CUDA_MAX_GRID_X : Result Std.U32 :=
-  ok (IScalar.hcast .U32 core.num.I32.MAX)
-
 /-- [rime_ptx::codegen::abi::eval_grid]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1567:4-1593:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1595:4-1621:5 -/
 @[rust_loop_body]
 def codegen.abi.eval_grid_loop.body
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
@@ -792,7 +799,7 @@ def codegen.abi.eval_grid_loop.body
   else ok (done (grid, found))
 
 /-- [rime_ptx::codegen::abi::eval_grid]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1567:4-1593:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1595:4-1621:5 -/
 @[rust_loop]
 def codegen.abi.eval_grid_loop
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
@@ -807,24 +814,25 @@ def codegen.abi.eval_grid_loop
     (grid, found, axis)
 
 /-- [rime_ptx::codegen::abi::eval_grid]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1558:0-1598:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1586:0-1626:1 -/
 def codegen.abi.eval_grid
   (abi : codegen.abi.FormalKernelAbi) (args : Slice codegen.tma.BufferContract)
   (rets : Slice codegen.tma.BufferContract) :
   Result (core.result.Result (Array Std.U32 3#usize) codegen.abi.AbiError)
   := do
-  let i ← leaf.CUDA_MAX_GRID_X
+  let i ← codegen.abi.CUDA_MAX_GRID_X
   let grid := Array.repeat 3#usize 1#u32
   let (grid1, found) ←
     codegen.abi.eval_grid_loop abi args rets
-      (Array.make 3#usize [ i, leaf.CUDA_MAX_GRID_Y, leaf.CUDA_MAX_GRID_Z ])
-      grid none 0#usize
+      (Array.make 3#usize [
+        i, codegen.abi.CUDA_MAX_GRID_Y, codegen.abi.CUDA_MAX_GRID_Z
+        ]) grid none 0#usize
   match found with
   | none => ok (core.result.Result.Ok grid1)
   | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::eval_scalar_rule]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1602:0-1621:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1630:0-1649:1 -/
 def codegen.abi.eval_scalar_rule
   (rule : codegen.abi.ScalarParamRule)
   (args : Slice codegen.tma.BufferContract) (subbyte_fp4 : Bool) :
@@ -851,7 +859,7 @@ def codegen.abi.eval_scalar_rule
     ok (some i)
 
 /-- [rime_ptx::codegen::abi::is_scalar_role]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1623:0-1631:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1651:0-1659:1 -/
 def codegen.abi.is_scalar_role
   (role : codegen.abi.FormalParamRole) : Result Bool := do
   match role with
@@ -865,7 +873,7 @@ def codegen.abi.is_scalar_role
   | codegen.abi.FormalParamRole.ScalarF64 => ok true
 
 /-- [rime_ptx::codegen::abi::is_free_scalar]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1634:0-1636:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1662:0-1664:1 -/
 def codegen.abi.is_free_scalar
   (role : codegen.abi.FormalParamRole) (rule : codegen.abi.ScalarParamRule) :
   Result Bool
@@ -883,10 +891,10 @@ def codegen.abi.is_free_scalar
   else ok false
 
 /-- [rime_ptx::codegen::abi::tensor_map_extents]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1652:4-1662:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1680:4-1690:5 -/
 @[rust_loop_body]
 def codegen.abi.tensor_map_extents_loop.body
-  (a : Array Std.U64 4#usize) (rank : Std.Usize)
+  (a : Array Std.U64 5#usize) (rank : Std.Usize)
   (extents : Array Std.U64 5#usize) (strides : Array Std.U64 4#usize)
   (stride : Std.U64) (fits : Bool) (d : Std.Usize) :
   Result (ControlFlow ((Array Std.U64 5#usize) × (Array Std.U64 4#usize) ×
@@ -921,10 +929,10 @@ def codegen.abi.tensor_map_extents_loop.body
   else ok (done (extents, strides, fits))
 
 /-- [rime_ptx::codegen::abi::tensor_map_extents]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1652:4-1662:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1680:4-1690:5 -/
 @[rust_loop]
 def codegen.abi.tensor_map_extents_loop
-  (a : Array Std.U64 4#usize) (rank : Std.Usize)
+  (a : Array Std.U64 5#usize) (rank : Std.Usize)
   (extents : Array Std.U64 5#usize) (strides : Array Std.U64 4#usize)
   (stride : Std.U64) (fits : Bool) (d : Std.Usize) :
   Result ((Array Std.U64 5#usize) × (Array Std.U64 4#usize) × Bool)
@@ -936,7 +944,7 @@ def codegen.abi.tensor_map_extents_loop
     (extents, strides, stride, fits, d)
 
 /-- [rime_ptx::codegen::abi::tensor_map_extents]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1640:0-1664:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1668:0-1692:1 -/
 def codegen.abi.tensor_map_extents
   (buffer : codegen.tma.BufferContract) (inner : Std.U64) (row_bytes : Std.U64)
   :
@@ -4189,7 +4197,7 @@ def codegen.tma.validate_tma_tiled_spec
       Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
 
 /-- [rime_ptx::codegen::abi::eval_tma_spec]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1667:0-1715:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1695:0-1743:1 -/
 def codegen.abi.eval_tma_spec
   (exp : codegen.abi.FormalTmaExpectation)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
@@ -4270,7 +4278,7 @@ def codegen.abi.eval_tma_spec
               exp.param_index error))
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1725:4-1730:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1753:4-1758:5 -/
 @[rust_loop_body]
 def codegen.abi.eval_tma_param_loop.body
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
@@ -4297,7 +4305,7 @@ def codegen.abi.eval_tma_param_loop.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1725:4-1730:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1753:4-1758:5 -/
 @[rust_loop]
 def codegen.abi.eval_tma_param_loop
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
@@ -4310,7 +4318,7 @@ def codegen.abi.eval_tma_param_loop
     (found, i)
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1717:0-1735:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1745:0-1763:1 -/
 def codegen.abi.eval_tma_param
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
@@ -4324,7 +4332,7 @@ def codegen.abi.eval_tma_param
   | some exp => codegen.abi.eval_tma_spec exp buffer target
 
 /-- [rime_ptx::codegen::abi::eval_param]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1738:0-1790:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1766:0-1818:1 -/
 def codegen.abi.eval_param
   (abi : codegen.abi.FormalKernelAbi) (param : Std.Usize)
   (target : rime_facts.TargetSm) (args : Slice codegen.tma.BufferContract)
@@ -4506,7 +4514,7 @@ def codegen.abi.eval_param
         rule))
 
 /-- [rime_ptx::codegen::abi::eval_bindings]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1803:4-1820:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1831:4-1848:5 -/
 @[rust_loop_body]
 def codegen.abi.eval_bindings_loop.body
   (v : alloc.vec.Vec codegen.abi.FormalParamRole)
@@ -4590,7 +4598,7 @@ def codegen.abi.eval_bindings_loop.body
   else ok (done (bindings, used, found))
 
 /-- [rime_ptx::codegen::abi::eval_bindings]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1803:4-1820:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1831:4-1848:5 -/
 @[rust_loop]
 def codegen.abi.eval_bindings_loop
   (v : alloc.vec.Vec codegen.abi.FormalParamRole)
@@ -4617,7 +4625,7 @@ def codegen.abi.eval_bindings_loop
     (bindings, used, found, p)
 
 /-- [rime_ptx::codegen::abi::eval_bindings]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1792:0-1829:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1820:0-1857:1 -/
 def codegen.abi.eval_bindings
   (abi : codegen.abi.FormalKernelAbi) (target : rime_facts.TargetSm)
   (args : Slice codegen.tma.BufferContract)
@@ -4648,7 +4656,7 @@ def codegen.abi.eval_bindings
   | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::allows_alias]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1834:4-1837:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1862:4-1865:5 -/
 @[rust_loop_body]
 def codegen.abi.allows_alias_loop.body
   (rules : Slice codegen.abi.AliasRule) (arg : Std.U8) (ret : Std.U8)
@@ -4671,7 +4679,7 @@ def codegen.abi.allows_alias_loop.body
     else ok (done allowed)
 
 /-- [rime_ptx::codegen::abi::allows_alias]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1834:4-1837:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1862:4-1865:5 -/
 @[rust_loop]
 def codegen.abi.allows_alias_loop
   (rules : Slice codegen.abi.AliasRule) (arg : Std.U8) (ret : Std.U8)
@@ -4684,7 +4692,7 @@ def codegen.abi.allows_alias_loop
     (allowed, i)
 
 /-- [rime_ptx::codegen::abi::allows_alias]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1831:0-1839:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1859:0-1867:1 -/
 @[reducible]
 def codegen.abi.allows_alias
   (rules : Slice codegen.abi.AliasRule) (arg : Std.U8) (ret : Std.U8) :
@@ -4693,7 +4701,7 @@ def codegen.abi.allows_alias
   codegen.abi.allows_alias_loop rules arg ret false 0#usize
 
 /-- [rime_ptx::codegen::abi::declares_alias]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1844:4-1847:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1872:4-1875:5 -/
 @[rust_loop_body]
 def codegen.abi.declares_alias_loop.body
   (aliases : Slice (Std.U8 × Std.U8)) (arg : Std.U8) (ret : Std.U8)
@@ -4715,7 +4723,7 @@ def codegen.abi.declares_alias_loop.body
     else ok (done declared)
 
 /-- [rime_ptx::codegen::abi::declares_alias]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1844:4-1847:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1872:4-1875:5 -/
 @[rust_loop]
 def codegen.abi.declares_alias_loop
   (aliases : Slice (Std.U8 × Std.U8)) (arg : Std.U8) (ret : Std.U8)
@@ -4728,7 +4736,7 @@ def codegen.abi.declares_alias_loop
     (declared, i)
 
 /-- [rime_ptx::codegen::abi::declares_alias]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1841:0-1849:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1869:0-1877:1 -/
 @[reducible]
 def codegen.abi.declares_alias
   (aliases : Slice (Std.U8 × Std.U8)) (arg : Std.U8) (ret : Std.U8) :
@@ -4737,7 +4745,7 @@ def codegen.abi.declares_alias
   codegen.abi.declares_alias_loop aliases arg ret false 0#usize
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1854:4-1860:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1882:4-1888:5 -/
 @[rust_loop_body]
 def codegen.abi.check_aliases_loop0.body
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4765,7 +4773,7 @@ def codegen.abi.check_aliases_loop0.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1854:4-1860:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1882:4-1888:5 -/
 @[rust_loop]
 def codegen.abi.check_aliases_loop0
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4778,7 +4786,7 @@ def codegen.abi.check_aliases_loop0
     (found, i)
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1862:4-1868:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1890:4-1896:5 -/
 @[rust_loop_body]
 def codegen.abi.check_aliases_loop1.body
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4811,7 +4819,7 @@ def codegen.abi.check_aliases_loop1.body
   else ok (done found)
 
 /-- [rime_ptx::codegen::abi::check_aliases]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1862:4-1868:5 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1890:4-1896:5 -/
 @[rust_loop]
 def codegen.abi.check_aliases_loop1
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8))
@@ -4824,7 +4832,7 @@ def codegen.abi.check_aliases_loop1
     (found, j)
 
 /-- [rime_ptx::codegen::abi::check_aliases]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1851:0-1873:1 -/
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1879:0-1901:1 -/
 def codegen.abi.check_aliases
   (rules : Slice codegen.abi.AliasRule) (aliases : Slice (Std.U8 × Std.U8)) :
   Result (core.result.Result Unit codegen.abi.AbiError)
@@ -4836,7 +4844,7 @@ def codegen.abi.check_aliases
   | some violation => ok (core.result.Result.Err violation)
 
 /-- [rime_ptx::codegen::abi::{rime_ptx::codegen::abi::FormalKernelAbi}::eval_launch]:
-    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1882:4-1897:5
+    Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1910:4-1925:5
     Visibility: public -/
 def codegen.abi.FormalKernelAbi.eval_launch
   (self : codegen.abi.FormalKernelAbi) (target : rime_facts.TargetSm)
@@ -5473,7 +5481,7 @@ def codegen.attention.plan.check_decode_caps
       codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::ir::checked_align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 604:0-612:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 635:0-643:1
     Visibility: public -/
 def codegen.ir.checked_align_up
   (val : Std.U32) (align : Std.U32) : Result (Option Std.U32) := do
@@ -8340,7 +8348,7 @@ def codegen.attention.plan.check_prefill_caps
                 else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 870:0-890:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 951:0-971:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -8681,7 +8689,7 @@ def codegen.gemm.plan.GemmEpilogue.is_gated_packed
   | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::next_tmem_pow2]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 229:0-244:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 233:0-248:1
     Visibility: public -/
 def codegen.gemm.plan.next_tmem_pow2
   (cols : Std.U32) :
@@ -8710,11 +8718,11 @@ def codegen.gemm.plan.next_tmem_pow2
             then ok (core.result.Result.Ok 256#u32)
             else ok (core.result.Result.Ok 512#u32)
 
-/-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 250:0-274:1
+/-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns_with_scales]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 252:0-275:1
     Visibility: public -/
-def codegen.gemm.plan.derive_blackwell_tmem_turns
-  (tile_n : Std.U32) (needs_tmem_scales : Bool) (max_tmem_cols : Std.U32) :
+def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
+  (tile_n : Std.U32) (scale_cols : Std.U32) (max_tmem_cols : Std.U32) :
   Result (core.result.Result (Std.U32 × Std.U32)
     codegen.gemm.plan.GemmPlanError)
   := do
@@ -8731,44 +8739,58 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns
       let b ← core.num.U32.is_multiple_of tile_n 8#u32
       if b
       then
-        let raw ←
-          if needs_tmem_scales
-          then
-            do
-            let i ← if tile_n > 128#u32
-                      then ok 12#u32
-                      else ok 8#u32
-            tile_n + i
-          else ok tile_n
-        let r ← codegen.gemm.plan.next_tmem_pow2 raw
-        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          if val > max_tmem_cols
-          then
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
-          else
-            if val <= 256#u32
+        let o ← lift (U32.checked_add tile_n scale_cols)
+        match o with
+        | none =>
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
+        | some v =>
+          let r ← codegen.gemm.plan.next_tmem_pow2 v
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            if val > max_tmem_cols
             then
-              let doubled ← val * 2#u32
-              if doubled <= max_tmem_cols
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
+            else
+              if val <= 256#u32
               then
-                if doubled <= 512#u32
-                then ok (core.result.Result.Ok (2#u32, doubled))
+                let doubled ← val * 2#u32
+                if doubled <= max_tmem_cols
+                then
+                  if doubled <= 512#u32
+                  then ok (core.result.Result.Ok (2#u32, doubled))
+                  else ok (core.result.Result.Ok (1#u32, val))
                 else ok (core.result.Result.Ok (1#u32, val))
               else ok (core.result.Result.Ok (1#u32, val))
-            else ok (core.result.Result.Ok (1#u32, val))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            (Std.U32 × Std.U32) (core.convert.FromSame
-            codegen.gemm.plan.GemmPlanError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              (Std.U32 × Std.U32) (core.convert.FromSame
+              codegen.gemm.plan.GemmPlanError) residual
       else
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
+/-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 281:0-292:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_blackwell_tmem_turns
+  (tile_n : Std.U32) (needs_tmem_scales : Bool) (max_tmem_cols : Std.U32) :
+  Result (core.result.Result (Std.U32 × Std.U32)
+    codegen.gemm.plan.GemmPlanError)
+  := do
+  let scale_cols ←
+    if needs_tmem_scales
+    then if tile_n > 128#u32
+         then ok 12#u32
+         else ok 8#u32
+    else ok 0#u32
+  codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales tile_n scale_cols
+    max_tmem_cols
+
 /-- [rime_ptx::codegen::gemm::plan::derive_planar_snake_band]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 281:0-314:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 299:0-332:1
     Visibility: public -/
 def codegen.gemm.plan.derive_planar_snake_band
   (tiles_m : Std.U32) (tiles_n : Std.U32) (active_ctas : Std.U32)
@@ -8814,7 +8836,7 @@ def codegen.gemm.plan.derive_planar_snake_band
         else ok desired
 
 /-- [rime_ptx::codegen::gemm::plan::derive_tgmm_splits]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 318:0-350:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 336:0-368:1
     Visibility: public -/
 def codegen.gemm.plan.derive_tgmm_splits
   (groups : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32)
@@ -8907,7 +8929,7 @@ def codegen.gemm.plan.derive_tgmm_splits
                        else ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemv_splits]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 355:0-404:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 373:0-422:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemv_splits
   (m : Std.U32) (out_n : Std.U32) (k : Std.U32) (block_k : Std.U32)
@@ -9100,13 +9122,14 @@ def codegen.gemm.plan.derive_gemv_splits
                              then ok 2#u32
                              else ok 1#u32
 
-/-- [rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 410:0-506:1
+/-- [rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget_with_extra]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 428:0-529:1
     Visibility: public -/
-def codegen.gemm.plan.derive_gemm_stage_budget
+def codegen.gemm.plan.derive_gemm_stage_budget_with_extra
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
   (tile_k : Std.U32) (cta_group : Std.U32) (has_step_scales : Bool)
-  (max_smem_bytes : Std.U32) (requested_stages : Std.U32) :
+  (extra_stage_bytes : Std.U32) (max_smem_bytes : Std.U32)
+  (requested_stages : Std.U32) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
     codegen.gemm.plan.GemmPlanError)
   := do
@@ -9195,73 +9218,81 @@ def codegen.gemm.plan.derive_gemm_stage_budget
                                     codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                                 | some v7 =>
                                   let o8 ←
-                                    codegen.ir.checked_align_up v7 1024#u32
+                                    lift (U32.checked_add v7 extra_stage_bytes)
                                   match o8 with
                                   | none =>
                                     ok (core.result.Result.Err
                                       codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                                   | some v8 =>
-                                    if v8 = 0#u32
-                                    then
+                                    let o9 ←
+                                      codegen.ir.checked_align_up v8 1024#u32
+                                    match o9 with
+                                    | none =>
                                       ok (core.result.Result.Err
                                         codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                    else
-                                      if requested_stages > 0#u32
+                                    | some v9 =>
+                                      if v9 = 0#u32
                                       then
-                                        if requested_stages >
-                                          codegen.gemm.plan.GEMM_MAX_STAGES
+                                        ok (core.result.Result.Err
+                                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                      else
+                                        if requested_stages > 0#u32
                                         then
-                                          ok (core.result.Result.Err
-                                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                        else
-                                          let o9 ←
-                                            lift (U32.checked_mul v8
-                                              requested_stages)
-                                          match o9 with
-                                          | none =>
+                                          if requested_stages >
+                                            codegen.gemm.plan.GEMM_MAX_STAGES
+                                          then
                                             ok (core.result.Result.Err
                                               codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                          | some v9 =>
+                                          else
                                             let o10 ←
-                                              lift (U32.checked_add v9
-                                                1024#u32)
+                                              lift (U32.checked_mul v9
+                                                requested_stages)
                                             match o10 with
                                             | none =>
                                               ok (core.result.Result.Err
                                                 codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                                             | some v10 =>
-                                              if v10 > max_smem_bytes
-                                              then
+                                              let o11 ←
+                                                lift (U32.checked_add v10
+                                                  1024#u32)
+                                              match o11 with
+                                              | none =>
                                                 ok (core.result.Result.Err
                                                   codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                              else
-                                                ok (core.result.Result.Ok
-                                                  (requested_stages, v8, v10))
-                                      else
-                                        if max_smem_bytes <= 1024#u32
-                                        then
-                                          ok (core.result.Result.Err
-                                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                              | some v11 =>
+                                                if v11 > max_smem_bytes
+                                                then
+                                                  ok (core.result.Result.Err
+                                                    codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                                else
+                                                  ok (core.result.Result.Ok
+                                                    (requested_stages, v9,
+                                                    v11))
                                         else
-                                          let avail ←
-                                            max_smem_bytes - 1024#u32
-                                          let max_fit ← avail / v8
-                                          if max_fit < 2#u32
+                                          if max_smem_bytes <= 1024#u32
                                           then
                                             ok (core.result.Result.Err
                                               codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                                           else
-                                            let stages ←
-                                              if max_fit >
-                                                codegen.gemm.plan.GEMM_MAX_STAGES
-                                              then
-                                                ok
+                                            let avail ←
+                                              max_smem_bytes - 1024#u32
+                                            let max_fit ← avail / v9
+                                            if max_fit < 2#u32
+                                            then
+                                              ok (core.result.Result.Err
+                                                codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                            else
+                                              let stages ←
+                                                if max_fit >
                                                   codegen.gemm.plan.GEMM_MAX_STAGES
-                                              else ok max_fit
-                                            let i ← v8 * stages
-                                            let total ← i + 1024#u32
-                                            ok (core.result.Result.Ok (stages,
-                                              v8, total))
+                                                then
+                                                  ok
+                                                    codegen.gemm.plan.GEMM_MAX_STAGES
+                                                else ok max_fit
+                                              let i ← v9 * stages
+                                              let total ← i + 1024#u32
+                                              ok (core.result.Result.Ok
+                                                (stages, v9, total))
                         else
                           let o4 ← lift (U32.checked_add v2 v3)
                           match o4 with
@@ -9276,71 +9307,78 @@ def codegen.gemm.plan.derive_gemm_stage_budget
                                 codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                             | some v5 =>
                               let o6 ←
-                                codegen.ir.checked_align_up v5 1024#u32
+                                lift (U32.checked_add v5 extra_stage_bytes)
                               match o6 with
                               | none =>
                                 ok (core.result.Result.Err
                                   codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                               | some v6 =>
-                                if v6 = 0#u32
-                                then
+                                let o7 ←
+                                  codegen.ir.checked_align_up v6 1024#u32
+                                match o7 with
+                                | none =>
                                   ok (core.result.Result.Err
                                     codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                else
-                                  if requested_stages > 0#u32
+                                | some v7 =>
+                                  if v7 = 0#u32
                                   then
-                                    if requested_stages >
-                                      codegen.gemm.plan.GEMM_MAX_STAGES
+                                    ok (core.result.Result.Err
+                                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                  else
+                                    if requested_stages > 0#u32
                                     then
-                                      ok (core.result.Result.Err
-                                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                    else
-                                      let o7 ←
-                                        lift (U32.checked_mul v6
-                                          requested_stages)
-                                      match o7 with
-                                      | none =>
+                                      if requested_stages >
+                                        codegen.gemm.plan.GEMM_MAX_STAGES
+                                      then
                                         ok (core.result.Result.Err
                                           codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                      | some v7 =>
+                                      else
                                         let o8 ←
-                                          lift (U32.checked_add v7 1024#u32)
+                                          lift (U32.checked_mul v7
+                                            requested_stages)
                                         match o8 with
                                         | none =>
                                           ok (core.result.Result.Err
                                             codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                                         | some v8 =>
-                                          if v8 > max_smem_bytes
-                                          then
+                                          let o9 ←
+                                            lift (U32.checked_add v8 1024#u32)
+                                          match o9 with
+                                          | none =>
                                             ok (core.result.Result.Err
                                               codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                                          else
-                                            ok (core.result.Result.Ok
-                                              (requested_stages, v6, v8))
-                                  else
-                                    if max_smem_bytes <= 1024#u32
-                                    then
-                                      ok (core.result.Result.Err
-                                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                          | some v9 =>
+                                            if v9 > max_smem_bytes
+                                            then
+                                              ok (core.result.Result.Err
+                                                codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                            else
+                                              ok (core.result.Result.Ok
+                                                (requested_stages, v7, v9))
                                     else
-                                      let avail ← max_smem_bytes - 1024#u32
-                                      let max_fit ← avail / v6
-                                      if max_fit < 2#u32
+                                      if max_smem_bytes <= 1024#u32
                                       then
                                         ok (core.result.Result.Err
                                           codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
                                       else
-                                        let stages ←
-                                          if max_fit >
-                                            codegen.gemm.plan.GEMM_MAX_STAGES
-                                          then
-                                            ok
+                                        let avail ← max_smem_bytes - 1024#u32
+                                        let max_fit ← avail / v7
+                                        if max_fit < 2#u32
+                                        then
+                                          ok (core.result.Result.Err
+                                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                                        else
+                                          let stages ←
+                                            if max_fit >
                                               codegen.gemm.plan.GEMM_MAX_STAGES
-                                          else ok max_fit
-                                        let i ← v6 * stages
-                                        let total ← i + 1024#u32
-                                        ok (core.result.Result.Ok (stages, v6,
-                                          total))
+                                            then
+                                              ok
+                                                codegen.gemm.plan.GEMM_MAX_STAGES
+                                            else ok max_fit
+                                          let i ← v7 * stages
+                                          let total ← i + 1024#u32
+                                          ok (core.result.Result.Ok (stages,
+                                            v7, total))
               else
                 ok (core.result.Result.Err
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -9348,8 +9386,21 @@ def codegen.gemm.plan.derive_gemm_stage_budget
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
+/-- [rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 535:0-556:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_gemm_stage_budget
+  (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
+  (tile_k : Std.U32) (cta_group : Std.U32) (has_step_scales : Bool)
+  (max_smem_bytes : Std.U32) (requested_stages : Std.U32) :
+  Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
+    codegen.gemm.plan.GemmPlanError)
+  := do
+  codegen.gemm.plan.derive_gemm_stage_budget_with_extra dtype tile_m tile_n
+    tile_k cta_group has_step_scales 0#u32 max_smem_bytes requested_stages
+
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_dims_groups]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 508:0-545:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 558:0-602:1 -/
 def codegen.gemm.plan.check_gemm_dims_groups
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -9372,50 +9423,62 @@ def codegen.gemm.plan.check_gemm_dims_groups
         let b ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
         if b
         then
-          let b1 ← core.num.U32.is_multiple_of req.k 2#u32
-          if b1
+          let (gkk, b1) ←
+            match req.kind with
+            | codegen.gemm.plan.GemmKernelKind.Dense =>
+              ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
+            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+              ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
+            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+              ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+              ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+              ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+            | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+              ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+              ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+          let red_k ← if b1
+                        then ok req.m
+                        else ok req.k
+          let b2 ← core.num.U32.is_multiple_of red_k 2#u32
+          if b2
           then
             if req.groups = 0#u32
             then
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.ZeroGroups)
             else
-              let (gkk, b2) ←
-                match req.kind with
-                | codegen.gemm.plan.GemmKernelKind.Dense =>
-                  ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
-                | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-                  ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
-                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-                  ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
-                | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
-                  ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
-                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
-                  ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
-                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
-                  ok (codegen.gemm.plan.GemmKernelKind.LinearCe, true)
-                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
-                  ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, true)
-              if b2
+              let b3 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok true
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+              if b3
               then
                 if req.groups != 1#u32
                 then
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.InvalidDimensions)
                 else
-                  let b3 ←
+                  let b4 ←
                     match req.gather_mode with
                     | codegen.gemm.plan.GemmGatherMode.None => ok true
                     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
                       ok false
-                  if b3
+                  if b4
                   then ok (core.result.Result.Ok ())
                   else
                     ok (core.result.Result.Err
                       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else
-                let b3 ←
+                let b4 ←
                   match gkk with
                   | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                   | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
@@ -9424,26 +9487,26 @@ def codegen.gemm.plan.check_gemm_dims_groups
                   | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok true
                   | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-                if b3
+                if b4
                 then
-                  let b4 ←
+                  let b5 ←
                     match req.gather_mode with
                     | codegen.gemm.plan.GemmGatherMode.None => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok true
-                  if b4
+                  if b5
                   then
                     ok (core.result.Result.Err
                       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else ok (core.result.Result.Ok ())
                 else
-                  let b4 ←
+                  let b5 ←
                     match req.gather_mode with
                     | codegen.gemm.plan.GemmGatherMode.None => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
                     | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
                       ok false
-                  if b4
+                  if b5
                   then
                     ok (core.result.Result.Err
                       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -9525,7 +9588,7 @@ def codegen.gemm.plan.check_gemm_dims_groups
                 else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_pdl]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 547:0-552:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 604:0-609:1 -/
 def codegen.gemm.plan.check_gemm_pdl
   (uses_pdl : Bool) (supports_pdl : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -9540,7 +9603,7 @@ def codegen.gemm.plan.check_gemm_pdl
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_clc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 554:0-559:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 611:0-616:1 -/
 def codegen.gemm.plan.check_gemm_clc
   (uses_clc : Bool) (supports_clc : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -9555,7 +9618,7 @@ def codegen.gemm.plan.check_gemm_clc
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_target_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 561:0-571:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 618:0-628:1 -/
 def codegen.gemm.plan.check_gemm_target_caps
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -9585,7 +9648,7 @@ def codegen.gemm.plan.check_gemm_target_caps
       codegen.gemm.plan.GemmPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_output_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 573:0-592:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 630:0-649:1 -/
 def codegen.gemm.plan.check_gemm_output_caps
   (out : codegen.gemm.plan.GemmOutputDType) (supports_fp8 : Bool)
   (supports_fp4 : Bool) :
@@ -9615,7 +9678,7 @@ def codegen.gemm.plan.check_gemm_output_caps
         codegen.gemm.plan.GemmPlanError.Fp4OutputUnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_epilogue_and_acc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 594:0-636:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 651:0-693:1 -/
 def codegen.gemm.plan.check_gemm_epilogue_and_acc
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -9740,6 +9803,10 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                             ok
                               (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
                               false)
+                          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                            ok
+                              (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8,
+                              false)
                         if b7
                         then
                           let (md, b8) ←
@@ -9860,6 +9927,10 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                         codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
                                         =>
                                         ok false
+                                      |
+                                        codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
+                                        =>
+                                        ok false
                                     if b13
                                     then
                                       ok (core.result.Result.Err
@@ -9936,6 +10007,10 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                       ok false
                                     |
                                       codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                      =>
+                                      ok false
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
                                       =>
                                       ok false
                                   if b12
@@ -10033,6 +10108,8 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                             ok false
                           | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                             ok false
+                          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                            ok false
                         if b9
                         then
                           ok (core.result.Result.Err
@@ -10088,6 +10165,8 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                         | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
                           ok false
                         | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
                           ok false
                       if b8
                       then
@@ -10181,6 +10260,9 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                             false)
                         | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                           ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
+                            false)
+                        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                          ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8,
                             false)
                       if b6
                       then
@@ -10292,6 +10374,10 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                       codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
                                       =>
                                       ok false
+                                    |
+                                      codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
+                                      =>
+                                      ok false
                                   if b12
                                   then
                                     ok (core.result.Result.Err
@@ -10364,6 +10450,10 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                     ok false
                                   |
                                     codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                    =>
+                                    ok false
+                                  |
+                                    codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
                                     =>
                                     ok false
                                 if b11
@@ -10458,6 +10548,8 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                           ok false
                         | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                           ok false
+                        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                          ok false
                       if b8
                       then
                         ok (core.result.Result.Err
@@ -10514,6 +10606,8 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                       | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
                         ok false
                       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                        ok false
+                      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
                         ok false
                     if b7
                     then
@@ -10629,6 +10723,9 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                       ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
                         false)
+                    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                      ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8,
+                        false)
                   if b5
                   then
                     let (md, b6) ←
@@ -10728,6 +10825,10 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                   codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
                                   =>
                                   ok false
+                                |
+                                  codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
+                                  =>
+                                  ok false
                               if b11
                               then
                                 ok (core.result.Result.Err
@@ -10795,6 +10896,9 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                 ok false
                               |
                                 codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                                =>
+                                ok false
+                              | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
                                 =>
                                 ok false
                             if b10
@@ -10887,6 +10991,8 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                       ok false
                     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                       ok false
+                    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                      ok false
                   if b7
                   then
                     ok (core.result.Result.Err
@@ -10940,6 +11046,7 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                     ok false
                   | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                     ok false
+                  | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
                 if b6
                 then
                   ok (core.result.Result.Err
@@ -11038,6 +11145,8 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                   | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                     ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
                       false)
+                  | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                    ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
                 if b4
                 then
                   let (md, b5) ←
@@ -11132,6 +11241,9 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                                 codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
                                 =>
                                 ok false
+                              | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
+                                =>
+                                ok false
                             if b10
                             then
                               ok (core.result.Result.Err
@@ -11195,6 +11307,9 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                               =>
                               ok false
                             | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
+                              =>
+                              ok false
+                            | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
                               =>
                               ok false
                           if b9
@@ -11286,6 +11401,7 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                     ok false
                   | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
                     ok false
+                  | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
                 if b6
                 then
                   ok (core.result.Result.Err
@@ -11340,6 +11456,7 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
                 | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
                 | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
                 | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+                | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
               if b5
               then
                 ok (core.result.Result.Err
@@ -11364,7 +11481,7 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_align]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 638:0-677:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 695:0-734:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_align
   (m : Std.U32) (out_cols : Std.U32) (out : codegen.gemm.plan.GemmOutputDType)
   (tiled_scales : Bool) :
@@ -11421,7 +11538,7 @@ def codegen.gemm.plan.check_gemm_block_quant_align
         codegen.gemm.plan.GemmPlanError.BlockQuantOutputAlignment)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_scale_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 679:0-749:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 736:0-828:1 -/
 def codegen.gemm.plan.check_gemm_scale_mode
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -11451,6 +11568,7 @@ def codegen.gemm.plan.check_gemm_scale_mode
       | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
     if b1
     then ok (core.result.Result.Ok ())
     else
@@ -11482,6 +11600,13 @@ def codegen.gemm.plan.check_gemm_scale_mode
             codegen.gemm.plan.GemmPlanError.BlockScaledRequiresMatchingDTypeAndTarget)
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
         let b2 ← core.num.U32.is_multiple_of req.k 16#u32
+        if b2
+        then ok (core.result.Result.Ok ())
+        else
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.BlockScaledRequiresMatchingDTypeAndTarget)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        let b2 ← core.num.U32.is_multiple_of req.k 32#u32
         if b2
         then ok (core.result.Result.Ok ())
         else
@@ -11531,8 +11656,20 @@ def codegen.gemm.plan.check_gemm_scale_mode
             | codegen.ir.MmaDType.MxFp4 => ok false
           if b3
           then
-            let b4 ← core.num.U32.is_multiple_of req.k 32#u32
-            if b4
+            let b4 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            let red_k ← if b4
+                          then ok req.m
+                          else ok req.k
+            let b5 ← core.num.U32.is_multiple_of red_k 32#u32
+            if b5
             then ok (core.result.Result.Ok ())
             else
               ok (core.result.Result.Err
@@ -11555,8 +11692,20 @@ def codegen.gemm.plan.check_gemm_scale_mode
           let b3 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
           if b3
           then
-            let b4 ← core.num.U32.is_multiple_of req.k 64#u32
-            if b4
+            let b4 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            let red_k ← if b4
+                          then ok req.m
+                          else ok req.k
+            let b5 ← core.num.U32.is_multiple_of red_k 64#u32
+            if b5
             then ok (core.result.Result.Ok ())
             else
               ok (core.result.Result.Err
@@ -11567,9 +11716,44 @@ def codegen.gemm.plan.check_gemm_scale_mode
         else
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.BlockScaledRequiresMatchingDTypeAndTarget)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        let b2 ←
+          match gkk with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+        if b2
+        then
+          let b3 ←
+            match req.dtype with
+            | codegen.ir.MmaDType.Bf16 => ok true
+            | codegen.ir.MmaDType.F16 => ok true
+            | codegen.ir.MmaDType.Tf32 => ok false
+            | codegen.ir.MmaDType.F8E4M3 => ok false
+            | codegen.ir.MmaDType.F8E5M2 => ok false
+            | codegen.ir.MmaDType.NvFp4 => ok false
+            | codegen.ir.MmaDType.MxFp4 => ok false
+          if b3
+          then
+            let b4 ← core.num.U32.is_multiple_of req.k 32#u32
+            if b4
+            then ok (core.result.Result.Ok ())
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.BlockScaledRequiresMatchingDTypeAndTarget)
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.BlockScaledRequiresMatchingDTypeAndTarget)
+        else
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_grouped_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 751:0-773:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 830:0-854:1 -/
 def codegen.gemm.plan.check_gemm_grouped_caps
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11592,72 +11776,95 @@ def codegen.gemm.plan.check_gemm_grouped_caps
       ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
   if b
   then
-    let b1 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
+    let (gsm, b1) ←
+      match req.scale_mode with
+      | codegen.gemm.plan.GemmScaleMode.None =>
+        ok (codegen.gemm.plan.GemmScaleMode.None, false)
+      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+        ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
     if b1
     then
       ok (core.result.Result.Err
         codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
     else
       let b2 ←
-        match req.scale_mode with
-        | codegen.gemm.plan.GemmScaleMode.None => ok true
-        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+        codegen.gemm.plan.GemmOutputDType.is_block_quant req.output_dtype
       if b2
       then
-        let b3 ←
-          codegen.gemm.plan.GemmOutputDType.is_block_quant req.output_dtype
-        if b3
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        if req.persistent
         then
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else
-          if req.persistent
+          if req.uses_clc
           then
-            if req.uses_clc
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let b3 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            if b3
             then
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
               let b4 ←
-                match gkk with
-                | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+                match req.epilogue with
+                | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+                | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+                | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+                | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
               if b4
               then
                 let b5 ←
-                  match req.epilogue with
-                  | codegen.gemm.plan.GemmEpilogue.Plain => ok true
-                  | codegen.gemm.plan.GemmEpilogue.Bias => ok false
-                  | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
-                  | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
-                  | codegen.gemm.plan.GemmEpilogue.Silu => ok false
-                  | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
-                  | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
-                  | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
-                  | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+                  match gsm with
+                  | codegen.gemm.plan.GemmScaleMode.None => ok true
+                  | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                    ok false
+                  | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                    ok false
+                  | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
                 if b5
                 then ok (core.result.Result.Ok ())
                 else
-                  ok (core.result.Result.Err
-                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else ok (core.result.Result.Ok ())
-          else
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else
-        ok (core.result.Result.Err
-          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  let b6 ←
+                    match req.gather_mode with
+                    | codegen.gemm.plan.GemmGatherMode.None => ok true
+                    | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
+                    | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
+                      ok false
+                  if b6
+                  then ok (core.result.Result.Ok ())
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else ok (core.result.Result.Ok ())
+        else
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_row_stride_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 776:0-784:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 857:0-865:1 -/
 def codegen.gemm.plan.gemm_row_stride_tma_aligned
   (dtype : codegen.ir.MmaDType) (k : Std.U32) : Result Bool := do
   let b ← codegen.ir.MmaDType.is_block_scaled_fp4 dtype
@@ -11684,7 +11891,7 @@ def codegen.gemm.plan.gemm_row_stride_tma_aligned
       else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::bq_min_tile_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 789:0-813:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 870:0-894:1 -/
 def codegen.gemm.plan.bq_min_tile_n
   (epilogue : codegen.gemm.plan.GemmEpilogue)
   (output_dtype : codegen.gemm.plan.GemmOutputDType) (is_mma_sync : Bool)
@@ -11721,7 +11928,7 @@ def codegen.gemm.plan.bq_min_tile_n
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 817:0-834:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 898:0-915:1
     Visibility: public -/
 def codegen.gemm.plan.validate_gemm_epilogue_and_scales
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -11794,7 +12001,7 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
       Unit (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::swizzle_rank]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 836:0-843:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 917:0-924:1 -/
 def codegen.gemm.plan.swizzle_rank
   (s : codegen.ir.SwizzleMode) : Result Std.U32 := do
   match s with
@@ -11804,7 +12011,7 @@ def codegen.gemm.plan.swizzle_rank
   | codegen.ir.SwizzleMode.B128 => ok 3#u32
 
 /-- [rime_ptx::codegen::gemm::plan::min_swizzle_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 845:0-847:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 926:0-928:1 -/
 def codegen.gemm.plan.min_swizzle_mode
   (a : codegen.ir.SwizzleMode) (b : codegen.ir.SwizzleMode) :
   Result codegen.ir.SwizzleMode
@@ -11816,7 +12023,7 @@ def codegen.gemm.plan.min_swizzle_mode
   else ok b
 
 /-- [rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 852:0-867:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 933:0-948:1
     Visibility: public -/
 def codegen.gemm.plan.derive_tcgen05_halves_swizzle
   (dtype : codegen.ir.MmaDType) (extent : Std.U32) :
@@ -11878,7 +12085,7 @@ def codegen.gemm.plan.derive_tcgen05_halves_swizzle
         else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle_for_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 895:0-910:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 976:0-991:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -11904,7 +12111,7 @@ def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   else ok base
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_tma_swizzle_legal]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 916:0-935:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 997:0-1016:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_tma_swizzle_legal
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -11963,7 +12170,7 @@ def codegen.ir.MmaDType.mma_sync_k
   | codegen.ir.MmaDType.MxFp4 => ok 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_tile_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 937:0-1022:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1018:0-1109:1 -/
 def codegen.gemm.plan.derive_gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -11989,6 +12196,8 @@ def codegen.gemm.plan.derive_gemm_tile_k
       ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
       ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+      ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
   let (gkk, b) ←
     match req.kind with
     | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -12008,12 +12217,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
   let red_k ← if b
                 then ok req.m
                 else ok req.k
-  let (md1, family1, tile_k) ←
+  let (md1, gsm1, family1, tile_k) ←
     if req.requested_tile_k > 0#u32
-    then ok (md, family, req.requested_tile_k)
+    then ok (md, gsm, family, req.requested_tile_k)
     else
       if has_step_scales
-      then ok (md, family, 128#u32)
+      then ok (md, gsm, family, 128#u32)
       else
         if is_fp4
         then
@@ -12025,33 +12234,57 @@ def codegen.gemm.plan.derive_gemm_tile_k
             | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
             | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
               ok false
-          if b1
-          then
-            let b2 ←
-              match gkk with
-              | codegen.gemm.plan.GemmKernelKind.Dense => ok true
-              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
-              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-            if b2
+          let (md2, nif, i) ←
+            if b1
             then
-              let b3 ←
-                match md with
-                | codegen.ir.MmaDType.Bf16 => ok false
-                | codegen.ir.MmaDType.F16 => ok false
-                | codegen.ir.MmaDType.Tf32 => ok false
-                | codegen.ir.MmaDType.F8E4M3 => ok false
-                | codegen.ir.MmaDType.F8E5M2 => ok false
-                | codegen.ir.MmaDType.NvFp4 => ok true
-                | codegen.ir.MmaDType.MxFp4 => ok false
-              let (nif, i) ←
-                if b3
-                then
-                  if red_k >= 256#u32
-                  then ok (family, 256#u32)
+              do
+              let b2 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+              if b2
+              then
+                let b3 ←
+                  match md with
+                  | codegen.ir.MmaDType.Bf16 => ok false
+                  | codegen.ir.MmaDType.F16 => ok false
+                  | codegen.ir.MmaDType.Tf32 => ok false
+                  | codegen.ir.MmaDType.F8E4M3 => ok false
+                  | codegen.ir.MmaDType.F8E5M2 => ok false
+                  | codegen.ir.MmaDType.NvFp4 => ok true
+                  | codegen.ir.MmaDType.MxFp4 => ok false
+                let (nif1, i1) ←
+                  if b3
+                  then
+                    if red_k >= 256#u32
+                    then ok (family, 256#u32)
+                    else
+                      do
+                      let b4 ←
+                        match family with
+                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                          ok false
+                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                          ok false
+                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                          =>
+                          ok true
+                        |
+                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                          =>
+                          ok false
+                      let i2 ←
+                        if b4
+                        then if red_k >= 128#u32
+                             then ok 128#u32
+                             else ok 64#u32
+                        else ok 64#u32
+                      ok (family, i2)
                   else
                     do
                     let b4 ←
@@ -12067,36 +12300,34 @@ def codegen.gemm.plan.derive_gemm_tile_k
                         codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                         =>
                         ok false
-                    let i1 ←
+                    let i2 ←
                       if b4
                       then if red_k >= 128#u32
                            then ok 128#u32
                            else ok 64#u32
                       else ok 64#u32
-                    ok (family, i1)
-                else
-                  do
-                  let b4 ←
-                    match family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
-                  let i1 ←
-                    if b4
-                    then if red_k >= 128#u32
-                         then ok 128#u32
-                         else ok 64#u32
-                    else ok 64#u32
-                  ok (family, i1)
-              ok (md, nif, i)
+                    ok (family, i2)
+                ok (md, nif1, i1)
+              else
+                let b3 ←
+                  match family with
+                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    ok true
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    ok false
+                let i1 ←
+                  if b3
+                  then if red_k >= 128#u32
+                       then ok 128#u32
+                       else ok 64#u32
+                  else ok 64#u32
+                ok (md, family, i1)
             else
-              let b3 ←
+              do
+              let b2 ←
                 match family with
                 | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
                 | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
@@ -12104,34 +12335,19 @@ def codegen.gemm.plan.derive_gemm_tile_k
                   ok true
                 | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
                   ok false
-              let i ←
-                if b3
+              let i1 ←
+                if b2
                 then if red_k >= 128#u32
                      then ok 128#u32
                      else ok 64#u32
                 else ok 64#u32
-              ok (md, family, i)
-          else
-            let b2 ←
-              match family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok true
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok false
-            let i ←
-              if b2
-              then if red_k >= 128#u32
-                   then ok 128#u32
-                   else ok 64#u32
-              else ok 64#u32
-            ok (md, family, i)
+              ok (md, family, i1)
+          ok (md2, gsm, nif, i)
         else
           if is_fp8
           then
             do
-            let i ←
+            let (gsm2, i) ←
               if red_k >= 128#u32
               then
                 do
@@ -12146,10 +12362,25 @@ def codegen.gemm.plan.derive_gemm_tile_k
                   | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
                 if b1
-                then ok 64#u32
-                else ok 128#u32
-              else ok 64#u32
-            ok (md, family, i)
+                then
+                  let b2 ←
+                    match gsm with
+                    | codegen.gemm.plan.GemmScaleMode.None => ok false
+                    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                      ok false
+                    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                      ok true
+                    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                      ok false
+                    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                      ok false
+                  let i1 ← if b2
+                             then ok 128#u32
+                             else ok 64#u32
+                  ok (gsm, i1)
+                else ok (gsm, 128#u32)
+              else ok (gsm, 64#u32)
+            ok (md, gsm2, family, i)
           else
             do
             let b1 ←
@@ -12161,54 +12392,105 @@ def codegen.gemm.plan.derive_gemm_tile_k
               | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
               | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
               | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-            if b1
-            then
-              let b2 ←
-                match family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok true
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok false
-              if b2
+            let (md2, nif, i) ←
+              if b1
               then
-                let b3 ←
-                  match md with
-                  | codegen.ir.MmaDType.Bf16 => ok true
-                  | codegen.ir.MmaDType.F16 => ok true
-                  | codegen.ir.MmaDType.Tf32 => ok false
-                  | codegen.ir.MmaDType.F8E4M3 => ok false
-                  | codegen.ir.MmaDType.F8E5M2 => ok false
-                  | codegen.ir.MmaDType.NvFp4 => ok false
-                  | codegen.ir.MmaDType.MxFp4 => ok false
-                let (nif, i) ←
-                  if b3
-                  then
-                    do
-                    let i1 ←
-                      if red_k >= 64#u32
-                      then ok 64#u32
-                      else if red_k > 16#u32
-                           then ok 32#u32
-                           else ok 16#u32
-                    ok (family, i1)
-                  else
-                    do
-                    let b4 ←
-                      match gkk with
-                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-                      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
-                        ok false
-                      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-                      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
-                        ok false
-                    if b4
+                do
+                let b2 ←
+                  match family with
+                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    ok true
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    ok false
+                if b2
+                then
+                  let b3 ←
+                    match md with
+                    | codegen.ir.MmaDType.Bf16 => ok true
+                    | codegen.ir.MmaDType.F16 => ok true
+                    | codegen.ir.MmaDType.Tf32 => ok false
+                    | codegen.ir.MmaDType.F8E4M3 => ok false
+                    | codegen.ir.MmaDType.F8E5M2 => ok false
+                    | codegen.ir.MmaDType.NvFp4 => ok false
+                    | codegen.ir.MmaDType.MxFp4 => ok false
+                  let (nif1, i1) ←
+                    if b3
                     then
-                      let b5 ←
+                      do
+                      let i2 ←
+                        if red_k >= 64#u32
+                        then ok 64#u32
+                        else if red_k > 16#u32
+                             then ok 32#u32
+                             else ok 16#u32
+                      ok (family, i2)
+                    else
+                      do
+                      let b4 ←
+                        match gkk with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok true
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                          ok false
+                      if b4
+                      then
+                        let b5 ←
+                          match family with
+                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                            =>
+                            ok false
+                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                            ok true
+                          |
+                            codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                            =>
+                            ok true
+                          |
+                            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                            =>
+                            ok false
+                        let i2 ←
+                          if b5
+                          then if red_k >= 64#u32
+                               then ok 64#u32
+                               else ok 32#u32
+                          else ok 32#u32
+                        ok (family, i2)
+                      else
+                        let i2 ←
+                          if red_k >= 64#u32
+                          then ok 64#u32
+                          else ok 32#u32
+                        ok (family, i2)
+                  ok (md, nif1, i1)
+                else
+                  let b3 ←
+                    match gkk with
+                    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                      ok false
+                    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                      ok false
+                  let (nif1, i1) ←
+                    if b3
+                    then
+                      do
+                      let b4 ←
                         match family with
                         | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                           ok false
@@ -12221,22 +12503,24 @@ def codegen.gemm.plan.derive_gemm_tile_k
                           codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                           =>
                           ok false
-                      let i1 ←
-                        if b5
+                      let i2 ←
+                        if b4
                         then if red_k >= 64#u32
                              then ok 64#u32
                              else ok 32#u32
                         else ok 32#u32
-                      ok (family, i1)
+                      ok (family, i2)
                     else
-                      let i1 ←
+                      do
+                      let i2 ←
                         if red_k >= 64#u32
                         then ok 64#u32
                         else ok 32#u32
-                      ok (family, i1)
-                ok (md, nif, i)
+                      ok (family, i2)
+                  ok (md, nif1, i1)
               else
-                let b3 ←
+                do
+                let b2 ←
                   match gkk with
                   | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                   | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
@@ -12246,11 +12530,11 @@ def codegen.gemm.plan.derive_gemm_tile_k
                     ok false
                   | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-                let (nif, i) ←
-                  if b3
+                let (nif1, i1) ←
+                  if b2
                   then
                     do
-                    let b4 ←
+                    let b3 ←
                       match family with
                       | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                         ok false
@@ -12263,59 +12547,21 @@ def codegen.gemm.plan.derive_gemm_tile_k
                         codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                         =>
                         ok false
-                    let i1 ←
-                      if b4
+                    let i2 ←
+                      if b3
                       then if red_k >= 64#u32
                            then ok 64#u32
                            else ok 32#u32
                       else ok 32#u32
-                    ok (family, i1)
+                    ok (family, i2)
                   else
                     do
-                    let i1 ← if red_k >= 64#u32
+                    let i2 ← if red_k >= 64#u32
                                then ok 64#u32
                                else ok 32#u32
-                    ok (family, i1)
-                ok (md, nif, i)
-            else
-              let b2 ←
-                match gkk with
-                | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-              let (nif, i) ←
-                if b2
-                then
-                  do
-                  let b3 ←
-                    match family with
-                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                      ok false
-                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                      ok true
-                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                      =>
-                      ok false
-                  let i1 ←
-                    if b3
-                    then if red_k >= 64#u32
-                         then ok 64#u32
-                         else ok 32#u32
-                    else ok 32#u32
-                  ok (family, i1)
-                else
-                  do
-                  let i1 ← if red_k >= 64#u32
-                             then ok 64#u32
-                             else ok 32#u32
-                  ok (family, i1)
-              ok (md, nif, i)
+                    ok (family, i2)
+                ok (md, nif1, i1)
+            ok (md2, gsm, nif, i)
   if tile_k = 0#u32
   then
     ok (core.result.Result.Err
@@ -12329,11 +12575,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         let b1 ←
-          match gsm with
+          match gsm1 with
           | codegen.gemm.plan.GemmScaleMode.None => ok false
           | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
           | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
           | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
         if b1
         then
           if tile_k > 128#u32
@@ -12409,11 +12656,12 @@ def codegen.gemm.plan.derive_gemm_tile_k
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
     else
       let b1 ←
-        match gsm with
+        match gsm1 with
         | codegen.gemm.plan.GemmScaleMode.None => ok false
         | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
         | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
         | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
       if b1
       then
         if tile_k > 128#u32
@@ -12489,14 +12737,14 @@ def codegen.gemm.plan.derive_gemm_tile_k
               codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::is_block_scaled_dense_pairable]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1024:0-1038:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1111:0-1128:1 -/
 def codegen.gemm.plan.is_block_scaled_dense_pairable
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
   let b ←
     match req.kind with
     | codegen.gemm.plan.GemmKernelKind.Dense => ok true
-    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
     | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
     | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
     | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
@@ -12513,13 +12761,14 @@ def codegen.gemm.plan.is_block_scaled_dense_pairable
         | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
         | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
         | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok true
+        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
       if b2
       then ok true
       else codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_odd_64_dense_m]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1040:0-1060:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1130:0-1150:1 -/
 def codegen.gemm.plan.is_odd_64_dense_m
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
   let b ←
@@ -12539,6 +12788,7 @@ def codegen.gemm.plan.is_odd_64_dense_m
       | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
     if b1
     then
       let b2 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
@@ -12561,7 +12811,7 @@ def codegen.gemm.plan.is_odd_64_dense_m
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_dense_odd_half_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1062:0-1085:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1152:0-1175:1 -/
 def codegen.gemm.plan.is_dense_odd_half_n
   (req : codegen.gemm.plan.GemmPlanRequest) (eff_n : Std.U32)
   (min_1cta_tn : Std.U32) :
@@ -12584,6 +12834,7 @@ def codegen.gemm.plan.is_dense_odd_half_n
       | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
     if b1
     then
       let b2 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
@@ -12617,7 +12868,7 @@ def codegen.gemm.plan.is_dense_odd_half_n
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_grouped_unscaled_plain]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1087:0-1101:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1177:0-1191:1 -/
 def codegen.gemm.plan.is_grouped_unscaled_plain
   (req : codegen.gemm.plan.GemmPlanRequest) (min_1cta_tn : Std.U32) :
   Result Bool
@@ -12639,6 +12890,7 @@ def codegen.gemm.plan.is_grouped_unscaled_plain
       | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
     if b1
     then
       let b2 ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
@@ -12649,7 +12901,7 @@ def codegen.gemm.plan.is_grouped_unscaled_plain
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_dense_2cta_256n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1103:0-1149:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1193:0-1239:1 -/
 def codegen.gemm.plan.is_dense_2cta_256n
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (eff_m : Std.U32)
@@ -12686,6 +12938,8 @@ def codegen.gemm.plan.is_dense_2cta_256n
           ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
         | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
           ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+          ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
       if is_step
       then ok false
       else
@@ -12732,10 +12986,76 @@ def codegen.gemm.plan.is_dense_2cta_256n
                       else let i7 ← tm * tn
                            ok (i7 >= clusters)
     else ok false
-  else ok false
+  else
+    let b ←
+      codegen.gemm.plan.is_block_scaled_dense_pairable { req with kind := gkk }
+    if b
+    then
+      if facts.supports_cta_group_2
+      then
+        let (gsm, is_step) ←
+          match req.scale_mode with
+          | codegen.gemm.plan.GemmScaleMode.None =>
+            ok (codegen.gemm.plan.GemmScaleMode.None, false)
+          | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+            ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
+          | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+            ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+          | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+            ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+            ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
+        if is_step
+        then ok false
+        else
+          let b1 ←
+            codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+          if b1
+          then ok false
+          else
+            if min_1cta_tn != 0#u32
+            then ok false
+            else
+              if eff_m < 256#u32
+              then ok false
+              else
+                if eff_n < 256#u32
+                then ok false
+                else
+                  let b2 ←
+                    codegen.gemm.plan.is_block_scaled_dense_pairable
+                      { req with kind := gkk, scale_mode := gsm }
+                  if b2
+                  then ok true
+                  else
+                    if eff_n < 512#u32
+                    then ok false
+                    else
+                      let b3 ←
+                        codegen.gemm.plan.is_odd_64_dense_m
+                          { req with kind := gkk, scale_mode := gsm }
+                      if b3
+                      then ok false
+                      else
+                        let i ← eff_m - 1#u32
+                        let i1 ← i / 256#u32
+                        let i2 ← i1 + 1#u32
+                        let tm ← lift (UScalar.cast .U64 i2)
+                        let i3 ← eff_n - 1#u32
+                        let i4 ← i3 / 256#u32
+                        let i5 ← i4 + 1#u32
+                        let tn ← lift (UScalar.cast .U64 i5)
+                        let i6 ← facts.multiprocessors / 2#u32
+                        let clusters ← lift (UScalar.cast .U64 i6)
+                        if clusters = 0#u64
+                        then ok false
+                        else let i7 ← tm * tn
+                             ok (i7 >= clusters)
+      else ok false
+    else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_can_pair]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1151:0-1194:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1241:0-1284:1 -/
 def codegen.gemm.plan.blackwell_can_pair
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (tile_n : Std.U32) :
@@ -12800,6 +13120,8 @@ def codegen.gemm.plan.blackwell_can_pair
               ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
             | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
               ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+              ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
           if b2
           then ok false
           else
@@ -12809,6 +13131,7 @@ def codegen.gemm.plan.blackwell_can_pair
               | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
               | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
               | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+              | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
             if b3
             then
               let b4 ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
@@ -13360,7 +13683,7 @@ def codegen.gemm.plan.blackwell_can_pair
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1196:0-1288:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1286:0-1378:1 -/
 def codegen.gemm.plan.blackwell_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -13380,6 +13703,8 @@ def codegen.gemm.plan.blackwell_select_raw_tile
         ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, true)
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
         ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
   let bs_pairable ←
     codegen.gemm.plan.is_block_scaled_dense_pairable
       { req with scale_mode := gsm }
@@ -13389,6 +13714,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
     | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
   let (ggm, gathered_rows) ←
     match req.gather_mode with
     | codegen.gemm.plan.GemmGatherMode.None =>
@@ -13642,7 +13968,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                 else ok (64#u32, 64#u32, 1#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_dc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1290:0-1323:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1380:0-1413:1 -/
 def codegen.gemm.plan.derive_blackwell_dc_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -13663,12 +13989,15 @@ def codegen.gemm.plan.derive_blackwell_dc_tile
         ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, true)
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
         ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
   let b1 ←
     match gsm with
     | codegen.gemm.plan.GemmScaleMode.None => ok false
     | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
     | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
   let max_tn ← if b1
                  then ok 128#u32
                  else ok 256#u32
@@ -13711,7 +14040,7 @@ def codegen.gemm.plan.derive_blackwell_dc_tile
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1325:0-1353:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1415:0-1443:1 -/
 def codegen.gemm.plan.hopper_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest) : Result (Std.U32 × Std.U32) := do
   let (gkk, b) ←
@@ -13789,7 +14118,7 @@ def codegen.gemm.plan.hopper_select_raw_tile
     else ok (tm, 64#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_uses_pingpong]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1355:0-1366:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1445:0-1456:1 -/
 def codegen.gemm.plan.hopper_uses_pingpong
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (cwg : Std.U32) :
@@ -13828,7 +14157,7 @@ def codegen.gemm.plan.hopper_uses_pingpong
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_cluster_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1368:0-1372:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1458:0-1462:1 -/
 def codegen.gemm.plan.hopper_cluster_ctas
   (_req : codegen.gemm.plan.GemmPlanRequest) (_cwg : Std.U32) (_pp : Bool) :
   Result Std.U32
@@ -13836,7 +14165,7 @@ def codegen.gemm.plan.hopper_cluster_ctas
   ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_hopper_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1374:0-1399:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1464:0-1489:1 -/
 def codegen.gemm.plan.derive_hopper_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -13950,7 +14279,7 @@ def codegen.gemm.plan.derive_hopper_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_mma_sync_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1401:0-1482:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1491:0-1572:1 -/
 def codegen.gemm.plan.derive_mma_sync_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -13964,6 +14293,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
     | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
     | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
   let b ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
   let base_n_align ← if b
                        then ok 32#u32
@@ -14315,7 +14645,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_family_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1484:0-1504:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1574:0-1594:1 -/
 def codegen.gemm.plan.derive_gemm_family_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -14372,7 +14702,7 @@ def codegen.gemm.plan.derive_gemm_family_tile
       codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1506:0-1549:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1596:0-1639:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_tile
   (family : codegen.legalize.NvidiaIsaFamily)
   (epilogue : codegen.gemm.plan.GemmEpilogue)
@@ -14429,7 +14759,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1572:0-1595:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1662:0-1685:1 -/
 def codegen.gemm.plan.derive_gemm_active_ctas
   (effective_persistent : Bool) (multiprocessors : Std.U32)
   (cluster_ctas : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32) :
@@ -14458,7 +14788,7 @@ def codegen.gemm.plan.derive_gemm_active_ctas
     else ok (UScalar.cast .U32 total_u64)
 
 /-- [rime_ptx::codegen::gemm::plan::plan_splitk_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1609:0-1691:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1699:0-1781:1 -/
 def codegen.gemm.plan.plan_splitk_gemv
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -14498,6 +14828,7 @@ def codegen.gemm.plan.plan_splitk_gemv
           | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
           | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
           | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
         if b1
         then
           let b2 ← core.num.U32.is_multiple_of block_k 32#u32
@@ -14838,7 +15169,7 @@ def codegen.gemm.plan.plan_splitk_gemv
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::linear_ce_summary_scratch_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1695:0-1717:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1785:0-1807:1 -/
 def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   (kind : codegen.gemm.plan.GemmKernelKind)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
@@ -14879,7 +15210,7 @@ def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_plan_splits_and_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1720:0-1781:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1810:0-1874:1 -/
 def codegen.gemm.plan.derive_plan_splits_and_ctas
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -14909,9 +15240,109 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
       ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
   if b
   then
-    if has_step_scales
+    let (god, b1) ←
+      match req.output_dtype with
+      | codegen.gemm.plan.GemmOutputDType.F32 =>
+        ok (codegen.gemm.plan.GemmOutputDType.F32, true)
+      | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+        ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+      | codegen.gemm.plan.GemmOutputDType.F16 =>
+        ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+      | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+        ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, false)
+      | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+        ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+      | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+        ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+    if b1
     then
-      let b1 ←
+      if has_step_scales
+      then
+        let b2 ←
+          match gkk with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+        let can_dense_split_k ←
+          if b2
+          then
+            do
+            let b3 ←
+              match exec_family with
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                ok true
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                ok false
+            if b3
+            then
+              let b4 ←
+                match god with
+                | codegen.gemm.plan.GemmOutputDType.F32 => ok true
+                | codegen.gemm.plan.GemmOutputDType.Bf16 => ok false
+                | codegen.gemm.plan.GemmOutputDType.F16 => ok false
+                | codegen.gemm.plan.GemmOutputDType.F8E4M3 => ok false
+                | codegen.gemm.plan.GemmOutputDType.MxFp8 => ok false
+                | codegen.gemm.plan.GemmOutputDType.NvFp4 => ok false
+              if b4
+              then
+                let b5 ←
+                  match req.epilogue with
+                  | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                  | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                  | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+                  | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd => ok false
+                  | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                  | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                  | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                  | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+                  | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+                if b5
+                then
+                  if req.accumulate
+                  then ok false
+                  else
+                    if has_step_scales
+                    then ok false
+                    else
+                      if req.uses_clc
+                      then ok false
+                      else ok (k_tiles >= 8#u32)
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        if can_dense_split_k
+        then
+          let i ← facts.multiprocessors / cluster_ctas
+          let splits ←
+            codegen.gemm.plan.derive_tgmm_splits 1#u32 tiles_m tiles_n k_tiles
+              i
+          if splits <= 1#u32
+          then ok (1#u32, base_active_ctas)
+          else
+            let o ← lift (U32.checked_mul tiles_m splits)
+            let split_m ← match o with
+                            | none => ok tiles_m
+                            | some v => ok v
+            let active_ctas ←
+              codegen.gemm.plan.derive_gemm_active_ctas effective_persistent
+                facts.multiprocessors cluster_ctas split_m tiles_n
+            ok (splits, active_ctas)
+        else ok (1#u32, base_active_ctas)
+      else
+        let i ← base_active_ctas / cluster_ctas
+        let splits ←
+          codegen.gemm.plan.derive_tgmm_splits req.groups tiles_m tiles_n
+            k_tiles i
+        ok (splits, base_active_ctas)
+    else
+      let b2 ←
         match gkk with
         | codegen.gemm.plan.GemmKernelKind.Dense => ok true
         | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
@@ -14921,29 +15352,29 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
         | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
         | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
       let can_dense_split_k ←
-        if b1
+        if b2
         then
           do
-          let b2 ←
+          let b3 ←
             match exec_family with
             | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
             | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
             | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
             | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
               ok false
-          if b2
+          if b3
           then
-            let b3 ←
-              match req.output_dtype with
+            let b4 ←
+              match god with
               | codegen.gemm.plan.GemmOutputDType.F32 => ok true
               | codegen.gemm.plan.GemmOutputDType.Bf16 => ok false
               | codegen.gemm.plan.GemmOutputDType.F16 => ok false
               | codegen.gemm.plan.GemmOutputDType.F8E4M3 => ok false
               | codegen.gemm.plan.GemmOutputDType.MxFp8 => ok false
               | codegen.gemm.plan.GemmOutputDType.NvFp4 => ok false
-            if b3
+            if b4
             then
-              let b4 ←
+              let b5 ←
                 match req.epilogue with
                 | codegen.gemm.plan.GemmEpilogue.Plain => ok true
                 | codegen.gemm.plan.GemmEpilogue.Bias => ok false
@@ -14954,7 +15385,7 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
                 | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
                 | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
                 | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
-              if b4
+              if b5
               then
                 if req.accumulate
                 then ok false
@@ -14985,12 +15416,6 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
               facts.multiprocessors cluster_ctas split_m tiles_n
           ok (splits, active_ctas)
       else ok (1#u32, base_active_ctas)
-    else
-      let i ← base_active_ctas / cluster_ctas
-      let splits ←
-        codegen.gemm.plan.derive_tgmm_splits req.groups tiles_m tiles_n k_tiles
-          i
-      ok (splits, base_active_ctas)
   else
     let b1 ←
       match gkk with
@@ -15067,20 +15492,220 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
         ok (splits, active_ctas)
     else ok (1#u32, base_active_ctas)
 
+/-- [rime_ptx::codegen::gemm::plan::uses_blackwell_warp_spec]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1879:0-1892:1
+    Visibility: public -/
+def codegen.gemm.plan.uses_blackwell_warp_spec
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool) :
+  Result Bool
+  := do
+  let b ←
+    match exec_family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  if b
+  then
+    let (gkk, b1) ←
+      match req.kind with
+      | codegen.gemm.plan.GemmKernelKind.Dense =>
+        ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+        ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+        ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+        ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+        ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+      | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+        ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+        ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+    if b1
+    then ok true
+    else
+      let b2 ←
+        match exec_family with
+        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+      if b2
+      then
+        if uses_tma
+        then
+          match gkk with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+        else ok false
+      else ok false
+  else
+    let b1 ←
+      match exec_family with
+      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok true
+    if b1
+    then
+      if uses_tma
+      then
+        match req.kind with
+        | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+      else ok false
+    else ok false
+
+/-- [rime_ptx::codegen::gemm::plan::block_scale_sf_slots]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1896:0-1910:1
+    Visibility: public -/
+def codegen.gemm.plan.block_scale_sf_slots
+  (req : codegen.gemm.plan.GemmPlanRequest) (tile_k : Std.U32) :
+  Result Std.U32
+  := do
+  let (gsm, b) ←
+    match req.scale_mode with
+    | codegen.gemm.plan.GemmScaleMode.None =>
+      ok (codegen.gemm.plan.GemmScaleMode.None, false)
+    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+      ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, false)
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+      ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+      ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, true)
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+      ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
+  if b
+  then
+    let b1 ←
+      match req.dtype with
+      | codegen.ir.MmaDType.Bf16 => ok false
+      | codegen.ir.MmaDType.F16 => ok false
+      | codegen.ir.MmaDType.Tf32 => ok false
+      | codegen.ir.MmaDType.F8E4M3 => ok false
+      | codegen.ir.MmaDType.F8E5M2 => ok false
+      | codegen.ir.MmaDType.NvFp4 => ok true
+      | codegen.ir.MmaDType.MxFp4 => ok false
+    if b1
+    then
+      let slots ← tile_k / 64#u32
+      if slots = 0#u32
+      then ok 1#u32
+      else ok slots
+    else
+      let b2 ←
+        match gsm with
+        | codegen.gemm.plan.GemmScaleMode.None => ok false
+        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok true
+        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+      if b2
+      then ok 1#u32
+      else ok 0#u32
+  else
+    let b1 ←
+      match gsm with
+      | codegen.gemm.plan.GemmScaleMode.None => ok false
+      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok true
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+    if b1
+    then ok 1#u32
+    else ok 0#u32
+
+/-- [rime_ptx::codegen::gemm::plan::block_scale_smem_bytes_per_stage]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1914:0-1930:1
+    Visibility: public -/
+def codegen.gemm.plan.block_scale_smem_bytes_per_stage
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool)
+  (tile_n : Std.U32) (tile_k : Std.U32) :
+  Result Std.U32
+  := do
+  let b ← codegen.gemm.plan.uses_blackwell_warp_spec req exec_family uses_tma
+  if b
+  then
+    let slots ← codegen.gemm.plan.block_scale_sf_slots req tile_k
+    if slots = 0#u32
+    then ok 0#u32
+    else
+      let sfb_chunks ← if tile_n > 128#u32
+                         then ok 2#u32
+                         else ok 1#u32
+      let i ← 1#u32 + sfb_chunks
+      let i1 ← slots * i
+      i1 * 512#u32
+  else ok 0#u32
+
+/-- [rime_ptx::codegen::gemm::plan::block_scale_tmem_cols]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1934:0-1944:1
+    Visibility: public -/
+def codegen.gemm.plan.block_scale_tmem_cols
+  (req : codegen.gemm.plan.GemmPlanRequest) (tile_n : Std.U32)
+  (tile_k : Std.U32) :
+  Result Std.U32
+  := do
+  let b ← codegen.ir.MmaDType.is_block_scaled_fp4 req.dtype
+  let (gsm, needs) ←
+    if b
+    then ok (req.scale_mode, true)
+    else
+      match req.scale_mode with
+      | codegen.gemm.plan.GemmScaleMode.None =>
+        ok (codegen.gemm.plan.GemmScaleMode.None, false)
+      | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+        ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, false)
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, true)
+      | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+        ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
+  if needs
+  then
+    let sfb_chunks ← if tile_n > 128#u32
+                       then ok 2#u32
+                       else ok 1#u32
+    let slots ←
+      codegen.gemm.plan.block_scale_sf_slots { req with scale_mode := gsm }
+        tile_k
+    let eff_slots ← if slots = 0#u32
+                      then ok 1#u32
+                      else ok slots
+    let i ← 4#u32 * sfb_chunks
+    let i1 ← 4#u32 + i
+    eff_slots * i1
+  else ok 0#u32
+
 /-- [rime_ptx::codegen::gemm::plan::plan_gemm_for_tma]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1784:0-1954:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1947:0-2148:1 -/
 def codegen.gemm.plan.plan_gemm_for_tma
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (uses_tma : Bool) :
   Result (core.result.Result (Option codegen.gemm.plan.GemmLaunchPlan)
     codegen.gemm.plan.GemmPlanError)
   := do
-  let (gkk, is_grouped) ←
+  let (gkk, is_tgmm) ←
     match req.kind with
     | codegen.gemm.plan.GemmKernelKind.Dense =>
       ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
     | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
+      ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
     | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
       ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
     | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
@@ -15091,15 +15716,6 @@ def codegen.gemm.plan.plan_gemm_for_tma
       ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
     | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
       ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
-  let is_tgmm ←
-    match gkk with
-    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
   let is_linear_ce_merge ←
     match gkk with
     | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -15123,12 +15739,15 @@ def codegen.gemm.plan.plan_gemm_for_tma
         ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, true)
       | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
         ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+      | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+        ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
   let has_step_scales ←
     match gsm with
     | codegen.gemm.plan.GemmScaleMode.None => ok false
     | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok true
     | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
     | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
   let b ←
     match gkk with
     | codegen.gemm.plan.GemmKernelKind.Dense => ok false
@@ -15156,12 +15775,9 @@ def codegen.gemm.plan.plan_gemm_for_tma
       ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
   let keep_dc_tcgen05 ←
     if b1
-    then
-      if is_tgmm
-      then ok true
-      else if is_grouped
-           then ok false
-           else ok is_fp4
+    then if is_tgmm
+         then ok true
+         else ok is_fp4
     else ok false
   let b2 ←
     match nif with
@@ -15266,20 +15882,32 @@ def codegen.gemm.plan.plan_gemm_for_tma
                   req.dtype val swizzle
               if b4
               then
-                let threads_per_block ←
+                let b5 ←
                   match exec_family with
                   | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                    ok 128#u32
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    ok false
+                let threads_per_block ←
+                  if b5
+                  then
                     if is_tgmm
                     then ok 128#u32
                     else do
                          let i ← 1#u32 + warpgroups
                          i * 128#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                    ok 128#u32
-                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                    ok 128#u32
+                  else
+                    do
+                    let b6 ←
+                      codegen.gemm.plan.uses_blackwell_warp_spec
+                        { req with kind := gkk, scale_mode := gsm } exec_family
+                        uses_tma
+                    if b6
+                    then ok 256#u32
+                    else ok 128#u32
                 if threads_per_block > facts.max_threads_per_block
                 then
                   ok (core.result.Result.Err
@@ -15290,7 +15918,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                     ok (core.result.Result.Err
                       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else
-                    let b5 ←
+                    let b6 ←
                       match exec_family with
                       | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                         ok false
@@ -15303,20 +15931,104 @@ def codegen.gemm.plan.plan_gemm_for_tma
                         codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                         =>
                         ok false
-                    if b5
+                    if b6
                     then
+                      let sf_cols ←
+                        if needs_tmem_scales
+                        then
+                          codegen.gemm.plan.block_scale_tmem_cols
+                            { req with kind := gkk, scale_mode := gsm } tile_n
+                            val
+                        else ok 0#u32
                       let r3 ←
-                        codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                          needs_tmem_scales facts.max_tmem_columns
+                        codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
+                          tile_n sf_cols facts.max_tmem_columns
                       let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
-                        let (tmem_turns, tmem_columns) := val2
+                        let (raw_turns, raw_cols) := val2
+                        let (gkk1, tmem_turns, tmem_columns) ←
+                          if effective_persistent
+                          then ok (gkk, raw_turns, raw_cols)
+                          else
+                            if has_step_scales
+                            then ok (gkk, raw_turns, raw_cols)
+                            else
+                              do
+                              let b7 ←
+                                match gkk with
+                                | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.GroupedGmm
+                                  =>
+                                  ok true
+                                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm
+                                  =>
+                                  ok true
+                                | codegen.gemm.plan.GemmKernelKind.SplitKGemv
+                                  =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                  =>
+                                  ok false
+                                | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                  ok false
+                                |
+                                  codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                  =>
+                                  ok false
+                              let (i, i1) ←
+                                if b7
+                                then ok val2
+                                else
+                                  do
+                                  let i2 ← raw_cols / raw_turns
+                                  ok (1#u32, i2)
+                              ok (gkk, i, i1)
+                        let extra_stage_bytes ←
+                          codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                            { req with kind := gkk1, scale_mode := gsm }
+                            exec_family uses_tma tile_n val
+                        let (exec_family1, eff_requested_stages) ←
+                          if is_tgmm
+                          then
+                            if uses_tma
+                            then ok (exec_family, req.requested_stages)
+                            else
+                              do
+                              let b7 ←
+                                match exec_family with
+                                |
+                                  codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                                  =>
+                                  ok false
+                                |
+                                  codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                                  =>
+                                  ok false
+                                |
+                                  codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                                  =>
+                                  ok true
+                                |
+                                  codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                                  =>
+                                  ok false
+                              let i ←
+                                if b7
+                                then ok req.requested_stages
+                                else
+                                  if req.requested_stages = 0#u32
+                                  then ok 1#u32
+                                  else ok req.requested_stages
+                              ok (exec_family, i)
+                          else ok (exec_family, req.requested_stages)
                         let r4 ←
-                          codegen.gemm.plan.derive_gemm_stage_budget 
+                          codegen.gemm.plan.derive_gemm_stage_budget_with_extra
                             req.dtype tile_m tile_n val cta_group
-                            has_step_scales facts.max_smem_bytes
-                            req.requested_stages
+                            has_step_scales extra_stage_bytes
+                            facts.max_smem_bytes eff_requested_stages
                         let cf4 ←
                           core.result.Result.Insts.CoreOpsTry.branch r4
                         match cf4 with
@@ -15325,7 +16037,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             val3
                           let r5 ←
                             codegen.gemm.plan.linear_ce_summary_scratch_bytes
-                              gkk exec_family tile_m
+                              gkk1 exec_family1 tile_m
                           let cf5 ←
                             core.result.Result.Insts.CoreOpsTry.branch r5
                           match cf5 with
@@ -15354,8 +16066,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               let k_tiles ← i5 + 1#u32
                               let (splits, active_ctas) ←
                                 codegen.gemm.plan.derive_plan_splits_and_ctas
-                                  { req with kind := gkk, scale_mode := gsm }
-                                  exec_family { facts with family := nif }
+                                  { req with kind := gkk1, scale_mode := gsm }
+                                  exec_family1 { facts with family := nif }
                                   cluster_ctas effective_persistent
                                   has_step_scales tiles_m tiles_n k_tiles
                               let grid_block_n ←
@@ -15363,8 +16075,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                 then ok 1#u32
                                 else
                                   do
-                                  let b6 ←
-                                    match gkk with
+                                  let b7 ←
+                                    match gkk1 with
                                     | codegen.gemm.plan.GemmKernelKind.Dense =>
                                       ok false
                                     |
@@ -15390,7 +16102,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                       codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                       =>
                                       ok false
-                                  if b6
+                                  if b7
                                   then ok 1#u32
                                   else
                                     codegen.gemm.plan.derive_planar_snake_band
@@ -15436,10 +16148,48 @@ def codegen.gemm.plan.plan_gemm_for_tma
                           (core.convert.FromSame
                           codegen.gemm.plan.GemmPlanError) residual
                     else
+                      let extra_stage_bytes ←
+                        codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                          { req with kind := gkk, scale_mode := gsm }
+                          exec_family uses_tma tile_n val
+                      let (exec_family1, eff_requested_stages) ←
+                        if is_tgmm
+                        then
+                          if uses_tma
+                          then ok (exec_family, req.requested_stages)
+                          else
+                            do
+                            let b7 ←
+                              match exec_family with
+                              |
+                                codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                                =>
+                                ok false
+                              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                                =>
+                                ok false
+                              |
+                                codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                                =>
+                                ok true
+                              |
+                                codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                                =>
+                                ok false
+                            let i ←
+                              if b7
+                              then ok req.requested_stages
+                              else
+                                if req.requested_stages = 0#u32
+                                then ok 1#u32
+                                else ok req.requested_stages
+                            ok (exec_family, i)
+                        else ok (exec_family, req.requested_stages)
                       let r3 ←
-                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                          tile_m tile_n val cta_group has_step_scales
-                          facts.max_smem_bytes req.requested_stages
+                        codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                          req.dtype tile_m tile_n val cta_group has_step_scales
+                          extra_stage_bytes facts.max_smem_bytes
+                          eff_requested_stages
                       let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -15447,7 +16197,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                           val2
                         let r4 ←
                           codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                            exec_family tile_m
+                            exec_family1 tile_m
                         let cf4 ←
                           core.result.Result.Insts.CoreOpsTry.branch r4
                         match cf4 with
@@ -15477,7 +16227,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             let (splits, active_ctas) ←
                               codegen.gemm.plan.derive_plan_splits_and_ctas
                                 { req with kind := gkk, scale_mode := gsm }
-                                exec_family { facts with family := nif }
+                                exec_family1 { facts with family := nif }
                                 cluster_ctas effective_persistent
                                 has_step_scales tiles_m tiles_n k_tiles
                             let grid_block_n ←
@@ -15485,7 +16235,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               then ok 1#u32
                               else
                                 do
-                                let b6 ←
+                                let b7 ←
                                   match gkk with
                                   | codegen.gemm.plan.GemmKernelKind.Dense =>
                                     ok false
@@ -15510,7 +16260,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                     codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                     =>
                                     ok false
-                                if b6
+                                if b7
                                 then ok 1#u32
                                 else
                                   codegen.gemm.plan.derive_planar_snake_band
@@ -15556,20 +16306,31 @@ def codegen.gemm.plan.plan_gemm_for_tma
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else ok (core.result.Result.Ok none)
             else
-              let threads_per_block ←
+              let b4 ←
                 match exec_family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  ok 128#u32
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  ok false
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  ok false
+              let threads_per_block ←
+                if b4
+                then
                   if is_tgmm
                   then ok 128#u32
                   else do
                        let i ← 1#u32 + warpgroups
                        i * 128#u32
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok 128#u32
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok 128#u32
+                else
+                  do
+                  let b5 ←
+                    codegen.gemm.plan.uses_blackwell_warp_spec
+                      { req with kind := gkk, scale_mode := gsm } exec_family
+                      uses_tma
+                  if b5
+                  then ok 256#u32
+                  else ok 128#u32
               if threads_per_block > facts.max_threads_per_block
               then
                 ok (core.result.Result.Err
@@ -15580,7 +16341,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else
-                  let b4 ←
+                  let b5 ←
                     match exec_family with
                     | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                       ok false
@@ -15591,27 +16352,107 @@ def codegen.gemm.plan.plan_gemm_for_tma
                     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                       =>
                       ok false
-                  if b4
+                  if b5
                   then
+                    let sf_cols ←
+                      if needs_tmem_scales
+                      then
+                        codegen.gemm.plan.block_scale_tmem_cols
+                          { req with kind := gkk, scale_mode := gsm } tile_n
+                          val
+                      else ok 0#u32
                     let r3 ←
-                      codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                        needs_tmem_scales facts.max_tmem_columns
+                      codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
+                        tile_n sf_cols facts.max_tmem_columns
                     let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
-                      let (tmem_turns, tmem_columns) := val2
+                      let (raw_turns, raw_cols) := val2
+                      let (gkk1, tmem_turns, tmem_columns) ←
+                        if effective_persistent
+                        then ok (gkk, raw_turns, raw_cols)
+                        else
+                          if has_step_scales
+                          then ok (gkk, raw_turns, raw_cols)
+                          else
+                            do
+                            let b6 ←
+                              match gkk with
+                              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                                ok true
+                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                                ok true
+                              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                =>
+                                ok false
+                            let (i, i1) ←
+                              if b6
+                              then ok val2
+                              else
+                                do
+                                let i2 ← raw_cols / raw_turns
+                                ok (1#u32, i2)
+                            ok (gkk, i, i1)
+                      let extra_stage_bytes ←
+                        codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                          { req with kind := gkk1, scale_mode := gsm }
+                          exec_family uses_tma tile_n val
+                      let (exec_family1, eff_requested_stages) ←
+                        if is_tgmm
+                        then
+                          if uses_tma
+                          then ok (exec_family, req.requested_stages)
+                          else
+                            do
+                            let b6 ←
+                              match exec_family with
+                              |
+                                codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                                =>
+                                ok false
+                              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                                =>
+                                ok false
+                              |
+                                codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                                =>
+                                ok true
+                              |
+                                codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                                =>
+                                ok false
+                            let i ←
+                              if b6
+                              then ok req.requested_stages
+                              else
+                                if req.requested_stages = 0#u32
+                                then ok 1#u32
+                                else ok req.requested_stages
+                            ok (exec_family, i)
+                        else ok (exec_family, req.requested_stages)
                       let r4 ←
-                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                          tile_m tile_n val cta_group has_step_scales
-                          facts.max_smem_bytes req.requested_stages
+                        codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                          req.dtype tile_m tile_n val cta_group has_step_scales
+                          extra_stage_bytes facts.max_smem_bytes
+                          eff_requested_stages
                       let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
                         let (stages, stage_stride_bytes, stage_smem_bytes) :=
                           val3
                         let r5 ←
-                          codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                            exec_family tile_m
+                          codegen.gemm.plan.linear_ce_summary_scratch_bytes
+                            gkk1 exec_family1 tile_m
                         let cf5 ←
                           core.result.Result.Insts.CoreOpsTry.branch r5
                         match cf5 with
@@ -15640,8 +16481,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             let k_tiles ← i5 + 1#u32
                             let (splits, active_ctas) ←
                               codegen.gemm.plan.derive_plan_splits_and_ctas
-                                { req with kind := gkk, scale_mode := gsm }
-                                exec_family { facts with family := nif }
+                                { req with kind := gkk1, scale_mode := gsm }
+                                exec_family1 { facts with family := nif }
                                 cluster_ctas effective_persistent
                                 has_step_scales tiles_m tiles_n k_tiles
                             let grid_block_n ←
@@ -15649,8 +16490,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               then ok 1#u32
                               else
                                 do
-                                let b5 ←
-                                  match gkk with
+                                let b6 ←
+                                  match gkk1 with
                                   | codegen.gemm.plan.GemmKernelKind.Dense =>
                                     ok false
                                   | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -15674,7 +16515,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                     codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                     =>
                                     ok false
-                                if b5
+                                if b6
                                 then ok 1#u32
                                 else
                                   codegen.gemm.plan.derive_planar_snake_band
@@ -15719,10 +16560,47 @@ def codegen.gemm.plan.plan_gemm_for_tma
                         (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
                         residual
                   else
+                    let extra_stage_bytes ←
+                      codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                        { req with kind := gkk, scale_mode := gsm } exec_family
+                        uses_tma tile_n val
+                    let (exec_family1, eff_requested_stages) ←
+                      if is_tgmm
+                      then
+                        if uses_tma
+                        then ok (exec_family, req.requested_stages)
+                        else
+                          do
+                          let b6 ←
+                            match exec_family with
+                            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                              =>
+                              ok false
+                            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                              =>
+                              ok false
+                            |
+                              codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                              =>
+                              ok true
+                            |
+                              codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                              =>
+                              ok false
+                          let i ←
+                            if b6
+                            then ok req.requested_stages
+                            else
+                              if req.requested_stages = 0#u32
+                              then ok 1#u32
+                              else ok req.requested_stages
+                          ok (exec_family, i)
+                      else ok (exec_family, req.requested_stages)
                     let r3 ←
-                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                        tile_m tile_n val cta_group has_step_scales
-                        facts.max_smem_bytes req.requested_stages
+                      codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                        req.dtype tile_m tile_n val cta_group has_step_scales
+                        extra_stage_bytes facts.max_smem_bytes
+                        eff_requested_stages
                     let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -15730,7 +16608,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                         val2
                       let r4 ←
                         codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                          exec_family tile_m
+                          exec_family1 tile_m
                       let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -15759,7 +16637,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                           let (splits, active_ctas) ←
                             codegen.gemm.plan.derive_plan_splits_and_ctas
                               { req with kind := gkk, scale_mode := gsm }
-                              exec_family { facts with family := nif }
+                              exec_family1 { facts with family := nif }
                               cluster_ctas effective_persistent has_step_scales
                               tiles_m tiles_n k_tiles
                           let grid_block_n ←
@@ -15767,7 +16645,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             then ok 1#u32
                             else
                               do
-                              let b5 ←
+                              let b6 ←
                                 match gkk with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
@@ -15790,7 +16668,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                   codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                   =>
                                   ok false
-                              if b5
+                              if b6
                               then ok 1#u32
                               else
                                 codegen.gemm.plan.derive_planar_snake_band
@@ -15883,20 +16761,31 @@ def codegen.gemm.plan.plan_gemm_for_tma
                 val swizzle
             if b4
             then
-              let threads_per_block ←
+              let b5 ←
                 match exec_family with
-                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                  ok 128#u32
-                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  ok false
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  ok false
+              let threads_per_block ←
+                if b5
+                then
                   if is_tgmm
                   then ok 128#u32
                   else do
                        let i ← 1#u32 + warpgroups
                        i * 128#u32
-                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                  ok 128#u32
-                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                  ok 128#u32
+                else
+                  do
+                  let b6 ←
+                    codegen.gemm.plan.uses_blackwell_warp_spec
+                      { req with kind := gkk, scale_mode := gsm } exec_family
+                      uses_tma
+                  if b6
+                  then ok 256#u32
+                  else ok 128#u32
               if threads_per_block > facts.max_threads_per_block
               then
                 ok (core.result.Result.Err
@@ -15907,7 +16796,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else
-                  let b5 ←
+                  let b6 ←
                     match exec_family with
                     | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                       ok false
@@ -15918,27 +16807,107 @@ def codegen.gemm.plan.plan_gemm_for_tma
                     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
                       =>
                       ok false
-                  if b5
+                  if b6
                   then
+                    let sf_cols ←
+                      if needs_tmem_scales
+                      then
+                        codegen.gemm.plan.block_scale_tmem_cols
+                          { req with kind := gkk, scale_mode := gsm } tile_n
+                          val
+                      else ok 0#u32
                     let r2 ←
-                      codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                        needs_tmem_scales facts.max_tmem_columns
+                      codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
+                        tile_n sf_cols facts.max_tmem_columns
                     let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                     match cf2 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
-                      let (tmem_turns, tmem_columns) := val2
+                      let (raw_turns, raw_cols) := val2
+                      let (gkk1, tmem_turns, tmem_columns) ←
+                        if effective_persistent
+                        then ok (gkk, raw_turns, raw_cols)
+                        else
+                          if has_step_scales
+                          then ok (gkk, raw_turns, raw_cols)
+                          else
+                            do
+                            let b7 ←
+                              match gkk with
+                              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                                ok true
+                              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                                ok true
+                              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                                ok false
+                              |
+                                codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                                =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                                ok false
+                              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge
+                                =>
+                                ok false
+                            let (i, i1) ←
+                              if b7
+                              then ok val2
+                              else
+                                do
+                                let i2 ← raw_cols / raw_turns
+                                ok (1#u32, i2)
+                            ok (gkk, i, i1)
+                      let extra_stage_bytes ←
+                        codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                          { req with kind := gkk1, scale_mode := gsm }
+                          exec_family uses_tma tile_n val
+                      let (exec_family1, eff_requested_stages) ←
+                        if is_tgmm
+                        then
+                          if uses_tma
+                          then ok (exec_family, req.requested_stages)
+                          else
+                            do
+                            let b7 ←
+                              match exec_family with
+                              |
+                                codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                                =>
+                                ok false
+                              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                                =>
+                                ok false
+                              |
+                                codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                                =>
+                                ok true
+                              |
+                                codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                                =>
+                                ok false
+                            let i ←
+                              if b7
+                              then ok req.requested_stages
+                              else
+                                if req.requested_stages = 0#u32
+                                then ok 1#u32
+                                else ok req.requested_stages
+                            ok (exec_family, i)
+                        else ok (exec_family, req.requested_stages)
                       let r3 ←
-                        codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                          tile_m tile_n val cta_group has_step_scales
-                          facts.max_smem_bytes req.requested_stages
+                        codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                          req.dtype tile_m tile_n val cta_group has_step_scales
+                          extra_stage_bytes facts.max_smem_bytes
+                          eff_requested_stages
                       let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
                         let (stages, stage_stride_bytes, stage_smem_bytes) :=
                           val3
                         let r4 ←
-                          codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                            exec_family tile_m
+                          codegen.gemm.plan.linear_ce_summary_scratch_bytes
+                            gkk1 exec_family1 tile_m
                         let cf4 ←
                           core.result.Result.Insts.CoreOpsTry.branch r4
                         match cf4 with
@@ -15967,8 +16936,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             let k_tiles ← i5 + 1#u32
                             let (splits, active_ctas) ←
                               codegen.gemm.plan.derive_plan_splits_and_ctas
-                                { req with kind := gkk, scale_mode := gsm }
-                                exec_family { facts with family := nif }
+                                { req with kind := gkk1, scale_mode := gsm }
+                                exec_family1 { facts with family := nif }
                                 cluster_ctas effective_persistent
                                 has_step_scales tiles_m tiles_n k_tiles
                             let grid_block_n ←
@@ -15976,8 +16945,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               then ok 1#u32
                               else
                                 do
-                                let b6 ←
-                                  match gkk with
+                                let b7 ←
+                                  match gkk1 with
                                   | codegen.gemm.plan.GemmKernelKind.Dense =>
                                     ok false
                                   | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -16001,7 +16970,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                     codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                     =>
                                     ok false
-                                if b6
+                                if b7
                                 then ok 1#u32
                                 else
                                   codegen.gemm.plan.derive_planar_snake_band
@@ -16046,10 +17015,47 @@ def codegen.gemm.plan.plan_gemm_for_tma
                         (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
                         residual
                   else
+                    let extra_stage_bytes ←
+                      codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                        { req with kind := gkk, scale_mode := gsm } exec_family
+                        uses_tma tile_n val
+                    let (exec_family1, eff_requested_stages) ←
+                      if is_tgmm
+                      then
+                        if uses_tma
+                        then ok (exec_family, req.requested_stages)
+                        else
+                          do
+                          let b7 ←
+                            match exec_family with
+                            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                              =>
+                              ok false
+                            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                              =>
+                              ok false
+                            |
+                              codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                              =>
+                              ok true
+                            |
+                              codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                              =>
+                              ok false
+                          let i ←
+                            if b7
+                            then ok req.requested_stages
+                            else
+                              if req.requested_stages = 0#u32
+                              then ok 1#u32
+                              else ok req.requested_stages
+                          ok (exec_family, i)
+                      else ok (exec_family, req.requested_stages)
                     let r2 ←
-                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                        tile_m tile_n val cta_group has_step_scales
-                        facts.max_smem_bytes req.requested_stages
+                      codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                        req.dtype tile_m tile_n val cta_group has_step_scales
+                        extra_stage_bytes facts.max_smem_bytes
+                        eff_requested_stages
                     let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                     match cf2 with
                     | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -16057,7 +17063,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                         val2
                       let r3 ←
                         codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                          exec_family tile_m
+                          exec_family1 tile_m
                       let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -16086,7 +17092,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                           let (splits, active_ctas) ←
                             codegen.gemm.plan.derive_plan_splits_and_ctas
                               { req with kind := gkk, scale_mode := gsm }
-                              exec_family { facts with family := nif }
+                              exec_family1 { facts with family := nif }
                               cluster_ctas effective_persistent has_step_scales
                               tiles_m tiles_n k_tiles
                           let grid_block_n ←
@@ -16094,7 +17100,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             then ok 1#u32
                             else
                               do
-                              let b6 ←
+                              let b7 ←
                                 match gkk with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
@@ -16117,7 +17123,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                   codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                   =>
                                   ok false
-                              if b6
+                              if b7
                               then ok 1#u32
                               else
                                 codegen.gemm.plan.derive_planar_snake_band
@@ -16163,19 +17169,31 @@ def codegen.gemm.plan.plan_gemm_for_tma
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else ok (core.result.Result.Ok none)
           else
-            let threads_per_block ←
+            let b4 ←
               match exec_family with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 128#u32
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                ok false
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                ok false
+            let threads_per_block ←
+              if b4
+              then
                 if is_tgmm
                 then ok 128#u32
                 else do
                      let i ← 1#u32 + warpgroups
                      i * 128#u32
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                ok 128#u32
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                ok 128#u32
+              else
+                do
+                let b5 ←
+                  codegen.gemm.plan.uses_blackwell_warp_spec
+                    { req with kind := gkk, scale_mode := gsm } exec_family
+                    uses_tma
+                if b5
+                then ok 256#u32
+                else ok 128#u32
             if threads_per_block > facts.max_threads_per_block
             then
               ok (core.result.Result.Err
@@ -16186,7 +17204,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                 ok (core.result.Result.Err
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else
-                let b4 ←
+                let b5 ←
                   match exec_family with
                   | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                     ok false
@@ -16195,27 +17213,103 @@ def codegen.gemm.plan.plan_gemm_for_tma
                     ok true
                   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
                     ok false
-                if b4
+                if b5
                 then
+                  let sf_cols ←
+                    if needs_tmem_scales
+                    then
+                      codegen.gemm.plan.block_scale_tmem_cols
+                        { req with kind := gkk, scale_mode := gsm } tile_n val
+                    else ok 0#u32
                   let r2 ←
-                    codegen.gemm.plan.derive_blackwell_tmem_turns tile_n
-                      needs_tmem_scales facts.max_tmem_columns
+                    codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
+                      tile_n sf_cols facts.max_tmem_columns
                   let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                   match cf2 with
                   | core.ops.control_flow.ControlFlow.Continue val2 =>
-                    let (tmem_turns, tmem_columns) := val2
+                    let (raw_turns, raw_cols) := val2
+                    let (gkk1, tmem_turns, tmem_columns) ←
+                      if effective_persistent
+                      then ok (gkk, raw_turns, raw_cols)
+                      else
+                        if has_step_scales
+                        then ok (gkk, raw_turns, raw_cols)
+                        else
+                          do
+                          let b6 ←
+                            match gkk with
+                            | codegen.gemm.plan.GemmKernelKind.Dense =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                              ok true
+                            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                              ok true
+                            | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge
+                              =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                              ok false
+                            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                              ok false
+                          let (i, i1) ←
+                            if b6
+                            then ok val2
+                            else
+                              do
+                              let i2 ← raw_cols / raw_turns
+                              ok (1#u32, i2)
+                          ok (gkk, i, i1)
+                    let extra_stage_bytes ←
+                      codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                        { req with kind := gkk1, scale_mode := gsm }
+                        exec_family uses_tma tile_n val
+                    let (exec_family1, eff_requested_stages) ←
+                      if is_tgmm
+                      then
+                        if uses_tma
+                        then ok (exec_family, req.requested_stages)
+                        else
+                          do
+                          let b6 ←
+                            match exec_family with
+                            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                              =>
+                              ok false
+                            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma
+                              =>
+                              ok false
+                            |
+                              codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                              =>
+                              ok true
+                            |
+                              codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                              =>
+                              ok false
+                          let i ←
+                            if b6
+                            then ok req.requested_stages
+                            else
+                              if req.requested_stages = 0#u32
+                              then ok 1#u32
+                              else ok req.requested_stages
+                          ok (exec_family, i)
+                      else ok (exec_family, req.requested_stages)
                     let r3 ←
-                      codegen.gemm.plan.derive_gemm_stage_budget req.dtype
-                        tile_m tile_n val cta_group has_step_scales
-                        facts.max_smem_bytes req.requested_stages
+                      codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                        req.dtype tile_m tile_n val cta_group has_step_scales
+                        extra_stage_bytes facts.max_smem_bytes
+                        eff_requested_stages
                     let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val3 =>
                       let (stages, stage_stride_bytes, stage_smem_bytes) :=
                         val3
                       let r4 ←
-                        codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                          exec_family tile_m
+                        codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk1
+                          exec_family1 tile_m
                       let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                       match cf4 with
                       | core.ops.control_flow.ControlFlow.Continue val4 =>
@@ -16243,8 +17337,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                           let k_tiles ← i5 + 1#u32
                           let (splits, active_ctas) ←
                             codegen.gemm.plan.derive_plan_splits_and_ctas
-                              { req with kind := gkk, scale_mode := gsm }
-                              exec_family { facts with family := nif }
+                              { req with kind := gkk1, scale_mode := gsm }
+                              exec_family1 { facts with family := nif }
                               cluster_ctas effective_persistent has_step_scales
                               tiles_m tiles_n k_tiles
                           let grid_block_n ←
@@ -16252,8 +17346,8 @@ def codegen.gemm.plan.plan_gemm_for_tma
                             then ok 1#u32
                             else
                               do
-                              let b5 ←
-                                match gkk with
+                              let b6 ←
+                                match gkk1 with
                                 | codegen.gemm.plan.GemmKernelKind.Dense =>
                                   ok false
                                 | codegen.gemm.plan.GemmKernelKind.GroupedGmm
@@ -16275,7 +17369,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                                   codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                   =>
                                   ok false
-                              if b5
+                              if b6
                               then ok 1#u32
                               else
                                 codegen.gemm.plan.derive_planar_snake_band
@@ -16320,17 +17414,53 @@ def codegen.gemm.plan.plan_gemm_for_tma
                       (core.convert.FromSame codegen.gemm.plan.GemmPlanError)
                       residual
                 else
+                  let extra_stage_bytes ←
+                    codegen.gemm.plan.block_scale_smem_bytes_per_stage
+                      { req with kind := gkk, scale_mode := gsm } exec_family
+                      uses_tma tile_n val
+                  let (exec_family1, eff_requested_stages) ←
+                    if is_tgmm
+                    then
+                      if uses_tma
+                      then ok (exec_family, req.requested_stages)
+                      else
+                        do
+                        let b6 ←
+                          match exec_family with
+                          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync
+                            =>
+                            ok false
+                          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                            ok false
+                          |
+                            codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                            =>
+                            ok true
+                          |
+                            codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                            =>
+                            ok false
+                        let i ←
+                          if b6
+                          then ok req.requested_stages
+                          else
+                            if req.requested_stages = 0#u32
+                            then ok 1#u32
+                            else ok req.requested_stages
+                        ok (exec_family, i)
+                    else ok (exec_family, req.requested_stages)
                   let r2 ←
-                    codegen.gemm.plan.derive_gemm_stage_budget req.dtype tile_m
-                      tile_n val cta_group has_step_scales facts.max_smem_bytes
-                      req.requested_stages
+                    codegen.gemm.plan.derive_gemm_stage_budget_with_extra
+                      req.dtype tile_m tile_n val cta_group has_step_scales
+                      extra_stage_bytes facts.max_smem_bytes
+                      eff_requested_stages
                   let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                   match cf2 with
                   | core.ops.control_flow.ControlFlow.Continue val2 =>
                     let (stages, stage_stride_bytes, stage_smem_bytes) := val2
                     let r3 ←
                       codegen.gemm.plan.linear_ce_summary_scratch_bytes gkk
-                        exec_family tile_m
+                        exec_family1 tile_m
                     let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                     match cf3 with
                     | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -16359,7 +17489,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                         let (splits, active_ctas) ←
                           codegen.gemm.plan.derive_plan_splits_and_ctas
                             { req with kind := gkk, scale_mode := gsm }
-                            exec_family { facts with family := nif }
+                            exec_family1 { facts with family := nif }
                             cluster_ctas effective_persistent has_step_scales
                             tiles_m tiles_n k_tiles
                         let grid_block_n ←
@@ -16367,7 +17497,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                           then ok 1#u32
                           else
                             do
-                            let b5 ←
+                            let b6 ←
                               match gkk with
                               | codegen.gemm.plan.GemmKernelKind.Dense =>
                                 ok false
@@ -16386,7 +17516,7 @@ def codegen.gemm.plan.plan_gemm_for_tma
                               | codegen.gemm.plan.GemmKernelKind.LinearCeMerge
                                 =>
                                 ok false
-                            if b5
+                            if b6
                             then ok 1#u32
                             else
                               codegen.gemm.plan.derive_planar_snake_band
@@ -16434,8 +17564,1350 @@ def codegen.gemm.plan.plan_gemm_for_tma
       (Option codegen.gemm.plan.GemmLaunchPlan) (core.convert.FromSame
       codegen.gemm.plan.GemmPlanError) residual
 
+/-- [rime_ptx::codegen::gemm::plan::plan_weight_only_mxfp8_gmm]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2152:0-2244:1 -/
+def codegen.gemm.plan.plan_weight_only_mxfp8_gmm
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
+  Result (core.result.Result codegen.gemm.plan.GemmLaunchPlan
+    codegen.gemm.plan.GemmPlanError)
+  := do
+  let tile_m ←
+    if req.requested_tile_m > 0#u32
+    then ok req.requested_tile_m
+    else ok 16#u32
+  if tile_m != 16#u32
+  then
+    ok (core.result.Result.Err
+      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+  else
+    let is_gated ←
+      codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+    let tile_n ←
+      if req.requested_tile_n > 0#u32
+      then ok req.requested_tile_n
+      else
+        if is_gated
+        then ok 64#u32
+        else if req.n <= 32#u32
+             then ok 32#u32
+             else ok 64#u32
+    if is_gated
+    then
+      if tile_n != 64#u32
+      then
+        ok (core.result.Result.Err
+          codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+      else
+        if tile_n != 32#u32
+        then
+          if tile_n != 64#u32
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let tile_k ←
+              if req.requested_tile_k > 0#u32
+              then ok req.requested_tile_k
+              else if req.k >= 64#u32
+                   then ok 64#u32
+                   else ok 32#u32
+            if tile_k != 32#u32
+            then
+              if tile_k != 64#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                if 128#u32 > facts.max_threads_per_block
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let i ← tile_m * tile_k
+                  let a_bytes ← i * 2#u32
+                  let w_codes_bytes ← tile_n * tile_k
+                  let i1 ← tile_k / 32#u32
+                  let w_scales_bytes ← tile_n * i1
+                  let i2 ← a_bytes + w_codes_bytes
+                  let raw_stage ← i2 + w_scales_bytes
+                  let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+                  match o with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  | some v =>
+                    if req.requested_stages > 0#u32
+                    then
+                      if req.requested_stages >
+                        codegen.gemm.plan.GEMM_MAX_STAGES
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let i3 ← v * req.requested_stages
+                        let total ← i3 + 1024#u32
+                        if total > facts.max_smem_bytes
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                        else
+                          let smem_bytes ← i3 + 1024#u32
+                          if facts.multiprocessors = 0#u32
+                          then
+                            ok (core.result.Result.Ok
+                              {
+                                family := facts.family,
+                                tile_m,
+                                tile_n,
+                                tile_k,
+                                stages := req.requested_stages,
+                                cluster_ctas := 1#u32,
+                                uses_cta_group_2 := false,
+                                warpgroups := 1#u32,
+                                threads_per_block := 128#u32,
+                                stage_stride_bytes := v,
+                                smem_bytes,
+                                tmem_columns := 0#u32,
+                                tmem_turns := 1#u32,
+                                grid_block_n := 1#u32,
+                                pingpong := false,
+                                persistent := true,
+                                uses_clc := false,
+                                uses_tma := false,
+                                splits := 1#u32,
+                                swizzle := codegen.ir.SwizzleMode.None,
+                                active_ctas := 1#u32
+                              })
+                          else
+                            ok (core.result.Result.Ok
+                              {
+                                family := facts.family,
+                                tile_m,
+                                tile_n,
+                                tile_k,
+                                stages := req.requested_stages,
+                                cluster_ctas := 1#u32,
+                                uses_cta_group_2 := false,
+                                warpgroups := 1#u32,
+                                threads_per_block := 128#u32,
+                                stage_stride_bytes := v,
+                                smem_bytes,
+                                tmem_columns := 0#u32,
+                                tmem_turns := 1#u32,
+                                grid_block_n := 1#u32,
+                                pingpong := false,
+                                persistent := true,
+                                uses_clc := false,
+                                uses_tma := false,
+                                splits := 1#u32,
+                                swizzle := codegen.ir.SwizzleMode.None,
+                                active_ctas := facts.multiprocessors
+                              })
+                    else
+                      if facts.max_smem_bytes <= 1024#u32
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let i3 ← facts.max_smem_bytes - 1024#u32
+                        let max_fit ← i3 / v
+                        if max_fit < 2#u32
+                        then
+                          ok (core.result.Result.Err
+                            codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                        else
+                          let stages ←
+                            if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                            then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                            else ok max_fit
+                          let i4 ← v * stages
+                          let smem_bytes ← i4 + 1024#u32
+                          if facts.multiprocessors = 0#u32
+                          then
+                            ok (core.result.Result.Ok
+                              {
+                                family := facts.family,
+                                tile_m,
+                                tile_n,
+                                tile_k,
+                                stages,
+                                cluster_ctas := 1#u32,
+                                uses_cta_group_2 := false,
+                                warpgroups := 1#u32,
+                                threads_per_block := 128#u32,
+                                stage_stride_bytes := v,
+                                smem_bytes,
+                                tmem_columns := 0#u32,
+                                tmem_turns := 1#u32,
+                                grid_block_n := 1#u32,
+                                pingpong := false,
+                                persistent := true,
+                                uses_clc := false,
+                                uses_tma := false,
+                                splits := 1#u32,
+                                swizzle := codegen.ir.SwizzleMode.None,
+                                active_ctas := 1#u32
+                              })
+                          else
+                            ok (core.result.Result.Ok
+                              {
+                                family := facts.family,
+                                tile_m,
+                                tile_n,
+                                tile_k,
+                                stages,
+                                cluster_ctas := 1#u32,
+                                uses_cta_group_2 := false,
+                                warpgroups := 1#u32,
+                                threads_per_block := 128#u32,
+                                stage_stride_bytes := v,
+                                smem_bytes,
+                                tmem_columns := 0#u32,
+                                tmem_turns := 1#u32,
+                                grid_block_n := 1#u32,
+                                pingpong := false,
+                                persistent := true,
+                                uses_clc := false,
+                                uses_tma := false,
+                                splits := 1#u32,
+                                swizzle := codegen.ir.SwizzleMode.None,
+                                active_ctas := facts.multiprocessors
+                              })
+            else
+              if 128#u32 > facts.max_threads_per_block
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let i ← tile_m * tile_k
+                let a_bytes ← i * 2#u32
+                let w_codes_bytes ← tile_n * tile_k
+                let i1 ← tile_k / 32#u32
+                let w_scales_bytes ← tile_n * i1
+                let i2 ← a_bytes + w_codes_bytes
+                let raw_stage ← i2 + w_scales_bytes
+                let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                | some v =>
+                  if req.requested_stages > 0#u32
+                  then
+                    if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let i3 ← v * req.requested_stages
+                      let total ← i3 + 1024#u32
+                      if total > facts.max_smem_bytes
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let smem_bytes ← i3 + 1024#u32
+                        if facts.multiprocessors = 0#u32
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages := req.requested_stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := 1#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages := req.requested_stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := facts.multiprocessors
+                            })
+                  else
+                    if facts.max_smem_bytes <= 1024#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let i3 ← facts.max_smem_bytes - 1024#u32
+                      let max_fit ← i3 / v
+                      if max_fit < 2#u32
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let stages ←
+                          if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                          then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                          else ok max_fit
+                        let i4 ← v * stages
+                        let smem_bytes ← i4 + 1024#u32
+                        if facts.multiprocessors = 0#u32
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := 1#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := facts.multiprocessors
+                            })
+        else
+          let tile_k ←
+            if req.requested_tile_k > 0#u32
+            then ok req.requested_tile_k
+            else if req.k >= 64#u32
+                 then ok 64#u32
+                 else ok 32#u32
+          if tile_k != 32#u32
+          then
+            if tile_k != 64#u32
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              if 128#u32 > facts.max_threads_per_block
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let i ← tile_m * tile_k
+                let a_bytes ← i * 2#u32
+                let w_codes_bytes ← tile_n * tile_k
+                let i1 ← tile_k / 32#u32
+                let w_scales_bytes ← tile_n * i1
+                let i2 ← a_bytes + w_codes_bytes
+                let raw_stage ← i2 + w_scales_bytes
+                let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                | some v =>
+                  if req.requested_stages > 0#u32
+                  then
+                    if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let i3 ← v * req.requested_stages
+                      let total ← i3 + 1024#u32
+                      if total > facts.max_smem_bytes
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let smem_bytes ← i3 + 1024#u32
+                        if facts.multiprocessors = 0#u32
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages := req.requested_stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := 1#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages := req.requested_stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := facts.multiprocessors
+                            })
+                  else
+                    if facts.max_smem_bytes <= 1024#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let i3 ← facts.max_smem_bytes - 1024#u32
+                      let max_fit ← i3 / v
+                      if max_fit < 2#u32
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let stages ←
+                          if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                          then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                          else ok max_fit
+                        let i4 ← v * stages
+                        let smem_bytes ← i4 + 1024#u32
+                        if facts.multiprocessors = 0#u32
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := 1#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := facts.multiprocessors
+                            })
+          else
+            if 128#u32 > facts.max_threads_per_block
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let i ← tile_m * tile_k
+              let a_bytes ← i * 2#u32
+              let w_codes_bytes ← tile_n * tile_k
+              let i1 ← tile_k / 32#u32
+              let w_scales_bytes ← tile_n * i1
+              let i2 ← a_bytes + w_codes_bytes
+              let raw_stage ← i2 + w_scales_bytes
+              let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+              | some v =>
+                if req.requested_stages > 0#u32
+                then
+                  if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let i3 ← v * req.requested_stages
+                    let total ← i3 + 1024#u32
+                    if total > facts.max_smem_bytes
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let smem_bytes ← i3 + 1024#u32
+                      if facts.multiprocessors = 0#u32
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages := req.requested_stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := 1#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages := req.requested_stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := facts.multiprocessors
+                          })
+                else
+                  if facts.max_smem_bytes <= 1024#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let i3 ← facts.max_smem_bytes - 1024#u32
+                    let max_fit ← i3 / v
+                    if max_fit < 2#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let stages ←
+                        if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                        then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                        else ok max_fit
+                      let i4 ← v * stages
+                      let smem_bytes ← i4 + 1024#u32
+                      if facts.multiprocessors = 0#u32
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := 1#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := facts.multiprocessors
+                          })
+    else
+      if tile_n != 32#u32
+      then
+        if tile_n != 64#u32
+        then
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          let tile_k ←
+            if req.requested_tile_k > 0#u32
+            then ok req.requested_tile_k
+            else if req.k >= 64#u32
+                 then ok 64#u32
+                 else ok 32#u32
+          if tile_k != 32#u32
+          then
+            if tile_k != 64#u32
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              if 128#u32 > facts.max_threads_per_block
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let i ← tile_m * tile_k
+                let a_bytes ← i * 2#u32
+                let w_codes_bytes ← tile_n * tile_k
+                let i1 ← tile_k / 32#u32
+                let w_scales_bytes ← tile_n * i1
+                let i2 ← a_bytes + w_codes_bytes
+                let raw_stage ← i2 + w_scales_bytes
+                let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                | some v =>
+                  if req.requested_stages > 0#u32
+                  then
+                    if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let i3 ← v * req.requested_stages
+                      let total ← i3 + 1024#u32
+                      if total > facts.max_smem_bytes
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let smem_bytes ← i3 + 1024#u32
+                        if facts.multiprocessors = 0#u32
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages := req.requested_stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := 1#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages := req.requested_stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := facts.multiprocessors
+                            })
+                  else
+                    if facts.max_smem_bytes <= 1024#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let i3 ← facts.max_smem_bytes - 1024#u32
+                      let max_fit ← i3 / v
+                      if max_fit < 2#u32
+                      then
+                        ok (core.result.Result.Err
+                          codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                      else
+                        let stages ←
+                          if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                          then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                          else ok max_fit
+                        let i4 ← v * stages
+                        let smem_bytes ← i4 + 1024#u32
+                        if facts.multiprocessors = 0#u32
+                        then
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := 1#u32
+                            })
+                        else
+                          ok (core.result.Result.Ok
+                            {
+                              family := facts.family,
+                              tile_m,
+                              tile_n,
+                              tile_k,
+                              stages,
+                              cluster_ctas := 1#u32,
+                              uses_cta_group_2 := false,
+                              warpgroups := 1#u32,
+                              threads_per_block := 128#u32,
+                              stage_stride_bytes := v,
+                              smem_bytes,
+                              tmem_columns := 0#u32,
+                              tmem_turns := 1#u32,
+                              grid_block_n := 1#u32,
+                              pingpong := false,
+                              persistent := true,
+                              uses_clc := false,
+                              uses_tma := false,
+                              splits := 1#u32,
+                              swizzle := codegen.ir.SwizzleMode.None,
+                              active_ctas := facts.multiprocessors
+                            })
+          else
+            if 128#u32 > facts.max_threads_per_block
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let i ← tile_m * tile_k
+              let a_bytes ← i * 2#u32
+              let w_codes_bytes ← tile_n * tile_k
+              let i1 ← tile_k / 32#u32
+              let w_scales_bytes ← tile_n * i1
+              let i2 ← a_bytes + w_codes_bytes
+              let raw_stage ← i2 + w_scales_bytes
+              let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+              | some v =>
+                if req.requested_stages > 0#u32
+                then
+                  if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let i3 ← v * req.requested_stages
+                    let total ← i3 + 1024#u32
+                    if total > facts.max_smem_bytes
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let smem_bytes ← i3 + 1024#u32
+                      if facts.multiprocessors = 0#u32
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages := req.requested_stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := 1#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages := req.requested_stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := facts.multiprocessors
+                          })
+                else
+                  if facts.max_smem_bytes <= 1024#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let i3 ← facts.max_smem_bytes - 1024#u32
+                    let max_fit ← i3 / v
+                    if max_fit < 2#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let stages ←
+                        if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                        then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                        else ok max_fit
+                      let i4 ← v * stages
+                      let smem_bytes ← i4 + 1024#u32
+                      if facts.multiprocessors = 0#u32
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := 1#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := facts.multiprocessors
+                          })
+      else
+        let tile_k ←
+          if req.requested_tile_k > 0#u32
+          then ok req.requested_tile_k
+          else if req.k >= 64#u32
+               then ok 64#u32
+               else ok 32#u32
+        if tile_k != 32#u32
+        then
+          if tile_k != 64#u32
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            if 128#u32 > facts.max_threads_per_block
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let i ← tile_m * tile_k
+              let a_bytes ← i * 2#u32
+              let w_codes_bytes ← tile_n * tile_k
+              let i1 ← tile_k / 32#u32
+              let w_scales_bytes ← tile_n * i1
+              let i2 ← a_bytes + w_codes_bytes
+              let raw_stage ← i2 + w_scales_bytes
+              let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+              | some v =>
+                if req.requested_stages > 0#u32
+                then
+                  if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let i3 ← v * req.requested_stages
+                    let total ← i3 + 1024#u32
+                    if total > facts.max_smem_bytes
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let smem_bytes ← i3 + 1024#u32
+                      if facts.multiprocessors = 0#u32
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages := req.requested_stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := 1#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages := req.requested_stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := facts.multiprocessors
+                          })
+                else
+                  if facts.max_smem_bytes <= 1024#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let i3 ← facts.max_smem_bytes - 1024#u32
+                    let max_fit ← i3 / v
+                    if max_fit < 2#u32
+                    then
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                    else
+                      let stages ←
+                        if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                        then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                        else ok max_fit
+                      let i4 ← v * stages
+                      let smem_bytes ← i4 + 1024#u32
+                      if facts.multiprocessors = 0#u32
+                      then
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := 1#u32
+                          })
+                      else
+                        ok (core.result.Result.Ok
+                          {
+                            family := facts.family,
+                            tile_m,
+                            tile_n,
+                            tile_k,
+                            stages,
+                            cluster_ctas := 1#u32,
+                            uses_cta_group_2 := false,
+                            warpgroups := 1#u32,
+                            threads_per_block := 128#u32,
+                            stage_stride_bytes := v,
+                            smem_bytes,
+                            tmem_columns := 0#u32,
+                            tmem_turns := 1#u32,
+                            grid_block_n := 1#u32,
+                            pingpong := false,
+                            persistent := true,
+                            uses_clc := false,
+                            uses_tma := false,
+                            splits := 1#u32,
+                            swizzle := codegen.ir.SwizzleMode.None,
+                            active_ctas := facts.multiprocessors
+                          })
+        else
+          if 128#u32 > facts.max_threads_per_block
+          then
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let i ← tile_m * tile_k
+            let a_bytes ← i * 2#u32
+            let w_codes_bytes ← tile_n * tile_k
+            let i1 ← tile_k / 32#u32
+            let w_scales_bytes ← tile_n * i1
+            let i2 ← a_bytes + w_codes_bytes
+            let raw_stage ← i2 + w_scales_bytes
+            let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+            match o with
+            | none =>
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+            | some v =>
+              if req.requested_stages > 0#u32
+              then
+                if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                else
+                  let i3 ← v * req.requested_stages
+                  let total ← i3 + 1024#u32
+                  if total > facts.max_smem_bytes
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let smem_bytes ← i3 + 1024#u32
+                    if facts.multiprocessors = 0#u32
+                    then
+                      ok (core.result.Result.Ok
+                        {
+                          family := facts.family,
+                          tile_m,
+                          tile_n,
+                          tile_k,
+                          stages := req.requested_stages,
+                          cluster_ctas := 1#u32,
+                          uses_cta_group_2 := false,
+                          warpgroups := 1#u32,
+                          threads_per_block := 128#u32,
+                          stage_stride_bytes := v,
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          tmem_turns := 1#u32,
+                          grid_block_n := 1#u32,
+                          pingpong := false,
+                          persistent := true,
+                          uses_clc := false,
+                          uses_tma := false,
+                          splits := 1#u32,
+                          swizzle := codegen.ir.SwizzleMode.None,
+                          active_ctas := 1#u32
+                        })
+                    else
+                      ok (core.result.Result.Ok
+                        {
+                          family := facts.family,
+                          tile_m,
+                          tile_n,
+                          tile_k,
+                          stages := req.requested_stages,
+                          cluster_ctas := 1#u32,
+                          uses_cta_group_2 := false,
+                          warpgroups := 1#u32,
+                          threads_per_block := 128#u32,
+                          stage_stride_bytes := v,
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          tmem_turns := 1#u32,
+                          grid_block_n := 1#u32,
+                          pingpong := false,
+                          persistent := true,
+                          uses_clc := false,
+                          uses_tma := false,
+                          splits := 1#u32,
+                          swizzle := codegen.ir.SwizzleMode.None,
+                          active_ctas := facts.multiprocessors
+                        })
+              else
+                if facts.max_smem_bytes <= 1024#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                else
+                  let i3 ← facts.max_smem_bytes - 1024#u32
+                  let max_fit ← i3 / v
+                  if max_fit < 2#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
+                  else
+                    let stages ←
+                      if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
+                      then ok codegen.gemm.plan.GEMM_MAX_STAGES
+                      else ok max_fit
+                    let i4 ← v * stages
+                    let smem_bytes ← i4 + 1024#u32
+                    if facts.multiprocessors = 0#u32
+                    then
+                      ok (core.result.Result.Ok
+                        {
+                          family := facts.family,
+                          tile_m,
+                          tile_n,
+                          tile_k,
+                          stages,
+                          cluster_ctas := 1#u32,
+                          uses_cta_group_2 := false,
+                          warpgroups := 1#u32,
+                          threads_per_block := 128#u32,
+                          stage_stride_bytes := v,
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          tmem_turns := 1#u32,
+                          grid_block_n := 1#u32,
+                          pingpong := false,
+                          persistent := true,
+                          uses_clc := false,
+                          uses_tma := false,
+                          splits := 1#u32,
+                          swizzle := codegen.ir.SwizzleMode.None,
+                          active_ctas := 1#u32
+                        })
+                    else
+                      ok (core.result.Result.Ok
+                        {
+                          family := facts.family,
+                          tile_m,
+                          tile_n,
+                          tile_k,
+                          stages,
+                          cluster_ctas := 1#u32,
+                          uses_cta_group_2 := false,
+                          warpgroups := 1#u32,
+                          threads_per_block := 128#u32,
+                          stage_stride_bytes := v,
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          tmem_turns := 1#u32,
+                          grid_block_n := 1#u32,
+                          pingpong := false,
+                          persistent := true,
+                          uses_clc := false,
+                          uses_tma := false,
+                          splits := 1#u32,
+                          swizzle := codegen.ir.SwizzleMode.None,
+                          active_ctas := facts.multiprocessors
+                        })
+
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1956:0-1990:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2246:0-2289:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -16466,55 +18938,153 @@ def codegen.gemm.plan.derive_gemm_plan
     if b
     then codegen.gemm.plan.plan_splitk_gemv { req with kind := gkk } facts
     else
-      let is_tgmm ←
-        match gkk with
-        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-      let is_linear_ce_merge ←
-        match gkk with
-        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-        | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
-        | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
-      let (facts1, base_uses_tma) ←
-        if is_tgmm
-        then ok (facts, false)
-        else
-          if is_linear_ce_merge
-          then ok (facts, false)
-          else
-            do
-            let b1 ←
-              if facts.supports_tma
-              then
-                codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
-              else ok false
-            ok (facts, b1)
-      if req.uses_clc
+      let (gsm, b1) ←
+        match req.scale_mode with
+        | codegen.gemm.plan.GemmScaleMode.None =>
+          ok (codegen.gemm.plan.GemmScaleMode.None, false)
+        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+          ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, false)
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+          ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, true)
+      if b1
       then
-        if base_uses_tma
+        codegen.gemm.plan.plan_weight_only_mxfp8_gmm
+          { req with kind := gkk, scale_mode := gsm } facts
+      else
+        let is_tgmm ←
+          match gkk with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+        let (gsm1, is_bs_tgmm) ←
+          if is_tgmm
+          then
+            do
+            let b2 ←
+              match gsm with
+              | codegen.gemm.plan.GemmScaleMode.None => ok false
+              | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+              | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
+              | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok true
+              | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+            ok (gsm, b2)
+          else ok (gsm, false)
+        let is_linear_ce_merge ←
+          match gkk with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
+        let tma_dim ← if is_bs_tgmm
+                        then ok req.m
+                        else ok req.k
+        let (facts1, base_uses_tma) ←
+          if is_tgmm
+          then
+            if is_bs_tgmm
+            then
+              if is_linear_ce_merge
+              then ok (facts, false)
+              else
+                do
+                let b2 ←
+                  if facts.supports_tma
+                  then
+                    codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype
+                      tma_dim
+                  else ok false
+                ok (facts, b2)
+            else ok (facts, false)
+          else
+            if is_linear_ce_merge
+            then ok (facts, false)
+            else
+              do
+              let b2 ←
+                if facts.supports_tma
+                then
+                  codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype
+                    tma_dim
+                else ok false
+              ok (facts, b2)
+        if req.uses_clc
         then
           if base_uses_tma
           then
+            if base_uses_tma
+            then
+              let r1 ←
+                codegen.gemm.plan.plan_gemm_for_tma
+                  { req with kind := gkk, scale_mode := gsm1 } facts1 true
+              let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                match val with
+                | none =>
+                  let r2 ←
+                    codegen.gemm.plan.plan_gemm_for_tma
+                      { req with kind := gkk, scale_mode := gsm1 } facts1 false
+                  let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+                  match cf2 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    match val1 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                    | some plan => ok (core.result.Result.Ok plan)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                      codegen.gemm.plan.GemmPlanError) residual
+                | some plan => ok (core.result.Result.Ok plan)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                  codegen.gemm.plan.GemmPlanError) residual
+            else
+              let r1 ←
+                codegen.gemm.plan.plan_gemm_for_tma
+                  { req with kind := gkk, scale_mode := gsm1 } facts1 false
+              let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                match val with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                | some plan => ok (core.result.Result.Ok plan)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                  codegen.gemm.plan.GemmPlanError) residual
+          else
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+        else
+          if base_uses_tma
+          then
             let r1 ←
-              codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
-                facts1 true
+              codegen.gemm.plan.plan_gemm_for_tma
+                { req with kind := gkk, scale_mode := gsm1 } facts1 true
             let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val =>
               match val with
               | none =>
                 let r2 ←
-                  codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
-                    facts1 false
+                  codegen.gemm.plan.plan_gemm_for_tma
+                    { req with kind := gkk, scale_mode := gsm1 } facts1 false
                 let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                 match cf2 with
                 | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -16534,8 +19104,8 @@ def codegen.gemm.plan.derive_gemm_plan
                 codegen.gemm.plan.GemmPlanError) residual
           else
             let r1 ←
-              codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
-                facts1 false
+              codegen.gemm.plan.plan_gemm_for_tma
+                { req with kind := gkk, scale_mode := gsm1 } facts1 false
             let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val =>
@@ -16548,56 +19118,6 @@ def codegen.gemm.plan.derive_gemm_plan
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
                 codegen.gemm.plan.GemmPlanError) residual
-        else
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else
-        if base_uses_tma
-        then
-          let r1 ←
-            codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk } facts1
-              true
-          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val =>
-            match val with
-            | none =>
-              let r2 ←
-                codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk }
-                  facts1 false
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val1 =>
-                match val1 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                | some plan => ok (core.result.Result.Ok plan)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                  codegen.gemm.plan.GemmPlanError) residual
-            | some plan => ok (core.result.Result.Ok plan)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-              codegen.gemm.plan.GemmPlanError) residual
-        else
-          let r1 ←
-            codegen.gemm.plan.plan_gemm_for_tma { req with kind := gkk } facts1
-              false
-          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val =>
-            match val with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            | some plan => ok (core.result.Result.Ok plan)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-              codegen.gemm.plan.GemmPlanError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
@@ -16726,7 +19246,7 @@ def codegen.ir.encode_tcgen05_idesc_major
     ok (i10 ||| m_bits)
 
 /-- [rime_ptx::codegen::ir::align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 615:0-620:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 646:0-651:1
     Visibility: public -/
 def codegen.ir.align_up
   (val : Std.U32) (align : Std.U32) : Result Std.U32 := do
@@ -16739,7 +19259,7 @@ def codegen.ir.align_up
     ok (i1 &&& i2)
 
 /-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 626:0-659:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 657:0-690:1
     Visibility: public -/
 def codegen.ir.hopper_setmaxnreg_budgets
   (total_wgs : Std.U32) (prod_wgs : Std.U32) :
@@ -16785,7 +19305,7 @@ def codegen.ir.hopper_setmaxnreg_budgets
     else ok (prod_dec, raw_cons)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop0.body
@@ -16814,7 +19334,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop0
@@ -16824,7 +19344,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop1.body
@@ -16853,7 +19373,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop1
@@ -16863,7 +19383,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop2.body
@@ -16892,7 +19412,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop2
@@ -16902,7 +19422,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop3.body
@@ -16931,7 +19451,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 698:4-704:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 729:4-735:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop3
@@ -16941,7 +19461,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 682:0-706:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 713:0-737:1
     Visibility: public -/
 def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
   let bytes ← core.str.Str.as_bytes «name»
@@ -18584,7 +21104,7 @@ def codegen.recurrence.plan.CUDA_MAX_GRID_X : Std.U32 := 2147483647#u32
 def codegen.recurrence.plan.CUDA_MAX_GRID_YZ : Std.U32 := 65535#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_conv1d_spec]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 145:0-168:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 147:0-170:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_conv1d_spec
   (kernel_width : Std.U32) (channels : Std.U32) (uses_pdl : Bool)
@@ -18637,7 +21157,7 @@ def codegen.recurrence.plan.validate_conv1d_spec
           else ok (core.result.Result.Ok threads)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_step_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 172:0-212:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 174:0-214:1
     Visibility: public -/
 def codegen.recurrence.plan.compute_step_smem
   (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -18696,7 +21216,7 @@ def codegen.recurrence.plan.compute_step_smem
             else ok (core.result.Result.Ok v4)
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_outer_box_dim]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 217:0-237:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 219:0-239:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_outer_box_dim
   (outer_rows : Std.U32) : Result Std.U32 := do
@@ -18732,7 +21252,7 @@ def codegen.recurrence.plan.tma_outer_box_dim
                 else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_row_swizzle_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 243:0-271:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 245:0-273:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_row_swizzle_ok
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -18776,7 +21296,7 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
       else ok false
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 274:0-280:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 276:0-282:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -18786,7 +21306,7 @@ def codegen.recurrence.plan.derive_chunked_swizzle
   codegen.gemm.plan.derive_gemm_swizzle family dtype key_dim
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_v_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 286:0-300:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 288:0-302:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_v_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -18810,7 +21330,7 @@ def codegen.recurrence.plan.derive_chunked_v_swizzle
     else codegen.gemm.plan.derive_gemm_swizzle family dtype value_block
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 304:0-374:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 306:0-376:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_chunked_recurrence_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -19682,7 +22202,7 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
                     codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::round_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 376:0-391:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 378:0-393:1 -/
 def codegen.recurrence.plan.round_tmem_cols
   (raw : Std.U32) :
   Result (core.result.Result Std.U32
@@ -19707,7 +22227,7 @@ def codegen.recurrence.plan.round_tmem_cols
           else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunked_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 393:0-508:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 395:0-510:1 -/
 def codegen.recurrence.plan.compute_chunked_smem
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
   Result (core.result.Result Std.U32
@@ -19951,7 +22471,7 @@ def codegen.recurrence.plan.compute_chunked_smem
                               | some v13 => ok (core.result.Result.Ok v13)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 512:0-552:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 514:0-554:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_recurrence_resources
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -20295,7 +22815,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunked_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 554:0-586:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 556:0-588:1 -/
 def codegen.recurrence.plan.try_chunked_candidate
   (facts : codegen.legalize.NvidiaTargetFacts)
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -20403,7 +22923,7 @@ def codegen.recurrence.plan.try_chunked_candidate
         residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_vb_divisor]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 588:0-603:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 590:0-605:1 -/
 def codegen.recurrence.plan.try_vb_divisor
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -20435,7 +22955,7 @@ def codegen.recurrence.plan.try_vb_divisor
       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 605:0-651:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 607:0-653:1 -/
 def codegen.recurrence.plan.pick_chunked_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -20630,7 +23150,7 @@ def codegen.recurrence.plan.pick_chunked_vb
               | core.result.Result.Err _ => ok r128
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_divisor]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 653:0-665:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 655:0-667:1 -/
 def codegen.recurrence.plan.try_chunk_divisor
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -20662,7 +23182,7 @@ def codegen.recurrence.plan.try_chunk_divisor
       codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 667:0-696:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 669:0-698:1 -/
 def codegen.recurrence.plan.pick_chunked_for_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -20702,7 +23222,7 @@ def codegen.recurrence.plan.pick_chunked_for_stages
           | core.result.Result.Err _ => ok r64
 
 /-- [rime_ptx::codegen::recurrence::plan::check_conv1d_caps]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 698:0-718:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 700:0-720:1 -/
 def codegen.recurrence.plan.check_conv1d_caps
   (req : codegen.recurrence.plan.RecurrencePlanRequest) :
   Result (core.result.Result Unit codegen.recurrence.plan.RecurrencePlanError)
@@ -20811,7 +23331,7 @@ def codegen.recurrence.plan.check_conv1d_caps
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_conv1d]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 720:0-749:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 722:0-751:1 -/
 def codegen.recurrence.plan.plan_conv1d
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -20839,6 +23359,8 @@ def codegen.recurrence.plan.plan_conv1d
         | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStep =>
           ok false
         | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool =>
+          ok false
+        | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged =>
           ok false
         | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward =>
           ok false
@@ -20909,7 +23431,7 @@ def codegen.recurrence.plan.plan_conv1d
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::step_or_bwd_state_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 751:0-764:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 753:0-766:1 -/
 def codegen.recurrence.plan.step_or_bwd_state_ok
   (is_bwd : Bool) (is_pool : Bool) (has_state_in : Bool) (has_state_out : Bool)
   :
@@ -20925,7 +23447,7 @@ def codegen.recurrence.plan.step_or_bwd_state_ok
     else ok true
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_step_or_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 766:0-836:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 768:0-838:1 -/
 def codegen.recurrence.plan.plan_step_or_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -21018,6 +23540,12 @@ def codegen.recurrence.plan.plan_step_or_bwd
                             (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool,
                             false)
                         |
+                          codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged
+                          =>
+                          ok
+                            (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged,
+                            false)
+                        |
                           codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward
                           =>
                           ok
@@ -21069,6 +23597,10 @@ def codegen.recurrence.plan.plan_step_or_bwd
                           codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool
                           =>
                           ok true
+                        |
+                          codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged
+                          =>
+                          ok false
                         |
                           codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward
                           =>
@@ -21278,6 +23810,12 @@ def codegen.recurrence.plan.plan_step_or_bwd
                           (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool,
                           false)
                       |
+                        codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged
+                        =>
+                        ok
+                          (codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged,
+                          false)
+                      |
                         codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward
                         =>
                         ok
@@ -21327,6 +23865,10 @@ def codegen.recurrence.plan.plan_step_or_bwd
                         codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool
                         =>
                         ok true
+                      |
+                        codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged
+                        =>
+                        ok false
                       |
                         codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward
                         =>
@@ -21503,7 +24045,7 @@ def codegen.recurrence.plan.plan_step_or_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunked]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 838:0-893:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 840:0-895:1 -/
 def codegen.recurrence.plan.plan_chunked
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -21654,7 +24196,7 @@ def codegen.recurrence.plan.plan_chunked
                             ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunk_bwd_g_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 895:0-927:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 897:0-929:1 -/
 def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
   (decay : codegen.recurrence.DecayKind) (chunk_size : Std.U32)
   (key_dim : Std.U32) :
@@ -21697,7 +24239,7 @@ def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
         | some v2 => ok (core.result.Result.Ok v2)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 956:0-1175:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 958:0-1177:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -22067,7 +24609,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
         codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1178:0-1190:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1180:0-1192:1 -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
   Result (core.result.Result Std.U32
@@ -22090,7 +24632,7 @@ def codegen.recurrence.plan.chunk_bwd_smem_bytes
       | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1194:0-1211:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1196:0-1213:1 -/
 def codegen.recurrence.plan.chunk_bwd_tmem_cols
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   (chunk_size : Std.U32) (vb : Std.U32) :
@@ -22122,7 +24664,7 @@ def codegen.recurrence.plan.chunk_bwd_tmem_cols
       ok (core.result.Result.Ok slice)
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1213:40-1247:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1215:40-1249:1 -/
 def codegen.recurrence.plan.try_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -22212,7 +24754,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1249:0-1271:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1251:0-1273:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -22253,7 +24795,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_vb
               chunk_size 16#u32 1#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1277:0-1290:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1279:0-1292:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -22285,7 +24827,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunk_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1293:0-1357:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1295:0-1359:1 -/
 def codegen.recurrence.plan.plan_chunk_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool) :
@@ -22780,8 +25322,1361 @@ def codegen.recurrence.plan.plan_chunk_bwd
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
+/-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1379:0-1485:1
+    Visibility: public -/
+def codegen.recurrence.plan.derive_staged_step_smem_layout
+  (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
+  (value_dim : Std.U32) (conv_width : Std.U32) (state_elem_bytes : Std.U32)
+  (hist_elem_bytes : Std.U32) :
+  Result (core.result.Result codegen.recurrence.plan.StagedStepSmemLayout
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  if key_dim = 0#u32
+  then
+    ok (core.result.Result.Err
+      codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+  else
+    if value_dim = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+    else
+      if state_elem_bytes != 2#u32
+      then
+        if state_elem_bytes != 4#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+        else
+          if conv_width = 1#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+          else
+            if conv_width >= 2#u32
+            then
+              if hist_elem_bytes != 2#u32
+              then
+                if hist_elem_bytes != 4#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                else
+                  let o ← lift (U32.checked_mul key_dim 4#u32)
+                  match o with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v =>
+                    let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                    match o1 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v1 =>
+                      let o2 ← lift (U32.checked_add 128#u32 v)
+                      match o2 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v2 =>
+                        let o3 ← lift (U32.checked_add v2 v)
+                        match o3 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v3 =>
+                          let b ←
+                            match decay with
+                            | codegen.recurrence.DecayKind.None => ok false
+                            | codegen.recurrence.DecayKind.PerHead => ok false
+                            | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                          let g_bytes ← if b
+                                          then ok v
+                                          else ok 0#u32
+                          let o4 ← lift (U32.checked_add v3 g_bytes)
+                          match o4 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some v4 =>
+                            let o5 ← lift (U32.checked_add v4 v1)
+                            match o5 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v5 =>
+                              let o6 ← lift (U32.checked_add v5 v1)
+                              match o6 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some v6 =>
+                                let o7 ←
+                                  codegen.ir.checked_align_up v6 16#u32
+                                match o7 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some v7 =>
+                                  let hist_len ←
+                                    if conv_width >= 2#u32
+                                    then conv_width - 1#u32
+                                    else ok 0#u32
+                                  let o8 ←
+                                    lift (U32.checked_mul hist_len value_dim)
+                                  match o8 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some v8 =>
+                                    let o9 ←
+                                      lift (U32.checked_mul v8 hist_elem_bytes)
+                                    match o9 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some b1 =>
+                                      let o10 ←
+                                        lift (U32.checked_mul hist_len key_dim)
+                                      match o10 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some v9 =>
+                                        let o11 ←
+                                          lift (U32.checked_mul v9
+                                            hist_elem_bytes)
+                                        match o11 with
+                                        | none =>
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some b2 =>
+                                          let o12 ←
+                                            lift (U32.checked_add v7 b1)
+                                          match o12 with
+                                          | none =>
+                                            ok (core.result.Result.Err
+                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some v10 =>
+                                            let o13 ←
+                                              lift (U32.checked_add v10 b2)
+                                            match o13 with
+                                            | none =>
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v11 =>
+                                              let o14 ←
+                                                lift (U32.checked_add v11 b2)
+                                              match o14 with
+                                              | none =>
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some v12 =>
+                                                let o15 ←
+                                                  codegen.ir.checked_align_up
+                                                    v12 16#u32
+                                                match o15 with
+                                                | none =>
+                                                  ok (core.result.Result.Err
+                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                | some v13 =>
+                                                  let o16 ←
+                                                    lift (U32.checked_mul
+                                                      key_dim value_dim)
+                                                  match o16 with
+                                                  | none =>
+                                                    ok (core.result.Result.Err
+                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                  | some v14 =>
+                                                    let o17 ←
+                                                      lift (U32.checked_mul v14
+                                                        state_elem_bytes)
+                                                    match o17 with
+                                                    | none =>
+                                                      ok
+                                                        (core.result.Result.Err
+                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                    | some b3 =>
+                                                      let o18 ←
+                                                        lift (U32.checked_add
+                                                          v13 b3)
+                                                      match o18 with
+                                                      | none =>
+                                                        ok
+                                                          (core.result.Result.Err
+                                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                      | some v15 =>
+                                                        let o19 ←
+                                                          codegen.ir.checked_align_up
+                                                            v15 1024#u32
+                                                        match o19 with
+                                                        | none =>
+                                                          ok
+                                                            (core.result.Result.Err
+                                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                        | some v16 =>
+                                                          ok
+                                                            (core.result.Result.Ok
+                                                            {
+                                                              q_off := 128#u32,
+                                                              k_off := v2,
+                                                              g_off := v3,
+                                                              v_off := v4,
+                                                              out_off := v5,
+                                                              held_v_off := v7,
+                                                              held_q_off := v10,
+                                                              held_k_off := v11,
+                                                              state_off := v13,
+                                                              total_bytes :=
+                                                                v16
+                                                            })
+              else
+                let o ← lift (U32.checked_mul key_dim 4#u32)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                | some v =>
+                  let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                  match o1 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v1 =>
+                    let o2 ← lift (U32.checked_add 128#u32 v)
+                    match o2 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v2 =>
+                      let o3 ← lift (U32.checked_add v2 v)
+                      match o3 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v3 =>
+                        let b ←
+                          match decay with
+                          | codegen.recurrence.DecayKind.None => ok false
+                          | codegen.recurrence.DecayKind.PerHead => ok false
+                          | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                        let g_bytes ← if b
+                                        then ok v
+                                        else ok 0#u32
+                        let o4 ← lift (U32.checked_add v3 g_bytes)
+                        match o4 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v4 =>
+                          let o5 ← lift (U32.checked_add v4 v1)
+                          match o5 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some v5 =>
+                            let o6 ← lift (U32.checked_add v5 v1)
+                            match o6 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v6 =>
+                              let o7 ← codegen.ir.checked_align_up v6 16#u32
+                              match o7 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some v7 =>
+                                let hist_len ←
+                                  if conv_width >= 2#u32
+                                  then conv_width - 1#u32
+                                  else ok 0#u32
+                                let o8 ←
+                                  lift (U32.checked_mul hist_len value_dim)
+                                match o8 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some v8 =>
+                                  let o9 ←
+                                    lift (U32.checked_mul v8 hist_elem_bytes)
+                                  match o9 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some b1 =>
+                                    let o10 ←
+                                      lift (U32.checked_mul hist_len key_dim)
+                                    match o10 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some v9 =>
+                                      let o11 ←
+                                        lift (U32.checked_mul v9
+                                          hist_elem_bytes)
+                                      match o11 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some b2 =>
+                                        let o12 ←
+                                          lift (U32.checked_add v7 b1)
+                                        match o12 with
+                                        | none =>
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some v10 =>
+                                          let o13 ←
+                                            lift (U32.checked_add v10 b2)
+                                          match o13 with
+                                          | none =>
+                                            ok (core.result.Result.Err
+                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some v11 =>
+                                            let o14 ←
+                                              lift (U32.checked_add v11 b2)
+                                            match o14 with
+                                            | none =>
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v12 =>
+                                              let o15 ←
+                                                codegen.ir.checked_align_up v12
+                                                  16#u32
+                                              match o15 with
+                                              | none =>
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some v13 =>
+                                                let o16 ←
+                                                  lift (U32.checked_mul key_dim
+                                                    value_dim)
+                                                match o16 with
+                                                | none =>
+                                                  ok (core.result.Result.Err
+                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                | some v14 =>
+                                                  let o17 ←
+                                                    lift (U32.checked_mul v14
+                                                      state_elem_bytes)
+                                                  match o17 with
+                                                  | none =>
+                                                    ok (core.result.Result.Err
+                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                  | some b3 =>
+                                                    let o18 ←
+                                                      lift (U32.checked_add v13
+                                                        b3)
+                                                    match o18 with
+                                                    | none =>
+                                                      ok
+                                                        (core.result.Result.Err
+                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                    | some v15 =>
+                                                      let o19 ←
+                                                        codegen.ir.checked_align_up
+                                                          v15 1024#u32
+                                                      match o19 with
+                                                      | none =>
+                                                        ok
+                                                          (core.result.Result.Err
+                                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                      | some v16 =>
+                                                        ok
+                                                          (core.result.Result.Ok
+                                                          {
+                                                            q_off := 128#u32,
+                                                            k_off := v2,
+                                                            g_off := v3,
+                                                            v_off := v4,
+                                                            out_off := v5,
+                                                            held_v_off := v7,
+                                                            held_q_off := v10,
+                                                            held_k_off := v11,
+                                                            state_off := v13,
+                                                            total_bytes := v16
+                                                          })
+            else
+              let o ← lift (U32.checked_mul key_dim 4#u32)
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+              | some v =>
+                let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                match o1 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                | some v1 =>
+                  let o2 ← lift (U32.checked_add 128#u32 v)
+                  match o2 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v2 =>
+                    let o3 ← lift (U32.checked_add v2 v)
+                    match o3 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v3 =>
+                      let b ←
+                        match decay with
+                        | codegen.recurrence.DecayKind.None => ok false
+                        | codegen.recurrence.DecayKind.PerHead => ok false
+                        | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                      let g_bytes ← if b
+                                      then ok v
+                                      else ok 0#u32
+                      let o4 ← lift (U32.checked_add v3 g_bytes)
+                      match o4 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v4 =>
+                        let o5 ← lift (U32.checked_add v4 v1)
+                        match o5 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v5 =>
+                          let o6 ← lift (U32.checked_add v5 v1)
+                          match o6 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some v6 =>
+                            let o7 ← codegen.ir.checked_align_up v6 16#u32
+                            match o7 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v7 =>
+                              let hist_len ←
+                                if conv_width >= 2#u32
+                                then conv_width - 1#u32
+                                else ok 0#u32
+                              let o8 ←
+                                lift (U32.checked_mul hist_len value_dim)
+                              match o8 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some v8 =>
+                                let o9 ←
+                                  lift (U32.checked_mul v8 hist_elem_bytes)
+                                match o9 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some b1 =>
+                                  let o10 ←
+                                    lift (U32.checked_mul hist_len key_dim)
+                                  match o10 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some v9 =>
+                                    let o11 ←
+                                      lift (U32.checked_mul v9 hist_elem_bytes)
+                                    match o11 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some b2 =>
+                                      let o12 ← lift (U32.checked_add v7 b1)
+                                      match o12 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some v10 =>
+                                        let o13 ←
+                                          lift (U32.checked_add v10 b2)
+                                        match o13 with
+                                        | none =>
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some v11 =>
+                                          let o14 ←
+                                            lift (U32.checked_add v11 b2)
+                                          match o14 with
+                                          | none =>
+                                            ok (core.result.Result.Err
+                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some v12 =>
+                                            let o15 ←
+                                              codegen.ir.checked_align_up v12
+                                                16#u32
+                                            match o15 with
+                                            | none =>
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v13 =>
+                                              let o16 ←
+                                                lift (U32.checked_mul key_dim
+                                                  value_dim)
+                                              match o16 with
+                                              | none =>
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some v14 =>
+                                                let o17 ←
+                                                  lift (U32.checked_mul v14
+                                                    state_elem_bytes)
+                                                match o17 with
+                                                | none =>
+                                                  ok (core.result.Result.Err
+                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                | some b3 =>
+                                                  let o18 ←
+                                                    lift (U32.checked_add v13
+                                                      b3)
+                                                  match o18 with
+                                                  | none =>
+                                                    ok (core.result.Result.Err
+                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                  | some v15 =>
+                                                    let o19 ←
+                                                      codegen.ir.checked_align_up
+                                                        v15 1024#u32
+                                                    match o19 with
+                                                    | none =>
+                                                      ok
+                                                        (core.result.Result.Err
+                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                    | some v16 =>
+                                                      ok (core.result.Result.Ok
+                                                        {
+                                                          q_off := 128#u32,
+                                                          k_off := v2,
+                                                          g_off := v3,
+                                                          v_off := v4,
+                                                          out_off := v5,
+                                                          held_v_off := v7,
+                                                          held_q_off := v10,
+                                                          held_k_off := v11,
+                                                          state_off := v13,
+                                                          total_bytes := v16
+                                                        })
+      else
+        if conv_width = 1#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+        else
+          if conv_width >= 2#u32
+          then
+            if hist_elem_bytes != 2#u32
+            then
+              if hist_elem_bytes != 4#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+              else
+                let o ← lift (U32.checked_mul key_dim 4#u32)
+                match o with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                | some v =>
+                  let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                  match o1 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v1 =>
+                    let o2 ← lift (U32.checked_add 128#u32 v)
+                    match o2 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v2 =>
+                      let o3 ← lift (U32.checked_add v2 v)
+                      match o3 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v3 =>
+                        let b ←
+                          match decay with
+                          | codegen.recurrence.DecayKind.None => ok false
+                          | codegen.recurrence.DecayKind.PerHead => ok false
+                          | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                        let g_bytes ← if b
+                                        then ok v
+                                        else ok 0#u32
+                        let o4 ← lift (U32.checked_add v3 g_bytes)
+                        match o4 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v4 =>
+                          let o5 ← lift (U32.checked_add v4 v1)
+                          match o5 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some v5 =>
+                            let o6 ← lift (U32.checked_add v5 v1)
+                            match o6 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v6 =>
+                              let o7 ← codegen.ir.checked_align_up v6 16#u32
+                              match o7 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some v7 =>
+                                let hist_len ←
+                                  if conv_width >= 2#u32
+                                  then conv_width - 1#u32
+                                  else ok 0#u32
+                                let o8 ←
+                                  lift (U32.checked_mul hist_len value_dim)
+                                match o8 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some v8 =>
+                                  let o9 ←
+                                    lift (U32.checked_mul v8 hist_elem_bytes)
+                                  match o9 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some b1 =>
+                                    let o10 ←
+                                      lift (U32.checked_mul hist_len key_dim)
+                                    match o10 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some v9 =>
+                                      let o11 ←
+                                        lift (U32.checked_mul v9
+                                          hist_elem_bytes)
+                                      match o11 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some b2 =>
+                                        let o12 ←
+                                          lift (U32.checked_add v7 b1)
+                                        match o12 with
+                                        | none =>
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some v10 =>
+                                          let o13 ←
+                                            lift (U32.checked_add v10 b2)
+                                          match o13 with
+                                          | none =>
+                                            ok (core.result.Result.Err
+                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some v11 =>
+                                            let o14 ←
+                                              lift (U32.checked_add v11 b2)
+                                            match o14 with
+                                            | none =>
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v12 =>
+                                              let o15 ←
+                                                codegen.ir.checked_align_up v12
+                                                  16#u32
+                                              match o15 with
+                                              | none =>
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some v13 =>
+                                                let o16 ←
+                                                  lift (U32.checked_mul key_dim
+                                                    value_dim)
+                                                match o16 with
+                                                | none =>
+                                                  ok (core.result.Result.Err
+                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                | some v14 =>
+                                                  let o17 ←
+                                                    lift (U32.checked_mul v14
+                                                      state_elem_bytes)
+                                                  match o17 with
+                                                  | none =>
+                                                    ok (core.result.Result.Err
+                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                  | some b3 =>
+                                                    let o18 ←
+                                                      lift (U32.checked_add v13
+                                                        b3)
+                                                    match o18 with
+                                                    | none =>
+                                                      ok
+                                                        (core.result.Result.Err
+                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                    | some v15 =>
+                                                      let o19 ←
+                                                        codegen.ir.checked_align_up
+                                                          v15 1024#u32
+                                                      match o19 with
+                                                      | none =>
+                                                        ok
+                                                          (core.result.Result.Err
+                                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                      | some v16 =>
+                                                        ok
+                                                          (core.result.Result.Ok
+                                                          {
+                                                            q_off := 128#u32,
+                                                            k_off := v2,
+                                                            g_off := v3,
+                                                            v_off := v4,
+                                                            out_off := v5,
+                                                            held_v_off := v7,
+                                                            held_q_off := v10,
+                                                            held_k_off := v11,
+                                                            state_off := v13,
+                                                            total_bytes := v16
+                                                          })
+            else
+              let o ← lift (U32.checked_mul key_dim 4#u32)
+              match o with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+              | some v =>
+                let o1 ← lift (U32.checked_mul value_dim 4#u32)
+                match o1 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                | some v1 =>
+                  let o2 ← lift (U32.checked_add 128#u32 v)
+                  match o2 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v2 =>
+                    let o3 ← lift (U32.checked_add v2 v)
+                    match o3 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v3 =>
+                      let b ←
+                        match decay with
+                        | codegen.recurrence.DecayKind.None => ok false
+                        | codegen.recurrence.DecayKind.PerHead => ok false
+                        | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                      let g_bytes ← if b
+                                      then ok v
+                                      else ok 0#u32
+                      let o4 ← lift (U32.checked_add v3 g_bytes)
+                      match o4 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v4 =>
+                        let o5 ← lift (U32.checked_add v4 v1)
+                        match o5 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v5 =>
+                          let o6 ← lift (U32.checked_add v5 v1)
+                          match o6 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some v6 =>
+                            let o7 ← codegen.ir.checked_align_up v6 16#u32
+                            match o7 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v7 =>
+                              let hist_len ←
+                                if conv_width >= 2#u32
+                                then conv_width - 1#u32
+                                else ok 0#u32
+                              let o8 ←
+                                lift (U32.checked_mul hist_len value_dim)
+                              match o8 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some v8 =>
+                                let o9 ←
+                                  lift (U32.checked_mul v8 hist_elem_bytes)
+                                match o9 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some b1 =>
+                                  let o10 ←
+                                    lift (U32.checked_mul hist_len key_dim)
+                                  match o10 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some v9 =>
+                                    let o11 ←
+                                      lift (U32.checked_mul v9 hist_elem_bytes)
+                                    match o11 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some b2 =>
+                                      let o12 ← lift (U32.checked_add v7 b1)
+                                      match o12 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some v10 =>
+                                        let o13 ←
+                                          lift (U32.checked_add v10 b2)
+                                        match o13 with
+                                        | none =>
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some v11 =>
+                                          let o14 ←
+                                            lift (U32.checked_add v11 b2)
+                                          match o14 with
+                                          | none =>
+                                            ok (core.result.Result.Err
+                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some v12 =>
+                                            let o15 ←
+                                              codegen.ir.checked_align_up v12
+                                                16#u32
+                                            match o15 with
+                                            | none =>
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v13 =>
+                                              let o16 ←
+                                                lift (U32.checked_mul key_dim
+                                                  value_dim)
+                                              match o16 with
+                                              | none =>
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some v14 =>
+                                                let o17 ←
+                                                  lift (U32.checked_mul v14
+                                                    state_elem_bytes)
+                                                match o17 with
+                                                | none =>
+                                                  ok (core.result.Result.Err
+                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                | some b3 =>
+                                                  let o18 ←
+                                                    lift (U32.checked_add v13
+                                                      b3)
+                                                  match o18 with
+                                                  | none =>
+                                                    ok (core.result.Result.Err
+                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                  | some v15 =>
+                                                    let o19 ←
+                                                      codegen.ir.checked_align_up
+                                                        v15 1024#u32
+                                                    match o19 with
+                                                    | none =>
+                                                      ok
+                                                        (core.result.Result.Err
+                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                    | some v16 =>
+                                                      ok (core.result.Result.Ok
+                                                        {
+                                                          q_off := 128#u32,
+                                                          k_off := v2,
+                                                          g_off := v3,
+                                                          v_off := v4,
+                                                          out_off := v5,
+                                                          held_v_off := v7,
+                                                          held_q_off := v10,
+                                                          held_k_off := v11,
+                                                          state_off := v13,
+                                                          total_bytes := v16
+                                                        })
+          else
+            let o ← lift (U32.checked_mul key_dim 4#u32)
+            match o with
+            | none =>
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+            | some v =>
+              let o1 ← lift (U32.checked_mul value_dim 4#u32)
+              match o1 with
+              | none =>
+                ok (core.result.Result.Err
+                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+              | some v1 =>
+                let o2 ← lift (U32.checked_add 128#u32 v)
+                match o2 with
+                | none =>
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                | some v2 =>
+                  let o3 ← lift (U32.checked_add v2 v)
+                  match o3 with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some v3 =>
+                    let b ←
+                      match decay with
+                      | codegen.recurrence.DecayKind.None => ok false
+                      | codegen.recurrence.DecayKind.PerHead => ok false
+                      | codegen.recurrence.DecayKind.PerKeyDim => ok true
+                    let g_bytes ← if b
+                                    then ok v
+                                    else ok 0#u32
+                    let o4 ← lift (U32.checked_add v3 g_bytes)
+                    match o4 with
+                    | none =>
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                    | some v4 =>
+                      let o5 ← lift (U32.checked_add v4 v1)
+                      match o5 with
+                      | none =>
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                      | some v5 =>
+                        let o6 ← lift (U32.checked_add v5 v1)
+                        match o6 with
+                        | none =>
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                        | some v6 =>
+                          let o7 ← codegen.ir.checked_align_up v6 16#u32
+                          match o7 with
+                          | none =>
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          | some v7 =>
+                            let hist_len ←
+                              if conv_width >= 2#u32
+                              then conv_width - 1#u32
+                              else ok 0#u32
+                            let o8 ←
+                              lift (U32.checked_mul hist_len value_dim)
+                            match o8 with
+                            | none =>
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            | some v8 =>
+                              let o9 ←
+                                lift (U32.checked_mul v8 hist_elem_bytes)
+                              match o9 with
+                              | none =>
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              | some b1 =>
+                                let o10 ←
+                                  lift (U32.checked_mul hist_len key_dim)
+                                match o10 with
+                                | none =>
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                | some v9 =>
+                                  let o11 ←
+                                    lift (U32.checked_mul v9 hist_elem_bytes)
+                                  match o11 with
+                                  | none =>
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  | some b2 =>
+                                    let o12 ← lift (U32.checked_add v7 b1)
+                                    match o12 with
+                                    | none =>
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    | some v10 =>
+                                      let o13 ← lift (U32.checked_add v10 b2)
+                                      match o13 with
+                                      | none =>
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      | some v11 =>
+                                        let o14 ←
+                                          lift (U32.checked_add v11 b2)
+                                        match o14 with
+                                        | none =>
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                        | some v12 =>
+                                          let o15 ←
+                                            codegen.ir.checked_align_up v12
+                                              16#u32
+                                          match o15 with
+                                          | none =>
+                                            ok (core.result.Result.Err
+                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                          | some v13 =>
+                                            let o16 ←
+                                              lift (U32.checked_mul key_dim
+                                                value_dim)
+                                            match o16 with
+                                            | none =>
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                            | some v14 =>
+                                              let o17 ←
+                                                lift (U32.checked_mul v14
+                                                  state_elem_bytes)
+                                              match o17 with
+                                              | none =>
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                              | some b3 =>
+                                                let o18 ←
+                                                  lift (U32.checked_add v13 b3)
+                                                match o18 with
+                                                | none =>
+                                                  ok (core.result.Result.Err
+                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                | some v15 =>
+                                                  let o19 ←
+                                                    codegen.ir.checked_align_up
+                                                      v15 1024#u32
+                                                  match o19 with
+                                                  | none =>
+                                                    ok (core.result.Result.Err
+                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                                  | some v16 =>
+                                                    ok (core.result.Result.Ok
+                                                      {
+                                                        q_off := 128#u32,
+                                                        k_off := v2,
+                                                        g_off := v3,
+                                                        v_off := v4,
+                                                        out_off := v5,
+                                                        held_v_off := v7,
+                                                        held_q_off := v10,
+                                                        held_k_off := v11,
+                                                        state_off := v13,
+                                                        total_bytes := v16
+                                                      })
+
+/-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_plan]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1489:0-1544:1
+    Visibility: public -/
+def codegen.recurrence.plan.derive_staged_step_plan
+  (req : codegen.recurrence.plan.RecurrencePlanRequest)
+  (state_elem_bytes : Std.U32) (hist_elem_bytes : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
+  Result (core.result.Result (codegen.recurrence.plan.RecurrenceLaunchPlan ×
+    codegen.recurrence.plan.StagedStepSmemLayout)
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  if req.batch = 0#u32
+  then
+    ok (core.result.Result.Err
+      codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+  else
+    if req.seq_len = 0#u32
+    then
+      ok (core.result.Result.Err
+        codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+    else
+      if req.num_heads = 0#u32
+      then
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+      else
+        if req.key_dim = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+        else
+          if req.value_dim = 0#u32
+          then
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+          else
+            let b ←
+              match req.dtype with
+              | codegen.ir.MmaDType.Bf16 => ok true
+              | codegen.ir.MmaDType.F16 => ok true
+              | codegen.ir.MmaDType.Tf32 => ok true
+              | codegen.ir.MmaDType.F8E4M3 => ok false
+              | codegen.ir.MmaDType.F8E5M2 => ok false
+              | codegen.ir.MmaDType.NvFp4 => ok false
+              | codegen.ir.MmaDType.MxFp4 => ok false
+            if b
+            then
+              if req.uses_pdl
+              then
+                if facts.supports_pdl
+                then
+                  if req.conv_width = 1#u32
+                  then
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                  else
+                    if req.conv_width = 0#u32
+                    then
+                      if req.has_silu
+                      then
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                      else
+                        if req.has_bias
+                        then
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                        else
+                          let i ← lift (UScalar.cast .U64 req.batch)
+                          let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                          let bh ← i * i1
+                          let i2 ←
+                            lift (UScalar.cast .U64
+                              codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                          if bh > i2
+                          then
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                          else
+                            if 128#u32 > facts.max_threads_per_block
+                            then
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else
+                              let r ←
+                                codegen.recurrence.plan.derive_staged_step_smem_layout
+                                  req.decay req.key_dim req.value_dim
+                                  req.conv_width state_elem_bytes
+                                  hist_elem_bytes
+                              let cf ←
+                                core.result.Result.Insts.CoreOpsTry.branch r
+                              match cf with
+                              | core.ops.control_flow.ControlFlow.Continue val
+                                =>
+                                if val.total_bytes > facts.max_smem_bytes
+                                then
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                else
+                                  ok (core.result.Result.Ok
+                                    ({
+                                       family := facts.family,
+                                       chunk_size := 1#u32,
+                                       key_dim := req.key_dim,
+                                       value_block := req.value_dim,
+                                       conv_width := req.conv_width,
+                                       stages := 1#u32,
+                                       threads_per_block := 128#u32,
+                                       smem_bytes := val.total_bytes,
+                                       tmem_columns := 0#u32,
+                                       swizzle := codegen.ir.SwizzleMode.None,
+                                       v_swizzle := codegen.ir.SwizzleMode.None,
+                                       k_outer_box := 1#u32,
+                                       v_outer_box := 1#u32
+                                     }, val))
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  (codegen.recurrence.plan.RecurrenceLaunchPlan
+                                  ×
+                                  codegen.recurrence.plan.StagedStepSmemLayout)
+                                  (core.convert.FromSame
+                                  codegen.recurrence.plan.RecurrencePlanError)
+                                  residual
+                    else
+                      let i ← lift (UScalar.cast .U64 req.batch)
+                      let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                      let bh ← i * i1
+                      let i2 ←
+                        lift (UScalar.cast .U64
+                          codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                      if bh > i2
+                      then
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                      else
+                        if 128#u32 > facts.max_threads_per_block
+                        then
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                        else
+                          let r ←
+                            codegen.recurrence.plan.derive_staged_step_smem_layout
+                              req.decay req.key_dim req.value_dim
+                              req.conv_width state_elem_bytes hist_elem_bytes
+                          let cf ←
+                            core.result.Result.Insts.CoreOpsTry.branch r
+                          match cf with
+                          | core.ops.control_flow.ControlFlow.Continue val =>
+                            if val.total_bytes > facts.max_smem_bytes
+                            then
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                            else
+                              ok (core.result.Result.Ok
+                                ({
+                                   family := facts.family,
+                                   chunk_size := 1#u32,
+                                   key_dim := req.key_dim,
+                                   value_block := req.value_dim,
+                                   conv_width := req.conv_width,
+                                   stages := 1#u32,
+                                   threads_per_block := 128#u32,
+                                   smem_bytes := val.total_bytes,
+                                   tmem_columns := 0#u32,
+                                   swizzle := codegen.ir.SwizzleMode.None,
+                                   v_swizzle := codegen.ir.SwizzleMode.None,
+                                   k_outer_box := 1#u32,
+                                   v_outer_box := 1#u32
+                                 }, val))
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              (codegen.recurrence.plan.RecurrenceLaunchPlan ×
+                              codegen.recurrence.plan.StagedStepSmemLayout)
+                              (core.convert.FromSame
+                              codegen.recurrence.plan.RecurrencePlanError)
+                              residual
+                else
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.PdlUnsupportedOnTarget)
+              else
+                if req.conv_width = 1#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                else
+                  if req.conv_width = 0#u32
+                  then
+                    if req.has_silu
+                    then
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                    else
+                      if req.has_bias
+                      then
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
+                      else
+                        let i ← lift (UScalar.cast .U64 req.batch)
+                        let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                        let bh ← i * i1
+                        let i2 ←
+                          lift (UScalar.cast .U64
+                            codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                        if bh > i2
+                        then
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                        else
+                          if 128#u32 > facts.max_threads_per_block
+                          then
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else
+                            let r ←
+                              codegen.recurrence.plan.derive_staged_step_smem_layout
+                                req.decay req.key_dim req.value_dim
+                                req.conv_width state_elem_bytes hist_elem_bytes
+                            let cf ←
+                              core.result.Result.Insts.CoreOpsTry.branch r
+                            match cf with
+                            | core.ops.control_flow.ControlFlow.Continue val =>
+                              if val.total_bytes > facts.max_smem_bytes
+                              then
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                              else
+                                ok (core.result.Result.Ok
+                                  ({
+                                     family := facts.family,
+                                     chunk_size := 1#u32,
+                                     key_dim := req.key_dim,
+                                     value_block := req.value_dim,
+                                     conv_width := req.conv_width,
+                                     stages := 1#u32,
+                                     threads_per_block := 128#u32,
+                                     smem_bytes := val.total_bytes,
+                                     tmem_columns := 0#u32,
+                                     swizzle := codegen.ir.SwizzleMode.None,
+                                     v_swizzle := codegen.ir.SwizzleMode.None,
+                                     k_outer_box := 1#u32,
+                                     v_outer_box := 1#u32
+                                   }, val))
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                (codegen.recurrence.plan.RecurrenceLaunchPlan
+                                ×
+                                codegen.recurrence.plan.StagedStepSmemLayout)
+                                (core.convert.FromSame
+                                codegen.recurrence.plan.RecurrencePlanError)
+                                residual
+                  else
+                    let i ← lift (UScalar.cast .U64 req.batch)
+                    let i1 ← lift (UScalar.cast .U64 req.num_heads)
+                    let bh ← i * i1
+                    let i2 ←
+                      lift (UScalar.cast .U64
+                        codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                    if bh > i2
+                    then
+                      ok (core.result.Result.Err
+                        codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                    else
+                      if 128#u32 > facts.max_threads_per_block
+                      then
+                        ok (core.result.Result.Err
+                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                      else
+                        let r ←
+                          codegen.recurrence.plan.derive_staged_step_smem_layout
+                            req.decay req.key_dim req.value_dim req.conv_width
+                            state_elem_bytes hist_elem_bytes
+                        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                        match cf with
+                        | core.ops.control_flow.ControlFlow.Continue val =>
+                          if val.total_bytes > facts.max_smem_bytes
+                          then
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                          else
+                            ok (core.result.Result.Ok
+                              ({
+                                 family := facts.family,
+                                 chunk_size := 1#u32,
+                                 key_dim := req.key_dim,
+                                 value_block := req.value_dim,
+                                 conv_width := req.conv_width,
+                                 stages := 1#u32,
+                                 threads_per_block := 128#u32,
+                                 smem_bytes := val.total_bytes,
+                                 tmem_columns := 0#u32,
+                                 swizzle := codegen.ir.SwizzleMode.None,
+                                 v_swizzle := codegen.ir.SwizzleMode.None,
+                                 k_outer_box := 1#u32,
+                                 v_outer_box := 1#u32
+                               }, val))
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            (codegen.recurrence.plan.RecurrenceLaunchPlan ×
+                            codegen.recurrence.plan.StagedStepSmemLayout)
+                            (core.convert.FromSame
+                            codegen.recurrence.plan.RecurrencePlanError)
+                            residual
+            else
+              ok (core.result.Result.Err
+                codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
+
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1360:0-1386:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1547:0-1577:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -22820,6 +26715,21 @@ def codegen.recurrence.plan.derive_recurrence_plan
               codegen.recurrence.plan.plan_step_or_bwd req facts
             | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool =>
               codegen.recurrence.plan.plan_step_or_bwd req facts
+            | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged
+              =>
+              let r ←
+                codegen.recurrence.plan.derive_staged_step_plan req 4#u32 2#u32
+                  facts
+              let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let (plan, _) := val
+                ok (core.result.Result.Ok plan)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.recurrence.plan.RecurrenceLaunchPlan
+                  (core.convert.FromSame
+                  codegen.recurrence.plan.RecurrencePlanError) residual
             | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward =>
               codegen.recurrence.plan.plan_step_or_bwd req facts
             | codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh =>
@@ -22850,6 +26760,20 @@ def codegen.recurrence.plan.derive_recurrence_plan
             codegen.recurrence.plan.plan_step_or_bwd req facts
           | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepPool =>
             codegen.recurrence.plan.plan_step_or_bwd req facts
+          | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentStepStaged =>
+            let r ←
+              codegen.recurrence.plan.derive_staged_step_plan req 4#u32 2#u32
+                facts
+            let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let (plan, _) := val
+              ok (core.result.Result.Ok plan)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.recurrence.plan.RecurrenceLaunchPlan
+                (core.convert.FromSame
+                codegen.recurrence.plan.RecurrencePlanError) residual
           | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward =>
             codegen.recurrence.plan.plan_step_or_bwd req facts
           | codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh =>

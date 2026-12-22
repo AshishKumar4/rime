@@ -126,6 +126,7 @@ fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::SetpGtF32 => (fa > fb).into(),
         ScalarOp::SetpLeF32 => (fa <= fb).into(),
         ScalarOp::SetpLtF32 => (fa < fb).into(),
+        ScalarOp::SetpNeF32 => (fa != fb).into(),
         ScalarOp::SetpNanF32 => (fa.is_nan() || fb.is_nan()).into(),
         ScalarOp::SetpEqS32 | ScalarOp::SetpEqU32 => (a32 == b32).into(),
         ScalarOp::SetpGeS32 => (a32 as i32 >= b32 as i32).into(),
@@ -243,6 +244,16 @@ pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Va
         ScalarOp::SetpGeU32 => decided(a0 >= b1, a1 < b0),
         ScalarOp::SetpLtS32 if signless => decided(a1 < b0, a0 >= b1),
         ScalarOp::SetpGeS32 if signless => decided(a0 >= b1, a1 < b0),
+        // What these make of tensor data is computed, no copy of what was loaded, which `note_fill` looks for.
+        ScalarOp::Ex2F32
+        | ScalarOp::Ex2FtzF32
+        | ScalarOp::Lg2F32
+        | ScalarOp::Lg2FtzF32
+        | ScalarOp::TanhF32
+        | ScalarOp::RcpF32
+        | ScalarOp::RcpFtzF32
+        | ScalarOp::RsqrtFtzF32
+        | ScalarOp::SqrtF32 => Val::unknown(pc),
         _ => Val { bits: ANYTHING, by },
     }
 }
@@ -253,7 +264,8 @@ const fn bounds_unknowns(op: ScalarOp) -> bool {
     use ScalarOp::*;
     matches!(
         op,
-        AndB32 | AndPred | OrPred | OrB32 | XorB32 | AddU32 | SubU32 | MulLoU32 | MulLoU64 | MulWideU32
+        Ex2F32 | Ex2FtzF32 | Lg2F32 | Lg2FtzF32 | TanhF32 | RcpF32 | RcpFtzF32 | RsqrtFtzF32 | SqrtF32
+            | AndB32 | AndPred | OrPred | OrB32 | XorB32 | AddU32 | SubU32 | MulLoU32 | MulLoU64 | MulWideU32
             | MadLoU32 | ShlB32 | ShrU32 | DivU32 | RemU32 | MinU32 | MaxU32 | MinS32 | MaxS32 | PopcB32
             | MovB32 | MovF32 | MovS32 | MovU32 | CvtS32U32 | CvtU32S32 | CvtU32U64 | CvtU64U32 | MovB16
             | MovU16 | CvtU16U32 | CvtU32U16 | SelpF32 | SelpU16 | SelpU32 | SetpEqU32 | SetpNeU32
@@ -463,6 +475,8 @@ impl Source<'_> {
 /// The registers of one warp, and the constants its instructions name, which are never written.
 #[derive(Debug, Clone)]
 pub(super) struct Regs {
+    /// Registers that hold one value in all lanes although it is unknown.
+    uniform: Vec<bool>,
     regs: Vec<Reg>,
     /// What the last [`Out::Row`] is about.
     out: Box<Row>,
@@ -474,6 +488,7 @@ impl Regs {
     /// `count` registers nothing wrote.
     pub(super) fn new(count: usize) -> Self {
         Self {
+            uniform: vec![false; count],
             regs: vec![Reg::Same(Val::NEVER_WRITTEN); count],
             out: Box::new(Row::of(Val::NEVER_WRITTEN)),
             spare: None,
@@ -492,6 +507,16 @@ impl Regs {
     /// The value all lanes of `mask` hold, where that is plain without comparing them.
     pub(super) fn same(&self, reg: u32, mask: u32) -> Option<Val> {
         self.regs[reg as usize].same(mask)
+    }
+
+    /// Whether all lanes hold the same value in `reg`, known or not.
+    pub(super) fn is_uniform(&self, reg: u32) -> bool {
+        self.uniform[reg as usize] || self.same(reg, ALL_LANES).is_some_and(Val::is_known)
+    }
+
+    /// Notes that all lanes were just given the same value in `reg`.
+    pub(super) fn note_uniform(&mut self, reg: u32) {
+        self.uniform[reg as usize] = true;
     }
 
     /// Of the lanes of `mask`, those where a predicate holds, and those where it is unknown.
@@ -538,6 +563,7 @@ impl Regs {
 
     /// Writes `val` in the lanes of `mask`.
     pub(super) fn fill(&mut self, reg: u32, mask: u32, val: Val) {
+        self.uniform[reg as usize] = false;
         let slot = &mut self.regs[reg as usize];
         match slot {
             Reg::Same(old) if mask == ALL_LANES || *old == val => {
@@ -581,6 +607,7 @@ impl Regs {
     }
 
     fn put_bits(&mut self, reg: u32, mask: u32, bits: u32) {
+        self.uniform[reg as usize] = false;
         let old = if mask == ALL_LANES { Some(0) } else { self.regs[reg as usize].bits() };
         let Some(old) = old else {
             let mut row = self.take(reg);
@@ -600,6 +627,7 @@ impl Regs {
     }
 
     fn put_row(&mut self, reg: u32, mask: u32) {
+        self.uniform[reg as usize] = false;
         if let Some(val) = self.out.agreed(mask) {
             self.fill(reg, mask, val);
         } else if mask == ALL_LANES {

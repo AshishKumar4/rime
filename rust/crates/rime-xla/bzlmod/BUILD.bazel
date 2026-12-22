@@ -12,11 +12,30 @@ cc_import(
 )
 
 cc_library(
+    name = "rime_xla_headers",
+    hdrs = [
+        "include/rime_xla.h",
+        "include/rime_xla_wire.hpp",
+    ],
+    includes = ["include"],
+    linkopts = select({
+        "@platforms//os:linux": ["-ldl"],
+        "//conditions:default": [],
+    }),
+)
+
+filegroup(
+    name = "rime_xla_cdylib",
+    srcs = glob(["lib/librime_xla.so"]),
+)
+
+cc_library(
     name = "rime_xla",
     hdrs = [
         "include/rime_xla.h",
         "include/rime_xla_wire.hpp",
     ],
+    defines = ["RIME_XLA_STATIC_LINK"],
     includes = ["include"],
     linkopts = select({
         "@platforms//os:linux": [

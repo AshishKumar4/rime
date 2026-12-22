@@ -16,11 +16,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rime_ptx::leaf::{
-    FLAG_ACCUMULATE_BF16_ROUNDED, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B,
-    GEMM_BF16_LEAF_SYMBOL, GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
-};
-
 use crate::bundle::{ImageEntry, LAUNCH_CHECKSUM_BYTES, LAUNCH_HEADER_BYTES, LaunchDescriptor};
 use crate::ffi_abi::{
     self, GemmAbiError, GemmBufferCheckInput, GemmBufferSlicePlan, RecordActionKind,
@@ -29,21 +24,42 @@ use crate::registry;
 use crate::tma_encode::EncodedKernelArgs;
 use crate::xla_c_api::*;
 use rime_ptx::codegen::abi::{
-    FormalKernelAbi, decode_formal_abi, validate_runtime_buffer_aliases,
-    validate_stage4_launch_against_abi,
+    CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, FormalKernelAbi, decode_formal_abi,
+    validate_runtime_buffer_aliases, validate_stage4_launch_against_abi,
 };
+
+pub(crate) const GEMM_BF16_LEAF_SYMBOL: &str = "rime_gemm_bf16_leaf_v2";
+const GEMM_LEAF_TILE: u32 = 16;
+const GEMM_LEAF_SMEM_BYTES: u32 = 2 * GEMM_LEAF_TILE * GEMM_LEAF_TILE * 2;
+const FLAG_ACCUMULATE_INPLACE: u32 = 1 << 0;
+const FLAG_TRANSPOSE_A: u32 = 1 << 1;
+const FLAG_TRANSPOSE_B: u32 = 1 << 2;
+const FLAG_ACCUMULATE_BF16_ROUNDED: u32 = 1 << 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C, align(16))]
+struct GemmLeafMeta {
+    m: u64,
+    n: u64,
+    k: u64,
+    lda: u64,
+    ldb: u64,
+    ldc: u64,
+    flags: u32,
+    _pad: [u32; 3],
+}
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, decode_buffer_contracts,
     decode_param_bindings,
 };
 use crate::xla_struct_size;
 
-// Compile-time constant parity assertions pinning `ffi_abi` to `rime_ptx::leaf`, `xla_c_api`,
+// Compile-time constant parity assertions pinning `ffi_abi` to `rime_ptx::codegen::abi`, `xla_c_api`,
 // and `bundle`.
 const _: () = {
-    assert!(ffi_abi::cuda_max_grid_x() == rime_ptx::leaf::CUDA_MAX_GRID_X);
-    assert!(ffi_abi::cuda_max_grid_y() == rime_ptx::leaf::CUDA_MAX_GRID_Y);
-    assert!(ffi_abi::cuda_max_grid_z() == rime_ptx::leaf::CUDA_MAX_GRID_Z);
+    assert!(ffi_abi::cuda_max_grid_x() == CUDA_MAX_GRID_X);
+    assert!(ffi_abi::cuda_max_grid_y() == CUDA_MAX_GRID_Y);
+    assert!(ffi_abi::cuda_max_grid_z() == CUDA_MAX_GRID_Z);
     assert!(ffi_abi::flag_accumulate_inplace() == FLAG_ACCUMULATE_INPLACE);
     assert!(ffi_abi::flag_transpose_a() == FLAG_TRANSPOSE_A);
     assert!(ffi_abi::flag_transpose_b() == FLAG_TRANSPOSE_B);
@@ -1608,7 +1624,6 @@ mod tests {
     use super::*;
     use crate::bundle::tests::minimal_elf_cubin_for_symbol;
     use rime_facts::TargetSm;
-    use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
         let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
@@ -1776,7 +1791,7 @@ mod tests {
     #[test]
     fn launch_dims_validate_cuda_grid_limits_and_allow_grid_stride_skinny_matrices() {
         // Skinny M = 1_048_561, N = 1, K = 1 maps to legal grid [1, 65_535, 1] and passes FFI check.
-        let skinny_grid = rime_ptx::leaf::gemm_leaf_grid_dims(1_048_561, 1);
+        let skinny_grid = [1, CUDA_MAX_GRID_Y, 1];
         assert_eq!(skinny_grid, [1, CUDA_MAX_GRID_Y, 1]);
         let skinny_state = sample_site_state(skinny_grid, 0);
         let dims = validate_launch_dims(&skinny_state.desc).expect("legal skinny grid");
@@ -1878,11 +1893,7 @@ mod tests {
             rank: 1,
             dims: dims_ok.as_mut_ptr(),
         };
-        let contract = BufferContract {
-            dtype: BufferDType::Bf16,
-            rank: 1,
-            dims: [256, 0, 0, 0],
-        };
+        let contract = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0, 0] };
         assert!(unsafe { validate_xla_buffer_against_contract(&buf_bf16, &contract, "arg", 1) }.is_ok());
 
         // FP32 weight passed where BF16 is contracted MUST fail.
@@ -1902,7 +1913,7 @@ mod tests {
         let full_buf = BufferContract {
             dtype: BufferDType::Bf16,
             rank: 2,
-            dims: [128, 64, 0, 0],
+            dims: [128, 64, 0, 0, 0],
         };
         let wire = encode_buffer_contracts(&[full_buf], &[full_buf]).unwrap();
         let (dec_a, dec_r) = decode_buffer_contracts(&wire).unwrap();
@@ -1935,8 +1946,8 @@ mod tests {
         let abi_bytes = rime_ptx::codegen::abi::encode_formal_abi(&red_gen.formal_abi).unwrap();
         let abi = decode_formal_abi(&abi_bytes).unwrap();
         assert_eq!(abi, red_gen.formal_abi);
-        let x_c = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [32, 256, 0, 0] };
-        let w_c = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0] };
+        let x_c = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [32, 256, 0, 0, 0] };
+        let w_c = BufferContract { dtype: BufferDType::Bf16, rank: 1, dims: [256, 0, 0, 0, 0] };
         let good_bindings = [
             KernelParamBinding::DeviceArg(0),
             KernelParamBinding::DeviceRet(0),
@@ -1980,7 +1991,7 @@ mod tests {
             &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_f32], &[x_c],
             [32, 1, 1], [256, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
         ).is_err());
-        let w_short = BufferContract { dims: [128, 0, 0, 0], ..w_c };
+        let w_short = BufferContract { dims: [128, 0, 0, 0, 0], ..w_c };
         assert!(validate_stage4_launch_against_abi(
             &abi, &good_bindings, TargetSm::Sm100a, &[x_c, w_short], &[x_c],
             [32, 1, 1], [256, 1, 1], [1, 1, 1], red_gen.smem_bytes, Some(&[]),
@@ -2009,9 +2020,9 @@ mod tests {
             swizzle: rime_ptx::codegen::ir::SwizzleMode::B32,
         };
         let fp4_gen = rime_ptx::codegen::gemm::emit_gemm_ptx(&fp4_spec).unwrap();
-        let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0] };
-        let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0] };
-        let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0] };
+        let a_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [128, 64, 0, 0, 0] };
+        let b_packed = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [64, 64, 0, 0, 0] };
+        let c_out = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [128, 64, 0, 0, 0] };
         let tma_a_buggy = derive_tma_2d_plan(128, 32, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         let tma_b_buggy = derive_tma_2d_plan(64, 32, true, 64, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
         let buggy_bindings = [
@@ -2044,15 +2055,15 @@ mod tests {
         ).is_ok());
         // Native F4E2M1Fn[128, 128] (1 logical elem/entry) matches the same 64 B stride TMA;
         // native F4E2M1Fn[128, 64] does NOT match 128 logical K and MUST be rejected.
-        let a_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 128, 0, 0] };
-        let b_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 128, 0, 0] };
+        let a_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 128, 0, 0, 0] };
+        let b_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 128, 0, 0, 0] };
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
             &[a_native_ok, b_native_ok], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_ok());
-        let a_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 64, 0, 0] };
-        let b_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 64, 0, 0] };
+        let a_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 64, 0, 0, 0] };
+        let b_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 64, 0, 0, 0] };
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
             &[a_native_short, b_native_short], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
@@ -2439,13 +2450,13 @@ mod tests {
             arg_specs: vec![FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(1),
-                dims: [d_any, d_any, d_any, d_any],
+                dims: [d_any, d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             }],
             ret_specs: vec![FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(1),
-                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any],
+                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             }],
             allowed_aliases: Vec::new(),
@@ -2500,8 +2511,8 @@ mod tests {
         ])
         .unwrap();
         let contracts_bytes = encode_buffer_contracts(
-            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
-            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0, 0] }],
+            &[BufferContract { dtype: BufferDType::F32, rank: 1, dims: [16, 0, 0, 0, 0] }],
         )
         .unwrap();
 
