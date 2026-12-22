@@ -455,102 +455,6 @@ fn emit_recurrence_step_core(
         body.push(format!("mul.wide.u32 %rd_v_off, %r_bh, {};", dv * elem_bytes));
         body.push("add.u64 %rd_vrow, %rd_v, %rd_v_off;".into());
         body.push("add.u64 %rd_orow, %rd_out, %rd_v_off;".into());
-        if spec.has_active {
-            // Uniform per-CTA activity guard: inactive rows zero output and preserve state
-            // with zero global state traffic when `p_state_in == p_state_out` (donated in-place).
-            body.push("cvt.u64.u32 %rd_off, %r_b;".into());
-            body.push("add.u64 %rd_ptr, %rd_active, %rd_off;".into());
-            body.push("ld.global.u8 %r_act, [%rd_ptr];".into());
-            body.push("setp.eq.u32 %p_inact, %r_act, 0;".into());
-            body.push("@!%p_inact bra L_ACTIVE_ROW;".into());
-            if vec4 {
-                body.push("shl.b32 %r_j, %r_tid, 2;".into());
-                match spec.io_dtype {
-                    ReductionIoDType::F32 => {
-                        body.push("mov.f32 %f_y0, 0f00000000;".into());
-                    }
-                    ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                        body.push("mov.b32 %r_pk0, 0;".into());
-                    }
-                }
-                body.push("L_INACT_OUT:".into());
-                body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
-                body.push("@%p_done bra L_INACT_ST;".into());
-                match spec.io_dtype {
-                    ReductionIoDType::F32 => {
-                        body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
-                        body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                        body.push("st.global.v4.f32 [%rd_ptr], {%f_y0, %f_y0, %f_y0, %f_y0};".into());
-                    }
-                    ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                        body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
-                        body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                        body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk0};".into());
-                    }
-                }
-                body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
-                body.push("bra L_INACT_OUT;".into());
-            } else {
-                body.push("mov.u32 %r_j, %r_tid;".into());
-                body.push("mov.f32 %f_y, 0f00000000;".into());
-                body.push("L_INACT_OUT:".into());
-                body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
-                body.push("@%p_done bra L_INACT_ST;".into());
-                body.push(format!("mul.wide.u32 %rd_off, %r_j, {elem_bytes};"));
-                body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y", spec.io_dtype);
-                body.push(format!("add.u32 %r_j, %r_j, {threads};"));
-                body.push("bra L_INACT_OUT;".into());
-            }
-            body.push("L_INACT_ST:".into());
-            if req.has_state_out {
-                let total_state_elems = dk * dv;
-                if req.has_state_in {
-                    body.push("setp.eq.u64 %p_alias, %rd_sin, %rd_sout;".into());
-                    body.push("@%p_alias bra L_EXIT;".into());
-                }
-                if vec4 {
-                    if !req.has_state_in {
-                        body.push("mov.f32 %f_h0, 0f00000000;".into());
-                    }
-                    body.push("shl.b32 %r_cp, %r_tid, 2;".into());
-                    body.push("L_INACT_CP:".into());
-                    body.push(format!("setp.ge.u32 %p_cdone, %r_cp, {total_state_elems};"));
-                    body.push("@%p_cdone bra L_EXIT;".into());
-                    body.push("mul.wide.u32 %rd_off, %r_cp, 4;".into());
-                    if req.has_state_in {
-                        body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-                        body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
-                        body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-                        body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h1, %f_h2, %f_h3};".into());
-                    } else {
-                        body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-                        body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h0, %f_h0, %f_h0};".into());
-                    }
-                    body.push(format!("add.u32 %r_cp, %r_cp, {};", threads * 4));
-                    body.push("bra L_INACT_CP;".into());
-                } else {
-                    if !req.has_state_in {
-                        body.push("mov.f32 %f_h, 0f00000000;".into());
-                    }
-                    body.push("mov.u32 %r_cp, %r_tid;".into());
-                    body.push("L_INACT_CP:".into());
-                    body.push(format!("setp.ge.u32 %p_cdone, %r_cp, {total_state_elems};"));
-                    body.push("@%p_cdone bra L_EXIT;".into());
-                    body.push("mul.wide.u32 %rd_off, %r_cp, 4;".into());
-                    if req.has_state_in {
-                        body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-                        body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-                    }
-                    body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-                    body.push("st.global.f32 [%rd_ptr], %f_h;".into());
-                    body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
-                    body.push("bra L_INACT_CP;".into());
-                }
-            }
-            body.push("bra L_EXIT;".into());
-            body.push("L_ACTIVE_ROW:".into());
-        }
     }
 
     // Stage Q[bh, 0..dk], K[bh, 0..dk], and decay factors exp2(g[0..dk]) into SMEM.
@@ -637,7 +541,110 @@ fn emit_recurrence_step_core(
         body.push("add.u64 %rd_orow, %rd_out, %rd_v_off;".into());
     }
 
-    let col_done_lbl = if is_pool { "L_BATCH_NEXT" } else { "L_EXIT" };
+    let col_done_lbl = if is_pool {
+        "L_BATCH_NEXT"
+    } else if spec.has_active {
+        "L_STEP_DONE"
+    } else {
+        "L_EXIT"
+    };
+    if !is_pool && spec.has_active {
+        // Placed after the CTA-wide `bar.sync 0` so both optional branches contain only local
+        // memory/ALU ops with self-contained joins (zero cross-region jumps or barrier divergence).
+        body.push("cvt.u64.u32 %rd_off, %r_b;".into());
+        body.push("add.u64 %rd_ptr, %rd_active, %rd_off;".into());
+        body.push("ld.global.u8 %r_act, [%rd_ptr];".into());
+        body.push("setp.eq.u32 %p_inact, %r_act, 0;".into());
+        body.push("@!%p_inact bra L_ACTIVE_ROW;".into());
+        if vec4 {
+            body.push("shl.b32 %r_j, %r_tid, 2;".into());
+            match spec.io_dtype {
+                ReductionIoDType::F32 => {
+                    body.push("mov.f32 %f_y0, 0f00000000;".into());
+                }
+                ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+                    body.push("mov.b32 %r_pk0, 0;".into());
+                }
+            }
+            body.push("L_INACT_OUT:".into());
+            body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
+            body.push("@%p_done bra L_INACT_ST;".into());
+            match spec.io_dtype {
+                ReductionIoDType::F32 => {
+                    body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
+                    body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
+                    body.push("st.global.v4.f32 [%rd_ptr], {%f_y0, %f_y0, %f_y0, %f_y0};".into());
+                }
+                ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+                    body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
+                    body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
+                    body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk0};".into());
+                }
+            }
+            body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
+            body.push("bra L_INACT_OUT;".into());
+        } else {
+            body.push("mov.u32 %r_j, %r_tid;".into());
+            body.push("mov.f32 %f_y, 0f00000000;".into());
+            body.push("L_INACT_OUT:".into());
+            body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
+            body.push("@%p_done bra L_INACT_ST;".into());
+            body.push(format!("mul.wide.u32 %rd_off, %r_j, {elem_bytes};"));
+            body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y", spec.io_dtype);
+            body.push(format!("add.u32 %r_j, %r_j, {threads};"));
+            body.push("bra L_INACT_OUT;".into());
+        }
+        body.push("L_INACT_ST:".into());
+        if req.has_state_out {
+            let total_state_elems = dk * dv;
+            if req.has_state_in {
+                body.push("setp.eq.u64 %p_alias, %rd_sin, %rd_sout;".into());
+                body.push("@%p_alias bra L_INACT_DONE;".into());
+            }
+            if vec4 {
+                if !req.has_state_in {
+                    body.push("mov.f32 %f_h0, 0f00000000;".into());
+                }
+                body.push("shl.b32 %r_cp, %r_tid, 2;".into());
+                body.push("L_INACT_CP:".into());
+                body.push(format!("setp.ge.u32 %p_cdone, %r_cp, {total_state_elems};"));
+                body.push("@%p_cdone bra L_INACT_DONE;".into());
+                body.push("mul.wide.u32 %rd_off, %r_cp, 4;".into());
+                if req.has_state_in {
+                    body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
+                    body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_ptr];".into());
+                    body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
+                    body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h1, %f_h2, %f_h3};".into());
+                } else {
+                    body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
+                    body.push("st.global.v4.f32 [%rd_ptr], {%f_h0, %f_h0, %f_h0, %f_h0};".into());
+                }
+                body.push(format!("add.u32 %r_cp, %r_cp, {};", threads * 4));
+                body.push("bra L_INACT_CP;".into());
+            } else {
+                if !req.has_state_in {
+                    body.push("mov.f32 %f_h, 0f00000000;".into());
+                }
+                body.push("mov.u32 %r_cp, %r_tid;".into());
+                body.push("L_INACT_CP:".into());
+                body.push(format!("setp.ge.u32 %p_cdone, %r_cp, {total_state_elems};"));
+                body.push("@%p_cdone bra L_INACT_DONE;".into());
+                body.push("mul.wide.u32 %rd_off, %r_cp, 4;".into());
+                if req.has_state_in {
+                    body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
+                    body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
+                }
+                body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
+                body.push("st.global.f32 [%rd_ptr], %f_h;".into());
+                body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
+                body.push("bra L_INACT_CP;".into());
+            }
+        }
+        body.push("L_INACT_DONE:".into());
+        body.push("L_ACTIVE_ROW:".into());
+        body.push("@%p_inact bra L_STEP_DONE;".into());
+    }
     if vec4 {
         // Coalesced `LDG.E.128` 4-column FP32 state path (`dv % 4 == 0`).
         body.push("shl.b32 %r_j, %r_tid, 2;".into());
@@ -927,6 +934,8 @@ fn emit_recurrence_step_core(
         body.push("bar.sync 0;".into());
         body.push("add.u32 %r_b, %r_b, 1;".into());
         body.push("bra L_BATCH_LOOP;".into());
+    } else if spec.has_active {
+        body.push("L_STEP_DONE:".into());
     }
 
     body.push("L_EXIT:".into());

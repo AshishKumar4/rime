@@ -1391,31 +1391,63 @@ fn build_blackwell_tcgen05_attn_kernel(
         // `.sync.aligned` TMEM IO warp-convergently, predicating SMEM `P` writes on `%p_active_warp`.
         "mov.f32 %f_row_max, 0fFF800000;".into(),
     ]);
-    // Pass 1: load each 8-column TMEM S chunk, scale/softcap/mask, reduce rowmax, write back to TMEM S.
-    for chunk in 0..s_col_chunks {
-        let col_base = chunk * 8;
-        body.extend([
-            format!("add.u32 %r_tmem_col, %r_tmem_row, {col_base};"),
-            "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
-            "tcgen05.wait::ld.sync.aligned;".into(),
-        ]);
-        for c in 0..8u32 {
-            let col_idx = col_base + c;
-            body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale;"));
+    let keep_s_in_regs = spec.block_kv <= 64;
+    let s_reg_count = if keep_s_in_regs { spec.block_kv } else { 8 };
+    // Pass 1: load TMEM S, scale/softcap/mask, reduce rowmax. When `block_kv <= 64`, keep all
+    // scaled/masked scores in `%f_s0..%f_s{block_kv-1}` to eliminate both the TMEM S write-back
+    // and the second TMEM S load pass.
+    if keep_s_in_regs {
+        for chunk in 0..s_col_chunks {
+            let col_base = chunk * 8;
+            let regs = (0..8u32)
+                .map(|c| format!("%f_s{}", col_base + c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_row, {col_base};"),
+                format!("tcgen05.ld.sync.aligned.32x32b.x8.b32 {{{regs}}}, [%r_tmem_col];"),
+            ]);
+        }
+        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        for col_idx in 0..spec.block_kv {
+            let sr = format!("%f_s{col_idx}");
+            body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
             if spec.softcap {
-                body.push(format!("div.approx.f32 %f_tmp, %f_s{c}, %f_cap;"));
+                body.push(format!("div.approx.f32 %f_tmp, {sr}, %f_cap;"));
                 body.push("tanh.approx.f32 %f_tmp, %f_tmp;".into());
-                body.push(format!("mul.f32 %f_s{c}, %f_tmp, %f_cap;"));
+                body.push(format!("mul.f32 {sr}, %f_tmp, %f_cap;"));
             }
             body.push(format!("add.u32 %r_kv_tok, %r_kv, {col_idx};"));
             emit_score_mask_pred(&mut body, spec, "%r_q_tok", "%r_kv_tok");
-            body.push(format!("selp.f32 %f_s{c}, %f_s{c}, 0fFF800000, %p_mask;"));
-            body.push(format!("max.f32 %f_row_max, %f_row_max, %f_s{c};"));
+            body.push(format!("selp.f32 {sr}, {sr}, 0fFF800000, %p_mask;"));
+            body.push(format!("max.f32 %f_row_max, %f_row_max, {sr};"));
         }
-        body.extend([
-            "tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tmem_col], {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7};".into(),
-            "tcgen05.wait::st.sync.aligned;".into(),
-        ]);
+    } else {
+        for chunk in 0..s_col_chunks {
+            let col_base = chunk * 8;
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_row, {col_base};"),
+                "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
+                "tcgen05.wait::ld.sync.aligned;".into(),
+            ]);
+            for c in 0..8u32 {
+                let col_idx = col_base + c;
+                body.push(format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale;"));
+                if spec.softcap {
+                    body.push(format!("div.approx.f32 %f_tmp, %f_s{c}, %f_cap;"));
+                    body.push("tanh.approx.f32 %f_tmp, %f_tmp;".into());
+                    body.push(format!("mul.f32 %f_s{c}, %f_tmp, %f_cap;"));
+                }
+                body.push(format!("add.u32 %r_kv_tok, %r_kv, {col_idx};"));
+                emit_score_mask_pred(&mut body, spec, "%r_q_tok", "%r_kv_tok");
+                body.push(format!("selp.f32 %f_s{c}, %f_s{c}, 0fFF800000, %p_mask;"));
+                body.push(format!("max.f32 %f_row_max, %f_row_max, %f_s{c};"));
+            }
+            body.extend([
+                "tcgen05.st.sync.aligned.32x32b.x8.b32 [%r_tmem_col], {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7};".into(),
+                "tcgen05.wait::st.sync.aligned;".into(),
+            ]);
+        }
     }
     body.extend([
         "max.f32 %f_m_new, %f_m, %f_row_max;".into(),
@@ -1423,11 +1455,20 @@ fn build_blackwell_tcgen05_attn_kernel(
         "sub.f32 %f_alpha, %f_m, %f_m_new;".into(),
         "selp.f32 %f_alpha, 0f00000000, %f_alpha, %p_all_masked;".into(),
         "ex2.approx.f32 %f_alpha, %f_alpha;".into(),
-        "mov.f32 %f_m, %f_m_new;".into(),
     ]);
     if repeats {
-        // Rescale ALL TMEM O accumulator columns (`0..head_dim`) on this warp's TMEM row.
+        body.extend([
+            "setp.ne.f32 %p_rescale, %f_m_new, %f_m;".into(),
+            "vote.sync.ballot.b32 %r_ballot, %p_rescale, 0xffffffff;".into(),
+            "setp.eq.u32 %p_skip_o, %r_ballot, 0;".into(),
+        ]);
+    }
+    body.push("mov.f32 %f_m, %f_m_new;".into());
+    if repeats {
+        // Rescale ALL TMEM O accumulator columns (`0..head_dim`) on this warp's TMEM row;
+        // warp-convergently skip TMEM IO whenever every lane's running max is unchanged (`alpha == 1`).
         body.push("@%p_first_kv bra L_BW_SKIP_O_RESCALE;".into());
+        body.push("@%p_skip_o bra L_BW_SKIP_O_RESCALE;".into());
     }
     for chunk in (0..o_col_chunks).filter(|_| repeats) {
         let col_off = chunk * 8;
@@ -1453,16 +1494,20 @@ fn build_blackwell_tcgen05_attn_kernel(
     for chunk in 0..s_col_chunks {
         let col_base = chunk * 8;
         let col_byte = chunk * chunk8_bytes;
-        body.extend([
-            format!("add.u32 %r_tmem_col, %r_tmem_row, {col_base};"),
-            "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
-            "tcgen05.wait::ld.sync.aligned;".into(),
-        ]);
+        let s_base = if keep_s_in_regs { col_base } else { 0 };
+        if !keep_s_in_regs {
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_row, {col_base};"),
+                "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_s0, %f_s1, %f_s2, %f_s3, %f_s4, %f_s5, %f_s6, %f_s7}, [%r_tmem_col];".into(),
+                "tcgen05.wait::ld.sync.aligned;".into(),
+            ]);
+        }
         for c in 0..8u32 {
-            body.push(format!("sub.f32 %f_s{c}, %f_s{c}, %f_m;"));
-            body.push(format!("selp.f32 %f_s{c}, 0fFF800000, %f_s{c}, %p_all_masked;"));
-            body.push(format!("ex2.approx.f32 %f_s{c}, %f_s{c};"));
-            body.push(format!("add.f32 %f_row_sum, %f_row_sum, %f_s{c};"));
+            let sr = format!("%f_s{}", s_base + c);
+            body.push(format!("sub.f32 {sr}, {sr}, %f_m;"));
+            body.push(format!("selp.f32 {sr}, 0fFF800000, {sr}, %p_all_masked;"));
+            body.push(format!("ex2.approx.f32 {sr}, {sr};"));
+            body.push(format!("add.f32 %f_row_sum, %f_row_sum, {sr};"));
         }
         match spec.dtype {
             MmaDType::Bf16 | MmaDType::F16 => {
@@ -1486,10 +1531,10 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%r_swz",
                 );
                 body.extend([
-                    format!("{pack_op} %r_p0, %f_s1, %f_s0;"),
-                    format!("{pack_op} %r_p1, %f_s3, %f_s2;"),
-                    format!("{pack_op} %r_p2, %f_s5, %f_s4;"),
-                    format!("{pack_op} %r_p3, %f_s7, %f_s6;"),
+                    format!("{pack_op} %r_p0, %f_s{}, %f_s{};", s_base + 1, s_base),
+                    format!("{pack_op} %r_p1, %f_s{}, %f_s{};", s_base + 3, s_base + 2),
+                    format!("{pack_op} %r_p2, %f_s{}, %f_s{};", s_base + 5, s_base + 4),
+                    format!("{pack_op} %r_p3, %f_s{}, %f_s{};", s_base + 7, s_base + 6),
                     "@%p_active_warp st.shared.v4.b32 [%r_p_off], {%r_p0, %r_p1, %r_p2, %r_p3};".into(),
                 ]);
             }
@@ -1514,16 +1559,16 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%r_swz",
                 );
                 body.extend([
-                    format!("{fp8_op} %h_p0, %f_s1, %f_s0;"),
-                    format!("{fp8_op} %h_p1, %f_s3, %f_s2;"),
-                    format!("{fp8_op} %h_p2, %f_s5, %f_s4;"),
-                    format!("{fp8_op} %h_p3, %f_s7, %f_s6;"),
+                    format!("{fp8_op} %h_p0, %f_s{}, %f_s{};", s_base + 1, s_base),
+                    format!("{fp8_op} %h_p1, %f_s{}, %f_s{};", s_base + 3, s_base + 2),
+                    format!("{fp8_op} %h_p2, %f_s{}, %f_s{};", s_base + 5, s_base + 4),
+                    format!("{fp8_op} %h_p3, %f_s{}, %f_s{};", s_base + 7, s_base + 6),
                     "@%p_active_warp st.shared.v4.b16 [%r_p_off], {%h_p0, %h_p1, %h_p2, %h_p3};".into(),
                 ]);
             }
             MmaDType::Tf32 => {
                 for half in 0..2u32 {
-                    let s0 = half * 4;
+                    let s0 = s_base + half * 4;
                     emit_smem_ld_addr(
                         &mut body,
                         "%r_p_off",
@@ -1770,6 +1815,8 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%p_loads",
                     "%p_multiplies",
                     "%p_pv_acc0",
+                    "%p_rescale",
+                    "%p_skip_o",
                 ],
             ),
             PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]),
@@ -1785,6 +1832,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%r_tmem_o",
                     "%r_idesc_qk",
                     "%r_idesc_pv",
+                    "%r_ballot",
                 ],
             ),
             PtxRegDecl::named(
@@ -1855,7 +1903,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "%rd_peer_bar",
                 ],
             ),
-            PtxRegDecl::bank(PtxType::F32, "%f_s", 8),
+            PtxRegDecl::bank(PtxType::F32, "%f_s", s_reg_count),
             PtxRegDecl::bank(PtxType::F32, "%f_o", 8),
             PtxRegDecl::named(
                 PtxType::F32,

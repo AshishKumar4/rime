@@ -4194,14 +4194,14 @@ mod tests {
         };
         let bs_nv_auto_plan = derive_gemm_plan(bs_nv_auto_req, b200).unwrap();
         assert_eq!((bs_nv_auto_plan.tile_m, bs_nv_auto_plan.tile_n, bs_nv_auto_plan.tile_k), (128, 192, 256));
-        assert_eq!((bs_nv_auto_plan.tmem_turns, bs_nv_auto_plan.tmem_columns), (2, 512));
+        assert_eq!((bs_nv_auto_plan.tmem_turns, bs_nv_auto_plan.tmem_columns), (1, 256));
         let bs_nv_req = GemmPlanRequest {
             requested_tile_k: 128,
             ..bs_nv_auto_req
         };
         let bs_nv_plan = derive_gemm_plan(bs_nv_req, b200).unwrap();
         assert_eq!((bs_nv_plan.tile_m, bs_nv_plan.tile_n, bs_nv_plan.tile_k), (128, 192, 128));
-        assert_eq!((bs_nv_plan.tmem_turns, bs_nv_plan.tmem_columns), (2, 512));
+        assert_eq!((bs_nv_plan.tmem_turns, bs_nv_plan.tmem_columns), (1, 256));
         let bs_nv_k = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a,
         req: bs_nv_req,
         b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })

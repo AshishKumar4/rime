@@ -588,8 +588,9 @@ impl<'a> Program<'a> {
     }
 
     /// Whether lanes may differ in taking the forward branch at `pc`: only where nothing up to its
-    /// join synchronizes, exits or leaves the region. True where the region loops.
-    fn check_optional(&self, pc: usize) -> Result<bool, String> {
+    /// join synchronizes, exits or leaves the region. True where the region loops. A warp-uniform
+    /// predicate (`vote.sync.ballot.b32` etc.) may additionally skip warp-local TMEM data ops.
+    fn check_optional(&self, pc: usize, warp_uniform: bool) -> Result<bool, String> {
         let join = self.ops[pc].target;
         if join <= pc {
             return Err("a backward branch".into());
@@ -600,6 +601,13 @@ impl<'a> Program<'a> {
                 PtxInst::Bra { .. } => {
                     loops |= op.target <= at;
                     op.target > pc && op.target <= join
+                }
+                PtxInst::Tcgen05Ld { .. }
+                | PtxInst::Tcgen05St { .. }
+                | PtxInst::Tcgen05Wait { .. }
+                    if warp_uniform =>
+                {
+                    true
                 }
                 inst => inst.is_local(),
             };
@@ -778,6 +786,8 @@ struct Warp {
     /// The first global store since the last load from tensor memory; `None` before any store.
     drained: Option<Drained>,
     store_runs: [LaneRun; LANES],
+    /// Registers proved warp-uniform (identical runtime value across all 32 lanes, e.g. `vote.sync.ballot`).
+    uniform: Vec<bool>,
 }
 
 /// Products of one warp that one `tcgen05.commit` will cover.
@@ -852,6 +862,7 @@ impl Warp {
             fills: BTreeMap::new(),
             drained: None,
             store_runs: std::array::from_fn(|_| LaneRun::default()),
+            uniform: vec![false; n_regs],
         }
     }
 
@@ -871,6 +882,7 @@ impl Warp {
     }
 
     fn set(&mut self, reg: u32, lane: usize, val: Val) {
+        self.uniform[reg as usize] = false;
         let slot = &mut self.regs[reg as usize];
         match slot {
             Lanes::Same(old) if *old == val => {}
@@ -887,6 +899,7 @@ impl Warp {
     fn fill(&mut self, reg: u32, mask: u32, val: Val) {
         if mask == ALL_LANES {
             self.regs[reg as usize] = Lanes::Same(val);
+            self.uniform[reg as usize] = val.is_known();
         } else {
             for lane in lanes(mask) {
                 self.set(reg, lane, val);
@@ -899,6 +912,7 @@ impl Warp {
         if let Lanes::Each(vals) = &self.regs[reg as usize]
             && vals.iter().all(|val| *val == vals[0])
         {
+            self.uniform[reg as usize] = vals[0].is_known();
             self.regs[reg as usize] = Lanes::Same(vals[0]);
         }
     }
@@ -1431,9 +1445,11 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let op = &program.ops[pc];
         let decides = |what: String| format!("{} decides {what}", program.origin(origin));
+        let warp_uniform = mask == ALL_LANES
+            && op.guard.as_ref().is_some_and(|g| self.ctas[c].warps[w].uniform[g.pred as usize]);
         let (region, next, loops) = match &op.inst {
             PtxInst::Bra { .. } => {
-                let loops = program.check_optional(pc).map_err(decides)?;
+                let loops = program.check_optional(pc, warp_uniform).map_err(decides)?;
                 (pc + 1..op.target, op.target, loops)
             }
             inst if inst.is_local() => (pc..pc + 1, pc + 1, false),
@@ -1492,6 +1508,14 @@ impl<'a> Machine<'a> {
             }
             PtxInst::Store { .. } | PtxInst::RedGlobalAddF32 { .. } => {
                 self.coverage.conditional_store = true;
+            }
+            PtxInst::Tcgen05Ld { .. }
+            | PtxInst::Tcgen05St { .. }
+            | PtxInst::Tcgen05Wait { .. }
+                if mask == ALL_LANES =>
+            {
+                self.coverage.executed[pc] = true;
+                self.exec_warp(c, w, pc)?;
             }
             _ => {}
         }
@@ -1582,6 +1606,14 @@ impl<'a> Machine<'a> {
     fn is_same(&self, c: usize, w: usize, operand: &Operand<u32>) -> bool {
         match operand {
             Operand::Reg(reg) => self.ctas[c].warps[w].same(*reg).is_some(),
+            Operand::Special(reg) => !matches!(reg, SpecialReg::Tid(_) | SpecialReg::LaneId),
+            Operand::Imm(_) | Operand::Symbol(_) => true,
+        }
+    }
+
+    fn is_uniform(&self, c: usize, w: usize, operand: &Operand<u32>) -> bool {
+        match operand {
+            Operand::Reg(reg) => self.ctas[c].warps[w].uniform[*reg as usize],
             Operand::Special(reg) => !matches!(reg, SpecialReg::Tid(_) | SpecialReg::LaneId),
             Operand::Imm(_) | Operand::Symbol(_) => true,
         }
@@ -2489,7 +2521,12 @@ impl<'a> Machine<'a> {
                         *val = self.operand(c, w, lane, src)?;
                     }
                     let out = eval_val(*op, vals, srcs.len(), pc);
+                    let uniform =
+                        mask == ALL_LANES && srcs.iter().all(|src| self.is_uniform(c, w, src));
                     self.ctas[c].warps[w].fill(*dst, mask, out);
+                    if uniform {
+                        self.ctas[c].warps[w].uniform[*dst as usize] = true;
+                    }
                     return Ok(Next::Advance);
                 }
                 let mut out = [Val::known(0); LANES];
@@ -2987,6 +3024,7 @@ impl<'a> Machine<'a> {
                 let warp = &mut self.ctas[c].warps[w];
                 let out = packed((0..LANES).map(|lane| warp.get(*pred, lane)), 1);
                 warp.fill(*dst, ALL_LANES, out);
+                warp.uniform[*dst as usize] = true;
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;

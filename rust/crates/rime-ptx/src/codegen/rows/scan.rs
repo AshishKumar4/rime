@@ -185,6 +185,35 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push(format!("add.u32 %r_widx_base, %r_smem_base, {warp_idx_off};"));
     body.push(format!("add.u32 %r_fr_base, %r_smem_base, {frontier_off};"));
 
+    // Register-resident cache when `cols <= 8 * threads`: reads `in`/`keep` from global ONCE,
+    // computes order-preserving keys once into `%r_ck0..%r_ck7`, and reuses them across all
+    // `top_k` selection rounds and Pass 2 masking with zero global re-reads.
+    const REG_CACHE: u32 = 8;
+    body.push(format!("setp.le.u32 %p_cached, %r_cols, {};", REG_CACHE * threads));
+    body.push("@!%p_cached bra L_CACHE_DONE;".into());
+    for i in 0..REG_CACHE {
+        let base = i * threads;
+        body.push(format!("add.u32 %r_c, %r_tid, {base};"));
+        body.push("setp.lt.u32 %p_cdone, %r_c, %r_cols;".into());
+        body.push(format!("mov.u32 %r_ck{i}, 0;"));
+        if !spec.mask_output {
+            body.push(format!("mov.f32 %f_c{i}, 0fff800000;"));
+        }
+        body.push(format!("@!%p_cdone bra L_CF_{i};"));
+        if spec.has_keep {
+            body.push("cvt.u64.u32 %rd_off, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_off;".into());
+            body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
+            body.push(format!("@!%p_keep bra L_CF_{i};"));
+        }
+        body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb};"));
+        body.push("add.u64 %rd_ptr, %rd_in_row, %rd_off;".into());
+        let val_dst = if spec.mask_output { "%f_v".to_string() } else { format!("%f_c{i}") };
+        emit_scalar_load_to_f32(&mut body, &val_dst, "%rd_ptr", spec.io_dtype);
+        emit_f32_order_key_u32(&mut body, &format!("%r_ck{i}"), &val_dst);
+        body.push(format!("L_CF_{i}:"));
+    }
+    body.push("L_CACHE_DONE:".into());
+
     // Pass 1: O(V*K) exact streaming top-K using deterministic IEEE-754 order-preserving `u32`
     // keys (NaN > +inf > finite > -inf > forbidden(0), -0.0 == +0.0, lowest-index tie break).
     body.push("mov.u32 %r_prev_key, 0xffffffff;".into());
@@ -196,6 +225,32 @@ pub fn emit_top_k_mask_ptx_with_facts(
     body.push("setp.gt.u32 %p_has_prev, %r_k, 0;".into());
     body.push("mov.u32 %r_best_key, 0;".into());
     body.push("mov.u32 %r_best, 0xffffffff;".into());
+    body.push("@!%p_cached bra L_SCAN_G;".into());
+    for i in 0..REG_CACHE {
+        let base = i * threads;
+        body.push(format!("add.u32 %r_c, %r_tid, {base};"));
+        body.push(format!("setp.eq.u32 %p_cdone, %r_ck{i}, 0;"));
+        body.push(format!("@%p_cdone bra L_SC_{i};"));
+        body.push(format!("mov.u32 %r_key, %r_ck{i};"));
+        body.push(format!("@!%p_has_prev bra L_SE_{i};"));
+        body.push("setp.lt.u32 %p_elig, %r_key, %r_prev_key;".into());
+        body.push("setp.eq.u32 %p_eq, %r_key, %r_prev_key;".into());
+        body.push("setp.gt.u32 %p_lti, %r_c, %r_prev_idx;".into());
+        body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
+        body.push("or.pred %p_elig, %p_elig, %p_eq;".into());
+        body.push(format!("@!%p_elig bra L_SC_{i};"));
+        body.push(format!("L_SE_{i}:"));
+        body.push("setp.gt.u32 %p_gt, %r_key, %r_best_key;".into());
+        body.push("setp.eq.u32 %p_eq, %r_key, %r_best_key;".into());
+        body.push("setp.lt.u32 %p_lti, %r_c, %r_best;".into());
+        body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
+        body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
+        body.push("selp.u32 %r_best_key, %r_key, %r_best_key, %p_gt;".into());
+        body.push("selp.u32 %r_best, %r_c, %r_best, %p_gt;".into());
+        body.push(format!("L_SC_{i}:"));
+    }
+    body.push("bra L_SCAN_END;".into());
+    body.push("L_SCAN_G:".into());
     body.push("mov.u32 %r_c, %r_tid;".into());
     body.push("L_SCAN:".into());
     body.push("setp.ge.u32 %p_cdone, %r_c, %r_cols;".into());
@@ -289,6 +344,38 @@ pub fn emit_top_k_mask_ptx_with_facts(
 
     // Pass 2: O(V) exact total-order mask using the K-th winner `(prev_key, prev_idx)`.
     body.push("L_K_DONE:".into());
+    body.push("@!%p_cached bra L_MASK_G;".into());
+    for i in 0..REG_CACHE {
+        let base = i * threads;
+        body.push(format!("add.u32 %r_c, %r_tid, {base};"));
+        body.push("setp.lt.u32 %p_cdone, %r_c, %r_cols;".into());
+        body.push(format!("@!%p_cdone bra L_MC_{i};"));
+        body.push(format!("mov.u32 %r_key, %r_ck{i};"));
+        body.push("setp.gt.u32 %p_gt, %r_key, %r_prev_key;".into());
+        body.push("setp.eq.u32 %p_eq, %r_key, %r_prev_key;".into());
+        body.push("setp.le.u32 %p_lti, %r_c, %r_prev_idx;".into());
+        body.push("and.pred %p_eq, %p_eq, %p_lti;".into());
+        body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
+        body.push("setp.eq.u32 %p_eq, %r_prev_idx, 0xffffffff;".into());
+        body.push("or.pred %p_gt, %p_gt, %p_eq;".into());
+        if spec.has_keep {
+            body.push("setp.ne.u32 %p_keep, %r_key, 0;".into());
+            body.push("and.pred %p_gt, %p_gt, %p_keep;".into());
+        }
+        if spec.mask_output {
+            body.push("selp.u32 %r_mbyte, 1, 0, %p_gt;".into());
+            body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_out_row, %rd_koff;".into());
+            body.push("st.global.u8 [%rd_ptr], %r_mbyte;".into());
+        } else {
+            body.push(format!("selp.f32 %f_out, %f_c{i}, 0fff800000, %p_gt;"));
+            body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb};"));
+            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_off;".into());
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_out", spec.io_dtype);
+        }
+        body.push(format!("L_MC_{i}:"));
+    }
+    body.push("bra L_exit;".into());
+    body.push("L_MASK_G:".into());
     body.push("mov.u32 %r_c, %r_tid;".into());
     body.push("L_MASK:".into());
     body.push("setp.ge.u32 %p_cdone, %r_c, %r_cols;".into());
@@ -334,12 +421,12 @@ pub fn emit_top_k_mask_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_lane0", "%p_t0", "%p_kdone", "%p_has_prev", "%p_cdone", "%p_elig",
-                "%p_gt", "%p_eq", "%p_lti", "%p_ok_nan", "%p_ok_sign", "%p_keep",
+                "%p_gt", "%p_eq", "%p_lti", "%p_ok_nan", "%p_ok_sign", "%p_keep", "%p_cached",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
@@ -354,6 +441,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
                 "%r_saddr", "%r_cvt", "%r_ok_pos", "%r_ok_neg", "%r_kv", "%r_mbyte",
             ],
         ),
+        PtxRegDecl::bank(PtxType::U32, "%r_ck", REG_CACHE),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -364,6 +452,9 @@ pub fn emit_top_k_mask_ptx_with_facts(
         ),
         PtxRegDecl::named(PtxType::F32, &["%f_v", "%f_out", "%f_ok_c"]),
     ];
+    if !spec.mask_output {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_c", REG_CACHE));
+    }
 
     finalize_row_kernel(
         Emitter::TopKMask,
