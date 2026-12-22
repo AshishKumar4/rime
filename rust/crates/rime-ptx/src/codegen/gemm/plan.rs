@@ -1859,17 +1859,18 @@ fn derive_plan_splits_and_ctas(
 
 /// Whether a Blackwell `tcgen05` kernel uses the 256-thread 3-role warp-specialized
 /// `RingPipeline` (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA + `tcgen05.cp`,
-/// `warps 6..7` gathered-A / block-scale stager or idle).
+/// `warps 6..7` gathered-A / coalesced-transpose / block-scale stager or idle).
 pub const fn uses_blackwell_warp_spec(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     uses_tma: bool,
 ) -> bool {
     matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && uses_tma
-        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
-        && !req.uses_clc
-        && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+        && ((uses_tma
+            && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+            && !req.uses_clc
+            && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128))
+            || matches!(req.kind, GemmKernelKind::GroupedTgmm))
 }
 
 /// Number of `tcgen05.cp.32x128b.warpx4` scale subtile slots staged per K-step on Blackwell
@@ -2034,6 +2035,18 @@ fn plan_gemm_for_tma(
 
     let extra_stage_bytes =
         block_scale_smem_bytes_per_stage(req, exec_family, uses_tma, tile_n, tile_k);
+    // Synchronous non-TMA Hopper / `mma.sync` `tgmm` stages via register-mediated `ld.global` +
+    // `st.shared` transpose (no async DMA overlap); allocate 1 stage when unrequested so zero
+    // unused SMEM stages sit idle.
+    let eff_requested_stages = if is_tgmm
+        && !uses_tma
+        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && req.requested_stages == 0
+    {
+        1
+    } else {
+        req.requested_stages
+    };
     let (stages, stage_stride_bytes, stage_smem_bytes) = derive_gemm_stage_budget_with_extra(
         req.dtype,
         tile_m,
@@ -2043,7 +2056,7 @@ fn plan_gemm_for_tma(
         has_step_scales,
         extra_stage_bytes,
         facts.max_smem_bytes,
-        req.requested_stages,
+        eff_requested_stages,
     )?;
     let lce_scratch = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
     if lce_scratch > facts.max_smem_bytes {

@@ -2945,7 +2945,7 @@ impl<'a> Machine<'a> {
     fn copy_scales(
         &mut self,
         place: (usize, usize, usize),
-        group: u8,
+        group: u32,
         dst: &Addr<u32>,
         src: u32,
     ) -> Step<()> {

@@ -922,6 +922,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     a_bytes: u32,
     threads: u32,
     cta_group: u32,
+    emit_sync: bool,
     sbase: &str,
     t_reg: &str,
     gstart_reg: &str,
@@ -1029,12 +1030,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         body.push(format!("L_KME_{tag}_{pfx}:"));
     }
 
-    body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("bar.sync 0;".into());
+    if emit_sync {
+        body.push("fence.proxy.async.shared::cta;".into());
+        if cta_group == 2 {
+            body.push("barrier.cluster.arrive.release.aligned;".into());
+            body.push("barrier.cluster.wait.acquire.aligned;".into());
+        } else {
+            body.push("bar.sync 0;".into());
+        }
     }
     body.push(format!("L_KMASK_DONE_{tag}:"));
 }
