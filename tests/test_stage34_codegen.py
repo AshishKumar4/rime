@@ -938,13 +938,18 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     ]
     clc_args = [{"dtype": "bf16", "dims": [512, 256]}, {"dtype": "bf16", "dims": [256, 256]}]
     clc_rets = [{"dtype": "bf16", "dims": [512, 128]}]
+    clc_grid = (
+        ((256 + plan_clc["tile_n"] - 1) // plan_clc["tile_n"]) * clc_cta_div,
+        (512 + plan_clc["tile_m"] - 1) // plan_clc["tile_m"],
+        1,
+    )
     rime.codegen_validate_stage4_launch(
         clc_k["abi_spec"],
         clc_bindings,
         "sm_103a",
         clc_args,
         clc_rets,
-        (2, 4, 1),
+        clc_grid,
         clc_k["required_block"],
         clc_k["required_cluster"],
         clc_k["smem_bytes"],
