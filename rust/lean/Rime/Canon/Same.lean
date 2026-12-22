@@ -116,6 +116,14 @@ open Classical in
 noncomputable def Transcript.kid (T : Transcript) (g : cert.GraphView) (c : ℕ) : DocKid :=
   if ReachesCycle g c then .back (T.ord c) else .hash (digestBytes (T.hash c))
 
+open Classical in
+theorem Transcript.kid_back (T : Transcript) {g : cert.GraphView} {c : ℕ} (h : ReachesCycle g c) :
+    T.kid g c = .back (T.ord c) := if_pos' h
+
+open Classical in
+theorem Transcript.kid_hash (T : Transcript) {g : cert.GraphView} {c : ℕ} (h : ¬ ReachesCycle g c) :
+    T.kid g c = .hash (digestBytes (T.hash c)) := if_neg' h
+
 /-- The document's entry for node `v`. -/
 noncomputable def Transcript.entry (T : Transcript) (g : cert.GraphView) (v : ℕ) : DocNode :=
   ⟨T.ord v, (g.kinds.val[v]!).val, payloadOf g v, (T.children v).map (T.kid g)⟩
@@ -353,7 +361,8 @@ theorem NoCollision.stream {T T' : Transcript} {g g' : cert.GraphView}
   obtain ⟨w', hw', hs'⟩ := hd'
   have hww := hn w.hasher w'.hasher (by rw [← hs] at hS; exact hS) (by rw [← hs'] at hS'; exact hS')
     (hw.symm.trans hw')
-  rw [← hs, ← hs', stream, stream, hww]
+  rw [← hs, ← hs']
+  exact congrArg (fun h : List Std.U8 => h.map (·.val)) hww
 
 theorem domain_bound {d : Slice Std.U8} {n : ℕ} (h : d.length = n) (hn : n < 256 ^ 8) :
     (d.val.map (·.val)).length < 256 ^ 8 := by
@@ -437,8 +446,8 @@ theorem document_ok {T : Transcript} {g : cert.GraphView} {roots : Slice Std.Usi
     · obtain ⟨c, hcm, rfl⟩ := List.mem_map.mp hk
       have hcr := (h.kid hr ((h.children v hr).1.subset hcm)).1
       by_cases hcc : ReachesCycle g c
-      · rw [Transcript.kid, if_pos' hcc]; exact ord_bound h hcr hcc
-      · rw [Transcript.kid, if_neg' hcc]; exact digestBytes_length _
+      · rw [T.kid_back hcc]; exact ord_bound h hcr hcc
+      · rw [T.kid_hash hcc]; exact digestBytes_length _
 
 /-- Equal digests of two canonicalizations are of roots of one structure, where no two different
 streams the two hashed have one digest. -/
@@ -512,13 +521,12 @@ theorem same_of_digest {T T' : Transcript} {g g' : cert.GraphView} {roots roots'
           forall₂_of_map_eq hc fun c hcm d hdm hcd => ?_⟩
         have hcr := (h.kid ha ((h.children a ha).1.subset hcm)).1
         have hdr := (h'.kid hb ((h'.children b hb).1.subset hdm)).1
-        rw [Transcript.kid, Transcript.kid] at hcd
         by_cases hcc : ReachesCycle g c <;> by_cases hdc : ReachesCycle g' d
-        · rw [if_pos' hcc, if_pos' hdc] at hcd
+        · rw [T.kid_back hcc, T'.kid_back hdc] at hcd
           exact Or.inr ⟨hcr, hcc, hdr, hdc, DocKid.back.inj hcd⟩
-        · rw [if_pos' hcc, if_neg' hdc] at hcd; exact absurd hcd (by simp)
-        · rw [if_neg' hcc, if_pos' hdc] at hcd; exact absurd hcd (by simp)
-        · rw [if_neg' hcc, if_neg' hdc] at hcd
+        · rw [T.kid_back hcc, T'.kid_hash hdc] at hcd; exact absurd hcd (by simp)
+        · rw [T.kid_hash hcc, T'.kid_back hdc] at hcd; exact absurd hcd (by simp)
+        · rw [T.kid_hash hcc, T'.kid_hash hdc] at hcd
           exact Or.inl ⟨hcr, hcc, hdr, hdc, digestBytes_injective (DocKid.hash.inj hcd)⟩
     · -- one place, one node
       rintro a b a' b' hab hab' hac

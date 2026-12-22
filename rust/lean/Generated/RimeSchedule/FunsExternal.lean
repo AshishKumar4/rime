@@ -35,21 +35,6 @@ def core.option.Option.Insts.CoreCmpPartialEqOption.eq
   | some x, some y => cmpPartialEqInst.eq x y
   | _, _ => ok false
 
-/-- `Option<T> as Try::branch`: `some v` continues with `v`; `none` breaks with `none`. -/
-def core.option.Option.Insts.CoreOpsTry_traitTry.branch
-    {T : Type _} (o : Option T) :
-    Result (core.ops.control_flow.ControlFlow (Option Never) T) :=
-  match o with
-  | some v => ok (.Continue v)
-  | none => ok (.Break none)
-
-/-- `Option<T> as FromResidual<Option<!>>::from_residual`: propagates `none`. -/
-def core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-    (T : Type _) (r : Option Never) : Result (Option T) :=
-  match r with
-  | none => ok none
-  | some n => nomatch n
-
 /-- `String::is_empty`: true iff the string has zero bytes. -/
 def alloc.string.String.is_empty (s : String) : Result Bool :=
   ok s.isEmpty

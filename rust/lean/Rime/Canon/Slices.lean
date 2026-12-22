@@ -87,6 +87,21 @@ theorem cast_usize_u64 (x : Std.Usize) : (UScalar.cast .U64 x).val = x.val := by
   simp only [lift, WP.spec_ok] at this
   exact this
 
+theorem len_u64 {α : Type} (s : Slice α) : (UScalar.cast .U64 (Slice.len s)).val = s.val.length := by
+  rw [cast_usize_u64]; simp [Slice.len]
+
+theorem len_lt {α : Type} {s : Slice α} {i : Std.Usize} :
+    i < Slice.len s ↔ i.val < s.val.length := by
+  rw [UScalar.lt_equiv]; simp [Slice.len]
+
+theorem vec_len_u64 {α : Type} (v : alloc.vec.Vec α) :
+    (UScalar.cast .U64 (alloc.vec.Vec.len v)).val = v.val.length := by
+  rw [cast_usize_u64, alloc.vec.Vec.len_val]
+
+theorem vec_len_lt {α : Type} {v : alloc.vec.Vec α} {i : Std.Usize} :
+    i < alloc.vec.Vec.len v ↔ i.val < v.val.length := by
+  rw [UScalar.lt_equiv, alloc.vec.Vec.len_val]
+
 theorem u32_max_val : (core.num.U32.MAX).val = U32.max := by
   rw [U32.max_eq]
   decide
@@ -137,6 +152,9 @@ theorem EntriesOf.all {α : Type} [Inhabited α] {s t : Slice α} (h : EntriesOf
 /-- A vector's slice view reads its list. -/
 theorem deref_val {α : Type} (v : alloc.vec.Vec α) : (alloc.vec.Vec.deref v).val = v.val := by
   simp only [alloc.vec.Vec.deref, Slice.from_val]
+
+theorem deref_eq_slice {α : Type} (v : alloc.vec.Vec α) : alloc.vec.Vec.deref v = v.slice :=
+  Slice.ext _ _ (deref_val v)
 
 theorem deref_length {α : Type} (v : alloc.vec.Vec α) :
     (alloc.vec.Vec.deref v).length = v.length := by

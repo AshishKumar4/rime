@@ -36,3 +36,18 @@ def alloc.vec.Vec.clear {T : Type} (_A : Type) (_v : alloc.vec.Vec T) : Result (
 /-- `str::as_bytes`: `Str` in Aeneas is already its UTF-8 `Slice Std.U8`. -/
 def core.str.Str.as_bytes (s : Str) : Result (Slice Std.U8) :=
   ok s
+
+/-- `Option<T> as Try::branch`: `some v` continues with `v`; `none` breaks with `none`. -/
+def core.option.Option.Insts.CoreOpsTry_traitTry.branch
+    {T : Type _} (o : Option T) :
+    Result (core.ops.control_flow.ControlFlow (Option Never) T) :=
+  match o with
+  | some v => ok (.Continue v)
+  | none => ok (.Break none)
+
+/-- `Option<T> as FromResidual<Option<!>>::from_residual`: propagates `none`. -/
+def core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+    (T : Type _) (r : Option Never) : Result (Option T) :=
+  match r with
+  | none => ok none
+  | some n => nomatch n

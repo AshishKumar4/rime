@@ -945,7 +945,7 @@ impl ResidualCalibrator {
         )
     }
 
-    /// The calibrator's canonical bytes (`rime.facts.residual_calibrator.v1`): one calibrator, bit
+    /// The calibrator's canonical bytes (`rimecal1`): one calibrator, bit
     /// for bit, has one, and [`Self::from_bytes`] reads it back.
     pub fn to_bytes(&self) -> Vec<u8> {
         let row = |sku: &str, family: &str, cell: ResidualCell| Row {

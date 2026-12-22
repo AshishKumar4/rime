@@ -8,9 +8,9 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 
 | Crate | Safety layer | Verification | Role |
 |---|---|---|---|
-| `rime-facts` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Explicit `TargetSm` identity, SKU catalogs with provenance, `nvgpu-lean` reconciliation, exact roofline `Work`/`Rates`/`Chain` pricing, GBDT calibration |
-| `rime-canon` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Linear-time graph canonicalization, Merkle hashing, typed Region DAG IR, disjoint `SemanticKey`, `TargetArtifactKey`, and `LocalExecKey` |
-| `rime-algebra` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Typed relational e-graph, parallel saturation, single-source `RuleTable` replay certification, MILP formulation, Lean-proved `check_choice` and `check_optimal` validators |
+| `rime-facts` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Explicit `TargetSm` identity, SKU catalogs with provenance, `nvgpu-lean` reconciliation, exact roofline `Work`/`Rates`/`Chain` pricing, GBDT calibration with canonical bytes and held-out reports |
+| `rime-canon` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Linear-time graph canonicalization, Merkle hashing, typed Region DAG IR, disjoint `SemanticKey`, `TargetArtifactKey`, and `LocalExecKey`; proved: equal digests are equal structures, equal recipe keys equal recipes, unless two hashed streams collide |
+| `rime-algebra` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Verus (39 proofs), Kani | Typed relational e-graph, parallel saturation, single-source `RuleTable` replay certification, MILP formulation, Lean-proved `check_choice` and `check_optimal` validators, Verus-proved remat peak memory |
 | `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (Stage 4), `ptxas`/`nvdisasm` | Pure-Rust PTX emission, isolated `ptxas` assembly, ELF64 CUBIN/SASS inspection |
 | `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | Static `librime_xla.a` library and C99/C++17 binary wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU integration |
 | `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, `.rimekb` kernel bundle codec, verified `ImageRegistry`, zero compile-time CUDA linkage |
@@ -22,12 +22,12 @@ Stage 3 adds `rime-schedule` (`#![forbid(unsafe_code)]` + Lean 4 deadlock-free a
 
 ## Verification Layers
 
-Rime enforces four complementary mechanical checks:
+CI runs the first two and Miri on every change; Kani and Spock are run by hand:
 
-1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract `rime-facts`, `rime-canon`, `rime-algebra`, and `rime-xla` into `rust/lean/Generated/`. `Rime.Audit` checks 156 guarantees with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
-2. **Unbounded SMT proofs in Verus (`tools/verus.sh`).** Four harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`) directly include production Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins every harness source file, 73 required verified functions, 322 verified proof obligations, 11 audited `external_body` primitives, and 0 `assume_specification` entries.
-3. **Bounded model checking and UB detection (`tools/kani.sh`, `tools/miri.sh`).** Kani checks bounded framing and arithmetic invariants; Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`.
-4. **Concurrent protocol model checking (`rust/spock/`).** Spock state-machine models and syscall trace replay check multi-process atomic publish, cache locking, and crash-mid-write recovery.
+1. **Unbounded deductive proofs in Lean 4 (`tools/aeneas_lean.sh`).** Charon and Aeneas extract `rime-facts`, `rime-canon`, `rime-algebra`, `rime-schedule`, `rime-ptx`, and `rime-xla` into `rust/lean/Generated/`. `Rime.Audit` checks 244 guarantees with zero `sorry`, no axioms beyond Lean's `propext`, `Classical.choice`, and `Quot.sound`, exact external-model inventories, and strict zero-divisor agreement.
+2. **Unbounded SMT proofs in Verus (`tools/verus.sh`).** Five harnesses (`rime_xla_c_api`, `rime_ffi_abi`, `rime_highs_abi`, `rime_fs_abi`, `rime_remat_live`) directly include production Rust modules with zero shadow models. `rust/verus/TRUST_SURFACE.json` pins every harness source file and the 78 functions that must be verified; they discharge 361 proof obligations over 12 audited `external_body` primitives and 0 `assume_specification` entries.
+3. **UB detection and bounded model checking (`tools/miri.sh`, `tools/kani.sh`).** Miri checks pointer provenance, alignment, and padding initialization across `rime-xla`, `rime-ffi`, and `rime-fs`. Kani harnesses in the compiler crates and `rime-ffi` check bounded framing and arithmetic invariants; no workflow runs them.
+4. **Concurrent protocol model checking (`rust/spock/`).** Spock state-machine models and syscall trace replay check multi-process atomic publish, cache locking, and crash-mid-write recovery, with `spock check`; no workflow runs them.
 
 ## Standalone Packaging Artifacts
 

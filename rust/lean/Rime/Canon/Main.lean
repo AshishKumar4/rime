@@ -587,6 +587,9 @@ theorem scc_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (roots : Slice Std.
       exact ⟨k, by omega, hk, hdag, hmo, hroom, hwn, hcyc, hacyc, hhash⟩
   · exact hs
 
+/-- A BLAKE3 digest. -/
+abbrev Digest := Std.Array Std.U8 32#usize
+
 /-- What a root's digest is: of a node reaching a cycle, the digest of the cyclic root schema over
 the document's digest and its ordinal; of any other, its bottom-up hash. -/
 def RootDigest (node_scc : Slice Std.U32) (marked : Slice Bool) (local_ord : Slice Std.U32)
@@ -643,7 +646,8 @@ theorem roots_acyclic_spec (roots : Slice Std.Usize) (dag : alloc.vec.Vec (Std.A
       have hl1 : ds1.val.length = ds.val.length + 1 := by rw [hds1]; simp
       refine ⟨⟨by omega, by omega, ?_⟩, by omega⟩
       rw [hl1, hds1]
-      refine pushed_all hall ?_
+      refine pushed_all (P := fun i h => h = dag.val[at! roots i]!) hall ?_
+      show a = dag.val[at! roots ds.val.length]!
       rw [hdl, ← hrr, ha]
       exact (getElem!_pos dag.val root.val hrv).symm
     · rename_i hge
@@ -714,8 +718,8 @@ theorem roots_cyclic_spec (roots : Slice Std.Usize) (node_scc : alloc.vec.Vec St
       have hroom : e.val + 69 ≤ U64.max := by
         have : 69 ≤ 69 * (roots.length - r.val) := by omega
         omega
-      apply WP.spec_bind (Pₘ := fun (x : Std.U64 × alloc.vec.Vec (Std.Array Std.U8 32#usize)) =>
-        x.1.val ≤ e.val + 69 ∧ ∃ h, x.2.val = ds.val ++ [h] ∧
+      apply WP.spec_bind (Pₘ := fun (x : Std.U64 × alloc.vec.Vec Digest) =>
+        x.1.val ≤ e.val + 69 ∧ ∃ h : Digest, x.2.val = ds.val ++ [h] ∧
           RootDigest (alloc.vec.Vec.deref node_scc) (alloc.vec.Vec.deref marked)
             (alloc.vec.Vec.deref local_ord) (alloc.vec.Vec.deref dag) doc root.val h)
       · split
@@ -723,14 +727,14 @@ theorem roots_cyclic_spec (roots : Slice Std.Usize) (node_scc : alloc.vec.Vec St
           have hlr : root.val < local_ord.length := by omega
           have hlr' : root.val < local_ord.val.length := hlr
           step as ⟨o, ho⟩
-          step with cyclic_root_digest_spec as ⟨h, b1, hb1, hex⟩
+          step with cyclic_root_digest_spec as ⟨h, b1, hb1, wr, hh, hst⟩
           step with U64.add_spec as ⟨e2, he2⟩
           step with alloc.vec.Vec.push_spec as ⟨ds2, hds2⟩
           refine ⟨by omega, h, hds2, fun _ => ?_, fun hn => absurd (hcyc.mpr hbt) hn⟩
           have hov : at! (alloc.vec.Vec.deref local_ord) root.val = o.val := by
             rw [at!_deref, ho, atv!, getElem!_pos local_ord.val root.val hlr']
           rw [hov]
-          exact hex
+          exact ⟨wr, hh, hst⟩
         · rename_i hbf
           have hdr : root.val < dag.length := by omega
           have hdr' : root.val < dag.val.length := hdr
@@ -744,7 +748,11 @@ theorem roots_cyclic_spec (roots : Slice Std.Usize) (node_scc : alloc.vec.Vec St
       have hl2 : ds2.val.length = ds.val.length + 1 := by rw [hds2]; simp
       refine ⟨⟨⟨by omega, by omega, ?_⟩, ?_⟩, by omega⟩
       · rw [hl2, hds2]
-        exact pushed_all hall (by rw [hdl, ← hroot]; exact hrd)
+        refine pushed_all (P := fun i h => RootDigest (alloc.vec.Vec.deref node_scc)
+          (alloc.vec.Vec.deref marked) (alloc.vec.Vec.deref local_ord) (alloc.vec.Vec.deref dag) doc
+          (at! roots i) h) hall ?_
+        show RootDigest _ _ _ _ _ (at! roots ds.val.length) h
+        rw [hdl, ← hroot]; exact hrd
       · have : 69 * (roots.length - r.val) = 69 * (roots.length - r1.val) + 69 := by
           rw [hr1, show roots.length - r.val = (roots.length - (r.val + 1)) + 1 by omega,
             Nat.mul_succ]
@@ -868,7 +876,8 @@ theorem docNode_eq (g : cert.GraphView) (order : Slice Std.Usize)
     unfold docNode docChildren
     dsimp only
     split
-    · exact (map_range_at! (alloc.vec.Vec.deref (get! cached k))
+    · rw [docKidsAt, ← deref_length]
+      exact (map_range_at! (alloc.vec.Vec.deref (get! cached k))
         (docKid node_scc marked local_ord dag)).trans (by rw [deref_val])
     · rw [docKidsAt, kidsOf, List.map_map]; rfl
   rw [← hkids]; rfl
@@ -891,7 +900,7 @@ structure Numbering (g : cert.GraphView) (roots : Slice Std.Usize) (node_scc : S
 
 /-- The preorder with no frame left, its order cut to the nodes it numbered, is a numbering. -/
 theorem numbering_of_pre {g : cert.GraphView} (hg : ValidCsr g) {roots : Slice Std.Usize}
-    (hroots : ∀ i < roots.length, at! roots i < g.kinds.length) {node_scc : Slice Std.U32}
+    {node_scc : Slice Std.U32}
     {marked : Slice Bool} {C : ℕ} {lo : Slice Std.U32} {ord order : Slice Std.Usize}
     {cached : alloc.vec.Vec (alloc.vec.Vec Std.U32)} {cn ce : Slice Std.Usize} {L : ℕ}
     (p : Pre g node_scc marked C lo ord cached cn ce L 0)
@@ -1100,7 +1109,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               (alloc.vec.Vec.with_capacity (Std.Array Std.U8 32#usize) roots.len) rfl as ⟨ds, hds, hdv⟩
             refine ⟨hds, fun _ => ⟨hg, hroots, t, mk, alloc.vec.Vec.deref dag1, ht, ⟨hmkl, hmk⟩, ?_,
               Or.inl ⟨hnone, fun i hi => by rw [hdv i hi, get!_deref]⟩⟩⟩
-            exact hhash1
+            rw [deref_eq_slice]; exact hhash1
           · -- the cyclic preorder and document
             rename_i hcne
             have hCn := countUpTo_le (Cyc (alloc.vec.Vec.deref t.node_scc) (alloc.vec.Vec.deref mk))
@@ -1202,8 +1211,10 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
               (alloc.vec.Vec.with_capacity (Std.Array Std.U8 32#usize) roots.len) rfl
               as ⟨encF, res, hres, hresd⟩
             rw [h0] at p hwk2
-            exact ⟨hres, fun _ => ⟨hg, hroots, t, mk, alloc.vec.Vec.deref dag1, ht, ⟨hmkl, hmk⟩, hhash1,
-              Or.inr ⟨_, _, _, doc, numbering_of_pre hg hroots p hwk2 horderL hordT, hdocd, hresd⟩⟩⟩
+            rw [deref_eq_slice ({ slice := lo2 } : alloc.vec.Vec Std.U32)] at hdocd hresd
+            exact ⟨hres, fun _ => ⟨hg, hroots, t, mk, alloc.vec.Vec.deref dag1, ht, ⟨hmkl, hmk⟩,
+              by rw [deref_eq_slice]; exact hhash1,
+              Or.inr ⟨lo2, _, _, doc, numbering_of_pre hg p hwk2 horderL hordT, hdocd, hresd⟩⟩⟩
         · simp only [WP.spec_ok]
       · simp only [WP.spec_ok]
 

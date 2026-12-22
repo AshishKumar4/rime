@@ -16,7 +16,7 @@ clip of it is a number within the clip's bounds.
 -/
 
 open Aeneas Aeneas.Std Result rime_facts
-open Rime.Canon (if_pos' if_neg' scalar_eq_of_val)
+open Rime.Canon (if_pos' if_neg' scalar_eq_of_val len_lt)
 
 namespace Rime.Facts
 
@@ -191,7 +191,6 @@ theorem tree_predict_spec (t : gbdt.RegressionTree) (d : ℕ) (features : Slice 
   rw [← htk]
   exact (ht.2 idx.val hidx).1
 
-
 /-- `GbdtMember::predict`'s loop: from a non-NaN sum, adding the leaves of trees a walk over `d`
 features stands on, given that many features, it indexes no tree out of range and ends on a sum
 that is not NaN (finite leaves only push an overflowed sum further, never against itself). -/
@@ -312,5 +311,85 @@ theorem member_has_learned_split_spec (m : gbdt.GbdtMember) :
   apply WP.spec_mono (member_has_learned_split_loop_spec m 0#usize (by simp))
   intro b hb
   simpa using hb
+
+/-! ## Which model prices a row -/
+
+/-- The features of a row `priced` or not: all there, all finite, and the flag that says which. -/
+def Gate (features : Slice F64) (priced : Bool) : Prop :=
+  features.val.length = gbdt.RESIDUAL_FEATURE_COUNT.val ∧
+  (∀ x ∈ features.val, core.f64.is_finite x = true) ∧
+  ∃ flag, features.val[gbdt.RIME_PRICED_FEATURE_IDX.val]? = some flag ∧
+    (flag == (if priced then F64.ofBits 4607182418800017408#64 else F64.ofBits 0#64)) = true
+
+/-- `rime_priced(features)`: what the flag says of a row that is whole, and a fault exactly for one
+that is not. -/
+theorem rime_priced_spec (features : Slice F64) :
+    gbdt.rime_priced features ⦃ r => match r with
+      | .Ok priced => Gate features priced
+      | .Err _ => ∀ priced, ¬ Gate features priced ⦄ := by
+  have hl : (Slice.len features).val = features.val.length := by simp [Slice.len]
+  unfold gbdt.rime_priced
+  dsimp only
+  split
+  · rename_i hne
+    rw [WP.spec_ok]
+    dsimp only
+    intro b hg
+    rw [bne_iff_ne] at hne
+    exact hne (scalar_eq_of_val (by rw [hl]; exact hg.1))
+  · rename_i heq
+    have hlen : features.val.length = gbdt.RESIDUAL_FEATURE_COUNT.val := by
+      rw [bne_iff_ne, not_not] at heq
+      rw [← hl, heq]
+    unfold gbdt.rime_priced_loop
+    apply loop.spec_decr_nat (fun i : Std.Usize => features.val.length - i.val)
+      (fun i => i.val ≤ features.val.length ∧ ∀ (k : ℕ) (h : k < features.val.length), k < i.val →
+        core.f64.is_finite features.val[k] = true)
+    · rintro i ⟨hi, hall⟩
+      unfold gbdt.rime_priced_loop.body
+      dsimp only
+      by_cases hin : i.val < features.val.length
+      · rw [if_pos' (len_lt.mpr hin)]
+        step with Slice.index_usize_spec as ⟨x, hx⟩
+        simp only [lift, bind_ok]
+        by_cases hf : core.f64.is_finite x = true
+        · rw [if_pos' hf]
+          step with Usize.add_spec as ⟨i2, hi2⟩
+          refine ⟨by omega, fun k hk hki => ?_, by omega⟩
+          rcases Nat.lt_or_ge k i.val with h | h
+          · exact hall k hk h
+          · have hki' : k = i.val := by omega
+            subst hki'
+            rw [← hx]; exact hf
+        · rw [if_neg' hf, WP.spec_ok]
+          dsimp only
+          intro b hg
+          exact hf (hg.2.1 x (by rw [hx]; exact List.getElem_mem _))
+      · rw [if_neg' (fun h => hin (len_lt.mp h))]
+        have hidx : gbdt.RIME_PRICED_FEATURE_IDX.val < features.val.length := by
+          rw [hlen]; simp [gbdt.RIME_PRICED_FEATURE_IDX, gbdt.RESIDUAL_FEATURE_COUNT]
+        have hfin : ∀ x ∈ features.val, core.f64.is_finite x = true := by
+          intro x hx
+          obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hx
+          exact hall k hk (by omega)
+        step with Slice.index_usize_spec as ⟨flag, hflag⟩
+        have hat : features.val[gbdt.RIME_PRICED_FEATURE_IDX.val]? = some flag := by
+          rw [List.getElem?_eq_getElem hidx, hflag]
+        by_cases h1 : (flag == F64.ofBits 4607182418800017408#64) = true
+        · rw [if_pos' h1, WP.spec_ok]
+          exact ⟨hlen, hfin, flag, hat, h1⟩
+        · rw [if_neg' h1]
+          by_cases h0 : (flag == F64.ofBits 0#64) = true
+          · rw [if_pos' h0, WP.spec_ok]
+            exact ⟨hlen, hfin, flag, hat, h0⟩
+          · rw [if_neg' h0, WP.spec_ok]
+            dsimp only
+            rintro b ⟨_, _, flag', hat', he⟩
+            rw [hat, Option.some.injEq] at hat'
+            subst hat'
+            cases b with
+            | true => exact h1 he
+            | false => exact h0 he
+    · exact ⟨by simp, fun k _ h => by simp at h⟩
 
 end Rime.Facts

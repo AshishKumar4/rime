@@ -100,7 +100,12 @@ theorem wrote_str (w : framing.DigestWriter) (s : Str)
     (h : w.bytes_written.val + (strEnc s).length ≤ U64.max) :
     framing.DigestWriter.write_str w s ⦃ w' => Wrote w (strEnc s) w' ⦄ := by
   unfold framing.DigestWriter.write_str
-  exact wrote_bytes w s h
+  have hb : core.str.Str.as_bytes s ⦃ b => b = (s : Slice Std.U8) ⦄ := by
+    unfold core.str.Str.as_bytes
+    exact (WP.spec_ok ..).mpr rfl
+  apply WP.spec_bind hb
+  rintro b rfl
+  exact wrote_bytes w b h
 
 theorem wrote_u16 (w : framing.DigestWriter) (x : Std.U16)
     (h : w.bytes_written.val + (le 2 x.val).length ≤ U64.max) :
@@ -205,13 +210,6 @@ theorem count_room {α : Type} {enc : α → List ℕ} {l : List α} {w : framin
     w.bytes_written.val + (le 8 l.length).length ≤ U64.max := by
   rw [listed, List.length_append] at h
   omega
-
-theorem len_u64 {α : Type} (s : Slice α) : (UScalar.cast .U64 (Slice.len s)).val = s.val.length := by
-  rw [cast_usize_u64]; simp [Slice.len]
-
-theorem len_lt {α : Type} {s : Slice α} {i : Std.Usize} :
-    i < Slice.len s ↔ i.val < s.val.length := by
-  rw [UScalar.lt_equiv]; simp [Slice.len]
 
 /-- A text's encoding. -/
 def textEnc (s : String) : List ℕ := lenPrefixed (textBytes s)
@@ -725,12 +723,12 @@ theorem Keyed.repeated {V : Type} [Inhabited V] {l : List (String × V)} {ks : L
   have he := hr.2
   rw [getElem!_pos ks _ hj1, getElem!_pos ks _ hj, ha.2, hb.2] at he
   have hname := textBytes_injective he
-  rw [getElem!_pos l _ ha.1, getElem!_pos l _ hb.1] at hname
   -- one name twice in a list without repeats is at one place, and no place is twice among the keys
   have hp : ks[j - 1].place.val = ks[j].place.val := by
     have h1 : (l.map (·.1))[ks[j - 1].place.val]'(by simpa using ha.1) =
         (l.map (·.1))[ks[j].place.val]'(by simpa using hb.1) := by
-      rw [List.getElem_map, List.getElem_map]; exact hname
+      rw [List.getElem_map, List.getElem_map, ← getElem!_pos l _ ha.1, ← getElem!_pos l _ hb.1]
+      exact hname
     exact hn.getElem_inj.mp h1
   have hnp : (ks.map fun k => k.place.val).Nodup := h.places.nodup_iff.mpr List.nodup_range
   have h2 : (ks.map fun k => k.place.val)[j - 1]'(by simpa using hj1) =
@@ -742,14 +740,6 @@ theorem Keyed.repeated {V : Type} [Inhabited V] {l : List (String × V)} {ks : L
 
 /-- A named text's encoding: its name, then it. -/
 def entryEnc (e : String × String) : List ℕ := textEnc e.1 ++ textEnc e.2
-
-theorem vec_len_u64 {α : Type} (v : alloc.vec.Vec α) :
-    (UScalar.cast .U64 (alloc.vec.Vec.len v)).val = v.val.length := by
-  rw [cast_usize_u64, alloc.vec.Vec.len_val]
-
-theorem vec_len_lt {α : Type} {v : alloc.vec.Vec α} {i : Std.Usize} :
-    i < alloc.vec.Vec.len v ↔ i.val < v.val.length := by
-  rw [UScalar.lt_equiv, alloc.vec.Vec.len_val]
 
 /-- `write_entries(w, entries)`: how many, then each name and value by name ascending; where two have
 one name, nothing, and an entry's name. -/

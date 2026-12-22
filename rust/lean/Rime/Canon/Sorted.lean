@@ -121,7 +121,7 @@ theorem from_digests_spec (rank : Std.U32) (primary secondary : Std.Array Std.U8
   rintro ⟨o0, o1, o2, o3⟩ ho
   dsimp only at hp hs ho
   simp only [Std.uncurry_apply_pair, WP.spec_ok]
-  exact ⟨rfl, by rw [keyWords, ← hp, ← hs, ← ho]; rfl⟩
+  exact ⟨by trivial, by rw [keyWords, ← hp, ← hs, ← ho]; rfl⟩
 
 /-- A node Tarjan reached whose component reaches a cycle. -/
 def Cyc (node_scc : Slice Std.U32) (marked : Slice Bool) (v : ℕ) : Prop :=
@@ -636,7 +636,9 @@ theorem sorted_unordered_children_spec (g : cert.GraphView) (hg : ValidCsr g) (u
       have hjd : j < degree g u.val := by rw [← hkl]; exact hj
       have h := (hkc j hjd).1
       rw [show keys.val[j]! = keys.slice.val[j] from getElem!_pos keys.slice.val j hj] at h
-      rw [List.getElem_map, h, kidsOf, List.getElem_map, List.getElem_range', Nat.one_mul, hes]
+      have hk : (kidsOf g u.val)[j] = at! g.edges (at! g.edge_starts u.val + j) := by
+        simp only [kidsOf, List.getElem_map, List.getElem_range', Nat.one_mul]
+      rw [List.getElem_map, h, hk, hes]
   have hout : out.val.map (·.val) = s1.val.map (fun k => k.child.val) := by
     have h1 : out.val.length = degree g u.val := hol
     have h2 : s1.val.length = degree g u.val := hs1l.trans hkl'

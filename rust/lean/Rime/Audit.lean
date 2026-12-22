@@ -5,6 +5,7 @@ import Rime.Facts.Pricing
 import Rime.Facts.Agree
 import Rime.Facts.Exact
 import Rime.Facts.Dtype
+import Rime.Facts.Bytes
 import Rime.Facts.Gbdt
 import Rime.Algebra.Phase
 import Rime.Algebra.Replay
@@ -16,6 +17,7 @@ import Rime.Canon.Schema
 import Rime.Canon.Reach
 import Rime.Canon.Reaches
 import Rime.Canon.Same
+import Rime.Canon.Keys
 import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Reduction
@@ -167,6 +169,18 @@ def blake3Model : List Name :=
   [`blake3.Hasher, `blake3.Hash, `blake3.Hasher.new, `blake3.Hasher.update, `blake3.Hasher.finalize,
     `blake3.Hash.as_bytes, `blake3.digest]
 
+/-- Reading a `str`'s and a `String`'s UTF-8 bytes. -/
+def textBytes : List Name :=
+  [`core.str.Str.as_bytes, `alloc.string.String.as_bytes, `alloc.string.String.utf8]
+
+/-- `?` on an `Option`. -/
+def optionTry : List Name :=
+  [`core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    `core.option.Option.Insts.CoreOpsTry_traitTry.branch.match_1,
+    `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual,
+    `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual.match_1,
+    `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual.match_3]
+
 /-- What canonicalization's validation reads: `size_of` (uninterpreted), and `Vec::truncate`. -/
 def canonLayouts : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.vec.Vec.truncate]
 
@@ -238,6 +252,38 @@ def guarantees : List Guarantee := [
   { entry := `rime_canon.cert.cyclic_root_digest, proof := `Rime.Canon.cyclic_root_digest_spec
     domain := "every document digest and ordinal: the digest of the cyclic-root schema's bytes"
     trusts := blake3Model },
+  -- Recipe keys (`rime-canon`): one stream exactly where two recipes state the same.
+  { entry := `rime_canon.recipe.target_artifact, proof := `Rime.Canon.target_artifact_keys
+    domain := "every two target artifacts' fields: keys of two streams that are one exactly where the \
+      fields are (KeyedBy)"
+    trusts := blake3Model },
+  { entry := `rime_canon.recipe.config, proof := `Rime.Canon.config_keys
+    domain := "every two configurations' domains, versions and digests, their streams countable in a \
+      u64: keys of two streams that are one exactly where all three are"
+    trusts := blake3Model ++ [`core.str.Str.as_bytes] },
+  { entry := `rime_canon.recipe.placed_program, proof := `Rime.Canon.placed_program_keys
+    domain := "every two programs and device lists, their streams countable in a u64: keys of two \
+      streams that are one exactly where the program and the devices, in their order, are"
+    trusts := blake3Model },
+  { entry := `rime_canon.recipe.program_binding, proof := `Rime.Canon.program_binding_keys
+    domain := "every two recipes Rust can hold (BindingFits): a key exactly where no attribute and no \
+      option is named twice, and keys of two streams that are one exactly where the recipes state the \
+      same, attributes and options in any order (SameBinding)"
+    trusts := blake3Model ++ textBytes },
+  { entry := `rime_canon.recipe.rung_program, proof := `Rime.Canon.rung_program_keys
+    domain := "every two recipes Rust can hold (RungFits): a key exactly where no axis, version or \
+      variable is named twice and every axis has a size, and keys of two streams that are one exactly \
+      where the recipes state the same, mesh axes in their order, versions and variables in any \
+      (SameRung)"
+    trusts := blake3Model ++ textBytes },
+  { entry := `rime_canon.recipe.rung_record, proof := `Rime.Canon.rung_record_keys
+    domain := "every two recipes Rust can hold (RecordFits): keys of two streams that are one exactly \
+      where the recipes state the same, device limits as a set, flags in their order (SameRecord)"
+    trusts := blake3Model ++ [`alloc.string.String.as_bytes, `alloc.string.String.utf8] },
+  { entry := `rime_canon.recipe.ahead_artifact, proof := `Rime.Canon.ahead_artifact_keys
+    domain := "every two recipes Rust can hold (AheadFits): a key exactly where no axis is named twice \
+      and every axis has a size, and keys of two streams that are one exactly where the recipes are"
+    trusts := blake3Model ++ textBytes },
   { entry := `rime_canon.framing.hex_digits, proof := `Rime.Canon.hex_digits_spec
     domain := "every 32-byte digest" },
   { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_spec
@@ -311,6 +357,16 @@ def guarantees : List Guarantee := [
     domain := "every member with a finite base score and trees without a fault over d features, \
       and at least d features: nothing indexed out of range, termination, and a sum that is not \
       NaN" },
+  { entry := `rime_facts.gbdt.rime_priced, proof := `Rime.Facts.rime_priced_spec
+    domain := "every feature slice: the flag's reading exactly where 23 finite features carry a flag \
+      of 1 or 0, else a fault; no feature indexed out of range" },
+  -- A calibrator's canonical bytes.
+  { entry := `rime_facts.calibrator_bytes.encode,
+    proof := `Rime.Facts.Bytes.calibrator_bytes_round_trip
+    runs := [`rime_facts.calibrator_bytes.decode]
+    domain := "every calibrator whose floats are no NaN, whose ensemble reads at most 65535 features \
+      and whose bytes fit a usize: no panic, and decode returns that calibrator, bit for bit"
+    trusts := [`core.f64.F64.to_bits] ++ optionTry },
   -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
   { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
     domain := "the empty sum: limbs holding 0, the non-finite sum +0" },
@@ -932,13 +988,8 @@ def guarantees : List Guarantee := [
     domain := "every KernelSchedule and TargetCapabilities: Ok report certifies valid geometry, SMEM & peak TMEM bounds, positive outputs, gradient remat barrier, ValidBarriers, ValidRings, exact per-slot arrival/tx/phase/wait-before-consume BarrierTraceOk & BarrierSlotBounds, and ExitBarrierClean (balanced scopes, zero pending arrivals/tx, zero unreleased slots, zero leaked TMEM)"
     trusts := [`core.num.U64.saturating_mul,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1,
-      `core.option.Option.Insts.CoreOpsTry_traitTry.branch,
-      `core.option.Option.Insts.CoreOpsTry_traitTry.branch.match_1,
-      `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual,
-      `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual.match_1,
-      `core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual.match_3,
-      `alloc.string.String.is_empty,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] ++ optionTry ++
+      [`alloc.string.String.is_empty,
       `alloc.vec.Vec.pop,
       `alloc.vec.Vec.truncate] },
   -- Stage 5 in-process XLA:GPU static library (`rime-xla`) and shared BF16 GEMM grid derivation:

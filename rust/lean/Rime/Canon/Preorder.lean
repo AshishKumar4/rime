@@ -414,7 +414,8 @@ theorem visit_cyclic_spec (g : cert.GraphView) (hg : ValidCsr g) (u : Std.Usize)
   · rename_i hbt
     have hUt : Unordered g u.val := hU.mpr hbt
     step with sorted_unordered_children_spec g hg u hu node_scc marked dag_hashes m tie hscc hcl
-      hm hdag hmo hroom as ⟨sorted, sc1, cache1, dc1, dcache1, we1, enc1, cmp1, tie1, hsl, hsk, hsp⟩
+      hm hdag hmo hroom
+      as ⟨sorted, sc1, cache1, dc1, dcache1, we1, enc1, cmp1, tie1, hsl, hsk, _, hsp⟩
     step with alloc.vec.Vec.push_spec as ⟨ca1, hca1⟩
     refine ⟨by simp [cursorStart, hUt], by rw [hback], by rw [hback1], ⟨sorted, hca1, ?_, ?_⟩,
       hsp⟩
@@ -475,6 +476,7 @@ theorem frame_child {g : cert.GraphView} {node_scc : Slice Std.U32}
   · intro hU
     obtain ⟨hlen, hkids⟩ := hc1 hU
     simp only [cursorEnd, hU, ↓reduceIte] at hlt
+    have hlen' : (cached.val[at! lo (at! cn k)]!).val.length = degree g (at! cn k) := hlen
     exact kids_of_perm hkids _ (by omega)
   · intro hU
     simp only [cursorStart, cursorEnd, hU, ↓reduceIte] at hcs hlt

@@ -35,6 +35,61 @@ structure core.num.nonzero.ZeroablePrimitive (Self : Type _) (Self_NonZeroInner
   markerCopyInst : core.marker.Copy Self
   markerCopyInst1 : core.marker.Copy Self_NonZeroInner
 
+/-- [rime_facts::calibrator_bytes::Row]
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 18:0-24:1 -/
+structure calibrator_bytes.Row where
+  sku : alloc.vec.Vec Std.U8
+  family : alloc.vec.Vec Std.U8
+  bias : F64
+  variance : F64
+  count : Std.U64
+
+/-- [rime_facts::calibrator_bytes::Fitted]
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 28:0-39:1 -/
+structure calibrator_bytes.Fitted where
+  global_bias : F64
+  global_var : F64
+  global_count : Std.U64
+  min_log_residual : F64
+  max_log_residual : F64
+  min_gbdt_cell_rows : Std.U64
+  skus : alloc.vec.Vec calibrator_bytes.Row
+  families : alloc.vec.Vec calibrator_bytes.Row
+  pairs : alloc.vec.Vec calibrator_bytes.Row
+  feature_counts : alloc.vec.Vec calibrator_bytes.Row
+
+/-- [rime_facts::gbdt::TreeNode]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 469:0-474:1
+    Visibility: public -/
+structure gbdt.TreeNode where
+  feature : Std.U16
+  left : Std.U16
+  right : Std.U16
+  value : F64
+
+/-- [rime_facts::gbdt::RegressionTree]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 478:0-480:1
+    Visibility: public -/
+structure gbdt.RegressionTree where
+  nodes : alloc.vec.Vec gbdt.TreeNode
+
+/-- [rime_facts::gbdt::GbdtMember]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 583:0-586:1
+    Visibility: public -/
+structure gbdt.GbdtMember where
+  base_score : F64
+  trees : alloc.vec.Vec gbdt.RegressionTree
+
+/-- [rime_facts::gbdt::GbdtEnsemble]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 629:0-635:1
+    Visibility: public -/
+structure gbdt.GbdtEnsemble where
+  feature_dim : Std.Usize
+  oob_var : F64
+  min_target : F64
+  max_target : F64
+  members : alloc.vec.Vec gbdt.GbdtMember
+
 /-- [rime_facts::catalog::RegisterRaises]
     Source: 'crates/rime-facts/src/catalog.rs', lines 21:0-25:1
     Visibility: public -/
@@ -237,23 +292,17 @@ structure exact.ExactSum where
   non_finite : F64
   terms : Std.U64
 
-/-- [rime_facts::gbdt::TreeNode]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 445:0-450:1
+/-- [rime_facts::gbdt::FeatureFault]
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 65:0-72:1
     Visibility: public -/
-structure gbdt.TreeNode where
-  feature : Std.U16
-  left : Std.U16
-  right : Std.U16
-  value : F64
-
-/-- [rime_facts::gbdt::RegressionTree]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 454:0-456:1
-    Visibility: public -/
-structure gbdt.RegressionTree where
-  nodes : alloc.vec.Vec gbdt.TreeNode
+@[rime_discriminant isize]
+inductive gbdt.FeatureFault where
+| Count : gbdt.FeatureFault
+| NonFinite : gbdt.FeatureFault
+| Provenance : gbdt.FeatureFault
 
 /-- [rime_facts::gbdt::TreeFault]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 460:0-470:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 484:0-494:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive gbdt.TreeFault where
@@ -261,13 +310,6 @@ inductive gbdt.TreeFault where
 | NonFinite : gbdt.TreeFault
 | LeafRight : gbdt.TreeFault
 | Child : gbdt.TreeFault
-
-/-- [rime_facts::gbdt::GbdtMember]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 559:0-562:1
-    Visibility: public -/
-structure gbdt.GbdtMember where
-  base_score : F64
-  trees : alloc.vec.Vec gbdt.RegressionTree
 
 /-- [rime_facts::TargetSm]
     Source: 'crates/rime-facts/src/lib.rs', lines 25:0-50:1

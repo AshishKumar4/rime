@@ -9,8 +9,8 @@
 
 use crate::gbdt::{GbdtEnsemble, GbdtMember, RegressionTree, TreeNode};
 
-/// The format, first of the bytes.
-const FORMAT: &[u8] = b"rime.facts.residual_calibrator.v1";
+/// The format, first of the bytes: `rimecal1`, little-endian.
+const FORMAT: u64 = 0x316c_6163_656d_6972;
 
 /// One fitted cell. A SKU's or a family's own cell leaves the other name empty; a feature count has
 /// neither bias nor variance.
@@ -114,7 +114,7 @@ fn put_ensemble(out: &mut Vec<u8>, ensemble: &GbdtEnsemble) {
 /// The bytes of a fitted calibrator.
 pub(crate) fn encode(fitted: &Fitted, ensemble: Option<&GbdtEnsemble>) -> Vec<u8> {
     let mut out = Vec::new();
-    put_text(&mut out, FORMAT);
+    put_u64(&mut out, FORMAT);
     put_f64(&mut out, fitted.global_bias);
     put_f64(&mut out, fitted.global_var);
     put_u64(&mut out, fitted.global_count);
@@ -295,21 +295,6 @@ fn read_ensemble(bytes: &[u8], at: usize) -> Option<(GbdtEnsemble, usize)> {
     ))
 }
 
-fn read_format(bytes: &[u8]) -> Option<usize> {
-    let (format, at) = read_text(bytes, 0)?;
-    if format.len() != FORMAT.len() {
-        return None;
-    }
-    let mut i = 0usize;
-    while i < FORMAT.len() {
-        if format[i] != FORMAT[i] {
-            return None;
-        }
-        i += 1;
-    }
-    Some(at)
-}
-
 fn read_fitted(bytes: &[u8], at: usize) -> Option<(Fitted, usize)> {
     let (global_bias, at) = read_f64(bytes, at)?;
     let (global_var, at) = read_f64(bytes, at)?;
@@ -350,7 +335,10 @@ fn read_optional_ensemble(bytes: &[u8], at: usize) -> Option<(Option<GbdtEnsembl
 
 /// What [`encode`] wrote, where `bytes` are all of it.
 pub(crate) fn decode(bytes: &[u8]) -> Option<(Fitted, Option<GbdtEnsemble>)> {
-    let at = read_format(bytes)?;
+    let (format, at) = read_u64(bytes, 0)?;
+    if format != FORMAT {
+        return None;
+    }
     let (fitted, at) = read_fitted(bytes, at)?;
     let (ensemble, at) = read_optional_ensemble(bytes, at)?;
     if at == bytes.len() {
