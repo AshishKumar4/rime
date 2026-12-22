@@ -2166,7 +2166,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             },
             b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
-            assert!(!m64_n48.uses_tma && m64_n48.formal_abi.tma_expectations.is_empty());
+            assert!(!m64_n48.uses_tma && m64_n48.tmem_columns > 0);
             check_clean_cubin(
                 "gemm_s4_dc_m64_n48_k64_non_tma",
                 &m64_n48,

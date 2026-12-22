@@ -147,6 +147,8 @@ pub fn f16_to_f32(h: u16) -> f32 {
 #[derive(Debug, Clone)]
 pub enum ParamVal {
     Buf(usize),
+    /// A buffer without its first bytes, this many, which are not the kernel's to touch.
+    BufFrom(usize, usize),
     U32(u32),
     F32(f32),
     Tma2d {
@@ -456,6 +458,8 @@ impl ThreadState {
 
 struct Gmem {
     bufs: Vec<Vec<u8>>,
+    /// Where in each buffer the kernel's part starts.
+    first: Vec<usize>,
 }
 
 impl Gmem {
@@ -476,7 +480,7 @@ impl Gmem {
             .get(idx)
             .unwrap_or_else(|| panic!("out-of-bounds global buffer index {idx} at {addr:#x}"));
         assert!(
-            off.checked_add(len).is_some_and(|e| e <= buf.len()),
+            off >= self.first[idx] && off.checked_add(len).is_some_and(|e| e <= buf.len()),
             "out-of-bounds global access in buffer {idx}: off={off} len={len} cap={}",
             buf.len()
         );
@@ -649,7 +653,7 @@ fn run_ptx_grid_3d_with_opts(
     delay_non_issuing_prod_warps: bool,
 ) -> EvalResult {
     let parsed = parse_ptx(ptx_text);
-    let mut gmem = Gmem { bufs: buffers };
+    let mut gmem = Gmem { first: vec![0; buffers.len()], bufs: buffers };
     let mut param_map: HashMap<String, u64> = HashMap::new();
     let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
     for (idx, (name, val)) in params.iter().enumerate() {
@@ -666,6 +670,10 @@ fn run_ptx_grid_3d_with_opts(
         let bits = match *val {
             ParamVal::Swizzled(..) => panic!("`{name}` is swizzled twice"),
             ParamVal::Buf(b) => gmem.addr_of(b),
+            ParamVal::BufFrom(b, first) => {
+                gmem.first[b] = first;
+                gmem.addr_of(b) + first as u64
+            }
             ParamVal::U32(v) => v as u64,
             ParamVal::F32(v) => v.to_bits() as u64,
             ParamVal::Tma2d {
@@ -1323,7 +1331,7 @@ fn read_smem_mma_tile(
     let lbo = (((desc >> 16) & 0x3FFF) << 4) as usize;
     let sbo = (((desc >> 32) & 0x3FFF) << 4) as usize;
     let swiz = (desc >> 62) & 0x3;
-    let use_core_matrix = tma_maps.is_empty() && swiz == 0 && lbo > 0 && sbo > 0;
+    let use_core_matrix = swiz == 0 && lbo > 0 && sbo > 0;
     let row_stride = if swiz != 0 && sbo >= 128 {
         sbo / 8
     } else {
@@ -1982,15 +1990,22 @@ fn exec_scalar(
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.wrapping_shl(y) as u64);
         }
+        "shf.r.clamp.b32" => {
+            let low = st.get(&a[1], t, cx, cy, nx) as u32;
+            let high = st.get(&a[2], t, cx, cy, nx) as u32;
+            let by = (st.get(&a[3], t, cx, cy, nx) as u32).min(32);
+            let pair = u64::from(high) << 32 | u64::from(low);
+            st.set(&a[0], u64::from((pair >> by) as u32));
+        }
         "shr.u32" => {
             let x = st.get(&a[1], t, cx, cy, nx) as u32;
             let y = st.get(&a[2], t, cx, cy, nx) as u32;
             st.set(&a[0], x.wrapping_shr(y) as u64);
         }
-        "add.u64" => {
+        "add.u64" | "sub.u64" => {
             let x = st.get(&a[1], t, cx, cy, nx);
             let y = st.get(&a[2], t, cx, cy, nx);
-            st.set(&a[0], x.wrapping_add(y));
+            st.set(&a[0], if op == "add.u64" { x.wrapping_add(y) } else { x.wrapping_sub(y) });
         }
         "mul.lo.u64" => {
             let x = st.get(&a[1], t, cx, cy, nx);

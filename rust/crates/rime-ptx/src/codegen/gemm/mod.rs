@@ -19,6 +19,7 @@ pub mod persistent;
 pub mod plan;
 pub mod ring;
 pub mod specialized;
+pub(crate) mod staging;
 
 pub use gemv::{
     SplitKGemvSpec, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_merge_ptx_with_facts,
@@ -728,7 +729,8 @@ fn build_blackwell_tcgen05_kernel(
             }
         }
     };
-    emit_split_ring(&mut body, ring, bars, &load, &product);
+    let staging = staging::Staging::new(spec.dtype, spec.tile_k, "%r_kt", None, spec.stages, false, 0);
+    emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
     body.push("L_K_DONE:".into());
     body.push("tcgen05.fence::after_thread_sync;".into());
@@ -3694,8 +3696,8 @@ mod tests {
         let p_lone = derive_gemm_plan(lone_n, b300).unwrap();
         assert_eq!(p_lone.tile_n, 64);
 
-        // - Dense sm_90a & sm_100a BF16 128x128x65 (130-byte unaligned row stride) derives
-        // `uses_tma == false`, passes launch ABI with device pointers, and executes cleanly on ptx_eval vs f64!
+        // - Dense sm_90a & sm_100a BF16 with K = 65, whose rows of 130 bytes TMA cannot load, runs the kernel of K = 64,
+        // takes device pointers, and matches f64.
         for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
             let f_sm = NvidiaTargetFacts::for_sm(sm).unwrap();
             let req65 = GemmPlanRequest {
@@ -3708,7 +3710,12 @@ mod tests {
                 ..base
             };
             let plan65 = derive_gemm_plan(req65, f_sm).unwrap();
-            assert!(!plan65.uses_tma && plan65.swizzle == SwizzleMode::None);
+            let plan64 = derive_gemm_plan(GemmPlanRequest { k: 64, ..req65 }, f_sm).unwrap();
+            let kernel = |p: GemmLaunchPlan| {
+                (p.exec_family(), p.tile_m, p.tile_n, p.tile_k, p.tmem_columns, p.threads_per_block, p.swizzle)
+            };
+            assert_eq!(kernel(plan65), kernel(plan64));
+            assert!(plan64.uses_tma && !plan65.uses_tma);
             let k65 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm, req: req65, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(!k65.uses_tma);
             validate_stage4_launch_against_abi(
@@ -3940,7 +3947,7 @@ mod tests {
         }
 
         // 2. Even non-16B-aligned FP4 (`K=80`, `K=96`, `K=144`) on Blackwell DC keeps `tcgen05.mma`
-        //    (`!uses_tma`, `SwizzleMode::None`, `tmem_columns >= 128`), rejects runtime odd
+        //    (`!uses_tma`, `tmem_columns >= 128`), rejects runtime odd
         //    `F4E2M1Fn [128, 65]`, populates full `ceil(tile_n/32)` B-scale panels for wide
         //    `tile_n = 192 / 256` (both NVFP4 and MXFP4 including `id_a = id_b = 2`), and reserves
         //    exact TMEM columns (`tile_n = 248 -> 248 + 12 = 260 -> 512`, no 256-col overflow!).
@@ -3950,46 +3957,8 @@ mod tests {
         assert_eq!(derive_blackwell_tmem_turns(248, true, 512), Ok((1, 512)));
         assert_eq!(derive_blackwell_tmem_turns(256, true, 512), Ok((1, 512)));
 
-        // PTX ISA 9.7.18.10.1: Blackwell `tcgen05` transposed TF32 requires 128B 32B-atom swizzle.
-        // `gemm_kn_b_tma_swizzle` must decline TF32 on Blackwell (falling back to K-major SMEM),
-        // and Blackwell attention prefill / transposed chunked recurrence must refuse TF32.
-        let bw_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let tf32_req = GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: MmaDType::Tf32,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: 128,
-            n: 128,
-            k: 64,
-            groups: 1,
-            persistent: true,
-            accumulate: false,
-            tiled_scales: false,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-        };
-        let (tf32_kn_plan, tf32_kn_swz) =
-            epilogue::derive_gemm_plan_for_layout(tf32_req, bw_facts, true).unwrap();
-        assert_eq!(tf32_kn_swz, None);
-        assert!(!tf32_kn_plan.uses_tma);
-        let tf32_kn_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: tf32_req,
-            b_kn: true,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        })
-        .unwrap();
-        assert!(!tf32_kn_k.ptx_text.contains("tcgen05.mma"));
+        // Attention and the transposed stages of a chunked recurrence have no transposed TF32 on Blackwell, whose tensor
+        // cores read it only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1).
         assert_eq!(
             crate::codegen::attention::plan::validate_prefill_tiles(
                 NvidiaIsaFamily::BlackwellTcgen05Tmem,
@@ -4115,7 +4084,6 @@ mod tests {
             };
             let plan = derive_gemm_plan(req, b200).unwrap();
             assert!(!plan.uses_tma);
-            assert_eq!(plan.swizzle, SwizzleMode::None);
             assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (128, n as u32, exp_tk));
             assert!(plan.tmem_columns >= 128);
             let kern = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm100a,
@@ -5359,7 +5327,7 @@ mod tests {
         }
 
         // 3. Partial vector-wave witness: BF16 unpaired K=192 (`128 + 64`) all ones MUST return
-        //    exact 192.0 (never 256.0 double-counting 128..191) for both `splits=1` and `splits=2`.
+        //    exact 192.0 (never 256.0 double-counting 128..191), wherever X and W start.
         {
             let (m192, n192, k192) = (2usize, 16usize, 192usize);
             let ones_x = vec![1.0f32; m192 * k192];
@@ -5379,25 +5347,31 @@ mod tests {
                 requested_splits: 1,
             })
             .unwrap();
-            let res_192 = run_ptx_grid_3d(
-                &k_192_sp1.ptx_text,
-                [m192 as u32, 1, 1],
-                k_192_sp1.threads_per_block,
-                0,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_out", ParamVal::Buf(2)),
-                    ("p_m_src", ParamVal::U32(m192 as u32)),
-                    ("p_m_out", ParamVal::U32(m192 as u32)),
-                    ("p_n", ParamVal::U32(n192 as u32)),
-                    ("p_k", ParamVal::U32(k192 as u32)),
-                    ("p_groups", ParamVal::U32(1)),
-                ],
-                vec![bf16_bytes(&ones_x), bf16_bytes(&ones_w), vec![0u8; m192 * n192 * 4]],
-            );
-            for (idx, &v) in read_f32s(&res_192.buffers[2]).iter().enumerate() {
-                assert_eq!(v, 192.0, "BF16 unpaired K=192 sp1 mismatch at {idx}: got {v}");
+            for (x_at, w_at) in [(0, 0), (2, 0), (0, 2)] {
+                let res_192 = run_ptx_grid_3d(
+                    &k_192_sp1.ptx_text,
+                    [m192 as u32, 1, 1],
+                    k_192_sp1.threads_per_block,
+                    0,
+                    &[
+                        ("p_x", ParamVal::BufFrom(0, x_at)),
+                        ("p_w", ParamVal::BufFrom(1, w_at)),
+                        ("p_out", ParamVal::Buf(2)),
+                        ("p_m_src", ParamVal::U32(m192 as u32)),
+                        ("p_m_out", ParamVal::U32(m192 as u32)),
+                        ("p_n", ParamVal::U32(n192 as u32)),
+                        ("p_k", ParamVal::U32(k192 as u32)),
+                        ("p_groups", ParamVal::U32(1)),
+                    ],
+                    vec![
+                        [vec![0xFF; x_at], bf16_bytes(&ones_x)].concat(),
+                        [vec![0xFF; w_at], bf16_bytes(&ones_w)].concat(),
+                        vec![0u8; m192 * n192 * 4],
+                    ],
+                );
+                for (idx, &v) in read_f32s(&res_192.buffers[2]).iter().enumerate() {
+                    assert_eq!(v, 192.0, "BF16 unpaired K=192 from {x_at}, {w_at} at {idx}: got {v}");
+                }
             }
         }
 
@@ -6196,11 +6170,10 @@ mod tests {
         }
 
         // Planner & emission regression witnesses:
-        // (1) BF16 `sm_103a` `M64, tile_n=48, tile_k=64`: `derive_gemm_swizzle_for_tile` yields
-        //     `None`, so `derive_gemm_plan` MUST NOT pair `uses_tma=true` with invalid `None`
-        //     128B-row TMA layout; instead it demotes cleanly to legal non-TMA `mma.sync` across
-        //     Dense, GroupedGmm, and LinearCe (and rejects `uses_clc=true`), while `tile_n=192`
-        //     retains legal `B64` TMA atoms (`64B` inner box) and `tcgen05` TMEM.
+        // (1) BF16 `sm_103a` `M64, tile_n=48, tile_k=64`: no swizzle fits such a tile, and TMA cannot lay
+        //     its rows out without one. So they are staged, in pieces of 16 bytes, and `tcgen05` multiplies
+        //     them, in Dense, GroupedGmm and LinearCe and with `uses_clc=true`. `tile_n=192` has a swizzle
+        //     (`B64`), and TMA loads it.
         assert_eq!(
             derive_gemm_swizzle_for_tile(NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Bf16, 64, 48, 64),
             SwizzleMode::None
@@ -6217,10 +6190,10 @@ mod tests {
             req48.requested_tile_n = 48;
             req48.requested_tile_k = 64;
             let p48 = derive_gemm_plan(req48, facts103).unwrap();
-            assert!(!p48.uses_tma && p48.swizzle == SwizzleMode::None && p48.tmem_columns == 0);
+            assert!(!p48.uses_tma && p48.swizzle == SwizzleMode::None && p48.tmem_columns > 0);
             let k48 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req48, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             assert!(!k48.uses_tma && k48.formal_abi.tma_expectations.is_empty());
-            // Execute emitted `sm_103a` M64×N48×K64 non-TMA fallback in `ptx_eval` against f64 truth.
+            // Execute it in `ptx_eval` against f64 truth.
             let mut a48 = vec![0.0f32; 64 * 64];
             let mut b48 = vec![0.0f32; 48 * 64];
             for r in 0..64 {
@@ -6252,13 +6225,13 @@ mod tests {
             for r in 0..48 {
                 assert!((out48[r * 48 + r] - 3.0).abs() < 1e-3, "m64n48k64 diag ({r},{r})={}", out48[r * 48 + r]);
             }
-            // Same shape with `uses_clc=true` must be rejected (CLC requires legal TMA swizzle).
-            assert!(derive_gemm_plan(GemmPlanRequest { uses_clc: true, ..req48 }, facts103).is_err());
-            // Same shape on GroupedGmm and LinearCe also demotes cleanly to non-TMA `mma.sync`.
+            let clc48 = derive_gemm_plan(GemmPlanRequest { uses_clc: true, ..req48 }, facts103).unwrap();
+            assert!(clc48.uses_clc && clc48.tmem_columns > 0);
+            // Same shape on GroupedGmm and LinearCe.
             let g48 = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 2, persistent: true, ..req48 },
             b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
-            assert!(!g48.uses_tma && g48.formal_abi.tma_expectations.is_empty());
+            assert!(!g48.uses_tma && g48.tmem_columns > 0);
             let l48 = emit_linear_ce_fwd_ptx(LinearCeSpec {
                 target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest { kind: GemmKernelKind::LinearCe, ..req48 },
@@ -6266,7 +6239,7 @@ mod tests {
                 emit_best: false,
                 keep_oob_logsumexp: false,
             }).unwrap();
-            assert!(!l48.uses_tma && l48.formal_abi.tma_expectations.is_empty());
+            assert!(!l48.uses_tma && l48.tmem_columns > 0);
             // Contrast: `tile_n=192` keeps legal `B64` TMA descriptor contract (`64B` atoms).
             let k192 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest { n: 192, requested_tile_n: 192, ..req48 },
@@ -6295,7 +6268,7 @@ mod tests {
             let p = derive_gemm_plan(req, facts).unwrap();
             assert!(p.smem_bytes >= 384 * 40, "mma.sync LinearCe SMEM {} < 15360", p.smem_bytes);
         }
-        // (3) Odd-K (`K=65`) on `sm_103a` cleanly legalizes and emits `mma.sync` for both `GroupedGmm` & `LinearCe`.
+        // (3) Odd-K (`K=65`) on `sm_103a` stays on `tcgen05` for both `GroupedGmm` & `LinearCe`.
         {
             let mut g_req = base_stage4_req();
             g_req.kind = GemmKernelKind::GroupedGmm;
@@ -6304,7 +6277,7 @@ mod tests {
             g_req.k = 65;
             g_req.groups = 2;
             let kg = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a, req: g_req, b_kn: false, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
-            assert!(!kg.uses_tma && kg.tmem_columns == 0);
+            assert!(!kg.uses_tma && kg.tmem_columns > 0);
             let mut l_req = base_stage4_req();
             l_req.kind = GemmKernelKind::LinearCe;
             l_req.output_dtype = GemmOutputDType::F32;
@@ -6313,7 +6286,7 @@ mod tests {
             l_req.n = 256;
             l_req.k = 65;
             let kl = emit_linear_ce_fwd_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: l_req, round_logits: false, emit_best: false, keep_oob_logsumexp: false }).unwrap();
-            assert!(!kl.uses_tma && kl.tmem_columns == 0);
+            assert!(!kl.uses_tma && kl.tmem_columns > 0);
             // `accurate=true` switches LinearCe forward & merge from `.ftz.` to IEEE-subnormal `ex2`/`lg2`.
             assert!(kl.ptx_text.contains("ex2.approx.ftz.f32"));
             let kl_acc = emit_linear_ce_fwd_ptx(LinearCeSpec {
@@ -6663,7 +6636,7 @@ mod tests {
             }
         }
 
-        // 3. Unaligned-N Blackwell fallback (`N = 26` BF16 -> `N % 8 != 0`, non-TMA `mma.sync` KN staging)
+        // 3. Blackwell with rows TMA cannot load on either side (`K = 37`, and an N-minor B of `N = 26`)
         //    AND Ampere `sm_80` grouped `gmm` (`W[2, 48, 30]`, `SwigluPacked`, `GatheredRows`).
         let odd_n_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::F32,
@@ -6678,7 +6651,7 @@ mod tests {
         req: odd_n_req,
         b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
-        assert!(!k_odd.uses_tma && k_odd.formal_abi.tma_expectations.is_empty());
+        assert!(!k_odd.uses_tma && k_odd.tmem_columns > 0);
         let oa: Vec<f32> = (0..19 * 37)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 9) as f32 - 4.0) * 0.25)))
             .collect();
@@ -6710,7 +6683,7 @@ mod tests {
                 let got = o_out[r * 26 + c] as f64;
                 assert!(
                     (got - want).abs() <= 1e-3 * want.abs().max(1.0),
-                    "Unaligned-N KN fallback mismatch at ({r},{c}): got={got} want={want}"
+                    "Unaligned-N KN mismatch at ({r},{c}): got={got} want={want}"
                 );
             }
         }
@@ -7059,9 +7032,8 @@ mod tests {
         .unwrap();
         assert!(bf_k.formal_abi.zeroed_ret_indices.is_empty());
 
-        // 3. Layout-aware KN schedule on unaligned `N=17, K=1024` on sm103a:
-        //    - `uses_clc=true` is rejected instead of silently dropping CLC.
-        //    - `uses_clc=false` derives non-TMA `mma.sync` overwrite (`splits=1, tmem=0, zeroed=[]`).
+        // 3. An N-minor B of `N=17` on sm103a, which TMA cannot load: it is staged, beside an A that TMA loads, with CLC
+        //    and without.
         let kn17_clc = GemmPlanRequest {
             output_dtype: GemmOutputDType::F32,
             m: 128,
@@ -7071,36 +7043,54 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        assert_eq!(
-            derive_gemm_plan_for_layout(kn17_clc, b300, true),
-            Err(GemmPlanError::TileUnsupportedOnFamily)
-        );
-        assert!(
-            emit_stage4_gemm_ptx(Stage4GemmSpec {
+        for uses_clc in [true, false] {
+            let req = GemmPlanRequest { uses_clc, ..kn17_clc };
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, true).unwrap();
+            // TMA loads A, whose K is even, and not B.
+            assert!(plan.uses_tma && !plan.b_uses_tma && swizzle.is_some());
+            assert!(plan.uses_clc == uses_clc && plan.tmem_columns > 0);
+            let kernel = emit_stage4_gemm_ptx(Stage4GemmSpec {
                 target_sm: TargetSm::Sm103a,
-                req: kn17_clc,
+                req,
                 b_kn: true,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,
                 round_pre_act: false,
             })
-            .is_err()
-        );
-        let kn17_ok = GemmPlanRequest { uses_clc: false, ..kn17_clc };
-        let (kn17_plan, kn17_swz) = derive_gemm_plan_for_layout(kn17_ok, b300, true).unwrap();
-        assert!(kn17_swz.is_none() && !kn17_plan.uses_tma && kn17_plan.splits == 1);
-        assert_eq!(kn17_plan.tmem_columns, 0);
-        let kn17_k = emit_stage4_gemm_ptx(Stage4GemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: kn17_ok,
-            b_kn: true,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        })
-        .unwrap();
-        assert!(!kn17_k.uses_tma && kn17_k.formal_abi.zeroed_ret_indices.is_empty());
-        assert_eq!(kn17_k.smem_bytes, kn17_plan.smem_bytes);
+            .unwrap();
+            assert_eq!(kernel.formal_abi.tma_expectations.len(), 1);
+            assert_eq!(kernel.smem_bytes, plan.smem_bytes);
+        }
+        //    Tensor cores do not read a TF32 B N-minor, whose rows are then of K. TMA loads neither it nor a gathered A, and
+        //    two stages fit with the rows kept beside both.
+        for (target_sm, n) in
+            [(TargetSm::Sm90a, 128), (TargetSm::Sm90a, 129), (TargetSm::Sm100a, 128), (TargetSm::Sm100a, 129)]
+        {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Tf32,
+                output_dtype: GemmOutputDType::F32,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 128,
+                n,
+                k: 128,
+                groups: 2,
+                uses_pdl: false,
+                ..base
+            };
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, true).unwrap();
+            assert!(!plan.uses_tma && !plan.b_uses_tma && swizzle.is_none() && plan.stages >= 2);
+            emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: true,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .unwrap();
+        }
 
         // 4. Software (`sm_80`) vs hardware (`sm_100a`) E4M3FN & UE8M0 NaN decode parity in SplitKGemv.
         let (m_v, n_v, k_v) = (1usize, 16usize, 32usize);

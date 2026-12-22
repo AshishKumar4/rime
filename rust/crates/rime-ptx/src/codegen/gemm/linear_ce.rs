@@ -22,8 +22,8 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{
-    Copies, SplitBarriers, StepRing, emit_shared_ring, emit_split_ring, insert_tmem_free, one_tile,
-    with_ring_registers,
+    Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
+    insert_tmem_free, one_tile, with_ring_registers,
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
@@ -35,10 +35,11 @@ use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest,
     derive_gemm_plan,
 };
+use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
+    encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
@@ -402,12 +403,22 @@ fn build_linear_ce_blackwell(
     let mma_bars = tma_bars + stages * 8;
     let tmem_addr_off = mma_bars + stages * 8;
     let idesc = encode_tcgen05_idesc(req.dtype, plan.tile_m, plan.tile_n);
-    let (lbo, sbo) = swizzle_lbo_sbo(plan.swizzle);
-    let desc_template = encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle);
+    let desc = |rows: u32| {
+        let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
+    };
+    let (desc_a, desc_b) = (desc(plan.tile_m), desc(plan.tile_n));
     let tk_step = req.dtype.tcgen05_k();
     let k_subtiles = (plan.tile_k / tk_step).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(tk_step).unwrap_or(16);
-    let atom_bytes = tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+    let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+    let staging = Staging::of_tile(
+        req.dtype,
+        plan,
+        tx_bytes,
+        &[("%r_arow", "%r_M", plan.tile_m, 0), ("%r_bcol", "%r_V", plan.tile_n, a_bytes)],
+    );
+
     let tc_kind = req.dtype.tcgen05_kind();
     let subtile_off =
         |rows: u32, ks: u32| tma_atom_subtile_offset(rows, atom_bytes, k_sub_stride_bytes, ks);
@@ -418,10 +429,8 @@ fn build_linear_ce_blackwell(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-    body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-    body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-    body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
+    staging.emit_operand(&mut body, 0, "a");
+    staging.emit_operand(&mut body, 1, "b");
     body.push("ld.param.u64 %rd_tgt, [p_targets];".into());
     body.push("cvta.to.global.u64 %rd_tgt, %rd_tgt;".into());
     if has_bias {
@@ -444,6 +453,7 @@ fn build_linear_ce_blackwell(
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_V, [p_v];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
+    staging.emit_setup(&mut body);
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
 
@@ -457,6 +467,8 @@ fn build_linear_ce_blackwell(
     body.push(format!("add.u32 %r_mma_bars, %r_smem, {mma_bars};"));
     body.push(format!("add.u32 %r_taddr, %r_smem, {tmem_addr_off};"));
     body.push(format!("add.u32 %r_done, %r_smem, {};", tmem_addr_off + 8));
+    staging.emit_bars(&mut body, "%r_smem", tmem_addr_off + 16);
+    let loaded = staging.loaded_arrivals(plan.uses_tma);
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
 
@@ -470,8 +482,9 @@ fn build_linear_ce_blackwell(
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
     for s in 0..stages {
         let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_tma_bars + {off}], 1;"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_tma_bars + {off}], {loaded};"));
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_mma_bars + {off}], 1;"));
+        staging.emit_bar_init(&mut body, s);
     }
     body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
     body.push("L_MBAR_DONE:".into());
@@ -527,9 +540,9 @@ fn build_linear_ce_blackwell(
             body.push("shr.u32 %r_db, %r_db, 4;".into());
             body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
             body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_template};"));
+            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
             body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_template};"));
+            body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
             if ks == 0 {
                 body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
             } else {
@@ -540,7 +553,7 @@ fn build_linear_ce_blackwell(
             ));
         }
     };
-    emit_split_ring(&mut body, ring, bars, &load, &product);
+    emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
     // Zero-shuffle 2-pass TMEM online softmax: each thread owns 1 full row (`%r_grow`).
     body.push("L_K_DONE:".into());
@@ -695,7 +708,7 @@ fn build_linear_ce_blackwell(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
+        reg_decls: staging.with_registers(reg_decls),
         body: body.into(),
     }
 }
@@ -717,14 +730,24 @@ fn build_linear_ce_hopper(
     let stages = plan.stages;
     let full_bars = stage_stride * stages;
     let empty_bars = full_bars + stages * 8;
-    let (lbo, sbo) = swizzle_lbo_sbo(plan.swizzle);
-    let desc_template = encode_smem_matrix_desc(0, lbo, sbo, 0, plan.swizzle);
+    let desc = |rows: u32| {
+        let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
+        encode_smem_matrix_desc(0, lbo, sbo, 0, plan.swizzle)
+    };
+    let (desc_a, desc_b) = (desc(plan.tile_m), desc(plan.tile_n));
     let wk = req.dtype.wgmma_k();
     let k_subtiles = (plan.tile_k / wk).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
-    let atom_bytes = tma_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+    let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
+    let staging = Staging::of_tile(
+        req.dtype,
+        plan,
+        tx_bytes,
+        &[("%r_arow", "%r_M", plan.tile_m, 0), ("%r_bcol", "%r_V", plan.tile_n, a_bytes)],
+    );
+
     let cwg_a_stride_bytes = 64 * atom_bytes;
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     let n_acc_regs = plan.tile_n / 2;
@@ -735,10 +758,8 @@ fn build_linear_ce_hopper(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-    body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-    body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-    body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
+    staging.emit_operand(&mut body, 0, "a");
+    staging.emit_operand(&mut body, 1, "b");
     body.push("ld.param.u64 %rd_tgt, [p_targets];".into());
     body.push("cvta.to.global.u64 %rd_tgt, %rd_tgt;".into());
     if has_bias {
@@ -761,6 +782,7 @@ fn build_linear_ce_hopper(
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_V, [p_v];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
+    staging.emit_setup(&mut body);
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
 
@@ -774,15 +796,18 @@ fn build_linear_ce_hopper(
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars};"));
+    staging.emit_bars(&mut body, "%r_smem", empty_bars + stages * 8);
+    let loaded = staging.loaded_arrivals(plan.uses_tma);
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
     for s in 0..stages {
         let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], 1;"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {loaded};"));
         body.push(format!(
             "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
         ));
+        staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
     body.push("fence.proxy.async.shared::cta;".into());
@@ -793,50 +818,28 @@ fn build_linear_ce_hopper(
 
     // Producer warpgroup: dec regs collectively, retire non-leader lanes immediately.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    body.push("@!%p_t0 bra L_PROD_EXIT;".into());
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_epar, 0;".into());
-    body.push("mov.u32 %r_kidx, 0;".into());
-    body.push("L_PROD_K:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-    body.push("@%p_kdone bra L_PROD_EXIT;".into());
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-    body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
-    body.push(format!("setp.lt.u32 %p_pre, %r_kidx, {stages};"));
-    body.push("@%p_pre bra L_ISSUE_TMA;".into());
-    body.push("L_SPIN_EMPTY:".into());
-    body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_ebar], %r_epar;".into());
-    body.push("@!%p_wait bra L_SPIN_EMPTY;".into());
-    body.push("L_ISSUE_TMA:".into());
-    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    body.push(format!(
-        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-    ));
-    body.push(format!("mul.lo.u32 %r_kcoord, %r_kidx, {};", plan.tile_k));
-    emit_lce_tma_2d(
-        &mut body,
-        req.dtype,
-        plan.swizzle,
-        plan.tile_k,
-        plan.tile_m,
-        plan.tile_n,
-        "%r_sbase",
-        "%r_bbase",
-        "%r_kcoord",
-        "%r_arow",
-        "%r_bcol",
-        "%r_fbar",
-        a_bytes,
-    );
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push(format!("setp.ge.u32 %p_not_pre, %r_kidx, {stages};"));
-    body.push("and.pred %p_flip, %p_wrap, %p_not_pre;".into());
-    body.push("@%p_flip xor.b32 %r_epar, %r_epar, 1;".into());
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_PROD_K;".into());
+    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
+    emit_producer(&mut body, ring, &staging, &|body, step, _| {
+        body.push(format!(
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
+        ));
+        body.push(format!("mul.lo.u32 %r_kcoord, {step}, {};", plan.tile_k));
+        emit_lce_tma_2d(
+            body,
+            req.dtype,
+            plan.swizzle,
+            plan.tile_k,
+            plan.tile_m,
+            plan.tile_n,
+            "%r_sbase",
+            "%r_bbase",
+            "%r_kcoord",
+            "%r_arow",
+            "%r_bcol",
+            "%r_fbar",
+            a_bytes,
+        );
+    });
     body.push("L_PROD_EXIT:".into());
     body.push("ret;".into());
 
@@ -879,12 +882,12 @@ fn build_linear_ce_hopper(
         body.push("shr.u32 %r_da, %r_da, 4;".into());
         body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
         body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_template};"));
+        body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
         body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
         body.push("shr.u32 %r_db, %r_db, 4;".into());
         body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
         body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-        body.push(format!("or.b64 %rd_db, %rd_db, {desc_template};"));
+        body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
         body.push(wgmma_inst.clone());
     }
     body.push("wgmma.commit_group.sync.aligned;".into());
@@ -1041,7 +1044,7 @@ fn build_linear_ce_hopper(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_pool".into()),
-        reg_decls,
+        reg_decls: staging.with_registers(reg_decls),
         body: body.into(),
     }
 }
@@ -1508,13 +1511,9 @@ pub fn emit_linear_ce_fwd_ptx_with_facts(
     let plan = one_tile(derive_gemm_plan(spec.req, facts)?);
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let exec_family = if !plan.uses_tma {
-        NvidiaIsaFamily::AmpereAdaMmaSync
-    } else {
-        plan.family
-    };
+    let exec_family = plan.exec_family();
     let isa_plan =
-        legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, plan.uses_tma)?;
+        legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family)?;
 
     let kernel_name = format!(
         "rime_lce_fwd_{}_{}{}{}{}{}_{}x{}x{}_{}",

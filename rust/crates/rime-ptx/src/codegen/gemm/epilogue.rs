@@ -11,7 +11,7 @@ use crate::codegen::gemm::hooks::emit_gelu_f32;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode,
 };
-use crate::codegen::ir::{MmaDType, SwizzleMode, effective_local_swizzle};
+use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
@@ -609,58 +609,15 @@ pub fn format_hopper_wgmma_ss_inst(
     format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, false)
 }
 
-/// Derives the MN-major TMA swizzle mode for N-minor `B[K, N]` / `W[G, K, N]` (`b_kn = true`)
-/// when native hardware MN-major TMA + MMA (`tcgen05` `b_mn_major=1` on Blackwell or `wgmma`
-/// `trans_b=1` for BF16/F16 on Hopper) is legal for `req` and `plan`; returns `None` when
-/// non-TMA KN-to-K-major SMEM staging must be used instead.
-pub fn gemm_kn_b_tma_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<SwizzleMode> {
-    if !plan.uses_tma
-        || matches!(
-            req.scale_mode,
-            GemmScaleMode::BlockScaledMxFp8
-                | GemmScaleMode::BlockScaledNvFp4
-                | GemmScaleMode::WeightOnlyMxFp8
-        )
-    {
-        return None;
-    }
-    let hw_ok = match plan.family {
-        // PTX ISA 9.7.18.10.1: transposed TF32 operands of `tcgen05.mma` require 128B swizzle
-        // with 32B atoms (not emitted); fall back to K-major SMEM staging for Blackwell TF32 `b_kn`.
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            !req.dtype.is_block_scaled_fp4() && !matches!(req.dtype, MmaDType::Tf32)
-        }
-        NvidiaIsaFamily::HopperWgmmaTma => matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16),
-        _ => false,
-    };
-    if !hw_ok {
-        return None;
-    }
-    let n_align = match req.dtype {
-        MmaDType::Tf32 => 4u32,
-        MmaDType::Bf16 | MmaDType::F16 => 8u32,
-        MmaDType::F8E4M3 | MmaDType::F8E5M2 => 16u32,
-        MmaDType::NvFp4 | MmaDType::MxFp4 => return None,
-    };
-    if !req.n.is_multiple_of(n_align) {
-        return None;
-    }
-    let (_, box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
-    let box_n_bytes = req.dtype.checked_tile_bytes(box_n)?;
-    if box_n_bytes < 16 || !box_n_bytes.is_multiple_of(16) {
-        return None;
-    }
-    Some(effective_local_swizzle(req.dtype, box_n, plan.swizzle))
+/// How an N-minor B (`B[K, N]`, `W[G, K, N]`) lies in the stages of `plan`; `None` where it lies K-minor, transposed.
+pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<SwizzleMode> {
+    let (_, box_n) = super::plan::derive_gemm_box_mn(plan, req.epilogue);
+    super::plan::gemm_n_minor_swizzle(plan.family, req.dtype, box_n, plan.swizzle)
 }
 
-/// Single layout-aware GEMM schedule planner shared across dense `rime.gemm`, grouped
-/// `rime.grouped_gmm`, XLA planning, and Python `codegen_plan_gemm_launch`.
-///
-/// Validates `b_kn` against packed FP4/block-scaled layouts, preserves explicit `uses_clc=true`
-/// requirements (never silently downgrading CLC to non-CLC `mma.sync`), and when `b_kn=true`
-/// cannot use native MN-major TMA re-plans through the Lean-proved `derive_gemm_plan` with the
-/// real device's `facts` (`supports_tma = false`, `supports_cta_group_2 = false`) instead of
-/// fabricating another SM's hardware facts.
+/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, for dense `rime.gemm`, grouped
+/// `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`. Returns with the plan how such a B lies in
+/// its stages: N-minor with that swizzle, or K-minor where `None`.
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -677,26 +634,8 @@ pub fn derive_gemm_plan_for_layout(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let plan = super::plan::derive_gemm_plan(req, facts)?;
-    if !b_kn {
-        return Ok((plan, None));
-    }
-    if let Some(b_swz) = gemm_kn_b_tma_swizzle(req, plan) {
-        return Ok((plan, Some(b_swz)));
-    }
-    if req.uses_clc {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if !plan.uses_tma {
-        return Ok((plan, None));
-    }
-    let no_tma_facts = NvidiaTargetFacts {
-        supports_tma: false,
-        supports_cta_group_2: false,
-        ..facts
-    };
-    let fallback_plan = super::plan::derive_gemm_plan(req, no_tma_facts)?;
-    Ok((fallback_plan, None))
+    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn)?;
+    Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
 }
 
 /// Derives a layout-aware GEMM plan honoring caller split-K capability and optional explicit
@@ -723,8 +662,6 @@ pub fn derive_gemm_plan_for_layout_with_splits(
             && !req.accumulate
             && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
             && !req.uses_clc
-            && (b_kn_swz.is_some() || !b_kn)
-            && plan.uses_tma
     } else if is_tgmm {
         allow_split_k
             && matches!(req.output_dtype, GemmOutputDType::F32)
@@ -959,16 +896,13 @@ pub fn emit_tma_kn_b_atoms(
     }
 }
 
-/// Shared ISA legalization for Stage 4 GEMM, Grouped GEMM, and LinearCe kernels: honors the
-/// effective execution family (`exec_family`) when odd-K non-TMA fallbacks emit `mma.sync` on
-/// Hopper/Blackwell targets with `tmem_columns == 0`, while keeping strict native MMA legalization
-/// for every `tcgen05`, `wgmma`, and native `mma.sync` kernel.
+/// Shared ISA legalization for Stage 4 GEMM, Grouped GEMM, and LinearCe kernels, whose instructions are
+/// `exec_family`'s.
 pub fn legalize_gemm_isa_request(
     target_sm: TargetSm,
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
-    uses_tma: bool,
 ) -> Result<LegalizedIsaPlan, GemmPlanError> {
     let uses_mma = exec_family == plan.family
         || matches!(
@@ -987,14 +921,14 @@ pub fn legalize_gemm_isa_request(
         threads_per_block: plan.threads_per_block,
         cluster_ctas: plan.cluster_ctas,
         allow_nonportable_cluster: false,
-        uses_tma,
+        uses_tma: plan.uses_tma || plan.b_uses_tma,
         uses_mma,
         uses_cta_group_2: plan.uses_cta_group_2,
         uses_clc: plan.uses_clc,
         uses_pdl: req.uses_pdl,
     };
     let mut isa_plan = legalize_nvidia_request(legalize_req).map_err(GemmPlanError::Legalize)?;
-    if uses_tma
+    if plan.uses_tma
         && matches!(
             exec_family,
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
@@ -1201,18 +1135,13 @@ pub(crate) fn emit_resolve_tile_row(
     }
 }
 
-/// Emits one bounds-safe row-major tile copy `[tile_rows, tile_k]` from global memory into SMEM
-/// `[sbase + smem_off .. +total_bytes]` with exact zero-fill on OOB rows or K columns.
+/// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
+/// memory, zeros where a row or its columns end.
 ///
-/// Selects dynamically at runtime between:
-/// - Fast 16-byte `cp.async.cg.shared.global` when `(k_bytes & 15) == 0` (guaranteeing 16-byte
-///   alignment on every row `lr * k_bytes + lc`), and
-/// - Naturally aligned scalar element loads (`ld.global.{u32,u16,u8}` + `st.shared`) when
-///   `k_bytes % 16 != 0` (e.g., odd-K BF16 rows such as `K = 65` -> `130`-byte stride), preventing
-///   misaligned 16-byte async copies.
-///
-/// Note: caller issues `cp.async.commit_group; cp.async.wait_group 0; bar.sync 0;` after staging
-/// both A and B (harmless no-op on the scalar path).
+/// The threads copy pieces of 16 bytes with `cp.async.cg` where every piece starts at a multiple of 16 bytes: the operand
+/// at `gptr` does, and its rows of `k_bytes` lie a multiple of 16 bytes apart. Otherwise they load and store one element
+/// at a time, each thread those of the same pieces. Neither is known before the launch, so the caller waits for both: for
+/// the copies, and for what the threads wrote themselves.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stage_rowmajor_tile_to_smem(
     body: &mut Vec<String>,
@@ -1229,78 +1158,6 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     core_matrix_layout: bool,
     tag: &str,
 ) {
-    emit_stage_rowmajor_tile_to_smem_inner(
-        body,
-        dtype,
-        tile_rows,
-        tile_k,
-        threads,
-        sbase,
-        smem_off,
-        gptr,
-        k_bytes,
-        k_off,
-        row_src,
-        core_matrix_layout,
-        false,
-        tag,
-    );
-}
-
-/// Same as [`emit_stage_rowmajor_tile_to_smem`] when the kernel's `FormalKernelAbi` already
-/// enforces `k_bytes % 16 == 0` at every legal launch (omits the dead runtime alignment branch
-/// and scalar fallback loop).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_stage_rowmajor_tile_to_smem_aligned(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    tile_rows: u32,
-    tile_k: u32,
-    threads: u32,
-    sbase: &str,
-    smem_off: u32,
-    gptr: &str,
-    k_bytes: &str,
-    k_off: &str,
-    row_src: TileRowSource<'_>,
-    core_matrix_layout: bool,
-    tag: &str,
-) {
-    emit_stage_rowmajor_tile_to_smem_inner(
-        body,
-        dtype,
-        tile_rows,
-        tile_k,
-        threads,
-        sbase,
-        smem_off,
-        gptr,
-        k_bytes,
-        k_off,
-        row_src,
-        core_matrix_layout,
-        true,
-        tag,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_stage_rowmajor_tile_to_smem_inner(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    tile_rows: u32,
-    tile_k: u32,
-    threads: u32,
-    sbase: &str,
-    smem_off: u32,
-    gptr: &str,
-    k_bytes: &str,
-    k_off: &str,
-    row_src: TileRowSource<'_>,
-    core_matrix_layout: bool,
-    k_always_16b_aligned: bool,
-    tag: &str,
-) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
         MmaDType::Bf16 | MmaDType::F16 => 2u32,
@@ -1311,12 +1168,11 @@ fn emit_stage_rowmajor_tile_to_smem_inner(
     let vec_stride = threads * 16;
     let n_vecs = total_bytes.div_ceil(vec_stride).max(1);
 
-    if !k_always_16b_aligned {
-        // Runtime alignment dispatch: `k_bytes & 15 == 0` -> 16B `cp.async.cg`, else scalar loop.
-        body.push(format!("and.b32 %r_remk, {k_bytes}, 15;"));
-        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-        body.push(format!("@%p_v bra L_SCAL_{tag};"));
-    }
+    body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
+    body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
+    body.push("and.b32 %r_remk, %r_remk, 15;".into());
+    body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+    body.push(format!("@%p_v bra L_SCAL_{tag};"));
 
     for v in 0..n_vecs {
         let off_bytes = v * vec_stride;
@@ -1367,14 +1223,10 @@ fn emit_stage_rowmajor_tile_to_smem_inner(
         body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
         body.push(format!("L_CP_{tag}_{v}:"));
     }
-    if k_always_16b_aligned {
-        return;
-    }
     body.push(format!("bra L_STG_DONE_{tag};"));
 
-    // Naturally aligned elementwise copy for unaligned row byte strides (`k_bytes % 16 != 0`).
     body.push(format!("L_SCAL_{tag}:"));
-    body.push(format!("mul.lo.u32 %r_off, %r_tid, {elem_bytes};"));
+    body.push("mov.u32 %r_off, %r_t16;".into());
     body.push(format!("L_SCL_{tag}:"));
     body.push(format!("setp.ge.u32 %p_v, %r_off, {total_bytes};"));
     body.push(format!("@%p_v bra L_STG_DONE_{tag};"));
@@ -1425,7 +1277,10 @@ fn emit_stage_rowmajor_tile_to_smem_inner(
         2 => body.push("st.shared.u16 [%r_dst], %uh0;".into()),
         _ => body.push("st.shared.u8 [%r_dst], %r_cvt;".into()),
     }
-    body.push(format!("add.u32 %r_off, %r_off, {};", threads * elem_bytes));
+    body.push(format!("add.u32 %r_off, %r_off, {elem_bytes};"));
+    body.push("and.b32 %r_remk, %r_off, 15;".into());
+    body.push("setp.eq.u32 %p_v, %r_remk, 0;".into());
+    body.push(format!("@%p_v add.u32 %r_off, %r_off, {};", (threads - 1) * 16));
     body.push(format!("bra L_SCL_{tag};"));
     body.push(format!("L_STG_DONE_{tag}:"));
 }

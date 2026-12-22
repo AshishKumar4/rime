@@ -1649,6 +1649,7 @@ fn codegen_plan_gemm_launch<'py>(
     d.set_item("persistent", plan.persistent)?;
     d.set_item("uses_clc", plan.uses_clc)?;
     d.set_item("uses_tma", plan.uses_tma)?;
+    d.set_item("b_uses_tma", plan.b_uses_tma)?;
     d.set_item("splits", plan.splits)?;
     d.set_item("swizzle", plan.swizzle.tag())?;
     d.set_item("active_ctas", plan.active_ctas)?;

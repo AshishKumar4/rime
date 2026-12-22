@@ -1420,12 +1420,8 @@ pub(crate) const fn tma_atom_subtile_offset(
     sub_bytes: u32,
     step: u32,
 ) -> u32 {
-    let sub = if sub_bytes > 0 { sub_bytes } else { 1 };
-    let per_atom = atom_bytes / sub;
-    let steps_per_atom = if per_atom > 0 { per_atom } else { 1 };
-    let atom = step / steps_per_atom;
-    let inner = step % steps_per_atom;
-    atom * rows * atom_bytes + inner * sub_bytes
+    let column = step * sub_bytes;
+    column / atom_bytes * rows * atom_bytes + column % atom_bytes
 }
 
 /// Swizzles `offset`, a register with the byte of a tile that starts at a multiple of 1024, as TMA does when it writes the

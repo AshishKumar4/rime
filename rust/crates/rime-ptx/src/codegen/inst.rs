@@ -439,6 +439,7 @@ spelled! {
         SetpNeU64 = "setp.ne.u64",
         SetpNeuF32 = "setp.neu.f32",
         SetpNeuF64 = "setp.neu.f64",
+        ShfRB32 = "shf.r.clamp.b32",
         ShlB32 = "shl.b32",
         ShlB64 = "shl.b64",
         ShrS32 = "shr.s32",
@@ -550,7 +551,8 @@ impl ScalarOp {
             | Self::SelpB64
             | Self::SelpF32
             | Self::SelpU16
-            | Self::SelpU32 => 3,
+            | Self::SelpU32
+            | Self::ShfRB32 => 3,
             _ => 2,
         }
     }

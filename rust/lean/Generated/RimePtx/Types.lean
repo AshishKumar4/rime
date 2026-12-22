@@ -659,7 +659,7 @@ inductive codegen.gemm.plan.GemmOutputDType where
 | NvFp4 : codegen.gemm.plan.GemmOutputDType
 
 /-- [rime_ptx::codegen::gemm::plan::GemmEpilogue]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 88:0-100:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 115:0-127:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmEpilogue where
@@ -674,7 +674,7 @@ inductive codegen.gemm.plan.GemmEpilogue where
 | GegluPacked : codegen.gemm.plan.GemmEpilogue
 
 /-- [rime_ptx::codegen::gemm::plan::GemmScaleMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 132:0-143:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 159:0-170:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmScaleMode where
@@ -685,7 +685,7 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | WeightOnlyMxFp8 : codegen.gemm.plan.GemmScaleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 159:0-177:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 200:0-218:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmPlanError where
@@ -710,7 +710,7 @@ inductive codegen.gemm.plan.GemmPlanError where
   codegen.gemm.plan.GemmPlanError
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 181:0-203:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 222:0-244:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmPlanRequest where
   kind : codegen.gemm.plan.GemmKernelKind
@@ -735,7 +735,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_stages : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 207:0-229:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 248:0-273:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -756,9 +756,17 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   persistent : Bool
   uses_clc : Bool
   uses_tma : Bool
+  b_uses_tma : Bool
   splits : Std.U32
   swizzle : codegen.ir.SwizzleMode
   active_ctas : Std.U32
+
+/-- [rime_ptx::codegen::gemm::plan::GemmRows]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2052:0-2056:1 -/
+structure codegen.gemm.plan.GemmRows where
+  a_tma : Bool
+  b_tma : Bool
+  b_n_minor : Bool
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
     Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 108:0-125:1
@@ -913,7 +921,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   direct_pkd_gram : Bool
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 938:0-954:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 942:0-958:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -933,7 +941,7 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   sb_off : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1365:0-1376:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1369:0-1380:1
     Visibility: public -/
 structure codegen.recurrence.plan.StagedStepSmemLayout where
   q_off : Std.U32
