@@ -572,7 +572,7 @@ vstd::prelude::verus! {
         forall|e: Event| #[trigger] final(events)@.contains(e) <==> old(events)@.contains(e),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-fn sort_events(events: &mut Vec<Event>) {
+fn sort_events(events: &mut [Event]) {
     events.sort_unstable_by_key(|e| e.time);
 }
 
@@ -591,7 +591,7 @@ fn sort_events(events: &mut Vec<Event>) {
         forall|i: int| 0 <= i < old(tree)@.len() && !(b <= i < b + 2 * m) ==>
             #[trigger] final(tree)@[i] == old(tree)@[i],
 ))]
-fn set_leaf(tree: &mut Vec<u64>, b: usize, m: usize, entry: usize, value: u64) {
+fn set_leaf(tree: &mut [u64], b: usize, m: usize, entry: usize, value: u64) {
     proof_decl! {
         let ghost before = tree@;
         assert(b + 2 * m <= usize::MAX);
@@ -727,7 +727,7 @@ pub fn live_profile(slots: &[Vec<Interval>], budget: Option<u64>) -> LiveProfile
     proof_decl! {
         let ghost built = events@;
     }
-    sort_events(&mut events);
+    sort_events(events.as_mut_slice());
     proof! {
         let n = slots@.len() as int;
         assert forall|k: int| 0 <= k < events@.len() implies event_ok(#[trigger] events@[k], slots@, n) by {
@@ -827,7 +827,7 @@ pub fn live_profile(slots: &[Vec<Interval>], budget: Option<u64>) -> LiveProfile
                 let ghost prior = tree@;
             }
             let before = tree[b + 1];
-            set_leaf(&mut tree, b, m, e.entry, value);
+            set_leaf(tree.as_mut_slice(), b, m, e.entry, value);
             let after = tree[b + 1];
             proof! {
                 let n = slots@.len() as int;
