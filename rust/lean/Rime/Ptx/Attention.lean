@@ -1155,7 +1155,7 @@ private theorem validate_prefill_tiles_spec
            | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
            | .F8E4M3 => ok false | .F8E5M2 => ok false
            | .NvFp4 => ok false | .MxFp4 => ok false) ⦃ _ => True ⦄ := by
-        cases dtype <;> simp only [WP.spec_ok]
+        cases dtype <;> simp
       apply WP.spec_bind htf32
       intro btf32 _
       cases btf32

@@ -2431,6 +2431,29 @@ def codegen_emit_gather_row_ptx(
     row_width_hint: int = 2560,
     out_dtype: str | None = None,
 ) -> GeneratedKernelDict: ...
+class XlaCompositePlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+    plan_digest: str | None
+    custom_call_target: str | None
+    operand_layouts: list[list[int]]
+    result_layouts: list[list[int]]
+    output_aliases: list[tuple[int, int]]
+
+def codegen_plan_xla_composite(
+    target_sm: str,
+    composite_name: str,
+    operands: Sequence[tuple[str, Sequence[int]]],
+    results: Sequence[tuple[str, Sequence[int]]],
+    attrs: dict[str, object] | None = None,
+    *,
+    composite_version: int = 1,
+    has_inplace_accumulator: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
+    driver_ptx_major: int = 0,
+    driver_ptx_minor: int = 0,
+) -> XlaCompositePlanDict: ...
 def codegen_plan_gemm_launch(
     target_sm: str,
     m: int,

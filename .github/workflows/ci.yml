@@ -336,7 +336,7 @@ jobs:
           target = rime.facts_catalog_targets()["sm103"]
           assert type(target).__module__ == "rime._rime"
           assert pickle.loads(pickle.dumps(target)) == target
-          assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx"]
+          assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx_text"]
           plan_ok = rime.codegen_plan_xla_composite(
               "sm_103a", "rime.row_norm_fwd",
               [("bf16", [64, 128]), ("bf16", [128])], [("bf16", [64, 128]), ("f32", [64])],

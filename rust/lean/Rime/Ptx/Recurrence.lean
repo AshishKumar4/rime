@@ -927,14 +927,19 @@ theorem validate_chunked_recurrence_tiles_spec
                             else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                       else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
                     else do
-                      let b2 ← match cfg.dtype with
-                        | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
-                        | .F8E4M3 => ok false | .F8E5M2 => ok false
-                        | .NvFp4 => ok false | .MxFp4 => ok false
+                      let (md, b2) ←
+                        match cfg.dtype with
+                        | .Bf16 => ok (codegen.ir.MmaDType.Bf16, false)
+                        | .F16 => ok (codegen.ir.MmaDType.F16, false)
+                        | .Tf32 => ok (codegen.ir.MmaDType.Tf32, true)
+                        | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+                        | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+                        | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+                        | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
                       if b2 = true then do
                         let b3 ← match rs with | .IntraChunkSolve => ok true | .InterChunkState => ok false | .ChunkOutput => ok false
                         if b3 = true then do
-                          let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
+                          let tc_k ← codegen.ir.MmaDType.tcgen05_k md
                           if tile_m != 64#u32 then
                             if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                             else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
@@ -961,7 +966,7 @@ theorem validate_chunked_recurrence_tiles_spec
                             else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                         else ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
                       else do
-                        let tc_k ← codegen.ir.MmaDType.tcgen05_k cfg.dtype
+                        let tc_k ← codegen.ir.MmaDType.tcgen05_k md
                         if tile_m != 64#u32 then
                           if tile_m != 128#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                           else if tile_n = 0#u32 then ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
@@ -1159,17 +1164,23 @@ theorem validate_chunked_recurrence_tiles_spec
                 · rw [ite_eq_right Bool.false_ne_true]
                   have hdt_tf32 :
                       (match cfg.dtype with
-                       | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
-                       | .F8E4M3 => ok false | .F8E5M2 => ok false
-                       | .NvFp4 => ok false | .MxFp4 => ok false) ⦃ _ => True ⦄ := by
-                    cases cfg.dtype <;> simp only [WP.spec_ok]
-                  apply WP.spec_bind hdt_tf32
-                  intro b2 _
+                       | .Bf16 => ok (codegen.ir.MmaDType.Bf16, false)
+                       | .F16 => ok (codegen.ir.MmaDType.F16, false)
+                       | .Tf32 => ok (codegen.ir.MmaDType.Tf32, true)
+                       | .F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
+                       | .F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
+                       | .NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
+                       | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
+                        p.1 = cfg.dtype ⦄ := by
+                    cases cfg.dtype <;> simp
+                  apply spec_bind_prod2 hdt_tf32
+                  rintro md b2 hmd
+                  dsimp only at hmd
                   cases b2
-                  · rw [ite_eq_right Bool.false_ne_true]
+                  · rw [ite_eq_right Bool.false_ne_true, hmd]
                   · rw [ite_eq_left rfl]
                     cases rs
-                    · rw [bind_ok, ite_eq_left rfl]
+                    · rw [bind_ok, ite_eq_left rfl, hmd]
                     · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
                     · rw [bind_ok, ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
                   all_goals
