@@ -1586,6 +1586,40 @@ mod tests {
         assert!(kernel("").is_err());
     }
 
+    /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
+    #[test]
+    fn a_commit_publishes_no_store() {
+        let kernel = |count: u32, arrive: &str| {
+            handwritten(1, format!(
+                "ld.param.u64 %rd0, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0;
+                 setp.ne.u32 %p1, %r0, 96;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 bar.sync 0;
+                 @%p0 st.shared.u32 [%r1+8], %r1;
+                 @%p0 {arrive}
+                 @%p1 bra L_JOIN;
+                 L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r1], 0;
+                 @!%p2 bra L_POLL;
+                 ld.shared.u32 %r2, [%r1+8];
+                 L_JOIN: mul.wide.u32 %rd1, %r0, 4;
+                 add.u64 %rd1, %rd0, %rd1;
+                 st.global.f32 [%rd1], %f0;
+                 ret;"
+            ))
+        };
+        let release = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
+        assert_eq!(kernel(1, release), Ok(()));
+        let commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];";
+        let race = kernel(1, commit).expect_err("nothing orders the store before the load");
+        assert!(race.contains("a write"), "{race}");
+        let many = kernel(1 << 20, release).expect_err("more arrivals than an mbarrier counts");
+        assert!(many.contains("counts at most"), "{many}");
+    }
+
     /// The warps of a group agree on what they multiply in every cluster, not only in the first. In the second, each
     /// of these adds to its descriptor.
     #[test]

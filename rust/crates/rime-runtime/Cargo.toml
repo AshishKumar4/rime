@@ -12,14 +12,12 @@ publish = false
 [dependencies]
 # The commit that made `Function::set_max_dynamic_shared_memory_bytes` public; no release has it yet.
 cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+libloading = "0.8"
 rime-facts = { path = "../rime-facts" }
 rime-ffi = { path = "../rime-ffi" }
 rime-graph = { path = "../rime-graph" }
 rime-ptx = { path = "../rime-ptx" }
 thiserror = "2.0"
-
-[dev-dependencies]
-libloading = "0.8"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -110,7 +110,7 @@ fn rising(list: &[usize], i: usize) -> bool {
 
 /// Whether two tensors have a byte in common, wherever a plan puts the workspace: a tensor and itself,
 /// or two whose given addresses overlap.
-fn same_bytes(tensors: &[Memory], a: usize, b: usize) -> bool {
+pub(crate) fn same_bytes(tensors: &[Memory], a: usize, b: usize) -> bool {
     if a == b {
         return true;
     }

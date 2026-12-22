@@ -12,7 +12,7 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-canon` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Kani | Graph canonicalization in `O(V + E + B + Σ d log d)` (nodes, edges, payload bytes, and a sort of each unordered container's `d` children; linear without them), Merkle hashing, typed Region DAG IR, disjoint `SemanticKey`, `TargetArtifactKey`, and `LocalExecKey`; proved, unless two hashed streams collide: equal digests are of one structure, and equal recipe keys of recipes that state the same (named entries in any order, device limits as a set, other lists in order) |
 | `rime-algebra` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Audit`), Verus (39 proofs), Kani | Typed relational e-graph, parallel saturation, single-source `RuleTable` replay certification, MILP formulation, Lean-proved `check_choice` and `check_optimal` validators, Verus-proved remat peak memory |
 | `rime-schedule` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Schedule`) | Backend-agnostic schedule IR with its verifier, and the ring protocol as a proved transition system |
-| `rime-graph` | `#![forbid(unsafe_code)]` | Every plan checked before use, by a check proved in Lean 4; every order of small random programs run against it | Orders a step's operations with the fewest waits they need, and packs its workspace beside a bound no packing goes below |
+| `rime-graph` | `#![forbid(unsafe_code)]` | Every plan checked before use, by a check proved in Lean 4; every order of small random programs run against it; the rank check run against ranks that take their real turns | Orders a step's operations with the fewest waits they need, packs its workspace beside a bound no packing goes below, and decides whether the collectives of all ranks fit together |
 | `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (planners and encoders), protocol audit by execution, `ptxas`/`nvdisasm` | Typed PTX IR and emission, one launch ABI, isolated `ptxas` assembly, ELF64 CUBIN/SASS inspection |
 | `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | Static `librime_xla.a` library and C99/C++17 binary wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU integration |
 | `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, `.rimekb` kernel bundle codec, verified `ImageRegistry`, zero compile-time CUDA linkage |
@@ -21,8 +21,9 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-py` | PyO3 `abi3-py312` bridge | Integration tests | Exposes compiled `_rime` to Python with zero CUDA or `jaxlib` linkage |
 | `rime-pjrt` | Safe core + audited `abi` | Miri on `abi`; damaged programs of every form; the host's results against JAX on XLA's CPU backend | Runs StableHLO programs behind the PJRT C API, so that JAX can use Rime as a device: reads MLIR bytecode and generic text, checks every operation, and has `rime-graph` order and place it |
 | `rime-pjrt-host` | One exported function | As above | The plugin whose device is the host, which computes each operation by its definition: a reference, not a fast way to run anything |
+| `rime-pjrt-cuda` | One exported function, and the promise that `rime-ptx`'s kernels do what their ABIs say; a workspace of its own | JAX programs on an emulated B200 against NumPy | The plugin whose devices are CUDA's: a program is one CUDA graph of `rime-runtime`, given its arguments and results each time it runs |
 | `rime-pjrt-client` | C, and bindings to it | Every struct of the API against a C compiler's layout | A PJRT client in C that checks a plugin the way its callers see it |
-| `rime-runtime` | Audited CUDA boundary, a workspace of its own | Tests on a stand-in driver built from `cuda.h`, and numbers checked on an emulated B200; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops included, as one CUDA graph. Building it needs CUDA 13 headers |
+| `rime-runtime` | Audited CUDA boundary, a workspace of its own | Tests on a stand-in driver and NCCL built from `cuda.h` and `nccl.h`, and numbers checked on an emulated B200; no proofs | Loads `rime-ptx` kernels on a CUDA device through NVIDIA's `cuda-core`, launches them with arguments checked against `FormalKernelAbi`, and runs whole steps, loops and NCCL collectives included, as one CUDA graph. Building it needs CUDA 13 headers |
 
 ## Code Generation (`rime-ptx::codegen`)
 
@@ -87,10 +88,10 @@ In Stage 5, `librime_xla.a` links directly into XLA:GPU through two narrow seams
 
 Stage 6 extends the same verified core into a standalone GPU compiler and runtime for engineers and AI agents without requiring XLA:
 
-1. **Graph frontend (`rime-pjrt`).** Built: a PJRT plugin that reads StableHLO as JAX hands it over, checks it, and runs it on the host. See [PJRT plugin](#pjrt-plugin). Not built: `rime-canon` graphs from it, and programs for more than one device.
+1. **Graph frontend (`rime-pjrt`).** Built: a PJRT plugin that reads StableHLO as JAX hands it over, checks it, and runs it on the host or, where Rime has kernels for all of it, on a CUDA device. See [PJRT plugin](#pjrt-plugin). Not built: `rime-canon` graphs from it, and programs for more than one device.
 2. **Verified optimization and memory planning.** Run `rime-algebra` e-graph saturation, `rime-facts` roofline pricing, and Lean-checked MILP extraction (`validate::choice`, `validate::optimal`), followed by a verified whole-graph buffer liveness and static memory planner that replaces XLA's `BufferAssignment`.
 3. **Schedule and code generation.** Lower fused regions through Stage 3 `rime-schedule` (deadlock-free async/TMA/tcgen05 rings) and Stage 4 `rime-ptx` into verified PTX/CUBIN bundles (`.rimekb`) validated on `nvgpu-lean` before hardware runs.
-4. **Standalone execution runtime (`rime-runtime`).** Built: load a verified `.rimekb` image or emitted PTX, launch it with the grid, parameters and tensor maps `FormalKernelAbi::eval_launch` derives, on streams it opens or borrows from another runtime, and run a step of launches, copies and loops as one CUDA graph that `rime-graph` ordered and packed. It loads `libcuda.so.1` when first used and links to nothing of CUDA, but building it needs CUDA 13 headers. Not built: collectives, and a step made from a compiled graph rather than written by hand. It has not run on a physical GPU.
+4. **Standalone execution runtime (`rime-runtime`).** Built: load a verified `.rimekb` image or emitted PTX, launch it with the grid, parameters and tensor maps `FormalKernelAbi::eval_launch` derives, on streams it opens or borrows from another runtime, and run a step of launches, copies, loops and collectives as one CUDA graph that `rime-graph` ordered and packed. Ranks compare their collectives before NCCL is asked for any. It loads `libcuda.so.1` and `libnccl.so.2` when first used and links to neither, but building it needs CUDA 13 headers. Not built: sends between two ranks, and collectives that overlap each other. It has not run on a physical GPU, or with the real NCCL.
 
 ### PJRT plugin
 
@@ -103,7 +104,16 @@ PJRT_NAMES_AND_LIBRARY_PATHS=rime_host:<target>/release/librime_pjrt_host.so JAX
 
 A program is read from MLIR bytecode, with StableHLO as VHLO of any version from 0.9.0 to 1.27.3 or as itself, or from MLIR text in the generic form (`mlir-opt --mlir-print-op-generic`). The short forms of dialects are refused. Every operation is typed and its attributes and shapes checked before anything else, so what runs it can rely on them. What the plugin does not support is refused when a program is compiled, all of it by name. That includes programs for more than one replica or partition, extents that are not fixed, and products that name the types to compute in.
 
-`rime-graph` then finds which operations need their order and packs what only they see, and its checker accepts the plan before anything runs by it. A device that runs Rime's kernels keeps the composites `rime-xla` plans, and products of two BF16 matrices, as kernels, and refuses what is left.
+`rime-graph` then finds which operations need their order and packs what only they see, and its checker accepts the plan before anything runs by it.
+
+The plugin for CUDA devices is built in its own workspace, with `CUDA_TOOLKIT_PATH` naming a CUDA 13 toolkit:
+
+```sh
+cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release
+PJRT_NAMES_AND_LIBRARY_PATHS=rime_cuda:<target>/release/librime_pjrt_cuda.so JAX_PLATFORMS=rime_cuda python run.py
+```
+
+It keeps the composites `rime-xla` plans, and products of two BF16 matrices, as kernels, and refuses a program that has anything else, naming each operation and why a composite has no kernel. So it runs steps written for Rime's kernels, not any JAX program. The driver assembles the kernels. Programs of a device run in the order they are started, without the host waiting for them. The devices have to be alike, since a program is compiled for one kind.
 
 - A result takes over its argument's memory where the program asks for that and nothing else needs the argument. JAX asks only on platforms it knows by name: append the plugin's name to `jax._src.interpreters.mlir._platforms_with_donation`.
 - Buffers never share memory with the host, so a frontend always copies.
