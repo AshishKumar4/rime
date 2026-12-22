@@ -151,6 +151,8 @@ pub fn f16_to_f32(h: u16) -> f32 {
 #[derive(Debug, Clone)]
 pub enum ParamVal {
     Buf(usize),
+    /// A buffer without its first bytes, this many, which are not the kernel's to touch.
+    BufFrom(usize, usize),
     U32(u32),
     F32(f32),
     Tma2d {
@@ -460,6 +462,8 @@ impl ThreadState {
 
 struct Gmem {
     bufs: Vec<Vec<u8>>,
+    /// Where in each buffer the kernel's part starts.
+    first: Vec<usize>,
 }
 
 impl Gmem {
@@ -480,7 +484,7 @@ impl Gmem {
             .get(idx)
             .unwrap_or_else(|| panic!("out-of-bounds global buffer index {idx} at {addr:#x}"));
         assert!(
-            off.checked_add(len).is_some_and(|e| e <= buf.len()),
+            off >= self.first[idx] && off.checked_add(len).is_some_and(|e| e <= buf.len()),
             "out-of-bounds global access in buffer {idx}: off={off} len={len} cap={}",
             buf.len()
         );
@@ -656,7 +660,7 @@ fn run_ptx_grid_3d_with_opts(
     delay_non_issuing_prod_warps: bool,
 ) -> EvalResult {
     let parsed = parse_ptx(ptx_text);
-    let mut gmem = Gmem { bufs: buffers };
+    let mut gmem = Gmem { first: vec![0; buffers.len()], bufs: buffers };
     let mut param_map: HashMap<String, u64> = HashMap::new();
     let mut tma_maps: HashMap<u64, Tma2dDesc> = HashMap::new();
     for (idx, (name, val)) in params.iter().enumerate() {
@@ -673,6 +677,10 @@ fn run_ptx_grid_3d_with_opts(
         let bits = match *val {
             ParamVal::Swizzled(..) => panic!("`{name}` is swizzled twice"),
             ParamVal::Buf(b) => gmem.addr_of(b),
+            ParamVal::BufFrom(b, first) => {
+                gmem.first[b] = first;
+                gmem.addr_of(b) + first as u64
+            }
             ParamVal::U32(v) => v as u64,
             ParamVal::F32(v) => v.to_bits() as u64,
             ParamVal::Tma2d {

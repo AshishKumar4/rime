@@ -6852,6 +6852,36 @@ mod tests {
             assert_eq!(kernel.formal_abi.tma_expectations.len(), 1);
             assert_eq!(kernel.smem_bytes, plan.smem_bytes);
         }
+        //    Tensor cores do not read a TF32 B N-minor, whose rows are then of K. TMA loads neither it nor a gathered A, and
+        //    two stages fit with the rows kept beside both.
+        for (target_sm, n) in
+            [(TargetSm::Sm90a, 128), (TargetSm::Sm90a, 129), (TargetSm::Sm100a, 128), (TargetSm::Sm100a, 129)]
+        {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Tf32,
+                output_dtype: GemmOutputDType::F32,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 128,
+                n,
+                k: 128,
+                groups: 2,
+                uses_pdl: false,
+                ..base
+            };
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, true).unwrap();
+            assert!(!plan.uses_tma && !plan.b_uses_tma && swizzle.is_none() && plan.stages >= 2);
+            emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: true,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .unwrap();
+        }
 
         // 4. Software (`sm_80`) vs hardware (`sm_100a`) E4M3FN & UE8M0 NaN decode parity in SplitKGemv.
         let (m_v, n_v, k_v) = (1usize, 16usize, 32usize);

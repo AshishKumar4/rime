@@ -5,7 +5,8 @@
 //!
 //! 1. [`StagedRows::emit_fetch`], in the warp that also issues TMA loads. Every row lies within whole 16-byte pieces
 //!    of global memory. `cp.async` copies those to a raw slot beside the stage, zeros where the row or the
-//!    operand ends, and a note says at which byte of its first piece each row starts.
+//!    operand ends, and a note says at which byte of its first piece each row starts. Where the operand itself starts
+//!    within a piece, that piece is loaded byte by byte, as others may write what lies before.
 //! 2. [`StagedRows::emit_settle`] or [`StagedRows::emit_transpose`], in two warps that would be idle, once the raw
 //!    slot is there: moves each row to its place.
 //!
@@ -207,11 +208,16 @@ impl StagedRows<'_> {
                     body.push(format!("sub.u32 %r_sg_n, %r_sg_n, {piece};"));
                     body.push("min.u32 %r_sg_n, %r_sg_n, 16;".into());
                 }
-                body.push(format!(
+                let copy = format!(
                     "cp.async.cg.shared.global {}, {}, 16, %r_sg_n;",
                     at("%r_sg_slot", self.raw + piece),
                     at("%rd_sg_at", piece)
-                ));
+                );
+                if piece == 0 {
+                    self.emit_first_piece(body, i, &copy);
+                } else {
+                    body.push(copy);
+                }
             }
             body.push(format!("mad.lo.u32 %r_sg_tmp, %r_sg_row, 4, {stage};"));
             body.push(format!("st.shared.u32 {}, %r_sg_start;", at("%r_sg_tmp", self.notes())));
@@ -219,6 +225,31 @@ impl StagedRows<'_> {
         if !self.rows.is_multiple_of(FETCH_LANES) {
             body.push(format!("L_FETCHED_{tag}:"));
         }
+    }
+
+    /// Fetches the piece a row starts in, by `copy` unless the operand itself starts within it: what lies before is not
+    /// the operand's to read, so its bytes are loaded one at a time. The piece is at `%rd_sg_at`, the row starts at its
+    /// byte `%r_sg_start`, and what there is of it ends at `%r_sg_n`.
+    fn emit_first_piece(&self, body: &mut Vec<String>, i: u32, copy: &str) {
+        let tag = self.tag;
+        body.push(format!("setp.lt.u64 %p_sg_ok, %rd_sg_at, {};", self.from.base));
+        body.push(format!("@!%p_sg_ok {copy}"));
+        body.push(format!("@!%p_sg_ok bra L_PIECE_{tag}_{i};"));
+        for word in 0..4 {
+            body.push(format!("st.shared.u32 {}, 0;", at("%r_sg_slot", self.raw + 4 * word)));
+        }
+        body.push("mov.u32 %r_sg_tmp, %r_sg_start;".into());
+        body.push(format!("L_BYTE_{tag}_{i}:"));
+        body.push("setp.ge.u32 %p_sg_ok, %r_sg_tmp, %r_sg_n;".into());
+        body.push(format!("@%p_sg_ok bra L_PIECE_{tag}_{i};"));
+        body.push("cvt.u64.u32 %rd_sg_off, %r_sg_tmp;".into());
+        body.push("add.u64 %rd_sg_off, %rd_sg_at, %rd_sg_off;".into());
+        body.push("ld.global.u8 %r_sg_bits, [%rd_sg_off];".into());
+        body.push("add.u32 %r_sg_place, %r_sg_slot, %r_sg_tmp;".into());
+        body.push(format!("st.shared.u8 {}, %r_sg_bits;", at("%r_sg_place", self.raw)));
+        body.push("add.u32 %r_sg_tmp, %r_sg_tmp, 1;".into());
+        body.push(format!("bra L_BYTE_{tag}_{i};"));
+        body.push(format!("L_PIECE_{tag}_{i}:"));
     }
 
     /// Starts a loop over the rows with `%r_sg_slot` at the word where row `%r_sg_row` starts, that word in
@@ -644,6 +675,9 @@ mod tests {
         (flat ^ ((flat >> 3) & place.swizzle.tma_xor_mask())) as usize
     }
 
+    /// Bytes of a piece of 16 that lie before the operands here.
+    const BEFORE: usize = 6;
+
     /// Fetches and settles step `step` of what `staging` has, from `operand`, on 128 threads, and returns the first
     /// `bytes` of the stage. The tile starts at row 32 of A, column 8 of B; `half` is where a gated B's other half is.
     fn stage(staging: &Staging<'_>, step: u32, half: u32, bytes: u32, operand: &[u8], rows: &[i32]) -> Vec<u8> {
@@ -727,14 +761,14 @@ mod tests {
             128,
             staging.raw + 64,
             &[
-                ("p_op", ParamVal::Buf(0)),
+                ("p_op", ParamVal::BufFrom(0, BEFORE)),
                 ("p_rows", ParamVal::Buf(1)),
                 ("p_out", ParamVal::Buf(2)),
                 ("p_m", ParamVal::U32(M)),
                 ("p_n", ParamVal::U32(N)),
                 ("p_k", ParamVal::U32(K)),
             ],
-            vec![operand.to_vec(), gathered, vec![0xAA; bytes as usize]],
+            vec![[&[0xAA; BEFORE], operand].concat(), gathered, vec![0xAA; bytes as usize]],
         );
         result.buffers[2].clone()
     }
@@ -937,6 +971,7 @@ mod tests {
                     let offsets = [0, 29, m];
                     let a: Vec<f32> = (0..a_rows * k).map(|i| value(i, 13)).collect();
                     let b: Vec<f32> = (0..groups as usize * n * k).map(|i| value(i, 11)).collect();
+                    let before = if plan.uses_tma { &[][..] } else { &[0xFF; 2] };
                     let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
                         .params
                         .iter()
@@ -953,7 +988,8 @@ mod tests {
                                         elem_bytes: 2,
                                     }
                                 }
-                                "p_a" => ParamVal::Buf(0),
+                                // A NaN lies before it.
+                                "p_a" => ParamVal::BufFrom(0, 2),
                                 "p_b" | "p_w" => ParamVal::Buf(1),
                                 "p_out" => ParamVal::Buf(2),
                                 "p_offsets" => ParamVal::Buf(3),
@@ -975,7 +1011,7 @@ mod tests {
                         kernel.smem_bytes,
                         &params,
                         vec![
-                            bf16_bytes(&a),
+                            [before, &bf16_bytes(&a)].concat(),
                             bf16_bytes(&b),
                             vec![0; m * n_out * 4],
                             s32_bytes(&offsets.map(|row| row as i32)),

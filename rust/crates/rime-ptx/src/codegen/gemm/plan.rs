@@ -968,8 +968,9 @@ pub fn gemm_tma_swizzle_legal(
 }
 
 /// How B lies in a stage where the tensor cores read it N-minor, `box_n` columns wide, beside an A of `swizzle`.
-/// `None` where they cannot, and it has to lie K-minor: `wgmma` reads only BF16 and F16 so, `tcgen05` nothing of 4
-/// bits, and neither rows that are not whole pieces of 16 bytes.
+/// `None` where they cannot, and it has to lie K-minor: `wgmma` reads only BF16 and F16 so, and `tcgen05` nothing of 4
+/// bits, and TF32 only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1), while all stages have pieces of 16. Neither
+/// reads rows that are not whole pieces of 16 bytes.
 pub fn gemm_n_minor_swizzle(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
@@ -977,7 +978,9 @@ pub fn gemm_n_minor_swizzle(
     swizzle: SwizzleMode,
 ) -> Option<SwizzleMode> {
     let reads = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => !dtype.is_block_scaled_fp4(),
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            matches!(dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
+        }
         NvidiaIsaFamily::HopperWgmmaTma => matches!(dtype, MmaDType::Bf16 | MmaDType::F16),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => false,
     };
@@ -1959,10 +1962,22 @@ fn raw_stage_bytes(
     }
 }
 
-/// Whether a tile's steps do not depend on what a stage keeps beside its operands: none is kept, or the request says how
-/// many there are.
-const fn tile_k_is_settled(req: GemmPlanRequest, exec_family: NvidiaIsaFamily, rows: GemmRows) -> bool {
-    req.requested_tile_k > 0 || (rows.a_tma && rows.b_tma) || !stages_rows(req, exec_family)
+/// How the operands of a tile lie in a stage: their swizzle, which of them TMA loads, and the bytes kept beside them for
+/// the others. All of it depends on the tile's steps.
+#[allow(clippy::question_mark)]
+fn gemm_lay_rows(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    rows: GemmRows,
+    tile: (u32, u32, u32, u32),
+) -> Result<(SwizzleMode, GemmRows, u32), GemmPlanError> {
+    let (tile_m, tile_n, tile_k, cta_group) = tile;
+    let local_m = tile_m / cta_group;
+    let local_n = tile_n / cta_group;
+    let swizzle = gemm_stage_swizzle(req, exec_family, rows, local_m, tile_n, tile_k);
+    let loaded = gemm_loaded_rows(req, exec_family, rows, local_n, tile_k, swizzle);
+    let raw_bytes = gemm_raw_bytes(req, exec_family, loaded, local_m, local_n, tile_k)?;
+    Ok((swizzle, loaded, raw_bytes))
 }
 
 /// The steps of a tile: what the request asks for, or as many as let two stages fit, together with the rows kept
@@ -1977,13 +1992,13 @@ fn gemm_tile_k(
 ) -> Result<u32, GemmPlanError> {
     let (tile_m, tile_n, cta_group) = tile;
     let tile_k = derive_gemm_tile_k(req, exec_family)?;
-    if tile_k_is_settled(req, exec_family, rows) {
+    let tile = (tile_m, tile_n, tile_k, cta_group);
+    let (_, loaded, raw_bytes) = gemm_lay_rows(req, exec_family, rows, tile)?;
+    if req.requested_tile_k > 0 || raw_bytes == 0 {
         return Ok(tile_k);
     }
-    let raw_bytes = raw_stage_bytes(req, rows, tile_m / cta_group, tile_n / cta_group, tile_k)?;
     let two_stages = GemmPlanRequest { requested_stages: 2, ..req };
-    let tile = (tile_m, tile_n, tile_k, cta_group);
-    match gemm_stages(two_stages, exec_family, facts, tile, rows.a_tma, raw_bytes) {
+    match gemm_stages(two_stages, exec_family, facts, tile, loaded.a_tma, raw_bytes) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -2252,17 +2267,13 @@ fn plan_gemm_rows(
     let exec_family = gemm_exec_family(req, facts, rows)?;
     let (tile_m, tile_n, cta_group, cluster_ctas, warpgroups, pingpong) =
         derive_gemm_family_tile(req, exec_family, facts)?;
-    let local_m = tile_m / cta_group;
-    let local_n = tile_n / cta_group;
     let tile_k = gemm_tile_k(req, exec_family, facts, rows, (tile_m, tile_n, cta_group))?;
     check_gemm_block_quant_tile(req, exec_family, tile_n, cta_group)?;
-    let swizzle = gemm_stage_swizzle(req, exec_family, rows, local_m, tile_n, tile_k);
-    let loaded = gemm_loaded_rows(req, exec_family, rows, local_n, tile_k, swizzle);
-    let raw_bytes = gemm_raw_bytes(req, exec_family, loaded, local_m, local_n, tile_k)?;
+    let tile = (tile_m, tile_n, tile_k, cta_group);
+    let (swizzle, loaded, raw_bytes) = gemm_lay_rows(req, exec_family, rows, tile)?;
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
-    let tile = (tile_m, tile_n, tile_k, cta_group);
     let (stages, stage_stride_bytes, smem_bytes) =
         gemm_stages(req, exec_family, facts, tile, loaded.a_tma, raw_bytes)?;
     let (splits, active_ctas, grid_block_n) =
